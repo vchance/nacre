@@ -4,7 +4,7 @@
 
 use super::*;
 use super::budget::Overrun;
-use crate::admit::{Class, CoreLoad};
+use crate::admit::{Class, CoreLoad, Limits};
 use crate::object::NO_PAYER;
 use crate::queue::Rank;
 use crate::reserve::Account;
@@ -51,13 +51,82 @@ struct Context {
     resume: u64,
     /// The domain whose share pays for it: slot and which use of it.
     payer: Option<(usize, u32)>,
+    /// Its numbers wait for their first period, if they did when last
+    /// looked at: they have had nothing.
+    unstarted: bool,
+    /// And what is still counted of those that ran before them, if there was
+    /// room to keep it (`KEPT`).
+    kept: Option<Waiting>,
 }
 
 impl Context {
-    /// What its budget takes of a share of CPU.
-    fn share(&self) -> u32 {
-        CoreLoad::share_of(self.budget, self.period) as u32
+    /// What its budget takes of a share of CPU: what its core counts for it,
+    /// a reservation's kernel hold with it.
+    fn share(&self, limits: Limits) -> u32 {
+        CoreLoad::rate_of(class_of(self), self.budget, self.period, limits) as u32
     }
+
+    /// What its core counts for it.
+    fn load(&self, limits: Limits) -> CoreLoad {
+        CoreLoad::of(class_of(self), self.budget, self.period, limits)
+    }
+}
+
+impl Waiting {
+    /// The numbers of `context`, which ran, counted until `until`.
+    fn ran(context: &Context, until: u64) -> Waiting {
+        Waiting {
+            until,
+            core: context.core,
+            band: context.priority != 0,
+            budget: context.budget,
+            period: context.period,
+            core_tag: 0,
+            payer: context.payer,
+            share_tag: 0,
+        }
+    }
+
+    fn class(&self) -> Class {
+        if self.band { Class::Band } else { Class::Reservation }
+    }
+
+    /// What of them is counted on their core beside `new`, and of their
+    /// payer's share.
+    fn excess(&self, new: Option<&Context>, limits: Limits) -> (CoreLoad, u32) {
+        let ran = CoreLoad::of(self.class(), self.budget, self.period, limits);
+        let share = CoreLoad::rate_of(self.class(), self.budget, self.period, limits) as u32;
+        let beside = new.filter(|new| new.core == self.core);
+        let load = beside.map_or(ran, |new| CoreLoad::excess(&ran, &new.load(limits)));
+        let paid = new.filter(|new| new.payer == self.payer);
+        (load, share.saturating_sub(paid.map_or(0, |new| new.share(limits))))
+    }
+}
+
+/// The domain an object names as paying, if any.
+fn named(payer: u8, generation: u32) -> Option<(usize, u32)> {
+    (payer != NO_PAYER).then_some((payer.into(), generation))
+}
+
+/// How many contexts at once have the record of what ran before numbers that
+/// wait. One that gets none is counted with both until its zero-lag time,
+/// which refuses more than it needs to, never less.
+pub(super) const KEPT: usize = 64;
+
+/// What a context whose numbers wait for their first period keeps of those
+/// that ran before them (`docs/realtime.md` 7c): still counted on their core
+/// and in their payer's share until `until`, under these tags
+/// (`admit::Leaving`).
+#[derive(Clone, Copy)]
+pub(super) struct Waiting {
+    until: u64,
+    core: u32,
+    band: bool,
+    budget: u64,
+    period: u64,
+    core_tag: u32,
+    payer: Option<(usize, u32)>,
+    share_tag: u32,
 }
 
 /// Which of admission's classes a context with a budget is in.
@@ -124,6 +193,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 resume,
                 payer,
                 payer_generation,
+                unstarted,
             }) => Some(Context {
                 priority,
                 core,
@@ -131,13 +201,16 @@ impl<H: Host> Locked<'_, '_, H> {
                 budget: budget.into(),
                 period: period.into(),
                 resume,
-                payer: (payer != NO_PAYER).then_some((payer.into(), payer_generation)),
+                payer: named(payer, payer_generation),
+                unstarted,
+                kept: self.g.kept.iter().flatten().find(|(of, _)| *of == id).map(|&(_, kept)| kept),
             }),
             _ => None,
         }
     }
 
     fn put_context(&mut self, id: ObjectId, context: Context) {
+        self.keep(id, &context);
         if let Some(object) = self.g.objects.get_mut(id) {
             *object = Object::Context {
                 priority: context.priority,
@@ -153,7 +226,26 @@ impl<H: Host> Locked<'_, '_, H> {
                 resume: context.resume,
                 payer: context.payer.map_or(NO_PAYER, |(d, _)| d as u8),
                 payer_generation: context.payer.map_or(0, |(_, generation)| generation),
+                unstarted: context.unstarted,
             };
+        }
+    }
+
+    /// Keeps `context.kept` for `id`, or forgets what was kept.
+    fn keep(&mut self, id: ObjectId, context: &Context) {
+        for entry in &mut self.g.kept {
+            if entry.is_some_and(|(of, _)| of == id) {
+                *entry = None;
+            }
+        }
+        let Some(kept) = context.kept.filter(|_| context.unstarted) else {
+            return;
+        };
+        let now = H::now();
+        // One whose time has passed is of no more use.
+        let free = self.g.kept.iter_mut().find(|entry| entry.is_none_or(|(_, old)| old.until <= now));
+        if let Some(entry) = free {
+            *entry = Some((id, kept));
         }
     }
 
@@ -222,6 +314,9 @@ impl<H: Host> Locked<'_, '_, H> {
         s.with_account(t, |account| {
             *account = Account::bound(now, context.budget, context.period, context.resume);
             account.schedule_by_deadline(context.priority == 0);
+            if context.unstarted && now < context.resume {
+                account.mark_unstarted();
+            }
             // It did not have this context for all of the period.
             account.block(now);
             if wants {
@@ -229,7 +324,7 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             // What it ran before now is not this budget's.
             if thread.running && thread.last_core != H::core() {
-                account.forgive_next();
+                account.forgive_before(now);
             }
         });
         if context.budget != 0 {
@@ -243,9 +338,10 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Takes the account from thread `t` and ends what its overruns
     /// signalled. Answers what its context keeps (`Account::resume`), and
-    /// whether the thread was set aside, which it is no longer: the caller
-    /// queues it once its placement is right (`unthrottle`).
-    fn detach(&mut self, t: usize) -> (u64, bool) {
+    /// whether the thread was set aside, which it is no longer (the caller
+    /// queues it once its placement is right, `unthrottle`), and whether new
+    /// numbers were still waiting.
+    fn detach(&mut self, t: usize) -> (u64, bool, bool) {
         let s = self.s;
         let now = H::now();
         let signalled = s.overrun(t).take();
@@ -265,9 +361,10 @@ impl<H: Host> Locked<'_, '_, H> {
             if was {
                 s.throttled.fetch_and(!(1 << t), AcqRel);
             }
+            let unstarted = account.unstarted(now);
             let resume = account.resume(now);
             *account = Account::NONE;
-            (resume, was)
+            (resume, was, unstarted)
         })
     }
 
@@ -303,8 +400,9 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Takes the context `context` off thread `id`, if it is still the
-    /// thread's: what the context then keeps as `resume`, if it was.
-    pub(super) fn unbind(&mut self, id: ThreadId, context: ObjectId) -> Option<u64> {
+    /// thread's: what the context then keeps as `resume` and whether its
+    /// numbers still wait, if it was.
+    pub(super) fn unbind(&mut self, id: ThreadId, context: ObjectId) -> Option<(u64, bool)> {
         {
             let thread = self.s.thread(id.slot);
             if !thread.is(id) || thread.sched != Some(context) {
@@ -316,10 +414,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 return None;
             }
         }
-        let (resume, was_throttled) = self.detach(id.slot);
+        let (resume, was_throttled, unstarted) = self.detach(id.slot);
         if let Some(mut found) = self.context_of(context) {
             found.thread = None;
             found.resume = resume;
+            found.unstarted = unstarted;
             self.put_context(context, found);
         }
         self.s.thread(id.slot).sched = None;
@@ -327,65 +426,120 @@ impl<H: Host> Locked<'_, '_, H> {
         if was_throttled {
             self.unthrottle(id.slot);
         }
-        Some(resume)
+        Some((resume, unstarted))
     }
 
     /// Thread `t` is being ended and is on no queue: frees its context for
     /// another, and leaves the slot best-effort for its next thread.
     pub(super) fn forget_context(&mut self, t: usize) {
         let sched = self.s.thread(t).sched.take();
-        let (resume, _) = self.detach(t);
+        let (resume, _, unstarted) = self.detach(t);
         if let Some(context) = sched
             && let Some(mut found) = self.context_of(context)
         {
             found.thread = None;
             found.resume = resume;
+            found.unstarted = unstarted;
             self.put_context(context, found);
         }
         self.s.placements[t].store(0, Release);
     }
 
-    /// Counts `context` on its core, beside what is there at `now`; false,
-    /// and nothing changed, if the core cannot promise it.
-    fn admit(&mut self, context: &Context, now: u64) -> bool {
+    /// Counts `new` in place of `was`, on its core and in the share of who
+    /// pays; `ran` is what of `was`, or of the numbers before it, has had CPU
+    /// that its rate has not caught up with, and `unstarted` that `was` itself
+    /// has had none: it goes at once, with what was kept for those before it.
+    /// With no `new`, the context goes. Answers the record of what is kept;
+    /// or, with nothing changed, that the core or the share cannot take
+    /// `new`.
+    fn recount(
+        &mut self,
+        was: Option<&Context>,
+        unstarted: bool,
+        ran: Option<Waiting>,
+        new: Option<&Context>,
+        now: u64,
+    ) -> Result<Option<Waiting>, ()> {
         let limits = self.g.limits;
-        self.s
-            .with_load(context.core as usize, |ledger| {
-                ledger.admit(now, class_of(context), context.budget, context.period, limits)
-            })
-            .unwrap_or(false)
-    }
-
-    /// Takes `context`, which `admit` counted, off its core at `until`.
-    fn unadmit(&mut self, context: &Context, now: u64, until: u64) {
-        let limits = self.g.limits;
-        self.s.with_load(context.core as usize, |ledger| {
-            ledger.remove(now, until, class_of(context), context.budget, context.period, limits)
+        let before = was.and_then(|was| was.kept).filter(|_| unstarted);
+        let cores = [was.map(|c| c.core), before.map(|w| w.core), ran.map(|w| w.core), new.map(|c| c.core)];
+        let ledgers = cores.map(|core| {
+            core.and_then(|core| self.s.with_load(core as usize, |ledger| (core, *ledger)))
         });
-    }
-
-    /// Moves what a core has promised from `was` to `new`, the old leaving at
-    /// `until`; false, and nothing changed, if the new does not fit.
-    fn readmit(&mut self, was: Option<&Context>, new: &Context, now: u64, until: u64) -> bool {
-        let Some(was) = was else {
-            return self.admit(new, now);
-        };
-        if until > now {
-            // Both are counted till then.
-            let fits = self.admit(new, now);
-            if fits {
-                self.unadmit(was, now, until);
+        let payers = [
+            was.and_then(|c| c.payer),
+            before.and_then(|w| w.payer),
+            ran.and_then(|w| w.payer),
+            new.and_then(|c| c.payer),
+        ];
+        for (d, _) in payers.iter().flatten() {
+            self.settle_share(*d, now);
+        }
+        let shares = payers.map(|payer| {
+            self.payer(payer).map(|domain| (payer, domain.share_bound, domain.share_leaving))
+        });
+        if let Some(was) = was {
+            self.s.with_load(was.core as usize, |ledger| {
+                ledger.remove(now, class_of(was), was.budget, was.period, limits)
+            });
+            if let Some(domain) = self.payer(was.payer) {
+                domain.share_bound -= was.share(limits);
             }
-            return fits;
         }
-        let core = was.core as usize;
-        let before = self.s.with_load(core, |ledger| *ledger).expect("it was admitted there");
-        self.unadmit(was, now, now);
-        let fits = self.admit(new, now);
-        if !fits {
-            self.s.with_load(core, |ledger| *ledger = before);
+        if let Some(kept) = before {
+            let (load, share) = kept.excess(was, limits);
+            self.s
+                .with_load(kept.core as usize, |ledger| ledger.retract(now, kept.core_tag, load));
+            if let Some(domain) = self.payer(kept.payer)
+                && domain.share_leaving.retract(kept.share_tag, share.into())
+            {
+                domain.share_bound -= share;
+            }
         }
-        fits
+        let kept = ran.filter(|ran| ran.until > now).map(|mut ran| {
+            let (load, share) = ran.excess(new, limits);
+            ran.core_tag = self
+                .s
+                .with_load(ran.core as usize, |ledger| ledger.linger(now, ran.until, load))
+                .unwrap_or(0);
+            ran.share_tag = 0;
+            if let Some(domain) = self.payer(ran.payer) {
+                ran.share_tag = domain.share_leaving.push(ran.until, share.into());
+                domain.share_bound += share;
+            }
+            ran
+        });
+        let Some(new) = new else {
+            return Ok(None);
+        };
+        let share = new.share(limits);
+        let paid = self.payer(new.payer).is_some_and(|domain| {
+            u64::from(domain.share_bound) + u64::from(domain.share_given) + u64::from(share)
+                <= u64::from(domain.share)
+        });
+        let fits = paid
+            && self
+                .s
+                .with_load(new.core as usize, |ledger| {
+                    ledger.admit(now, class_of(new), new.budget, new.period, limits)
+                })
+                .unwrap_or(false);
+        if fits {
+            if let Some(domain) = self.payer(new.payer) {
+                domain.share_bound += share;
+            }
+            return Ok(kept);
+        }
+        for (core, ledger) in ledgers.into_iter().flatten() {
+            self.s.with_load(core as usize, |found| *found = ledger);
+        }
+        for (payer, bound, leaving) in shares.into_iter().flatten() {
+            if let Some(domain) = self.payer(payer) {
+                domain.share_bound = bound;
+                domain.share_leaving = leaving;
+            }
+        }
+        Err(())
     }
 
     /// What the object `id` has admitted, if it is a context with a budget:
@@ -395,15 +549,22 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Gives back what `admission_of` read, on its core and to the share that
-    /// pays, once the rate it had is free again: `resume`, what it was
+    /// pays, once the rate it had is free again: `unbound`, what it was
     /// unbound with just now, says when.
-    pub(super) fn drop_admission(&mut self, admitted: Option<Admitted>, resume: Option<u64>) {
+    pub(super) fn drop_admission(&mut self, admitted: Option<Admitted>, unbound: Option<(u64, bool)>) {
         if let Some(Admitted(context)) = admitted {
             let now = H::now();
-            // What it owes beyond its period is time already had.
-            let until = resume.unwrap_or(context.resume).min(now + context.period);
-            self.unadmit(&context, now, until);
-            self.release_share(context.payer, context.share(), now, until);
+            let (resume, unstarted) = unbound.unwrap_or_else(|| {
+                (context.resume, context.unstarted && now < context.resume)
+            });
+            let ran = if unstarted {
+                context.kept.filter(|kept| kept.until > now)
+            } else {
+                // What it owes beyond its period is time already had.
+                Some(Waiting::ran(&context, resume.min(now + context.period)))
+            };
+            // Nothing to fit, so nothing to refuse.
+            let _ = self.recount(Some(&context), unstarted, ran, None, now);
         }
     }
 
@@ -436,17 +597,6 @@ impl<H: Host> Locked<'_, '_, H> {
         domain.share.saturating_sub(domain.share_bound + domain.share_given)
     }
 
-    /// Takes `share` off what `payer`'s contexts take, at `until`.
-    fn release_share(&mut self, payer: Option<(usize, u32)>, share: u32, now: u64, until: u64) {
-        if let Some(domain) = self.payer(payer) {
-            if until <= now {
-                domain.share_bound -= share;
-            } else {
-                domain.share_leaving.push(until, share.into());
-            }
-        }
-    }
-
     /// Domain `d`, whose record is `domain`, has ended: what it was given
     /// goes back to its giver, less what it gave to children that outlive
     /// it, who keep theirs and now have no giver. The contexts it set that
@@ -475,14 +625,28 @@ impl<H: Host> Locked<'_, '_, H> {
         let dead = self.paying(d);
         let heir = self.paying(giver);
         for table in 0..self.tables.len() {
-            for slot in 0..crate::cap::SLOTS as u64 {
-                let Ok(capability) = self.tables[table].get(slot) else {
+            for slot in 0..crate::cap::SLOTS {
+                // One being deleted still names its context.
+                let Some(capability) = self.tables[table].peek(slot) else {
                     continue;
                 };
-                if let Some(mut found) = self.context_of(capability.object)
-                    && found.payer == dead
-                {
+                let Some(mut found) = self.context_of(capability.object) else {
+                    continue;
+                };
+                let mut changed = false;
+                if found.payer == dead {
                     found.payer = heir;
+                    changed = true;
+                }
+                if let Some(kept) = found.kept.as_mut()
+                    && kept.payer == dead
+                {
+                    // Its share went to the heir under another name.
+                    kept.payer = heir;
+                    kept.share_tag = 0;
+                    changed = true;
+                }
+                if changed {
                     self.put_context(capability.object, found);
                 }
             }
@@ -526,7 +690,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if above {
             return Err(status::NOT_PERMITTED);
         }
-        let new = Context {
+        let mut new = Context {
             priority,
             core: core as u32,
             budget,
@@ -543,44 +707,38 @@ impl<H: Host> Locked<'_, '_, H> {
         let repaid = had && was.payer != new.payer;
         let now = H::now();
         let uncharged = was.thread.is_some_and(|id| self.runs_elsewhere(id.slot));
-        // Until when the old numbers are still promised: the zero-lag time.
-        let until = match was.thread {
-            _ if !had || !(moved || repaid) => now,
+        // `unstarted`: the old numbers wait for their first period, and have
+        // had nothing. `start`: when the new ones may have theirs.
+        let (unstarted, start) = match was.thread {
+            _ if !had => (false, now),
             Some(id) => self.s.with_account(id.slot, |account| {
                 let mut account = *account;
+                if account.unstarted(now) {
+                    return (true, account.deadline());
+                }
                 if uncharged {
                     account.use_up(now);
                 }
-                account.zero_lag(now)
+                (false, account.zero_lag(now))
             }),
             // Unbound, it has no account: the end of the period it used.
-            None => was.resume.min(now + was.period),
+            None if was.unstarted && now < was.resume => (true, was.resume),
+            None => (false, was.resume.min(now + was.period)),
         };
         // The caller's share pays for what it sets (`docs/realtime.md` 7c,
-        // proposed). What the same payer had is taken in the new.
-        let same = had && !repaid;
+        // proposed).
         if moved || repaid {
-            let mut free = self.share_free(d, now);
-            if same {
-                free += was.share();
-            }
-            if new.share() > free || moved && !self.readmit(had.then_some(&was), &new, now, until) {
+            let ran = if unstarted {
+                was.kept.filter(|kept| kept.until > now)
+            } else {
+                (had && start > now).then(|| Waiting::ran(&was, start))
+            };
+            let Ok(kept) = self.recount(had.then_some(&was), unstarted, ran, Some(&new), now) else {
                 self.s.metrics.admission_events(H::core(), 1, 0);
                 return Err(status::NOT_ADMITTED);
-            }
-            if same {
-                // What is shed by one that ran ahead is not free yet.
-                let shed = was.share().saturating_sub(new.share());
-                let held = if until > now { shed } else { 0 };
-                let domain = self.domain(d);
-                domain.share_bound = domain.share_bound - was.share() + new.share() + held;
-                domain.share_leaving.push(until, held.into());
-            } else {
-                if had {
-                    self.release_share(was.payer, was.share(), now, until);
-                }
-                self.domain(d).share_bound += new.share();
-            }
+            };
+            new.unstarted = start > now;
+            new.kept = kept;
         }
         self.put_context(context, new);
         let Some(id) = new.thread else {
@@ -592,7 +750,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let (freed, throttled) = s.with_account(id.slot, |account| {
             let was = account.is_throttled();
             if moved {
-                account.change(now, until, budget, period, uncharged);
+                account.change(now, start, budget, period, uncharged && !unstarted);
                 account.schedule_by_deadline(priority == 0);
             }
             let still = account.is_throttled();

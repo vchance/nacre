@@ -43,11 +43,13 @@ pub struct Totals {
 enum Pending {
     #[default]
     None,
-    /// It ran before the account was made: owed by nobody.
-    Forgive,
+    /// What of it ran before `at`, when the account was made, is owed by
+    /// nobody.
+    Forgive { at: u64 },
     /// It ran in the period that a change from another core ended early
-    /// (`change`): with it known, the zero-lag time is.
+    /// (`change`, made at `at`): with it known, the zero-lag time is.
     Tighten {
+        at: u64,
         left: u64,
         budget: u64,
         period: u64,
@@ -195,6 +197,7 @@ impl Account {
         self.roll(now);
         if uncharged && until > now && !matches!(self.pending, Pending::Tighten { end, .. } if end == until) {
             self.pending = Pending::Tighten {
+                at: now,
                 left: self.left,
                 budget: self.budget,
                 period: self.period,
@@ -226,36 +229,53 @@ impl Account {
         self.left = 0;
     }
 
-    /// The next time charged ran before this account was made: its thread
-    /// ran on another core as it was bound.
-    pub fn forgive_next(&mut self) {
-        self.pending = Pending::Forgive;
+    /// Its thread ran on another core as this account was made at `now`:
+    /// what of the next charge ran before then is not this budget's.
+    pub fn forgive_before(&mut self, now: u64) {
+        self.pending = Pending::Forgive { at: now };
     }
 
-    /// Takes out of a charge of `ns` what ran before the account was last
-    /// changed, and moves the period that a change began to wait for to
-    /// where that time shows it to be.
+    /// Whether new numbers wait for their first period (`change`): none of
+    /// them has had any CPU.
+    pub fn unstarted(&mut self, now: u64) -> bool {
+        self.roll(now);
+        self.next.is_some()
+    }
+
+    /// For an account made for numbers that were still waiting when their
+    /// context was unbound, which `bound` holds back until then.
+    pub fn mark_unstarted(&mut self) {
+        self.next = Some((self.budget, self.period));
+    }
+
+    /// Takes out of a charge of `ns`, which ended at `now`, what ran before
+    /// the account was last changed, and moves the period that a change began
+    /// to wait for to where that time shows it to be. What ran since the
+    /// change is answered, and charged as any time is.
     fn settle(&mut self, now: u64, ns: u64) -> u64 {
         match self.pending {
-            Pending::Forgive if ns != 0 => {
+            Pending::Forgive { at } if ns != 0 => {
                 self.pending = Pending::None;
-                0
+                ns.min(now.saturating_sub(at))
             }
             Pending::Tighten {
+                at,
                 left,
                 budget,
                 period,
                 end,
             } => {
                 self.pending = Pending::None;
-                if self.deadline == end && budget != 0 {
-                    let left = left.saturating_sub(ns);
+                let since = ns.min(now.saturating_sub(at));
+                let before = ns - since;
+                if self.deadline == end && now < end && budget != 0 {
+                    let left = left.saturating_sub(before);
                     let ahead = u128::from(left) * u128::from(period) / u128::from(budget);
                     self.deadline = end.saturating_sub(ahead as u64).max(now);
                 }
                 // What ran past the budget it had is owed all the same.
-                self.owed = self.owed.saturating_add(ns.saturating_sub(left));
-                0
+                self.owed = self.owed.saturating_add(before.saturating_sub(left));
+                since
             }
             _ => ns,
         }

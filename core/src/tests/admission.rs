@@ -310,7 +310,7 @@ proptest! {
         let mut known = [Known::default(); CONTEXTS];
         let mut given = 0u64;
         let whole = 2 * WHOLE;
-        let rate = |k: &Known| if k.budget == 0 { 0 } else { CoreLoad::share_of(k.budget, k.period) };
+        let rate = |k: &Known| if k.budget == 0 { 0 } else { CoreLoad::rate_of(k.class(), k.budget, k.period, LIMITS) };
         for op in ops {
             // What each domain's contexts take.
             let spent = |known: &[Known; CONTEXTS], child: bool| -> u64 {

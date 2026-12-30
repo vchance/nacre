@@ -164,10 +164,10 @@ pub type Slot = u16;
 /// The slot of an object not yet given one.
 pub const UNASSIGNED: Slot = Slot::MAX;
 
-/// The kernel's own services that are capabilities, by the slot their
 /// No domain pays for a context (`Object::Context::payer`).
 pub const NO_PAYER: u8 = u8::MAX;
 
+/// The kernel's own services that are capabilities, by the slot their
 /// capabilities carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
@@ -233,6 +233,9 @@ pub enum Object<A: Arch> {
         /// of the slot it is.
         payer: u8,
         payer_generation: u32,
+        /// Its numbers were waiting for their first period (the scheduler
+        /// keeps what it knows of those before them).
+        unstarted: bool,
     },
     /// The authority to ask for devices: one, made at boot.
     DeviceControl,
@@ -350,6 +353,7 @@ impl<A: Arch> Object<A> {
             resume: 0,
             payer: NO_PAYER,
             payer_generation: 0,
+            unstarted: false,
         }
     }
 
@@ -1705,5 +1709,14 @@ impl<A: Arch> Objects<A> {
     /// As `release_id`, for `&self`.
     pub fn release_counted_id(&self, meter: Option<Meter>, id: ObjectId) -> bool {
         self.release_counted(meter, self.reclaim(id))
+    }
+}
+
+#[cfg(test)]
+mod size_probe {
+    #[test]
+    fn size_probe() {
+        use crate::fake::Fake as F;
+        println!("object {} entry {}", core::mem::size_of::<super::Object<F>>(), core::mem::size_of::<super::Entry<F>>());
     }
 }

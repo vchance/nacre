@@ -27,7 +27,6 @@ use nacre_report::Lines;
 use nacre_report::{nvme_report, Look};
 #[cfg(feature = "rt-report")]
 use nacre_report::rt_report;
-#[cfg(feature = "rt-report")]
 #[cfg(feature = "collected")]
 use user::spawn::DEEP_STACK_PAGES;
 use nacre_usb::about::About;

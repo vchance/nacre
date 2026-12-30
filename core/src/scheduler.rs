@@ -857,6 +857,9 @@ const REPLIES: usize = if cfg!(loom) {
 /// and `SPLIT` hold it shared, and change only what is an atomic, a lock or a
 /// slot of their own: see `shared`.
 pub struct Global<H: Host> {
+    /// What contexts whose numbers wait for their first period keep of those
+    /// that ran before them (`priority::Waiting`).
+    kept: [Option<(ObjectId, priority::Waiting)>; priority::KEPT],
     pub domains: [Option<DomainState<H>>; MAX_DOMAINS],
     pub objects: Objects<H>,
     /// What every capability, in a table or held by the kernel, was derived
@@ -1158,6 +1161,7 @@ macro_rules! scheduler_body {
                 table_step: TABLE_STEP,
                 unmap_step: (UNMAP_BATCH, UNMAP_PAGES),
                 drop_step: DROP_STEP,
+                kept: [None; priority::KEPT],
                 map_step: MAP_PAGES,
                 tree_fan: PageTree::<H>::FAN_LOG,
                 queued: None,
@@ -4207,7 +4211,9 @@ impl<H: Host> Locked<'_, '_, H> {
             call::CONTEXT_BIND => self.context_bind(d, a, b),
             call::CONTEXT_NOTIFY if args[3] != 0 => Err(status::INVALID),
             call::CONTEXT_NOTIFY => self.context_notify(d, a, b, c),
+            call::CONTEXT_INFO if b != 0 => Err(status::INVALID),
             call::CONTEXT_INFO => self.context_info(d, a),
+            call::DOMAIN_CEILING if args[3] != 0 => Err(status::INVALID),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b, c),
             call::DELETE => match self.delete(t, d, a) {
                 Ok(reply) => reply,

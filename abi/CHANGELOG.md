@@ -26,9 +26,14 @@ version: arguments that 4.5 accepted change meaning or are refused.
   hold, to the domain that gave it its share. This changes owner decision
   12h.3, and is proposed with this version.
 - What a context had ahead of its rate stays counted, on its core and in its
-  payer's share, until its zero-lag time, at most a period after it is
-  deleted or changed. So `CONTEXT_SET` can answer `NOT_ADMITTED` for a
-  moment where the same numbers are admitted a period later.
+  payer's share, until its zero-lag time or, gathered with others, up to two
+  of the longest periods. So `CONTEXT_SET` can answer `NOT_ADMITTED` for a
+  moment where the same numbers are admitted later. Numbers replaced before
+  their first period began have had nothing and are not counted; on one core
+  the old rate and the new count as the larger of the two, not the sum.
+- **The share counts what the core counts:** budget over period, and for a
+  reservation the kernel's longest hold (100 us unless set) with the budget,
+  so 10 us in 1 ms takes 11% of a core. Proposed with the change of 12h.3.
 - **A new budget or period may take effect at once** (was: at the next
   period): a new period starts at the context's zero-lag time, which is now
   for one that is not ahead of its rate; until then its thread waits. The
@@ -37,8 +42,9 @@ version: arguments that 4.5 accepted change meaning or are refused.
   its thread wakes, and one a change starts.
 - A share with ceiling 0 gives guaranteed CPU: its domain sets reservations.
 - **Unused argument words must be 0**, else `INVALID`: `CONTEXT_SET` words 6
-  to 8, `CREATE` word 4, `CONTEXT_BIND` word 3, `CONTEXT_NOTIFY` word 4. The
-  `user` library already passes 0.
+  to 8, `CREATE` word 4, `CONTEXT_BIND` word 3, `CONTEXT_NOTIFY` word 4,
+  `CONTEXT_INFO` word 2, `DOMAIN_CEILING` word 4. The `user` library already
+  passes 0.
 - `DOMAIN_CEILING`: a level above 16 is `INVALID`. A domain the kernel
   starts has ceiling 16 (was 256).
 - Admission (3.5) counts a reservation as one (its budget and one kernel

@@ -247,6 +247,7 @@ yet, so today the second wait is nothing and the first is what it was.
 | A step of freeing memory that is being freed (`Objects::free_step`; by the call that dropped it before it answers, a `DESTROY`, the steps of a domain's end, or an `ALLOCATE` its budget cannot pay otherwise, docs/limits.md 4.4 step 3) | global | at most 512 pages marked free, no zeroing, and the frames of the tree that listed them (at most 3, and the root with the last page); two holds of the budget's lock, a constant each, and one refund. The caller is preemptible between steps | fixed (L2 step 3). Tests: `tests/large.rs` `deleting_the_last_capability_to_a_large_object_frees_it_in_bounded_steps`, `memory_left_being_freed_by_a_stopped_thread_is_freed_by_the_next_allocate`; `tests/frames.rs` `a_large_tree_is_freed_in_steps_of_as_many_pages_as_asked` |
 | Closing an endpoint, a notification or reply object going | global | 64 wake-ups. For an endpoint, also the fault handlers and pagers that name it, from its own two rings, at most 16 a hold (`HANDLER_BATCH`): a `DESTROY` closes the endpoint in the first and comes back for the rest; a `DELETE`, a `REVOKE` or a domain's end that is deleting the last capability that receives closes the pagers, counted as the mappings of that hold, before the capability goes (a domain's end closes the endpoint and wakes who is queued there first, whatever is left of the hold). Each handler looks at the faulted threads (64), each pager at its region's faults in flight. Tests: `tests/regions.rs` `pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold`, `pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers` | small |
 | `SPLIT`, `CREATE`, `THREAD_CREATE`, `DOMAIN_CREATE` | global | a few pages zeroed; tables of 64 and less searched | small |
+| A domain's end that leaves contexts it set, held by others (ABI 5.0, `priority::return_share`) | global | every slot of every capability table looked at once, 1 024 places, and for each that names a context its object read, one of the 64 kept records looked for, and written if the ended domain paid | small; not measured |
 | `DEVICE_MEMORY`, `PORTS_CREATE`, port capabilities | global | 32 claims; on a PC the screen's hand-over fills and redraws the kernel's strip; a port bitmap and a shootdown | remains (screen) |
 | Looking for faults nothing can answer (`settle`) | global | nothing unless a thread waits for a fault handler; then one search: one sweep of the 16 tables (1 024 places) and one of the 64 thread records, at most 65 536 matches of a capability against a waiting thread (each may compare two slots: a thread whose fault is to be delivered again counts at both its handlers, which the search reads, up to two for each such thread), and at most 17 passes over 64 faulted threads of 16 masks each, which read no table (estimates, from the code; not timed). `settle` searches again for each thread it finds lost, searches for another before each fault it delivers again, and delivering one searches at most once for each of its two handlers: no bound is proved on how often one thread is lost, so none on the sweeps of a hold; with 64 threads each lost once it is up to 256 sweeps (64 that find one, 64 that find no more, 128 for delivering), 262 144 places (estimate). A fault being taken that finds no handler is tried once more after what is lost has been moved, and one that finds no pager takes back those that have only to move and tries once more; they are of those 64, so this adds up to 5 sweeps (261, 267 264 places), and nothing to a fault that is delivered at the first try. A new pager (`redeliver_pager_waits`) does the latter for each waiter it cannot take, up to 2 sweeps more for each of them (128, if all 64 wait and none can be delivered). Before the tables were read once, one search alone could read about 1.1 M places at this size (estimate) | remains, smaller |
 | Shootdown wait (pages or ports) | global | the other cores that are in a program leave it: one interrupt each. A core in the kernel is not waited for | small |
@@ -568,8 +569,10 @@ without them it is refused (`INVALID`). Level 1 to 16
 ceiling 16.
 
 **Who pays (proposed, not decided: it changes owner decision 12h.3, which
-charged the share at `CONTEXT_BIND`).** `CONTEXT_SET` takes Q/T from the
-share of the *caller's* domain, for band contexts and reservations alike,
+charged the share at `CONTEXT_BIND`).** `CONTEXT_SET` takes from the
+share of the *caller's* domain what the context's core counts for it (Q/T
+for a band context, (Q + L)/T for a reservation, so that the share bounds
+what it can take of the cores),
 and it stays taken until the context goes, bound or not. `CONTEXT_BIND`
 takes nothing. Without this a domain with a tenth of a core could set
 several contexts of a tenth, bind them in turn and run them all, and fill
@@ -579,7 +582,9 @@ the cores' admission with contexts it never bound.
   paid before is free of it (at the zero-lag time, below). The same numbers
   set by another domain change the payer too, so a domain with no share
   cannot set a context it was given; it can bind it.
-- *A context passed to another domain* stays paid by the domain that set it.
+- *A context passed to another domain* stays paid by the domain that set it:
+  a giver goes on paying for a context it passed on until its last holder
+  deletes it, or the budget that paid for the object is destroyed.
 - *The paying domain ends:* what it was given goes back to its giver, as
   before, and the contexts it set that others still hold are the giver's to
   pay, out of what came back. With no giver left, nobody's share is taken
@@ -605,8 +610,12 @@ free:
 - *Given new numbers, a new core or the other class:* the old rate is
   counted until then on the old core, beside the new, and the new period
   starts then: at once for a context that is not ahead. Until then the
-  thread waits. A core's and a domain's sum hold what is leaving in two
-  parts, one with a fixed time and one gathering behind it, so nothing is
+  thread waits. On the same core the core and the share count the larger of
+  the old and the new, term by term, since the context never has both: a
+  running context can always lower its rate. Numbers that are replaced
+  before their first period began have had nothing: they go at once, and
+  only what ran stays, once, however often a context is changed. A core's and
+  a domain's sum hold what is leaving in two parts, one with a fixed time and one gathering behind it, so nothing is
   counted longer than two periods of the longest, and the bound does not
   grow with the number of changes.
 - *Unbound from a running thread:* the time its core has not charged is not
@@ -615,10 +624,15 @@ free:
   charges it, which it does at once, being told to look again; then the
   zero-lag time is exact. The counted old rate keeps the period's end.
 
-The counting errs towards refusing: a change on one core needs room for the
-old and the new together while the context is ahead, so raising the budget
-of a running context can be refused `NOT_ADMITTED` where it would be
-admitted a period later.
+The counting errs towards refusing: a change can be refused `NOT_ADMITTED`
+only because an old rate still counts (a move needs both rates, each on its
+core, and a payer that changes pays beside the old one), and be admitted
+later.
+
+To take the old numbers out of the larger-of count again, the kernel keeps
+what ran for at most 64 waiting contexts at once (`priority::KEPT`). One
+that gets no place keeps the old rate counted whole beside the new, which
+refuses more, never less.
 
 **Order on a core.** The band by level, then reservations by deadline
 (earliest first), then best effort; first in first out among equals,

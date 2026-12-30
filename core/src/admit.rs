@@ -168,9 +168,26 @@ impl CoreLoad {
         self.subtract(&Self::of(class, budget, period, limits));
     }
 
+    /// What counting a context that ran as `ran` needs beside one that now
+    /// is `new`, on the same core: it never has both, so the larger of each
+    /// term. A period's place is kept unless `new` is in it.
+    pub fn excess(ran: &CoreLoad, new: &CoreLoad) -> CoreLoad {
+        let mut excess = CoreLoad {
+            rate: ran.rate.saturating_sub(new.rate),
+            band: ran.band.saturating_sub(new.band),
+            reservations: [0; BUCKETS],
+            bands: [0; BUCKETS],
+        };
+        for k in 0..BUCKETS {
+            excess.reservations[k] = ran.reservations[k].saturating_sub(new.reservations[k]);
+            excess.bands[k] = ran.bands[k].saturating_sub(new.bands[k]);
+        }
+        excess
+    }
+
     /// The sum that holds one context and nothing else, tested against
     /// nothing.
-    fn of(class: Class, budget: u64, period: u64, limits: Limits) -> CoreLoad {
+    pub fn of(class: Class, budget: u64, period: u64, limits: Limits) -> CoreLoad {
         let mut one = CoreLoad::EMPTY;
         one.rate = Self::rate_of(class, budget, period, limits);
         match class {
@@ -184,14 +201,20 @@ impl CoreLoad {
     }
 }
 
-/// What can be counted as leaving: added to another of its kind.
+/// What can be counted as leaving: added to another of its kind, and taken
+/// out of a sum that holds it.
 pub trait Amount: Copy + Default + PartialEq {
     fn add(&mut self, other: &Self);
+    fn take(&mut self, other: &Self);
 }
 
 impl Amount for u64 {
     fn add(&mut self, other: &u64) {
         *self += other;
+    }
+
+    fn take(&mut self, other: &u64) {
+        *self -= other;
     }
 }
 
@@ -204,6 +227,19 @@ impl Amount for CoreLoad {
             self.bands[k] += other.bands[k];
         }
     }
+
+    fn take(&mut self, other: &CoreLoad) {
+        self.subtract(other);
+    }
+}
+
+/// One of the two sums of what is leaving: what it holds, until when, and the
+/// name (`Leaving::push`) by which what was put in can be taken back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Part<T> {
+    amount: T,
+    until: u64,
+    tag: u32,
 }
 
 /// What a context that ran ahead of its rate has left behind: still counted
@@ -217,21 +253,62 @@ impl Amount for CoreLoad {
 /// and no longer than twice the longest time any was given ahead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Leaving<T> {
-    going: (T, u64),
-    coming: (T, u64),
+    going: Part<T>,
+    coming: Part<T>,
+    /// The last tag given out; 0 names nothing.
+    last: u32,
 }
 
 impl<T: Amount> Leaving<T> {
-    /// Counts `amount` as leaving at `until`.
-    pub fn push(&mut self, until: u64, amount: T) {
+    /// Counts `amount` as leaving at `until`, and answers the tag of the sum
+    /// it is in; 0 for nothing.
+    pub fn push(&mut self, until: u64, amount: T) -> u32 {
         if amount == T::default() {
-            return;
+            return 0;
         }
-        if self.going.0 == T::default() {
-            self.going = (amount, until);
+        let empty = self.going.amount == T::default();
+        let part = if empty { &mut self.going } else { &mut self.coming };
+        if part.amount == T::default() {
+            self.last = self.last.checked_add(1).unwrap_or(1);
+            *part = Part {
+                amount,
+                until,
+                tag: self.last,
+            };
         } else {
-            self.coming.0.add(&amount);
-            self.coming.1 = self.coming.1.max(until);
+            part.amount.add(&amount);
+            part.until = part.until.max(until);
+        }
+        part.tag
+    }
+
+    /// Takes `amount`, which `push` answered `tag` for, out of what is
+    /// leaving; false if it has left already.
+    pub fn retract(&mut self, tag: u32, amount: T) -> bool {
+        if tag == 0 {
+            return false;
+        }
+        let part = if self.going.tag == tag {
+            &mut self.going
+        } else if self.coming.tag == tag {
+            &mut self.coming
+        } else {
+            return false;
+        };
+        if part.amount == T::default() {
+            return false;
+        }
+        part.amount.take(&amount);
+        if part.amount == T::default() {
+            *part = Part::default();
+        }
+        self.close_up();
+        true
+    }
+
+    fn close_up(&mut self) {
+        if self.going.amount == T::default() {
+            self.going = core::mem::take(&mut self.coming);
         }
     }
 
@@ -239,10 +316,10 @@ impl<T: Amount> Leaving<T> {
     pub fn drain(&mut self, now: u64) -> T {
         let mut gone = T::default();
         for _ in 0..2 {
-            if self.going.0 != T::default() && now >= self.going.1 {
-                gone.add(&self.going.0);
-                self.going = self.coming;
-                self.coming = (T::default(), 0);
+            if self.going.amount != T::default() && now >= self.going.until {
+                gone.add(&self.going.amount);
+                self.going = Part::default();
+                self.close_up();
             }
         }
         gone
@@ -250,15 +327,15 @@ impl<T: Amount> Leaving<T> {
 
     /// All that is still counted.
     pub fn total(&self) -> T {
-        let mut total = self.going.0;
-        total.add(&self.coming.0);
+        let mut total = self.going.amount;
+        total.add(&self.coming.amount);
         total
     }
 
     /// Takes what another counts into this one, each at its own time.
     pub fn take_over(&mut self, other: &Leaving<T>) {
-        self.push(other.going.1, other.going.0);
-        self.push(other.coming.1, other.coming.0);
+        self.push(other.going.until, other.going.amount);
+        self.push(other.coming.until, other.coming.amount);
     }
 }
 
@@ -274,8 +351,17 @@ impl Ledger {
     pub const EMPTY: Ledger = Ledger {
         load: CoreLoad::EMPTY,
         leaving: Leaving {
-            going: (CoreLoad::EMPTY, 0),
-            coming: (CoreLoad::EMPTY, 0),
+            going: Part {
+                amount: CoreLoad::EMPTY,
+                until: 0,
+                tag: 0,
+            },
+            coming: Part {
+                amount: CoreLoad::EMPTY,
+                until: 0,
+                tag: 0,
+            },
+            last: 0,
         },
     };
 
@@ -292,14 +378,29 @@ impl Ledger {
         self.load.admit(class, budget, period, limits)
     }
 
-    /// Takes out, at `until`, a context that `admit` counted: at once if that
-    /// is not after `now`, and counted as leaving till then if it is.
-    pub fn remove(&mut self, now: u64, until: u64, class: Class, budget: u64, period: u64, limits: Limits) {
+    /// Takes out at once a context that `admit` counted.
+    pub fn remove(&mut self, now: u64, class: Class, budget: u64, period: u64, limits: Limits) {
+        self.load(now);
+        self.load.remove(class, budget, period, limits);
+    }
+
+    /// Counts `amount` till `until`, tested against nothing: it is no more
+    /// than what was just taken out. Answers its tag (`Leaving::push`).
+    pub fn linger(&mut self, now: u64, until: u64, amount: CoreLoad) -> u32 {
         self.load(now);
         if until <= now {
-            self.load.remove(class, budget, period, limits);
-        } else {
-            self.leaving.push(until, CoreLoad::of(class, budget, period, limits));
+            return 0;
+        }
+        self.load.add(&amount);
+        self.leaving.push(until, amount)
+    }
+
+    /// Takes out at once what `linger` answered `tag` for, if it has not
+    /// left already.
+    pub fn retract(&mut self, now: u64, tag: u32, amount: CoreLoad) {
+        self.load(now);
+        if self.leaving.retract(tag, amount) {
+            self.load.subtract(&amount);
         }
     }
 }

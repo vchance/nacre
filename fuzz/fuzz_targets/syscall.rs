@@ -497,6 +497,9 @@ impl Driver {
                 args[2] %= 9;
             }
             call::CONTEXT_INFO => {
+                if seed % 16 != 0 {
+                    args[1] = 0;
+                }
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
             }
             call::CONTEXT_BIND => {
@@ -512,6 +515,9 @@ impl Driver {
                 };
             }
             call::DOMAIN_CEILING => {
+                if seed % 16 != 0 {
+                    args[3] = 0;
+                }
                 args[0] = child.unwrap_or(args[0]);
                 args[1] %= abi::sched::LEVELS + 2;
                 // A share: none, some, or more than there is.

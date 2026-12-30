@@ -84,7 +84,7 @@ fn a_share_is_charged_when_a_context_is_set() {
     let q = (0..crate::scheduler::MAX_THREADS)
         .find(|&t| rig.alive(t) && t != p)
         .expect("the child's thread");
-    rig.ok(p, call::DOMAIN_CEILING, [child, 0, 100_000, 0]);
+    rig.ok(p, call::DOMAIN_CEILING, [child, 0, 110_000, 0]);
     let mut admitted = 0;
     for _ in 0..8 {
         let sc = rig.ok(q, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
@@ -156,8 +156,166 @@ fn what_was_given_away_cannot_be_set() {
     let (mut rig, p, _) = one();
     let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
     let whole = 4 * abi::sched::SHARE_WHOLE;
-    rig.ok(p, call::DOMAIN_CEILING, [child, 0, whole - 100_000, 0]);
+    rig.ok(p, call::DOMAIN_CEILING, [child, 0, whole - 110_000, 0]);
     let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
     assert_eq!(set(&mut rig, p, sc, 0, 2 * MS, 10 * MS), failed(status::NOT_ADMITTED));
     assert_eq!(set(&mut rig, p, sc, 0, MS, 10 * MS), OK);
+}
+
+/// A child of `p` given `share`, with its thread, and the budget to make
+/// things with.
+fn child(rig: &mut Rig, p: usize, share: u64) -> (u64, usize) {
+    let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+    let cap = rig.ok(p, call::THREAD_CREATE, [B, child, 0, 0])[1];
+    rig.ok(p, call::DOMAIN_GIVE, [child, B, B, rights::SPEND.into()]);
+    rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+    let object = rig.object_in(p, cap).expect("a capability");
+    let q = match rig.scheduler.global().objects.get(object) {
+        Some(&Object::Thread { slot, .. }) => slot,
+        _ => panic!("not a thread"),
+    };
+    rig.ok(p, call::DOMAIN_CEILING, [child, 0, share, 0]);
+    (child, q)
+}
+
+/// Numbers that never had their first period have had no CPU: changing a
+/// context that ran ahead again and again leaves only what ran, once, on the
+/// core and in the share.
+#[test]
+fn changes_that_never_started_leave_nothing_behind() {
+    for bound in [true, false] {
+        let (mut rig, p, _) = one();
+        let (_, q) = child(&mut rig, p, 21_000);
+        let (cap, t) = thread(&mut rig, q);
+        let sc = rig.ok(q, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+        assert_eq!(set(&mut rig, q, sc, 0, 20 * MS, 1000 * MS), OK);
+        rig.ok(q, call::CONTEXT_BIND, [sc, cap, 0, 0]);
+        rig.ok(q, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+        let id = rig.scheduler.id(t);
+        assert!(rig.world.take_run(id).is_some(), "queued");
+        assert!(rig.scheduler.admit(id, 1).is_some());
+        rig.world.advance(20 * MS);
+        charge(&mut rig, id, 20 * MS);
+        if !bound {
+            rig.ok(q, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
+        }
+        for n in 0..60 {
+            rig.world.advance(1);
+            assert_eq!(set(&mut rig, q, sc, 0, (19 + n % 2) * MS, 1000 * MS), OK, "change {n}");
+        }
+        let own = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+        assert_eq!(set(&mut rig, p, own, 0, 5 * MS, 100 * MS), OK, "bound: {bound}");
+    }
+}
+
+/// A running context lowers its own rate: its core never has both.
+#[test]
+fn a_busy_context_can_lower_its_rate() {
+    let (mut rig, p, _) = one();
+    let (cap, t) = thread(&mut rig, p);
+    let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, p, sc, 0, 60 * MS, 100 * MS), OK);
+    rig.ok(p, call::CONTEXT_BIND, [sc, cap, 0, 0]);
+    rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+    let id = rig.scheduler.id(t);
+    assert!(rig.world.take_run(id).is_some(), "queued");
+    assert!(rig.scheduler.admit(id, 1).is_some());
+    rig.world.advance(20 * MS);
+    charge(&mut rig, id, 20 * MS);
+    assert_eq!(set(&mut rig, p, sc, 0, 50 * MS, 100 * MS), OK);
+    // The old rate is still the core's: 0.6, not 0.5.
+    let other = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, p, other, 0, 40 * MS, 100 * MS), failed(status::NOT_ADMITTED));
+    assert_eq!(set(&mut rig, p, other, 0, 30 * MS, 100 * MS), OK);
+}
+
+/// A share is spent as the core counts: a reservation's kernel hold with its
+/// budget.
+#[test]
+fn a_share_pays_for_the_kernel_hold_of_a_reservation() {
+    let (mut rig, p, _) = one();
+    let (domain, q) = child(&mut rig, p, 100_000);
+    rig.ok(p, call::DOMAIN_CEILING, [domain, 1, 100_000, 0]);
+    let sc = rig.ok(q, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, q, sc, 0, 10_000, MS), failed(status::NOT_ADMITTED));
+    assert_eq!(set(&mut rig, q, sc, 1, 10_000, MS), OK);
+}
+
+/// A thread bound from another core after its core charged it, and before it
+/// let it go, has only what it ran before the bind for nothing.
+#[test]
+fn a_bind_forgives_only_what_ran_before_it() {
+    let (mut rig, p, _) = one();
+    let (cap, t) = thread(&mut rig, p);
+    rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+    let id = rig.scheduler.id(t);
+    assert!(rig.world.take_run(id).is_some(), "queued");
+    assert!(rig.scheduler.admit(id, 1).is_some());
+    let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, p, sc, 0, 4 * MS, 10 * MS), OK);
+    rig.ok(p, call::CONTEXT_BIND, [sc, cap, 0, 0]);
+    rig.world.advance(3 * MS);
+    charge(&mut rig, id, 5 * MS);
+    assert_eq!(rig.scheduler.account_of(t).left(), MS);
+}
+
+/// What a core charges after a change it was not yet told of is charged.
+#[test]
+fn a_change_takes_as_the_old_budget_only_what_ran_before_it() {
+    let (mut rig, p, _) = one();
+    let (_, t, id, sc) = running(&mut rig, p);
+    rig.world.advance(MS);
+    charge(&mut rig, id, MS);
+    assert_eq!(set(&mut rig, p, sc, 0, 2 * MS, 10 * MS), OK);
+    rig.world.advance(2 * MS);
+    charge(&mut rig, id, 2 * MS);
+    // Its new period began, and paid for what ran past the old budget.
+    assert_eq!(rig.scheduler.account_of(t).left(), 0);
+}
+
+/// A domain that ends while another, ending in several holds, has its
+/// capability to a context marked: the context is still found, and paid by
+/// the giver, who has it back when it goes. And in the other order.
+#[test]
+fn a_context_being_deleted_still_changes_payer() {
+    for first in [true, false] {
+        let (mut rig, p, _) = one();
+        let d = rig.domain(p);
+        let (c, q) = child(&mut rig, p, 500_000);
+        let (other, _) = child(&mut rig, p, 0);
+        let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+        rig.ok(p, call::DOMAIN_GIVE, [c, sc, 9, rights::CONTROL.into()]);
+        rig.ok(p, call::DOMAIN_GIVE, [other, sc, 40, rights::CONTROL.into()]);
+        rig.ok(p, call::DELETE, [sc, 0, 0, 0]);
+        assert_eq!(set(&mut rig, q, 9, 0, 2 * MS, 10 * MS), OK);
+        if first {
+            rig.scheduler.global().drop_step = (1, 128);
+            rig.ok(p, call::DOMAIN_END, [other, 0, 0, 0]);
+            rig.scheduler.global().drop_step = crate::scheduler::DROP_STEP;
+            rig.call(q, call::EXIT, [0, 0, 0, 0]);
+        }
+        while let Some(u) = rig.undertaker() {
+            rig.finish_work(u);
+        }
+        if !first {
+            rig.ok(p, call::DOMAIN_END, [other, 0, 0, 0]);
+            rig.call(q, call::EXIT, [0, 0, 0, 0]);
+        }
+        while let Some(u) = rig.undertaker() {
+            rig.finish_work(u);
+        }
+        let global = rig.scheduler.global();
+        let domain = global.domains[d].as_ref().expect("p's");
+        assert_eq!((domain.share_bound, domain.share_given), (0, 0), "first: {first}");
+    }
+}
+
+/// `CONTEXT_INFO` and `DOMAIN_CEILING` too.
+#[test]
+fn the_words_of_context_info_and_domain_ceiling_must_be_zero() {
+    let (mut rig, p, _) = one();
+    let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(rig.call(p, call::CONTEXT_INFO, [sc, 1, 0, 0]), failed(status::INVALID));
+    let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+    assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 0, 0, 1]), failed(status::INVALID));
 }

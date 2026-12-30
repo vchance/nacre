@@ -440,11 +440,10 @@ fn a_moved_context_waits_for_its_zero_lag_time() {
         sim.step(0);
     }
     let (p, context, t) = (sim.p, sim.tasks[0].context, sim.tasks[0].t);
-    sim.rig.ok(p, call::CONTEXT_INFO, [context, 0, 0, 0]);
+    let used = sim.account(0).1;
     assert_eq!(sim.rig.call8(p, call::CONTEXT_SET, [context, 0, 0, 4 * MS, 10 * MS, 0, 0, 0]), OK);
     // Its old core charges what had not been, and then it is known.
     sim.step(0);
-    let used = sim.account(0).1;
     let account = sim.rig.scheduler.account_of(t);
     assert_eq!((account.left(), account.deadline()), (0, start + used * 10 / 4));
 }
@@ -558,7 +557,7 @@ fn a_reservation_needs_a_share_and_no_level() {
     let sc = rig.ok(q, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
     assert_eq!(set(&mut rig, q, sc, 0, MS, 10 * MS), failed(status::NOT_ADMITTED));
     assert_eq!(rig.scheduler.load_of(1), crate::admit::CoreLoad::EMPTY);
-    rig.ok(p, call::DOMAIN_CEILING, [child, 0, 100_000, 0]);
+    rig.ok(p, call::DOMAIN_CEILING, [child, 0, 110_000, 0]);
     assert_eq!(set(&mut rig, q, sc, 1, MS, 10 * MS), failed(status::NOT_PERMITTED), "no level");
     assert_eq!(set(&mut rig, q, sc, 0, 2 * MS, 10 * MS), failed(status::NOT_ADMITTED), "past it");
     assert_eq!(set(&mut rig, q, sc, 0, MS, 10 * MS), OK);
@@ -636,6 +635,54 @@ fn replacing_a_context_that_ran_ahead_takes_nothing_from_a_neighbour() {
         }
     }
     assert_eq!(sim.account(1).0, 0, "the neighbour missed periods");
+}
+
+/// A rate of a quarter to 55% of a core, in a period of 3 to 14 ms.
+fn large() -> impl Strategy<Value = (u64, u64)> {
+    (3..15u64, 25..56u64).prop_map(|(period, part)| (period * MS * part / 100 / TICK * TICK, period * MS))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 128 }))]
+
+    /// A context replaced or given new numbers again and again, each time it
+    /// has all but used its budget, takes no more than it is admitted for: a
+    /// neighbour that never sleeps misses no period. This fails if an old
+    /// rate is let go before its zero-lag time.
+    #[test]
+    fn a_neighbour_of_a_context_that_is_changed_misses_nothing(
+        first in large(),
+        neighbour in large(),
+        then in prop::collection::vec((large(), any::<bool>()), 1..4),
+    ) {
+        let x = spinner(0, first.0, first.1, 0);
+        let mut sim = Sim::new(&[x, spinner(0, neighbour.0, neighbour.1, 0)]);
+        prop_assume!(sim.tasks.len() == 2);
+        let back = (first, true);
+        let mut next = then.iter().chain([&back]).copied().cycle();
+        let mut wanted = next.next().expect("one");
+        let ticks: u64 = if cfg!(miri) { 100 } else { 150 * MS / TICK };
+        for _ in 0..ticks {
+            sim.step(0);
+            if sim.current != Some(0) {
+                continue;
+            }
+            if sim.tasks[0].context == NO_SLOT || sim.left(0) <= 2 * TICK {
+                let ((budget, period), replace) = wanted;
+                let done = if replace || sim.tasks[0].context == NO_SLOT {
+                    sim.replace_context(0, budget, period)
+                } else {
+                    let context = sim.tasks[0].context;
+                    set(&mut sim.rig, sim.p, context, 0, budget, period) == OK
+                };
+                // Refused, it is asked again at the next chance, or given up.
+                if done || sim.tasks[0].context != NO_SLOT {
+                    wanted = next.next().expect("one");
+                }
+            }
+        }
+        prop_assert_eq!(sim.account(1).0, 0, "{:?} {:?} {:?}", first, neighbour, then);
+    }
 }
 
 /// A change to a lower rate does not let another be admitted beside the old

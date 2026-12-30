@@ -22,7 +22,7 @@ const SAMPLES: usize = 50;
 /// and the lower one's, a reservation.
 const CONTEXT_NS: u64 = 100_000_000;
 const HIGH_NS: u64 = 10_000_000;
-const LOW_NS: u64 = 40_000_000;
+const LOW_NS: u64 = 39_000_000;
 /// How long the higher thread sleeps, and how much longer each time, so that
 /// it wakes at different points of the lower one's work.
 const PERIOD_NS: u64 = 2_000_000;

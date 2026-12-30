@@ -174,7 +174,9 @@ fn main(argument: usize) {
 
 /// What a context set to `time` takes of its setter's share.
 const fn share_of(time: Time) -> u64 {
-    (time.budget * abi::sched::SHARE_WHOLE).div_ceil(time.period)
+    // A reservation pays the kernel's longest hold too (100 us unless set).
+    let hold = if time.level == abi::sched::RESERVATION { 100_000 } else { 0 };
+    ((time.budget + hold) * abi::sched::SHARE_WHOLE).div_ceil(time.period)
 }
 
 /// A context set to `time`, paid for by `budget`.

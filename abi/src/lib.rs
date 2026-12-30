@@ -107,6 +107,7 @@ pub mod call {
     pub const SPLIT: u64 = 9;
     /// (budget, kind: one of `super::kind`, destination): a new object of that
     /// kind, in slot `destination`.
+    /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const CREATE: u64 = 10;
     /// (slot): drops that capability, and what its holder mapped through it.
     /// From version 3.0 the mappings are removed a bounded number at a time:
@@ -339,12 +340,17 @@ pub mod call {
     /// `BUDGET_MIN_NS` or above the period.
     ///
     /// Since 3.5 a context is admitted to its core (`docs/realtime.md` 7b)
-    /// by this call, and since 5.0 paid for by it: budget over period is
-    /// taken from the CPU share of the caller's domain, whoever set the
-    /// context before getting its own back, until the context goes.
+    /// by this call, and since 5.0 paid for by it: what its core counts,
+    /// budget over period and for a reservation the kernel's longest hold
+    /// with the budget, is taken from the CPU share of the caller's domain,
+    /// whoever set the context before getting its own back, until the
+    /// context goes.
     /// `NOT_ADMITTED` if the core cannot promise it beside what it has
-    /// promised, or the caller's share does not cover it; what a context had
-    /// ahead of its rate stays counted until its zero-lag time. Refused,
+    /// promised, or the caller's share does not cover it. What a context had
+    /// ahead of its rate stays counted until its zero-lag time (up to two of
+    /// the longest periods), so a change can be refused only because the old
+    /// rate still counts, and be admitted later. Numbers replaced before
+    /// their first period began have had nothing and are not counted. Refused,
     /// the context is as it was.
     pub const CONTEXT_SET: u64 = 36;
     /// (context, thread): binds the scheduling context to the thread, which
@@ -375,6 +381,7 @@ pub mod call {
     /// `NOT_ADMITTED` for more than the caller has left, or less than the
     /// domain has spent; `NOT_PERMITTED` to change a share another domain
     /// gave (pass it as it is to change only the priority).
+    /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const DOMAIN_CEILING: u64 = 38;
 
     // Version 2.2: entropy and wall-clock time (`docs/entropy-and-time.md`).
@@ -425,6 +432,7 @@ pub mod call {
     /// `rights::CONTROL` on the context and `rights::SIGNAL` on the
     /// notification; a badge on the notification capability limits the bits
     /// (`NOT_PERMITTED`). `INVALID` for no bits.
+    /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const CONTEXT_NOTIFY: u64 = 43;
     /// (context) -> (overruns, misses, used, periods, budget, period, left):
     /// what the context's account says. `overruns` counts the times its
@@ -434,6 +442,7 @@ pub mod call {
     /// periods have begun; then its budget and period as set, and what is
     /// left of the budget in this period. Any capability to the context
     /// reads it.
+    /// The second word is 0 (since 5.0), else `INVALID`.
     pub const CONTEXT_INFO: u64 = 44;
 
     // PCI functions and DMA (`docs/iommu.md` sections 11 and 12, and
@@ -1266,7 +1275,7 @@ pub mod status {
     pub const NOT_READY: u64 = 11;
     /// The CPU time asked for cannot be promised: the core has promised too
     /// much already, or the domain's share does not cover it (version 3.5,
-    /// `call::CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`).
+    /// `call::CONTEXT_SET`, `DOMAIN_CEILING`).
     pub const NOT_ADMITTED: u64 = 12;
 }
 

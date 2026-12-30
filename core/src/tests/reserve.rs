@@ -508,11 +508,12 @@ fn new_numbers_start_at_the_zero_lag_time() {
 fn time_run_before_the_budget_was_taken_as_used_is_owed_by_nobody() {
     let mut account = Account::bound(0, 40, 100, 0);
     account.change(30, 100, 40, 100, true);
+    // What ran since the change, 1 ns, is owed all the same.
     account.charge(31, 31);
-    assert_eq!((account.owed(), account.totals().used), (0, 31));
+    assert_eq!((account.owed(), account.totals().used), (1, 31));
     // Only that one charge.
     account.charge(33, 2);
-    assert_eq!(account.owed(), 2);
+    assert_eq!(account.owed(), 3);
 }
 
 #[test]

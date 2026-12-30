@@ -24,7 +24,7 @@ use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spaw
 use user::{
     context_bind, context_set_reservation, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
-    create_reply, delete, derive, destroy, domain_ceiling, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
+    create_reply, delete, derive, destroy, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
     interrupt_create, map_into, println, receive, reply, resume, revoke, signal, split,
 };
