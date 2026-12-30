@@ -142,3 +142,38 @@ fn two_of_the_same_are_told_apart_by_their_marks() {
     assert_eq!(find(&volumes, "a-4b4e+2"), Found::One(1));
     assert_eq!(find(&volumes, "A-4B4E+3"), Found::Unknown);
 }
+
+#[test]
+fn no_identity_means_a_number_whatever_the_identities_are() {
+    // Different sizes: different identities, and both print zeros.
+    let other = Identity::Fat { serial: 0, sector: 4096, sectors: 7, guid: None };
+    assert_ne!(other, fat(0, None));
+    let volumes = [called("x", fat(0, None)), called("x", other)];
+    assert_eq!(said(&volumes), ["X-0000+1", "X-0000+2"]);
+    assert_eq!(find(&volumes, "X-0000"), Found::Two(0));
+    assert_eq!(find(&volumes, "X-00000000"), Found::Two(0));
+    assert_eq!(find(&volumes, "x-0000+2"), Found::One(1));
+}
+
+#[test]
+fn the_same_eight_digits_of_two_identities_get_numbers() {
+    // Found by search: these two serials' hashes begin with the same 32 bits.
+    let (one, two) = (fat(10727, None), fat(38747, None));
+    assert_eq!(one.digest()[..4], two.digest()[..4]);
+    let volumes = [called("a", one), called("a", two)];
+    let [first, second] = <[String; 2]>::try_from(said(&volumes)).unwrap();
+    assert!(first.ends_with("+1") && second.ends_with("+2") && first.len() == "A-0000+1".len(), "{first} {second}");
+    let stem = first.strip_suffix("+1").unwrap();
+    assert_eq!(find(&volumes, stem), Found::Two(0));
+    assert_eq!(find(&volumes, &first), Found::One(0));
+    assert_eq!(find(&volumes, &second), Found::One(1));
+    // With a third of the same four digits only, eight and a number.
+    let volumes = [volumes[0], volumes[1], called("a", fat(65938, None))];
+    let all = said(&volumes);
+    assert!(all[0].ends_with("+1") && all[1].ends_with("+2"), "{all:?}");
+    assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+    assert_eq!(find(&volumes, stem), Found::Clash(0, 2));
+    for (at, name) in all.iter().enumerate() {
+        assert_eq!(find(&volumes, name), Found::One(at), "{name}");
+    }
+}
