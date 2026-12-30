@@ -8490,7 +8490,7 @@ def run_full_copy(machine, name, log, timeout):
                 answered("copy VOLUME-0000:a b", ["there is no volume VOLUME-0000"])
                 plug("main")
                 # Typed while a fetch runs: the copy waits for its turn.
-                serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy SMALL.TXT after-fetch\r")
+                serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy VOLUME-0000:SMALL.TXT after-fetch\r")
                 until(r"net: session \d+ closed$")
                 idle(output, wait, serial)
                 wanted.update({"fetched.bin": fetched, "after-fetch": COPY_SMALL})
