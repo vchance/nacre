@@ -5,7 +5,7 @@
 use alloc::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc as resize};
 use core::ptr::null_mut;
 
-use crate::{error, errno};
+use crate::{error, __errno_location};
 
 const HEADER: usize = 16;
 
@@ -15,7 +15,7 @@ fn layout(bytes: usize) -> Option<Layout> {
 
 fn none() -> *mut u8 {
     // SAFETY: C's `errno`, and one thread.
-    unsafe { errno = error::ENOMEM };
+    unsafe { *__errno_location() = error::ENOMEM };
     null_mut()
 }
 

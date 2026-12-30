@@ -50,7 +50,7 @@ HOST_MORE = {
 UNSAFE = "-- -A clippy::all -D clippy::undocumented_unsafe_blocks"
 HOST_CRATES = """nacre-core nacre-ring abi loader console fdt font pci iommu nacre-fs nacre-files nacre-virtio
     nacre-igb nacre-blk nacre-nvme nacre-gpt nacre-store nacre-fat nacre-net nacre-usb nacre-xhci
-    nacre-usbstor nacre-usbnic nacre-report nacre-stick nacre-klog nacre-sha256 nacre-start nacre-posix""".split()
+    nacre-usbstor nacre-usbnic nacre-report nacre-stick nacre-klog nacre-sha256 nacre-start nacre-posix nacre-linker""".split()
 KERNEL_X86 = """block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp
     net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report nvme-save usb
     usb-restart-test usb-report usb,usb-write usb-save rt-report usb-write-test usb-report-test full full-crash full-tls-test

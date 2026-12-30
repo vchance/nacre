@@ -1,0 +1,728 @@
+//! Joins shared libraries to a program before it starts
+//! (`docs/design-shared-libraries.md`, stage 1). The starter reads the files,
+//! this says what to map where and what to write first, and the starter does
+//! it.
+//!
+//! - [`exports`]: the names a program lends.
+//! - [`Library::parse`]: a shared library, checked.
+//! - [`Library::link`]: at an address, its segments, the words to write into
+//!   them, the names it has for `dlsym` and the functions to run at its start.
+//!
+//! A reference from a library is looked for in the library itself and then in
+//! the program, nowhere else: a library cannot replace a function of the
+//! program's or of another library's. Stage 1 takes no `DT_NEEDED`.
+//!
+//! No `unsafe`, no system calls. **Every byte of both files is hostile**:
+//! nothing here panics on any, and what each table may cost is bounded by the
+//! length of the file it is in.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::fmt;
+
+use loader::{Access, ElfError, Limits, PAGE, PROGRAM_HEADER, Segment, headers, segment};
+
+/// The most bytes from a library's first page to the end of its last.
+pub const SPAN_MOST: u64 = 1 << 30;
+/// The most segments of a library.
+pub const SEGMENTS_MOST: usize = 16;
+/// The longest name of a symbol or a library.
+pub const NAME_MOST: usize = 1024;
+/// The bytes every C library of Nacre's holds: a library that has one of its
+/// own would have a second heap and a second `errno` (design, section 6).
+pub const LIBC_MARK: &[u8] = b"NACRE-LIBC-ONCE";
+
+const DYN: u16 = 3;
+const LOAD: u32 = 1;
+const DYNAMIC: u32 = 2;
+const INTERP: u32 = 3;
+const TLS: u32 = 7;
+const GNU_RELRO: u32 = 0x6474_e552;
+const SYMBOL: usize = 24;
+const RELA: usize = 24;
+const WORD: u64 = 8;
+
+mod tag {
+    pub const NULL: u64 = 0;
+    pub const NEEDED: u64 = 1;
+    pub const PLTRELSZ: u64 = 2;
+    pub const HASH: u64 = 4;
+    pub const STRTAB: u64 = 5;
+    pub const SYMTAB: u64 = 6;
+    pub const RELA: u64 = 7;
+    pub const RELASZ: u64 = 8;
+    pub const RELAENT: u64 = 9;
+    pub const STRSZ: u64 = 10;
+    pub const SYMENT: u64 = 11;
+    pub const INIT: u64 = 12;
+    pub const FINI: u64 = 13;
+    pub const SONAME: u64 = 14;
+    pub const REL: u64 = 17;
+    pub const RELSZ: u64 = 18;
+    pub const PLTREL: u64 = 20;
+    pub const TEXTREL: u64 = 22;
+    pub const JMPREL: u64 = 23;
+    pub const INIT_ARRAY: u64 = 25;
+    pub const FINI_ARRAY: u64 = 26;
+    pub const INIT_ARRAYSZ: u64 = 27;
+    pub const FINI_ARRAYSZ: u64 = 28;
+    pub const FLAGS: u64 = 30;
+    pub const PREINIT_ARRAY: u64 = 32;
+    pub const RELRSZ: u64 = 35;
+    pub const RELR: u64 = 36;
+    pub const ANDROID_REL: u64 = 0x6000_000f;
+    pub const ANDROID_RELA: u64 = 0x6000_0011;
+    pub const ANDROID_RELR: u64 = 0x6fff_e000;
+    pub const VERDEF: u64 = 0x6fff_fffc;
+    pub const VERNEED: u64 = 0x6fff_fffe;
+    pub const DF_TEXTREL: u64 = 4;
+}
+
+/// What a relocation of either machine asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    None,
+    /// The base and the addend.
+    Relative,
+    /// The symbol and the addend.
+    Absolute,
+    /// The symbol's address, in a table of them.
+    Slot,
+    Copy,
+    ThreadLocal,
+    Other,
+}
+
+fn kind(machine: u16, number: u32) -> Kind {
+    match (machine, number) {
+        (_, 0) => Kind::None,
+        (loader::machine::X86_64, 8) | (loader::machine::AARCH64, 1027) => Kind::Relative,
+        (loader::machine::X86_64, 1) | (loader::machine::AARCH64, 257) => Kind::Absolute,
+        (loader::machine::X86_64, 6 | 7) | (loader::machine::AARCH64, 1025 | 1026) => Kind::Slot,
+        (loader::machine::X86_64, 5) | (loader::machine::AARCH64, 1024) => Kind::Copy,
+        (loader::machine::X86_64, 16..=23 | 34..=36) | (loader::machine::AARCH64, 1028..=1031) => Kind::ThreadLocal,
+        _ => Kind::Other,
+    }
+}
+
+/// Whether a relocation of this number is of a call's address.
+fn jumps(machine: u16, number: u32) -> bool {
+    matches!((machine, number), (loader::machine::X86_64, 7) | (loader::machine::AARCH64, 1026))
+}
+
+/// Why a library is not joined to a program. [`Refusal::say`] has the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal<'a> {
+    /// The loader's checks of a header or a segment.
+    Image(ElfError),
+    /// Not `ET_DYN`, or without a dynamic section.
+    NotALibrary,
+    /// A table that points outside the file, or does not agree with itself.
+    Damaged(&'static str),
+    /// Relocations of code.
+    TextRelocations,
+    ThreadLocal,
+    /// `DT_NEEDED`: the name.
+    Needs(&'a [u8]),
+    Versions,
+    /// A reference to what neither the library nor the program has: the name,
+    /// and whether it is called.
+    Missing(&'a [u8], bool),
+    Copy,
+    /// A symbol whose value a function of the library's is to choose.
+    Indirect,
+    RelocationKind(u32),
+    /// A table of addresses that would stay writable.
+    LateBinding,
+    /// It holds a C library.
+    Libc,
+    /// Functions to run at the end.
+    Finalisers,
+    /// No `DT_HASH`, which says how many symbols there are.
+    NoSymbolCount,
+}
+
+impl Refusal<'_> {
+    /// The line after the library's name. `program` is the name of the program
+    /// it was to be joined to.
+    pub fn say(&self, out: &mut impl fmt::Write, program: &str) -> fmt::Result {
+        match *self {
+            Refusal::Image(why) => write!(out, "is not a library that can be loaded: {why:?}"),
+            Refusal::NotALibrary => out.write_str("is not a shared library"),
+            Refusal::Damaged(what) => write!(out, "is damaged: {what}"),
+            Refusal::TextRelocations => out.write_str("changes its own code (text relocations): build it with -fPIC"),
+            Refusal::ThreadLocal => out.write_str("has thread-local data of a kind not taken here: build it with -femulated-tls"),
+            Refusal::Needs(name) => {
+                out.write_str("needs ")?;
+                printable(out, name)?;
+                out.write_str(", and no library of that name is here")
+            }
+            Refusal::Versions => out.write_str("uses symbol versions, which are not taken yet"),
+            Refusal::Missing(name, called) => {
+                out.write_str(if called { "needs the function " } else { "needs the name " })?;
+                printable(out, name)?;
+                write!(out, ", which {program} does not have")
+            }
+            Refusal::Copy => out.write_str("keeps a copy of another's variable: build it with -fPIC"),
+            Refusal::Indirect => out.write_str("chooses a function when it is loaded (ifunc), which is not taken here"),
+            Refusal::RelocationKind(number) => write!(out, "has a relocation of a kind not taken here ({number})"),
+            Refusal::LateBinding => out.write_str("would keep its table of addresses writable: link it with -z relro -z now"),
+            Refusal::Libc => out.write_str("has a C library of its own inside: link it without one"),
+            Refusal::Finalisers => out.write_str("has functions to run when it ends, which are not run here"),
+            Refusal::NoSymbolCount => out.write_str("does not say how many symbols it has: link it with --hash-style=both"),
+        }
+    }
+}
+
+/// What is not printable ASCII as `?`: a name in a file is anyone's.
+fn printable(out: &mut impl fmt::Write, name: &[u8]) -> fmt::Result {
+    name.iter().take(128).try_for_each(|&b| out.write_char(if b.is_ascii_graphic() { b as char } else { '?' }))
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    at.checked_add(2).and_then(|end| bytes.get(at..end)).and_then(|b| b.try_into().ok()).map_or(0, u16::from_le_bytes)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    at.checked_add(4).and_then(|end| bytes.get(at..end)).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    at.checked_add(8).and_then(|end| bytes.get(at..end)).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
+}
+
+/// The values of a dynamic section, one for each tag that may appear once.
+#[derive(Default)]
+struct Dynamic {
+    values: BTreeMap<u64, u64>,
+    /// The first `DT_NEEDED`.
+    needed: Option<u64>,
+}
+
+impl Dynamic {
+    fn read<'a>(image: &'a [u8], header: &[u8]) -> Result<Dynamic, Refusal<'a>> {
+        let (offset, size) = (u64_at(header, 8), u64_at(header, 32));
+        let section = usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(size).ok())
+            .and_then(|(start, size)| image.get(start..start.checked_add(size)?))
+            .ok_or(Refusal::Damaged("its dynamic section is outside the file"))?;
+        let mut found = Dynamic::default();
+        for pair in section.chunks_exact(16) {
+            let (name, value) = (u64_at(pair, 0), u64_at(pair, 8));
+            match name {
+                tag::NULL => break,
+                tag::NEEDED => found.needed = found.needed.or(Some(value)),
+                // Only the tags this reads are kept: the table stays small
+                // whatever the file holds.
+                tag::PLTRELSZ..=tag::PREINIT_ARRAY
+                | tag::RELRSZ
+                | tag::RELR
+                | tag::ANDROID_REL
+                | tag::ANDROID_RELA
+                | tag::ANDROID_RELR
+                | tag::VERDEF
+                | tag::VERNEED
+                    if found.values.insert(name, value).is_some() =>
+                {
+                    return Err(Refusal::Damaged("its dynamic section says a thing twice"));
+                }
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    fn get(&self, name: u64) -> Option<u64> {
+        self.values.get(&name).copied()
+    }
+}
+
+/// The loadable segments of a file, as linked.
+struct Segments<'a> {
+    all: [Option<Segment<'a>>; SEGMENTS_MOST],
+    count: usize,
+}
+
+impl<'a> Segments<'a> {
+    fn iter(&self) -> impl Iterator<Item = &Segment<'a>> {
+        self.all.iter().take(self.count).flatten()
+    }
+
+    /// `size` bytes of the file of a segment that is only read, at `address`.
+    fn constant(&self, address: u64, size: u64) -> Option<&'a [u8]> {
+        let end = address.checked_add(size)?;
+        let holder = self.iter().find(|s| {
+            s.access == Access::ReadOnly && address >= s.address && end <= s.address + s.data.len() as u64
+        })?;
+        let from = usize::try_from(address - holder.address).ok()?;
+        holder.data.get(from..from.checked_add(usize::try_from(size).ok()?)?)
+    }
+}
+
+/// The symbols of a file.
+#[derive(Clone, Copy)]
+struct Symbols<'a> {
+    table: &'a [u8],
+    strings: &'a [u8],
+}
+
+struct Symbol<'a> {
+    name: &'a [u8],
+    bind: u8,
+    kind: u8,
+    visibility: u8,
+    section: u16,
+    value: u64,
+}
+
+const UNDEFINED: u16 = 0;
+const ABSOLUTE: u16 = 0xfff1;
+const WEAK: u8 = 2;
+const FUNCTION: u8 = 2;
+const THREAD_LOCAL: u8 = 6;
+const INDIRECT: u8 = 10;
+
+impl<'a> Symbols<'a> {
+    /// `None` if the file names no symbol table.
+    fn read(dynamic: &Dynamic, segments: &Segments<'a>) -> Result<Option<Symbols<'a>>, Refusal<'a>> {
+        let Some(at) = dynamic.get(tag::SYMTAB) else {
+            return Ok(None);
+        };
+        if dynamic.get(tag::SYMENT) != Some(SYMBOL as u64) {
+            return Err(Refusal::Damaged("its symbols are not of the size of symbols"));
+        }
+        // The hash table's second word is the number of symbols. Its chains
+        // are not walked: a file could make a circle of them.
+        let hash = dynamic.get(tag::HASH).ok_or(Refusal::NoSymbolCount)?;
+        let words = segments.constant(hash, 8).ok_or(Refusal::Damaged("its hash table is outside the file"))?;
+        let count = u64::from(u32_at(words, 4));
+        let table = segments
+            .constant(at, count * SYMBOL as u64)
+            .ok_or(Refusal::Damaged("its symbol table is outside the file"))?;
+        let strings = dynamic
+            .get(tag::STRTAB)
+            .zip(dynamic.get(tag::STRSZ))
+            .and_then(|(at, size)| segments.constant(at, size))
+            .ok_or(Refusal::Damaged("its strings are outside the file"))?;
+        Ok(Some(Symbols { table, strings }))
+    }
+
+    fn count(&self) -> usize {
+        self.table.len() / SYMBOL
+    }
+
+    fn string(&self, offset: u64) -> Result<&'a [u8], Refusal<'a>> {
+        let rest = usize::try_from(offset)
+            .ok()
+            .and_then(|from| self.strings.get(from..))
+            .ok_or(Refusal::Damaged("a name is outside its strings"))?;
+        let length = rest
+            .iter()
+            .take(NAME_MOST + 1)
+            .position(|&b| b == 0)
+            .ok_or(Refusal::Damaged("a name is too long, or has no end"))?;
+        Ok(&rest[..length])
+    }
+
+    fn get(&self, index: usize) -> Result<Symbol<'a>, Refusal<'a>> {
+        let entry = index
+            .checked_mul(SYMBOL)
+            .and_then(|from| self.table.get(from..from.checked_add(SYMBOL)?))
+            .ok_or(Refusal::Damaged("a relocation names a symbol that is not there"))?;
+        Ok(Symbol {
+            name: self.string(u64::from(u32_at(entry, 0)))?,
+            bind: entry[4] >> 4,
+            kind: entry[4] & 0xf,
+            visibility: entry[5] & 3,
+            section: u16_at(entry, 6),
+            value: u64_at(entry, 8),
+        })
+    }
+}
+
+impl Symbol<'_> {
+    /// Whether others may refer to it: global or weak, seen from outside, and
+    /// with a value here.
+    fn lent(&self) -> bool {
+        matches!(self.bind, 1 | WEAK)
+            && matches!(self.visibility, 0 | 3)
+            && self.section != UNDEFINED
+            && self.section != ABSOLUTE
+            && !self.name.is_empty()
+            && !matches!(self.kind, THREAD_LOCAL | INDIRECT)
+    }
+}
+
+/// The names a program lends, with their addresses where it was loaded.
+pub struct Exports<'a> {
+    names: BTreeMap<&'a [u8], u64>,
+}
+
+impl Exports<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn get(&self, name: &[u8]) -> Option<u64> {
+        self.names.get(name).copied()
+    }
+}
+
+/// What a file's headers say, whatever it is.
+struct File<'a> {
+    segments: Segments<'a>,
+    dynamic: Dynamic,
+    /// The address of the segment that is read-only once relocated.
+    relro: Option<u64>,
+}
+
+fn file<'a>(image: &'a [u8], table: &'a [u8], limits: &Limits) -> Result<File<'a>, Refusal<'a>> {
+    let mut segments = Segments { all: [None; SEGMENTS_MOST], count: 0 };
+    let mut dynamic = None;
+    let mut relro = None;
+    let mut above = 0;
+    for header in table.chunks_exact(PROGRAM_HEADER) {
+        match u32_at(header, 0) {
+            LOAD => {
+                let Some(found) = segment(image, header, limits).map_err(Refusal::Image)? else {
+                    continue;
+                };
+                let start = found.address - found.address % PAGE;
+                if start < above {
+                    return Err(Refusal::Image(ElfError::Overlap));
+                }
+                above = (found.address + found.memory_size).next_multiple_of(PAGE);
+                *segments.all.get_mut(segments.count).ok_or(Refusal::Damaged("it has too many segments"))? = Some(found);
+                segments.count += 1;
+            }
+            DYNAMIC => {
+                if dynamic.replace(Dynamic::read(image, header)?).is_some() {
+                    return Err(Refusal::Damaged("it has two dynamic sections"));
+                }
+            }
+            GNU_RELRO if u64_at(header, 40) != 0 => {
+                if relro.replace((u64_at(header, 16), u64_at(header, 40))).is_some() {
+                    return Err(Refusal::Image(ElfError::Relro));
+                }
+            }
+            TLS => return Err(Refusal::ThreadLocal),
+            INTERP => return Err(Refusal::NotALibrary),
+            _ => {}
+        }
+    }
+    // As the loader has it: whole segments only.
+    let relro = match relro {
+        None => None,
+        Some((address, size)) => {
+            let end = address.checked_add(size).ok_or(Refusal::Image(ElfError::Relro))?;
+            let covered = segments.iter().find(|s| s.address == address && s.access == Access::ReadWrite);
+            match covered {
+                Some(s) if end >= s.address + s.memory_size && end <= (s.address + s.memory_size).next_multiple_of(PAGE) => {
+                    Some(address)
+                }
+                _ => return Err(Refusal::Image(ElfError::Relro)),
+            }
+        }
+    };
+    Ok(File { segments, dynamic: dynamic.ok_or(Refusal::NotALibrary)?, relro })
+}
+
+/// The names `image`, a program that [`loader::parse`] takes, lends to
+/// libraries, at `slide` from where it was linked. Empty if it was not linked
+/// to lend any.
+pub fn exports<'a>(image: &'a [u8], machine: u16, slide: u64) -> Result<Exports<'a>, Refusal<'a>> {
+    let (_, table) = headers(image, machine).map_err(Refusal::Image)?;
+    let mut names = BTreeMap::new();
+    let file = match file(image, table, &Limits::NACRE) {
+        Ok(file) => file,
+        // A static program has no dynamic section.
+        Err(Refusal::NotALibrary) => return Ok(Exports { names }),
+        Err(why) => return Err(why),
+    };
+    if let Some(symbols) = Symbols::read(&file.dynamic, &file.segments)? {
+        for index in 1..symbols.count() {
+            let symbol = symbols.get(index)?;
+            if symbol.lent() {
+                names.entry(symbol.name).or_insert(symbol.value.wrapping_add(slide));
+            }
+        }
+    }
+    Ok(Exports { names })
+}
+
+/// A shared library that passed every check that does not need the program or
+/// an address.
+pub struct Library<'a> {
+    machine: u16,
+    file: File<'a>,
+    symbols: Symbols<'a>,
+    name: Option<&'a [u8]>,
+    /// `DT_JMPREL` and `DT_RELA`: the calls first, so that a name that is
+    /// missing is spoken of as a function if it is called.
+    tables: [&'a [u8]; 2],
+}
+
+/// One segment to make: allocate `pages`, copy `data` to `offset` in them,
+/// write `writes`, and map it at `address` with `access`.
+#[derive(Debug)]
+pub struct Piece<'a> {
+    /// In the program, page aligned.
+    pub address: u64,
+    pub pages: u64,
+    pub offset: u64,
+    pub data: &'a [u8],
+    /// Where in `data`, and the word that goes there.
+    pub writes: Vec<(u64, u64)>,
+    pub access: Access,
+}
+
+/// A library at an address.
+#[derive(Debug)]
+pub struct Linked<'a> {
+    pub pieces: Vec<Piece<'a>>,
+    /// What `dlsym` finds in it.
+    pub exports: Vec<(&'a [u8], u64)>,
+    /// The functions to run before the program's `main`, in this order.
+    pub starts: Vec<u64>,
+}
+
+impl<'a> Library<'a> {
+    /// Checks `image`, built for `machine`.
+    pub fn parse(image: &'a [u8], machine: u16) -> Result<Library<'a>, Refusal<'a>> {
+        let (elf, table) = headers(image, machine).map_err(Refusal::Image)?;
+        if elf != DYN {
+            return Err(Refusal::NotALibrary);
+        }
+        if image.windows(LIBC_MARK.len()).any(|w| w == LIBC_MARK) {
+            return Err(Refusal::Libc);
+        }
+        let limits = Limits { user_base: 0, user_end: SPAN_MOST };
+        let file = file(image, table, &limits)?;
+        let dynamic = &file.dynamic;
+        if [tag::TEXTREL].iter().any(|&t| dynamic.get(t).is_some())
+            || dynamic.get(tag::FLAGS).is_some_and(|flags| flags & tag::DF_TEXTREL != 0)
+        {
+            return Err(Refusal::TextRelocations);
+        }
+        if [tag::REL, tag::RELSZ, tag::RELR, tag::RELRSZ, tag::ANDROID_REL, tag::ANDROID_RELA, tag::ANDROID_RELR]
+            .iter()
+            .any(|&t| dynamic.get(t).is_some())
+        {
+            return Err(Refusal::Damaged("its relocations are packed in a way not taken here"));
+        }
+        if dynamic.get(tag::VERNEED).is_some() || dynamic.get(tag::VERDEF).is_some() {
+            return Err(Refusal::Versions);
+        }
+        if [tag::FINI, tag::FINI_ARRAY, tag::FINI_ARRAYSZ].iter().any(|&t| dynamic.get(t).is_some()) {
+            return Err(Refusal::Finalisers);
+        }
+        if dynamic.get(tag::PREINIT_ARRAY).is_some() {
+            return Err(Refusal::NotALibrary);
+        }
+        let symbols = Symbols::read(dynamic, &file.segments)?.ok_or(Refusal::Damaged("it has no symbol table"))?;
+        if let Some(needed) = dynamic.needed {
+            return Err(Refusal::Needs(symbols.string(needed)?));
+        }
+        let name = dynamic.get(tag::SONAME).map(|at| symbols.string(at)).transpose()?;
+
+        let table = |at: u64, size: u64| -> Result<&'a [u8], Refusal<'a>> {
+            let at = dynamic.get(at);
+            let size = dynamic.get(size);
+            match (at, size) {
+                (None, None) => Ok(&[]),
+                (Some(at), Some(size)) if size.is_multiple_of(RELA as u64) => file
+                    .segments
+                    .constant(at, size)
+                    .ok_or(Refusal::Damaged("a relocation table is outside the file")),
+                _ => Err(Refusal::Damaged("a relocation table does not agree with its size")),
+            }
+        };
+        let rela = table(tag::RELA, tag::RELASZ)?;
+        if !rela.is_empty() && dynamic.get(tag::RELAENT) != Some(RELA as u64) {
+            return Err(Refusal::Damaged("its relocations are not of the size of relocations"));
+        }
+        let jumps = table(tag::JMPREL, tag::PLTRELSZ)?;
+        if !jumps.is_empty() && dynamic.get(tag::PLTREL) != Some(tag::RELA) {
+            return Err(Refusal::Damaged("its calls are relocated in a way not taken here"));
+        }
+        Ok(Library { machine, file, symbols, name, tables: [jumps, rela] })
+    }
+
+    /// Its `DT_SONAME`.
+    pub fn name(&self) -> Option<&'a [u8]> {
+        self.name
+    }
+
+    /// The bytes of address it needs: from address 0, which its own addresses
+    /// count from, to the end of its last page.
+    pub fn span(&self) -> u64 {
+        self.file.segments.iter().map(|s| (s.address + s.memory_size).next_multiple_of(PAGE)).max().unwrap_or(0)
+    }
+
+    /// The pages its segments take.
+    pub fn pages(&self) -> u64 {
+        self.file
+            .segments
+            .iter()
+            .map(|s| ((s.address + s.memory_size).next_multiple_of(PAGE) - (s.address - s.address % PAGE)) / PAGE)
+            .sum()
+    }
+
+    fn inside(&self, value: u64) -> Result<u64, Refusal<'a>> {
+        if value <= self.span() { Ok(value) } else { Err(Refusal::Damaged("a symbol is outside the library")) }
+    }
+
+    /// The library at `base`, a page's address, joined to `program`.
+    pub fn link(&self, base: u64, program: &Exports<'_>) -> Result<Linked<'a>, Refusal<'a>> {
+        if !base.is_multiple_of(PAGE) || base.checked_add(SPAN_MOST).is_none() {
+            return Err(Refusal::Damaged("it was given no address"));
+        }
+        let span = self.span();
+        // (where, as linked; what goes there; whether it is in a table of
+        // addresses).
+        let mut writes: Vec<(u64, u64, bool)> = Vec::new();
+        for entry in self.tables.iter().flat_map(|t| t.chunks_exact(RELA)) {
+            let (target, info, addend) = (u64_at(entry, 0), u64_at(entry, 8), u64_at(entry, 16));
+            let (number, index) = (info as u32, (info >> 32) as usize);
+            let kind = kind(self.machine, number);
+            let value = match kind {
+                Kind::None => continue,
+                Kind::Relative if index == 0 => base.wrapping_add(addend),
+                Kind::Relative => return Err(Refusal::Damaged("a relocation is not as its kind is")),
+                Kind::Absolute | Kind::Slot => {
+                    let symbol = self.symbols.get(index)?;
+                    match symbol.kind {
+                        THREAD_LOCAL => return Err(Refusal::ThreadLocal),
+                        INDIRECT => return Err(Refusal::Indirect),
+                        _ => {}
+                    }
+                    // In the library itself, then in the program.
+                    let found = if index != 0 && symbol.section != UNDEFINED {
+                        match symbol.section {
+                            ABSOLUTE => symbol.value,
+                            _ => base.wrapping_add(self.inside(symbol.value)?),
+                        }
+                    } else if let Some(address) = program.get(symbol.name) {
+                        address
+                    } else if symbol.bind == WEAK || index == 0 {
+                        0
+                    } else {
+                        return Err(Refusal::Missing(symbol.name, symbol.kind == FUNCTION || jumps(self.machine, number)));
+                    };
+                    // A slot takes the address alone on x86-64, and the
+                    // addend with it on AArch64, where it is 0.
+                    if kind == Kind::Slot { found } else { found.wrapping_add(addend) }
+                }
+                Kind::Copy => return Err(Refusal::Copy),
+                Kind::ThreadLocal => return Err(Refusal::ThreadLocal),
+                Kind::Other => return Err(Refusal::RelocationKind(number)),
+            };
+            writes.push((target, value, kind == Kind::Slot));
+        }
+        writes.sort_unstable_by_key(|w| w.0);
+        let mut above = 0;
+        for &(target, _, _) in &writes {
+            let end = target.checked_add(WORD).ok_or(Refusal::Damaged("a relocation is outside the library's bytes"))?;
+            if !target.is_multiple_of(WORD) || target < above {
+                return Err(Refusal::Damaged("two relocations are of one place"));
+            }
+            above = end;
+        }
+
+        let mut pieces = Vec::new();
+        let mut placed = 0;
+        for segment in self.file.segments.iter() {
+            let start = segment.address - segment.address % PAGE;
+            let end = (segment.address + segment.memory_size).next_multiple_of(PAGE);
+            let relro = self.file.relro == Some(segment.address);
+            let file_end = segment.address + segment.data.len() as u64;
+            let mut here = Vec::new();
+            while let Some(&(target, value, slot)) = writes.get(placed) {
+                if target >= file_end {
+                    break;
+                }
+                if target < segment.address || target + WORD > file_end {
+                    return Err(Refusal::Damaged("a relocation is outside the library's bytes"));
+                }
+                match segment.access {
+                    Access::ReadExecute => return Err(Refusal::TextRelocations),
+                    Access::ReadOnly => return Err(Refusal::Damaged("a relocation is of a constant")),
+                    Access::ReadWrite if slot && !relro => return Err(Refusal::LateBinding),
+                    Access::ReadWrite => {}
+                }
+                here.push((target - segment.address, value));
+                placed += 1;
+            }
+            pieces.push(Piece {
+                address: base + start,
+                pages: (end - start) / PAGE,
+                offset: segment.address - start,
+                data: segment.data,
+                writes: here,
+                access: if relro { Access::ReadOnly } else { segment.access },
+            });
+        }
+        if placed != writes.len() {
+            return Err(Refusal::Damaged("a relocation is outside the library's bytes"));
+        }
+
+        let code = |address: u64| {
+            address.checked_sub(base).is_some_and(|linked| {
+                linked < span
+                    && self.file.segments.iter().any(|s| {
+                        s.access == Access::ReadExecute && linked >= s.address && linked < s.address + s.memory_size
+                    })
+            })
+        };
+        let mut starts = Vec::new();
+        if let Some(init) = self.file.dynamic.get(tag::INIT) {
+            starts.push(base.wrapping_add(init));
+        }
+        match (self.file.dynamic.get(tag::INIT_ARRAY), self.file.dynamic.get(tag::INIT_ARRAYSZ)) {
+            (None, None) => {}
+            (Some(at), Some(size)) if at.is_multiple_of(WORD) && size.is_multiple_of(WORD) => {
+                // The words as they will be: the file's, with what is written.
+                let holder = self
+                    .file
+                    .segments
+                    .iter()
+                    .zip(&pieces)
+                    .find(|(s, _)| {
+                        at >= s.address && at.checked_add(size).is_some_and(|end| end <= s.address + s.data.len() as u64)
+                    })
+                    .ok_or(Refusal::Damaged("its start functions are outside the file"))?;
+                let (segment, piece) = holder;
+                for word in 0..size / WORD {
+                    let offset = at - segment.address + word * WORD;
+                    let value = match piece.writes.binary_search_by_key(&offset, |w| w.0) {
+                        Ok(found) => piece.writes[found].1,
+                        Err(_) => u64_at(segment.data, offset as usize),
+                    };
+                    starts.push(value);
+                }
+            }
+            _ => return Err(Refusal::Damaged("its start functions do not agree with their size")),
+        }
+        if !starts.iter().all(|&at| code(at)) {
+            return Err(Refusal::Damaged("a start function is not in its code"));
+        }
+
+        let mut exports = Vec::new();
+        for index in 1..self.symbols.count() {
+            let symbol = self.symbols.get(index)?;
+            if symbol.lent() {
+                exports.push((symbol.name, base.wrapping_add(self.inside(symbol.value)?)));
+            }
+        }
+        Ok(Linked { pieces, exports, starts })
+    }
+}

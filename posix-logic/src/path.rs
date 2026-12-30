@@ -39,3 +39,8 @@ pub fn same(asked: &[u8], handed: &[u8]) -> bool {
         _ => false,
     }
 }
+
+/// The last part of `path`, after its last `/`: what `dlopen` looks for.
+pub fn last(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
+}

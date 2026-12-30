@@ -6741,6 +6741,30 @@ def lua_elf():
     return elf
 
 
+def plugin_so(name):
+    """posix/plugin/NAME.c built as a shared library (docs/design-shared-libraries.md, stage 1): by the pinned
+    clang, linked by the toolchain's own lld."""
+    clang = os.environ.get("NACRE_CLANG")
+    if not clang:
+        raise SystemExit("NACRE_CLANG names the clang for posix/: see scripts/posix-toolchain.py")
+    posix = os.path.join(ROOT, "posix")
+    built = os.path.join(ROOT, "target", "posix-plugin")
+    os.makedirs(built, exist_ok=True)
+    object_file, library = os.path.join(built, name + ".o"), os.path.join(built, name + ".so")
+    subprocess.run([clang, "--target=x86_64-unknown-none-elf", "-ffreestanding", "-nostdlibinc", "-fPIC", "-O2",
+                    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-direct-access-external-data",
+                    "-I", os.path.join(posix, "c"), "-isystem", os.path.join(posix, "third_party/picolibc/libc/include"),
+                    "-I", os.path.join(posix, "third_party/lua/src"), "-c", os.path.join(posix, "plugin", name + ".c"),
+                    "-o", object_file], check=True)
+    said = lambda *args: subprocess.run(["rustc", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    host = next(line.split()[1] for line in said("-vV").splitlines() if line.startswith("host:"))
+    lld = os.path.join(said("--print", "sysroot").strip(), "lib", "rustlib", host, "bin", "gcc-ld", "ld.lld")
+    subprocess.run([lld, "-shared", "-z", "now", "-z", "relro", "-z", "noexecstack", "-z", "text", "--hash-style=sysv",
+                    object_file, "-o", library], check=True)
+    with open(library, "rb") as f:
+        return f.read()
+
+
 def write_and_execute(elf):
     """`elf` with its code segment writable too, which the loader refuses."""
     out = bytearray(elf)
@@ -6888,6 +6912,56 @@ def posix_lua_case(elf):
     return {"bin/lua": elf, "hello.lua": LUA_SCRIPT, "words": b"alpha\nbeta\n", "secret": b"no\n"}, script
 
 
+# The `lib` lines (docs/design-shared-libraries.md, stage 1): Lua and a module in C, a shared library that
+# `run --lib` hands it.
+PLUGIN_SCRIPT = b"""local open, why = package.loadlib("/lib/vector.so", "luaopen_vector")
+if not open then print("not loaded: " .. why) os.exit(2) end
+local vector = open()
+local length, word = vector.norm(3, 4)
+print(string.format("norm: %.1f %s", length, word))
+local started, range = vector.state()
+print("started: " .. started .. " errno: " .. tostring(range))
+print("absent: " .. select(2, package.loadlib("/lib/vector.so", "luaopen_absent")))
+"""
+
+
+def lib_plugin_case(elf):
+    """Lua loads a C module it was handed, at a random address each time."""
+    run = "run --lib /lib/vector.so --read /plugin.lua /bin/lua /plugin.lua\r"
+    said = ["norm: 5.0 longer", "started: 1 errno: true", "absent: luaopen_absent is not in that library"]
+    script = [
+        (["nacre shell; type help", "> "], run),
+        (said + [posix_said(1, "lua", 0), "> "], run),
+        (said + [posix_said(2, "lua", 0), "> "], None),
+    ]
+    return {"bin/lua": elf, "lib/vector.so": plugin_so("vector"), "plugin.lua": PLUGIN_SCRIPT}, script
+
+
+def lib_refused_case(elf):
+    """What was not handed is not found, and what cannot be joined is not started."""
+    script = [
+        (["nacre shell; type help", "> "], "run --read /plugin.lua /bin/lua /plugin.lua\r"),
+        (["not loaded: vector.so was not handed to this program; run --lib FILE", posix_said(1, "lua", 2), "> "],
+         "run --lib /lib/missing.so /bin/lua /plugin.lua\r"),
+        (["missing.so needs the function deflateInit2_, which lua does not have", "> "],
+         "run --lib /plugin.lua /bin/lua /plugin.lua\r"),
+        (["plugin.lua is not a library that can be loaded", "> "], "run --lib /lib/vector.so /bin/check\r"),
+        (["check takes no libraries", "> "], "run --lib /lib/vector.so --lib /lib/vector.so /bin/lua\r"),
+        (["two of the libraries have one name", "> "], "run /bin/check exit 3\r"),
+        # Nothing was made for the four that were refused.
+        ([posix_said(2, "check", 3), "> "], None),
+    ]
+    return {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/vector.so": plugin_so("vector"),
+            "lib/missing.so": plugin_so("missing"), "plugin.lua": PLUGIN_SCRIPT}, script
+
+
+LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case}
+
+
+def lib_machine(what, note):
+    return dict(shell_files_machine(), name=f"x86-full-lib-{what}", runner=run_posix, what=what, note=note, c=True)
+
+
 POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
@@ -6902,7 +6976,7 @@ def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would."""
     what = machine["what"]
-    elf = lua_elf() if what == "lua" else startcheck_elf()
+    elf = lua_elf() if what == "lua" or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -6927,7 +7001,7 @@ def run_posix(machine, name, log, timeout):
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
         ]
     else:
-        files, script = POSIX_CASES[what](elf)
+        files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
     posix_pool(disk, files)
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -14496,7 +14570,9 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
-        posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        posix_machine("stick", "a program copied from a USB stick and started"),
+        lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),

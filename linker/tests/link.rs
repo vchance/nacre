@@ -1,0 +1,394 @@
+//! Every refusal of the design's section 3.4 that stage 1 has, and hostile
+//! tables and counts, on libraries made here byte by byte.
+
+use nacre_linker::{Library, exports};
+
+const X86: u16 = loader::machine::X86_64;
+const ARM: u16 = loader::machine::AARCH64;
+
+/// Where the parts of the file made here are: constants, code and tables of
+/// addresses, a page each, each at the address it has in the file.
+const RO: usize = 0x1000;
+const RX: usize = 0x2000;
+const RW: usize = 0x3000;
+const DATA: usize = 0x4000;
+const END: usize = 0x5000;
+
+const HASH: usize = RO;
+const SYMBOLS: usize = RO + 0x100;
+const STRINGS: usize = RO + 0x400;
+const RELA: usize = RO + 0x800;
+const JMPREL: usize = RO + 0xa00;
+const INIT_ARRAY: usize = RW;
+const SLOT: usize = RW + 0x100;
+const DYNAMIC: usize = RW + 0x800;
+
+#[derive(Clone)]
+struct Symbol {
+    name: &'static str,
+    info: u8,
+    section: u16,
+    value: u64,
+}
+
+fn defined(name: &'static str, value: usize) -> Symbol {
+    Symbol { name, info: 0x12, section: 1, value: value as u64 }
+}
+
+fn wanted(name: &'static str) -> Symbol {
+    Symbol { name, info: 0x10, section: 0, value: 0 }
+}
+
+/// What a library is made of. `good` is one that links.
+#[derive(Clone)]
+struct Make {
+    kind: u16,
+    machine: u16,
+    symbols: Vec<Symbol>,
+    /// (where, type, symbol, addend)
+    rela: Vec<(u64, u32, u32, u64)>,
+    jumps: Vec<(u64, u32, u32, u64)>,
+    /// Entries of the dynamic section beyond those of the tables: the names
+    /// are offsets into the strings, where `extra` is.
+    dynamic: Vec<(u64, u64)>,
+    extra: &'static str,
+    /// Another program header: (type, address).
+    header: Option<(u32, u64)>,
+    relro: bool,
+    code_flags: u32,
+    nchain: Option<u32>,
+}
+
+/// x86-64's numbers.
+const ABS: u32 = 1;
+const COPY: u32 = 5;
+const GLOB_DAT: u32 = 6;
+const JUMP_SLOT: u32 = 7;
+const RELATIVE: u32 = 8;
+const DTPMOD: u32 = 16;
+
+const INIT_AT: u64 = RX as u64 + 0x10;
+
+fn good() -> Make {
+    Make {
+        kind: 3,
+        machine: X86,
+        symbols: vec![defined("luaopen_it", RX), wanted("lua_pushnumber"), defined("own", RX + 0x20)],
+        rela: vec![(INIT_ARRAY as u64, RELATIVE, 0, INIT_AT), (SLOT as u64, GLOB_DAT, 3, 0), (DATA as u64, ABS, 2, 4)],
+        jumps: vec![(SLOT as u64 + 8, JUMP_SLOT, 2, 0)],
+        dynamic: vec![(25, INIT_ARRAY as u64), (27, 8)],
+        extra: "libother.so",
+        header: None,
+        relro: true,
+        code_flags: 5,
+        nchain: None,
+    }
+}
+
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
+    out[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+fn build(make: &Make) -> Vec<u8> {
+    let mut out = vec![0; END];
+    put(&mut out, 0, b"\x7fELF\x02\x01\x01");
+    put(&mut out, 16, &make.kind.to_le_bytes());
+    put(&mut out, 18, &make.machine.to_le_bytes());
+    put(&mut out, 20, &1u32.to_le_bytes());
+    put(&mut out, 32, &64u64.to_le_bytes());
+    put(&mut out, 52, &64u16.to_le_bytes());
+    put(&mut out, 54, &56u16.to_le_bytes());
+
+    // Strings: a NUL, the extra one, then each symbol's.
+    let mut strings = vec![0];
+    strings.extend_from_slice(make.extra.as_bytes());
+    strings.push(0);
+    let mut names = Vec::new();
+    for symbol in &make.symbols {
+        names.push(strings.len() as u32);
+        strings.extend_from_slice(symbol.name.as_bytes());
+        strings.push(0);
+    }
+    put(&mut out, STRINGS, &strings);
+    for (i, symbol) in make.symbols.iter().enumerate() {
+        let at = SYMBOLS + (i + 1) * 24;
+        put(&mut out, at, &names[i].to_le_bytes());
+        out[at + 4] = symbol.info;
+        put(&mut out, at + 6, &symbol.section.to_le_bytes());
+        put(&mut out, at + 8, &symbol.value.to_le_bytes());
+    }
+    let count = make.symbols.len() as u32 + 1;
+    put(&mut out, HASH, &1u32.to_le_bytes());
+    put(&mut out, HASH + 4, &make.nchain.unwrap_or(count).to_le_bytes());
+    for (table, entries) in [(RELA, &make.rela), (JMPREL, &make.jumps)] {
+        for (i, &(target, number, symbol, addend)) in entries.iter().enumerate() {
+            put(&mut out, table + i * 24, &target.to_le_bytes());
+            put(&mut out, table + i * 24 + 8, &(u64::from(symbol) << 32 | u64::from(number)).to_le_bytes());
+            put(&mut out, table + i * 24 + 16, &addend.to_le_bytes());
+        }
+    }
+    let mut dynamic = vec![
+        (4, HASH as u64),
+        (5, STRINGS as u64),
+        (10, strings.len() as u64),
+        (6, SYMBOLS as u64),
+        (11, 24),
+        (7, RELA as u64),
+        (8, make.rela.len() as u64 * 24),
+        (9, 24),
+        (23, JMPREL as u64),
+        (2, make.jumps.len() as u64 * 24),
+        (20, 7),
+    ];
+    dynamic.extend_from_slice(&make.dynamic);
+    dynamic.push((0, 0));
+    for (i, &(tag, value)) in dynamic.iter().enumerate() {
+        put(&mut out, DYNAMIC + i * 16, &tag.to_le_bytes());
+        put(&mut out, DYNAMIC + i * 16 + 8, &value.to_le_bytes());
+    }
+
+    // (type, flags, address, size in the file and in memory)
+    let mut headers = vec![
+        (1u32, 4u32, RO, 0x1000),
+        (1, make.code_flags, RX, 0x1000),
+        (1, 6, RW, 0x1000),
+        (1, 6, DATA, 0x1000),
+        (2, 6, DYNAMIC, dynamic.len() * 16),
+    ];
+    if make.relro {
+        headers.push((0x6474_e552, 4, RW, 0x1000));
+    }
+    if let Some((kind, address)) = make.header {
+        headers.push((kind, 4, address as usize, 8));
+    }
+    put(&mut out, 56, &(headers.len() as u16).to_le_bytes());
+    for (i, &(kind, flags, address, size)) in headers.iter().enumerate() {
+        let at = 64 + i * 56;
+        put(&mut out, at, &kind.to_le_bytes());
+        put(&mut out, at + 4, &flags.to_le_bytes());
+        for offset in [8, 16, 24] {
+            put(&mut out, at + offset, &(address as u64).to_le_bytes());
+        }
+        put(&mut out, at + 32, &(size as u64).to_le_bytes());
+        put(&mut out, at + 40, &(size as u64).to_le_bytes());
+    }
+    out
+}
+
+/// The names of a program: a library made here stands for one, at `slide`.
+fn program_image() -> Vec<u8> {
+    let mut make = good();
+    make.symbols = vec![defined("lua_pushnumber", (128 << 39) + RX + 0x40), wanted("nothing")];
+    make.rela = Vec::new();
+    make.jumps = Vec::new();
+    make.dynamic = Vec::new();
+    let mut out = build(&make);
+    // A program is linked in program memory.
+    let base = 128u64 << 39;
+    let count = u16::from_le_bytes([out[56], out[57]]) as usize;
+    for i in 0..count {
+        let at = 64 + i * 56 + 16;
+        let address = u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+        put(&mut out, at, &(address + base).to_le_bytes());
+    }
+    for i in 0..20 {
+        let at = DYNAMIC + i * 16;
+        let tag = u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+        if [4, 5, 6, 7, 23].contains(&tag) {
+            let value = u64::from_le_bytes(out[at + 8..at + 16].try_into().unwrap());
+            put(&mut out, at + 8, &(value + base).to_le_bytes());
+        }
+    }
+    out
+}
+
+const SLIDE: u64 = 0x10_0000;
+const BASE: u64 = 0x8000_0000_0000;
+
+/// What is said of `make`, joined to the program above: the line, or "linked".
+fn said(make: &Make) -> String {
+    said_of(&build(make))
+}
+
+fn said_of(image: &[u8]) -> String {
+    let program = program_image();
+    let names = exports(&program, X86, SLIDE).expect("the program's names");
+    match Library::parse(image, X86).and_then(|library| library.link(BASE, &names).map(drop)) {
+        Ok(()) => "linked".into(),
+        Err(why) => {
+            let mut line = String::new();
+            why.say(&mut line, "lua").unwrap();
+            line
+        }
+    }
+}
+
+#[test]
+fn a_library_is_linked() {
+    let image = build(&good());
+    let program = program_image();
+    let names = exports(&program, X86, SLIDE).unwrap();
+    let theirs = (128u64 << 39) + RX as u64 + 0x40 + SLIDE;
+    assert_eq!(names.get(b"lua_pushnumber"), Some(theirs));
+    let library = Library::parse(&image, X86).unwrap();
+    assert_eq!(library.span(), END as u64);
+    assert_eq!(library.pages(), 4);
+    let linked = library.link(BASE, &names).unwrap();
+    let access: Vec<_> = linked.pieces.iter().map(|p| (p.address - BASE, p.access)).collect();
+    use loader::Access::*;
+    assert_eq!(
+        access,
+        [(RO as u64, ReadOnly), (RX as u64, ReadExecute), (RW as u64, ReadOnly), (DATA as u64, ReadWrite)]
+    );
+    // The start function, a slot bound to the library itself, one to the
+    // program, and a pointer in its data.
+    assert_eq!(linked.pieces[2].writes, [(0, BASE + INIT_AT), (0x100, BASE + RX as u64 + 0x20), (0x108, theirs)]);
+    assert_eq!(linked.pieces[3].writes, [(0, theirs + 4)]);
+    assert_eq!(linked.starts, [BASE + INIT_AT]);
+    assert_eq!(linked.exports, [(&b"luaopen_it"[..], BASE + RX as u64), (b"own", BASE + RX as u64 + 0x20)]);
+}
+
+#[test]
+fn a_name_of_its_own_comes_before_the_programs() {
+    let mut make = good();
+    make.symbols = vec![defined("lua_pushnumber", RX + 0x20), wanted("x"), wanted("y")];
+    make.rela = vec![(SLOT as u64, GLOB_DAT, 1, 0)];
+    make.jumps = Vec::new();
+    make.dynamic = Vec::new();
+    let image = build(&make);
+    let program = program_image();
+    let names = exports(&program, X86, SLIDE).unwrap();
+    let linked = Library::parse(&image, X86).unwrap().link(BASE, &names).unwrap();
+    assert_eq!(linked.pieces[2].writes, [(0x100, BASE + RX as u64 + 0x20)]);
+}
+
+#[test]
+fn a_missing_function_is_named() {
+    let mut make = good();
+    make.symbols[1] = wanted("deflateInit2_");
+    assert_eq!(said(&make), "needs the function deflateInit2_, which lua does not have");
+    // A weak one is let be.
+    make.symbols[1].info = 0x20;
+    assert_eq!(said(&make), "linked");
+}
+
+#[test]
+fn text_relocations_are_refused() {
+    let line = "changes its own code (text relocations): build it with -fPIC";
+    let mut make = good();
+    make.rela.push((RX as u64, RELATIVE, 0, 0));
+    assert_eq!(said(&make), line);
+    for tag in [(22, 0), (30, 4)] {
+        let mut make = good();
+        make.dynamic.push(tag);
+        assert_eq!(said(&make), line);
+    }
+}
+
+#[test]
+fn thread_local_data_is_refused() {
+    let line = "has thread-local data of a kind not taken here: build it with -femulated-tls";
+    let mut make = good();
+    make.header = Some((7, DATA as u64));
+    assert_eq!(said(&make), line);
+    let mut make = good();
+    make.rela.push((SLOT as u64 + 16, DTPMOD, 0, 0));
+    assert_eq!(said(&make), line);
+    let mut make = good();
+    make.symbols[1].info = 0x16;
+    assert_eq!(said(&make), line);
+}
+
+#[test]
+fn a_needed_library_is_not_there() {
+    let mut make = good();
+    make.dynamic.push((1, 1));
+    assert_eq!(said(&make), "needs libother.so, and no library of that name is here");
+}
+
+#[test]
+fn what_is_not_taken() {
+    let with = |change: fn(&mut Make)| {
+        let mut make = good();
+        change(&mut make);
+        said(&make)
+    };
+    assert_eq!(with(|m| m.kind = 2), "is not a shared library");
+    assert_eq!(with(|m| m.machine = ARM), "is not a library that can be loaded: WrongMachine");
+    assert_eq!(with(|m| m.code_flags = 7), "is not a library that can be loaded: WritableAndExecutable");
+    assert_eq!(with(|m| m.dynamic.push((0x6fff_fffe, 0))), "uses symbol versions, which are not taken yet");
+    assert_eq!(with(|m| m.dynamic.push((13, RX as u64))), "has functions to run when it ends, which are not run here");
+    assert_eq!(with(|m| m.rela.push((SLOT as u64 + 16, COPY, 1, 0))), "keeps a copy of another's variable: build it with -fPIC");
+    assert_eq!(with(|m| m.rela.push((SLOT as u64 + 16, 37, 0, 0))), "has a relocation of a kind not taken here (37)");
+    assert_eq!(with(|m| m.symbols[1].info = 0x1a), "chooses a function when it is loaded (ifunc), which is not taken here");
+    assert_eq!(with(|m| m.relro = false), "would keep its table of addresses writable: link it with -z relro -z now");
+    assert_eq!(with(|m| m.extra = "NACRE-LIBC-ONCE"), "has a C library of its own inside: link it without one");
+}
+
+#[test]
+fn hostile_tables_and_counts() {
+    let with = |change: fn(&mut Make)| {
+        let mut make = good();
+        change(&mut make);
+        said(&make)
+    };
+    // More symbols than the file could hold.
+    assert_eq!(with(|m| m.nchain = Some(u32::MAX)), "is damaged: its symbol table is outside the file");
+    // Fewer than the relocations name.
+    assert_eq!(with(|m| m.nchain = Some(1)), "is damaged: a relocation names a symbol that is not there");
+    assert_eq!(with(|m| m.rela.push((u64::MAX - 7, RELATIVE, 0, 0))), "is damaged: a relocation is outside the library's bytes");
+    assert_eq!(with(|m| m.rela.push((0, RELATIVE, 0, 0))), "is damaged: a relocation is outside the library's bytes");
+    assert_eq!(with(|m| m.rela.push((RO as u64, RELATIVE, 0, 0))), "is damaged: a relocation is of a constant");
+    assert_eq!(with(|m| m.rela.push((SLOT as u64 + 1, RELATIVE, 0, 0))), "is damaged: two relocations are of one place");
+    assert_eq!(with(|m| m.rela.push((SLOT as u64, RELATIVE, 0, 0))), "is damaged: two relocations are of one place");
+    assert_eq!(with(|m| m.symbols[0].value = u64::MAX), "is damaged: a symbol is outside the library");
+    assert_eq!(with(|m| m.dynamic[0].1 = END as u64), "is damaged: its start functions are outside the file");
+    assert_eq!(with(|m| m.dynamic[1].1 = u64::MAX - 7), "is damaged: its start functions are outside the file");
+    assert_eq!(with(|m| m.rela[0].3 = RO as u64), "is damaged: a start function is not in its code");
+    assert_eq!(with(|m| m.dynamic.push((12, u64::MAX))), "is damaged: a start function is not in its code");
+    assert_eq!(with(|m| m.dynamic.push((6, 0))), "is damaged: its dynamic section says a thing twice");
+}
+
+#[test]
+fn a_program_that_lends_nothing() {
+    let mut image = program_image();
+    // No symbol table.
+    for i in 0..20 {
+        let at = DYNAMIC + i * 16;
+        if image[at..at + 8] == 6u64.to_le_bytes() {
+            put(&mut image, at, &21u64.to_le_bytes());
+        }
+    }
+    assert!(exports(&image, X86, 0).unwrap().is_empty());
+}
+
+#[test]
+fn any_prefix() {
+    let image = build(&good());
+    for length in 0..image.len() {
+        said_of(&image[..length]);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+    #[test]
+    fn any_change(changes in proptest::collection::vec((0..END, proptest::num::u8::ANY), 1..24)) {
+        let mut image = build(&good());
+        for (at, byte) in changes {
+            image[at] = byte;
+        }
+        said_of(&image);
+        let _ = exports(&image, X86, 0);
+    }
+
+    #[test]
+    fn any_word(changes in proptest::collection::vec((0..END / 8, proptest::num::u64::ANY), 1..6)) {
+        let mut image = build(&good());
+        for (at, word) in changes {
+            put(&mut image, at * 8, &word.to_le_bytes());
+        }
+        said_of(&image);
+        let _ = exports(&image, X86, u64::MAX);
+    }
+}

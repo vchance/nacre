@@ -13,6 +13,18 @@
 
 #include "local-stdio.h"
 
+/* One `errno`, for the program and every library of it. */
+static int the_errno;
+
+int *__errno_location(void)
+{
+    return &the_errno;
+}
+
+/* A shared library that has this inside has a C library of its own, and is
+   refused (docs/design-shared-libraries.md 6). */
+__attribute__((used, retain)) const char __nacre_libc_mark[] = "NACRE-LIBC-ONCE";
+
 /* The flags of `fopen`'s mode: r, w or a, then any of + b x e. */
 int __stdio_flags(const char *mode, int *optr)
 {

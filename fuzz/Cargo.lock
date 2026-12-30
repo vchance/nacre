@@ -578,6 +578,7 @@ dependencies = [
  "nacre-files",
  "nacre-fs",
  "nacre-igb",
+ "nacre-linker",
  "nacre-net",
  "nacre-ring",
  "nacre-start",
@@ -602,6 +603,13 @@ name = "nacre-igb"
 version = "0.1.0"
 dependencies = [
  "nacre-virtio",
+]
+
+[[package]]
+name = "nacre-linker"
+version = "0.1.0"
+dependencies = [
+ "loader",
 ]
 
 [[package]]
