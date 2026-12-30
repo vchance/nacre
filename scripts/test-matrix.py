@@ -7074,6 +7074,131 @@ def lib_needed_case(_):
     return files, script
 
 
+def lib_list_said(number, name="example", code=1):
+    """zlib's `example` ran, as the job `number`."""
+    return ["uncompress(): hello, hello!", posix_said(number, name, code), "> "]
+
+
+def lib_list_boots(built):
+    """Stage 3: the owner's list. The first boot adds and allows, and a program starts with no `--lib`; a
+    library replaced on the disk changes nothing, and a program replaced there is refused; the second finds the
+    list after a restart, hands Lua a plugin and takes both away; the third has a copy on the list that is
+    damaged; the fourth a list that is."""
+    files = {path: built[path] for path in ("bin/example", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1")}
+    files["bin/spare"] = built["bin/example"]
+    files["bin/other"] = built["bin/minigzip"]
+    files["lib/spare/libz.so.1.4"] = built["lib/libz.so.1.4"]
+    files["lib/vector.so"] = plugin_so("vector")
+    files["bin/lua"] = lua_elf()
+    files["plugin.lua"] = PLUGIN_SCRIPT
+    start = ["nacre shell; type help", "> "]
+    run, allow = "run /bin/example\r", "library allow libz.so.1.4 /bin/example\r"
+    lua = "run --read /plugin.lua /bin/lua /plugin.lua\r"
+    refused = ["example needs libz.so.1.4, which it may not use", "library allow libz.so.1.4 /bin/example", "> "]
+    first = [
+        (start, run),
+        (["example needs libz.so.1.4, and no library of that name is here",
+          "library add FILE, or run --lib FILE /bin/example", "> "], "library add /lib/libz.so.1.4\r"),
+        (["libz.so.1.4 is added (sha256 ", "no program may use it yet", "> "], run),
+        (refused, allow),
+        (["may use libz.so.1.4", "> "], run),
+        (lib_list_said(1), "library needs /bin/example\r"),
+        (["it may use it", "shipped", "> "], "write /lib/libz.so.1.4 old\r"),
+        # The list holds a copy of its own.
+        (["wrote 4 bytes", "> "], run),
+        (lib_list_said(2), "copy /bin/other /bin/example\r"),
+        (["copied", "> "], run),
+        (["/bin/example is not the file that was allowed libz.so.1.4: it has changed since", "> "],
+         "copy /bin/spare /bin/example\r"),
+        (["copied", "> "], run),
+        (lib_list_said(3), "write .nacre/libraries x\r"),
+        (["what is in .nacre is the shell's", "> "], "library remove libz.so.1.4\r"),
+        (["will no longer start", "nothing is removed yet; type it again if you mean it", "> "], run),
+        (lib_list_said(4), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    second = [
+        (start, run),
+        (lib_list_said(1), "library add /lib/vector.so\r"),
+        (["vector.so is added (sha256 ", "> "], "library allow vector.so /bin/lua\r"),
+        (["may use vector.so", "> "], lua),
+        (["norm: 5.0 longer", posix_said(2, "lua", 0), "> "], "library deny vector.so /bin/lua\r"),
+        (["will start without vector.so", "> "], lua),
+        (["vector.so was not handed to this program", posix_said(3, "lua", 2), "> "],
+         "library deny libz.so.1.4 /bin/example\r"),
+        (["will no longer start", "> "], run),
+        (refused, "library allow libz.so.1.4 any\r"),
+        (["any program that needs libz.so.1.4 may use it", "> "], run),
+        (lib_list_said(4), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # A list as the shell writes it, made here, with a copy that is not what it names.
+    z, example = (hashlib.sha256(built[path]).hexdigest() for path in ("lib/libz.so.1.4", "bin/example"))
+    body = f"nacre libraries 1\nlib {z} libz.so.1.4 libc.so.1\nuse {z} {example} needs /bin/example\n".encode()
+    listed = body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode()
+    damaged_copy = dict(files, **{".nacre/libraries": listed, f".nacre/lib-{z}": b"not what was added"})
+    third = [
+        (start, run),
+        (["libz.so.1.4 in .nacre is damaged: its content is not what was added", "library add FILE", "> "],
+         "library add /lib/spare/libz.so.1.4\r"),
+        (["is here already; its copy was written again", "> "], run),
+        (lib_list_said(1), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # Cut short, as no write of the shell's leaves it.
+    damaged_list = dict(files, **{".nacre/libraries": listed[:-9], f".nacre/lib-{z}": built["lib/libz.so.1.4"]})
+    fourth = [
+        (start, run),
+        (["the library list cannot be read, so nothing on it is allowed", "library remove all", "> "],
+         "library remove all\r"),
+        (["the one that could not be read is .nacre/libraries.damaged", "> "], "library add /lib/libz.so.1.4\r"),
+        (["libz.so.1.4 is added", "> "], allow),
+        (["may use libz.so.1.4", "> "], run),
+        (lib_list_said(1), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # What each boot's disk holds; `None`: what the boot before left.
+    return [(files, first), (None, second), (damaged_copy, third), (damaged_list, fourth)]
+
+
+def run_lib_list(machine, name, log, timeout):
+    """The boots of `x86-full-lib-list`, on a scratch disk."""
+    names = runpy.run_path(os.path.join(ROOT, "scripts", "lib-needed.py"))["FILES"]
+    built = {}
+    for path, made in names.items():
+        with open(os.path.join(LIB_NEEDED, made), "rb") as f:
+            built[path] = f.read()
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    for number, (files, script) in enumerate(lib_list_boots(built), 1):
+        if files is not None:
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            posix_pool(disk, files)
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+        found += host_check(disk)
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    os.remove(disk)
+    return "".join(texts), problems
+
+
 LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case, "needed": lib_needed_case}
 
 
@@ -7118,7 +7243,8 @@ def lib_machine(what, note):
     name = f"x86-full-lib-{what}"
     # `plugin` has a stick too, and so the USB controllers of the `copy` lines.
     base = usb_keyboard_machine(name, "full", note) if what == "plugin" else shell_files_machine()
-    return dict(base, name=name, runner=run_posix, what=what, note=note, c=True, libs=what == "needed")
+    runner = run_lib_list if what == "list" else run_posix
+    return dict(base, name=name, runner=runner, what=what, note=note, c=True, libs=what in ("needed", "list"))
 
 
 POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
@@ -15287,7 +15413,7 @@ def main():
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         posix_machine("stick", "a program copied from a USB stick and started"),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
-        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),

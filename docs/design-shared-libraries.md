@@ -1,7 +1,8 @@
 # Shared libraries
 
 Status: **accepted** by the owner, 2026-12-30, with the recommended answers of
-section 14. **Stage 1 is built** (section 12.1); the later stages are not.
+section 14. **Stages 1 to 3 are built** (sections 12.1 to 12.3); stage 4 is not, and
+is not approved.
 Written against `72fc3d74`
 (`posix-1`). It takes the place of section 12.1 of `docs/design-posix.md`; section 13
 says what it changes there.
@@ -432,6 +433,102 @@ SHA-256, and is not in this tree. x86-64 only.
   and an `fcntl` that changes nothing). Much of a whole C library is not there.
 - `nacre-clang` does not build a program that needs no library (`-static`).
 - A program's own end functions are registered with `atexit`, which takes 32.
+
+### 12.3 Stage 3 as built
+
+`library list`, `add`, `allow`, `deny`, `remove` and `needs`. What the list holds
+and what a change to it means is `linker/src/list.rs` (no `unsafe`, host tests, fuzz
+target `liblist`); reading, writing and the start are `user/src/bin/shell/library.rs`.
+The list is `.nacre/libraries` of the pool, the copies are `.nacre/lib-<SHA-256>`.
+No change to the kernel's ABI or the disk format.
+
+```
+library add <file>                  keep a copy; no program may use it yet
+library allow <name> </path>|any
+library deny <name> </path>|any|@<hash>
+library remove <name>|all
+library list
+library needs <file>
+```
+
+A start takes, without `--lib`: each library the program needs, and each that those
+need, its own before the one for any program; and each it was allowed **by name**,
+which is how a plugin gets to `dlopen`. One allowed to `any` is handed only where it
+is needed. `--lib` comes before the list.
+
+**Who can change the list.**
+
+- The `library` commands, typed by the owner. Every other command of the shell
+  refuses a change in `.nacre`, with a volume's name in the path or without.
+- No program the shell starts: it gets the console, its budget and read-only copies of
+  files, and no way to the file service. **When a program can be handed folders for
+  writing (`--write`), it must not be handed the pool's top folder for writing, nor
+  anything in `.nacre`** (`docs/design-volumes.md` 5.2). Nothing enforces that yet,
+  since there is nothing to hand.
+- **No stick.** The list and the copies are read from the pool through the shell's own
+  grant alone. A stick's `.nacre` is a folder like any other and is not looked at. A
+  program that is on a stick is judged by the pool's list, by its content.
+- Somebody who writes the drive from another system can change it, as they can change
+  the programs. The digest at the end of the file finds damage, not such a person.
+
+**Names.** A soname is the file's own word. One is listed only if it is 1 to 64 of
+letters, digits and `._+-`, does not begin with `.` or `-`, is not `any` or `all` and
+is not a shipped library's. A path is kept and printed as printable ASCII, the rest
+as `?`. Look-alikes within ASCII (`l` and `1`) are not told apart by the name: every
+line has the first 16 digits of the hash (64 bits: no second file can be made to have
+the same), and the path only says where a program was.
+
+**What is refused, and how it is said.** The program is not started:
+
+```
+png needs libz.so.1, which it may not use
+    library allow libz.so.1 /bin/png
+png needs libz.so.1, and no library of that name is here
+    library add FILE, or run --lib FILE /bin/png
+/bin/png is not the file that was allowed libz.so.1: it has changed since
+    library allow libz.so.1 /bin/png
+libz.so.1 in .nacre is damaged: its content is not what was added
+    library add FILE
+the library list cannot be read, so nothing on it is allowed
+    library remove all
+```
+
+| Case | What happens |
+|---|---|
+| The program's file is changed | It is another program: refused, or for one that only takes plugins, started without them and told |
+| The library's file is changed, or gone | Nothing: the list has a copy. `add` of the new one is another build, which nothing may use yet |
+| The copy is damaged | Refused; `add` of the same file writes it again |
+| The list is damaged or cut | None of it is used. Programs that need only shipped libraries, or take plugins, still start. `library remove all` puts it aside as `.nacre/libraries.damaged` |
+| Power is cut in `add`, `allow`, `deny` | The list is replaced whole in one durable commit: the old or the new. The copy is written before the list names it |
+| Power is cut in `remove` | The list first, then the copy: at worst a copy nothing names |
+| Two builds of one soname | Both are listed. A program has at most one; its own comes before `any`'s; the commands ask for `name@<hash>` where the name is not enough |
+| After `off` | The list cannot be read; a program that needs it says that files are off |
+
+**Bounds.** 32 libraries, 256 pairs, 4 libraries allowed to one program by name, a
+file of at most 96 KiB. A start takes at most 4 libraries and 4 MiB, shipped ones
+included, as before.
+
+**`remove` and `deny`** say which programs will no longer start, which will start
+without the library and which may not start. `remove` does nothing the first time
+where somebody loses by it: type it again. That it is the same command of the same
+list is checked. `deny` takes away at once: it is the safe side, and `allow` undoes
+it. `deny` with a path also takes what was allowed to earlier content at that path.
+
+**What a start costs.** SHA-256 in software: 4.3 ms for each MiB on the development
+Mac (Apple arm64, release build); not measured on x86-64, where it is likely slower.
+Hashed at a start that looks at the list: the program once and each listed library
+once; besides, as since stage 2, each library up to twice and each shipped one once
+more, to know whether it is shipped. zlib's `example` with `libz.so`, `libc.so` and
+`libm.so` is well under 1 MiB: a few ms. The most there can be, 4 MiB of program and
+4 MiB of libraries, is about 16 MiB hashed: 70 ms on the Mac. A program that needs no
+library and lends no names is not hashed.
+
+Where this differs from the text above:
+
+- `allow` takes a program's path, which must be there: it is read and hashed.
+- `allow` refuses a program that needs no library and lends a plugin no name.
+- The message for a changed program says the path as typed, and is by path: a changed
+  program at another place is told only that it may not use the library.
 
 ## 13. What changes in `docs/design-posix.md` 12.1
 

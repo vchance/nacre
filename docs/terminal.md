@@ -284,6 +284,10 @@ writes; where the pool cannot be written they last until the next start. A file 
 `unalias all` puts it aside. **An alias is no proof**: a stick made with another's identity gets its alias. The shell
 says so where the label differs, and where a stick was taken out and put in again (`docs/design-volumes.md` 5).
 
+`library add FILE` keeps a copy of a shared library, and `library allow NAME /PROGRAM` lets a program use it, so that
+it starts with no `--lib`; `library` lists who may use what. Both are known by their content. The list and the copies
+are in `.nacre`, which no other command writes (`docs/design-shared-libraries.md` 12.3).
+
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
 A stick that is read has one FAT32 volume that is not an EFI system partition. The stick the computer
