@@ -50,8 +50,7 @@ static WRONG: AtomicU64 = AtomicU64::new(0);
 static SIGNALS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// Counts of the two spinners; nonzero once started.
 static SPIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Times `TPIDR_EL0` held what it must not (`user::userreg`).
-#[cfg(target_arch = "aarch64")]
+/// Times the register of `user::userreg` held what it must not.
 static REGISTER: AtomicU64 = AtomicU64::new(0);
 
 user::program!(main);
@@ -68,7 +67,6 @@ fn stack(n: usize) -> Result<usize, Error> {
 /// thread and ends.
 extern "C" fn worker(n: usize) -> ! {
     // Before anything that enters the kernel: a new thread starts with zero.
-    #[cfg(target_arch = "aarch64")]
     if !user::userreg::fresh() {
         REGISTER.fetch_add(1, Relaxed);
     }
@@ -77,10 +75,8 @@ extern "C" fn worker(n: usize) -> ! {
             COUNTER.fetch_add(1, Relaxed);
         }
         let (a, b, c, d) = (k, !k, k * 3, k ^ n as u64);
-        #[cfg(target_arch = "aarch64")]
         user::userreg::write(user::userreg::THREADS);
         let answered = call(SERVICE, &Message::new(ECHO, [a, b, c, d]), 0, NEVER);
-        #[cfg(target_arch = "aarch64")]
         if !user::userreg::clean(user::userreg::THREADS) {
             REGISTER.fetch_add(1, Relaxed);
         }
@@ -124,7 +120,6 @@ fn start(n: usize, entry: extern "C" fn(usize) -> !) -> Result<u64, Error> {
 
 fn main(_: usize) {
     // The first thread of the domain, before its first system call.
-    #[cfg(target_arch = "aarch64")]
     if !user::userreg::fresh() {
         REGISTER.fetch_add(1, Relaxed);
     }
@@ -178,7 +173,6 @@ fn main(_: usize) {
         let _ = user::delete(signal.load(Relaxed));
     }
     let _ = user::delete(done);
-    #[cfg(target_arch = "aarch64")]
     user::userreg::report("threads", REGISTER.load(SeqCst) == 0);
     let expected = THREADS as u64 * CALLS * PER_CALL;
     if counter == expected && wrong == 0 && gone && unstartable {
