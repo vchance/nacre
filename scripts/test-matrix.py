@@ -6932,13 +6932,15 @@ print("absent: " .. select(2, package.loadlib("/lib/vector.so", "luaopen_absent"
 
 
 def lib_plugin_case(elf):
-    """Lua loads a C module it was handed, at a random address each time."""
+    """Lua loads a C module it was handed, at a random address each time: from the pool, and then from a USB
+    stick, by the stick's name."""
     run = "run --lib /lib/vector.so --read /plugin.lua /bin/lua /plugin.lua\r"
     said = ["norm: 5.0 longer", "started: 1 errno: true", "absent: luaopen_absent is not in that library"]
     script = [
         (["nacre shell; type help", "> "], run),
         (said + [posix_said(1, "lua", 0), "> "], run),
-        (said + [posix_said(2, "lua", 0), "> "], None),
+        (said + [posix_said(2, "lua", 0), "> "], "run --lib VOLUME-0000:vector.so --read /plugin.lua /bin/lua /plugin.lua\r"),
+        (said + [posix_said(3, "lua", 0), "> "], None),
     ]
     return {"bin/lua": elf, "lib/vector.so": plugin_so("vector"), "plugin.lua": PLUGIN_SCRIPT}, script
 
@@ -6965,7 +6967,10 @@ LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case}
 
 
 def lib_machine(what, note):
-    return dict(shell_files_machine(), name=f"x86-full-lib-{what}", runner=run_posix, what=what, note=note, c=True)
+    name = f"x86-full-lib-{what}"
+    # `plugin` has a stick too, and so the USB controllers of the `copy` lines.
+    base = usb_keyboard_machine(name, "full", note) if what == "plugin" else shell_files_machine()
+    return dict(base, name=name, runner=run_posix, what=what, note=note, c=True)
 
 
 POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
@@ -6980,7 +6985,8 @@ def posix_machine(what, note):
 
 def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
-    a USB stick instead, and is copied from it first, as a person would."""
+    a USB stick instead, and is copied from it first, as a person would.
+    `plugin`: a stick holds the library too."""
     what = machine["what"]
     elf = lua_elf() if what == "lua" or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
@@ -6990,24 +6996,32 @@ def run_posix(machine, name, log, timeout):
     stick = None
     if what == "stick":
         files = {}
+        on_stick = {"STARTCHK": elf}
+    else:
+        files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
+        on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what == "plugin" else None
+    if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
         stick = os.path.join(OUT, name + "-stick.img")
         with open(stick, "wb") as f:
-            f.write(stick_disk(usb_volume({"STARTCHK": elf})))
+            f.write(stick_disk(usb_volume(on_stick)))
         command += ["-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
                     "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
                     "-blockdev", f"driver=file,node-name=programs,filename={stick}",
                     "-device", "usb-storage,id=programs,drive=programs,bus=usb.0,port=1,removable=on"]
         served = lambda: "the stick is served" in log_text(log)
+    if what == "stick":
         script = [
             (["nacre shell; type help", "> "], ("the stick is served", served)),
             ([], "copy VOLUME-0000:STARTCHK check\r"),
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
         ]
-    else:
-        files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
+    elif what == "plugin":
+        # The stick is there before anything is typed that names it.
+        (first, typed), rest = script[0], script[1:]
+        script = [(first, ("the stick is served", served)), ([], typed)] + rest
     posix_pool(disk, files)
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
