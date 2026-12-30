@@ -99,13 +99,23 @@ pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(),
     let _ = session.close();
     made?;
     let mut incoming = Incoming::start_in(parent, name, grant)?;
-    for piece in bytes.chunks(PIECE) {
+    for piece in bytes.chunks(COPY_PIECE) {
         if let Err(failure) = incoming.write(piece) {
             incoming.abandon();
             return Err(failure);
         }
     }
     incoming.finish()
+}
+
+/// Removes `name` from the folder `parent` of the top one, if it is there.
+pub fn discard(grant: u64, parent: &str, name: &str) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = folder(&mut session, 0, parent)
+        .and_then(|dir| remove_if_there(&mut session, dir, 0, name))
+        .map_err(said);
+    let _ = session.close();
+    done
 }
 
 const IN_THE_WAY: &str = "a file is called .nacre: rename it";
@@ -819,6 +829,20 @@ pub(super) const LIBRARY: Words = Words {
     not_a_file: "--lib takes a file",
     empty: "--lib takes a shared library: the file is empty",
     large: "too much for --lib: 4 MiB at most, all libraries together",
+};
+
+/// Of a file `library` is given.
+pub(super) const ADDED: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "not a shared library: the file is empty",
+    large: "too large a library: 4 MiB at most",
+};
+
+/// Of one the list hands a program.
+pub(super) const LISTED: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "the file is empty",
+    large: "too much for the libraries: 4 MiB at most, all together",
 };
 
 /// The file at `path` as `--read` hands it over: a memory object of the

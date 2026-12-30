@@ -11,12 +11,13 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -36,6 +37,8 @@ use user::{
 
 #[path = "shell/storage.rs"]
 mod storage;
+#[path = "shell/library.rs"]
+mod library;
 #[path = "shell/date.rs"]
 mod date;
 #[path = "shell/network.rs"]
@@ -335,6 +338,8 @@ struct Jobs {
     names: alias::Held,
     /// The default volume where `default` has changed it.
     default: Option<volumes::Chosen>,
+    /// What `library remove` was told and has not been told again.
+    library_pending: Option<nacre_linker::list::Hash>,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
 }
@@ -763,7 +768,7 @@ impl Jobs {
     fn read_libraries<'a>(
         &mut self,
         launch: &Launch<'a>,
-        libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
+        libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let mut left = storage::PROGRAM_MOST;
         for (n, path) in launch.libs.iter().copied().flatten().enumerate() {
@@ -771,7 +776,7 @@ impl Jobs {
                 .read_one(path, n, left, &storage::LIBRARY)?
                 .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))?;
             left -= file.bytes as u64;
-            libraries.push((path, file));
+            libraries.push((path.into(), file));
         }
         Ok(())
     }
@@ -814,7 +819,7 @@ impl Jobs {
         &mut self,
         launch: &Launch<'a>,
         image: &[u8],
-        libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
+        libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let machine = user::spawn::MACHINE;
         for (name, hash) in SHIPPED {
@@ -824,7 +829,7 @@ impl Jobs {
             };
             let mut needed = needs(Library::program(image, machine));
             let mut given = false;
-            for (n, &(path, ref file)) in libraries.iter().enumerate() {
+            for (n, (path, file)) in libraries.iter().enumerate() {
                 // SAFETY: `read_library` left `bytes` bytes mapped there,
                 // which nothing writes while this looks at them.
                 let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
@@ -858,7 +863,7 @@ impl Jobs {
             let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
             let ours = hash.is_some_and(|hash| hashes_to(bytes, hash));
             // Kept with the others, to be deleted whatever follows.
-            libraries.push((name, file));
+            libraries.push((name.into(), file));
             if !ours {
                 return Err(self.cannot(format_args!(
                     "{path} is not from the version of Nacre that is running: copy this version's {name} there"
@@ -887,7 +892,7 @@ impl Jobs {
     /// made for the program. `needing` is the program if it needs libraries.
     fn check_libraries<'a>(
         &mut self,
-        read: &[(&'a str, storage::ProgramFile)],
+        read: &'a [(Cow<'_, str>, storage::ProgramFile)],
         image: &'a [u8],
         needing: Option<&Library<'a>>,
         program: &str,
@@ -905,7 +910,7 @@ impl Jobs {
         }
         // What the start block holds of their names, and leaves room for.
         let mut listed = 0;
-        for (n, &(path, ref file)) in read.iter().enumerate() {
+        for (n, (path, file)) in read.iter().enumerate() {
             // SAFETY: `read_library` left `bytes` bytes mapped there, which
             // nothing writes until the capability is deleted, after the
             // program has started.
@@ -976,7 +981,7 @@ impl Jobs {
         launch: &Launch<'_>,
         image: &[u8],
         files: &[(&str, u64)],
-        read: &[(&str, storage::ProgramFile)],
+        read: &[(Cow<'_, str>, storage::ProgramFile)],
         arguments: &[&[u8]],
         pages: usize,
         place: usize,
@@ -1384,6 +1389,8 @@ impl System for Jobs {
                 // SAFETY: the program's file was just read there, `bytes`
                 // bytes of it, which nothing writes until it has started.
                 let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+                // Those of the owner's list first: they may need the system's.
+                shell.read_listed(&launch, image, &mut libraries)?;
                 shell.read_shipped(&launch, image, &mut libraries)?;
             }
             shell.unstopped()
@@ -1529,6 +1536,10 @@ impl System for Jobs {
         self.with_names(|shell, names| alias::run(command, sources, names, interrupt, shell))
     }
 
+    fn library(&mut self, command: LibraryCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.library_watched(command))
+    }
+
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;
@@ -1646,6 +1657,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,
+        library_pending: None,
     })
 }
 
