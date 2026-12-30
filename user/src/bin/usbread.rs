@@ -42,13 +42,14 @@ const BEAT_NS: u64 = 1_000_000_000;
 
 user::program!(main);
 
-fn main(_argument: usize) {
+fn main(argument: usize) {
     for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE, wiring::UNREADABLE] {
         user::slots::reserve(slot);
     }
     #[cfg(feature = "usb-crash-test")]
     user::slots::reserve(wiring::TEST);
-    if let Err(what) = run() {
+    // The argument is the USB port of the stick, as `usb-net=` writes one.
+    if let Err(what) = run(argument as u64) {
         println!("usbread: WRONG, {what}");
     }
 }
@@ -208,7 +209,7 @@ fn ask(slot: u64, what: &str) {
     }
 }
 
-fn run() -> Result<(), &'static str> {
+fn run(port: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
     map(buffer, AT.at(PAGES * 4096)).map_err(|_| "could not map the buffer")?;
@@ -218,6 +219,7 @@ fn run() -> Result<(), &'static str> {
     let number = clock();
     let limit = Limit::new(&clock);
     let mut server = Server::new(&disk, &limit, number);
+    server.set_port(port);
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");
     // Before anybody asks: a stick that cannot be read makes way for another.

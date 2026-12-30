@@ -7,14 +7,14 @@ mod common;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use common::{Build, Random, Shape, SMALL};
+use common::{gpt_named, Build, Random, Shape, SMALL};
 use nacre_blk::op as blk;
 use nacre_stick::client::{give_back, Client, Error, Failed, Link};
 use nacre_stick::disk::{Disk, Wire};
 use nacre_stick::server::{Buffer, Limit, Server};
 use nacre_stick::{
     decode_entries, op, split_path, typed, Entry, Seen, Status, BUFFER, LONG_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT,
-    PIECE, REQUEST_NS, VERSION,
+    PIECE, REQUEST_NS, VERSION, Facts, FACTS_MAX, LABEL_MAX, PARTITION_MAX,
 };
 
 /// A driver with a disk in memory, and the clock its reads move.
@@ -301,7 +301,7 @@ fn a_volume_that_cannot_be_read_is_said_and_the_next_call_answered() {
     serve(partitioned(0x0C), |server, _| {
         assert_eq!(server.borrow().probe(), Status::Ok);
         let memory = Memory::new();
-        assert_eq!(open(server, &memory), (Status::Ok, [77, 1, 0, 0]));
+        assert_eq!(open(server, &memory), (Status::Ok, [77, 1, 36, 0]));
         // A look at the volume takes nothing from the session.
         assert_eq!(server.borrow().probe(), Status::Ok);
         assert_eq!(named(server, &memory, op::LIST, b""), Status::Ok);
@@ -312,7 +312,7 @@ fn a_volume_that_cannot_be_read_is_said_and_the_next_call_answered() {
 fn a_dirty_volume_says_so() {
     let mut b = Build::new(SMALL);
     b.set_fat(1, 0x07FF_FFFF);
-    serve(b.finish(), |server, _| assert_eq!(open(server, &Memory::new()), (Status::Ok, [77, 0, 0, 0])));
+    serve(b.finish(), |server, _| assert_eq!(open(server, &Memory::new()), (Status::Ok, [77, 0, 36, 0])));
 }
 
 #[test]
@@ -563,6 +563,8 @@ struct Liar {
     calls: Rc<Cell<usize>>,
     /// Times the buffer was written.
     puts: Rc<Cell<usize>>,
+    /// The facts of `OPENED` have been taken: the buffer is what was lied.
+    opened: bool,
 }
 
 impl Link for Liar {
@@ -576,13 +578,16 @@ impl Link for Liar {
     }
 
     fn take(&mut self, into: &mut [u8]) {
+        let from = if std::mem::replace(&mut self.opened, true) { self.buffer.clone() } else { PLAIN.encode().unwrap() };
         for (i, byte) in into.iter_mut().enumerate() {
-            *byte = self.buffer.get(i).copied().unwrap_or(0);
+            *byte = from.get(i).copied().unwrap_or(0);
         }
     }
 }
 
-const OPENED: Result<(u32, [u64; 4]), Failed> = Ok((0, [9, 1, 0, 0]));
+/// The facts of a volume with nothing to say of itself.
+const PLAIN: Facts = Facts { serial: 0, sector: 512, sectors: 1, guid: None, label: Vec::new(), partition: String::new() };
+const OPENED: Result<(u32, [u64; 4]), Failed> = Ok((0, [9, 1, 36, 0]));
 
 fn lied(answer: [u64; 4], buffer: Vec<u8>) -> Client<Liar> {
     let link = Liar { answers: vec![OPENED, Ok((0, answer))], buffer, ..Liar::default() };
@@ -738,4 +743,83 @@ fn a_name_that_looks_like_an_earlier_one_is_told() {
     assert_eq!(take(b"MEETIN~2.TXT", Some("Meeting notes.txt")), (false, false));
     assert_eq!(take(b"MEETIN~2.TXT", Some("Meeting notes 2.txt")), (false, true));
     assert_eq!(take(b"other.txt", None), (true, true));
+}
+
+#[test]
+fn an_open_says_what_tells_the_volume_from_others_and_the_port() {
+    let mut b = Build::new(SMALL);
+    b.v[67..71].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    b.entry(2, b"MY STICK   ", 0x08, 0, 0);
+    let want = Facts {
+        serial: 0x0102_0304,
+        sector: 512,
+        sectors: SMALL.sectors() as u64,
+        guid: Some([8; 16]),
+        label: b"MY STICK   ".to_vec(),
+        partition: "Holiday".into(),
+    };
+    serve(gpt_named(&b.finish(), 0, "Holiday"), |server, _| {
+        server.borrow_mut().set_port(0x13);
+        let client = Client::open(Line { server, memory: Memory::new() }).unwrap();
+        assert_eq!((client.facts(), client.port()), (&want, 0x13));
+    });
+    // A refusal says the port too, and nothing else.
+    let mut ntfs = vec![0; 1 << 20];
+    ntfs[0] = 0xEB;
+    ntfs[2] = 0x90;
+    ntfs[3..11].copy_from_slice(b"NTFS    ");
+    ntfs[510..512].copy_from_slice(&[0x55, 0xAA]);
+    serve(ntfs, |server, _| {
+        server.borrow_mut().set_port(3);
+        let refused = Client::look(Line { server, memory: Memory::new() }).map(drop);
+        assert_eq!(refused, Err((Error::Status(Status::Ntfs), 3)));
+    });
+}
+
+#[test]
+fn facts_go_and_come_and_hostile_ones_are_refused() {
+    let longest = Facts {
+        serial: u32::MAX,
+        sector: 4096,
+        sectors: u64::MAX,
+        guid: Some([0xff; 16]),
+        label: vec![0xff; LABEL_MAX],
+        partition: "x".repeat(PARTITION_MAX),
+    };
+    for facts in [PLAIN, longest.clone()] {
+        assert_eq!(Facts::decode(&facts.encode().unwrap()), Some(facts));
+    }
+    assert_eq!(longest.encode().unwrap().len(), FACTS_MAX);
+    assert_eq!(Facts { label: vec![b'a'; LABEL_MAX + 1], ..PLAIN }.encode(), None);
+    assert_eq!(Facts { partition: "a".repeat(PARTITION_MAX + 1), ..PLAIN }.encode(), None);
+    let good = Facts { label: b"A".to_vec(), partition: "b".into(), ..PLAIN }.encode().unwrap();
+    assert!(Facts::decode(&good).is_some());
+    for length in (0..good.len()).chain([good.len() + 1]) {
+        let mut cut = good.clone();
+        cut.resize(length, 0);
+        assert_eq!(Facts::decode(&cut), None, "{length}");
+    }
+    // The sector size, the two flags, the lengths, a GUID that is not there,
+    // and a name that is not text.
+    for (at, value) in [(5, 3), (16, 2), (17, 12), (17, 0), (18, 109), (18, 0), (19, 1), (20, 1), (good.len() - 1, 0xff)] {
+        let mut bad = good.clone();
+        bad[at] = value;
+        assert_eq!(Facts::decode(&bad), None, "{at} {value}");
+    }
+    // Any bytes are taken or refused.
+    let mut random = Random(0x5eed);
+    for _ in 0..50_000 {
+        let mut bytes = good.clone();
+        for _ in 0..=random.below(4) {
+            let at = random.below(bytes.len());
+            bytes[at] = random.next() as u8;
+        }
+        bytes.truncate(random.below(bytes.len() + 1).max(36));
+        let _ = Facts::decode(&bytes);
+    }
+    // What `OPEN` says of their length, and a session of 0.
+    for words in [[9, 1, 0, 0], [9, 1, 35, 0], [9, 1, FACTS_MAX as u64 + 1, 0], [9, 1, u64::MAX, 0], [0, 1, 36, 0]] {
+        let open = Client::open(Liar { answers: vec![Ok((0, words))], ..Liar::default() }).map(drop);
+        assert_eq!(open, Err(Error::Answer), "{words:?}");
+    }
 }

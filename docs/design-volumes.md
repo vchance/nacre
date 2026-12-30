@@ -1,7 +1,7 @@
 # Telling volumes apart
 
 Status: **accepted** by the owner, 2026-12-29, second version, with the recommended
-answers of section 13. The stages of section 12 are being built; none is yet. Written
+answers of section 13. The stages of section 12 are being built; stage 1 is. Written
 against `18444c96` (`master`) and `8f5fb65d` (`posix-1a`).
 
 **The owner's direction (2026-12-29):** a stick is not treated differently, it is
@@ -427,10 +427,16 @@ Read in December 2026.
 9. Fuchsia: <https://fuchsia.dev/fuchsia-src/concepts/process/namespaces>
 10. Genode: <https://genode.org/documentation/genode-foundations/24.05/components/Common_session_interfaces.html>, <https://www.genode.org/documentation/release-notes/14.05>
 
+**Checked while stage 1 was built** (2026-12-30), in the source of util-linux
+(`libblkid/src/superblocks/vfat.c`) and FreeBSD (`sys/fs/msdosfs/bootsect.h`,
+`sys/geom/label/g_label_msdosfs.c`), not in the FAT specification: a FAT32 serial is
+bytes 67 to 70 of the boot sector, the boot sector's copy of the label bytes 71 to 81,
+and the label is also the root folder's entry with the volume attribute. util-linux
+shows the root's; FreeBSD looks at the boot sector's first. **Nacre takes the
+root's alone**: the other is left behind by some that change a label.
+
 **Not verified:**
 
-- Where FAT keeps the label and the serial, and that systems other than Nacre keep the
-  label in the top folder: from memory. The FAT specification was not read for this.
 - Whether sticks sold in one batch share a serial. If they do, they behave as clones,
   and formatting one again helps.
 - That nothing but formatting changes a FAT volume's serial or a partition's GUID.

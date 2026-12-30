@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::boot::Layout;
 use crate::device::{Device, MAX_TRANSFER};
 use crate::dir::{short_name, Record};
-use crate::find::{find, probe, Place};
+use crate::find::{find, probe, table, Kind, Place};
 use crate::Error;
 
 /// The largest file that is written, or replaced. It bounds the memory a
@@ -78,6 +78,31 @@ impl<D: Device> Volume<D> {
     /// Where the volume is.
     pub fn place(&self) -> Place {
         self.place
+    }
+
+    /// The GPT partition the volume is in, with its own GUID and its name;
+    /// `None` on a disk with no GPT. The table is read again.
+    pub fn partition(&mut self) -> Result<Option<nacre_gpt::Partition>, Error> {
+        if !matches!(self.place.kind, Kind::Gpt(_)) {
+            return Ok(None);
+        }
+        let start = self.place.start;
+        Ok(table(&mut self.device, usize::MAX)?.into_iter().find(|part| part.start == start))
+    }
+
+    /// The serial number in the volume's boot sector. 0 where there is none.
+    pub fn serial(&self) -> u32 {
+        self.layout.serial
+    }
+
+    /// Bytes in one of the volume's sectors.
+    pub fn sector_bytes(&self) -> u32 {
+        self.layout.sector as u32
+    }
+
+    /// How many sectors the volume says it has.
+    pub fn sectors(&self) -> u64 {
+        self.layout.sectors
     }
 
     /// Whether the volume says it was not put away cleanly, or had errors.

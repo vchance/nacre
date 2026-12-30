@@ -39,6 +39,8 @@ mod date;
 mod network;
 #[path = "shell/stick.rs"]
 mod stick;
+#[path = "shell/volumes.rs"]
+mod volumes;
 use user::stick::wiring::SHELL as STICK;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
@@ -834,6 +836,17 @@ impl System for Jobs {
         self.attended(|shell| stick::copy(from, to, STICK, FILES, interrupt, shell))
     }
 
+    fn volumes(&mut self) -> Result<(), Refusal> {
+        let sources = volumes::Sources {
+            files: self.files.then_some(FILES),
+            off: self.off.files_off(),
+            stick: self.stick.then_some(STICK),
+            argument: self.argument,
+        };
+        let interrupt = self.interrupt;
+        self.attended(|shell| volumes::run(sources, interrupt, shell))
+    }
+
     fn has_clock(&self) -> bool {
         self.argument & WITH_TLS != 0
     }
@@ -879,6 +892,12 @@ impl System for Jobs {
                 writeln!(self, "console: {dropped} dropped, {resets} resets")?;
             }
             Err(_) => writeln!(self, "console: no counters")?,
+        }
+        // Only where there is a screen and it has been drawn on.
+        if let Ok([last, longest, count]) = self.console.pictures()
+            && count != 0
+        {
+            writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
         }
         // Where each Ctrl-C went: one that is kept came between a program's
         // prompt and its read.

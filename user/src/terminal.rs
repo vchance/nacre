@@ -18,6 +18,10 @@ pub const STATS: u32 = 1;
 /// interrupt keys that ended a read, signalled a watch and were kept for the
 /// next read.
 pub const INTERRUPTS: u64 = 1;
+/// In the first word of that request: the answer's words are instead how long
+/// the last picture of half the screen's lines or more took to draw and the
+/// longest of them, in microseconds, and how many there have been.
+pub const PICTURES: u64 = 2;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -138,6 +142,13 @@ impl Client {
     pub fn interrupts(&self) -> Result<[u64; 3], Failed> {
         let [read, watch, kept, _] = self.counters(INTERRUPTS)?;
         Ok([read, watch, kept])
+    }
+
+    /// The last and the longest time of a picture of half the screen's lines
+    /// or more, in microseconds, and how many there were; for the lender.
+    pub fn pictures(&self) -> Result<[u64; 3], Failed> {
+        let [last, longest, count, _] = self.counters(PICTURES)?;
+        Ok([last, longest, count])
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

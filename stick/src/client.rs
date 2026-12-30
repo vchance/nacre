@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{decode_entries, flag, op, Entry, Status, BUFFER, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
+use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
 
 /// Why a call brought no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +73,10 @@ pub struct Client<L> {
     number: u64,
     /// The volume was put away cleanly.
     clean: bool,
+    /// What `OPEN` said of the volume.
+    facts: Facts,
+    /// The USB port, 0 where it was not said.
+    port: u32,
     /// The open file's size.
     size: Option<u32>,
     /// The call that brought no answer.
@@ -92,16 +96,41 @@ impl<L: Link> Client<L> {
     /// Opens the stick's volume. A call that finds `usbread` gone is made once
     /// more: the next is answered by a new one or by whoever stands for it,
     /// and `Gone` twice means that there is no USB.
-    pub fn open(mut link: L) -> Result<Self, Error> {
-        let mut answer = answered(&mut link, op::OPEN, [VERSION, 0, 0, 0], true);
-        if answer == Err(Error::Call(Failed::Gone)) {
-            answer = answered(&mut link, op::OPEN, [VERSION, 0, 0, 0], true);
+    pub fn open(link: L) -> Result<Self, Error> {
+        Self::look(link).map_err(|(error, _)| error)
+    }
+
+    /// The same, and with a refusal the USB port it was said of (0: none).
+    pub fn look(mut link: L) -> Result<Self, (Error, u32)> {
+        let mut answer = link.call(op::OPEN, [VERSION, 0, 0, 0], true);
+        if answer == Err(Failed::Gone) {
+            answer = link.call(op::OPEN, [VERSION, 0, 0, 0], true);
         }
-        let [number, flags, ..] = answer?;
-        if number == 0 {
-            return Err(Error::Answer);
+        let (label, [number, flags, length, port]) = answer.map_err(|failed| (Error::Call(failed), 0))?;
+        let port = u32::try_from(port).unwrap_or(0);
+        match Status::of(label) {
+            Some(Status::Ok) => {}
+            Some(status) => return Err((Error::Status(status), port)),
+            None => return Err((Error::Answer, 0)),
         }
-        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, size: None, finished: None })
+        if number == 0 || length > FACTS_MAX as u64 {
+            return Err((Error::Answer, port));
+        }
+        let mut held = [0; FACTS_MAX];
+        let held = &mut held[..length as usize];
+        link.take(held);
+        let facts = Facts::decode(held).ok_or((Error::Answer, port))?;
+        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, facts, port, size: None, finished: None })
+    }
+
+    /// What tells this volume from others, as it was found when it was opened.
+    pub fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    /// The USB port of the stick, 0 where it was not said.
+    pub fn port(&self) -> u32 {
+        self.port
     }
 
     /// Whether the volume was put away cleanly.
