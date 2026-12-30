@@ -164,6 +164,9 @@ pub type Slot = u16;
 /// The slot of an object not yet given one.
 pub const UNASSIGNED: Slot = Slot::MAX;
 
+/// No domain pays for a context (`Object::Context::payer`).
+pub const NO_PAYER: u8 = u8::MAX;
+
 /// The kernel's own services that are capabilities, by the slot their
 /// capabilities carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +228,14 @@ pub enum Object<A: Arch> {
         budget: u32,
         period: u32,
         resume: u64,
+        /// The domain whose share of CPU pays for the budget, the last to
+        /// set it: its slot (`NO_PAYER` for none) and, in 32 bits, which use
+        /// of the slot it is.
+        payer: u8,
+        payer_generation: u32,
+        /// Its numbers were waiting for their first period (the scheduler
+        /// keeps what it knows of those before them).
+        unstarted: bool,
     },
     /// The authority to ask for devices: one, made at boot.
     DeviceControl,
@@ -340,6 +351,9 @@ impl<A: Arch> Object<A> {
             budget: 0,
             period: 0,
             resume: 0,
+            payer: NO_PAYER,
+            payer_generation: 0,
+            unstarted: false,
         }
     }
 

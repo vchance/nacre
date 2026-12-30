@@ -14,6 +14,7 @@ pub mod blockserve;
 pub mod boot;
 #[cfg(feature = "net-crash-test")]
 pub mod crashtest;
+pub mod deadline;
 pub mod files;
 pub mod latency;
 pub mod link;
@@ -27,6 +28,20 @@ pub mod stick;
 pub mod storetime;
 pub mod terminal;
 pub mod window;
+
+/// Waits until the contexts this program has deleted are off their cores and
+/// off its share: what a context had ahead of its rate stays counted until
+/// its zero-lag time or, gathered with others, up to two of the longest
+/// periods (`docs/realtime.md` 7c).
+pub fn let_contexts_go(period: u64) -> Result<(), Error> {
+    let never = create_notification(BUDGET)?;
+    let waited = wait_until(never, u64::MAX, clock() + 2 * period + 1_000_000);
+    delete(never)?;
+    match waited {
+        Err(Error::TimedOut) => Ok(()),
+        other => other.map(drop),
+    }
+}
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
 pub mod userreg;

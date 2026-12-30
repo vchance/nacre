@@ -13,11 +13,49 @@ use crate::sync::{Guard, SpinLock, rank};
 use crate::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 use crate::sync::atomic::{self, AtomicU64, AtomicUsize};
 
-/// A ring of at most `N` entries, highest priority first and in the order
-/// they came within one. Priority 0 is best-effort: an entry with it goes to
-/// the back.
+/// How urgent a piece of work is: greater runs first (`docs/realtime.md`
+/// 7c). The driver band by level, above every reservation by deadline, above
+/// best effort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rank(u64);
+
+impl Rank {
+    const BAND: u64 = 1 << 63;
+    const RESERVATION: u64 = 1 << 62;
+
+    pub const BEST_EFFORT: Rank = Rank(0);
+
+    /// A band level; 0 is best effort.
+    pub const fn band(level: u16) -> Rank {
+        if level == 0 {
+            Rank::BEST_EFFORT
+        } else {
+            Rank(Self::BAND | level as u64)
+        }
+    }
+
+    /// A reservation whose deadline is `at`, in nanoseconds: the earlier,
+    /// the greater. Deadlines from 2^62 on (146 years of running) are one.
+    pub const fn deadline(at: u64) -> Rank {
+        let last = Self::RESERVATION - 1;
+        let at = if at < last { at } else { last };
+        Rank(Self::RESERVATION | (last - at))
+    }
+
+    /// The band level, or 0 if it is not in the band.
+    pub const fn level(self) -> u16 {
+        if self.0 & Self::BAND != 0 {
+            self.0 as u16
+        } else {
+            0
+        }
+    }
+}
+
+/// A ring of at most `N` entries, greatest rank first and in the order they
+/// came within one. A best-effort entry goes to the back.
 pub struct Queue<T, const N: usize> {
-    entries: [Option<(u16, T)>; N],
+    entries: [Option<(Rank, T)>; N],
     head: usize,
     length: usize,
 }
@@ -32,40 +70,42 @@ impl<T, const N: usize> Queue<T, N> {
     }
 
     pub fn push(&mut self, run: T) {
-        self.push_at(0, run);
+        self.push_at(Rank::BEST_EFFORT, run);
     }
 
-    /// Puts `run` behind every entry of `priority` or higher. At most `N`
-    /// steps; none for priority 0.
-    pub fn push_at(&mut self, priority: u16, run: T) {
+    /// Puts `run` behind every entry of `rank` or greater. At most `N`
+    /// steps; none for best effort.
+    pub fn push_at(&mut self, rank: Rank, run: T) {
         // Each thread is in at most one queue, and the owner of the queues
         // makes room for what is left of one that has ended.
         assert!(self.length < N, "queue full");
         let mut at = self.length;
-        while at > 0 && self.priority_at(at - 1) < priority {
+        while at > 0 && self.rank_at(at - 1) < rank {
             let from = (self.head + at - 1) % N;
             self.entries[(self.head + at) % N] = self.entries[from].take();
             at -= 1;
         }
-        self.entries[(self.head + at) % N] = Some((priority, run));
+        self.entries[(self.head + at) % N] = Some((rank, run));
         self.length += 1;
     }
 
-    fn priority_at(&self, at: usize) -> u16 {
-        self.entries[(self.head + at) % N].as_ref().map_or(0, |entry| entry.0)
+    fn rank_at(&self, at: usize) -> Rank {
+        self.entries[(self.head + at) % N]
+            .as_ref()
+            .map_or(Rank::BEST_EFFORT, |entry| entry.0)
     }
 
-    /// The priority of the first entry; 0 if there is none.
-    pub fn highest(&self) -> u16 {
-        if self.length == 0 { 0 } else { self.priority_at(0) }
+    /// The rank of the first entry; best effort if there is none.
+    pub fn highest(&self) -> Rank {
+        if self.length == 0 { Rank::BEST_EFFORT } else { self.rank_at(0) }
     }
 
     pub fn pop(&mut self) -> Option<T> {
         self.pop_at().map(|(_, run)| run)
     }
 
-    /// As `pop`, with the entry's priority.
-    pub fn pop_at(&mut self) -> Option<(u16, T)> {
+    /// As `pop`, with the entry's rank.
+    pub fn pop_at(&mut self) -> Option<(Rank, T)> {
         if self.length == 0 {
             return None;
         }
@@ -81,14 +121,14 @@ impl<T, const N: usize> Queue<T, N> {
         self.remove_entry(|_, run| wanted(run))
     }
 
-    fn remove_entry(&mut self, mut wanted: impl FnMut(u16, &T) -> bool) -> Option<T> {
+    fn remove_entry(&mut self, mut wanted: impl FnMut(Rank, &T) -> bool) -> Option<T> {
         let mut found = None;
         for _ in 0..self.length {
             let entry = self.entries[self.head].take();
             self.head = (self.head + 1) % N;
             self.length -= 1;
             match entry {
-                Some((priority, run)) if found.is_none() && wanted(priority, &run) => {
+                Some((rank, run)) if found.is_none() && wanted(rank, &run) => {
                     found = Some(run);
                 }
                 // Back in the order they were in.
@@ -133,9 +173,9 @@ impl<T, const N: usize> Default for Queue<T, N> {
 /// queue non-empty tells it (`nudge`): it then starts a slice, or lets the
 /// new work run at once.
 ///
-/// Priorities (`docs/realtime.md`): each core records the priority of what it
-/// runs, written under its queue's lock by `next` and `set_running`. A push of
-/// a higher priority reads it under the same lock and interrupts the core, so
+/// Ranks (`docs/realtime.md`): each core records the rank of what it runs,
+/// written under its queue's lock by `next` and `set_running`. A push of a
+/// greater rank reads it under the same lock and interrupts the core, so
 /// either the core's look at its queue finds the entry or the push sees what
 /// the core went on to run.
 pub struct RunQueues<'a, T, const N: usize> {
@@ -167,7 +207,7 @@ pub enum Both<K> {
 #[repr(align(64))]
 pub struct CoreQueue<T, const N: usize> {
     queue: SpinLock<Queue<T, N>>,
-    running: AtomicUsize,
+    running: AtomicU64,
     /// How many entries it holds, for whoever asks without the lock.
     queued: AtomicUsize,
     /// How many entries were ever put in it, which `quiescent` compares.
@@ -179,7 +219,7 @@ impl<T, const N: usize> CoreQueue<T, N> {
     pub const fn new() -> Self {
         CoreQueue {
             queue: SpinLock::new(Queue::new()),
-            running: AtomicUsize::new(0),
+            running: AtomicU64::new(0),
             queued: AtomicUsize::new(0),
             pushes: AtomicU64::new(0),
         }
@@ -189,7 +229,7 @@ impl<T, const N: usize> CoreQueue<T, N> {
     pub fn new() -> Self {
         CoreQueue {
             queue: SpinLock::new(Queue::new()),
-            running: AtomicUsize::new(0),
+            running: AtomicU64::new(0),
             queued: AtomicUsize::new(0),
             pushes: AtomicU64::new(0),
         }
@@ -269,7 +309,7 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
     }
 
     /// Puts an entry in `core`'s queue, whose lock is held.
-    fn insert(&self, core: usize, queue: &mut Queue<T, N>, priority: u16, run: T) {
+    fn insert(&self, core: usize, queue: &mut Queue<T, N>, rank: Rank, run: T) {
         let mine = &self.cores[core];
         let mut refused = false;
         queue.remove_where(|queued| match (self.same)(queued, &run) {
@@ -281,7 +321,7 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
             Both::Stay => false,
         });
         if !refused {
-            queue.push_at(priority, run);
+            queue.push_at(rank, run);
         }
         mine.queued.store(queue.len(), Release);
         mine.pushes.store(mine.pushes.load(Acquire) + 1, Release);
@@ -295,19 +335,19 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
 
     /// Queues work on `core`, and wakes it if it sleeps.
     pub fn push(&self, core: usize, run: T) {
-        self.push_at(core, 0, run);
+        self.push_at(core, Rank::BEST_EFFORT, run);
     }
 
-    /// `push` with a priority. The work is `core`'s to run and no other's:
+    /// `push` with a rank. The work is `core`'s to run and no other's:
     /// `core` is interrupted if it sleeps or runs something lower, and told
     /// (`nudge`) if it is busy and this is the first entry of its queue.
-    pub fn push_at(&self, core: usize, priority: u16, run: T) {
+    pub fn push_at(&self, core: usize, rank: Rank, run: T) {
         let (higher, first) = {
             let mut queue = self.lock(core);
             let first = queue.is_empty();
-            self.insert(core, &mut queue, priority, run);
+            self.insert(core, &mut queue, rank, run);
             (
-                usize::from(priority) > self.cores[core].running.load(SeqCst),
+                rank > self.running(core),
                 first,
             )
         };
@@ -320,23 +360,23 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         }
     }
 
-    /// The core now runs work of `priority`, which it did not get from its
-    /// queue. True if something queued is higher, so it should be preempted.
-    pub fn set_running(&self, core: usize, priority: u16) -> bool {
+    /// The core now runs work of `rank`, which it did not get from its
+    /// queue. True if something queued is greater, so it should be preempted.
+    pub fn set_running(&self, core: usize, rank: Rank) -> bool {
         let queue = self.lock(core);
-        self.cores[core].running.store(usize::from(priority), SeqCst);
-        queue.highest() > priority
+        self.cores[core].running.store(rank.0, SeqCst);
+        queue.highest() > rank
     }
 
-    /// The priority `core` last said it runs.
-    pub fn running(&self, core: usize) -> u16 {
-        self.cores[core].running.load(SeqCst) as u16
+    /// The rank `core` last said it runs.
+    pub fn running(&self, core: usize) -> Rank {
+        Rank(self.cores[core].running.load(SeqCst))
     }
 
     /// Whether something queued on `core` is higher than what it runs.
     pub fn preempts(&self, core: usize) -> bool {
         let queue = self.lock(core);
-        usize::from(queue.highest()) > self.cores[core].running.load(SeqCst)
+        queue.highest() > self.running(core)
     }
 
     /// Whether an interrupt that is not the end of a slice should make `core`
@@ -344,9 +384,9 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
     /// otherwise something higher than what runs.
     pub fn waiting_above(&self, core: usize) -> bool {
         let queue = self.lock(core);
-        match self.cores[core].running.load(SeqCst) {
-            0 => !queue.is_empty(),
-            running => usize::from(queue.highest()) > running,
+        match self.running(core) {
+            Rank::BEST_EFFORT => !queue.is_empty(),
+            running => queue.highest() > running,
         }
     }
 
@@ -355,14 +395,14 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
     /// nobody is woken or told: the core is here, looking at its queue, and
     /// `done` does not mistake the moment for the end.
     pub fn requeue(&self, core: usize, run: T) -> Option<T> {
-        self.requeue_at(core, 0, run)
+        self.requeue_at(core, Rank::BEST_EFFORT, run)
     }
 
-    /// `requeue` with the work's priority.
-    pub fn requeue_at(&self, core: usize, priority: u16, run: T) -> Option<T> {
+    /// `requeue` with the work's rank.
+    pub fn requeue_at(&self, core: usize, rank: Rank, run: T) -> Option<T> {
         {
             let mut queue = self.lock(core);
-            self.insert(core, &mut queue, priority, run);
+            self.insert(core, &mut queue, rank, run);
         }
         let next = self.next(core);
         self.done();
@@ -406,14 +446,14 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         }
     }
 
-    /// Work from this core's queue, and records its priority as what the
+    /// Work from this core's queue, and records its rank as what the
     /// core runs; none if the queue is empty, whatever other cores have.
     /// Counts the core as busy before the queue lock is let go, so that
     /// `quiescent` never sees the work in neither place.
     pub fn next(&self, core: usize) -> Option<T> {
         let mut queue = self.lock(core);
-        if let Some((priority, run)) = queue.pop_at() {
-            self.cores[core].running.store(usize::from(priority), SeqCst);
+        if let Some((rank, run)) = queue.pop_at() {
+            self.cores[core].running.store(rank.0, SeqCst);
             self.busy.fetch_add(1, SeqCst);
             return self.taken(core, &queue, Some(run));
         }

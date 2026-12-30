@@ -930,7 +930,7 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 4, 5, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 5, 0, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after the last does not exist.
     assert_eq!(

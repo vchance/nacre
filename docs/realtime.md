@@ -1,8 +1,9 @@
 # Real-time scheduling
 
-Status: stages 1 to 4 (section 5) are built: fixed priorities, bounded
-paths, budgets and periods on scheduling contexts (7a, ABI 3.4), and
-admission with a split share (7b, ABI 3.5). Stages 5 and 6 follow the
+Status: stages 1 to 5 (section 5) are built: fixed priorities, bounded
+paths, budgets and periods on scheduling contexts (7a, ABI 3.4), admission
+with a split share (7b, ABI 3.5), and the deadline class with the driver band
+(7c, ABI 5.0, approved by the owner 2026-12-30). Stages 5 and 6 follow the
 owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision 6;
 12b, decisions 4 and 5; 12h): **deadline-scheduled reservations with a
 utilisation test, plus a band of 16 fixed priorities for drivers**, in place
@@ -133,7 +134,7 @@ behaving as before.
    at `CONTEXT_SET`, refused with `NOT_ADMITTED`; a domain's share of CPU,
    split among its children by `DOMAIN_CEILING` and charged at
    `CONTEXT_BIND`.
-5. **The deadline class and the driver band (not built).** Reservations
+5. **The deadline class and the driver band (section 7c).** Reservations
    queued by deadline; the band cut to 16 levels, every band context with a
    budget.
 6. **Donation** (IPC step 10, not built): a passive server runs on its
@@ -246,6 +247,7 @@ yet, so today the second wait is nothing and the first is what it was.
 | A step of freeing memory that is being freed (`Objects::free_step`; by the call that dropped it before it answers, a `DESTROY`, the steps of a domain's end, or an `ALLOCATE` its budget cannot pay otherwise, docs/limits.md 4.4 step 3) | global | at most 512 pages marked free, no zeroing, and the frames of the tree that listed them (at most 3, and the root with the last page); two holds of the budget's lock, a constant each, and one refund. The caller is preemptible between steps | fixed (L2 step 3). Tests: `tests/large.rs` `deleting_the_last_capability_to_a_large_object_frees_it_in_bounded_steps`, `memory_left_being_freed_by_a_stopped_thread_is_freed_by_the_next_allocate`; `tests/frames.rs` `a_large_tree_is_freed_in_steps_of_as_many_pages_as_asked` |
 | Closing an endpoint, a notification or reply object going | global | 64 wake-ups. For an endpoint, also the fault handlers and pagers that name it, from its own two rings, at most 16 a hold (`HANDLER_BATCH`): a `DESTROY` closes the endpoint in the first and comes back for the rest; a `DELETE`, a `REVOKE` or a domain's end that is deleting the last capability that receives closes the pagers, counted as the mappings of that hold, before the capability goes (a domain's end closes the endpoint and wakes who is queued there first, whatever is left of the hold). Each handler looks at the faulted threads (64), each pager at its region's faults in flight. Tests: `tests/regions.rs` `pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold`, `pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers` | small |
 | `SPLIT`, `CREATE`, `THREAD_CREATE`, `DOMAIN_CREATE` | global | a few pages zeroed; tables of 64 and less searched | small |
+| A domain's end that leaves contexts it set, held by others (ABI 5.0, `priority::return_share`) | global | every slot of every capability table looked at once, 1 024 places, and for each that names a context its object read, one of at most 4 kept records looked for, and written if the ended domain paid; before that, the records in the ended domain's 4 places are counted whole | small: 25 us to move 896 contexts to their new payer (measured on a host, release build, not on a machine) |
 | `DEVICE_MEMORY`, `PORTS_CREATE`, port capabilities | global | 32 claims; on a PC the screen's hand-over fills and redraws the kernel's strip; a port bitmap and a shootdown | remains (screen) |
 | Looking for faults nothing can answer (`settle`) | global | nothing unless a thread waits for a fault handler; then one search: one sweep of the 16 tables (1 024 places) and one of the 64 thread records, at most 65 536 matches of a capability against a waiting thread (each may compare two slots: a thread whose fault is to be delivered again counts at both its handlers, which the search reads, up to two for each such thread), and at most 17 passes over 64 faulted threads of 16 masks each, which read no table (estimates, from the code; not timed). `settle` searches again for each thread it finds lost, searches for another before each fault it delivers again, and delivering one searches at most once for each of its two handlers: no bound is proved on how often one thread is lost, so none on the sweeps of a hold; with 64 threads each lost once it is up to 256 sweeps (64 that find one, 64 that find no more, 128 for delivering), 262 144 places (estimate). A fault being taken that finds no handler is tried once more after what is lost has been moved, and one that finds no pager takes back those that have only to move and tries once more; they are of those 64, so this adds up to 5 sweeps (261, 267 264 places), and nothing to a fault that is delivered at the first try. A new pager (`redeliver_pager_waits`) does the latter for each waiter it cannot take, up to 2 sweeps more for each of them (128, if all 64 wait and none can be delivered). Before the tables were read once, one search alone could read about 1.1 M places at this size (estimate) | remains, smaller |
 | Shootdown wait (pages or ports) | global | the other cores that are in a program leave it: one interrupt each. A core in the kernel is not waited for | small |
@@ -309,7 +311,7 @@ ABI 3.4, `feature::BUDGETS` (3.3 is the DMA calls, added at the same time). Noth
 
 - `CONTEXT_SET (context, priority, core, budget, period)`: the two new words
   are nanoseconds. Both 0 is "no budget", stage 1's context, which stays
-  until stage 5 requires one. Otherwise the period is 1 ms to 1 s and the
+  until stage 5 requires one (7c does). Otherwise the period is 1 ms to 1 s and the
   budget 10 us to the period (`sched::PERIOD_MIN_NS`, `PERIOD_MAX_NS`,
   `BUDGET_MIN_NS`), else `INVALID`.
 - `CONTEXT_NOTIFY (context, notification, bits)` (43): each overrun of the
@@ -512,9 +514,10 @@ core; a domain the kernel starts has one a core of the machine). It is
 spent two ways, and both are refused with `NOT_ADMITTED` beyond what is
 left:
 
-- `CONTEXT_BIND` of a context with a budget to a thread of the domain takes
-  Q/T of it (rounded up), for as long as the binding lasts; `CONTEXT_SET`
-  of a bound context takes or returns the difference.
+- `CONTEXT_SET` takes what the context counts for from the share of the
+  caller's domain, until the context goes (7c, since ABI 5.0; as built in stage 4
+  it was `CONTEXT_BIND` that took Q/T from the bound thread's domain, for as
+  long as the binding lasted).
 - `DOMAIN_CEILING (domain, level, share)` gives the child that much of the
   caller's own share: a split, taken from the giver while the child lives
   and returned when the child's domain ends, or when the giver lowers it
@@ -522,10 +525,10 @@ left:
   gave a child its share may change it; another holder of the capability
   may change the level and must pass the share as it is.
 
-A new domain's share is 0: it can bind no context with a budget until it is
-given one. If the giver ends first the child keeps what it has, and that
-part is not returned to the giver's own giver (it would be counted twice):
-it is lost until the child ends too, and then for good. The share limits
+A new domain's share is 0: it can set no context until it is given one. If
+the giver ends first the child keeps what it has, and the giver's own giver
+is the child's from then on: it may change the child's share, if it holds a
+capability to the domain with `CONTROL`, and has it back when the child ends (ABI 5.0; before, that part was lost). The share limits
 what a domain's threads may be promised in total, over all cores; the
 per-core test limits what a core promises. Both must hold.
 
@@ -539,7 +542,7 @@ of section 8, and the kernel still runs stage 1's priorities: a context
 with a budget is throttled and counted, but which of two ready contexts
 runs is by priority, not by deadline, and a context with a priority and no
 budget is still admitted to anything, counted nowhere, and can keep its
-core. Stage 5 closes both.
+core. Stage 5 (7c) closes both.
 
 **Tests.** `tests/admit.rs`: the arithmetic against the one-core simulator
 (section 8). `tests/admission.rs`: what `CONTEXT_SET` admits and refuses on
@@ -551,6 +554,178 @@ core's contexts and every domain's share up from nothing. No new loom
 model: every path here holds the world lock exclusively and nothing reads
 the sums without it. Matrix (`user/src/reserve.rs`): a second budget the
 core cannot keep is refused with `NOT_ADMITTED` and the first goes on.
+
+## 7c. Stage 5: the deadline class and the band (as built)
+
+ABI 5.0 (**approved by the owner 2026-12-30**; `abi/CHANGELOG.md`),
+`feature::DEADLINE`.
+
+**No machine with more than 4 cores has run this stage.** The 8-core `scale`
+boots run on Ubicloud, which is switched off, and the owner allowed the merge
+without them (2026-12-30).
+
+**Two kinds of context, one call.** `CONTEXT_SET (context, level, core,
+budget, period)`. Every context that is set has a budget and a period;
+without them it is refused (`INVALID`). Level 1 to 16
+(`sched::LEVELS`) makes a **band context**; level 0 makes a
+**reservation**. Levels above 16 are refused (`INVALID`), by
+`CONTEXT_SET` and by `DOMAIN_CEILING`. A domain the kernel starts has
+ceiling 16.
+
+**Who pays (decided 2026-12-30: it changes owner decision 12h.3, which
+charged the share at `CONTEXT_BIND`).** `CONTEXT_SET` takes from the
+share of the *caller's* domain what the context's core counts for it (Q/T
+for a band context, (Q + L)/T for a reservation, so that the share bounds
+what it can take of the cores),
+and it stays taken until the context goes, bound or not. `CONTEXT_BIND`
+takes nothing. Without this a domain with a tenth of a core could set
+several contexts of a tenth, bind them in turn and run them all, and fill
+the cores' admission with contexts it never bound.
+
+- *A second holder sets it:* the caller pays the new numbers, and whoever
+  paid before is free of it (at the zero-lag time, below). The same numbers
+  set by another domain change the payer too, so a domain with no share
+  cannot set a context it was given; it can bind it.
+- *A context passed to another domain* stays paid by the domain that set it:
+  a giver goes on paying for a context it passed on until its last holder
+  deletes it, or the budget that paid for the object is destroyed.
+- *The paying domain ends:* what it was given goes back to its giver, as
+  before, and the contexts it set that others still hold are the giver's to
+  pay, out of what came back. What it gave to domains that outlive it
+  stays given, now by its giver. With no giver, nobody's share is taken or
+  returned. (The kernel finds them by one pass over the capability
+  tables as the domain ends.)
+- *A share is lowered:* never below what is taken (what is set, what is
+  still leaving and what was given on): `NOT_ADMITTED`.
+
+So a sandbox, whose share is 0, can set nothing. A share is guaranteed CPU
+with any ceiling, 0 included. A reservation is above no ceiling. A band
+context whose level a lowered ceiling cuts to 0 runs as best effort, still
+with its budget; it does not become a reservation.
+
+**The zero-lag time.** A context that has had more of its period than its
+rate gives by now is ahead: it has had what a supply at Q/T would have given
+it by d - left*T/Q (d if the budget is used up). Until then its rate is not
+free:
+
+- *Deleted* (or its budget destroyed): its core and its payer's share count
+  it until then. An unbound context has no account, so the end of the period
+  it used any budget in stands for the time. A debt carried past the period
+  is not added: it is time already had.
+- *Given new numbers, a new core or the other class:* the old rate is
+  counted until then on the old core, beside the new, and the new period
+  starts then: at once for a context that is not ahead. Until then the
+  thread waits. On the same core the core and the share count the larger of
+  the old and the new, term by term, since the context never has both: a
+  running context can lower its rate at the same period (a shorter period,
+  or one the core counts in another bucket, can be refused). Numbers that are replaced
+  before their first period began have had nothing: they go at once, and
+  only what ran stays, once, however often a context is changed (but see the
+  places below). A core's and
+  a domain's sum hold what is leaving in two parts, one with a fixed time and one gathering behind it, so nothing is
+  counted longer than two periods of the longest, and the bound does not
+  grow with the number of changes.
+- *Unbound from a running thread:* the time its core has not charged is not
+  known, so the budget of the period is taken as used up.
+- *Changed while its thread runs on another core:* the same, until that core
+  charges it, which it does at once, being told to look again; then the
+  zero-lag time is exact. The counted old rate keeps the period's end.
+
+The counting errs towards refusing: a change can be refused `NOT_ADMITTED`
+only because an old rate still counts (a move needs both rates, each on its
+core, and a payer that changes pays beside the old one), and be admitted
+later.
+
+To take the old numbers out of the larger-of count again, the kernel keeps
+what ran in a record. Each domain has 4 places for these (64 in all,
+`priority::KEPT`), and a record takes one of the domain that pays for the
+context. A domain that has used its own has the whole old rate counted
+beside the new until its time, which refuses more, never less, and there a
+change can be refused, a lowering too. A context that is deleted frees its
+place. When a paying domain ends, its records move with their contexts to
+free places of its giver; where the giver has none, what a record held is
+counted whole until its time, and then the core and the giver's share can
+refuse for that time what they would else admit, to other domains on that
+core too. Apart from that, a domain that has used its places costs only
+itself.
+
+**Order on a core.** The band by level, then reservations by deadline
+(earliest first), then best effort; first in first out among equals,
+which take turns at the 10 ms slice. A push of something greater than what
+a core runs interrupts it, as in stage 1: an earlier deadline preempts a
+later one. A queue entry carries one number (`queue::Rank`) that says all
+of this; a core's queue is one ring sorted by it, and the core records the
+rank it runs.
+
+**Nothing is stolen.** Stage 3 removed stealing altogether, so there is no
+stealing to keep to best effort.
+
+**The wake rule** (`core/src/reserve.rs`, section 8's constant bandwidth
+server) applies to a reservation when its thread becomes ready after
+waiting, whether it is queued or handed a core directly by its caller.
+First the periods that ended are rolled over (on 7a's grid, which pays
+debts). Then, if what is left is more than the rate allows
+(`left * T > (d - now) * Q`), a new period starts: d = now + T, left = Q.
+Else it goes on with what is left and d. A thread that slept past its
+deadline is therefore due a period from its wake. The one difference from
+section 8's wording: if the period it wakes in is paying for an overrun,
+and what that leaves is within the rate, it keeps the grid's deadline, which
+is the earlier one, and does not get the debt back.
+
+`CONTEXT_SET` does not use it: a change starts a period at the zero-lag
+time, above, for both classes. A band context otherwise keeps 7a's fixed
+grid. Throttling, payback, the unbind rule and the counting of misses are
+7a's.
+
+**The key follows the account.** The scheduler keeps each thread's current
+deadline in one word, written under the account's lock whenever the
+account changes. A core ranks what it holds by it before each run, so a
+thread whose period rolled over while it ran gives way to an earlier
+deadline. A queued entry keeps the deadline it was pushed with; if that
+period ends while it still waits (which admission is there to prevent), it
+runs early once and is ranked anew.
+
+**Admission** is 7b's with the two classes told apart: a reservation is
+counted as `Class::Reservation`, a band context as `Class::Band`
+(`core/src/admit.rs`, unchanged).
+
+**Bounds.** A core's queue holds at most `MAX_THREADS` (64) entries, one a
+thread slot. A push looks at no more than 64 entries to drop a stale one of
+the same slot and moves no more than 64 to put the new one in its place;
+taking the next entry is constant; taking a named thread out looks at each
+core's queue, at most 64 entries each. Nothing is added to what is done
+under the world lock. The ring is bounded by a constant, so section 10's
+N lists and bitmap were not needed.
+
+**Not covered**, beside what section 8 lists:
+
+- The counter of missed periods omits every period in which the thread
+  waited at any moment, however briefly, and the one in which it was bound;
+  periods while unbound are not counted at all. A thread that waits once a
+  period and then gets too little is not seen by it. The simulator checks
+  each job's own deadline instead.
+- A thread blocked and woken before its core parked it counts as never
+  having waited.
+- `user`'s lock (section 9) is unchanged, and no server inherits a
+  deadline until donation (stage 6).
+
+**For stage 6.** The account and the published deadline are indexed by the
+slot of the thread that runs on the context. Donation moves a context to
+another thread, so it needs one indirection (which account a thread runs
+on) rather than a move of the account. The queue needs nothing: a server
+running on a donated context is ranked by that account.
+
+**Tests.** `tests/queue.rs`: the ranks, against a model. `tests/reserve.rs`:
+the wake rule against the tick model. `tests/deadline.rs`: the calls; and a
+simulator of one core that drives the real scheduler and queues, in which no
+admitted set of band contexts and reservations, sleeping and waking at
+random, misses a period by the counter or a job's own deadline; directed
+cases that fail if the order or the wake rule is wrong, or if a context
+that ran ahead is replaced, moved or given new numbers too soon.
+`tests/review.rs` and `tests/admission.rs`: unbinding a running thread, who
+pays, and the words that must be 0. Loom: a replenishment of a reservation against a wake and
+against an unbind. Matrix (`user/src/deadline.rs`, run by `threads`): two
+reservations and a band thread that spins, on one core; no period is missed.
 
 ## 8. Reservations in detail (proposal)
 
@@ -750,7 +925,8 @@ reservation, which stage 1 has no word for. The programs in the repository
 use levels 1 and 5, which stay valid for any N of 8 or more. Until stage 3
 is built nothing changes.
 
-**The list** (not done; file names as they are today):
+**The list** (as planned; stage 5's part is done, section 7c says where it
+differs; donation is not done):
 
 | Where | Change |
 |---|---|

@@ -652,7 +652,7 @@ fn loom_priority_work_reaches_its_own_core() {
         }));
         let pusher = {
             let queues = queues.clone();
-            thread::spawn(move || queues.push_at(1, 3, 5))
+            thread::spawn(move || queues.push_at(1, crate::queue::Rank::band(3), 5))
         };
         assert_eq!(queues.next(0), None, "another core's work");
         queues.idle_enter(1);
@@ -675,14 +675,14 @@ fn loom_a_switch_to_lower_work_sees_a_higher_push() {
         let queues = Arc::new(RunQueues::<u8, 2>::leaked(1, |core| {
             KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
         }));
-        queues.push_at(0, 7, 1);
+        queues.push_at(0, crate::queue::Rank::band(7), 1);
         queues.next(0).unwrap();
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
         let pusher = {
             let queues = queues.clone();
-            thread::spawn(move || queues.push_at(0, 5, 2))
+            thread::spawn(move || queues.push_at(0, crate::queue::Rank::band(5), 2))
         };
-        let preempt = queues.set_running(0, 3);
+        let preempt = queues.set_running(0, crate::queue::Rank::band(3));
         pusher.join().unwrap();
         assert!(
             preempt || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 1 != 0,
@@ -697,12 +697,12 @@ fn loom_a_switch_to_lower_work_sees_a_higher_push() {
 fn loom_moving_a_queued_entry_runs_it_once() {
     check(|| {
         let queues = Arc::new(RunQueues::<u8, 2>::leaked(2, |_| {}));
-        queues.push_at(0, 2, 5);
+        queues.push_at(0, crate::queue::Rank::band(2), 5);
         let mover = {
             let queues = queues.clone();
             thread::spawn(move || {
                 if queues.remove_where(|&run| run == 5).is_some() {
-                    queues.push_at(1, 4, 5);
+                    queues.push_at(1, crate::queue::Rank::band(4), 5);
                 }
             })
         };
@@ -1209,7 +1209,7 @@ impl Host for LoomHost {
         fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
             context.result = Some(values);
         }
-        fn enqueue(core: usize, _priority: u16, run: Run<&FakeContext>) {
+        fn enqueue(core: usize, _rank: crate::queue::Rank, run: Run<&FakeContext>) {
             let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
             RUNS.lock().unwrap().push((core, run.thread, result));
         }
@@ -2741,9 +2741,10 @@ const LARGE: u64 = 9;
 /// The answers a model's racing call was given, over all its interleavings:
 /// a model that means to show a call cut half way checks that it was.
 /// `two_threads`, with `t` bound to a scheduling context of budget `Q_NS`
-/// every `T_NS` on core 1, which has run it until the budget is spent. The
-/// context's slot, and when its period ends.
-fn spent_thread(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId) -> (usize, usize, u64, u64) {
+/// every `T_NS` on core 1 (a band context of `level`, or at level 0 a
+/// reservation), which has run it until the budget is spent. The context's
+/// slot, and when its period ends.
+fn spent_thread(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId, level: u64) -> Spent {
     s.set_cores(2);
     let (m, t, cap) = two_threads(s, budget, notification);
     let Done::Ran([status::OK, sc, ..]) = syscall(
@@ -2756,12 +2757,22 @@ fn spent_thread(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId) -> (us
         panic!("no context");
     };
     let ok = Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(syscall(s, m, 0, call::CONTEXT_SET, [sc, 1, 1, Q_NS, T_NS, 0, 0, 0]), ok);
+    assert_eq!(syscall(s, m, 0, call::CONTEXT_SET, [sc, level, 1, Q_NS, T_NS, 0, 0, 0]), ok);
     assert_eq!(syscall(s, m, 0, call::CONTEXT_BIND, args([sc, cap, 0, 0])), ok);
     let deadline = machine::now() + T_NS;
     machine::advance(Q_NS);
     assert_eq!(s.charge(s.id(t), machine::now(), Q_NS), machine::now());
-    (m, t, sc, deadline)
+    Spent { m, t, cap, sc, deadline }
+}
+
+/// What `spent_thread` leaves: the domain's first thread, the one with the
+/// context, its capability and the context's, and when the period ends.
+struct Spent {
+    m: usize,
+    t: usize,
+    cap: u64,
+    sc: u64,
+    deadline: u64,
 }
 
 const Q_NS: u64 = 2_000_000;
@@ -2787,11 +2798,20 @@ fn give_up(s: &Sched, t: usize) -> crate::scheduler::Yielded {
 /// longer.
 #[test]
 fn loom_a_replenishment_racing_an_unbind_queues_the_thread_once() {
+    replenishment_racing_an_unbind(1);
+}
+
+#[test]
+fn loom_a_reservations_replenishment_racing_an_unbind_queues_the_thread_once() {
+    replenishment_racing_an_unbind(0);
+}
+
+fn replenishment_racing_an_unbind(level: u64) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    check_big(|| {
+    check_big(move || {
         let (s, budget, _) = world();
         let notification = s.create_unowned(Object::notification());
-        let (m, t, sc, deadline) = spent_thread(&s, budget, notification);
+        let Spent { m, t, sc, deadline, .. } = spent_thread(&s, budget, notification, level);
         assert_eq!(give_up(&s, t), crate::scheduler::Yielded::Throttled);
         assert!(s.has_throttled());
         machine::advance(deadline - machine::now());
@@ -2821,19 +2841,29 @@ fn loom_a_replenishment_racing_an_unbind_queues_the_thread_once() {
 /// when it is due.
 #[test]
 fn loom_a_wake_out_of_budget_racing_a_replenishment_is_not_forgotten() {
+    wake_out_of_budget_racing_a_replenishment(1);
+}
+
+/// The same for a reservation, whose wake goes by the wake rule.
+#[test]
+fn loom_a_reservations_wake_out_of_budget_racing_a_replenishment_is_not_forgotten() {
+    wake_out_of_budget_racing_a_replenishment(0);
+}
+
+fn wake_out_of_budget_racing_a_replenishment(level: u64) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    check_big(|| {
+    check_big(move || {
         let (s, budget, _) = world();
         let notification = s.create_unowned(Object::notification());
-        let (m, t, sc, deadline) = spent_thread(&s, budget, notification);
-        // Set aside once and released by a new budget, which leaves core 1's
+        let Spent { m, t, cap, sc, deadline } = spent_thread(&s, budget, notification, level);
+        // Set aside once and released by an unbind, which leaves core 1's
         // note of its first replenishment behind, at the old period's end.
         assert_eq!(give_up(&s, t), crate::scheduler::Yielded::Throttled);
         let ok = Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(syscall(&s, m, 0, call::CONTEXT_SET, args([sc, 1, 1, 0])), ok);
+        assert_eq!(syscall(&s, m, 0, call::CONTEXT_BIND, args([sc, NONE, 0, 0])), ok);
         assert_eq!(s.next_replenishment(1), Some(deadline));
         machine::advance(deadline - machine::now());
-        assert_eq!(syscall(&s, m, 0, call::CONTEXT_SET, [sc, 1, 1, Q_NS, T_NS, 0, 0, 0]), ok);
+        assert_eq!(syscall(&s, m, 0, call::CONTEXT_BIND, args([sc, cap, 0, 0])), ok);
         let due = machine::now() + T_NS;
         // Core 1 takes it up again, and it spends its budget in a call that
         // blocks.

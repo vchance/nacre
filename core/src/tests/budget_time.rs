@@ -10,6 +10,7 @@
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::{ObjectId, rights};
 use crate::object::Object;
+use crate::queue::Rank;
 use crate::scheduler::{
     After, BUDGET_SLOT, Event, NO_SLOT, NONE, Placement, ThreadId, Yielded, call, kind, status,
 };
@@ -117,7 +118,7 @@ fn a_thread_out_of_budget_is_set_aside_until_its_next_period() {
     let event = run_for(&mut rig, id, MS);
     assert_eq!(event, rig.world.now() + MS, "half of it left");
     // Given up with budget left: back on its queue.
-    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, priority: 5 });
+    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, rank: Rank::band(5) });
     assert!(rig.scheduler.admit(id, 1).is_some());
     // The rest of it, and a little the core could not prevent.
     let event = run_for(&mut rig, id, MS + 7);
@@ -155,7 +156,7 @@ fn a_period_that_ends_with_budget_left_is_a_miss_if_the_thread_was_ready_through
     rig.world.advance(deadline - rig.world.now());
     rig.scheduler.charge(id, rig.world.now(), 0);
     run_for(&mut rig, id, MS);
-    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, priority: 5 });
+    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, rank: Rank::band(5) });
     rig.world.advance(T);
     assert!(rig.scheduler.admit(id, 1).is_some());
     rig.scheduler.charge(id, rig.world.now(), 0);
@@ -210,8 +211,9 @@ fn a_thread_woken_out_of_budget_is_set_aside_and_its_overrun_signalled() {
 
 #[test]
 fn what_ends_a_budget_puts_a_thread_set_aside_back() {
-    // Unbinding, taking the budget away, and deleting the context.
-    for how in 0..3 {
+    // Unbinding, and deleting the context. (A budget cannot be taken away
+    // since ABI 5.0.)
+    for how in 0..2 {
         let (mut rig, p, _) = one();
         let (_, t, id, sc, _) = running(&mut rig, p);
         run_for(&mut rig, id, Q);
@@ -221,10 +223,6 @@ fn what_ends_a_budget_puts_a_thread_set_aside_back() {
             0 => {
                 rig.ok(p, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
                 (t, 1, 0)
-            }
-            1 => {
-                rig.ok(p, call::CONTEXT_SET, [sc, 5, 1, 0]);
-                (t, 1, 5)
             }
             _ => {
                 rig.ok(p, call::DELETE, [sc, 0, 0, 0]);
@@ -287,20 +285,29 @@ fn unbinding_and_binding_again_gives_no_second_budget_in_a_period() {
 }
 
 #[test]
-fn a_new_budget_takes_effect_at_the_next_period() {
+fn a_new_budget_takes_effect_at_the_zero_lag_time() {
     let (mut rig, p, _) = one();
     let (_, _, id, sc, deadline) = running(&mut rig, p);
+    let start = deadline - T;
     run_for(&mut rig, id, MS);
+    // Refused while both would not fit: the old stays counted till its
+    // zero-lag time beside the new.
+    assert_eq!(set(&mut rig, p, sc, 5, 1, 4 * MS, 20 * MS), failed(status::NOT_ADMITTED));
     rig.world.take_reschedules();
-    assert_eq!(set(&mut rig, p, sc, 5, 1, 4 * MS, 20 * MS), super::harness::Outcome::Reply([status::OK, 0, 0]));
+    assert_eq!(set(&mut rig, p, sc, 5, 1, MS, 20 * MS), super::harness::Outcome::Reply([status::OK, 0, 0]));
     assert_eq!(rig.world.take_reschedules(), [1], "its core looks again");
-    assert_eq!(info(&mut rig, p, sc), [0, 0, MS, 1, 4 * MS, 20 * MS, MS]);
-    // A smaller one cuts what is left at once.
-    assert_eq!(set(&mut rig, p, sc, 5, 1, MS / 2, 20 * MS), super::harness::Outcome::Reply([status::OK, 0, 0]));
-    assert_eq!(info(&mut rig, p, sc)[6], MS / 2);
-    rig.world.advance(deadline - rig.world.now());
-    assert_eq!(info(&mut rig, p, sc), [0, 0, MS, 2, MS / 2, 20 * MS, MS / 2]);
-    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), deadline + 20 * MS);
+    // Its core may have time not yet charged: until it says, the period's end.
+    assert_eq!(info(&mut rig, p, sc), [0, 0, MS, 1, MS, 20 * MS, 0]);
+    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), deadline);
+    // It says: 1 ms of 2 in 10 is paid for at 5 ms.
+    let event = run_for(&mut rig, id, 0);
+    assert_eq!(event, rig.world.now());
+    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), start + 5 * MS);
+    assert_eq!(give_up(&mut rig, id), Yielded::Throttled);
+    rig.world.advance(start + 5 * MS - rig.world.now());
+    assert!(rig.scheduler.replenish(1, rig.world.now()));
+    assert_eq!(info(&mut rig, p, sc), [1, 0, MS, 2, MS, 20 * MS, MS]);
+    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), start + 25 * MS);
     rig.check();
 }
 
@@ -448,7 +455,7 @@ fn unbinding_a_context_that_has_missed_periods_counts_no_miss_and_does_not_fail(
     rig.world.advance(deadline - rig.world.now());
     rig.scheduler.charge(id, rig.world.now(), 0);
     run_for(&mut rig, id, MS);
-    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, priority: 5 });
+    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, rank: Rank::band(5) });
     rig.world.advance(T);
     assert!(rig.scheduler.admit(id, 1).is_some());
     rig.scheduler.charge(id, rig.world.now(), 0);

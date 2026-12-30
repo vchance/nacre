@@ -620,18 +620,27 @@ pub fn version() -> Version {
     }
 }
 
+/// The ABI this library asks of the kernel. `NACRE_TEST_OLD_ABI`, which only
+/// `scripts/test-matrix.py` sets, builds a program that asks for 4.5, as one
+/// left on a disk from before 5.0 does.
+const NEEDS: (u64, u64) = match option_env!("NACRE_TEST_OLD_ABI") {
+    Some(_) => (4, 5),
+    None => (abi::VERSION_MAJOR, abi::VERSION_MINOR),
+};
+
 /// Exits with a message unless the kernel's ABI is one this library speaks:
 /// the same major version, and a minor at least the one it was built for.
 /// `program!` calls this once, at start.
 pub fn check_version() {
     let kernel = version();
-    if kernel.major != abi::VERSION_MAJOR || kernel.minor < abi::VERSION_MINOR {
+    let (major, minor) = NEEDS;
+    if kernel.major != major || kernel.minor < minor {
         println!(
             "abi mismatch: kernel {}.{}, program needs {}.{}+",
             kernel.major,
             kernel.minor,
-            abi::VERSION_MAJOR,
-            abi::VERSION_MINOR
+            major,
+            minor
         );
         exit()
     }
@@ -821,31 +830,43 @@ pub fn range_info(slot: u64) -> Result<RangeInfo, Error> {
     })
 }
 
-/// Sets the context's priority (higher runs first, 1 to `abi::sched::LEVELS`)
-/// and core (`abi::NONE`: this one). `Invalid` for a core there is not.
-pub fn context_set(context: u64, priority: u64, core: u64) -> Result<(), Error> {
-    syscall(call::CONTEXT_SET, [context, priority, core, 0]).map(drop)
-}
-
-/// As `context_set`, with a CPU budget: threads bound to the context run for
-/// at most `budget` nanoseconds in every `period`, and are set aside when it
-/// is used up until the next period begins (`docs/realtime.md` 7a). Zero for
-/// both takes the budget away. `Invalid` for a period outside
-/// `abi::sched::PERIOD_MIN_NS` to `PERIOD_MAX_NS` or a budget below
-/// `BUDGET_MIN_NS` or above the period. A new budget counts from the next
-/// period; a smaller one also cuts what is left of this one.
+/// Sets what the scheduling context is (`docs/realtime.md` 7c), its core
+/// (`abi::NONE`: this one) and its CPU budget: its thread runs for at most
+/// `budget` nanoseconds in every `period`, and is set aside when it is used up
+/// until the next period begins. `level` 1 to `abi::sched::LEVELS` is a place
+/// in the driver band, a higher one running first, above every reservation;
+/// `abi::sched::RESERVATION` (0) is a reservation, scheduled earliest
+/// deadline first (`context_set_reservation`). `Invalid` for a level out of
+/// range, a core there is not, a period outside `abi::sched::PERIOD_MIN_NS`
+/// to `PERIOD_MAX_NS` or a budget below `BUDGET_MIN_NS` or above the period;
+/// `NotPermitted` above the domain's ceiling; `NotAdmitted` if the core or
+/// this program's CPU share does not cover it: the program that sets a
+/// context pays for it, until the context is deleted. A new budget, period or
+/// core starts a period at once, or, for a context ahead of its rate, when it
+/// no longer is (`abi::call::CONTEXT_SET`).
 pub fn context_set_budget(
     context: u64,
-    priority: u64,
+    level: u64,
     core: u64,
     budget: u64,
     period: u64,
 ) -> Result<(), Error> {
     let [status, ..] = syscall8(
         call::CONTEXT_SET,
-        [context, priority, core, budget, period, 0, 0, 0],
+        [context, level, core, budget, period, 0, 0, 0],
     );
     check(status)
+}
+
+/// A reservation of `budget` every `period` on `core`: `context_set_budget`
+/// with no level.
+pub fn context_set_reservation(
+    context: u64,
+    core: u64,
+    budget: u64,
+    period: u64,
+) -> Result<(), Error> {
+    context_set_budget(context, abi::sched::RESERVATION, core, budget, period)
 }
 
 /// Has the kernel set `bits` of `notification` whenever the context's budget
@@ -896,16 +917,17 @@ pub fn context_bind(context: u64, thread: u64) -> Result<(), Error> {
     syscall(call::CONTEXT_BIND, [context, thread, 0, 0]).map(drop)
 }
 
-/// The highest priority the threads of the domain `domain` names may have.
-/// It is given no share of CPU, or loses the one it had: its threads can be
-/// bound to no context with a budget (`domain_share`).
+/// The highest level of the driver band the threads of the domain `domain`
+/// names may have, at most `abi::sched::LEVELS`. It is given no share of CPU,
+/// or loses the one it had: it can set no scheduling context
+/// (`domain_share`). Its threads can still be bound to one set for them.
 pub fn domain_ceiling(domain: u64, priority: u64) -> Result<(), Error> {
     domain_share(domain, priority, 0)
 }
 
 /// As `domain_ceiling`, and gives the domain `share` of this program's own
 /// CPU share, in parts per million of one core (`abi::sched::SHARE_WHOLE`):
-/// what contexts with budgets bound to its threads may add up to. It comes
+/// what the scheduling contexts it sets may add up to. It comes
 /// back when the domain ends or the share is lowered. `NotAdmitted` for
 /// more than this program has left, or less than the domain has spent;
 /// `NotPermitted` to change a share another domain gave.

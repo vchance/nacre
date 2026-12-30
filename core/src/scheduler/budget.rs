@@ -1,5 +1,5 @@
 //! CPU budgets (`docs/realtime.md` section 7a): the scheduler's side of
-//! `reserve`. A context bound to a thread has its account in a table here,
+//! `reserve`. A context with a thread that runs on it has its account in a table here,
 //! one entry a thread slot under a lock of its own, because the core that
 //! charges it holds no other lock.
 //!
@@ -29,6 +29,7 @@
 use super::*;
 use crate::cores::BootCell;
 use crate::sync::atomic::Ordering::SeqCst;
+use crate::queue::Rank;
 use crate::reserve::Account;
 
 /// What a bound scheduling context signals when its thread overruns its
@@ -47,7 +48,7 @@ pub(super) struct Overrun {
 pub struct CoreTime {
     next: AtomicU64,
     /// What the core has admitted (`docs/realtime.md` 7b).
-    load: SpinLock<crate::admit::CoreLoad>,
+    load: SpinLock<crate::admit::Ledger>,
 }
 
 impl CoreTime {
@@ -55,7 +56,7 @@ impl CoreTime {
     pub const fn new() -> CoreTime {
         CoreTime {
             next: AtomicU64::new(NEVER),
-            load: SpinLock::new(crate::admit::CoreLoad::EMPTY),
+            load: SpinLock::new(crate::admit::Ledger::EMPTY),
         }
     }
 
@@ -63,7 +64,7 @@ impl CoreTime {
     pub fn new() -> CoreTime {
         CoreTime {
             next: AtomicU64::new(NEVER),
-            load: SpinLock::new(crate::admit::CoreLoad::EMPTY),
+            load: SpinLock::new(crate::admit::Ledger::EMPTY),
         }
     }
 }
@@ -123,8 +124,8 @@ impl CoreTimes {
 /// Where a thread its core gave up goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Yielded {
-    /// On `core`'s queue, at `priority`.
-    Queue { core: usize, priority: u16 },
+    /// On `core`'s queue, at `rank`.
+    Queue { core: usize, rank: Rank },
     /// Nowhere: it is out of budget and has been set aside until its next
     /// period, when `replenish` queues it.
     Throttled,
@@ -142,15 +143,17 @@ impl<H: Host> Scheduler<H> {
     pub(super) fn with_load<R>(
         &self,
         core: usize,
-        f: impl FnOnce(&mut crate::admit::CoreLoad) -> R,
+        f: impl FnOnce(&mut crate::admit::Ledger) -> R,
     ) -> Option<R> {
         let time = self.times.all().get(core)?;
         Some(f(&mut time.load.lock_rank(rank::LOAD)))
     }
 
-    /// What `core` has admitted.
+    /// What `core` has admitted, what is leaving it included.
     pub fn load_of(&self, core: usize) -> crate::admit::CoreLoad {
-        self.with_load(core, |load| *load).unwrap_or(crate::admit::CoreLoad::EMPTY)
+        let now = H::now();
+        self.with_load(core, |ledger| ledger.load(now))
+            .unwrap_or(crate::admit::CoreLoad::EMPTY)
     }
 
     /// The calling core writes to the console, which keeps it from
@@ -163,7 +166,7 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// The account of the context bound to thread slot `t`.
+    /// The account of the context thread slot `t` runs on.
     pub(super) fn account(&self, t: usize) -> Guard<'_, Account> {
         self.accounts[t].lock_rank(rank::ACCOUNT | t as u32)
     }
@@ -209,6 +212,7 @@ impl<H: Host> Scheduler<H> {
             let mut account = self.account(t);
             let before = account.totals().misses;
             let result = f(&mut account);
+            self.publish(t, &account);
             // Nothing new if `f` took the account away (an unbind): its
             // counts start again, below what they were.
             (result, account.totals().misses.saturating_sub(before))
@@ -217,18 +221,25 @@ impl<H: Host> Scheduler<H> {
         result
     }
 
+    /// Notes the deadline a reservation of thread slot `t` is ranked by,
+    /// whose account is locked.
+    fn publish(&self, t: usize, account: &Account) {
+        self.deadlines[t].store(account.deadline(), Release);
+    }
+
     /// The core `core` has given thread `id` up (`let_go` said to queue it):
     /// where it goes. Out of budget, it is set aside here and now, and the
     /// core queues nothing. The caller holds no lock.
     pub fn yielded(&self, id: ThreadId, core: usize) -> Yielded {
         let t = id.slot;
         let placement = self.placement(t);
-        let queue = Yielded::Queue {
+        // Ranked after the account is brought up to date.
+        let queue = || Yielded::Queue {
             core: placement.core.unwrap_or(core),
-            priority: placement.priority,
+            rank: self.rank_of(t),
         };
         if !self.budgeted(t) {
-            return queue;
+            return queue();
         }
         let throttled = {
             let thread = self.thread(t);
@@ -238,7 +249,7 @@ impl<H: Host> Scheduler<H> {
                 && self.set_aside(t, placement.core.unwrap_or(thread.last_core))
         };
         if !throttled {
-            return queue;
+            return queue();
         }
         self.signal_overruns();
         Yielded::Throttled
@@ -321,7 +332,9 @@ impl<H: Host> Scheduler<H> {
             if !account.is_throttled() {
                 continue;
             }
-            if !account.replenish(now) {
+            let again = account.replenish(now);
+            self.publish(t, &account);
+            if !again {
                 let at = account.deadline();
                 drop(account);
                 self.due(home, at);

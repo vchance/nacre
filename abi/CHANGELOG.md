@@ -7,6 +7,69 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 5.0 (2026-12-29): reservations by deadline and a driver band
+
+**Approved by the owner 2026-12-30**, the change to decision 12h.3 included.
+`docs/realtime.md` 7c. A major
+version: arguments that 4.5 accepted change meaning or are refused.
+
+- `CONTEXT_SET (context, level, core, budget, period)`: the budget and the
+  period are required (both 0 was "no budget" and is `INVALID`). The second
+  word is a band level, 1 to 16 (was a priority, 1 to 256; above 16 is
+  `INVALID`), or 0 (was `INVALID`): a **reservation**, scheduled earliest
+  deadline first below the band, with the constant bandwidth server's wake
+  rule. A reservation needs no ceiling.
+- **The CPU share is charged at `CONTEXT_SET`** (was: at `CONTEXT_BIND`), to
+  the caller's domain, for band contexts and reservations alike, and stays
+  with the context until the context goes. `NOT_ADMITTED` at `CONTEXT_SET`;
+  `CONTEXT_BIND` no longer answers it. A second holder that sets the context
+  pays from then on. A domain that ends leaves what it set, and others still
+  hold, to the domain that gave it its share. This changes owner decision
+  12h.3 (approved 2026-12-30).
+- `DOMAIN_CEILING`: when a domain ends before one it gave a share to, its
+  own giver becomes that domain's, may change the share if it holds a
+  capability to the domain with `CONTROL`, and has it back when that domain
+  ends (before: lost). What an ended domain's share holds for
+  contexts others still hold, or for rates still leaving, comes back later.
+- What a context had ahead of its rate stays counted, on its core and in its
+  payer's share, until its zero-lag time or, gathered with others, up to two
+  of the longest periods. So `CONTEXT_SET` can answer `NOT_ADMITTED` for a
+  moment where the same numbers are admitted later. Numbers replaced before
+  their first period began have had nothing and are not counted; on one core
+  the old rate and the new count as the larger of the two, not the sum. The
+  kernel records this for 4 contexts of each paying domain at a time; with
+  none free the whole old rate counts beside the new, and `NOT_ADMITTED` can
+  answer what would else be admitted, a lowering too.
+- **The share counts what the core counts:** budget over period, and for a
+  reservation the kernel's longest hold (100 us unless set) with the budget,
+  so 10 us in 1 ms takes 11% of a core.
+- **A new budget or period may take effect at once** (was: at the next
+  period): a new period starts at the context's zero-lag time, which is now
+  for one that is not ahead of its rate; until then its thread waits. The
+  same for a change of core or class. While it waits, `CONTEXT_INFO` shows
+  the new budget and period and `left` 0.
+- Unbinding a thread that runs on another core uses up the rest of the
+  budget of its period.
+- `CONTEXT_INFO`'s `periods` also counts a period a reservation begins when
+  its thread wakes, and one a change starts.
+- A share with ceiling 0 gives guaranteed CPU: its domain sets reservations.
+- **Unused argument words must be 0**, else `INVALID`: `CONTEXT_SET` words 6
+  to 8, `CREATE` word 4, `CONTEXT_BIND` word 3, `CONTEXT_NOTIFY` word 4,
+  `CONTEXT_INFO` word 2, `DOMAIN_CEILING` word 4. The `user` library already
+  passes 0.
+- `DOMAIN_CEILING`: a level above 16 is `INVALID`. A domain the kernel
+  starts has ceiling 16 (was 256).
+- Admission (3.5) counts a reservation as one (its budget and one kernel
+  hold over its period) and a band context as before.
+- `abi::sched::LEVELS` is 16; `abi::sched::RESERVATION` is new;
+  `feature::DEADLINE`. No call or status is added.
+- The `user` library: `context_set` (a priority with no budget) is gone;
+  `context_set_budget` sets a band context or a reservation and
+  `context_set_reservation` a reservation.
+- What a program built for 4.x sees: nothing of the above. The library ends
+  a program at its start on a kernel of another major version ("abi
+  mismatch", `check_version`), so every program is rebuilt.
+
 ## 4.5 (2026-12-27): 64 places in a capability table, 24 boot images
 
 - `SLOTS` goes from 32 to 64. `BUDGET_SLOT` stays **31**: it is its own

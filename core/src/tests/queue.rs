@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
+use std::vec::Vec;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 
 use proptest::prelude::*;
 
-use crate::queue::{Queue, RunQueues};
+use crate::queue::{Queue, Rank, RunQueues};
 
 fn nobody(_: usize) {}
 
@@ -243,29 +244,29 @@ fn higher_priorities_come_first_and_equals_in_the_order_they_came() {
     queue.push(0);
     assert_eq!(queue.pop(), Some(0));
     queue.push(1);
-    queue.push_at(2, 20);
-    queue.push_at(9, 90);
+    queue.push_at(Rank::band(2), 20);
+    queue.push_at(Rank::band(9), 90);
     queue.push(2);
-    queue.push_at(2, 21);
-    assert_eq!(queue.highest(), 9);
+    queue.push_at(Rank::band(2), 21);
+    assert_eq!(queue.highest(), Rank::band(9));
     assert_eq!(queue.remove_where(|&run| run == 20), Some(20));
-    queue.push_at(2, 22);
+    queue.push_at(Rank::band(2), 22);
     let order: std::vec::Vec<_> = core::iter::from_fn(|| queue.pop_at()).collect();
-    assert_eq!(order, [(9, 90), (2, 21), (2, 22), (0, 1), (0, 2)]);
-    assert_eq!(queue.highest(), 0);
+    assert_eq!(order, [(9, 90), (2, 21), (2, 22), (0, 1), (0, 2)].map(|(level, run)| (Rank::band(level), run)));
+    assert_eq!(queue.highest(), Rank::band(0));
 }
 
 #[test]
 fn a_core_runs_its_highest_work_first_and_says_what_it_runs() {
     let queues = RunQueues::<u32, 4>::leaked(2, nobody);
     queues.push(0, 1);
-    queues.push_at(0, 3, 30);
+    queues.push_at(0, Rank::band(3), 30);
     assert_eq!(queues.next(1), None, "core 0's, whatever its priority");
-    assert_eq!(queues.running(1), 0);
+    assert_eq!(queues.running(1), Rank::band(0));
     assert_eq!(queues.next(0), Some(30));
-    assert_eq!(queues.running(0), 3);
+    assert_eq!(queues.running(0), Rank::band(3));
     assert_eq!(queues.next(0), Some(1));
-    assert_eq!(queues.running(0), 0);
+    assert_eq!(queues.running(0), Rank::band(0));
 }
 
 #[test]
@@ -281,38 +282,38 @@ fn a_higher_push_interrupts_its_own_core_and_no_other() {
     let queues = RunQueues::<u32, 8>::leaked(2, kick).nudging(nudge);
     let kicked = || KICKS.swap(0, SeqCst);
     let nudged = || NUDGES.swap(0, SeqCst);
-    queues.push_at(0, 5, 1);
+    queues.push_at(0, Rank::band(5), 1);
     assert_eq!(kicked(), 1, "it ran nothing");
     assert_eq!(queues.next(0), Some(1));
-    queues.push_at(0, 5, 2);
+    queues.push_at(0, Rank::band(5), 2);
     assert_eq!((kicked(), nudged()), (0, 1), "an equal: no interrupt, but a slice is needed");
-    queues.push_at(0, 4, 3);
+    queues.push_at(0, Rank::band(4), 3);
     assert_eq!((kicked(), nudged()), (0, 0), "not higher than what runs");
     assert!(!queues.preempts(0) && !queues.waiting_above(0));
-    queues.push_at(0, 6, 4);
+    queues.push_at(0, Rank::band(6), 4);
     assert_eq!(kicked(), 1);
     assert!(queues.preempts(0) && queues.waiting_above(0));
     // Core 1 sleeps, and work for core 0 never wakes it.
     queues.idle_enter(1);
-    queues.push_at(0, 7, 5);
+    queues.push_at(0, Rank::band(7), 5);
     assert_eq!(idle_mask(&queues), 2);
     assert_eq!(kicked(), 1);
     queues.push(0, 6);
     assert_eq!((kicked(), nudged()), (0, 0));
     assert_eq!(idle_mask(&queues), 2);
     // Running something switched to directly, and lower than what waits.
-    assert!(queues.set_running(0, 0));
-    assert!(!queues.set_running(0, 7));
+    assert!(queues.set_running(0, Rank::band(0)));
+    assert!(!queues.set_running(0, Rank::band(7)));
 }
 
 #[test]
 fn a_preempted_thread_gives_way_to_the_higher_one_and_keeps_its_peers_in_turn() {
     let queues = RunQueues::<u32, 8>::leaked(1, nobody);
-    queues.push_at(0, 2, 20);
-    queues.push_at(0, 2, 21);
+    queues.push_at(0, Rank::band(2), 20);
+    queues.push_at(0, Rank::band(2), 21);
     let held = queues.next(0).unwrap();
-    queues.push_at(0, 9, 90);
-    assert_eq!(queues.requeue_at(0, 2, held), Some(90));
+    queues.push_at(0, Rank::band(9), 90);
+    assert_eq!(queues.requeue_at(0, Rank::band(2), held), Some(90));
     assert_eq!(queues.next(0), Some(21));
     assert_eq!(queues.next(0), Some(20));
 }
@@ -320,4 +321,99 @@ fn a_preempted_thread_gives_way_to_the_higher_one_and_keeps_its_peers_in_turn() 
 /// The idle cores among the first 64, a bit for each.
 fn idle_mask<const N: usize>(queues: &RunQueues<u32, N>) -> u64 {
     (0..4).filter(|&core| queues.is_idle(core)).fold(0, |mask, core| mask | 1 << core)
+}
+
+/// A rank of each class, few enough that equals are common.
+fn rank() -> impl Strategy<Value = Rank> {
+    prop_oneof![
+        Just(Rank::BEST_EFFORT),
+        (1..=16u16).prop_map(Rank::band),
+        (0..6u64).prop_map(Rank::deadline),
+    ]
+}
+
+/// The order the queues must keep, said without `Rank`'s bits: the band by
+/// level, then reservations by deadline, then best effort.
+fn order(rank: Rank) -> (u8, u64) {
+    if rank.level() != 0 {
+        return (2, u64::from(rank.level()));
+    }
+    match (0..6u64).find(|&at| Rank::deadline(at) == rank) {
+        Some(at) => (1, u64::MAX - at),
+        None => (0, 0),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Ranked {
+    Push(Rank),
+    Next,
+    Requeue(Rank),
+    Remove(u32),
+    SetRunning(Rank),
+}
+
+fn ranked() -> impl Strategy<Value = Ranked> {
+    prop_oneof![
+        rank().prop_map(Ranked::Push),
+        Just(Ranked::Next),
+        rank().prop_map(Ranked::Requeue),
+        (0..40u32).prop_map(Ranked::Remove),
+        rank().prop_map(Ranked::SetRunning),
+    ]
+}
+
+proptest! {
+    /// One core's queue against the simplest scheduler there is: a list in
+    /// the order pushed, from which the first of the greatest is taken.
+    #[test]
+    fn the_queue_takes_what_a_simple_scheduler_would(ops in prop::collection::vec(ranked(), 0..300)) {
+        let queues = RunQueues::<u32, 64>::leaked(1, nobody);
+        let mut model: Vec<(Rank, u32)> = Vec::new();
+        let mut running = Rank::BEST_EFFORT;
+        let mut next_item = 0;
+        let mut held = 0usize;
+        let take = |model: &mut Vec<(Rank, u32)>| {
+            let best = model.iter().map(|&(rank, _)| order(rank)).max()?;
+            let at = model.iter().position(|&(rank, _)| order(rank) == best)?;
+            Some(model.remove(at))
+        };
+        for op in ops {
+            match op {
+                Ranked::Push(rank) if model.len() < 63 => {
+                    queues.push_at(0, rank, next_item);
+                    model.push((rank, next_item));
+                    next_item += 1;
+                }
+                Ranked::Next => {
+                    let expect = take(&mut model);
+                    running = expect.map_or(Rank::BEST_EFFORT, |entry| entry.0);
+                    held += usize::from(expect.is_some());
+                    prop_assert_eq!(queues.next(0), expect.map(|entry| entry.1));
+                }
+                Ranked::Requeue(pushed) if held > 0 && model.len() < 63 => {
+                    model.push((pushed, next_item));
+                    let (rank, item) = take(&mut model).expect("one was pushed");
+                    running = rank;
+                    prop_assert_eq!(queues.requeue_at(0, pushed, next_item), Some(item));
+                    next_item += 1;
+                }
+                Ranked::Remove(item) => {
+                    let expect = model.iter().position(|&(_, run)| run == item);
+                    if let Some(at) = expect {
+                        model.remove(at);
+                    }
+                    prop_assert_eq!(queues.remove_where(|&run| run == item).is_some(), expect.is_some());
+                }
+                Ranked::SetRunning(rank) => {
+                    running = rank;
+                    let above = model.iter().any(|&(queued, _)| order(queued) > order(rank));
+                    prop_assert_eq!(queues.set_running(0, rank), above);
+                }
+                _ => {}
+            }
+            prop_assert_eq!(queues.running(0), running);
+            prop_assert_eq!(queues.preempts(0), model.iter().any(|&(queued, _)| order(queued) > order(running)));
+        }
+    }
 }
