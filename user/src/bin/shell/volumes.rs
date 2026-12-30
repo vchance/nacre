@@ -152,7 +152,7 @@ fn which(sources: Sources, held: &Held, known: &[Named], typed: &str, path: &str
     let wide = |at: usize| {
         let mut name = name(known, at);
         if let Some(name) = &mut name {
-            (name.wide, name.mark) = (true, 0);
+            name.wide = true;
         }
         name.map(|name| name.to_string()).unwrap_or_default()
     };

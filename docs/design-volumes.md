@@ -113,7 +113,7 @@ cleaning changed it. Names are matched in either case.
 | Case | What is done |
 |---|---|
 | Different identities, same four digits | `NACRE-4F2A` is refused, and the answer gives both with eight digits, which always work |
-| The same whole identity (a cloned stick) | `NACRE-4F2A+1` and `NACRE-4F2A+2`, in the order they came. The name without a mark, and an alias for it, are refused: `there are two of NACRE-4F2A` |
+| The same label and all that is shown (a cloned stick, two with no identity, or eight digits made to match) | `NACRE-4F2A+1` and `NACRE-4F2A+2`, in the order they came. The name without a mark, and an alias for it, are refused: `there are two of NACRE-4F2A` |
 
 **It is never silently one of them.** `volumes` also shows the USB port of each, so a
 person can tell which is which. A mark belongs to the attachment and is not used again
