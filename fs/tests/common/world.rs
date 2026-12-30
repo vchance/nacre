@@ -185,6 +185,8 @@ pub struct World<D: Probe> {
     /// may then write roots of its own, of the head as it was, before the
     /// first ([`Fs::open`]).
     opened: bool,
+    /// What the pool's `DIRTY_LIMIT` is set to after each opening.
+    pub dirty_limit: Option<u64>,
 }
 
 pub fn fail(message: String) -> TestCaseError {
@@ -202,6 +204,7 @@ impl<D: Probe> World<D> {
             snapshots: vec![(mark, Model::new())],
             reclaimed: false,
             opened: true,
+            dirty_limit: None,
         }
     }
 
@@ -422,6 +425,9 @@ impl<D: Probe> World<D> {
                 }
                 let device = self.fs.take().unwrap().into_device();
                 self.fs = Some(Fs::open(device, OpenOptions::default()).map_err(|e| fail(format!("open: {e:?}")))?);
+                if let Some(limit) = self.dirty_limit {
+                    self.fs().set_dirty_limit(limit);
+                }
                 self.opened = true;
                 self.model = self.durable.clone();
                 self.model.crash();

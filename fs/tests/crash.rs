@@ -259,6 +259,29 @@ fn afterwards(model: &Model) -> Vec<Step> {
     ]
 }
 
+thread_local!(
+    /// The `DIRTY_LIMIT` of the scenarios of this test.
+    static DIRTY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }
+);
+
+/// Content is written ahead of the checkpoint once it passes a limit that no
+/// scenario reaches: here the limit is nothing, so that each commit writes,
+/// and a few files, also across reopenings.
+#[test]
+fn content_written_ahead_of_the_checkpoint() {
+    let mut reopened = everyday();
+    reopened.push(Step::Reopen(false));
+    reopened.extend(everyday());
+    for limit in [0, 20_000, 150_000] {
+        DIRTY.set(Some(limit));
+        let mut stats = Stats::default();
+        scenario(&format!("ahead of {limit}: everyday"), 512, &everyday(), &Depth::chosen(), &mut stats);
+        scenario(&format!("ahead of {limit}: history"), 512, &history(), &Depth::chosen(), &mut stats);
+        scenario(&format!("ahead of {limit}: reopened"), 1024, &reopened, &Depth::chosen(), &mut stats);
+        println!("{stats:?}");
+    }
+}
+
 /// Runs `steps` on a logging device that holds `image`, whose state is
 /// `model`.
 fn continued(name: String, image: Vec<u8>, fua: bool, model: &Model, steps: &[Step]) -> Result<Run, String> {
@@ -274,6 +297,10 @@ fn continued_in(name: String, image: Vec<u8>, fua: bool, order: BatchOrder, mode
     // changed nothing was cut off: the content is the same.
     let sequence = fs.info().sequence;
     let mut world = World::new(fs);
+    world.dirty_limit = DIRTY.get();
+    if let Some(limit) = world.dirty_limit {
+        world.fs().set_dirty_limit(limit);
+    }
     let mut model = model.clone();
     model.crash();
     model.seq = sequence;
