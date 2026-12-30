@@ -153,9 +153,9 @@ pub trait Host: Arch + crate::dma::DmaHost {
     /// Sets the eight values the program's system call returns, the status
     /// first.
     fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
-    /// Puts a runnable thread on `core`'s queue, at `priority` (0 is
-    /// best-effort). One with a priority is only that core's to run, and
-    /// preempts what is lower there.
+    /// Puts a runnable thread on `core`'s queue, at `rank` (`queue::Rank`:
+    /// best effort, a reservation's deadline or a band level). It is that
+    /// core's to run, and preempts what ranks lower there.
     fn enqueue(core: usize, rank: Rank, run: Run<&Self::Context>);
     /// Interrupts `core`, the caller's own included, to look again at what it
     /// runs: the priority or core of that thread changed. It may be called
@@ -510,11 +510,13 @@ pub struct DomainState<H: Host> {
     /// The highest priority its threads may have (`DOMAIN_CEILING`).
     pub ceiling: u16,
     /// Its share of CPU, in parts per million of a core
-    /// (`docs/realtime.md` 7b): what it was given, what the contexts bound
-    /// to its threads take of it, what it has given to children that live,
-    /// and the domain that gave it its own, if that still lives.
+    /// (`docs/realtime.md` 7b): what it was given, what the contexts it has
+    /// set take of it (those leaving included, which `share_leaving` says
+    /// when to take off), what it has given to children that live, and the
+    /// domain that gave it its own, if that still lives.
     pub share: u32,
     pub share_bound: u32,
+    pub share_leaving: crate::admit::Leaving<u64>,
     pub share_given: u32,
     pub giver: Option<usize>,
     /// What is signalled when it has ended (`DOMAIN_NOTIFY`): one at most.
@@ -879,9 +881,6 @@ pub struct Global<H: Host> {
     next_core: usize,
     /// What admission assumes of the machine (`docs/realtime.md` 7b).
     limits: crate::admit::Limits,
-    /// Per thread slot: what the context bound to the thread there takes of
-    /// its domain's CPU share, parts per million.
-    thread_share: [u32; MAX_THREADS],
     /// For each endpoint slot: how many capabilities, in any table, name it
     /// with the `RECEIVE` right. Kept exactly: every place a capability is put
     /// in a table (`note_received`) and every deletion (`delete_finish`)
@@ -1064,12 +1063,12 @@ pub struct Scheduler<H: Host> {
     accounts: [SpinLock<crate::reserve::Account>; MAX_THREADS],
     /// Per thread slot: what an overrun of that context signals.
     overruns: [SpinLock<Option<budget::Overrun>>; MAX_THREADS],
-    /// The thread slots bound to a context with a budget, a bit each: what a
-    /// core reads before it takes an account's lock. Written under the
-    /// global lock.
     /// Per thread: the deadline of its account, by which a reservation is
     /// ranked, written under the account's lock.
     deadlines: [AtomicU64; MAX_THREADS],
+    /// The thread slots bound to a context with a budget, a bit each: what a
+    /// core reads before it takes an account's lock. Written under the
+    /// global lock.
     budgeted: AtomicU64,
     /// The thread slots set aside until their next period, a bit each; the
     /// account's own flag, under its lock, is what decides.
@@ -1145,7 +1144,6 @@ macro_rules! scheduler_body {
                     hold: DEFAULT_HOLD_NS,
                     reserve: abi::sched::RESERVE,
                 },
-                thread_share: [0; MAX_THREADS],
                 receivers: [const { Counter::new(0) }; ENDPOINTS],
                 closed: [const { Flag::new(false) }; ENDPOINTS],
                 devices: [None; DEVICE_SLOTS],
@@ -2260,6 +2258,7 @@ impl<H: Host> Scheduler<H> {
             call::TIME_READ => self.time_read(i, args[0]),
             call::TIME_SET => self.time_set(i, args[0], args[1]),
             call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
+            call::CREATE if args[3] != 0 => self.complete(i, Err(status::INVALID)),
             call::CREATE => self.create_call(i, args[0], args[1], args[2]),
             call::RANGE_CREATE => self.range_create_call(i, args),
             call::RANGE_DERIVE => self.range_derive_call(i, args),
@@ -3654,6 +3653,7 @@ impl<H: Host> Locked<'_, '_, H> {
             ceiling: 0,
             share: 0,
             share_bound: 0,
+            share_leaving: Default::default(),
             share_given: 0,
             giver: None,
         });
@@ -4203,7 +4203,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 Err(flow) => break 'call Err(flow),
             },
             call::CONTEXT_SET => self.context_set(t, d, args),
+            call::CONTEXT_BIND if c != 0 => Err(status::INVALID),
             call::CONTEXT_BIND => self.context_bind(d, a, b),
+            call::CONTEXT_NOTIFY if args[3] != 0 => Err(status::INVALID),
             call::CONTEXT_NOTIFY => self.context_notify(d, a, b, c),
             call::CONTEXT_INFO => self.context_info(d, a),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b, c),
@@ -5025,11 +5027,10 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         if gone {
             // Its last capability is gone: its thread is best-effort again.
-            if let Some(thread) = bound {
-                self.unbind(thread, object);
-            }
-            // And its core promises it nothing more.
-            self.drop_admission(admitted);
+            let resume = bound.and_then(|thread| self.unbind(thread, object));
+            // And its core and its payer's share are free of it, at its
+            // zero-lag time.
+            self.drop_admission(admitted, resume);
             if let Some(ipc) = ipc {
                 self.free_slot(ipc);
             }

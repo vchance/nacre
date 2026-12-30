@@ -37,6 +37,24 @@ pub struct Totals {
     pub periods: u64,
 }
 
+/// What the next charge is made of when some of its time ran before the
+/// account was last changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pending {
+    #[default]
+    None,
+    /// It ran before the account was made: owed by nobody.
+    Forgive,
+    /// It ran in the period that a change from another core ended early
+    /// (`change`): with it known, the zero-lag time is.
+    Tighten {
+        left: u64,
+        budget: u64,
+        period: u64,
+        end: u64,
+    },
+}
+
 /// One context's account. `Account::NONE` is that of a context with no
 /// budget: nothing is charged to it and it never throttles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +80,8 @@ pub struct Account {
     /// from waiting is subject to the wake rule (`arrive`). Else a band
     /// context, on a fixed grid.
     by_deadline: bool,
+    /// What the next charge is (`Pending`).
+    pending: Pending,
     totals: Totals,
 }
 
@@ -77,6 +97,7 @@ impl Account {
         slept: true,
         throttled: false,
         by_deadline: false,
+        pending: Pending::None,
         totals: Totals {
             overruns: 0,
             misses: 0,
@@ -147,10 +168,103 @@ impl Account {
         self.throttled
     }
 
-    /// Gives it the budget `budget` every `period`, or none (both 0). The
-    /// first budget starts the grid at `now`. A later one takes effect at the
-    /// next period, except that what is left is cut to it at once: setting
-    /// never gives more time in the period that is running.
+    /// Its zero-lag time at `now`: when a supply at exactly its rate would
+    /// have given it what it has had of this period, `d - left * T / Q`; the
+    /// period's end if the budget is used up. Not after `now` for one that is
+    /// not ahead of its rate. Until then its rate is not free for another
+    /// (`docs/realtime.md` 7c).
+    pub fn zero_lag(&mut self, now: u64) -> u64 {
+        self.roll(now);
+        if self.budget == 0 {
+            return 0;
+        }
+        if self.left == 0 {
+            return self.deadline;
+        }
+        let ahead = u128::from(self.left) * u128::from(self.period) / u128::from(self.budget);
+        self.deadline.saturating_sub(ahead as u64)
+    }
+
+    /// Gives a bound context the new numbers `budget` every `period`, which
+    /// start a period at `until`, its zero-lag time: at once if that is not
+    /// after `now`, and else its budget counts as used up until then. What it
+    /// owes is still owed. `uncharged`: its thread runs on another core,
+    /// whose time since it last charged is not known, so `until` is the end
+    /// of the period until that core's next charge says better.
+    pub fn change(&mut self, now: u64, until: u64, budget: u64, period: u64, uncharged: bool) {
+        self.roll(now);
+        if uncharged && until > now && !matches!(self.pending, Pending::Tighten { end, .. } if end == until) {
+            self.pending = Pending::Tighten {
+                left: self.left,
+                budget: self.budget,
+                period: self.period,
+                end: until,
+            };
+        }
+        if until > now {
+            self.next = Some((budget, period));
+            self.left = 0;
+            self.deadline = until;
+        } else {
+            self.next = None;
+            self.budget = budget;
+            self.period = period;
+            let pay = self.owed.min(budget);
+            self.owed -= pay;
+            self.left = budget - pay;
+            self.deadline = now.saturating_add(period);
+            self.slept = self.blocked;
+            self.throttled &= self.left == 0;
+            self.totals.periods += 1;
+        }
+    }
+
+    /// Takes the budget as used up, for a thread whose core has time it has
+    /// not yet charged: what is left is no more than that time could be.
+    pub fn use_up(&mut self, now: u64) {
+        self.roll(now);
+        self.left = 0;
+    }
+
+    /// The next time charged ran before this account was made: its thread
+    /// ran on another core as it was bound.
+    pub fn forgive_next(&mut self) {
+        self.pending = Pending::Forgive;
+    }
+
+    /// Takes out of a charge of `ns` what ran before the account was last
+    /// changed, and moves the period that a change began to wait for to
+    /// where that time shows it to be.
+    fn settle(&mut self, now: u64, ns: u64) -> u64 {
+        match self.pending {
+            Pending::Forgive if ns != 0 => {
+                self.pending = Pending::None;
+                0
+            }
+            Pending::Tighten {
+                left,
+                budget,
+                period,
+                end,
+            } => {
+                self.pending = Pending::None;
+                if self.deadline == end && budget != 0 {
+                    let left = left.saturating_sub(ns);
+                    let ahead = u128::from(left) * u128::from(period) / u128::from(budget);
+                    self.deadline = end.saturating_sub(ahead as u64).max(now);
+                }
+                // What ran past the budget it had is owed all the same.
+                self.owed = self.owed.saturating_add(ns.saturating_sub(left));
+                0
+            }
+            _ => ns,
+        }
+    }
+
+    /// Gives it the budget `budget` every `period`, or none (both 0): the
+    /// first of an account, which starts the grid at `now`. A later one here
+    /// takes effect at the next period, except that what is left is cut to it
+    /// at once. (`CONTEXT_SET` on a bound context calls `change`.)
     pub fn set(&mut self, now: u64, budget: u64, period: u64) {
         if budget == 0 {
             self.roll(now);
@@ -240,7 +354,7 @@ impl Account {
     /// one is more than a reservation's rate allows (`docs/realtime.md` 8):
     /// for one that a call moves or gives new numbers. True if it did. What
     /// is left is more than nothing only if nothing is owed.
-    pub fn restart_if_beyond_rate(&mut self, now: u64) -> bool {
+    fn restart_if_beyond_rate(&mut self, now: u64) -> bool {
         self.roll(now);
         if !self.by_deadline || self.budget == 0 || !self.beyond_rate(now) {
             return false;
@@ -278,6 +392,7 @@ impl Account {
             self.arrive(now);
         }
         self.totals.used += ns;
+        let ns = self.settle(now, ns);
         if now >= self.deadline {
             // What ran after the period's end is the next period's.
             // If it ran through whole periods uncharged (a core that could

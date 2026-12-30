@@ -73,6 +73,36 @@ impl Model {
         self.totals.periods += 1;
     }
 
+    /// When a supply at the rate would have given what was had of this
+    /// period.
+    fn zero_lag(&self) -> u64 {
+        if self.left == 0 {
+            return self.deadline;
+        }
+        self.deadline.saturating_sub(self.left * self.period / self.budget)
+    }
+
+    /// New numbers for a bound context, from `until` on.
+    fn change(&mut self, now: u64, until: u64, budget: u64, period: u64) {
+        self.granted -= self.left;
+        if until > now {
+            self.next = Some((budget, period));
+            self.left = 0;
+            self.deadline = until;
+            return;
+        }
+        self.next = None;
+        (self.budget, self.period) = (budget, period);
+        let pay = self.owed.min(budget);
+        self.owed -= pay;
+        self.left = budget - pay;
+        self.granted += budget;
+        self.deadline = now + period;
+        self.slept = self.blocked;
+        self.throttled &= self.left == 0;
+        self.totals.periods += 1;
+    }
+
     /// The thread wants the CPU again.
     fn wake(&mut self, now: u64) {
         let waited = self.blocked;
@@ -138,8 +168,8 @@ enum Op {
     Wake,
     /// A blocked thread is handed a core without being queued.
     Handed,
-    /// A call moves a reservation or gives it new numbers.
-    Moved,
+    /// A call moves a bound context or gives it new numbers.
+    Change(u64, u64),
     Set(u64, u64),
     Unset,
 }
@@ -151,7 +181,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Block),
         2 => Just(Op::Wake),
         1 => Just(Op::Handed),
-        1 => Just(Op::Moved),
+        1 => (1..12u64, 0..12u64).prop_map(|(budget, more)| Op::Change(budget, budget + more)),
         1 => (1..12u64, 0..12u64).prop_map(|(budget, more)| Op::Set(budget, budget + more)),
         1 => Just(Op::Unset),
     ]
@@ -218,13 +248,14 @@ proptest! {
                         }
                     }
                 }
-                Op::Moved => {
+                Op::Change(budget, period) => {
                     model.boundary(now);
-                    if account.restart_if_beyond_rate(now) {
-                        account.release();
-                        model.throttled = false;
+                    if model.budget != 0 {
+                        let until = account.zero_lag(now);
+                        prop_assert_eq!(until, model.zero_lag());
+                        account.change(now, until, budget, period, false);
+                        model.change(now, until, budget, period);
                     }
-                    model.restart(now);
                 }
                 Op::Pass(ticks) => {
                     for _ in 0..ticks {
@@ -453,4 +484,41 @@ fn a_look_at_an_account_does_not_end_its_threads_wait() {
     account.throttle();
     account.set(13, 1, 10);
     assert!(!account.is_throttled());
+}
+
+#[test]
+fn new_numbers_start_at_the_zero_lag_time() {
+    // 400 of 1000, 100 had: paid for at 250.
+    let mut account = Account::bound(0, 400, 1000, 0);
+    account.charge(100, 100);
+    assert_eq!(account.zero_lag(100), 250);
+    account.change(100, 250, 4, 10, false);
+    assert!(account.spent());
+    account.roll(250);
+    assert_eq!((account.left(), account.deadline()), (4, 260));
+    // Behind its rate: at once.
+    let mut account = Account::bound(0, 400, 1000, 0);
+    account.charge(100, 100);
+    assert!(account.zero_lag(600) <= 600);
+    account.change(600, 250, 4, 10, false);
+    assert_eq!((account.left(), account.deadline()), (4, 610));
+}
+
+#[test]
+fn time_run_before_the_budget_was_taken_as_used_is_owed_by_nobody() {
+    let mut account = Account::bound(0, 40, 100, 0);
+    account.change(30, 100, 40, 100, true);
+    account.charge(31, 31);
+    assert_eq!((account.owed(), account.totals().used), (0, 31));
+    // Only that one charge.
+    account.charge(33, 2);
+    assert_eq!(account.owed(), 2);
+}
+
+#[test]
+fn what_is_owed_is_kept_when_unbound() {
+    let mut account = Account::bound(0, 10, 100, 0);
+    account.charge(35, 35);
+    // 25 owed: the rest of this period and three more.
+    assert_eq!(account.resume(35), 100 + 3 * 100);
 }

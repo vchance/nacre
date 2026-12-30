@@ -320,40 +320,42 @@ pub mod call {
     /// (context, level, core, budget, period): what the scheduling context in
     /// the slot is (`docs/realtime.md` 7c), and its core; `super::NONE` as
     /// the core is the caller's. The fourth and fifth words are its CPU
-    /// budget and its period in nanoseconds: its thread runs for at most the
-    /// budget in each period and then waits for the next. Since 5.0 both are
-    /// required. A level of `1..=super::sched::LEVELS` is a place in the
-    /// driver band, above every reservation; `super::sched::RESERVATION` (0)
-    /// is a reservation, scheduled earliest deadline first. A thread bound to
-    /// it takes level and core at once, and a new budget or period at the
-    /// context's next period (what is left of this one is cut to the new
-    /// budget). Needs `rights::CONTROL`. `NOT_PERMITTED` for a level above
-    /// the ceiling of the caller's domain, or of the bound thread's;
-    /// `NOT_ADMITTED` for a reservation that the CPU share the caller's
-    /// domain holds does not cover; `INVALID` for a level out of range, a
-    /// core the kernel does not run, a period outside
+    /// budget and its period in nanoseconds: the thread that runs on it does
+    /// so for at most the budget in each period and then waits for the next.
+    /// Since 5.0 both are required, and the three words after them are 0. A
+    /// level of `1..=super::sched::LEVELS` is a place in the driver band,
+    /// above every reservation; `super::sched::RESERVATION` (0) is a
+    /// reservation, scheduled earliest deadline first. A thread bound to it
+    /// takes level and core at once. A new budget, period, core or class
+    /// (band or reservation) starts a period at the context's zero-lag time,
+    /// its period's end less what is left of the budget at the budget's rate:
+    /// at once if the context is not ahead of its rate, and until then its
+    /// thread waits. (For a thread running on another core that time is
+    /// known once that core has charged it.) Needs `rights::CONTROL`.
+    /// `NOT_PERMITTED` for a level above the ceiling of the caller's domain,
+    /// or of the bound thread's; `INVALID` for a level out of range, a word
+    /// that must be 0, a core the kernel does not run, a period outside
     /// `super::sched::PERIOD_MIN_NS` to `PERIOD_MAX_NS`, or a budget below
     /// `BUDGET_MIN_NS` or above the period.
     ///
-    /// Version 3.5: a context with a budget is admitted to its core
-    /// (`docs/realtime.md` 7b) from this call until the budget is taken
-    /// away or the context goes; `NOT_ADMITTED` if the core cannot promise
-    /// it beside what it has promised, or if the context is bound and the
-    /// share of its thread's domain does not cover the new budget. Refused,
+    /// Since 3.5 a context is admitted to its core (`docs/realtime.md` 7b)
+    /// by this call, and since 5.0 paid for by it: budget over period is
+    /// taken from the CPU share of the caller's domain, whoever set the
+    /// context before getting its own back, until the context goes.
+    /// `NOT_ADMITTED` if the core cannot promise it beside what it has
+    /// promised, or the caller's share does not cover it; what a context had
+    /// ahead of its rate stays counted until its zero-lag time. Refused,
     /// the context is as it was.
     pub const CONTEXT_SET: u64 = 36;
     /// (context, thread): binds the scheduling context to the thread, which
-    /// then runs at its priority, on its core only; `super::NONE` as the thread
-    /// unbinds it, which makes its thread best-effort again. Needs
-    /// `rights::CONTROL` on both. `INVALID` for a context never set; `FULL` if
-    /// the context has another thread or the thread another context;
-    /// `NOT_PERMITTED` above the ceiling of the thread's domain; `GONE` if the
-    /// thread has ended. A context whose last capability goes, or whose budget
-    /// is destroyed, is unbound. A reservation (version 5.0) is above no
-    /// ceiling. Version 3.5: binding a context with a budget
-    /// takes its rate (budget over period) from the CPU share of the
-    /// thread's domain while it is bound; `NOT_ADMITTED` if the share does
-    /// not cover it.
+    /// then runs at its level or deadline, on its core only; `super::NONE` as
+    /// the thread unbinds it, which makes its thread best-effort again. The
+    /// third word is 0. Needs `rights::CONTROL` on both. `INVALID` for a
+    /// context never set; `FULL` if the context has another thread or the
+    /// thread another context; `NOT_PERMITTED` above the ceiling of the
+    /// thread's domain (a reservation is above none); `GONE` if the thread
+    /// has ended. A context whose last capability goes, or whose budget is
+    /// destroyed, is unbound. Since 5.0 it takes nothing from a share.
     pub const CONTEXT_BIND: u64 = 37;
     /// (domain, priority): the highest level of the driver band the domain's
     /// threads may have, `super::sched::BEST_EFFORT` to `super::sched::LEVELS`
@@ -364,11 +366,12 @@ pub mod call {
     /// lowered ceiling are lowered to it at once.
     ///
     /// Version 3.5: (domain, priority, share). `share` is the CPU the
-    /// domain's threads may be promised by contexts with budgets, in parts
-    /// per million of one core (`super::sched::SHARE_WHOLE`), over all
+    /// contexts the domain sets may be promised (since 5.0; before, those
+    /// bound to its threads), in parts per million of one core (`super::sched::SHARE_WHOLE`), over all
     /// cores. It is split off the caller's own share while the domain
     /// lives, and comes back when it ends or the share is lowered. A new
-    /// domain's is 0, with which it can bind no context that has a budget.
+    /// domain's is 0, with which it can set no context. A share is guaranteed
+    /// CPU with any ceiling, 0 included: the domain sets reservations.
     /// `NOT_ADMITTED` for more than the caller has left, or less than the
     /// domain has spent; `NOT_PERMITTED` to change a share another domain
     /// gave (pass it as it is to change only the priority).

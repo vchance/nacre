@@ -178,6 +178,7 @@ fn test() -> Result<(), Error> {
     for slot in [high, low, timer, copied, done[0], done[1], go, in_work] {
         delete(slot)?;
     }
+    crate::let_contexts_go(CONTEXT_NS)?;
     Ok(())
 }
 

@@ -67,6 +67,8 @@ struct Task {
     /// What is left of its work before it sleeps.
     left: u64,
     ran: u64,
+    /// When the job it is on was released: it started, or woke.
+    released: u64,
 }
 
 struct Sim {
@@ -77,6 +79,11 @@ struct Sim {
     current: Option<usize>,
     /// Ticks for which the core cannot switch.
     held: u64,
+    /// The jobs that ended after their own deadline: (task, how long they
+    /// took). A job is one run of `work` by a thread whose budget covers it
+    /// and that sleeps a period or more between: it has a period from its
+    /// release, whatever the kernel's counter says.
+    late: Vec<(usize, u64)>,
 }
 
 impl Sim {
@@ -111,6 +118,7 @@ impl Sim {
                 asleep: None,
                 left: program.work,
                 ran: 0,
+                released: 0,
             });
         }
         rig.world.take_enqueued();
@@ -121,6 +129,7 @@ impl Sim {
             tasks,
             current: None,
             held: 0,
+            late: Vec::new(),
         }
     }
 
@@ -192,7 +201,13 @@ impl Sim {
     /// The thread held waits for its notification.
     fn sleep(&mut self, until: u64) {
         let n = self.current.take().expect("a thread held");
+        let now = self.rig.world.now();
         let task = &mut self.tasks[n];
+        let Program { work, budget, sleep, period, .. } = task.program;
+        // A hold may end it late, and one may delay it: L each, and a tick.
+        if work <= budget && sleep >= period && now - task.released > period + 5 * TICK {
+            self.late.push((n, now - task.released));
+        }
         task.asleep = Some(until);
         task.left = task.program.work;
         let (id, wake) = (task.id, task.wake);
@@ -218,9 +233,11 @@ impl Sim {
             let (cap, wake) = (task.cap, task.wake);
             if !task.started && now >= task.program.start {
                 self.tasks[n].started = true;
+                self.tasks[n].released = now;
                 self.rig.ok(self.p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
             } else if task.asleep.is_some_and(|until| now >= until) {
                 self.tasks[n].asleep = None;
+                self.tasks[n].released = now;
                 self.rig.ok(self.p, call::SIGNAL, [wake, 1, 0, 0]);
             }
             // In the order they arrive.
@@ -357,6 +374,81 @@ proptest! {
     }
 }
 
+/// A thread that does a job its budget covers and sleeps a period or more,
+/// or, at times, one that never sleeps, to be in the way.
+fn sporadic() -> impl Strategy<Value = Program> {
+    (program(), 1..1000u64, 0..1000u64, 0..4u64).prop_map(|(mut program, work, more, spins)| {
+        if spins != 0 {
+            program.work = TICK * (1 + work % (program.budget / TICK));
+            program.sleep = program.period + TICK * (more % (program.period / TICK));
+        } else {
+            program.work = 0;
+        }
+        program
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 128 }))]
+
+    /// Each job's own deadline, which the counter of missed periods does not
+    /// see (it omits every period in which the thread slept): a job within
+    /// the budget, released a period or more after the last ended, ends
+    /// within a period.
+    #[test]
+    fn every_job_of_an_admitted_thread_meets_its_deadline(
+        wanted in prop::collection::vec(sporadic(), 1..9),
+        seed in any::<u64>(),
+        holds in any::<bool>(),
+    ) {
+        let mut sim = Sim::new(&wanted);
+        let mut random = Random(seed | 1);
+        let ticks: u64 = if cfg!(miri) { 100 } else { 2000 };
+        for _ in 0..ticks {
+            let begin = if holds && random.below(4) == 0 { 1 + random.below(2) } else { 0 };
+            sim.step(begin);
+        }
+        let programs: Vec<Program> = sim.tasks.iter().map(|task| task.program).collect();
+        prop_assert_eq!(&sim.late, &vec![], "{:?}", programs);
+    }
+}
+
+/// A ready reservation given numbers that put it first is queued again, and
+/// taken: the queue, not only the rank the scheduler would give it.
+#[test]
+fn new_numbers_move_a_queued_reservation_in_the_queue() {
+    let mut sim = Sim::new(&[spinner(0, 100 * MS, 200 * MS, 0), spinner(0, 100 * MS, 1000 * MS, 0)]);
+    for _ in 0..4 {
+        sim.step(0);
+    }
+    assert_eq!(sim.current, Some(0));
+    let (p, context) = (sim.p, sim.tasks[1].context);
+    assert_eq!(set(&mut sim.rig, p, context, 0, MS, 10 * MS), OK);
+    for _ in 0..2 {
+        sim.step(0);
+    }
+    assert_eq!(sim.current, Some(1));
+}
+
+/// Moving a context that has had some of its period does not give its budget
+/// again on the other core: its new period starts at the zero-lag time.
+#[test]
+fn a_moved_context_waits_for_its_zero_lag_time() {
+    let mut sim = Sim::new(&[spinner(0, 4 * MS, 10 * MS, 0)]);
+    let start = sim.rig.world.now();
+    for _ in 0..MS / TICK {
+        sim.step(0);
+    }
+    let (p, context, t) = (sim.p, sim.tasks[0].context, sim.tasks[0].t);
+    sim.rig.ok(p, call::CONTEXT_INFO, [context, 0, 0, 0]);
+    assert_eq!(sim.rig.call8(p, call::CONTEXT_SET, [context, 0, 0, 4 * MS, 10 * MS, 0, 0, 0]), OK);
+    // Its old core charges what had not been, and then it is known.
+    sim.step(0);
+    let used = sim.account(0).1;
+    let account = sim.rig.scheduler.account_of(t);
+    assert_eq!((account.left(), account.deadline()), (0, start + used * 10 / 4));
+}
+
 fn spinner(level: u64, budget: u64, period: u64, start: u64) -> Program {
     Program { level, budget, period, start, work: 0, sleep: 0 }
 }
@@ -470,11 +562,9 @@ fn a_reservation_needs_a_share_and_no_level() {
     assert_eq!(set(&mut rig, q, sc, 1, MS, 10 * MS), failed(status::NOT_PERMITTED), "no level");
     assert_eq!(set(&mut rig, q, sc, 0, 2 * MS, 10 * MS), failed(status::NOT_ADMITTED), "past it");
     assert_eq!(set(&mut rig, q, sc, 0, MS, 10 * MS), OK);
-    // The thread's domain pays when a context is bound, whoever made it.
+    // Set by the parent, the parent pays, whichever domain's thread it runs.
     let own = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
     assert_eq!(set(&mut rig, p, own, 0, 2 * MS, 10 * MS), OK);
-    assert_eq!(rig.call(p, call::CONTEXT_BIND, [own, cap, 0, 0]), failed(status::NOT_ADMITTED));
-    assert_eq!(set(&mut rig, p, own, 0, MS / 2, 10 * MS), OK);
     rig.ok(p, call::CONTEXT_BIND, [own, cap, 0, 0]);
     assert!(rig.scheduler.placement(q).reserved);
     rig.check();
@@ -494,4 +584,109 @@ fn new_numbers_rank_a_queued_reservation_anew() {
     assert_eq!(sim.rig.scheduler.rank_of(t), Rank::deadline(at + 10 * MS));
     assert_eq!(set(&mut sim.rig, sim.p, context, 0, 4 * MS, 11 * MS), OK);
     assert_eq!(sim.rig.scheduler.rank_of(t), Rank::deadline(at + 5 * MS + 11 * MS));
+}
+
+impl Sim {
+    /// The thread of task `n` gets a new context of these numbers, if one is
+    /// admitted: its old one is deleted by another thread first. False if
+    /// refused, and the task has none until the next try.
+    fn replace_context(&mut self, n: usize, budget: u64, period: u64) -> bool {
+        let p = self.p;
+        if self.tasks[n].context != NO_SLOT {
+            self.rig.ok(p, call::DELETE, [self.tasks[n].context, 0, 0, 0]);
+            self.tasks[n].context = NO_SLOT;
+        }
+        let context = self.rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+        if set(&mut self.rig, p, context, 0, budget, period) != OK {
+            self.rig.ok(p, call::DELETE, [context, 0, 0, 0]);
+            return false;
+        }
+        self.rig.ok(p, call::CONTEXT_BIND, [context, self.tasks[n].cap, 0, 0]);
+        self.tasks[n].context = context;
+        true
+    }
+
+    /// What `CONTEXT_INFO` says is left of task `n`'s budget.
+    fn left(&mut self, n: usize) -> u64 {
+        let context = self.tasks[n].context;
+        self.rig.ok(self.p, call::CONTEXT_INFO, [context, 0, 0, 0]);
+        self.rig.answer(self.p)[7]
+    }
+}
+
+/// Deleting a context that ran ahead of its rate and making another gives no
+/// more than the rate: a neighbour on the core misses nothing.
+#[test]
+fn replacing_a_context_that_ran_ahead_takes_nothing_from_a_neighbour() {
+    let x = spinner(0, 4 * MS, 9 * MS, 0);
+    let victim = spinner(0, 4 * MS, 10 * MS, 0);
+    let mut sim = Sim::new(&[x, victim]);
+    assert_eq!(sim.tasks.len(), 2, "both admitted");
+    let mut next = [(7 * MS / 4, 4 * MS), (4 * MS, 9 * MS)].into_iter().cycle();
+    let mut wanted = next.next().expect("a pair");
+    for _ in 0..200 * MS / TICK {
+        sim.step(0);
+        if sim.current != Some(0) {
+            continue;
+        }
+        if sim.tasks[0].context == NO_SLOT || sim.left(0) <= 2 * TICK {
+            if sim.replace_context(0, wanted.0, wanted.1) {
+                wanted = next.next().expect("a pair");
+            }
+        }
+    }
+    assert_eq!(sim.account(1).0, 0, "the neighbour missed periods");
+}
+
+/// A change to a lower rate does not let another be admitted beside the old
+/// budget that is still to be had: whoever is admitted gets its own.
+#[test]
+fn lowering_a_rate_promises_the_room_to_nobody_before_it_is_free() {
+    let mut sim = Sim::new(&[spinner(0, 8 * MS, 16 * MS, 0)]);
+    for _ in 0..4 {
+        sim.step(0);
+    }
+    let a = sim.tasks[0].context;
+    assert_eq!(set(&mut sim.rig, sim.p, a, 0, 8 * MS, 1000 * MS), OK);
+    let p = sim.p;
+    let b = sim.rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    if set(&mut sim.rig, p, b, 0, 12 * MS, 16 * MS) != OK {
+        return;
+    }
+    let cap = sim.rig.ok(p, call::THREAD_CREATE, [B, NO_SLOT, 0, 0])[1];
+    let object = sim.rig.object_in(p, cap).expect("a capability");
+    let Some(&Object::Thread { slot: t, .. }) = sim.rig.scheduler.global().objects.get(object) else {
+        panic!("not a thread")
+    };
+    sim.rig.ok(p, call::CONTEXT_BIND, [b, cap, 0, 0]);
+    let wake = sim.rig.ok(p, call::CREATE, [B, kind::NOTIFICATION, 0, 0])[1];
+    let id = sim.rig.scheduler.id(t);
+    let program = spinner(0, 12 * MS, 16 * MS, 0);
+    sim.tasks.push(Task { program, t, id, cap, context: b, wake, started: false, asleep: None, left: 0, ran: 0, released: 0 });
+    // B's first period, which begins as it is bound: it gets its budget.
+    for _ in 0..16 * MS / TICK {
+        sim.step(0);
+    }
+    let got = sim.tasks[1].ran;
+    assert!(got >= 12 * MS - TICK, "B was admitted and got {got} by its first deadline");
+}
+
+/// A new, shorter period counts from the moment the old budget is paid for
+/// (its zero-lag time), not from the end of the old period.
+#[test]
+fn a_shorter_period_is_served_from_the_zero_lag_time() {
+    let mut sim = Sim::new(&[spinner(0, 400 * MS, 1000 * MS, 0)]);
+    for _ in 0..100 * MS / TICK {
+        sim.step(0);
+    }
+    let a = sim.tasks[0].context;
+    let used = sim.account(0).1;
+    assert_eq!(set(&mut sim.rig, sim.p, a, 0, 4 * MS, 10 * MS), OK);
+    // 100 ms of 400 in 1000 are paid for 250 ms after the period began.
+    let ran = sim.tasks[0].ran;
+    for _ in 0..(used * 1000 / 400 - used + 40 * MS) / TICK {
+        sim.step(0);
+    }
+    let got = sim.tasks[0].ran - ran;
+    assert!(got >= 12 * MS && got <= 20 * MS, "ran {got} in the 40 ms after it was due");
 }

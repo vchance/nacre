@@ -285,20 +285,29 @@ fn unbinding_and_binding_again_gives_no_second_budget_in_a_period() {
 }
 
 #[test]
-fn a_new_budget_takes_effect_at_the_next_period() {
+fn a_new_budget_takes_effect_at_the_zero_lag_time() {
     let (mut rig, p, _) = one();
     let (_, _, id, sc, deadline) = running(&mut rig, p);
+    let start = deadline - T;
     run_for(&mut rig, id, MS);
+    // Refused while both would not fit: the old stays counted till its
+    // zero-lag time beside the new.
+    assert_eq!(set(&mut rig, p, sc, 5, 1, 4 * MS, 20 * MS), failed(status::NOT_ADMITTED));
     rig.world.take_reschedules();
-    assert_eq!(set(&mut rig, p, sc, 5, 1, 4 * MS, 20 * MS), super::harness::Outcome::Reply([status::OK, 0, 0]));
+    assert_eq!(set(&mut rig, p, sc, 5, 1, MS, 20 * MS), super::harness::Outcome::Reply([status::OK, 0, 0]));
     assert_eq!(rig.world.take_reschedules(), [1], "its core looks again");
-    assert_eq!(info(&mut rig, p, sc), [0, 0, MS, 1, 4 * MS, 20 * MS, MS]);
-    // A smaller one cuts what is left at once.
-    assert_eq!(set(&mut rig, p, sc, 5, 1, MS / 2, 20 * MS), super::harness::Outcome::Reply([status::OK, 0, 0]));
-    assert_eq!(info(&mut rig, p, sc)[6], MS / 2);
-    rig.world.advance(deadline - rig.world.now());
-    assert_eq!(info(&mut rig, p, sc), [0, 0, MS, 2, MS / 2, 20 * MS, MS / 2]);
-    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), deadline + 20 * MS);
+    // Its core may have time not yet charged: until it says, the period's end.
+    assert_eq!(info(&mut rig, p, sc), [0, 0, MS, 1, MS, 20 * MS, 0]);
+    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), deadline);
+    // It says: 1 ms of 2 in 10 is paid for at 5 ms.
+    let event = run_for(&mut rig, id, 0);
+    assert_eq!(event, rig.world.now());
+    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), start + 5 * MS);
+    assert_eq!(give_up(&mut rig, id), Yielded::Throttled);
+    rig.world.advance(start + 5 * MS - rig.world.now());
+    assert!(rig.scheduler.replenish(1, rig.world.now()));
+    assert_eq!(info(&mut rig, p, sc), [1, 0, MS, 2, MS, 20 * MS, MS]);
+    assert_eq!(rig.scheduler.account_of(id.slot).deadline(), start + 25 * MS);
     rig.check();
 }
 

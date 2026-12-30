@@ -1,5 +1,5 @@
 //! CPU budgets (`docs/realtime.md` section 7a): the scheduler's side of
-//! `reserve`. A context bound to a thread has its account in a table here,
+//! `reserve`. A context with a thread that runs on it has its account in a table here,
 //! one entry a thread slot under a lock of its own, because the core that
 //! charges it holds no other lock.
 //!
@@ -48,7 +48,7 @@ pub(super) struct Overrun {
 pub struct CoreTime {
     next: AtomicU64,
     /// What the core has admitted (`docs/realtime.md` 7b).
-    load: SpinLock<crate::admit::CoreLoad>,
+    load: SpinLock<crate::admit::Ledger>,
 }
 
 impl CoreTime {
@@ -56,7 +56,7 @@ impl CoreTime {
     pub const fn new() -> CoreTime {
         CoreTime {
             next: AtomicU64::new(NEVER),
-            load: SpinLock::new(crate::admit::CoreLoad::EMPTY),
+            load: SpinLock::new(crate::admit::Ledger::EMPTY),
         }
     }
 
@@ -64,7 +64,7 @@ impl CoreTime {
     pub fn new() -> CoreTime {
         CoreTime {
             next: AtomicU64::new(NEVER),
-            load: SpinLock::new(crate::admit::CoreLoad::EMPTY),
+            load: SpinLock::new(crate::admit::Ledger::EMPTY),
         }
     }
 }
@@ -143,15 +143,17 @@ impl<H: Host> Scheduler<H> {
     pub(super) fn with_load<R>(
         &self,
         core: usize,
-        f: impl FnOnce(&mut crate::admit::CoreLoad) -> R,
+        f: impl FnOnce(&mut crate::admit::Ledger) -> R,
     ) -> Option<R> {
         let time = self.times.all().get(core)?;
         Some(f(&mut time.load.lock_rank(rank::LOAD)))
     }
 
-    /// What `core` has admitted.
+    /// What `core` has admitted, what is leaving it included.
     pub fn load_of(&self, core: usize) -> crate::admit::CoreLoad {
-        self.with_load(core, |load| *load).unwrap_or(crate::admit::CoreLoad::EMPTY)
+        let now = H::now();
+        self.with_load(core, |ledger| ledger.load(now))
+            .unwrap_or(crate::admit::CoreLoad::EMPTY)
     }
 
     /// The calling core writes to the console, which keeps it from
@@ -164,7 +166,7 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// The account of the context bound to thread slot `t`.
+    /// The account of the context thread slot `t` runs on.
     pub(super) fn account(&self, t: usize) -> Guard<'_, Account> {
         self.accounts[t].lock_rank(rank::ACCOUNT | t as u32)
     }

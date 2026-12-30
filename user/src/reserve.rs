@@ -79,11 +79,10 @@ fn test() -> Result<(), Error> {
     let refused = context_set_budget(greedy, 1, 0, 15 * PERIOD_NS / 20, PERIOD_NS);
     let spending = thread_create(BUDGET)?;
     context_bind(context, spending)?;
-    // 9 ms in 20 ms fits the core as a reservation, and with the 2 ms bound
+    // 9 ms in 20 ms fits the core as a reservation, and with the 2 ms set
     // above is more than this program's share of CPU, half a core.
-    context_set_reservation(greedy, 0, 9 * PERIOD_NS / 20, PERIOD_NS)?;
+    let beyond = context_set_reservation(greedy, 0, 9 * PERIOD_NS / 20, PERIOD_NS);
     let waiting = thread_create(BUDGET)?;
-    let beyond = context_bind(greedy, waiting);
     delete(greedy)?;
     if (refused, beyond) == (Err(Error::NotAdmitted), Err(Error::NotAdmitted)) {
         println!("reserve: a budget its core cannot keep and one beyond the share were refused");
@@ -139,6 +138,7 @@ fn test() -> Result<(), Error> {
     for slot in [context, below, over, done[0], done[1]] {
         delete(slot)?;
     }
+    crate::let_contexts_go(PERIOD_NS)?;
     println!("reserve: unbound, its thread ran on and ended");
     Ok(())
 }

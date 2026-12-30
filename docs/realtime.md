@@ -510,7 +510,8 @@ been broken".
 share of CPU in parts per million of one core (`sched::SHARE_WHOLE` is one
 core; a domain the kernel starts has one a core of the machine). It is
 spent two ways, and both are refused with `NOT_ADMITTED` beyond what is
-left:
+left (7c proposes charging the first at `CONTEXT_SET` instead, to whoever
+sets the context):
 
 - `CONTEXT_BIND` of a context with a budget to a thread of the domain takes
   Q/T of it (rounded up), for as long as the binding lasts; `CONTEXT_SET`
@@ -565,14 +566,58 @@ without them it is refused (`INVALID`). Level 1 to 16
 `CONTEXT_SET` and by `DOMAIN_CEILING`. A domain the kernel starts has
 ceiling 16.
 
-A reservation is above no ceiling, so what grants it is the domain's
-share: `CONTEXT_SET` of level 0 is refused (`NOT_ADMITTED`) unless the
-share the caller's domain still holds (its share less what it has given
-away) covers Q/T, and `CONTEXT_BIND` takes Q/T of the share of the
-thread's domain as before (7b). So a sandbox, whose share is 0, can put
-nothing on a core. A domain with ceiling 0 and a share can have
-reservations. A band context whose level a lowered ceiling cuts to 0 runs
-as best effort, still with its budget; it does not become a reservation.
+**Who pays (proposed, not decided: it changes owner decision 12h.3, which
+charged the share at `CONTEXT_BIND`).** `CONTEXT_SET` takes Q/T from the
+share of the *caller's* domain, for band contexts and reservations alike,
+and it stays taken until the context goes, bound or not. `CONTEXT_BIND`
+takes nothing. Without this a domain with a tenth of a core could set
+several contexts of a tenth, bind them in turn and run them all, and fill
+the cores' admission with contexts it never bound.
+
+- *A second holder sets it:* the caller pays the new numbers, and whoever
+  paid before is free of it (at the zero-lag time, below). The same numbers
+  set by another domain change the payer too, so a domain with no share
+  cannot set a context it was given; it can bind it.
+- *A context passed to another domain* stays paid by the domain that set it.
+- *The paying domain ends:* what it was given goes back to its giver, as
+  before, and the contexts it set that others still hold are the giver's to
+  pay, out of what came back. With no giver left, nobody's share is taken
+  or returned. (The kernel finds them by one pass over the capability
+  tables as the domain ends.)
+- *A share is lowered:* never below what is taken (what is set, what is
+  still leaving and what was given on): `NOT_ADMITTED`.
+
+So a sandbox, whose share is 0, can set nothing. A share is guaranteed CPU
+with any ceiling, 0 included. A reservation is above no ceiling. A band
+context whose level a lowered ceiling cuts to 0 runs as best effort, still
+with its budget; it does not become a reservation.
+
+**The zero-lag time.** A context that has had more of its period than its
+rate gives by now is ahead: it has had what a supply at Q/T would have given
+it by d - left*T/Q (d if the budget is used up). Until then its rate is not
+free:
+
+- *Deleted* (or its budget destroyed): its core and its payer's share count
+  it until then. An unbound context has no account, so the end of the period
+  it used any budget in stands for the time. A debt carried past the period
+  is not added: it is time already had.
+- *Given new numbers, a new core or the other class:* the old rate is
+  counted until then on the old core, beside the new, and the new period
+  starts then: at once for a context that is not ahead. Until then the
+  thread waits. A core's and a domain's sum hold what is leaving in two
+  parts, one with a fixed time and one gathering behind it, so nothing is
+  counted longer than two periods of the longest, and the bound does not
+  grow with the number of changes.
+- *Unbound from a running thread:* the time its core has not charged is not
+  known, so the budget of the period is taken as used up.
+- *Changed while its thread runs on another core:* the same, until that core
+  charges it, which it does at once, being told to look again; then the
+  zero-lag time is exact. The counted old rate keeps the period's end.
+
+The counting errs towards refusing: a change on one core needs room for the
+old and the new together while the context is ahead, so raising the budget
+of a running context can be refused `NOT_ADMITTED` where it would be
+admitted a period later.
 
 **Order on a core.** The band by level, then reservations by deadline
 (earliest first), then best effort; first in first out among equals,
@@ -597,10 +642,10 @@ section 8's wording: if the period it wakes in is paying for an overrun,
 and what that leaves is within the rate, it keeps the grid's deadline, which
 is the earlier one, and does not get the debt back.
 
-The same test is made of a ready reservation that `CONTEXT_SET` moves to
-another core, changes to or from the band, or gives new numbers. A band
-context keeps 7a's fixed grid. Throttling, payback, the
-unbind rule and the counting of misses are 7a's.
+`CONTEXT_SET` does not use it: a change starts a period at the zero-lag
+time, above, for both classes. A band context otherwise keeps 7a's fixed
+grid. Throttling, payback, the unbind rule and the counting of misses are
+7a's.
 
 **The key follows the account.** The scheduler keeps each thread's current
 deadline in one word, written under the account's lock whenever the
@@ -624,19 +669,18 @@ N lists and bitmap were not needed.
 
 **Not covered**, beside what section 8 lists:
 
-- A change of Q or T is admitted at once and takes effect at the thread's
-  next period; in the period that is running it keeps the old deadline with
-  at most the new Q left.
-- A context counts on its core from `CONTEXT_SET`, bound or not, and
-  against a share only when bound (7b). A domain with a share can fill a
-  core's admission with contexts it never binds.
+- The counter of missed periods omits every period in which the thread
+  waited at any moment, however briefly, and the one in which it was bound;
+  periods while unbound are not counted at all. A thread that waits once a
+  period and then gets too little is not seen by it. The simulator checks
+  each job's own deadline instead.
 - A thread blocked and woken before its core parked it counts as never
   having waited.
 - `user`'s lock (section 9) is unchanged, and no server inherits a
   deadline until donation (stage 6).
 
 **For stage 6.** The account and the published deadline are indexed by the
-slot of the thread the context is bound to. Donation moves a context to
+slot of the thread that runs on the context. Donation moves a context to
 another thread, so it needs one indirection (which account a thread runs
 on) rather than a move of the account. The queue needs nothing: a server
 running on a donated context is ranked by that account.
@@ -645,8 +689,11 @@ running on a donated context is ranked by that account.
 the wake rule against the tick model. `tests/deadline.rs`: the calls; and a
 simulator of one core that drives the real scheduler and queues, in which no
 admitted set of band contexts and reservations, sleeping and waking at
-random, misses a deadline; directed cases that fail if the order or the wake
-rule is wrong. Loom: a replenishment of a reservation against a wake and
+random, misses a period by the counter or a job's own deadline; directed
+cases that fail if the order or the wake rule is wrong, or if a context
+that ran ahead is replaced, moved or given new numbers too soon.
+`tests/review.rs` and `tests/admission.rs`: unbinding a running thread, who
+pays, and the words that must be 0. Loom: a replenishment of a reservation against a wake and
 against an unbind. Matrix (`user/src/deadline.rs`, run by `threads`): two
 reservations and a band thread that spins, on one core; no period is missed.
 

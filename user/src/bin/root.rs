@@ -44,7 +44,7 @@ const CLIENT_BADGE: u64 = 0xc11e_0000;
 /// The highest priority `threads` may give its threads.
 const PRIORITY_CEILING: u64 = 10;
 /// The CPU share `threads` is given for its test of budgets
-/// (`user::reserve`): a fifth of a core.
+/// (`user::reserve`): half a core.
 const THREADS_SHARE: u64 = 500_000;
 
 user::program!(main);
@@ -667,8 +667,9 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
     };
     let mut ready = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
-        ready = user::domain_share(child, abi::sched::BEST_EFFORT, abi::sched::SHARE_WHOLE / 2)
-            .and_then(|()| map_into(child, mail_memory, MAILBOX.in_child(user::spawn::child_base(), 4096), abi::access::READ_WRITE));
+        // It needs no ceiling and no share: the context below is paid for by
+        // this program, which sets it.
+        ready = map_into(child, mail_memory, MAILBOX.in_child(user::spawn::child_base(), 4096), abi::access::READ_WRITE);
     })
     .map_err(|_| "code: could not start lazy")?;
     ready.map_err(|_| "code: could not set lazy up")?;

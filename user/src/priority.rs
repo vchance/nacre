@@ -301,6 +301,7 @@ fn test() -> Result<(), Error> {
     if ENDED.load(SeqCst) < SPINNERS as u64 {
         println!("priority: WRONG, the best-effort spinners did not end");
     }
+    crate::let_contexts_go(PERIOD_NS)?;
 
     let (high, stack, _) = bound(SPINNERS + 2, 3, second, BUDGET_NS)?;
     start(high, waiter, stack, 1)?;
@@ -327,6 +328,9 @@ pub fn run() {
     let slots = HELD.load(SeqCst);
     for slot in (0..64).filter(|slot| slots & 1 << slot != 0) {
         let _ = delete(slot);
+    }
+    if let Err(error) = crate::let_contexts_go(PERIOD_NS) {
+        println!("priority: WRONG, {error:?}");
     }
 }
 

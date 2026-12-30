@@ -355,9 +355,9 @@ semantics are fixed here so the endpoint design does not change later.
   Rejected: seL4's timeout-fault handler. It needs a fault endpoint, a
   handler, and a protocol to resume or reset the server; the home context does
   the same job with one rule.
-- When the donated context's budget runs out mid-call, the server is simply
-  descheduled until the context is replenished, as the client would have been.
-  The client paid for slowness it caused.
+- When the donated context's budget runs out mid-call, the kernel withdraws
+  the donation, as above, and the server continues on its home context (owner,
+  2026-12-15, `docs/review-2026-12-15.md` 12b decision 5).
 
 Non-donating endpoints keep today's model: the server runs on its own time.
 They are for services that serve only trusted callers, or that do their own

@@ -101,7 +101,9 @@ fn start_child(
     };
     let mut ceiling = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
-        ceiling = domain_share(child, CEILING, share);
+        // This program sets, and pays for, the child's first context.
+        let own = if core == usize::MAX { 0 } else { share_of(worker_time(case, core)) };
+        ceiling = domain_share(child, CEILING, share.saturating_sub(own));
     })
     .map_err(|_| Error::Refused)?;
     ceiling?;
@@ -391,6 +393,7 @@ impl Parent {
         for context in contexts.into_iter().filter(|&context| context != NEVER) {
             let _ = delete(context);
         }
+        user::let_contexts_go(WORKER_PERIOD_NS)?;
         Ok(measured)
     }
 }

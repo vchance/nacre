@@ -5,6 +5,7 @@
 use super::*;
 use super::budget::Overrun;
 use crate::admit::{Class, CoreLoad};
+use crate::object::NO_PAYER;
 use crate::queue::Rank;
 use crate::reserve::Account;
 
@@ -48,6 +49,15 @@ struct Context {
     period: u64,
     /// While unbound: until when the budget counts as used up, or 0.
     resume: u64,
+    /// The domain whose share pays for it: slot and which use of it.
+    payer: Option<(usize, u32)>,
+}
+
+impl Context {
+    /// What its budget takes of a share of CPU.
+    fn share(&self) -> u32 {
+        CoreLoad::share_of(self.budget, self.period) as u32
+    }
 }
 
 /// Which of admission's classes a context with a budget is in.
@@ -112,6 +122,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 budget,
                 period,
                 resume,
+                payer,
+                payer_generation,
             }) => Some(Context {
                 priority,
                 core,
@@ -119,6 +131,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 budget: budget.into(),
                 period: period.into(),
                 resume,
+                payer: (payer != NO_PAYER).then_some((payer.into(), payer_generation)),
             }),
             _ => None,
         }
@@ -138,6 +151,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 budget: context.budget as u32,
                 period: context.period as u32,
                 resume: context.resume,
+                payer: context.payer.map_or(NO_PAYER, |(d, _)| d as u8),
+                payer_generation: context.payer.map_or(0, |(_, generation)| generation),
             };
         }
     }
@@ -149,8 +164,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Makes thread `t`'s placement what its context and its domain's ceiling
     /// now say, and moves it there: a queued thread is queued again, and a
     /// core that holds it is interrupted. A blocked one finds out when woken,
-    /// and one set aside when it is put back.
-    fn place(&mut self, t: usize) {
+    /// and one set aside when it is put back. True if it queued it.
+    fn place(&mut self, t: usize) -> bool {
         let s = self.s;
         let (d, sched) = {
             let thread = s.thread(t);
@@ -173,7 +188,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .unwrap_or_default();
         let thread = s.thread(t);
         if s.placements[t].swap(placement.pack(), AcqRel) == placement.pack() || !thread.alive {
-            return;
+            return false;
         }
         if thread.running {
             H::reschedule(thread.last_core);
@@ -184,6 +199,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // Not found if a core has just taken it, which looks at its
             // placement before it runs it.
             s.enqueue(t, &thread);
+            return true;
         } else if s.budgeted(t) {
             // Set aside, perhaps: the core it now belongs to must know when
             // it is due back.
@@ -194,6 +210,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 s.due(placement.core.unwrap_or(thread.last_core), at);
             }
         }
+        false
     }
 
     /// Gives thread `t` the account of the context being bound to it.
@@ -209,6 +226,10 @@ impl<H: Host> Locked<'_, '_, H> {
             account.block(now);
             if wants {
                 account.wake(now);
+            }
+            // What it ran before now is not this budget's.
+            if thread.running && thread.last_core != H::core() {
+                account.forgive_next();
             }
         });
         if context.budget != 0 {
@@ -233,8 +254,13 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         s.budgeted.fetch_and(!(1 << t), AcqRel);
         s.overrun_pending.fetch_and(!(1 << t), AcqRel);
-        self.spend_share(t, 0).expect("less is never refused");
+        // A thread that runs on another core has time there that is not yet
+        // charged, and will not be to this account: all that was left.
+        let uncharged = self.runs_elsewhere(t);
         s.with_account(t, |account| {
+            if uncharged {
+                account.use_up(now);
+            }
             let was = account.release();
             if was {
                 s.throttled.fetch_and(!(1 << t), AcqRel);
@@ -269,9 +295,16 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// Whether a core other than the calling one holds thread `t` (the
+    /// caller's own was charged as it came in).
+    fn runs_elsewhere(&self, t: usize) -> bool {
+        let thread = self.s.thread(t);
+        thread.running && thread.last_core != H::core()
+    }
+
     /// Takes the context `context` off thread `id`, if it is still the
-    /// thread's.
-    pub(super) fn unbind(&mut self, id: ThreadId, context: ObjectId) {
+    /// thread's: what the context then keeps as `resume`, if it was.
+    pub(super) fn unbind(&mut self, id: ThreadId, context: ObjectId) -> Option<u64> {
         {
             let thread = self.s.thread(id.slot);
             if !thread.is(id) || thread.sched != Some(context) {
@@ -280,7 +313,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     found.thread = None;
                     self.put_context(context, found);
                 }
-                return;
+                return None;
             }
         }
         let (resume, was_throttled) = self.detach(id.slot);
@@ -294,6 +327,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if was_throttled {
             self.unthrottle(id.slot);
         }
+        Some(resume)
     }
 
     /// Thread `t` is being ended and is on no queue: frees its context for
@@ -311,76 +345,147 @@ impl<H: Host> Locked<'_, '_, H> {
         self.s.placements[t].store(0, Release);
     }
 
-    /// Counts `context` on its core, if it has a budget and the core can
-    /// promise it; false if the core cannot.
-    fn admit(&mut self, context: &Context) -> bool {
-        if context.budget == 0 {
-            return true;
-        }
+    /// Counts `context` on its core, beside what is there at `now`; false,
+    /// and nothing changed, if the core cannot promise it.
+    fn admit(&mut self, context: &Context, now: u64) -> bool {
         let limits = self.g.limits;
         self.s
-            .with_load(context.core as usize, |load| {
-                load.admit(class_of(context), context.budget, context.period, limits)
+            .with_load(context.core as usize, |ledger| {
+                ledger.admit(now, class_of(context), context.budget, context.period, limits)
             })
             .unwrap_or(false)
     }
 
-    /// Takes `context`, which `admit` counted, off its core.
-    fn unadmit(&mut self, context: &Context) {
-        if context.budget == 0 {
-            return;
-        }
+    /// Takes `context`, which `admit` counted, off its core at `until`.
+    fn unadmit(&mut self, context: &Context, now: u64, until: u64) {
         let limits = self.g.limits;
-        self.s.with_load(context.core as usize, |load| {
-            load.remove(class_of(context), context.budget, context.period, limits)
+        self.s.with_load(context.core as usize, |ledger| {
+            ledger.remove(now, until, class_of(context), context.budget, context.period, limits)
         });
     }
 
-    /// What the object `id` has admitted on a core, if it is a context
-    /// with a budget: read before its last reference goes.
+    /// Moves what a core has promised from `was` to `new`, the old leaving at
+    /// `until`; false, and nothing changed, if the new does not fit.
+    fn readmit(&mut self, was: Option<&Context>, new: &Context, now: u64, until: u64) -> bool {
+        let Some(was) = was else {
+            return self.admit(new, now);
+        };
+        if until > now {
+            // Both are counted till then.
+            let fits = self.admit(new, now);
+            if fits {
+                self.unadmit(was, now, until);
+            }
+            return fits;
+        }
+        let core = was.core as usize;
+        let before = self.s.with_load(core, |ledger| *ledger).expect("it was admitted there");
+        self.unadmit(was, now, now);
+        let fits = self.admit(new, now);
+        if !fits {
+            self.s.with_load(core, |ledger| *ledger = before);
+        }
+        fits
+    }
+
+    /// What the object `id` has admitted, if it is a context with a budget:
+    /// read before its last reference goes.
     pub(super) fn admission_of(&self, id: ObjectId) -> Option<Admitted> {
         self.context_of(id).filter(|context| context.budget != 0).map(Admitted)
     }
 
-    /// Takes off its core what `admission_of` read.
-    pub(super) fn drop_admission(&mut self, admitted: Option<Admitted>) {
+    /// Gives back what `admission_of` read, on its core and to the share that
+    /// pays, once the rate it had is free again: `resume`, what it was
+    /// unbound with just now, says when.
+    pub(super) fn drop_admission(&mut self, admitted: Option<Admitted>, resume: Option<u64>) {
         if let Some(Admitted(context)) = admitted {
-            self.unadmit(&context);
+            let now = H::now();
+            // What it owes beyond its period is time already had.
+            let until = resume.unwrap_or(context.resume).min(now + context.period);
+            self.unadmit(&context, now, until);
+            self.release_share(context.payer, context.share(), now, until);
         }
     }
 
-    /// Makes what the context bound to thread `t` takes of its domain's
-    /// share `share`; refused, and nothing changed, if the domain has not
-    /// that much left.
-    fn spend_share(&mut self, t: usize, share: u32) -> Result<(), ()> {
-        let was = self.g.thread_share[t];
-        if share == was {
-            return Ok(());
+    /// The record of the domain that pays, if it still lives.
+    fn payer(&mut self, payer: Option<(usize, u32)>) -> Option<&mut DomainState<H>> {
+        let (d, generation) = payer?;
+        if self.g.domain_generation[d] as u32 != generation {
+            return None;
         }
-        let d = self.s.thread(t).domain;
-        // A thread whose domain is gone already has nothing to give back to.
+        self.g.domains[d].as_mut()
+    }
+
+    /// Who pays for what domain `d` sets.
+    fn paying(&self, d: usize) -> Option<(usize, u32)> {
+        Some((d, self.g.domain_generation[d] as u32))
+    }
+
+    /// Takes off domain `d`'s share what has finished leaving it.
+    fn settle_share(&mut self, d: usize, now: u64) {
         if let Some(domain) = self.g.domains[d].as_mut() {
-            let left = domain.share - domain.share_given - domain.share_bound;
-            if share > was && share - was > left {
-                return Err(());
-            }
-            domain.share_bound = domain.share_bound + share - was;
+            let gone = domain.share_leaving.drain(now);
+            domain.share_bound -= gone as u32;
         }
-        self.g.thread_share[t] = share;
-        Ok(())
+    }
+
+    /// What domain `d` has of its share that nothing takes.
+    fn share_free(&mut self, d: usize, now: u64) -> u32 {
+        self.settle_share(d, now);
+        let domain = self.domain(d);
+        domain.share.saturating_sub(domain.share_bound + domain.share_given)
+    }
+
+    /// Takes `share` off what `payer`'s contexts take, at `until`.
+    fn release_share(&mut self, payer: Option<(usize, u32)>, share: u32, now: u64, until: u64) {
+        if let Some(domain) = self.payer(payer) {
+            if until <= now {
+                domain.share_bound -= share;
+            } else {
+                domain.share_leaving.push(until, share.into());
+            }
+        }
     }
 
     /// Domain `d`, whose record is `domain`, has ended: what it was given
     /// goes back to its giver, less what it gave to children that outlive
-    /// it, who keep theirs and now have no giver.
+    /// it, who keep theirs and now have no giver. The contexts it set that
+    /// outlive it, held by others, are the giver's to pay from then on, out
+    /// of what came back; with no giver, nobody's.
+    ///
+    /// The search for those contexts looks at every capability table once.
     pub(super) fn return_share(&mut self, d: usize, domain: &DomainState<H>) {
         for other in self.g.domains.iter_mut().flatten() {
             if other.giver == Some(d) {
                 other.giver = None;
             }
         }
-        if let Some(giver) = domain.giver.and_then(|giver| self.g.domains[giver].as_mut()) {
-            giver.share_given -= domain.share - domain.share_given;
+        let Some(giver) = domain.giver else {
+            return;
+        };
+        let Some(record) = self.g.domains[giver].as_mut() else {
+            return;
+        };
+        record.share_given -= domain.share - domain.share_given;
+        record.share_bound += domain.share_bound;
+        record.share_leaving.take_over(&domain.share_leaving);
+        if domain.share_bound == 0 {
+            return;
+        }
+        let dead = self.paying(d);
+        let heir = self.paying(giver);
+        for table in 0..self.tables.len() {
+            for slot in 0..crate::cap::SLOTS as u64 {
+                let Ok(capability) = self.tables[table].get(slot) else {
+                    continue;
+                };
+                if let Some(mut found) = self.context_of(capability.object)
+                    && found.payer == dead
+                {
+                    found.payer = heir;
+                    self.put_context(capability.object, found);
+                }
+            }
         }
     }
 
@@ -393,7 +498,10 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// `CONTEXT_SET` by thread `t` of domain `d`.
     pub(super) fn context_set(&mut self, t: usize, d: usize, args: [u64; WORDS]) -> Reply {
-        let [slot, priority, core, budget, period, ..] = args;
+        let [slot, priority, core, budget, period, unused @ ..] = args;
+        if unused != [0; 3] {
+            return Err(status::INVALID);
+        }
         let context = self.context_named(d, slot, rights::CONTROL)?;
         let core = if core == NONE {
             self.s.thread(t).last_core
@@ -410,87 +518,104 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::INVALID);
         }
         let priority = priority as u16;
-        let mut found = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
+        let was = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
         let above = priority > self.ceiling(d)
-            || found
+            || was
                 .thread
                 .is_some_and(|id| priority > self.ceiling(self.s.domain_of(id.slot)));
         if above {
             return Err(status::NOT_PERMITTED);
         }
-        // A reservation is above no ceiling: what grants it is a share that
-        // covers it, or a sandbox could fill a core with them.
-        if priority == 0 {
-            let held = self.g.domains[d]
-                .as_ref()
-                .map_or(0, |domain| domain.share - domain.share_given);
-            if CoreLoad::share_of(budget, period) > u64::from(held) {
+        let new = Context {
+            priority,
+            core: core as u32,
+            budget,
+            period,
+            payer: self.paying(d),
+            ..was
+        };
+        let had = was.budget != 0;
+        // What a core has promised changes: the numbers, the core or the
+        // class. And who pays.
+        let moved = !had
+            || (was.budget, was.period, was.core) != (new.budget, new.period, new.core)
+            || class_of(&was) != class_of(&new);
+        let repaid = had && was.payer != new.payer;
+        let now = H::now();
+        let uncharged = was.thread.is_some_and(|id| self.runs_elsewhere(id.slot));
+        // Until when the old numbers are still promised: the zero-lag time.
+        let until = match was.thread {
+            _ if !had || !(moved || repaid) => now,
+            Some(id) => self.s.with_account(id.slot, |account| {
+                let mut account = *account;
+                if uncharged {
+                    account.use_up(now);
+                }
+                account.zero_lag(now)
+            }),
+            // Unbound, it has no account: the end of the period it used.
+            None => was.resume.min(now + was.period),
+        };
+        // The caller's share pays for what it sets (`docs/realtime.md` 7c,
+        // proposed). What the same payer had is taken in the new.
+        let same = had && !repaid;
+        if moved || repaid {
+            let mut free = self.share_free(d, now);
+            if same {
+                free += was.share();
+            }
+            if new.share() > free || moved && !self.readmit(had.then_some(&was), &new, now, until) {
                 self.s.metrics.admission_events(H::core(), 1, 0);
                 return Err(status::NOT_ADMITTED);
             }
-        }
-        // Admission: the context's old numbers come off its old core and
-        // the new are tested on the new one; and what a bound context takes
-        // of its thread's domain's share follows. Refused, nothing changed.
-        let was = found;
-        found.priority = priority;
-        found.core = core as u32;
-        let now = H::now();
-        let changed = (found.budget, found.period) != (budget, period);
-        // What makes a ready reservation subject to the wake rule again.
-        let moved = changed
-            || was.core != found.core
-            || (was.priority == 0) != (priority == 0);
-        found.budget = budget;
-        found.period = period;
-        self.unadmit(&was);
-        let admitted = self.admit(&found)
-            && found.thread.is_none_or(|id| {
-                let share = CoreLoad::share_of(budget, period) as u32;
-                let fits = self.spend_share(id.slot, share).is_ok();
-                if !fits {
-                    self.unadmit(&found);
+            if same {
+                // What is shed by one that ran ahead is not free yet.
+                let shed = was.share().saturating_sub(new.share());
+                let held = if until > now { shed } else { 0 };
+                let domain = self.domain(d);
+                domain.share_bound = domain.share_bound - was.share() + new.share() + held;
+                domain.share_leaving.push(until, held.into());
+            } else {
+                if had {
+                    self.release_share(was.payer, was.share(), now, until);
                 }
-                fits
-            });
-        if !admitted {
-            assert!(self.admit(&was), "what was admitted is admitted again");
-            self.s.metrics.admission_events(H::core(), 1, 0);
-            return Err(status::NOT_ADMITTED);
+                self.domain(d).share_bound += new.share();
+            }
         }
-        self.put_context(context, found);
-        let Some(id) = found.thread else {
+        self.put_context(context, new);
+        let Some(id) = new.thread else {
             return DONE;
         };
         // The bound thread's account is the scheduler's.
         let s = self.s;
-        let (was_throttled, restarted) = s.with_account(id.slot, |account| {
+        let home = new.core as usize;
+        let (freed, throttled) = s.with_account(id.slot, |account| {
             let was = account.is_throttled();
-            account.set(now, budget, period);
-            account.schedule_by_deadline(priority == 0);
-            let restarted = moved && account.restart_if_beyond_rate(now);
-            // A new period with budget in it ends the wait.
-            if restarted {
-                account.release();
+            if moved {
+                account.change(now, until, budget, period, uncharged);
+                account.schedule_by_deadline(priority == 0);
             }
-            (was && !account.is_throttled(), restarted)
+            let still = account.is_throttled();
+            (was && !still, still.then(|| account.deadline()))
         });
-        s.budgeted.fetch_or(1 << id.slot, AcqRel);
-        if was_throttled {
+        if freed {
             s.throttled.fetch_and(!(1 << id.slot), AcqRel);
         }
-        if changed {
+        if moved {
             // Its core learns of a new budget at its next charge.
             let thread = s.thread(id.slot);
             if thread.is(id) && thread.running {
                 H::reschedule(thread.last_core);
             }
         }
-        self.place(id.slot);
-        if was_throttled {
+        let queued = self.place(id.slot);
+        if freed {
             self.unthrottle(id.slot);
-        } else if restarted {
-            // Queued with its old deadline, it is queued with the new one.
+        } else if let Some(at) = throttled {
+            // Its wait may now end sooner, and on another core.
+            s.due(home, at);
+        } else if moved && !queued {
+            // Queued with its old deadline or budget, it is queued anew.
             let thread = s.thread(id.slot);
             if thread.is(id) && !thread.running && H::dequeue(id) {
                 s.enqueue(id.slot, &thread);
@@ -528,11 +653,6 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NOT_PERMITTED);
         }
         if found.thread.is_none() {
-            let share = CoreLoad::share_of(found.budget, found.period) as u32;
-            if self.spend_share(id.slot, share).is_err() {
-                self.s.metrics.admission_events(H::core(), 1, 0);
-                return Err(status::NOT_ADMITTED);
-            }
             self.attach(id.slot, &found);
             found.thread = Some(id);
             self.put_context(context, found);
@@ -620,6 +740,8 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         // The share is a split: what the child gets, its giver has not.
         let share = share as u32;
+        let now = H::now();
+        self.settle_share(e, now);
         let (has, spent, giver) = {
             let child = self.domain(e);
             (child.share, child.share_bound + child.share_given, child.giver)
@@ -628,10 +750,7 @@ impl<H: Host> Locked<'_, '_, H> {
             if e == d || (has != 0 && giver != Some(d)) {
                 return Err(status::NOT_PERMITTED);
             }
-            let left = {
-                let own = self.domain(d);
-                own.share - own.share_bound - own.share_given
-            };
+            let left = self.share_free(d, now);
             if share > has && share - has > left || share < spent {
                 self.s.metrics.admission_events(H::core(), 1, 0);
                 return Err(status::NOT_ADMITTED);

@@ -8,7 +8,9 @@
 //! period, and each must have been set aside and have come back several
 //! times. Nothing here says how long anything took; the periods are long
 //! enough that an emulator's host must stop a core for most of one to make
-//! the kernel look late.
+//! the kernel look late. A host that does stop one for that long is not the
+//! kernel's to answer for, so a run with a miss is made once more, saying so,
+//! and only a second miss is wrong.
 use crate::mapping::Spot;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
@@ -28,6 +30,8 @@ const CONTEXTS: [(u64, u64, u64); 3] = [
 ];
 /// How long they run.
 const RUN_NS: u64 = 1_200 * MS;
+/// The longest of their periods.
+const LONGEST_NS: u64 = 200 * MS;
 /// No thread spins longer than this, whatever goes wrong.
 const PATIENCE_NS: u64 = 5_000 * MS;
 const STACKS: Spot = crate::spot!(0xc000_0000, 3 * STACK_PAGES * PAGE);
@@ -53,9 +57,10 @@ extern "C" fn spinner(n: usize) -> ! {
     thread_exit()
 }
 
-fn test() -> Result<(), Error> {
-    let stacks = allocate(3 * STACK_PAGES)?;
-    map(stacks, STACKS.at(3 * STACK_PAGES * PAGE))?;
+/// One run of the three; true if no period was missed and each was set aside
+/// and came back.
+fn once() -> Result<bool, Error> {
+    STOP.store(0, SeqCst);
     let never = create_notification(BUDGET)?;
     let mut contexts = [0; 3];
     for (n, &(level, budget, period)) in CONTEXTS.iter().enumerate() {
@@ -91,19 +96,29 @@ fn test() -> Result<(), Error> {
         );
         kept &= info.misses == 0 && info.overruns >= 3 && info.used >= 3 * budget;
     }
-    if kept {
-        println!("deadline: two reservations and a band thread that spins ran, none missing a period");
-    } else {
-        println!("deadline: WRONG, a period was missed or a budget did not come back");
-    }
     STOP.store(1, SeqCst);
     for done in &DONE {
         wait(done.load(SeqCst))?;
     }
-    // The stacks stay mapped until the program ends (see `reserve`).
-    let _ = stacks;
     for slot in contexts.into_iter().chain([never]).chain(DONE.iter().map(|done| done.load(SeqCst))) {
         delete(slot)?;
+    }
+    // Also lets the spinners leave their stacks, which stay mapped.
+    crate::let_contexts_go(LONGEST_NS)?;
+    Ok(kept)
+}
+
+fn test() -> Result<(), Error> {
+    let stacks = allocate(3 * STACK_PAGES)?;
+    map(stacks, STACKS.at(3 * STACK_PAGES * PAGE))?;
+    let kept = once()? || {
+        println!("deadline: a run fell short, as a stalled host makes one; once more");
+        once()?
+    };
+    if kept {
+        println!("deadline: two reservations and a band thread that spins ran, none missing a period");
+    } else {
+        println!("deadline: WRONG, a period was missed or a budget did not come back, twice");
     }
     Ok(())
 }

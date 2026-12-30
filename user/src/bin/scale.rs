@@ -172,6 +172,11 @@ fn main(argument: usize) {
     }
 }
 
+/// What a context set to `time` takes of its setter's share.
+const fn share_of(time: Time) -> u64 {
+    (time.budget * abi::sched::SHARE_WHOLE).div_ceil(time.period)
+}
+
 /// A context set to `time`, paid for by `budget`.
 fn context(budget: u64, time: Time) -> Result<u64, Error> {
     let context = create_context(budget)?;
@@ -480,6 +485,9 @@ impl Parent {
         share: u64,
         badge: u64,
     ) -> Result<u64, Error> {
+        // This program sets, and pays for, the context below: the child is
+        // given what of `share` is left, for what it sets itself.
+        let share = share.saturating_sub(share_of(time));
         let budget = split(run, pages)?;
         let capabilities = [
             Give {
@@ -582,6 +590,7 @@ impl Parent {
         for context in contexts.into_iter().filter(|&context| context != NEVER) {
             let _ = delete(context);
         }
+        user::let_contexts_go(WORKER_PERIOD_NS)?;
         if workers != cores {
             return Err(Error::Invalid);
         }

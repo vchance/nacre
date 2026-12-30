@@ -830,10 +830,11 @@ pub fn range_info(slot: u64) -> Result<RangeInfo, Error> {
 /// deadline first (`context_set_reservation`). `Invalid` for a level out of
 /// range, a core there is not, a period outside `abi::sched::PERIOD_MIN_NS`
 /// to `PERIOD_MAX_NS` or a budget below `BUDGET_MIN_NS` or above the period;
-/// `NotPermitted` above the domain's ceiling; `NotAdmitted` if the core, or
-/// for a reservation the domain's share, does not cover it. A new budget
-/// counts from the next period; a smaller one also cuts what is left of this
-/// one.
+/// `NotPermitted` above the domain's ceiling; `NotAdmitted` if the core or
+/// this program's CPU share does not cover it: the program that sets a
+/// context pays for it, until the context is deleted. A new budget, period or
+/// core starts a period at once, or, for a context ahead of its rate, when it
+/// no longer is (`abi::call::CONTEXT_SET`).
 pub fn context_set_budget(
     context: u64,
     level: u64,
@@ -909,15 +910,15 @@ pub fn context_bind(context: u64, thread: u64) -> Result<(), Error> {
 
 /// The highest level of the driver band the threads of the domain `domain`
 /// names may have, at most `abi::sched::LEVELS`. It is given no share of CPU,
-/// or loses the one it had: its threads can be bound to no scheduling context
-/// (`domain_share`).
+/// or loses the one it had: it can set no scheduling context
+/// (`domain_share`). Its threads can still be bound to one set for them.
 pub fn domain_ceiling(domain: u64, priority: u64) -> Result<(), Error> {
     domain_share(domain, priority, 0)
 }
 
 /// As `domain_ceiling`, and gives the domain `share` of this program's own
 /// CPU share, in parts per million of one core (`abi::sched::SHARE_WHOLE`):
-/// what contexts with budgets bound to its threads may add up to. It comes
+/// what the scheduling contexts it sets may add up to. It comes
 /// back when the domain ends or the share is lowered. `NotAdmitted` for
 /// more than this program has left, or less than the domain has spent;
 /// `NotPermitted` to change a share another domain gave.

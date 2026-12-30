@@ -2,10 +2,9 @@
 //! core has promised, and whether it can promise more. No lock and no
 //! machine in it.
 //!
-//! Not yet called by the kernel: stage 4 of `docs/realtime.md` section 5
-//! (admission) is not built. This is its arithmetic, here so that it can be
-//! checked against a simulator before anything depends on it
-//! (`tests/admit.rs`), which the plan asked for.
+//! The scheduler calls it at `CONTEXT_SET` and when a context goes
+//! (`scheduler::priority`); the arithmetic is checked against a simulator
+//! (`tests/admit.rs`).
 //!
 //! The test, for one core. Each context with a budget Q and a period T is a
 //! *reservation* (run earliest deadline first) or a *band* context (fixed
@@ -113,6 +112,16 @@ impl CoreLoad {
         (budget * WHOLE).div_ceil(period.max(1))
     }
 
+    /// Takes out of this sum another, all of whose contexts are in it.
+    fn subtract(&mut self, other: &CoreLoad) {
+        self.rate -= other.rate;
+        self.band -= other.band;
+        for k in 0..BUCKETS {
+            self.reservations[k] -= other.reservations[k];
+            self.bands[k] -= other.bands[k];
+        }
+    }
+
     /// The sum of the rates admitted, parts per million.
     pub fn rate(&self) -> u64 {
         self.rate
@@ -156,13 +165,141 @@ impl CoreLoad {
     /// Takes out a context that `admit` counted in, with the same numbers.
     /// What is left still passes the test: every term only falls.
     pub fn remove(&mut self, class: Class, budget: u64, period: u64, limits: Limits) {
-        self.rate -= Self::rate_of(class, budget, period, limits);
+        self.subtract(&Self::of(class, budget, period, limits));
+    }
+
+    /// The sum that holds one context and nothing else, tested against
+    /// nothing.
+    fn of(class: Class, budget: u64, period: u64, limits: Limits) -> CoreLoad {
+        let mut one = CoreLoad::EMPTY;
+        one.rate = Self::rate_of(class, budget, period, limits);
         match class {
-            Class::Reservation => self.reservations[bucket(period)] -= 1,
+            Class::Reservation => one.reservations[bucket(period)] = 1,
             Class::Band => {
-                self.band -= budget;
-                self.bands[bucket(period)] -= 1;
+                one.band = budget;
+                one.bands[bucket(period)] = 1;
             }
+        }
+        one
+    }
+}
+
+/// What can be counted as leaving: added to another of its kind.
+pub trait Amount: Copy + Default + PartialEq {
+    fn add(&mut self, other: &Self);
+}
+
+impl Amount for u64 {
+    fn add(&mut self, other: &u64) {
+        *self += other;
+    }
+}
+
+impl Amount for CoreLoad {
+    fn add(&mut self, other: &CoreLoad) {
+        self.rate += other.rate;
+        self.band += other.band;
+        for k in 0..BUCKETS {
+            self.reservations[k] += other.reservations[k];
+            self.bands[k] += other.bands[k];
+        }
+    }
+}
+
+/// What a context that ran ahead of its rate has left behind: still counted
+/// until its zero-lag time (`docs/realtime.md` 7c), when the rate it was
+/// promised has caught up with what it had.
+///
+/// Two sums, not a list, so that it is bounded and always drains. `going`
+/// has a time that nothing more is added to, and `coming` takes what arrives
+/// meanwhile, with the latest of its times; when `going` leaves, `coming`
+/// takes its place. So an amount is counted until its own time or later,
+/// and no longer than twice the longest time any was given ahead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leaving<T> {
+    going: (T, u64),
+    coming: (T, u64),
+}
+
+impl<T: Amount> Leaving<T> {
+    /// Counts `amount` as leaving at `until`.
+    pub fn push(&mut self, until: u64, amount: T) {
+        if amount == T::default() {
+            return;
+        }
+        if self.going.0 == T::default() {
+            self.going = (amount, until);
+        } else {
+            self.coming.0.add(&amount);
+            self.coming.1 = self.coming.1.max(until);
+        }
+    }
+
+    /// What has left by `now`, which is taken out.
+    pub fn drain(&mut self, now: u64) -> T {
+        let mut gone = T::default();
+        for _ in 0..2 {
+            if self.going.0 != T::default() && now >= self.going.1 {
+                gone.add(&self.going.0);
+                self.going = self.coming;
+                self.coming = (T::default(), 0);
+            }
+        }
+        gone
+    }
+
+    /// All that is still counted.
+    pub fn total(&self) -> T {
+        let mut total = self.going.0;
+        total.add(&self.coming.0);
+        total
+    }
+
+    /// Takes what another counts into this one, each at its own time.
+    pub fn take_over(&mut self, other: &Leaving<T>) {
+        self.push(other.going.1, other.going.0);
+        self.push(other.coming.1, other.coming.0);
+    }
+}
+
+/// What one core has promised: `load`, which the test reads, and what of it
+/// is only leaving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ledger {
+    load: CoreLoad,
+    leaving: Leaving<CoreLoad>,
+}
+
+impl Ledger {
+    pub const EMPTY: Ledger = Ledger {
+        load: CoreLoad::EMPTY,
+        leaving: Leaving {
+            going: (CoreLoad::EMPTY, 0),
+            coming: (CoreLoad::EMPTY, 0),
+        },
+    };
+
+    /// What is counted at `now`.
+    pub fn load(&mut self, now: u64) -> CoreLoad {
+        let gone = self.leaving.drain(now);
+        self.load.subtract(&gone);
+        self.load
+    }
+
+    /// As `CoreLoad::admit`, beside what is counted at `now`.
+    pub fn admit(&mut self, now: u64, class: Class, budget: u64, period: u64, limits: Limits) -> bool {
+        self.load(now);
+        self.load.admit(class, budget, period, limits)
+    }
+
+    /// Takes out, at `until`, a context that `admit` counted: at once if that
+    /// is not after `now`, and counted as leaving till then if it is.
+    pub fn remove(&mut self, now: u64, until: u64, class: Class, budget: u64, period: u64, limits: Limits) {
+        self.load(now);
+        if until <= now {
+            self.load.remove(class, budget, period, limits);
+        } else {
+            self.leaving.push(until, CoreLoad::of(class, budget, period, limits));
         }
     }
 }

@@ -17,22 +17,40 @@ version: arguments that 4.5 accepted change meaning or are refused.
   word is a band level, 1 to 16 (was a priority, 1 to 256; above 16 is
   `INVALID`), or 0 (was `INVALID`): a **reservation**, scheduled earliest
   deadline first below the band, with the constant bandwidth server's wake
-  rule. A reservation needs no ceiling; its `CONTEXT_SET` is refused
-  `NOT_ADMITTED` unless the CPU share the caller's domain holds covers
-  budget over period.
+  rule. A reservation needs no ceiling.
+- **The CPU share is charged at `CONTEXT_SET`** (was: at `CONTEXT_BIND`), to
+  the caller's domain, for band contexts and reservations alike, and stays
+  with the context until the context goes. `NOT_ADMITTED` at `CONTEXT_SET`;
+  `CONTEXT_BIND` no longer answers it. A second holder that sets the context
+  pays from then on. A domain that ends leaves what it set, and others still
+  hold, to the domain that gave it its share. This changes owner decision
+  12h.3, and is proposed with this version.
+- What a context had ahead of its rate stays counted, on its core and in its
+  payer's share, until its zero-lag time, at most a period after it is
+  deleted or changed. So `CONTEXT_SET` can answer `NOT_ADMITTED` for a
+  moment where the same numbers are admitted a period later.
+- **A new budget or period may take effect at once** (was: at the next
+  period): a new period starts at the context's zero-lag time, which is now
+  for one that is not ahead of its rate; until then its thread waits. The
+  same for a change of core or class.
+- `CONTEXT_INFO`'s `periods` also counts a period a reservation begins when
+  its thread wakes, and one a change starts.
+- A share with ceiling 0 gives guaranteed CPU: its domain sets reservations.
+- **Unused argument words must be 0**, else `INVALID`: `CONTEXT_SET` words 6
+  to 8, `CREATE` word 4, `CONTEXT_BIND` word 3, `CONTEXT_NOTIFY` word 4. The
+  `user` library already passes 0.
 - `DOMAIN_CEILING`: a level above 16 is `INVALID`. A domain the kernel
   starts has ceiling 16 (was 256).
 - Admission (3.5) counts a reservation as one (its budget and one kernel
   hold over its period) and a band context as before.
-- `CONTEXT_BIND` of a context never set is `INVALID`, as before.
 - `abi::sched::LEVELS` is 16; `abi::sched::RESERVATION` is new;
   `feature::DEADLINE`. No call or status is added.
 - The `user` library: `context_set` (a priority with no budget) is gone;
   `context_set_budget` sets a band context or a reservation and
   `context_set_reservation` a reservation.
-- What a program built for 4.5 sees: `VERSION` reports 5.0. One that sets a
-  context without a budget, or a priority above 16, is refused. One that
-  sets a level of 1 to 16 with a budget behaves as before.
+- What a program built for 4.x sees: nothing of the above. The library ends
+  a program at its start on a kernel of another major version ("abi
+  mismatch", `check_version`), so every program is rebuilt.
 
 ## 4.5 (2026-12-27): 64 places in a capability table, 24 boot images
 
