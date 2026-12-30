@@ -1498,3 +1498,259 @@ fn a_damaged_entry_is_said_to_be_damaged_and_the_others_are_listed() {
     }
     assert!(damaged, "no block was found whose damage is some entries' alone");
 }
+
+// ---- the bounds of one request and of a transaction's memory ----
+
+fn configured(config: Config) -> (Rig<MemDevice>, usize) {
+    let mut rig = Rig::new(MemDevice::new(16384));
+    let fs = Fs::open(MemDevice::from_image(rig.service.fs().unwrap().device().image().to_vec()), Default::default()).unwrap();
+    rig.service = Service::new(fs, config);
+    let slot = rig.open(Rights::ALL).unwrap();
+    (rig, slot)
+}
+
+/// Looks up names that are not there in `txn` until one is not answered
+/// `NOT_FOUND`: how many were, and what was said instead.
+fn misses(rig: &mut Rig<MemDevice>, slot: usize, txn: u64, most: usize) -> (usize, Option<u32>) {
+    for n in 0..most {
+        let name = format!("missing{n:05}");
+        match rig.call(slot, op::LOOKUP, [ROOT_HANDLE, txn, name.len() as u64, 0], name.as_bytes()).0 {
+            status::NOT_FOUND => {}
+            other => return (n, Some(other)),
+        }
+    }
+    (most, None)
+}
+
+fn begin(rig: &mut Rig<MemDevice>, slot: usize) -> u64 {
+    rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0]
+}
+
+/// The rig's time moves a second a request: nothing is to age out.
+const NO_AGE: Config = Config { txn_age: u64::MAX, txn_kept: u64::MAX, idle: u64::MAX, ..Config::F3 };
+
+#[test]
+fn what_a_transaction_reads_counts_toward_what_it_may_hold() {
+    let (mut rig, s) = configured(Config { txn_bytes: 8 << 10, ..NO_AGE });
+    let file = rig.ok(s, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 5, kind::FILE | 12 << 16], b"holes").0[0];
+    rig.ok(s, op::TRUNCATE | DURABLE, [file, 0, 64 << 20, 0], &[]);
+    let gone = |rig: &mut Rig<MemDevice>, txn| assert_eq!(rig.call(s, op::STAT, [file, txn, 0, 0], &[]).0, status::ABORTED);
+
+    // Refusals are noted too.
+    let txn = begin(&mut rig, s);
+    let (held, said) = misses(&mut rig, s, txn, 1000);
+    assert_eq!(said, Some(status::FULL), "after {held}");
+    assert!((50..200).contains(&held), "{held}");
+    gone(&mut rig, txn);
+
+    // Reads of a hole, a chunk's key each 4 KiB.
+    let txn = begin(&mut rig, s);
+    let status = (0..100).map(|n| rig.call(s, op::READ, [file, txn, n * BUFFER as u64, BUFFER as u64], &[]).0).find(|&status| status != status::OK);
+    assert_eq!(status, Some(status::FULL));
+    gone(&mut rig, txn);
+
+    // What was read once is not noted again.
+    let txn = begin(&mut rig, s);
+    for _ in 0..1000 {
+        rig.ok(s, op::READ, [file, txn, 0, BUFFER as u64], &[]);
+        rig.ok(s, op::LIST, [ROOT_HANDLE, txn, 0, 0], &[]);
+        rig.ok(s, op::LIST_STAT, [ROOT_HANDLE, txn, 0, BUFFER as u64], &[]);
+    }
+    rig.ok(s, op::COMMIT, [txn, 0, 0, 0], &[]);
+
+    // A listing notes each name's record.
+    let names: Vec<String> = (0..200).map(|n| format!("f{n:05}")).collect();
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    many(&mut rig, s, dir, &names);
+    let txn = begin(&mut rig, s);
+    assert_eq!(rig.call(s, op::LIST_STAT, [dir, txn, 0, BUFFER as u64], &[]).0, status::FULL);
+    gone(&mut rig, txn);
+    rig.sound();
+}
+
+#[test]
+fn no_session_takes_the_share_of_another() {
+    let (mut rig, a) = configured(Config { txn_share: 2 << 10, txn_shared: 6 << 10, ..NO_AGE });
+    let b = rig.open(Rights::ALL).unwrap();
+    let alone = {
+        let txn = begin(&mut rig, a);
+        let (held, said) = misses(&mut rig, a, txn, 1000);
+        assert_eq!(said, Some(status::FULL));
+        held
+    };
+    // Nearly all of it again, and kept.
+    let theirs = begin(&mut rig, a);
+    assert_eq!(misses(&mut rig, a, theirs, alone - 4), (alone - 4, None));
+    let txn = begin(&mut rig, b);
+    let (held, said) = misses(&mut rig, b, txn, 1000);
+    assert_eq!(said, Some(status::FULL));
+    // Its share and what is left of the rest, and no more.
+    assert!((2048 / 130..alone / 2).contains(&held), "{held} of {alone}");
+    assert_eq!(misses(&mut rig, a, theirs, 1), (1, None), "the other keeps what it had");
+    // Given back, it is there for anybody.
+    rig.ok(a, op::ABORT, [theirs, 0, 0, 0], &[]);
+    let txn = begin(&mut rig, b);
+    assert_eq!(misses(&mut rig, b, txn, alone - 4), (alone - 4, None));
+}
+
+#[test]
+fn a_list_ends_its_answer_after_so_many_reads_of_the_drive() {
+    // Names in another order than the files were made in.
+    let names: Vec<String> = (0..3000).map(|n| format!("f{:05}", n * 7919 % 3000)).collect();
+    let mut rig = Rig::new(MemDevice::new(16384));
+    let s = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    many(&mut rig, s, dir, &names);
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    for (limit, least_requests) in [(Config::F3.list_reads, 6), (4, 10), (0, 3000)] {
+        let fs = Fs::open(MemDevice::from_image(image.clone()), Default::default()).unwrap();
+        let service = Service::new(fs, Config { list_reads: limit, ..NO_AGE });
+        let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+        let s = rig.open(Rights::ALL).unwrap();
+        let dir = rig.lookup(s, ROOT_HANDLE, "many").unwrap();
+        let (mut after, mut listed, mut requests) = (String::new(), 0, 0);
+        loop {
+            let before = reads(&mut rig);
+            let (entries, more) = page(&mut rig, s, dir, 0, &after, BUFFER as u64);
+            let cost = reads(&mut rig) - before;
+            // One entry and the names can go past it, by a few.
+            assert!(cost <= limit + 10, "{cost} reads for one request at {limit}");
+            requests += 1;
+            listed += entries.len();
+            assert!(!entries.is_empty() || !more, "a list that does not end");
+            if !more {
+                break;
+            }
+            after = entries.last().unwrap().0.clone();
+        }
+        assert_eq!(listed, 3000);
+        assert!(requests >= least_requests, "{requests} requests at {limit}");
+    }
+}
+
+#[test]
+fn a_folder_changed_in_a_transaction_is_listed_as_the_transaction_has_it() {
+    let (mut rig, s) = configured(NO_AGE);
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    let mut names: std::collections::BTreeSet<String> = (0..1200).map(|n| format!("f{n:05}")).collect();
+    many(&mut rig, s, dir, &names.iter().cloned().collect::<Vec<_>>());
+    let txn = begin(&mut rig, s);
+    let remove = |rig: &mut Rig<MemDevice>, name: &str| {
+        rig.ok(s, op::REMOVE, [dir, txn, name.len() as u64, 0], name.as_bytes());
+    };
+    let create = |rig: &mut Rig<MemDevice>, name: &str| {
+        let handle = rig.ok(s, op::CREATE, [dir, txn, name.len() as u64, kind::FILE], name.as_bytes()).0[0];
+        rig.ok(s, op::RELEASE, [handle, 0, 0, 0], &[]);
+    };
+    // Before the first, between, after the last; the first, a run across the
+    // end of a batch, and the last removed.
+    for name in ["a", "a0", "f00100x", "f00511x", "z", "zz"] {
+        create(&mut rig, name);
+        names.insert(name.to_string());
+    }
+    for n in [0, 1199].into_iter().chain(505..520) {
+        remove(&mut rig, &format!("f{n:05}"));
+        names.remove(&format!("f{n:05}"));
+    }
+    // Removed and made again.
+    remove(&mut rig, "f00700");
+    create(&mut rig, "f00700");
+    let listed: Vec<String> = all(&mut rig, s, dir, txn).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(listed, names.iter().cloned().collect::<Vec<_>>());
+    assert_eq!(rig.call(s, op::REMOVE, [ROOT_HANDLE, txn, 4, 0], b"many").0, status::NOT_EMPTY);
+    for name in &names {
+        remove(&mut rig, name);
+    }
+    assert!(all(&mut rig, s, dir, txn).is_empty());
+    rig.ok(s, op::REMOVE, [ROOT_HANDLE, txn, 4, 0], b"many");
+    rig.ok(s, op::ABORT, [txn, 0, 0, 0], &[]);
+}
+
+#[test]
+fn a_handle_is_not_kept_for_a_request_that_ends_in_full() {
+    let (mut rig, s) = configured(Config { txn_bytes: 0, ..NO_AGE });
+    rig.create(s, ROOT_HANDLE, "there", kind::FILE);
+    for n in 0..HANDLES + 8 {
+        let txn = begin(&mut rig, s);
+        assert_eq!(rig.call(s, op::LOOKUP, [ROOT_HANDLE, txn, 5, 0], b"there").0, status::FULL, "{n}");
+        let txn = begin(&mut rig, s);
+        assert_eq!(rig.call(s, op::CREATE, [ROOT_HANDLE, txn, 3, kind::FILE], b"new").0, status::FULL, "{n}");
+    }
+    assert!(rig.lookup(s, ROOT_HANDLE, "there").is_ok());
+}
+
+#[test]
+fn a_read_that_finds_damage_is_bounded_all_the_same() {
+    let (mut rig, s) = configured(Config { txn_bytes: 8 << 10, ..NO_AGE });
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    many(&mut rig, s, dir, &(0..600).map(|n| format!("f{n:05}")).collect::<Vec<_>>());
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    // A block whose damage a list of the folder finds, and its lookup not.
+    let (mut rig, s, dir) = (0..image.len() / 4096)
+        .filter(|block| image[block * 4096..][..4096].iter().any(|&b| b != 0))
+        .find_map(|block| {
+            let mut copy = image.clone();
+            copy[block * 4096 + 100] ^= 1;
+            let fs = Fs::open(MemDevice::from_image(copy), Default::default()).ok()?;
+            let service = Service::new(fs, Config { txn_bytes: 8 << 10, ..NO_AGE });
+            let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+            let s = rig.open(Rights::ALL).unwrap();
+            let dir = rig.lookup(s, ROOT_HANDLE, "many").ok()?;
+            (rig.call(s, op::LIST, [dir, 0, 0, 0], &[]).0 == status::CORRUPT).then_some((rig, s, dir))
+        })
+        .expect("no block was found whose damage a list finds");
+    for label in [op::LIST, op::LIST_STAT] {
+        let txn = begin(&mut rig, s);
+        let mut said = Vec::new();
+        for n in 0..200 {
+            let after = format!("a{n:0100}");
+            let status = rig.call(s, label, [dir, txn, after.len() as u64, BUFFER as u64], after.as_bytes()).0;
+            said.push(status);
+            if status != status::CORRUPT {
+                break;
+            }
+        }
+        // What is wrong is still what is said, and then the transaction is gone.
+        assert_eq!(said.last(), Some(&status::ABORTED), "{label}: {said:?}");
+        assert!((5..100).contains(&said.len()), "{label}: {}", said.len());
+    }
+}
+
+#[test]
+fn a_list_starts_after_no_more_than_a_name() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let long = [b'a'; 256];
+    for label in [op::LIST, op::LIST_STAT] {
+        assert_eq!(rig.call(s, label, [ROOT_HANDLE, 0, 255, BUFFER as u64], &long[..255]).0, status::OK);
+        assert_eq!(rig.call(s, label, [ROOT_HANDLE, 0, 256, BUFFER as u64], &long).0, status::BAD_NAME);
+    }
+}
+
+#[test]
+fn a_transaction_counts_what_the_heap_holds_for_it() {
+    let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() }).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    // A key is 9 bytes and the name, in a block of a power of two, with its
+    // place in a set that is half full.
+    for (name, held) in [(8, 32 + 88), (248, 512 + 88)] {
+        let before = txn.noted();
+        assert!(fs.lookup(Some(&mut txn), &root, &"n".repeat(name)).is_err());
+        assert_eq!(txn.noted() - before, held, "a name of {name} bytes");
+    }
+    // A listed range: two keys, and a larger place in its set; and the
+    // folder's record, a key of its own.
+    let before = txn.noted();
+    fs.list(Some(&mut txn), &root, None, 10).unwrap();
+    assert_eq!(txn.noted() - before, (16 + 88) + (16 + 16 + 136));
+    // A changed item: its key and value as they are held, and its place.
+    let empty = txn.held();
+    assert_eq!(empty, txn.noted());
+    let file = fs.create_file(&mut txn, &root, "name").unwrap();
+    let before = txn.held() - txn.noted();
+    fs.write(&mut txn, &file, 0, &[7; 3000]).unwrap();
+    let (items, bytes) = txn.size();
+    assert!(txn.held() - txn.noted() >= before + 4096, "a large value is whole pages");
+    assert!(txn.held() - txn.noted() >= bytes + items as u64 * 136);
+}

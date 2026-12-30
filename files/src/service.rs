@@ -42,6 +42,17 @@ pub struct Config {
     /// The share of the history one pass may drop, in percent
     /// (`docs/review-2026-12-15.md` 12r).
     pub retention_share: u8,
+    /// Bytes one transaction may hold: what it changed and what it read
+    /// (`proto::TXN_BYTES`).
+    pub txn_bytes: u64,
+    /// What a session's transactions may hold that no other can take
+    /// (`proto::TXN_SHARE`).
+    pub txn_share: u64,
+    /// What all may hold past their shares (`proto::TXN_SHARED`).
+    pub txn_shared: u64,
+    /// Device reads after which a `LIST_STAT` answers
+    /// (`proto::LIST_STAT_READS`).
+    pub list_reads: u64,
 }
 
 impl Config {
@@ -54,6 +65,10 @@ impl Config {
         idle: 60_000_000_000,
         retention_every: 60_000_000_000,
         retention_share: 10,
+        txn_bytes: TXN_BYTES,
+        txn_share: proto::TXN_SHARE,
+        txn_shared: proto::TXN_SHARED,
+        list_reads: proto::LIST_STAT_READS,
     };
 }
 
@@ -141,6 +156,17 @@ impl From<Error> for Stop {
 
 fn refuse<T>(status: u32) -> Result<T, Stop> {
     Err(Stop::Status(status))
+}
+
+/// The state of a `LIST_STAT` entry whose name does not stat: what `STAT` of
+/// the name's handle would answer, which is `REMOVED` for an object that has
+/// no record. `None`: the request fails.
+fn entry_state(error: Error) -> Option<u32> {
+    match error {
+        Error::NotFound => Some(status::REMOVED),
+        Error::Corrupt(_) | Error::Mismatch(_) | Error::Denied => Some(status_of(error)),
+        _ => None,
+    }
 }
 
 /// The protocol's word for one of the core's errors.
@@ -1057,6 +1083,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let (before, checkpointed) = (fs.info().sequence, fs.checkpointed());
         self.owed = None;
         let result = self.run(slot, label, words, input, buffer, clock, ticket.is_some());
+        let result = self.bounded(slot, label, words, result);
         let owed = self.owed.take();
         // Before the pool is looked at again: it may be dropped for a reopen.
         let target = self.fs.as_ref().and_then(|fs| fs.commit_target());
@@ -1099,6 +1126,44 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             Err(Stop::Status(status)) => fail(status),
             Err(Stop::Fs(error)) => fail(status_of(error)),
+        }
+    }
+
+    /// `result`, unless the transaction the request was in now holds more
+    /// than it may: then it is aborted and the request answers `FULL`. Asked
+    /// after every request in one, since a read and a refusal are noted in it
+    /// too. A request holds little more than its own answer before this.
+    fn bounded(&mut self, slot: usize, label: u32, words: [u64; 4], result: Result<([u64; 4], usize), Stop>) -> Result<([u64; 4], usize), Stop> {
+        let id = words[1];
+        let in_txn = matches!(label & OP_MASK, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
+        if !in_txn || id == 0 {
+            return result;
+        }
+        let held = |session: &Session| -> u64 { session.txns.iter().map(|open| open.txn.held()).sum() };
+        let Some(session) = self.sessions[slot].as_ref() else { return result };
+        let Some(open) = session.txns.iter().find(|open| open.id == id) else { return result };
+        let (items, bytes) = open.txn.size();
+        let share = self.config.txn_share;
+        let over = items > TXN_ITEMS
+            || bytes + open.txn.noted() > self.config.txn_bytes
+            || (held(session) > share
+                && self.sessions.iter().flatten().map(|s| held(s).saturating_sub(share)).sum::<u64>() > self.config.txn_shared);
+        if !over {
+            return result;
+        }
+        if let Some(session) = self.sessions[slot].as_mut() {
+            session.take(id)?;
+            // The handle the answer would have named was never given out.
+            if let Ok((words, _)) = result
+                && matches!(label & OP_MASK, op::LOOKUP | op::CREATE)
+            {
+                session.handles[words[0] as usize - 1] = None;
+            }
+        }
+        // What is wrong with the pool is still what is said.
+        match result {
+            Err(Stop::Fs(error)) if !harmless(error) => Err(Stop::Fs(error)),
+            _ => refuse(status::FULL),
         }
     }
 
@@ -1159,12 +1224,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                         // Its own function, so that a `?` of the body comes
                         // back here, where a half-done transaction is given up.
                         let out: Result<_, Stop> = (|$fs: &mut Fs<D>, $txn: &mut Txn| $body)(&mut *fs, &mut *$txn);
-                        let (items, bytes) = $txn.size();
                         match out {
-                            Ok(_) if items > TXN_ITEMS || bytes > TXN_BYTES => {
-                                session.take(b)?;
-                                return refuse(status::FULL);
-                            }
                             Ok(out) => (out, 0),
                             Err(Stop::Fs(error)) if !harmless(error) => {
                                 session.take(b)?;
@@ -1247,6 +1307,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 });
                 done(0, sequence)
             }
+            // A list starts after a name, and what is noted of one is bounded
+            // with it.
+            op::LIST | op::LIST_STAT if input > nacre_fs::format::NAME_MAX => refuse(status::BAD_NAME),
             op::LIST => {
                 let after = if input == 0 { None } else { Some(String::from(text(&buffer[..input])?)) };
                 let dir = session.handle(a)?;
@@ -1275,6 +1338,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let mut view = session.txn(b)?;
                 alive(fs, view.as_deref_mut(), &dir)?;
                 let room = usize::try_from(d).unwrap_or(BUFFER).min(BUFFER);
+                let read = fs.device_reads();
                 if room < proto::ENTRY_ROOM {
                     return refuse(status::INVALID);
                 }
@@ -1284,7 +1348,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                 for entry in &entries {
                     let name = entry.name.as_bytes();
                     let end = out + proto::ENTRY_BYTES + name.len();
-                    if end > room {
+                    // One name at least, so that the list goes on.
+                    if end > room || (count > 0 && fs.device_reads() - read >= self.config.list_reads) {
                         more = true;
                         break;
                     }
@@ -1292,8 +1357,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                     // that does not answer fails the request and the pool.
                     let (state, stat) = match fs.stat_entry(view.as_deref_mut(), &dir, entry) {
                         Ok(stat) => (status::OK, Some(stat)),
-                        Err(error @ (Error::Corrupt(_) | Error::Mismatch(_) | Error::NotFound | Error::Denied)) => (status_of(error), None),
-                        Err(error) => return Err(error.into()),
+                        Err(error) => match entry_state(error) {
+                            Some(state) => (state, None),
+                            None => return Err(error.into()),
+                        },
                     };
                     let record = &mut buffer[out..end];
                     record.fill(0);
@@ -1534,5 +1601,18 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             _ => refuse(status::UNSUPPORTED),
         }
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_does_not_stat_is_said_as_stat_says_it() {
+        assert_eq!(entry_state(Error::NotFound), Some(status::REMOVED));
+        assert_eq!(entry_state(Error::Corrupt("x")), Some(status::CORRUPT));
+        assert_eq!(entry_state(Error::Denied), Some(status::DENIED));
+        assert_eq!(entry_state(Error::Failed), None);
     }
 }

@@ -102,7 +102,7 @@ impl<D: BlockDevice> Fs<D> {
 
     pub(crate) fn item_v2(&mut self, src: &mut Src<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         if let Src::Txn(txn) = src {
-            txn.reads.insert(key.to_vec());
+            txn.note_read(key);
             match txn.over.get(key) {
                 Some(Over::Put(value)) => return Ok(Some(value.clone())),
                 Some(Over::Gone) => return Ok(None),
@@ -123,7 +123,7 @@ impl<D: BlockDevice> Fs<D> {
 
     pub(crate) fn items_v2(&mut self, src: &mut Src<'_>, low: &[u8], high: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
         if let Src::Txn(txn) = src {
-            txn.ranges.push((low.to_vec(), high.to_vec()));
+            txn.note_range(low, high);
         }
         let (object, kind, _) = object_key_parts(low)?;
         let stored = match kind {
@@ -137,7 +137,7 @@ impl<D: BlockDevice> Fs<D> {
     pub(crate) fn chunk_v2(&mut self, src: &mut Src<'_>, object: u64, offset: u64, reading: Reading) -> Result<Option<Bytes>, Error> {
         let logical = format::chunk_key(object, offset);
         if let Src::Txn(txn) = src {
-            txn.reads.insert(logical.clone());
+            txn.note_read(&logical);
             match txn.over.get(&logical) {
                 Some(Over::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.clone()))),
                 Some(Over::Gone) => return Ok(None),
@@ -168,7 +168,7 @@ impl<D: BlockDevice> Fs<D> {
         let low = format::chunk_key(object, from);
         let high = object_key(object, item::CHUNK + 1, &[]);
         if let Src::Txn(txn) = src {
-            txn.ranges.push((low.clone(), high.clone()));
+            txn.note_range(&low, &high);
         }
         let Some(place) = self.content_place(src, object)? else {
             return Ok(Vec::new());
