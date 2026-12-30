@@ -17,3 +17,9 @@ overflow-checks = true
 # unoptimised they take minutes. Overflow checks and debug assertions stay on.
 [profile.dev.package.nacre-fs]
 opt-level = 3
+# The same for the plans of `files/tests/heap_attack.rs`, half a million
+# requests and their allocations.
+[profile.dev.package.nacre-files]
+opt-level = 3
+[profile.dev.package.nacre-heap]
+opt-level = 3

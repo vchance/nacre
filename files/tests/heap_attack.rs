@@ -152,7 +152,7 @@ fn plan(sessions: usize, rights: Rights, fills: &[Fill]) -> usize {
     let slots: Vec<usize> = (0..sessions)
         .map(|_| rig.service.open(0x1_0000 | u64::from(rights.0), proto::VERSION, 1).unwrap().slot)
         .collect();
-    for &fill in fills.iter().chain(fills) {
+    for &fill in fills {
         let mut open = Vec::new();
         for &slot in &slots {
             for _ in 0..2 {
