@@ -341,7 +341,7 @@ format changes. What the sections above left open, and what was chosen:
 | Two permissions, one inside another | The inner may add rights to the outer and never take away: the outer handle reaches the inner folder anyway. `run` refuses the other way round (step 2) |
 | Two names for one folder | Only a volume's alias and made name give two. The rule above is applied to the folder, not to the words |
 | Renamed or removed while held | Moved: still reached. Removed: `ENOENT`, **also for a file that is open**, which POSIX would let be read on; a new folder of the name is not reached |
-| The top folder, `.nacre` | Not handed over for writing, nor `.nacre` (step 2). In step 1 the top cannot be named at all |
+| The top folder, `.nacre` | Neither is handed over for writing, nor anything in `.nacre` (step 2): it holds what the shell goes by, its aliases and, with shared libraries, the list of who may use which and their copies. In step 1 the top cannot be named at all |
 | What writing will allow | `--write` reads too. Create, write, truncate, remove, make folders, rename within and between written folders. Not history, not the never-purge mark, not the folder handed over itself. A folder that is not there is not made by `run` |
 | Space and history | A program's grant has a limit of 64 MiB each run, `--space` to change it (step 2; how exact it is, below), and twice the limit must be free, so that no program fills the drive and pushes the history out |
 | Open files | 16 in a program (`EMFILE`), of 32 handles in its session |
