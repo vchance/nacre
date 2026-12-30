@@ -80,9 +80,29 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-T{}", posix.join("c/user-c.ld").display());
     println!("cargo:rustc-link-arg-bins=--gc-sections");
     println!("cargo:rustc-link-arg-bins=-Map={}", out.join("link.map").display());
-    println!("cargo:rustc-link-arg-bins=--start-lib");
-    for object in &objects {
-        println!("cargo:rustc-link-arg-bins={}", object.display());
+    // As a library of the program's own, which the linker is given before the
+    // standard library's: the Rust target is soft-float, and its
+    // `compiler_builtins` has `pow`, `floor` and their like by the same names,
+    // taking their numbers in other registers. The C's own are to be found
+    // first. scripts/posix-float.py checks that they were.
+    archive(&out.join("libnacre-c.a"), &objects);
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static:-bundle=nacre-c");
+}
+
+/// Writes `objects` as an `ar` archive, without an index: the linker reads the
+/// members' own symbols, and nothing has to be installed to make it.
+fn archive(path: &Path, objects: &[PathBuf]) {
+    let mut archive = b"!<arch>\n".to_vec();
+    for (i, object) in objects.iter().enumerate() {
+        let data = std::fs::read(object).expect("an object just compiled");
+        // Name, time, owner, group, mode, size.
+        let header = format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", format!("c{i}.o/"), 0, 0, 0, 644, data.len());
+        archive.extend_from_slice(header.as_bytes());
+        archive.extend_from_slice(&data);
+        if data.len() % 2 == 1 {
+            archive.push(b'\n');
+        }
     }
-    println!("cargo:rustc-link-arg-bins=--end-lib");
+    std::fs::write(path, archive).expect("the archive of the C objects");
 }
