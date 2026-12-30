@@ -382,6 +382,9 @@ format changes. What the sections above left open, and what was chosen:
   so does the first `fsync` of a path that was changed before and not synced
   since, though it was closed meanwhile. 64 such paths are remembered; past
   them a descriptor is told rather than not, unless its `open` made the file.
+  So after more than 64 paths changed and not synced, and a loss, a file that
+  was there already gets `EIO` on the first `fsync` after each time it is
+  opened again, until the program ends.
 - A file removed or replaced while the program holds it open is renamed to
   `.unlinked-<n>` beside itself, which the program's own listing shows, and is
   removed at the last `close` or at `exit`.
@@ -415,8 +418,11 @@ format changes. What the sections above left open, and what was chosen:
   the program ends.
 - One request of a program reads a bounded amount, and after it that
   program's next waits as long as it took (`Later`, which the C library asks
-  again through). The shell is not made to wait but behind the requests
-  already on their way, one of each program that is reading.
+  again through). No program's request begins for 1 ms after another's, nor
+  for 100 ms after one of the shell's: the shell waits for one program's
+  request at most, and a copy of its is not broken into. **The price:** the C
+  library asks again for 65 s past the longest request, then gives `EIO`: a
+  program that waits while the shell keeps the stick busy that long fails.
 - `open`, `read`, `lseek`, `stat`, `opendir` and `readdir` work; what would
   change anything is `EROFS`. Names are the long ones where there is one;
   either name opens a file. A path through a file is `ENOENT`, not `ENOTDIR`.

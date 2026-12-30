@@ -52,9 +52,12 @@
 //! [`PROGRAM_NS`] at most. After one that read, **that grant's** next are
 //! answered [`Status::Later`], with nothing read, until as long again has
 //! passed, whatever others ask. So a program has half of `usbread`'s time at
-//! most and another is not held up by it. The shell is never made to wait
-//! but behind the requests already on their way: one of each program that is
-//! reading. A program asks again for [`LATER_WAIT_NS`] before it gives up.
+//! most and another is not held up by it. Beside that, **no program's request
+//! begins** for [`PAUSE_NS`] after any program's, nor for [`SHELL_TURN_NS`]
+//! after any of the shell's: a series of the shell's requests, a copy, is not
+//! broken into, and the shell waits for one program's request at most. A
+//! program asks again for [`LATER_WAIT_NS`] before it gives up, so one that
+//! waits through a longer series gets an error.
 //!
 //! The buffer is [`BUFFER`] bytes of the **caller's** memory. A session number
 //! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]). A
@@ -102,6 +105,9 @@ pub const PROGRAM_READS: u32 = 8192;
 pub const PROGRAM_NS: u64 = 10_000_000_000;
 /// The least time after a program's request that the next one waits.
 pub const PAUSE_NS: u64 = 1_000_000;
+/// How long after a request of the shell's no program's begins: its next one
+/// is on the way.
+pub const SHELL_TURN_NS: u64 = 100_000_000;
 /// How long a request that is answered [`Status::Later`] is made again:
 /// longer than the longest pause, which is as long as a request can take,
 /// [`PROGRAM_NS`] and the one call to the disk that may be running then.

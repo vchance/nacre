@@ -10,7 +10,7 @@ use nacre_fat::{Device, Error, Fault, File, Volume};
 
 use crate::{
     flag, op, split_path, Entry, Facts, Status, BUFFER, GRANTS, MAX_DEPTH, MAX_PATH, NO_NEXT, PAUSE_NS, PIECE, PROGRAM_NS,
-    PROGRAM_READS, REQUEST_NS, ROOTS, VERSION,
+    PROGRAM_READS, REQUEST_NS, ROOTS, SHELL_TURN_NS, VERSION,
 };
 
 /// The badge of the shell's capability.
@@ -143,6 +143,9 @@ pub struct Server<'a, D: Stepped, B> {
     /// One open file of one grant, so that one chain at most is held for all
     /// of them: another's read finds its own again.
     file: Option<(u64, File)>,
+    /// Until then no program's request that would read is begun: the shell's
+    /// turn, or the moment after another's.
+    turn: u64,
     /// Holds what goes to or from the buffer, [`BUFFER`] bytes.
     bytes: Vec<u8>,
 }
@@ -175,7 +178,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
         let number = number.max(1);
         let bytes = vec![0; BUFFER];
-        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, bytes }
+        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes }
     }
 
     /// The USB port the stick is on, which `OPEN` says.
@@ -235,12 +238,15 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
 
     fn shell(&mut self, label: u32, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], Status> {
         self.limit.start(false);
-        match label {
+        let done = match label {
             op::OPEN => self.open(words, brought),
             op::UNGRANT => self.ungrant(words[0]),
             op::LIST | op::FILE | op::READ | op::CLOSE | op::GRANT => self.in_session(label, words),
             _ => Err(Status::Invalid),
-        }
+        };
+        // The shell's next request is likely on its way.
+        self.turn = self.turn.max((self.limit.clock)().saturating_add(SHELL_TURN_NS));
+        done
     }
 
     fn open(&mut self, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], Status> {
@@ -363,13 +369,14 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             return Ok([0; 4]);
         }
         let began = (self.limit.clock)();
-        if began < self.grants[i].paused {
+        if began < self.grants[i].paused.max(self.turn) {
             return Err(Status::Later);
         }
         self.limit.start(true);
         let done = self.read_for(i, label, words);
         let ended = (self.limit.clock)();
         self.grants[i].paused = ended.saturating_add(ended.saturating_sub(began).max(PAUSE_NS));
+        self.turn = self.turn.max(ended.saturating_add(PAUSE_NS));
         if done == Err(Status::BadBuffer) {
             (self.grants[i].buffer, self.grants[i].open) = (None, None);
         }

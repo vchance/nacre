@@ -14,7 +14,7 @@ use nacre_stick::disk::{Disk, Wire};
 use nacre_stick::server::{Buffer, Limit, Server};
 use nacre_stick::{
     decode_entries, op, split_path, typed, Entry, Seen, Status, BUFFER, LONG_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT,
-    PIECE, REQUEST_NS, VERSION, GRANTS, PROGRAM_NS, PROGRAM_READS, Facts, FACTS_MAX, LABEL_MAX, PARTITION_MAX,
+    PIECE, REQUEST_NS, VERSION, GRANTS, PROGRAM_NS, PROGRAM_READS, PAUSE_NS, SHELL_TURN_NS, Facts, FACTS_MAX, LABEL_MAX, PARTITION_MAX,
 };
 
 /// A driver with a disk in memory, and the clock its reads move.
@@ -1069,8 +1069,8 @@ fn what_an_end_leaves() {
     });
 }
 
-/// A program's request is followed by a pause of its own, and of no other:
-/// the shell is never made to wait, and does not end a program's pause.
+/// A program's request is followed by a pause of its own, and by a moment in
+/// which no program begins; a shell's by a longer one.
 #[test]
 fn a_program_that_read_waits_as_long_again_and_nobody_else() {
     serve(two_folders().finish(), |server, drive| {
@@ -1083,17 +1083,22 @@ fn a_program_that_read_waits_as_long_again_and_nobody_else() {
         assert_eq!(attach(server, other, &second), Status::Ok);
         drive.borrow_mut().read_ns = 5_000_000;
         put(&memory, b"A.TXT");
+        // After the shell's turn.
+        let now = drive.borrow().now.clone();
+        now.set(now.get() + SHELL_TURN_NS);
         assert_eq!(ask(server, badge, op::FILE, [77, 5, 0, 0]), Status::Ok);
         let reads = drive.borrow().asked.len();
         assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Later);
         assert_eq!(drive.borrow().asked.len(), reads);
-        // Another program is not held up by this one.
+        // Nor another's, for a moment; then it is not held up by this one.
+        assert_eq!(ask(server, other, op::LIST, [77, 0, 0, 0]), Status::Later);
+        now.set(now.get() + PAUSE_NS);
         assert_eq!(ask(server, other, op::LIST, [77, 0, 0, 0]), Status::Ok);
-        // Nor does the shell's asking end the pause.
+        // The shell's asking does not end a pause, and begins a longer one.
         assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        now.set(now.get() + SHELL_TURN_NS - 1);
         assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Later);
-        let now = drive.borrow().now.clone();
-        now.set(now.get() + 100_000_000);
+        now.set(now.get() + 1);
         assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Ok);
     });
 }
@@ -1120,6 +1125,35 @@ fn a_busy_program_does_not_slow_the_shell() {
         // The shell's twenty, and half as long again at most for the program.
         let shells = now.get() - began;
         assert!(programs <= 11, "{programs}, {shells}");
+    });
+}
+
+/// Two programs that ask without rest do not get in between the shell's
+/// requests, and read when it has none.
+#[test]
+fn two_programs_do_not_slow_a_series_of_the_shell_s_requests() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badges = [grant(server, &shell, &["IN"]).1, grant(server, &shell, &["OUT"]).1];
+        let memories = [Memory::new(), Memory::new()];
+        for (badge, memory) in badges.iter().zip(&memories) {
+            assert_eq!(attach(server, *badge, memory), Status::Ok);
+        }
+        drive.borrow_mut().read_ns = 100_000_000;
+        let now = drive.borrow().now.clone();
+        assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        for _ in 0..20 {
+            for badge in badges {
+                assert_eq!(ask(server, badge, op::LIST, [77, 0, 0, 0]), Status::Later);
+            }
+            assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        }
+        now.set(now.get() + SHELL_TURN_NS);
+        for badge in badges {
+            assert_eq!(ask(server, badge, op::LIST, [77, 0, 0, 0]), Status::Ok);
+            now.set(now.get() + PAUSE_NS);
+        }
     });
 }
 
@@ -1177,6 +1211,9 @@ fn a_program_s_request_reads_so_much_and_no_more() {
         assert_eq!(attach(server, badge, &memory), Status::Ok);
         let before = drive.borrow().asked.len();
         put(&memory, b"C/NOPE");
+        // After the shell's turn.
+        let now = drive.borrow().now.clone();
+        now.set(now.get() + SHELL_TURN_NS);
         assert_eq!(ask(server, badge, op::FILE, [77, 6, 0, 0]), Status::GaveUp);
         assert!(drive.borrow().asked.len() - before <= PROGRAM_READS as usize);
         // The shell's own is not held to that.
