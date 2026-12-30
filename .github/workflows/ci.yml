@@ -1,17 +1,21 @@
 name: CI
 
+# A pull request runs the host tests and the kernel's release builds, and of the
+# rest what its files touch (scripts/ci-changed.py). Nothing runs again when it is
+# merged: daily.yml calls this file with every check, once a day on master (owner,
+# 2026-12-29: the checks held each other up). By hand it runs every check, too.
 on:
-  push:
-    branches: [master]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # `github.workflow` is the caller's name when daily.yml calls this.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +41,14 @@ jobs:
     env:
       PLACEMENT: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] }}
       ACTOR: ${{ github.triggering_actor }}
+    outputs:
+      outside: ${{ steps.needs.outputs.outside }}
+      loom: ${{ steps.needs.outputs.loom }}
+      secureboot: ${{ steps.needs.outputs.secureboot }}
+      sticks: ${{ steps.needs.outputs.sticks }}
+      kvm: ${{ steps.needs.outputs.kvm }}
+      daily: ${{ steps.needs.outputs.daily }}
+      kernels: ${{ steps.needs.outputs.kernels }}
     steps:
       - name: The repository variable names a runner
         run: |
@@ -45,6 +57,29 @@ jobs:
             exit 1
           fi
           echo "placed on $PLACEMENT"
+      - uses: actions/checkout@v4
+        with:
+          # A pull request is checked out merged: its first parent is the base.
+          fetch-depth: 2
+      - name: Which checks this change needs
+        id: needs
+        run: |
+          python3 scripts/ci-changed.py --self-test
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then what=HEAD^1; else what=--all; fi
+          python3 scripts/ci-changed.py "$what" | tee -a "$GITHUB_OUTPUT"
+      # Checks of seconds that need no build, so that every change has them.
+      - name: No static mut in the kernel
+        run: |
+          if grep -rn --include='*.rs' 'static mut' kernel/src core/src | grep -v '^core/src/tests/'; then
+            echo "static mut is not allowed: use atomics, a lock, or RawCell" >&2
+            exit 1
+          fi
+      - name: Unsafe lines under 10% of kernel lines
+        run: python3 scripts/unsafe-lines.py --max 10.0
+      - name: No program names an address it maps at
+        run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
+      - name: The matrix script's own checks
+        run: python3 scripts/test-matrix.py --self-test
 
   # In parts at once: together they took a quarter of an hour. What is in which
   # part, and that nothing is left out, is scripts/ci-parts.py.
@@ -76,6 +111,7 @@ jobs:
   loom:
     name: Loom models
     needs: placement
+    if: needs.placement.outputs.loom == 'true'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     env:
       RUSTFLAGS: --cfg loom
@@ -107,12 +143,8 @@ jobs:
         # The x86-64 release builds took nine minutes in one job, so they are
         # two parts. Each step names the part it is not in; one that names
         # none runs in both.
-        include:
-          - { target: aarch64-unknown-none-softfloat, profile: debug, part: all }
-          - { target: aarch64-unknown-none-softfloat, profile: release, part: all }
-          - { target: x86_64-unknown-uefi, profile: debug, part: all }
-          - { target: x86_64-unknown-uefi, profile: release, part: 1/2 }
-          - { target: x86_64-unknown-uefi, profile: release, part: 2/2 }
+        # The debug builds are the daily run's (scripts/ci-changed.py).
+        include: ${{ fromJSON(needs.placement.outputs.kernels) }}
     steps:
       - uses: actions/checkout@v4
       # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
@@ -182,6 +214,7 @@ jobs:
   metrics-overhead:
     name: Counter overhead (report only)
     needs: placement
+    if: needs.placement.outputs.daily == 'true'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -202,6 +235,7 @@ jobs:
     name: Outside code in third_party/
     timeout-minutes: 30
     needs: placement
+    if: needs.placement.outputs.outside == 'true'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     # `shell: bash` is `bash -eo pipefail`; the default, `bash -e`, lets a failure on the
     # left of a pipe pass. No step below pipes a build into anything.
@@ -278,6 +312,7 @@ jobs:
   tls:
     name: TLS client, host tests
     needs: placement
+    if: needs.placement.outputs.outside == 'true'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 30
     defaults:
@@ -314,6 +349,7 @@ jobs:
   safety-comments:
     name: Safety comments on unsafe blocks, ${{ matrix.part }}
     needs: placement
+    if: needs.placement.outputs.daily == 'true'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     strategy:
       fail-fast: false
@@ -330,19 +366,6 @@ jobs:
           key: ${{ strategy.job-index }}
       - name: Install clippy
         run: rustup component add clippy
-      - name: No static mut in the kernel
-        if: strategy.job-index == 0
-        run: |
-          if grep -rn --include='*.rs' 'static mut' kernel/src core/src | grep -v '^core/src/tests/'; then
-            echo "static mut is not allowed: use atomics, a lock, or RawCell" >&2
-            exit 1
-          fi
-      - name: Unsafe lines under 10% of kernel lines
-        if: strategy.job-index == 0
-        run: python3 scripts/unsafe-lines.py --max 10.0
-      - name: No program names an address it maps at
-        if: strategy.job-index == 0
-        run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
       - name: The kernel in every build, the programs and the host crates
         run: python3 scripts/ci-parts.py unsafe ${{ matrix.part }}
 
@@ -354,6 +377,7 @@ jobs:
   kvm:
     name: x86 under KVM (crashes and the cost of a system call)
     needs: placement
+    if: needs.placement.outputs.kvm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -399,6 +423,8 @@ jobs:
   # drive behind a root port that must not change.
   hardware-report:
     name: The hardware report stick
+    needs: placement
+    if: needs.placement.outputs.sticks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -437,6 +463,8 @@ jobs:
   # Windows-like disk behind a root port whose every byte must stay as it is.
   nvme-report:
     name: Report sticks, ${{ matrix.part }}
+    needs: placement
+    if: needs.placement.outputs.sticks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # In parts at once: one after the other they took 13 to 20 minutes.
@@ -498,10 +526,11 @@ jobs:
   # docs/design-signed-boot.md section 6: the firmware refuses what the owner's
   # key did not sign, and the kernel then leaves the unsigned options file
   # alone. The keys are made in the job, in a directory of its own outside the
-  # checkout, and deleted before the first boot; no secret is used. Also in
-  # daily.yml: this copy is for as long as it stays a few minutes.
+  # checkout, and deleted before the first boot; no secret is used.
   secure-boot:
     name: Secure Boot (signed, unsigned and altered images)
+    needs: placement
+    if: needs.placement.outputs.secureboot == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

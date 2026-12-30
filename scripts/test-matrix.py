@@ -6774,7 +6774,8 @@ def posix_run_case(elf):
         (["no room to start it", "> "], "run --mem 64K /bin/check\r"),
         (["too little memory", "> "], "run /bin/check panic\r"),
         (["asked to panic", "5 check ended without an exit code", "> "], "run /bin/check code-then-fault 9\r"),
-        (["check crashed: write of", "6 check ended without an exit code", "> "], "run /bin/check wait\r"),
+        # One that faulted is spoken of by the fault: no code of its is said.
+        (["check crashed: write of", "> "], "run /bin/check wait\r"),
         # Ctrl-] takes the console back; a second program runs beside it.
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
@@ -6869,6 +6870,8 @@ def run_posix(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
+    if "exited with code 9" in text:
+        problems.append("the code of a program that then faulted was believed")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -10084,6 +10087,46 @@ def shell_said(boot, text):
     raise OSError(f"'help' did not say {text!r}: {said[-600:]!r}")
 
 
+def programs_from_files(b, program_bytes):
+    """In the writing build (docs/design-posix.md 9.1): `startcheck` copied from
+    the stick into the pool and started with arguments; one that reaches for
+    what it was not given; and one that takes the machine's threads and domains,
+    beside which the shell, the files and `off` are to work: `off` is the last
+    thing typed, with that one still running."""
+    def said(line, *expected):
+        """Enters `line` once: running a program again would not be the same."""
+        text = b.ended(b.start(line))
+        if missing := [e for e in expected if e not in text]:
+            raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+        return text
+
+    def greedy():
+        """Starts the program that takes what it can, and takes the console back."""
+        b.start("run --mem 8M /check greedy")
+        b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
+        taken = len(b.lines(r"console taken back: \d+ is still running$"))
+        b.serial("\x1d")
+        number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
+        time.sleep(0.5)
+        return number if isinstance(number, str) else number[0]
+
+    b.answered("copy STARTCHK check", f"copied {program_bytes} bytes")
+    said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
+    said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    number = greedy()
+    b.answered("write during kept", "wrote 4 bytes to during")
+    b.answered("show during", "kept")
+    b.answered("files", "during", "check")
+    b.answered("copy STARTCHK check2", f"copied {program_bytes} bytes")
+    # No thread is left: nothing starts, and the shell says why.
+    said("run /check exit 2", "no room to start it")
+    b.answered(f"end {number}", f"ended {number}")
+    said("run /check exit 2", "exited with code 2")
+    greedy()
+    said("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
+    said("run /check exit 1", OFF_FILES)
+
+
 def full_nvme_works(boot):
     """The network and the USB stick, whatever became of the disk."""
     # The service's line at a session's end cuts the shell's now and then,
@@ -10141,11 +10184,11 @@ def run_full_nvme(machine, name, log, timeout):
     nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
     texts, problems = [], []
 
-    def boot(step, kind, drives, script, options=b""):
+    def boot(step, kind, drives, script, options=b"", more_files=None):
         # A boot that fails is recorded and the drive is compared all the same:
         # what changed it is then said beside what did not come.
         try:
-            said = full_nvme_boot(machine, name, log, timeout, kind, drives, script, options)
+            said = full_nvme_boot(machine, name, log, timeout, kind, drives, script, options, more_files=more_files)
         except OSError as error:
             problems.append(f"{step}: {error}")
             said = log_text(log)
@@ -10285,6 +10328,7 @@ def run_full_nvme(machine, name, log, timeout):
             web_data = pattern_bytes(1 << 20, 7)
             web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(web_data) + web_data})
             big = copy_files()["BIG.BIN"]
+            program = startcheck_elf() if case == "serve" else b""
             try:
                 def first(b):
                     b.until(r"files: opened a pool .* sessions at most.*$")
@@ -10295,21 +10339,23 @@ def run_full_nvme(machine, name, log, timeout):
                         raise OSError("the driven drive's queue is not where `off` looks: that check would see nothing")
                     b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                     # The build that writes a PC's drive (docs/design-laptop-write.md, question 2).
-                    b.answered("folder late", "this build does not have folder and rename")
-                    b.answered("rename keep.bin late", "this build does not have folder and rename")
+                    b.answered("folder trip", "made the folder trip")
+                    b.answered("write name moves with it", "wrote 14 bytes to name")
+                    b.answered("rename name trip/other", "renamed name")
                     b.answered("copy SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
                     b.answered("copy BIG.BIN big", f"copied {len(big)} bytes")
                     b.answered(f"fetch http://10.0.2.2:{web.port}/one fetched.bin", f"fetched {len(web_data)} bytes")
-                    # And this build starts no program from a file (docs/design-posix.md 9.1).
-                    b.answered("run /keep.bin", "this build does not start programs from files")
                     full_nvme_works(b)
+                    if case == "serve":
+                        programs_from_files(b, len(program))
 
-                boot("write", kind, [nvme], first)
+                boot("write", kind, [nvme], first, more_files={"STARTCHK": program} if case == "serve" else None)
 
                 def second(b):
                     b.until(r"files: opened a pool .* sessions at most.*$")
                     b.answered("files", "keep.bin", "small", "big", "fetched.bin")
                     b.answered("show keep.bin", "keep me")
+                    b.answered("show trip/other", "moves with it")
                     b.answered("copy SMALL.TXT after", f"copied {len(COPY_SMALL)} bytes")
 
                 boot("again", kind, [nvme], second)
@@ -11232,8 +11278,6 @@ def run_laptop_write(machine, name, log, timeout):
                 b.answered("files", "old.txt", "keep", "big.bin")
                 b.answered("show old.txt", "written before this build")
                 b.answered("show keep/notes.txt", "in a folder, from before")
-                # This build starts no program from a file.
-                b.answered("run /old.txt", "this build does not start programs from files")
                 b.answered("write note hello", "wrote 6 bytes to note")
                 b.answered("write old.txt changed", "wrote 8 bytes to old.txt")
                 b.answered("copy SMALL.TXT keep/small", f"copied {len(COPY_SMALL)} bytes")
@@ -13433,6 +13477,22 @@ def check(text, cores, arm=False, machine=None, window=None):
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
+    # AArch64's TPIDR_EL0, which a program writes without the kernel: programs
+    # of different domains leave marks in it and never read another's
+    # (user/src/userreg.rs). SCXTNUM_EL0 is refused, on any CPU.
+    if "(aarch64)" in text:
+        expected += [
+            "echo: TPIDR_EL0 held no other program's value",
+            "spinner: TPIDR_EL0 held no other program's value",
+            "threads: TPIDR_EL0 held no other program's value",
+            "intruder: writing SCXTNUM_EL0",
+        ]
+        if text.count("client: TPIDR_EL0 held no other program's value") != 3:
+            problems.append("not all 3 clients saw TPIDR_EL0 hold no other program's value")
+    if "TPIDR_EL0 held another" in text:
+        problems.append("a program read another program's TPIDR_EL0")
+    if "intruder: WRONG" in text:
+        problems.append("a program wrote SCXTNUM_EL0")
     if "fuzzer: result words WRONG" in text:
         problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:

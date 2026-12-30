@@ -29,3 +29,5 @@ pub mod terminal;
 pub mod window;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
+#[cfg(target_arch = "aarch64")]
+pub mod userreg;

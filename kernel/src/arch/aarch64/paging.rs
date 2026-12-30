@@ -508,8 +508,11 @@ pub fn install() -> &'static str {
             "isb",
             "mrs {tmp}, sctlr_el1",
             // Write-implies-no-execute; SPAN clear, so PAN is set on every
-            // exception into the kernel.
+            // exception into the kernel. TSCXT: a program's access to
+            // SCXTNUM_EL0, which the kernel does not save, traps (the bit is
+            // reserved and set where the CPU has no such register).
             "orr {tmp}, {tmp}, {wxn}",
+            "orr {tmp}, {tmp}, {tscxt}",
             "bic {tmp}, {tmp}, {span}",
             "msr sctlr_el1, {tmp}",
             "isb",
@@ -519,6 +522,7 @@ pub fn install() -> &'static str {
             root = in(reg) root,
             empty = in(reg) physical(&raw const EMPTY as usize),
             wxn = in(reg) 1u64 << 19,
+            tscxt = in(reg) 1u64 << 20,
             span = in(reg) 1u64 << 23,
             tmp = out(reg) _,
             options(nostack),

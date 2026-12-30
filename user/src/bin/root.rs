@@ -2573,6 +2573,14 @@ fn main(argument: usize) {
         programs.len(),
         (clock() - from) / 1_000_000
     );
+    // Not one of the thirteen: only AArch64 has the register it tries.
+    #[cfg(target_arch = "aarch64")]
+    match start(&boot, "intruder", 0, &[], PAGES) {
+        Some(child) => {
+            let _ = delete(child);
+        }
+        None => println!("root: WRONG, could not start the second intruder"),
+    }
     // Exiting drops this program's capabilities; the children keep theirs.
 }
 

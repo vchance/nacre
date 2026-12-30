@@ -367,16 +367,26 @@ exception, drawn tightly:
 - `unsafe` stays in one crate, the C boundary. Descriptor table, path resolution,
   start block and `poll` logic are `forbid(unsafe_code)` and tested on the host.
 
-### 9.1 The laptop, Secure Boot and the read-only build
+### 9.1 The laptop, Secure Boot and programs from files
 
-A program from a file is code that no signature covers. On the laptop the image
-is signed and Secure Boot checks it; `run /path` would then let that signed image
-start whatever is on the drive, and whoever can write a file there chooses the
-code. The writing build also writes to the drive the owner uses. **Not allowed
-yet; the owner decides.** `full-nvme-write` refuses, with a message
-(`no-file-programs` in `user`, turned on by `kernel/build.rs` as `no-folders`
-is). Report builds have no shell. The QEMU kernel `full`, which is not signed
-and on no stick of the laptop's, starts them.
+**Allowed by the owner on 2026-12-29, for testing:** the laptop's writing build
+starts programs from files, as `full` does everywhere. Report builds have no
+shell.
+
+- **A signed image then starts code that is not signed.** Secure Boot checks the
+  image; it checks nothing that `run /path` reads. Whoever can write a file on
+  the drive or the stick a file is copied from chooses that code, once someone
+  types its name.
+- **What such a program gets:** the console, a budget of its own, and nothing
+  else. No file, no network, no disk, no device.
+- **What it can still do:** the budget does not limit how many threads, domains,
+  endpoints and notifications a program makes, and those tables are the whole
+  machine's (section 10). A program can take what is free and so disturb the
+  running system, until it ends or is ended: nothing new starts, and a service
+  that ended meanwhile could not be started again. A limit per budget (section
+  11, wish 3) is what closes it. `x86-full-nvme-serve` starts such a program and
+  checks that the shell, the files and `off` still work beside it; a driver that
+  faults while it runs is **not** tested.
 
 ## 10. Limits that will bite
 

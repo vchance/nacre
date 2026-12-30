@@ -77,6 +77,9 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut::<u8>(0), 0) };
             Ok(1)
         }
+        // Takes of the machine's tables what a budget lets it, says how much,
+        // and holds it until it is given a line or ended.
+        b"greedy" => greedy(console),
         // Reads a line, so that it runs until it is given one or ended.
         b"wait" => {
             writeln!(console, "startcheck: waiting")?;
@@ -88,6 +91,39 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             Ok(2)
         }
     }
+}
+
+/// Domains, then threads, then endpoints, each until the kernel refuses: a
+/// program's budget pays for them, and nothing else limits how many it makes.
+fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let budget = abi::BUDGET_SLOT as u64;
+    let mut domains = 0;
+    let why = loop {
+        match user::domain_create(budget, "greedy") {
+            Ok(_) => domains += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {domains} domains, then {why:?}")?;
+    let mut threads = 0;
+    let why = loop {
+        match user::thread_create(budget) {
+            Ok(_) => threads += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {threads} threads, then {why:?}")?;
+    let mut endpoints = 0;
+    let why = loop {
+        match user::create_endpoint(budget) {
+            Ok(_) => endpoints += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {endpoints} endpoints, then {why:?}")?;
+    writeln!(console, "startcheck: holding")?;
+    let _ = console.read();
+    Ok(0)
 }
 
 /// Looks at every place of this program's capability table: it may hold the

@@ -574,7 +574,7 @@ impl Jobs {
             place,
         };
         self.take_on(&start).map_err(|error| match error {
-            RunError::NoRoom => Refusal::Said("no room to start it: a program's memory comes out of the shell's 16 MiB"),
+            RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
             other => run_said(other),
         })
     }
@@ -684,11 +684,6 @@ impl System for Jobs {
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
         if launch.is_file() {
-            // A program from a file is code that no signature covers, started
-            // where this build can write: the owner has not allowed it.
-            if cfg!(feature = "no-file-programs") {
-                return Err(Refusal::Said("this build does not start programs from files"));
-            }
             self.files_there()?;
         }
         let embedded = if launch.is_file() {
@@ -778,11 +773,6 @@ impl System for Jobs {
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
         self.files_there()?;
-        // The owner approved `write`, `copy` and `remove` for the laptop's
-        // drive, and not these (docs/design-laptop-write.md, question 2).
-        if cfg!(feature = "no-folders") && matches!(command, FileCommand::Folder(_) | FileCommand::Rename(..)) {
-            return Err(Refusal::Said("this build does not have folder and rename"));
-        }
         let interrupt = self.interrupt;
         self.attended(|shell| storage::run(command, FILES, interrupt, shell))
     }

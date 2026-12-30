@@ -121,7 +121,7 @@ own, and nothing else. When it ends, the shell says with what exit code.
 `run --mem 8M /path` gives it that much memory instead of 2 MiB (the shell's
 own budget, 16 MiB, is what it can be taken from). The file must be a static,
 position independent program of ours, 4 MiB at most; `--mem` goes up to 16M, and
-what it can really be is less. The laptop's writing build does not do this. `nacre-fs put <image>
+what it can really be is less. `nacre-fs put <image>
 <path> <file>` puts one in a pool from the host; from a stick, `copy` it first.
 A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
@@ -174,13 +174,12 @@ Limits:
 - Files need a virtio disk or, where there is none, an NVMe drive that already
   holds a Nacre pool. `full` can only read an NVMe drive: its driver has no Write
   command. A build that writes one (`full-nvme-write`) has the drive's serial
-  number and one partition's place fixed into it. Tried in QEMU only.
+  number and one partition's place fixed into it. It has written files on one laptop.
 - The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
-- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB,
+- `copy` needs files that may be written, so on a PC only the build that writes its drive has it. It takes files up to 64 MiB,
   and one at a time: no folder is copied.
-- The build that writes an NVMe drive has no `folder` and `rename`.
 - A stick's long names are shown and can be typed. The screen shows ASCII only:
   another character shows as `\u{e9}`, which can be typed as it is shown. The
   short name is shown beside such a name, and where typing the long one might
