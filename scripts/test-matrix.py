@@ -13717,14 +13717,18 @@ class Monitor:
         # small buffer waiting on a slow machine.
         time.sleep(0.04)
 
-    def screen(self):
-        """What `read_screen` makes of the screen now."""
+    def picture(self):
+        """The screen now, as a PPM picture."""
         dump = self.path + ".ppm"
         self.command(f"screendump {dump}")
         with open(dump, "rb") as f:
             picture = f.read()
         os.remove(dump)
-        return read_screen(picture)
+        return picture
+
+    def screen(self):
+        """What `read_screen` makes of the screen now."""
+        return read_screen(self.picture())
 
 
 def load_font():
@@ -13740,7 +13744,7 @@ def load_font():
     return glyphs
 
 
-def read_screen(picture):
+def read_screen(picture, console_too=True):
     """(console, kernel strip, console inks, kernel inks) of a PPM picture
     (docs/terminal.md): the text of each, read with the font, and the colours
     (red, green, blue) its characters are drawn in. A cell is two colours, and
@@ -13773,7 +13777,8 @@ def read_screen(picture):
         return text.rstrip()
 
     inks, kernel_inks = set(), set()
-    console = [line(row * cell_height, inks) for row in range((height - strip) // cell_height)]
+    rows = (height - strip) // cell_height if console_too else 0
+    console = [line(row * cell_height, inks) for row in range(rows)]
     kernel = [line(height - strip + 4 + row * cell_height, kernel_inks) for row in range(5)]
     return "\n".join(console).rstrip(), "\n".join(kernel).rstrip(), inks, kernel_inks
 
@@ -13817,6 +13822,21 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
+def strips_shown(monitor, seconds):
+    """Pictures of the screen taken one after another for `seconds`, without
+    reading them: (the last one, the kernel's strip of each that differs)."""
+    end, strips = time.monotonic() + seconds, {}
+    while True:
+        picture = monitor.picture()
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+        width = int(header.group(1))
+        # The strip is the last lines of the picture: `read_screen`.
+        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+        strips.setdefault(picture[-high * width * 3:], picture)
+        if time.monotonic() >= end:
+            return picture, list(strips.values())
+
+
 def screen_script(monitor, process, log, timeout):
     """Carries out SCREEN_SCRIPT and writes the screens to the log; returns the
     problem, or None."""
@@ -13831,15 +13851,22 @@ def screen_script(monitor, process, log, timeout):
         # there: a line counts if it was on any of the screens looked at.
         no_serial = False
         while True:
-            console, kernel, inks, kernel_inks = monitor.screen()
-            no_serial |= "console: no serial port" in kernel
+            if typed is None:
+                # A line is in the strip for as long as four more take to be
+                # written, which is less than reading a picture does.
+                picture, shown = strips_shown(monitor, 0.5)
+                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
+                console, kernel, inks, kernel_inks = read_screen(picture)
+            else:
+                console, kernel, inks, kernel_inks = monitor.screen()
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.05 if typed is None else 0.2)
+            if typed is not None:
+                time.sleep(0.2)
         if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
