@@ -6,7 +6,9 @@
 use core::fmt::Write;
 
 use alloc::string::String;
-use console::shell::{Destination, ERROR, Failure, FileCommand, PLAIN, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
+use alloc::vec;
+use alloc::vec::Vec;
+use console::shell::{Destination, ERROR, Failure, FileCommand, PLAIN, SHELLS, SHELLS_NAME, in_shells, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
 use user::files::proto::{ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
 use user::mapping::Spot;
@@ -46,6 +48,68 @@ pub(super) fn said(error: Error) -> Failure {
         error if error.session_lost() => RESTARTED,
         _ => "the file system does not answer",
     })
+}
+
+/// The whole of the file at `path`, of at most `most` bytes and one more, by
+/// which a longer one is seen; `None` where there is none.
+pub fn read_whole(grant: u64, path: &str, most: usize) -> Result<Option<Vec<u8>>, Failure> {
+    let mut session = open(grant)?;
+    let done = (|| {
+        let file = match session.lookup(ROOT_HANDLE, 0, path) {
+            Ok(file) => file,
+            Err(Error::Status(status::NOT_FOUND | status::NOT_DIR)) => return Ok(None),
+            Err(error) => return Err(said(error)),
+        };
+        let mut held = vec![0; most + 1];
+        let mut got = 0;
+        while got < held.len() {
+            match session.read(file, 0, got as u64, &mut held[got..]) {
+                Ok(0) => break,
+                Ok(more) => got += more,
+                Err(Error::Status(status::IS_DIR)) => return Ok(Some(Vec::new())),
+                Err(error) => return Err(said(error)),
+            }
+        }
+        held.truncate(got);
+        Ok(Some(held))
+    })();
+    let _ = session.close();
+    done
+}
+
+/// Puts `bytes` in the file `name` of the folder `parent` of the top one,
+/// which is made if it is not there: whole, or what was there stays.
+pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let made = match session.create(ROOT_HANDLE, 0, parent, kind::DIR, 0, true) {
+        Ok(_) | Err(Error::Status(status::EXISTS)) => Ok(()),
+        Err(error) => Err(said_of_change(error)),
+    };
+    let _ = session.close();
+    made?;
+    let mut incoming = Incoming::start_in(parent, name, grant)?;
+    for piece in bytes.chunks(PIECE) {
+        if let Err(failure) = incoming.write(piece) {
+            incoming.abandon();
+            return Err(failure);
+        }
+    }
+    incoming.finish()
+}
+
+/// Renames `name` of the folder `parent` of the top one to `aside`, over what
+/// was there of that name.
+pub fn put_aside(grant: u64, parent: &str, name: &str, aside: &str) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = (|| {
+        let dir = folder(&mut session, 0, parent).map_err(said)?;
+        let txn = looked(&mut session)?;
+        remove_if_there(&mut session, dir, txn, aside).map_err(said)?;
+        session.rename(dir, name, dir, aside, txn, false).map_err(said)?;
+        session.commit(txn, true).map(drop).map_err(said_of_change)
+    })();
+    let _ = session.close();
+    done
 }
 
 /// `NAME:` of the pool behind `grant`, for what is said of it.
@@ -340,6 +404,10 @@ impl<'a> Incoming<'a> {
         if name.starts_with(PREFIX) {
             return Err(RESERVED);
         }
+        // The folder, which the parser cannot see where a name was not typed.
+        if parent.is_empty() && name == SHELLS {
+            return Err(Failure::Said(SHELLS_NAME));
+        }
         let temporary = Temporary::of(name).ok_or(Failure::Said("too long a name"))?;
         let dir = folder(session, 0, parent).map_err(said)?;
         // Said now, and not when all of it has come.
@@ -546,6 +614,9 @@ fn rename(session: &mut Session, v: &str, from: &str, is_folder: bool, to: Desti
     let (to_parent, to_name) = to.place(from);
     if to_name.starts_with(PREFIX) {
         return Err(RESERVED);
+    }
+    if in_shells(to_parent, to_name) {
+        return Err(Failure::Said(SHELLS_NAME));
     }
     let txn = if is_folder { looked(session)? } else { 0 };
     let dir = folder(session, txn, parent).map_err(|error| said_of_names(error, said))?;

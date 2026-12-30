@@ -269,6 +269,12 @@ pool with such a name is reached with `/` in front, `/a:b`. A path with no name 
 message names the volume. `stick` is gone and says what to type, and a `copy` whose source names no volume asks where
 it is (`docs/design-volumes.md` 6 and 7).
 
+`alias photos NACRE-4F2A` gives a volume a name of the owner's, used wherever the made one is; `alias` lists them and
+`unalias photos` or `unalias all` drops them. They are kept in `.nacre/aliases` of the pool, which no other command
+writes; where the pool cannot be written they last until the next start. A file that is damaged gives none, and
+`unalias all` puts it aside. **An alias is no proof**: a stick made with another's identity gets its alias. The shell
+says so where the label differs, and where a stick was taken out and put in again (`docs/design-volumes.md` 5).
+
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
 A stick that is read has one FAT32 volume that is not an EFI system partition. The stick the computer

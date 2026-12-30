@@ -150,7 +150,8 @@ Beside the shell's commands above, `volumes` says which volumes there are and
 what each is called, which tells one USB stick from another. A path that begins
 with a name and `:` is on that volume: `files NAME:` lists a stick, `show
 NAME:<file>` prints a file of it, and `copy NAME:<file> <file>` copies one into
-Nacre's files (`<folder>/` as the second keeps its name). A
+Nacre's files (`<folder>/` as the second keeps its name). `alias photos NAME`
+gives a volume a name of your own. A
 file of that name is replaced whole, and a copy that stops half way leaves the
 old one. To run it on a PC, build it, and copy the kernel to
 `EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:

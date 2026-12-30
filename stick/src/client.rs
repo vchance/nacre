@@ -129,6 +129,12 @@ impl<L: Link> Client<L> {
     }
 
     /// The USB port of the stick, 0 where it was not said.
+    /// The number every call carries: the same for as long as the reader is,
+    /// and no other reader's. So the same for one attachment.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     pub fn port(&self) -> u32 {
         self.port
     }

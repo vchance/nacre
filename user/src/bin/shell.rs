@@ -15,7 +15,7 @@ use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -39,6 +39,8 @@ mod date;
 mod network;
 #[path = "shell/stick.rs"]
 mod stick;
+#[path = "shell/alias.rs"]
+mod alias;
 #[path = "shell/volumes.rs"]
 mod volumes;
 use volumes::Place;
@@ -240,6 +242,8 @@ struct Jobs {
     network: bool,
     /// Whether `STICK` holds a capability.
     stick: bool,
+    /// Aliases, and what else is remembered of volumes' names.
+    names: alias::Held,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
 }
@@ -616,7 +620,21 @@ impl Jobs {
     /// The volume called `typed` (`volumes::place`).
     fn place(&mut self, typed: &str, path: &str) -> Result<Place, Refusal> {
         let (sources, interrupt) = (self.sources(), self.interrupt);
-        self.attended(|shell| volumes::place(sources, typed, path, interrupt, shell))
+        self.with_names(|shell, names| volumes::place(sources, names, typed, path, interrupt, shell))
+    }
+
+    /// `run`, attended, with what is remembered of names beside the shell.
+    fn with_names<T>(&mut self, run: impl FnOnce(&mut Self, &mut alias::Held) -> T) -> T {
+        let mut names = core::mem::take(&mut self.names);
+        let done = self.attended(|shell| run(shell, &mut names));
+        self.names = names;
+        done
+    }
+
+    /// Reads the aliases, so that what is said of the pool uses its alias.
+    fn read_names(&mut self) -> Result<(), Refusal> {
+        let sources = self.sources();
+        self.with_names(|shell, names| names.load(sources, shell))
     }
 
     fn stick_read_only(&mut self, called: &str) -> Refusal {
@@ -826,6 +844,7 @@ impl System for Jobs {
                     return Err(Refusal::Said(ACROSS));
                 }
                 self.files_there()?;
+                self.read_names()?;
                 self.attended(|shell| storage::run(command, FILES, interrupt, shell))
             }
             Place::Stick { called, session } => {
@@ -858,16 +877,22 @@ impl System for Jobs {
             Place::Pool => Err(Refusal::Said("copying within a volume is not there yet")),
             Place::Stick { called, session } => {
                 self.files_there()?;
+                self.read_names()?;
                 let interrupt = self.interrupt;
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }
         }
     }
 
+    fn alias(&mut self, command: AliasCommand<'_>) -> Result<(), Refusal> {
+        let (sources, interrupt) = (self.sources(), self.interrupt);
+        self.with_names(|shell, names| alias::run(command, sources, names, interrupt, shell))
+    }
+
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;
-        self.attended(|shell| volumes::run(sources, interrupt, shell))
+        self.with_names(|shell, names| volumes::run(sources, names, interrupt, shell))
     }
 
     fn has_clock(&self) -> bool {
@@ -897,6 +922,9 @@ impl System for Jobs {
             }
             if self.off.files_off() {
                 return Err(Refusal::Said(FILES_OFF));
+            }
+            if self.files {
+                self.read_names()?;
             }
         }
         let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
@@ -957,6 +985,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
     let faults = hear_crashes(&boot)?;
     Ok(Jobs {
+        names: alias::Held::default(),
         console,
         boot,
         interrupt,
