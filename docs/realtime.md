@@ -587,17 +587,18 @@ stealing to keep to best effort.
 **The wake rule** (`core/src/reserve.rs`, section 8's constant bandwidth
 server) applies to a reservation when its thread becomes ready after
 waiting, whether it is queued or handed a core directly by its caller.
-First the periods that ended are rolled over, which pays debts. Then:
+First the periods that ended are rolled over (on 7a's grid, which pays
+debts). Then, if what is left is more than the rate allows
+(`left * T > (d - now) * Q`), a new period starts: d = now + T, left = Q.
+Else it goes on with what is left and d. A thread that slept past its
+deadline is therefore due a period from its wake. The one difference from
+section 8's wording: if the period it wakes in is paying for an overrun,
+and what that leaves is within the rate, it keeps the grid's deadline, which
+is the earlier one, and does not get the debt back.
 
-- if what is left is more than the rate allows
-  (`left * T > (d - now) * Q`), a new period starts: d = now + T, left = Q;
-- else, if the old deadline had passed, d = now + T and what is left
-  stays: less than Q only if the period was paying for an overrun;
-- else it goes on with what is left and d.
-
-It also applies to a ready reservation that `CONTEXT_SET` moves to another
-core, changes to or from the band, or gives new numbers (the first case
-only). A band context keeps 7a's fixed grid. Throttling, payback, the
+The same test is made of a ready reservation that `CONTEXT_SET` moves to
+another core, changes to or from the band, or gives new numbers. A band
+context keeps 7a's fixed grid. Throttling, payback, the
 unbind rule and the counting of misses are 7a's.
 
 **The key follows the account.** The scheduler keeps each thread's current

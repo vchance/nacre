@@ -257,26 +257,14 @@ impl Account {
     }
 
     /// Its thread, which was waiting, wants the CPU at `now`: the wake rule of
-    /// the constant bandwidth server. A reservation that would have more left
-    /// than its rate allows by its deadline starts a new period; one whose
-    /// deadline has passed is due a period from now with what that leaves it
-    /// (less than Q only if it is still paying); else it goes on as it was.
+    /// the constant bandwidth server. The periods that ended while it waited
+    /// are rolled over first, which pays what it owed; then, if what is left
+    /// is more than its rate allows before the deadline, a new period starts.
+    /// Whether anything looked at the account while it waited changes nothing.
     fn arrive(&mut self, now: u64) {
-        let passed = now >= self.deadline;
-        self.blocked = false;
-        // `slept` stays for the periods that ended while it waited.
-        self.roll_waited(now);
-        if !self.restart_if_beyond_rate(now) && passed {
-            self.deadline = now.saturating_add(self.period);
-            self.slept = false;
-        }
-    }
-
-    /// `roll` for a thread that was waiting all along until `now`.
-    fn roll_waited(&mut self, now: u64) {
-        let blocked = core::mem::replace(&mut self.blocked, true);
         self.roll(now);
-        self.blocked = blocked;
+        self.blocked = false;
+        self.restart_if_beyond_rate(now);
     }
 
     /// Its thread ran for the `ns` that ended at `now`. Answers when its
