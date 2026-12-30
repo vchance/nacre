@@ -12,6 +12,22 @@ enter_user:
     push r14
     push r15
     mov [rsi], rsp
+    // A program loads DS, ES, FS and GS without the kernel, so whatever runs
+    // next on this core would read them. Every way to a program is through
+    // here: none finds another's, and no new thread anything but zero. They
+    // are not saved. Reading them costs little, loading them more, so they are
+    // loaded only where one is not zero. Loading GS changes the program's
+    // base alone: the kernel's is in KERNEL_GS_BASE but for the few
+    // instructions after SYSCALL.
+    mov eax, ds
+    mov ecx, es
+    or eax, ecx
+    mov ecx, fs
+    or eax, ecx
+    mov ecx, gs
+    or eax, ecx
+    jnz 3f
+4:
     // A program that trapped with SYSCALL (vector 256) goes back with SYSRET,
     // which is faster, unless its return address is not in the lower half:
     // SYSRET to a non-canonical one faults in ring 0 on the program's stack.
@@ -64,6 +80,15 @@ enter_user:
     mov rsp, [rdi + 160]
     mov rdi, [rdi + 72]
     sysretq
+
+// eax is not zero here.
+3:
+    xor eax, eax
+    mov ds, eax
+    mov es, eax
+    mov fs, eax
+    mov gs, eax
+    jmp 4b
 
 // leave_user(kernel_rsp): back onto the kernel stack, returning from enter_user.
 .global leave_user

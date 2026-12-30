@@ -13200,22 +13200,22 @@ def check(text, cores, arm=False, machine=None, window=None):
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
-    # AArch64's TPIDR_EL0, which a program writes without the kernel: programs
-    # of different domains leave marks in it and never read another's
-    # (user/src/userreg.rs). SCXTNUM_EL0 is refused, on any CPU.
-    if "(aarch64)" in text:
-        expected += [
-            "echo: TPIDR_EL0 held no other program's value",
-            "spinner: TPIDR_EL0 held no other program's value",
-            "threads: TPIDR_EL0 held no other program's value",
-            "intruder: writing SCXTNUM_EL0",
-        ]
-        if text.count("client: TPIDR_EL0 held no other program's value") != 3:
-            problems.append("not all 3 clients saw TPIDR_EL0 hold no other program's value")
-    if "TPIDR_EL0 held another" in text:
-        problems.append("a program read another program's TPIDR_EL0")
+    # What a program writes without the kernel, AArch64's TPIDR_EL0 and
+    # x86-64's selectors: programs of different domains leave marks there and
+    # never read another's (user/src/userreg.rs).
+    register = "TPIDR_EL0" if "(aarch64)" in text else "DS, ES, FS and GS"
+    expected += [f"{name}: {register} held no other program's value" for name in ("echo", "spinner", "threads")]
+    if text.count(f"client: {register} held no other program's value") != 3:
+        problems.append(f"not all 3 clients saw {register} hold no other program's value")
+    for name in re.findall(r"(\w+): WRONG, [\w, ]+ held another program's value", text):
+        problems.append(f"{name} read another program's {register}")
+    # Registers no switch saves, which `root` has `intruder` try one by one.
+    attempts = 9 if "(aarch64)" in text else 3
+    expected.append(f"root: intruders tried {attempts} register accesses")
     if "intruder: WRONG" in text:
-        problems.append("a program wrote SCXTNUM_EL0")
+        problems.append("a program reached a register it must not")
+    if "[kernel] intruder killed: Memory" not in text:
+        problems.append("the intruder was not ended for reading kernel memory")
     if "fuzzer: result words WRONG" in text:
         problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:

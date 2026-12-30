@@ -106,6 +106,10 @@ pub fn enable() {
         asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4, options(nomem, nostack));
         cr0 = cr0 & !(1 << 2 | 1 << 3) | 1 << 1;
         cr4 |= 1 << 9 | 1 << 10 | u64::from(xsave) << 18;
+        // Whatever the firmware left: no WRFSBASE or WRGSBASE (FSGSBASE, bit
+        // 16) and no RDPKRU or WRPKRU (PKE, bit 22), whose state no switch
+        // saves. The other cores start with core 0's CR4.
+        cr4 &= !(1 << 16 | 1 << 22);
         asm!("mov cr0, {}", "mov cr4, {}", in(reg) cr0, in(reg) cr4, options(nomem, nostack));
         if !xsave {
             MODE.store(FXSAVE, Relaxed);
