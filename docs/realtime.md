@@ -551,6 +551,103 @@ model: every path here holds the world lock exclusively and nothing reads
 the sums without it. Matrix (`user/src/reserve.rs`): a second budget the
 core cannot keep is refused with `NOT_ADMITTED` and the first goes on.
 
+## 7c. Stage 5: the deadline class and the band (as built)
+
+ABI 5.0 (**proposed, not yet approved by the owner**; `abi/CHANGELOG.md`),
+`feature::DEADLINE`.
+
+**Two kinds of context, one call.** `CONTEXT_SET (context, level, core,
+budget, period)`. Every context that is set has a budget and a period;
+without them it is refused (`INVALID`). Level 1 to 16
+(`sched::LEVELS`) makes a **band context**; level 0 makes a
+**reservation**. Levels above 16 are refused (`INVALID`), by
+`CONTEXT_SET` and by `DOMAIN_CEILING`. A domain the kernel starts has
+ceiling 16.
+
+A reservation is above no ceiling, so what grants it is the domain's
+share: `CONTEXT_SET` of level 0 is refused (`NOT_ADMITTED`) unless the
+share the caller's domain still holds (its share less what it has given
+away) covers Q/T, and `CONTEXT_BIND` takes Q/T of the share of the
+thread's domain as before (7b). So a sandbox, whose share is 0, can put
+nothing on a core. A domain with ceiling 0 and a share can have
+reservations. A band context whose level a lowered ceiling cuts to 0 runs
+as best effort, still with its budget; it does not become a reservation.
+
+**Order on a core.** The band by level, then reservations by deadline
+(earliest first), then best effort; first in first out among equals,
+which take turns at the 10 ms slice. A push of something greater than what
+a core runs interrupts it, as in stage 1: an earlier deadline preempts a
+later one. A queue entry carries one number (`queue::Rank`) that says all
+of this; a core's queue is one ring sorted by it, and the core records the
+rank it runs.
+
+**Nothing is stolen.** Stage 3 removed stealing altogether, so there is no
+stealing to keep to best effort.
+
+**The wake rule** (`core/src/reserve.rs`, section 8's constant bandwidth
+server) applies to a reservation when its thread becomes ready after
+waiting, whether it is queued or handed a core directly by its caller.
+First the periods that ended are rolled over, which pays debts. Then:
+
+- if what is left is more than the rate allows
+  (`left * T > (d - now) * Q`), a new period starts: d = now + T, left = Q;
+- else, if the old deadline had passed, d = now + T and what is left
+  stays: less than Q only if the period was paying for an overrun;
+- else it goes on with what is left and d.
+
+It also applies to a ready reservation that `CONTEXT_SET` moves to another
+core, changes to or from the band, or gives new numbers (the first case
+only). A band context keeps 7a's fixed grid. Throttling, payback, the
+unbind rule and the counting of misses are 7a's.
+
+**The key follows the account.** The scheduler keeps each thread's current
+deadline in one word, written under the account's lock whenever the
+account changes. A core ranks what it holds by it before each run, so a
+thread whose period rolled over while it ran gives way to an earlier
+deadline. A queued entry keeps the deadline it was pushed with; if that
+period ends while it still waits (which admission is there to prevent), it
+runs early once and is ranked anew.
+
+**Admission** is 7b's with the two classes told apart: a reservation is
+counted as `Class::Reservation`, a band context as `Class::Band`
+(`core/src/admit.rs`, unchanged).
+
+**Bounds.** A core's queue holds at most `MAX_THREADS` (64) entries, one a
+thread slot. A push looks at no more than 64 entries to drop a stale one of
+the same slot and moves no more than 64 to put the new one in its place;
+taking the next entry is constant; taking a named thread out looks at each
+core's queue, at most 64 entries each. Nothing is added to what is done
+under the world lock. The ring is bounded by a constant, so section 10's
+N lists and bitmap were not needed.
+
+**Not covered**, beside what section 8 lists:
+
+- A change of Q or T is admitted at once and takes effect at the thread's
+  next period; in the period that is running it keeps the old deadline with
+  at most the new Q left.
+- A context counts on its core from `CONTEXT_SET`, bound or not, and
+  against a share only when bound (7b). A domain with a share can fill a
+  core's admission with contexts it never binds.
+- A thread blocked and woken before its core parked it counts as never
+  having waited.
+- `user`'s lock (section 9) is unchanged, and no server inherits a
+  deadline until donation (stage 6).
+
+**For stage 6.** The account and the published deadline are indexed by the
+slot of the thread the context is bound to. Donation moves a context to
+another thread, so it needs one indirection (which account a thread runs
+on) rather than a move of the account. The queue needs nothing: a server
+running on a donated context is ranked by that account.
+
+**Tests.** `tests/queue.rs`: the ranks, against a model. `tests/reserve.rs`:
+the wake rule against the tick model. `tests/deadline.rs`: the calls; and a
+simulator of one core that drives the real scheduler and queues, in which no
+admitted set of band contexts and reservations, sleeping and waking at
+random, misses a deadline; directed cases that fail if the order or the wake
+rule is wrong. Loom: a replenishment of a reservation against a wake and
+against an unbind. Matrix (`user/src/deadline.rs`, run by `threads`): two
+reservations and a band thread that spins, on one core; no period is missed.
+
 ## 8. Reservations in detail (proposal)
 
 **State.** A reservation has a remaining budget q and a deadline d.
