@@ -25,6 +25,7 @@ use user::rights::{self, GRANT, SEND, SPEND};
 use nacre_linker::Library;
 use user::spawn::{Failure, Give, Program, spawn_prepared};
 use user::start;
+use user::stream;
 use user::terminal::{Client, Input, LENT};
 use user::{
     BUDGET, Error, Fault, NEVER, allocate, clock, create_endpoint, create_notification,
@@ -311,6 +312,8 @@ fn join<'a>(
 
 struct Jobs {
     console: Client,
+    /// What the shell prints (docs/design-console-stream.md).
+    out: stream::Out,
     boot: Boot,
     /// Signalled by the console when the attention key is pressed.
     interrupt: u64,
@@ -349,7 +352,7 @@ struct Jobs {
 
 impl Write for Jobs {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.console.write_str(s)
+        self.out.write_str(s)
     }
 }
 
@@ -436,6 +439,7 @@ impl Jobs {
         if self.watched {
             return work(self);
         }
+        let _ = self.out.flush();
         self.watched = true;
         let watching = derive(CONSOLE, SEND | GRANT, LENT);
         let _ = self.console.reset();
@@ -523,6 +527,9 @@ impl Jobs {
         };
         let _ = revoke(lent);
         let _ = delete(lent);
+        // All it wrote is on the console before anything is said after it,
+        // and before its memory goes with its budget.
+        while self.console.drain(true).is_ok_and(|pending| pending != 0) {}
         // A read of the program's ends here, and its watch goes.
         if self.console.reset().is_err() || self.console.watch(self.interrupt, 1).is_err() {
             println!("shell: WRONG, could not reset the console");
@@ -534,6 +541,7 @@ impl Jobs {
     /// Starts a program: returns the capabilities to its domain, its budget
     /// and, if it has one, its status page.
     fn start(&mut self, start: &Start<'_>) -> Result<(u64, u64, Option<u64>), RunError> {
+        let _ = self.out.flush();
         let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
         let budget = match split(BUDGET, start.pages) {
@@ -1103,8 +1111,7 @@ impl System for Jobs {
             Some(reader) if !first => reader,
             _ => nacre_klog::Reader::new(view),
         };
-        let mut out = self.console;
-        let more = reader.page(view, rows - 2, columns, &mut out).map_err(|_| console::shell::Failure::Print)?;
+        let more = reader.page(view, rows - 2, columns, &mut self.out).map_err(|_| console::shell::Failure::Print)?;
         self.log = more.then_some(reader);
         Ok(more)
     }
@@ -1320,6 +1327,7 @@ impl System for Jobs {
     fn end(&mut self, number: u32) -> Result<(), EndError> {
         self.reap();
         let job = self.find(number).ok_or(EndError::NoSuchProgram)?;
+        let _ = self.out.flush();
         // It ends, however it would not, and everything it took comes back.
         destroy(job.budget).map_err(|_| EndError::Failed)?;
         self.reap();
@@ -1412,8 +1420,12 @@ impl System for Jobs {
             Err(_) => writeln!(self, "console: no counters")?,
         }
         // How the text of this and every program arrived.
+        let _ = self.out.flush();
         if let Ok([messages, bytes, wakes]) = self.console.text() {
             writeln!(self, "console: {bytes} bytes of text in {messages} messages, {wakes} wake-ups")?;
+        }
+        if let Ok([batches, bytes, taken, refused]) = self.console.streams() {
+            writeln!(self, "console: {bytes} bytes in {batches} batches from rings: {taken} taken on, {refused} refused")?;
         }
         // Only where there is a screen and it has been drawn on.
         if let Ok([last, longest, count]) = self.console.pictures()
@@ -1461,6 +1473,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         names: alias::Held::default(),
         default: None,
         console,
+        out: stream::Out::new(console),
         boot,
         interrupt,
         watched: false,
@@ -1558,5 +1571,6 @@ const _: () = assert!(user::mapping::apart(&[
     network::SPOTS,
     user::spawn::SPOTS,
     user::stick::SPOTS,
+    user::stream::SPOTS,
     user::start::SPOTS,
 ]));

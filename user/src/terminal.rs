@@ -26,6 +26,10 @@ pub const PICTURES: u64 = 2;
 /// writes came as messages, the bytes they gave, and how many times the
 /// console has woken for a message or a time of its own.
 pub const TEXT: u64 = 3;
+/// In the first word of that request: the answer's words are instead the
+/// times the console took text from rings, the bytes of it, and the rings it
+/// has taken on and refused.
+pub const STREAMS: u64 = 4;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -136,6 +140,24 @@ impl Client {
         self.ask(Request::Reset, None).map(drop)
     }
 
+    /// Hands the console the ring in the memory in `slot`
+    /// (`console::stream`).
+    pub fn stream(&self, slot: u64) -> Result<(), Failed> {
+        match self.ask(Request::Stream, Some(slot))? {
+            Reply::Streaming => Ok(()),
+            _ => Err(Failed::Garbled),
+        }
+    }
+
+    /// Has the console take what the rings hold: how many bytes it could not.
+    /// `close` is the lender's: the lent rings are dropped after.
+    pub fn drain(&self, close: bool) -> Result<u32, Failed> {
+        match self.ask(Request::Drain { close }, None)? {
+            Reply::Drained { pending } => Ok(pending),
+            _ => Err(Failed::Garbled),
+        }
+    }
+
     /// Bytes in, bytes out, input dropped and resets; for the lender.
     pub fn stats(&self) -> Result<[u64; 4], Failed> {
         self.counters(0)
@@ -160,6 +182,12 @@ impl Client {
     pub fn text(&self) -> Result<[u64; 3], Failed> {
         let [messages, bytes, wakes, _] = self.counters(TEXT)?;
         Ok([messages, bytes, wakes])
+    }
+
+    /// Times text was taken from rings, its bytes, and the rings taken on
+    /// and refused; for the lender.
+    pub fn streams(&self) -> Result<[u64; 4], Failed> {
+        self.counters(STREAMS)
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

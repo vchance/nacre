@@ -10,6 +10,7 @@ use core::ffi::{CStr, c_char, c_int};
 use user::link::shell::LENT_CONSOLE;
 use user::mapping::Spot;
 use user::start::{self, Start};
+use user::stream::{self, Out};
 use user::terminal::{Client, Input};
 
 use crate::{error, fail};
@@ -22,7 +23,7 @@ const OPEN: usize = 16;
 
 /// Where the handed files are mapped, each in a place of its own.
 const HANDED: Spot = user::spot!(0x7_4000_0000, FILES * FILE_MOST);
-const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS, stream::SPOTS]));
 
 #[derive(Clone, Copy)]
 struct File {
@@ -53,6 +54,19 @@ static mut STATE: State = State {
     line_from: 0,
     line_to: 0,
 };
+
+/// Standard output and standard error, which are one console.
+static mut OUT: Out = Out::new(Client { endpoint: LENT_CONSOLE });
+
+fn out() -> &'static mut Out {
+    // SAFETY: as `state`.
+    unsafe { &mut *(&raw mut OUT) }
+}
+
+/// Before the program ends: the console has all it wrote.
+pub fn flush() {
+    let _ = out().flush();
+}
 
 fn state() -> &'static mut State {
     // SAFETY: one thread, and no call here hands out what outlives it while
@@ -174,7 +188,7 @@ pub unsafe extern "C" fn write(fd: c_int, from: *const u8, bytes: usize) -> isiz
     }
     // SAFETY: C's promise for a buffer of `bytes`.
     let from = unsafe { core::slice::from_raw_parts(from, bytes.min(isize::MAX as usize)) };
-    match (Client { endpoint: LENT_CONSOLE }).write(from) {
+    match out().write(from) {
         Ok(()) => from.len() as isize,
         Err(_) => fail(error::EIO),
     }

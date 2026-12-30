@@ -107,6 +107,7 @@ pub fn run(argument: usize) {
 /// The end of the program, after C's `exit` has flushed what it had.
 #[unsafe(no_mangle)]
 pub extern "C" fn _exit(status: c_int) -> ! {
+    fd::flush();
     // SAFETY: written before C ran and not since; `adopt` gave it.
     match unsafe { &*(&raw const BLOCK) } {
         // SAFETY: `block` is this program's own.
