@@ -111,7 +111,7 @@ pub fn place(sources: Sources, typed: &str, path: &str, interrupt: u64, out: &mu
     let wide = |at: usize| {
         let mut name = name(&known, at);
         if let Some(name) = &mut name {
-            (name.wide, name.mark) = (true, 0);
+            name.wide = true;
         }
         name.map(|name| name.to_string()).unwrap_or_default()
     };
