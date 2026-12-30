@@ -578,12 +578,28 @@ the nodes on the paths to what it changes. The writer counts those nodes; an
 estimate from the number of items asked for more than the whole reserve of a
 small pool, and a full pool then refused every removal for good. For an
 addition the writer also asks that the reserve lie in runs where nodes fit,
-not only that the blocks are there. A removal gives history up as an addition
-does, so that the reserve is whole again for the next one, and uses the
-reserve itself where no history is left to give up. What pins hold is not
-given up: a pool that is full of pinned history may refuse a removal, and
-taking the pin away is what makes room. All of this is a rule of the writer,
-not of the format.
+not only that the blocks are there.
+
+A removal that would fit in the reserve **gives up old history first**, the
+oldest commits, 8 or more at a time, as an addition does, so that the reserve
+is whole again for the next one; it uses the reserve itself only where no
+history is left to give up. For the same end it first writes a checkpoint of
+whatever is not yet durable. A checkpoint that only frees what waits asks for
+no more node places than the pool's own tree can need.
+
+A removal can still be refused (`NO_SPACE`, and the pool goes on):
+
+- where pins hold the space: what they hold is not given up, and taking the
+  pin away makes room;
+- in version 2, where the file is long in chunks: a removal or a cut writes
+  all the file's chunk items again for the version that is past (about 128
+  bytes a chunk, in nodes that may be half empty), and a full pool may not
+  hold that beside a file of thousands of chunks. Removing other files makes
+  room;
+- rarely, one removal among many on a full pool that are not each made
+  durable, where the next one, or the next checkpoint, frees what it needs.
+
+All of this is a rule of the writer, not of the format.
 
 A chunk and a node are each one run of blocks, so free blocks in pieces
 shorter than a chunk are of no use to it. The writer admits a commit only if

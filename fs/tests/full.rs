@@ -168,6 +168,15 @@ fn a_refused_removal_leaves_no_block_without_an_owner() {
     println!("{refused} removals refused");
 }
 
+/// A file of one 4 KiB chunk that holds 4 KiB.
+fn put_small_chunk(fs: &mut Fs<MemDevice>, name: &str) -> Result<(), Error> {
+    let mut txn = fs.begin();
+    let root = fs.root();
+    let file = fs.create_file_with(&mut txn, &root, name, 12)?;
+    fs.write(&mut txn, &file, 0, &pattern(1, BLOCK))?;
+    fs.commit(txn, Durability::Durable).map(drop)
+}
+
 /// Fills the pool until nothing more is taken, one way of several, and answers
 /// the names there are.
 fn fill(fs: &mut Fs<MemDevice>, way: usize) -> Vec<String> {
@@ -181,7 +190,9 @@ fn fill(fs: &mut Fs<MemDevice>, way: usize) -> Vec<String> {
         2 => &[64 * BLOCK, 32 * BLOCK, 16 * BLOCK, 4 * BLOCK, BLOCK],
         // In their records, and mixed.
         3 => &[1500, 5 * BLOCK, 100, 33 * BLOCK],
-        _ => &[usize::MAX],
+        4 => &[usize::MAX],
+        // One chunk of 4 KiB each.
+        _ => &[BLOCK],
     };
     if way == 4 {
         // One file, as long as it gets, a chunk at a time.
@@ -210,14 +221,15 @@ fn fill(fs: &mut Fs<MemDevice>, way: usize) -> Vec<String> {
         n += 1;
         // Each size in turn while it fits.
         let size = sizes[if way == 2 { smallest } else { (n + smallest) % sizes.len() }];
-        match put(fs, &name, size) {
+        let done = if way >= 5 { put_small_chunk(fs, &name) } else { put(fs, &name, size) };
+        match done {
             Ok(()) => names.push(name),
             Err(Error::NoSpace) => smallest += 1,
             Err(error) => panic!("way {way}: {error:?}"),
         }
     }
-    // And what is left, in empty files.
-    while names.len() < 4000 {
+    // And what is left, in empty files, except in the last way.
+    while way != 6 && names.len() < 4000 {
         let name = format!("e{n}");
         n += 1;
         match put(fs, &name, 0) {
@@ -319,7 +331,7 @@ fn empties(sizes: &[u64]) {
     let mut worst = Vec::new();
     for version in [1, 2] {
         for &blocks in sizes {
-            for way in 0..5 {
+            for way in 0..7 {
                 for then in [Then::Remove, Then::Reopen, Then::Damaged, Then::Pinned] {
                     worst.extend(fill_and_empty(version, blocks, way, then));
                 }
@@ -331,7 +343,7 @@ fn empties(sizes: &[u64]) {
 
 #[test]
 fn every_removal_succeeds_on_a_full_pool() {
-    empties(&[256, 384, 512]);
+    empties(&[256, 280, 300, 384, 512]);
 }
 
 /// Minutes long, in release: `cargo test --release -p nacre-fs --test full --
@@ -370,5 +382,137 @@ fn check_after_the_commits_around_a_pin_are_dropped() {
             fs.checkpoint().unwrap();
             sound(&mut fs).unwrap_or_else(|e| panic!("{files}: after drop of {c} (pin {head}) {done:?}: {e}"));
         }
+    }
+}
+
+/// One file of 4 KiB chunks, `chunks` long as far as it fits, and the rest of
+/// the pool filled with other files, whose names are answered.
+fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle, Vec<String>) {
+    let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version: 2, ..options() }).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    let mut at = 0;
+    while at < chunks {
+        let n = (chunks - at).min(50);
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, at * BLOCK as u64, &pattern(at, n as usize * BLOCK)).unwrap();
+        if fs.commit(txn, Durability::Durable).is_err() {
+            break;
+        }
+        at += n;
+    }
+    let mut names = Vec::new();
+    let mut size = 64 * BLOCK;
+    while size >= BLOCK {
+        let name = format!("fill{}", names.len());
+        match put(&mut fs, &name, size) {
+            Ok(()) => names.push(name),
+            Err(Error::NoSpace) => size /= 2,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    (fs, file, names)
+}
+
+/// A change to a long file of format 2 writes all its chunk items again, for
+/// the version that is past: where there is no room for that, it is refused.
+#[test]
+fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
+    for (blocks, chunks) in [(4096, 2000), (4096, 3000), (2048, 1500)] {
+        let (mut fs, file, names) = long_file_in_a_full_pool(blocks, chunks);
+        let size = fs.stat(None, &file).unwrap().size;
+        for new in [size - BLOCK as u64, size + BLOCK as u64] {
+            let mut txn = fs.begin();
+            let done = fs.truncate(&mut txn, &file, new).and_then(|()| fs.commit(txn, Durability::Durable));
+            assert!(matches!(done, Ok(_) | Err(Error::NoSpace)) && !fs.info().failed, "{blocks}, {chunks}: {new}: {done:?}");
+        }
+        // With the other files gone there is room for the copy.
+        for name in &names {
+            remove(&mut fs, name).unwrap_or_else(|e| panic!("{blocks}, {chunks}: {name}: {e:?}"));
+        }
+        let mut txn = fs.begin();
+        fs.truncate(&mut txn, &file, BLOCK as u64).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap_or_else(|e| panic!("{blocks}, {chunks}: the cut: {e:?} {:?}", fs.info()));
+        remove(&mut fs, "long").unwrap_or_else(|e| panic!("{blocks}, {chunks}: the removal: {e:?}"));
+        fs.checkpoint().unwrap();
+        sound(&mut fs).unwrap_or_else(|e| panic!("{blocks}, {chunks}: {e}"));
+    }
+}
+
+/// Removals that are not durable, with a checkpoint now and then: what waits
+/// for it must not take what the checkpoint needs.
+#[test]
+fn removals_in_batches_never_fail_a_full_pool() {
+    for (blocks, count, every) in [(896, 5000, 200), (1024, 6000, 200)] {
+        let context = format!("{blocks} blocks, every {every}");
+        let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version: 2, ..options() }).unwrap();
+        let root = fs.root();
+        let mut names = Vec::new();
+        while names.len() < count {
+            let name = format!("e{}", names.len());
+            let mut txn = fs.begin();
+            if fs.create_file(&mut txn, &root, &name).is_err() || fs.commit(txn, Durability::Atomic).is_err() {
+                break;
+            }
+            names.push(name);
+            if names.len() % 20 == 0 {
+                fs.checkpoint().unwrap();
+            }
+        }
+        let mut size = 64 * BLOCK;
+        let mut n = 0;
+        while size >= BLOCK {
+            n += 1;
+            if put(&mut fs, &format!("fill{n}"), size).is_err() {
+                size /= 2;
+            }
+        }
+        let mut refused = 0;
+        for n in 0..names.len() {
+            let mut txn = fs.begin();
+            // Here and there, so that many leaves change.
+            fs.remove(&mut txn, &root, &names[n * 97 % names.len()]).unwrap();
+            match fs.commit(txn, Durability::Atomic) {
+                Ok(_) => {}
+                Err(Error::NoSpace) => refused += 1,
+                Err(error) => panic!("{context}: removal {n}: {error:?}"),
+            }
+            assert!(!fs.info().failed, "{context}: the pool failed at removal {n}");
+            if n % every == every - 1 {
+                fs.checkpoint().unwrap_or_else(|e| panic!("{context}: checkpoint at removal {n}: {e:?}"));
+            }
+        }
+        // A rare one may be refused; it does not stay so.
+        assert!(refused < 5, "{context}: {refused} of {} refused", names.len());
+        fs.checkpoint().unwrap();
+        sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+    }
+}
+
+/// Versions that died between a pinned commit and later ones: with the commits
+/// between dropped, no kept commit has the number of their death.
+#[test]
+fn check_after_the_commits_between_versions_are_dropped() {
+    let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version: 2, ..options() }).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    let file = fs.create_file(&mut txn, &root, "f").unwrap();
+    fs.write(&mut txn, &file, 0, &pattern(0, 3 * BLOCK)).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    let head = fs.commits().unwrap().last().unwrap().sequence;
+    fs.pin("p", head).unwrap();
+    fs.checkpoint().unwrap();
+    for n in 1..5 {
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &pattern(n, 3 * BLOCK)).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+    }
+    let commits: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+    for c in commits {
+        let done = fs.drop_commit(c);
+        fs.checkpoint().unwrap();
+        sound(&mut fs).unwrap_or_else(|e| panic!("after drop of {c} (pin {head}) {done:?}: {e}"));
     }
 }
