@@ -8,7 +8,7 @@
 //! ended, and its memory freed only once the thread has stopped.
 //!
 //! In between it runs the tests of priorities (`user::priority`), of CPU
-//! budgets (`user::reserve`) and of unmap notices and recoverable faults
+//! budgets (`user::reserve`), of donation (`user::donation`) and of unmap notices and recoverable faults
 //! (`user::recover`).
 //!
 //! It does not use the heap, whose lock a thread preempted inside would keep
@@ -191,6 +191,7 @@ fn main(_: usize) {
 
     user::priority::run();
     user::reserve::run();
+    user::donation::run();
     user::latency::run();
     user::deadline::run();
     user::recover::run();
@@ -238,6 +239,7 @@ const _: () = assert!(user::mapping::apart(&[
     &[STACKS],
     user::latency::SPOTS,
     user::deadline::SPOTS,
+    user::donation::SPOTS,
     user::priority::SPOTS,
     user::recover::SPOTS,
     user::reserve::SPOTS,

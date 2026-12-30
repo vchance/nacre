@@ -5,14 +5,15 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, Fs, OWNER_KEYS, OWNERS, OpenSince, Txn};
+use nacre_fs::{BlockDevice, Durability, Error, Fs, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince, Txn};
 
 use super::{SESSIONS, Stop, refuse};
 use crate::proto::{TXN_ITEMS, cap_mebibytes, status};
 
-// Each session has a share even if each is of another grant, and the largest
-// transaction fits in one.
-const _: () = assert!(OWNERS == SESSIONS && TXN_ITEMS <= OWNER_KEYS / 2);
+// Each session has a share even if each is of another grant. The largest
+// transaction fits in one by count, and by bytes where its names are of up to
+// 55 bytes: a key and its place in the log then take at most 160.
+const _: () = assert!(OWNERS == SESSIONS && TXN_ITEMS <= OWNER_KEYS / 2 && TXN_ITEMS * 160 <= OWNER_BYTES);
 
 /// Of the keys that wait for a checkpoint, the ones remembered for one grant.
 const WAITING_KEYS: usize = 1 << 13;

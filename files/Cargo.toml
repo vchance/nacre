@@ -17,3 +17,6 @@ nacre-fs = { path = "../fs" }
 # The block service's record of who is owed a failed flush.
 nacre-blk = { path = "../blk" }
 proptest = "1"
+[[test]]
+name = "memory"
+harness = false

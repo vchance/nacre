@@ -199,10 +199,38 @@ impl<H: Host> Scheduler<H> {
     /// taken again already, the charge lands on the slot's new account: one
     /// call's time, and nothing else.
     pub fn charge(&self, id: ThreadId, now: u64, ns: u64) -> u64 {
-        if !self.budgeted(id.slot) {
-            return NEVER;
+        let t = id.slot;
+        let mut ns = ns;
+        loop {
+            // Looked at again each time round: another core may have moved
+            // the thread while this one waited for the account.
+            ns = self.settle_owed(t, now, ns);
+            // A caller that has lent has no budget to run on, and what its
+            // core charges after that is still its context's: the end of
+            // its `CALL`.
+            if !self.budgeted(t) && !self.has_lent(t) {
+                return NEVER;
+            }
+            // The account it runs on, which may be taken from it while this
+            // core waits for its lock.
+            let a = self.runs_on(t);
+            let mut charged = None;
+            self.with_account(a, |account| {
+                if self.runs_on(t) == a && !self.owes_time(t, ns) {
+                    charged = Some(if self.budgeted(t) {
+                        account.charge(now, ns)
+                    } else {
+                        // It has lent: whether the account's thread waits is
+                        // the server's to say.
+                        account.late(now, ns);
+                        NEVER
+                    });
+                }
+            });
+            if let Some(next) = charged {
+                return next;
+            }
         }
-        self.with_account(id.slot, |account| account.charge(now, ns))
     }
 
     /// Does `f` to thread slot `t`'s account, under its lock, and counts the
@@ -223,8 +251,11 @@ impl<H: Host> Scheduler<H> {
 
     /// Notes the deadline a reservation of thread slot `t` is ranked by,
     /// whose account is locked.
-    fn publish(&self, t: usize, account: &Account) {
-        self.deadlines[t].store(account.deadline(), Release);
+    pub(super) fn publish(&self, a: usize, account: &Account) {
+        // To the thread on it.
+        if let Some(t) = self.present(a) {
+            self.deadlines[t].store(account.deadline(), Release);
+        }
     }
 
     /// The core `core` has given thread `id` up (`let_go` said to queue it):
@@ -232,10 +263,10 @@ impl<H: Host> Scheduler<H> {
     /// core queues nothing. The caller holds no lock.
     pub fn yielded(&self, id: ThreadId, core: usize) -> Yielded {
         let t = id.slot;
-        let placement = self.placement(t);
-        // Ranked after the account is brought up to date.
+        // Ranked after the account is brought up to date, and placed after a
+        // loan that ran out has gone back.
         let queue = || Yielded::Queue {
-            core: placement.core.unwrap_or(core),
+            core: self.placement(t).core.unwrap_or(core),
             rank: self.rank_of(t),
         };
         if !self.budgeted(t) {
@@ -246,7 +277,7 @@ impl<H: Host> Scheduler<H> {
             // An entry of a thread that has ended is the queue's to drop.
             thread.is(id)
                 && !thread.dying
-                && self.set_aside(t, placement.core.unwrap_or(thread.last_core))
+                && self.set_aside(t, self.placement(t).core.unwrap_or(thread.last_core))
         };
         if !throttled {
             return queue();
@@ -260,6 +291,25 @@ impl<H: Host> Scheduler<H> {
     /// thread's lock is held, and the thread is `Ready` and on no queue.
     pub(super) fn set_aside(&self, t: usize, core: usize) -> bool {
         let now = H::now();
+        // Out of what was lent to it, a server does not wait: it goes home.
+        let a = self.runs_on(t);
+        let mut core = core;
+        if a != t {
+            let mut account = self.account(a);
+            if self.runs_on(t) == a && self.runner(a) == t {
+                account.wake(now);
+                if !account.spent() {
+                    self.publish(a, &account);
+                    return false;
+                }
+                self.overrun_pending.fetch_or(1 << a, AcqRel);
+                self.run_out(t, a, account);
+                core = self.placement(t).core.unwrap_or(core);
+                if !self.budgeted(t) {
+                    return false;
+                }
+            }
+        }
         let until = self.with_account(t, |account| {
             account.wake(now);
             account.spent().then(|| {

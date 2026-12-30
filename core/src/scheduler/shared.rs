@@ -258,13 +258,20 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// `CREATE` by thread `t`.
-    pub(super) fn create_call(&self, t: usize, slot: u64, made: u64, destination: u64) -> Flow {
+    pub(super) fn create_call(
+        &self,
+        t: usize,
+        slot: u64,
+        made: u64,
+        destination: u64,
+        donating: bool,
+    ) -> Flow {
         let id = self.id(t);
         let d = self.domain_of(t);
         let mut hold = self.hold(t, d, metrics::bucket(call::CREATE));
         let meter = hold.meter();
         let (g, table) = hold.parts(d);
-        let reply = self.create_object(g, table, meter, d, slot, made, destination);
+        let reply = self.create_object(g, table, meter, d, slot, made, destination, donating);
         if self.settled(&mut hold, id) {
             return Flow::Ended;
         }
@@ -301,6 +308,7 @@ impl<H: Host> Scheduler<H> {
         slot: u64,
         made: u64,
         destination: u64,
+        donating: bool,
     ) -> Reply {
         let budget = checked_capability(table, g, slot, rights::SPEND, is_budget::<H>)?.object;
         let (mut object, rights) = match made {
@@ -318,6 +326,9 @@ impl<H: Host> Scheduler<H> {
             return Err(status::NO_MEMORY);
         }
         let ipc = object.ipc();
+        if donating && ipc.0 == Kind::Endpoint {
+            self.endpoint(ipc.1).set_donating();
+        }
         let object = match g.objects.create_charged_with(meter, budget, 0, |_| Some(object)) {
             Ok(object) => object,
             Err(ChargeError::NoMemory) => {

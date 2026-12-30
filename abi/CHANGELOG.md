@@ -7,6 +7,24 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 5.1 (2026-12-30): donation, step 6a
+
+**Approved by the owner 2026-12-30**, with the change to decision 1 of
+2026-12-13: a server may run at its caller's level above its own domain's
+ceiling (`docs/realtime.md` 1 and 9.13). A minor version: nothing a 5.0 program
+passed changes meaning.
+
+- `CREATE` of an endpoint takes the flag `endpoint::DONATING`: a server that
+  receives a call through it runs on its caller's context until it answers.
+  Only a thread with a context of its own may receive there. A server that
+  ends answers `GONE` to every call it took there and had not answered when it
+  last received. A caller is charged for what the server ran on its context and
+  no more, also when the loan is taken back from another core.
+- `REPLY_INFO (reply)` (67): what became of the call the reply object answers,
+  the bits `reply::BOUND`, `LENT` and `WITHDRAWN`.
+- The info bit `LENT`, set by the kernel in a message received on a loan.
+- The feature bit `DONATION`.
+
 ## 5.0 (2026-12-29): reservations by deadline and a driver band
 
 **Approved by the owner 2026-12-30**, the change to decision 12h.3 included.

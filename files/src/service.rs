@@ -21,6 +21,45 @@ use crate::proto::{
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
 
+/// The most chunks that one change of the service's own drops.
+pub const PIECE_CHUNKS: usize = 2048;
+
+/// Cuts `file` to `size`, a change of its own. A grant with a cap may have as
+/// much as it may waiting for a checkpoint from the pieces before: then that is
+/// made first, as the client that is told [`status::LATER`] would have to wait
+/// for it.
+fn piece<D: BlockDevice + Clone>(
+    fs: &mut Fs<D>,
+    ledger: &mut ledger::Ledger,
+    (grant, open): (u64, OpenSince),
+    file: &Handle,
+    size: u64,
+) -> Result<(), Stop> {
+    let mut own = fs.begin();
+    fs.truncate(&mut own, file, size)?;
+    match ledger.admit(fs, &mut own) {
+        Err(Stop::Status(status::LATER)) => {
+            settle_pieces(fs, ledger, (grant, open))?;
+            ledger.admit(fs, &mut own)?;
+        }
+        other => other?,
+    }
+    ledger.commit(fs, own, Durability::Atomic)?;
+    Ok(())
+}
+
+/// Makes what the pieces changed durable, so that the change that follows them
+/// is not put off for them.
+fn settle_pieces<D: BlockDevice + Clone>(
+    fs: &mut Fs<D>,
+    ledger: &mut ledger::Ledger,
+    (grant, open): (u64, OpenSince),
+) -> Result<(), Stop> {
+    fs.checkpoint()?;
+    ledger.begin(fs, grant, open);
+    Ok(())
+}
+
 /// The service's settings: times in nanoseconds of the monotonic clock.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -127,6 +166,9 @@ struct Open {
 }
 
 mod demand;
+
+/// Bytes of chunks and dirty bits a session's mappings hold at most.
+pub const MAPPED_BYTES: usize = demand::LIMIT;
 pub mod group;
 mod ledger;
 
@@ -374,7 +416,9 @@ fn alive<D: BlockDevice>(fs: &mut Fs<D>, txn: Option<&mut Txn>, handle: &Handle)
 
 impl<D: BlockDevice + Clone> Service<D> {
     /// The service over an open pool, with no session.
-    pub fn new(fs: Fs<D>, config: Config) -> Self {
+    pub fn new(mut fs: Fs<D>, config: Config) -> Self {
+        // The service's heap is bounded.
+        fs.set_cache_limit(nacre_fs::CACHE_BYTES);
         Self {
             fs: Some(fs),
             config,
@@ -763,6 +807,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
+                self.bound_cache();
                 self.forget_unmade();
                 Ok(())
             }
@@ -869,6 +914,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }) {
             self.fs = None;
         }
+        self.bound_cache();
         if self.fs.is_none() {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
@@ -1261,11 +1307,19 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
     }
 
+    /// For a pool opened again.
+    fn bound_cache(&mut self) {
+        if let Some(fs) = &mut self.fs {
+            fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+        }
+    }
+
     /// Where the open transactions began, as the session in `slot` sees them.
     fn open_since(&self, slot: usize, now: u64) -> OpenSince {
         let mut open = OpenSince::default();
         let earlier = |known: Option<u64>, began: u64| Some(known.map_or(began, |k| k.min(began)));
         for (place, session) in self.sessions.iter().enumerate() {
+            open.live[place] = session.as_ref().map_or(0, |s| s.grant);
             for t in session.iter().flat_map(|s| &s.txns) {
                 let began = t.txn.began();
                 if place == slot {
@@ -1390,6 +1444,24 @@ impl<D: BlockDevice + Clone> Service<D> {
             op::REMOVE => {
                 let name = String::from(text(&buffer[..input])?);
                 let dir = session.handle(a)?;
+                if b == 0 {
+                    // A file of many chunks is shortened first, in changes of
+                    // their own: one that held them all would take more
+                    // memory than there is, and is refused.
+                    // What is wrong with the request is said by the change below.
+                    if let Ok(Some((file, cuts))) = fs.cuts_of_removed(None, &dir, &name, PIECE_CHUNKS)
+                        && !cuts.is_empty()
+                    {
+                        for &cut in cuts.iter().rev() {
+                            piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        }
+                        settle_pieces(fs, ledger, (session.grant, open))?;
+                    }
+                } else if let Some(txn) = session.txn(b)?
+                    && matches!(fs.cuts_of_removed(Some(txn), &dir, &name, TXN_ITEMS), Ok(Some((_, cuts))) if !cuts.is_empty())
+                {
+                    return refuse(status::FULL);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &dir)?;
                     Ok(fs.remove(txn, &dir, &name)?)
@@ -1534,6 +1606,20 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             op::TRUNCATE => {
                 let file = session.handle(a)?;
+                if b == 0 {
+                    if let Ok(cuts) = fs.cuts_of(None, &file, c, PIECE_CHUNKS)
+                        && !cuts.is_empty()
+                    {
+                        for &cut in cuts.iter().rev() {
+                            piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        }
+                        settle_pieces(fs, ledger, (session.grant, open))?;
+                    }
+                } else if let Some(txn) = session.txn(b)?
+                    && matches!(fs.cuts_of(Some(txn), &file, c, TXN_ITEMS), Ok(cuts) if !cuts.is_empty())
+                {
+                    return refuse(status::FULL);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &file)?;
                     Ok(fs.truncate(txn, &file, c)?)
