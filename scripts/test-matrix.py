@@ -6707,11 +6707,15 @@ POSIX_PIE = "\x1f".join(("-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-ar
                          "-Clink-arg=--apply-dynamic-relocs"))
 
 
-def startcheck_elf():
-    """`startcheck` built on the host as a file of its own, for a disk."""
-    target_dir = os.path.join(ROOT, "target", "posix")
+def startcheck_elf(old_abi=False):
+    """`startcheck` built on the host as a file of its own, for a disk.
+    `old_abi`: one that asks the kernel for ABI 4.5 (`rt/src/lib.rs`)."""
+    target_dir = os.path.join(ROOT, "target", "posix-old" if old_abi else "posix")
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
     env.pop("RUSTFLAGS", None)
+    env.pop("NACRE_TEST_OLD_ABI", None)
+    if old_abi:
+        env["NACRE_TEST_OLD_ABI"] = "1"
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "user", "--bin", "startcheck", "--target",
                     "x86_64-unknown-none", "--target-dir", target_dir], cwd=ROOT, check=True, env=env)
     with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "startcheck"), "rb") as f:
@@ -6814,11 +6818,13 @@ def posix_run_case(elf):
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
         ([posix_said(8, "check", 3), "> "], "end 7\r"),
-        (["ended 7", "> "], "off\r"),
+        (["ended 7", "> "], "run /bin/old\r"),
+        # One left from before ABI 5.0 says why it does not start.
+        (["abi mismatch: kernel 5.0, program needs 4.5+", "9 old ended without an exit code", "> "], "off\r"),
         ([OFF_SAFE, "> "], "run /bin/check\r"),
         ([OFF_FILES, "> "], None),
     ]
-    return {"bin/check": elf}, script
+    return {"bin/check": elf, "bin/old": startcheck_elf(old_abi=True)}, script
 
 
 def posix_denied_case(elf):

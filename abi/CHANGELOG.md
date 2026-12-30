@@ -9,7 +9,8 @@ both. Call numbers are never reused.
 
 ## 5.0 (2026-12-29): reservations by deadline and a driver band
 
-**Proposed, not yet approved by the owner.** `docs/realtime.md` 7c. A major
+**Approved by the owner 2026-12-30**, the change to decision 12h.3 included.
+`docs/realtime.md` 7c. A major
 version: arguments that 4.5 accepted change meaning or are refused.
 
 - `CONTEXT_SET (context, level, core, budget, period)`: the budget and the
@@ -24,7 +25,7 @@ version: arguments that 4.5 accepted change meaning or are refused.
   `CONTEXT_BIND` no longer answers it. A second holder that sets the context
   pays from then on. A domain that ends leaves what it set, and others still
   hold, to the domain that gave it its share. This changes owner decision
-  12h.3, and is proposed with this version.
+  12h.3 (approved 2026-12-30).
 - `DOMAIN_CEILING`: when a domain ends before one it gave a share to, its
   own giver becomes that domain's, may change the share if it holds a
   capability to the domain with `CONTROL`, and has it back when that domain
@@ -41,7 +42,7 @@ version: arguments that 4.5 accepted change meaning or are refused.
   answer what would else be admitted, a lowering too.
 - **The share counts what the core counts:** budget over period, and for a
   reservation the kernel's longest hold (100 us unless set) with the budget,
-  so 10 us in 1 ms takes 11% of a core. Proposed with the change of 12h.3.
+  so 10 us in 1 ms takes 11% of a core.
 - **A new budget or period may take effect at once** (was: at the next
   period): a new period starts at the context's zero-lag time, which is now
   for one that is not ahead of its rate; until then its thread waits. The

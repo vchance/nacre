@@ -808,8 +808,7 @@ impl<H: Host> Locked<'_, '_, H> {
             None if was.unstarted && now < was.resume => (true, was.resume),
             None => (false, was.resume.min(now + was.period)),
         };
-        // The caller's share pays for what it sets (`docs/realtime.md` 7c,
-        // proposed).
+        // The caller's share pays for what it sets (`docs/realtime.md` 7c).
         if moved || repaid {
             let ran = if unstarted {
                 was.kept.filter(|kept| kept.until > now)

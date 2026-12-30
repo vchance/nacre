@@ -3,7 +3,7 @@
 Status: stages 1 to 5 (section 5) are built: fixed priorities, bounded
 paths, budgets and periods on scheduling contexts (7a, ABI 3.4), admission
 with a split share (7b, ABI 3.5), and the deadline class with the driver band
-(7c, ABI 5.0, which the owner has not yet approved). Stages 5 and 6 follow the
+(7c, ABI 5.0, approved by the owner 2026-12-30). Stages 5 and 6 follow the
 owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision 6;
 12b, decisions 4 and 5; 12h): **deadline-scheduled reservations with a
 utilisation test, plus a band of 16 fixed priorities for drivers**, in place
@@ -515,7 +515,7 @@ spent two ways, and both are refused with `NOT_ADMITTED` beyond what is
 left:
 
 - `CONTEXT_SET` takes what the context counts for from the share of the
-  caller's domain, until the context goes (7c, proposed; as built in stage 4
+  caller's domain, until the context goes (7c, since ABI 5.0; as built in stage 4
   it was `CONTEXT_BIND` that took Q/T from the bound thread's domain, for as
   long as the binding lasted).
 - `DOMAIN_CEILING (domain, level, share)` gives the child that much of the
@@ -557,8 +557,12 @@ core cannot keep is refused with `NOT_ADMITTED` and the first goes on.
 
 ## 7c. Stage 5: the deadline class and the band (as built)
 
-ABI 5.0 (**proposed, not yet approved by the owner**; `abi/CHANGELOG.md`),
+ABI 5.0 (**approved by the owner 2026-12-30**; `abi/CHANGELOG.md`),
 `feature::DEADLINE`.
+
+**No machine with more than 4 cores has run this stage.** The 8-core `scale`
+boots run on Ubicloud, which is switched off, and the owner allowed the merge
+without them (2026-12-30).
 
 **Two kinds of context, one call.** `CONTEXT_SET (context, level, core,
 budget, period)`. Every context that is set has a budget and a period;
@@ -568,7 +572,7 @@ without them it is refused (`INVALID`). Level 1 to 16
 `CONTEXT_SET` and by `DOMAIN_CEILING`. A domain the kernel starts has
 ceiling 16.
 
-**Who pays (proposed, not decided: it changes owner decision 12h.3, which
+**Who pays (decided 2026-12-30: it changes owner decision 12h.3, which
 charged the share at `CONTEXT_BIND`).** `CONTEXT_SET` takes from the
 share of the *caller's* domain what the context's core counts for it (Q/T
 for a band context, (Q + L)/T for a reservation, so that the share bounds

@@ -620,18 +620,27 @@ pub fn version() -> Version {
     }
 }
 
+/// The ABI this library asks of the kernel. `NACRE_TEST_OLD_ABI`, which only
+/// `scripts/test-matrix.py` sets, builds a program that asks for 4.5, as one
+/// left on a disk from before 5.0 does.
+const NEEDS: (u64, u64) = match option_env!("NACRE_TEST_OLD_ABI") {
+    Some(_) => (4, 5),
+    None => (abi::VERSION_MAJOR, abi::VERSION_MINOR),
+};
+
 /// Exits with a message unless the kernel's ABI is one this library speaks:
 /// the same major version, and a minor at least the one it was built for.
 /// `program!` calls this once, at start.
 pub fn check_version() {
     let kernel = version();
-    if kernel.major != abi::VERSION_MAJOR || kernel.minor < abi::VERSION_MINOR {
+    let (major, minor) = NEEDS;
+    if kernel.major != major || kernel.minor < minor {
         println!(
             "abi mismatch: kernel {}.{}, program needs {}.{}+",
             kernel.major,
             kernel.minor,
-            abi::VERSION_MAJOR,
-            abi::VERSION_MINOR
+            major,
+            minor
         );
         exit()
     }
