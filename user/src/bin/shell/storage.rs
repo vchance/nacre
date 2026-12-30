@@ -14,6 +14,8 @@ use user::files::{Error, Session};
 use user::mapping::Spot;
 use user::wait_until;
 
+use super::stick::{PIECE as COPY_PIECE, PROGRESS_NS};
+
 /// Bytes of a file, or of a folder's names, taken at a time: more than the
 /// longest name and what comes with it (257).
 const PIECE: usize = 1024;
@@ -58,6 +60,8 @@ pub fn read_whole(grant: u64, path: &str, most: usize) -> Result<Option<Vec<u8>>
         let file = match session.lookup(ROOT_HANDLE, 0, path) {
             Ok(file) => file,
             Err(Error::Status(status::NOT_FOUND | status::NOT_DIR)) => return Ok(None),
+            // It is there and does not read: as good as damaged.
+            Err(Error::Status(status::CORRUPT)) => return Ok(Some(Vec::new())),
             Err(error) => return Err(said(error)),
         };
         let mut held = vec![0; most + 1];
@@ -66,7 +70,7 @@ pub fn read_whole(grant: u64, path: &str, most: usize) -> Result<Option<Vec<u8>>
             match session.read(file, 0, got as u64, &mut held[got..]) {
                 Ok(0) => break,
                 Ok(more) => got += more,
-                Err(Error::Status(status::IS_DIR)) => return Ok(Some(Vec::new())),
+                Err(Error::Status(status::IS_DIR | status::CORRUPT)) => return Ok(Some(Vec::new())),
                 Err(error) => return Err(said(error)),
             }
         }
@@ -82,7 +86,11 @@ pub fn read_whole(grant: u64, path: &str, most: usize) -> Result<Option<Vec<u8>>
 pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
     let mut session = open(grant)?;
     let made = match session.create(ROOT_HANDLE, 0, parent, kind::DIR, 0, true) {
-        Ok(_) | Err(Error::Status(status::EXISTS)) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(Error::Status(status::EXISTS)) => match is_dir(&mut session, parent) {
+            Ok(false) => Err(Failure::Said(IN_THE_WAY)),
+            _ => Ok(()),
+        },
         Err(error) => Err(said_of_change(error)),
     };
     let _ = session.close();
@@ -95,6 +103,13 @@ pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(),
         }
     }
     incoming.finish()
+}
+
+const IN_THE_WAY: &str = "a file is called .nacre: rename it";
+
+fn is_dir(session: &mut Session, path: &str) -> Result<bool, Error> {
+    let found = session.lookup(ROOT_HANDLE, 0, path)?;
+    Ok(session.stat(found, 0)?.kind == kind::DIR)
 }
 
 /// Renames `name` of the folder `parent` of the top one to `aside`, over what
@@ -185,6 +200,11 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     // Every message names the volume (`docs/design-volumes.md` 7).
     let v = super::volumes::prefix(&mut session);
+    // Asking for that took a call: nothing is changed after a Ctrl-C.
+    if !matches!(command, FileCommand::List(_) | FileCommand::Show(_)) && stop() {
+        let _ = session.close();
+        return Err(Failure::Said("interrupted"));
+    }
     let done = match command {
         FileCommand::List(at) => list(&mut session, at.path, &mut stop, out),
         FileCommand::Show(at) => show(&mut session, at.path, &mut stop, out),
@@ -610,6 +630,10 @@ fn is_a_folder(session: &mut Session, dir: u64, name: &str) -> bool {
 /// With `is_folder`, a `/` ended the old path: the look at it and the request
 /// are one transaction.
 fn rename(session: &mut Session, v: &str, from: &str, is_folder: bool, to: Destination<'_>, out: &mut impl Write) -> Result<(), Failure> {
+    // The parser lets the shell's folder's name through, for a file of it.
+    if from == SHELLS && is_dir(session, from).map_err(said)? {
+        return Err(Failure::Said(SHELLS_NAME));
+    }
     let (parent, name) = split(from);
     let (to_parent, to_name) = to.place(from);
     if to_name.starts_with(PREFIX) {
@@ -700,9 +724,16 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
         if folder == parent && own.strip_prefix(PREFIX) == Some(name) {
             return Err(RESERVED);
         }
+        // Asking what the pool is and looking the file up took calls: nothing
+        // is made after a Ctrl-C.
+        if wait_until(interrupt, 0, 0).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
         let mut incoming = Incoming::start_in(folder, name, grant)?;
-        let mut piece = vec![0; PIECE];
+        // Not on the stack, which is small.
+        let mut piece = vec![0; COPY_PIECE];
         let mut offset = 0;
+        let mut said_at = user::clock();
         while offset < stat.size {
             let failed = if wait_until(interrupt, 0, 0).is_ok() {
                 Failure::Said("interrupted")
@@ -712,6 +743,13 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
                     Ok(got) => match incoming.write(&piece[..got]) {
                         Ok(()) => {
                             offset += got as u64;
+                            if offset < stat.size && user::clock().saturating_sub(said_at) >= PROGRESS_NS {
+                                said_at = user::clock();
+                                if let Err(error) = writeln!(out, "  {} of {} KiB", offset >> 10, stat.size >> 10) {
+                                    incoming.abandon();
+                                    return Err(error.into());
+                                }
+                            }
                             continue;
                         }
                         Err(failure) => failure,

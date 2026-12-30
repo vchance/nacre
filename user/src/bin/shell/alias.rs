@@ -8,7 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use console::alias::{Alias, FILE_MOST, MOST, Refused, may_add, read, write};
+use console::alias::{Alias, FILE_MOST, MOST, Refused, State, may_add, state, unchangeable, write};
 use console::shell::{AliasCommand, ERROR, Failure, PLAIN, SHELLS};
 use console::volume::{Identity, Named, name};
 
@@ -20,15 +20,8 @@ const FILE: &str = "aliases";
 /// Where `unalias all` puts one that cannot be read.
 const DAMAGED: &str = "aliases.damaged";
 const UNREADABLE: &str = "the aliases cannot be read; none is in use";
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// The file has not been read: the file service could not be asked.
-    #[default]
-    Unread,
-    Read,
-    Damaged,
-}
+/// `off` came before the file was ever read.
+const NOT_READ: &str = "files are off, and the aliases were not read";
 
 /// What the shell remembers of names, for this boot.
 #[derive(Default)]
@@ -78,13 +71,10 @@ impl Held {
             return Ok(());
         };
         let mut list = Vec::new();
-        self.state = match file.map(|file| read(&file, |alias| list.push(alias))) {
-            None | Some(Ok(())) => State::Read,
-            Some(Err(_)) => {
-                writeln!(out, "{ERROR}{UNREADABLE}{PLAIN}")?;
-                State::Damaged
-            }
-        };
+        self.state = state(file.as_deref(), |alias| list.push(alias));
+        if self.state == State::Damaged {
+            writeln!(out, "{ERROR}{UNREADABLE}{PLAIN}")?;
+        }
         self.list = list;
         self.mark_pool(grant);
         Ok(())
@@ -98,8 +88,8 @@ impl Held {
     }
 
     /// Writes the file. A list that cannot be written lasts until the next
-    /// start, which is said.
-    fn save(&mut self, sources: Sources, out: &mut impl Write) -> Result<(), Failure> {
+    /// start, and `unsaved` says what that means.
+    fn save(&mut self, sources: Sources, unsaved: core::fmt::Arguments<'_>, out: &mut impl Write) -> Result<(), Failure> {
         let why = match sources.files {
             None => "there is no file system",
             Some(_) if sources.off => "files are off",
@@ -114,7 +104,7 @@ impl Held {
                 }
             }
         };
-        writeln!(out, "not saved ({why}): it lasts until the next start")?;
+        writeln!(out, "not saved ({why}): {unsaved}")?;
         Ok(())
     }
 }
@@ -135,15 +125,20 @@ pub fn run(
 ) -> Result<(), Failure> {
     held.load(sources, out)?;
     let can_save = sources.files.is_some() && !sources.off;
-    // A list made beside a file that was not read would take its place.
-    if held.state == State::Unread && can_save && !matches!(command, AliasCommand::List) {
-        return Err(Failure::Said("the aliases could not be read; try again"));
+    // Without a file system there is no file to replace.
+    if sources.files.is_some()
+        && !matches!(command, AliasCommand::List)
+        && let Some(why) = unchangeable(held.state, matches!(command, AliasCommand::DropAll), sources.off)
+    {
+        return Err(Failure::Said(why));
     }
-    let damaged = Failure::Said("the aliases cannot be read; `unalias all` puts them aside");
     match command {
         AliasCommand::List => {
             if held.state == State::Damaged {
                 return Err(Failure::Said(UNREADABLE));
+            }
+            if held.state == State::Unread && sources.files.is_some() {
+                return Err(Failure::Said(if sources.off { NOT_READ } else { "the aliases could not be read" }));
             }
             for alias in &held.list {
                 writeln!(out, "{:<19} {}", alias.name(), made_name(alias))?;
@@ -153,9 +148,6 @@ pub fn run(
             }
         }
         AliasCommand::Make(alias, volume) => {
-            if held.state == State::Damaged {
-                return Err(damaged);
-            }
             let volume = volume.strip_suffix(':').unwrap_or(volume);
             let named = volumes::there(sources, held, volume, interrupt, out)?;
             let called = name(&[named], 0).map(|name| name.to_string()).unwrap_or_default();
@@ -179,25 +171,25 @@ pub fn run(
             let Some(made) = Alias::new(alias, named.identity, named.label) else {
                 return Err(Failure::Said("not an alias"));
             };
+            volumes::stopped(interrupt)?;
             held.list.push(made);
             writeln!(out, "{alias} is {called}")?;
-            held.save(sources, out)?;
+            held.save(sources, format_args!("it lasts until the next start"), out)?;
         }
         AliasCommand::Drop(alias) => {
-            if held.state == State::Damaged {
-                return Err(damaged);
-            }
             let Some(at) = held.list.iter().position(|held| held.name() == alias) else {
                 return Err(Failure::Said("there is no such alias"));
             };
+            volumes::stopped(interrupt)?;
             held.list.remove(at);
             writeln!(out, "{alias} dropped")?;
-            held.save(sources, out)?;
+            held.save(sources, format_args!("{alias} comes back at the next start"), out)?;
         }
         AliasCommand::DropAll => {
+            volumes::stopped(interrupt)?;
             if held.state == State::Damaged {
-                let Some(grant) = sources.files.filter(|_| !sources.off) else {
-                    return Err(Failure::Said("files are off"));
+                let Some(grant) = sources.files else {
+                    return Err(Failure::Said("there is no file system"));
                 };
                 storage::put_aside(grant, SHELLS, FILE, DAMAGED)?;
                 writeln!(out, "the aliases that could not be read are in {SHELLS}/{DAMAGED}")?;
@@ -205,7 +197,7 @@ pub fn run(
             }
             held.list.clear();
             writeln!(out, "there are no aliases")?;
-            held.save(sources, out)?;
+            held.save(sources, format_args!("they come back at the next start"), out)?;
         }
     }
     Ok(())

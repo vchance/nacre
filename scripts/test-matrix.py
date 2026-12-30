@@ -11907,7 +11907,10 @@ def run_full_volumes_paths(machine, name, log, timeout):
     image = os.path.join(OUT, f"stick-{name}.img")
     with open(image, "wb") as f:
         f.write(data)
-    machine = dict(machine, command=machine["command"] + ["-blockdev", f"driver=file,node-name=one,filename={image}"])
+    # Behind a throttle group with no limit, until a slow stick is wanted.
+    machine = dict(machine, command=machine["command"] + [
+        "-object", "throttle-group,id=stickslow", "-blockdev", f"driver=file,node-name=file-one,filename={image}",
+        "-blockdev", "driver=throttle,node-name=one,throttle-group=stickslow,file=file-one"])
     problems, said = [], ""
     read_only = f"{called} is read-only: Nacre does not write FAT"
 
@@ -11965,10 +11968,29 @@ def run_full_volumes_paths(machine, name, log, timeout):
         b.answered(f"rename b {called}:b", "rename is within one volume")
         b.answered("stick", "type volumes, then files NAME:")
         b.answered("copy no.such x", f"{pool}: no such file or folder")
+        # Ctrl-C while a stick is waited for: it is said, and what was to be
+        # changed is not, though the stick is then heard from.
+        b.answered("write held kept", f"wrote 5 bytes to {pool}:held")
+
+        def iops(limit):
+            b.monitor.command(f'qom-set -j /objects/stickslow limits {{"iops-total":{limit}}}')
+
+        iops(1)
+        mark = len(b.output())
+        b.serial(f"remove {pool}:held\r")
+        b.wait(lambda: "waiting for the stick" in b.output()[mark:], "word of the wait for the stick")
+        b.serial("\x03")
+        b.wait(lambda: "interrupted" in b.output()[mark:], "the end of the command")
+        iops(0)
+        b.idle()
+        b.answered("show held", "kept")
         unplug("s1")
         for line in (f"files {called}:", f"copy {called}:B.TXT gone", f"remove {called}:b"):
             b.answered(line, f"there is no volume {called}")
         b.answered("show b", "from the stick")
+        # After `off` the pool's name still means the pool.
+        b.answered("off", OFF_SAFE)
+        b.answered(f"files {pool}:", f"{pool}: files are off until the next start")
 
     try:
         with open(disk, "wb") as f:

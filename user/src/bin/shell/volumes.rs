@@ -4,11 +4,11 @@
 //! says is hostile: its label is printed with `print_bytes`.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 use alloc::string::{String, ToString};
 use console::shell::{ERROR, Failure, PLAIN, Port, print_bytes};
-use console::volume::{Found, Identity, Named, chosen, clean, find, name};
+use console::volume::{Found, Identity, LABEL_MOST, Named, chosen, clean, find, name};
 use user::files::Session;
 use user::files::proto::flag;
 use user::link::shell::{ON_NVME, READ_ONLY, SAYS_FILES};
@@ -17,6 +17,7 @@ use user::wait_until;
 
 use super::alias::{Held, made_name};
 use super::storage;
+use super::waiting::{self, What};
 
 /// What the shell has to ask.
 #[derive(Clone, Copy)]
@@ -44,10 +45,45 @@ struct Pool {
 }
 
 fn pool(grant: u64) -> Result<Pool, Failure> {
-    let mut session = storage::open(grant)?;
-    let asked = ask(&mut session);
-    let _ = session.close();
-    asked
+    waiting::for_answer(What::Files, || {
+        let mut session = storage::open(grant)?;
+        let asked = ask(&mut session);
+        let _ = session.close();
+        asked
+    })
+}
+
+/// What the pool was the last time it said, kept for the boot: identity (2
+/// words and the number), label (2 words) and its length, 0 for never. While
+/// the pool cannot be asked its name still means it, and no stick.
+static SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn remember(named: &Named) {
+    let Identity::Pool { pool, number } = named.identity else {
+        return;
+    };
+    let mut bytes = [0; 16 + LABEL_MOST];
+    let label = named.label.text().as_bytes();
+    bytes[..16].copy_from_slice(&pool);
+    bytes[16..16 + label.len()].copy_from_slice(label);
+    let words = bytes.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default()));
+    // The identity in the first two, the label in the next two.
+    for (slot, word) in SEEN.iter().zip(words) {
+        slot.store(word, SeqCst);
+    }
+    SEEN[4].store(u64::from(number), SeqCst);
+    SEEN[5].store(label.len() as u64, SeqCst);
+}
+
+fn remembered() -> Option<Named> {
+    let length = usize::try_from(SEEN[5].load(SeqCst)).ok().filter(|&length| (1..=LABEL_MOST).contains(&length))?;
+    let mut bytes = [0; 16 + LABEL_MOST];
+    for (word, slot) in bytes.chunks_exact_mut(8).zip(&SEEN) {
+        word.copy_from_slice(&slot.load(SeqCst).to_le_bytes());
+    }
+    let (id, label) = bytes.split_first_chunk::<16>()?;
+    let identity = Identity::Pool { pool: *id, number: u32::try_from(SEEN[4].load(SeqCst)).ok()? };
+    Some(Named { identity, label: clean(&label[..length]) })
 }
 
 fn ask(session: &mut Session) -> Result<Pool, Failure> {
@@ -62,7 +98,9 @@ fn ask(session: &mut Session) -> Result<Pool, Failure> {
     let mut label = [0; LABEL_BYTES];
     let chosen = chosen(own, b"");
     label[..chosen.len()].copy_from_slice(chosen);
-    Ok(Pool { named: Named { identity, label: clean(chosen) }, label, length: chosen.len(), flags })
+    let named = Named { identity, label: clean(chosen) };
+    remember(&named);
+    Ok(Pool { named, label, length: chosen.len(), flags })
 }
 
 /// The pool's alias, which its messages use; all zeros where it has none. Not
@@ -119,35 +157,58 @@ fn named_stick(session: &user::stick::Session) -> Named {
 /// so that a name two of them have is never taken for one.
 struct There {
     known: alloc::vec::Vec<Named>,
+    /// The pool is `known[0]`: what it said now, or the last time.
     pool: bool,
+    /// Why the pool, which there is, cannot be asked.
+    away: Option<&'static str>,
     stick: Option<user::stick::Session>,
+    /// Why something in a port cannot be read, and in which.
+    unread: Option<(&'static str, u32)>,
 }
 
 fn ask_all(sources: Sources, interrupt: u64) -> Result<There, Failure> {
     let mut known = alloc::vec::Vec::new();
-    let pool_there = match sources.files {
-        Some(grant) if !sources.off => match pool(grant) {
-            Ok(pool) => {
-                known.push(pool.named);
-                true
+    let mut away = None;
+    if let Some(grant) = sources.files {
+        let asked = if sources.off { Err(OFF) } else { pool(grant).map_err(why_not) };
+        stopped(interrupt)?;
+        match asked {
+            Ok(pool) => known.push(pool.named),
+            Err(why) => {
+                away = Some(why);
+                known.extend(remembered());
             }
-            Err(_) => false,
-        },
-        _ => false,
-    };
-    if wait_until(interrupt, 0, 0).is_ok() {
-        return Err(Failure::Said("interrupted"));
+        }
     }
-    let stick = sources.stick.and_then(|endpoint| user::stick::look(endpoint).ok());
+    let pool = !known.is_empty();
+    let mut unread = None;
+    let stick = match sources.stick.map(look) {
+        Some(Ok(session)) => Some(session),
+        Some(Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _))) | None => None,
+        Some(Err((error, port))) => {
+            unread = Some((why_unread(error), port));
+            None
+        }
+    };
+    stopped(interrupt)?;
     if let Some(session) = &stick {
         known.push(named_stick(session));
     }
-    Ok(There { known, pool: pool_there, stick })
+    Ok(There { known, pool, away, stick, unread })
 }
 
-/// Which of `known` `typed` means, by alias or by made name; it says what is
-/// wrong itself. `path` is what came after the name.
-fn which(sources: Sources, held: &Held, known: &[Named], typed: &str, path: &str, out: &mut impl Write) -> Result<usize, Failure> {
+/// What could not be reached because something in a port cannot be read.
+fn say_unread(out: &mut impl Write, typed: &str, why: &str, port: u32) -> core::fmt::Result {
+    match port {
+        0 => writeln!(out, "there is no volume {typed} that can be read; the USB stick: {why}{PLAIN}"),
+        port => writeln!(out, "there is no volume {typed} that can be read; USB port {}: {why}{PLAIN}", Port(port)),
+    }
+}
+
+/// Which of the volumes `typed` means, by alias or by made name, **and may be
+/// used**; it says what is wrong itself. `path` is what came after the name.
+fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, out: &mut impl Write) -> Result<usize, Failure> {
+    let known = &there.known[..];
     let called = |at| name(known, at).map(|name| name.to_string()).unwrap_or_default();
     let wide = |at: usize| {
         let mut name = name(known, at);
@@ -157,45 +218,90 @@ fn which(sources: Sources, held: &Held, known: &[Named], typed: &str, path: &str
         name.map(|name| name.to_string()).unwrap_or_default()
     };
     out.write_str(ERROR)?;
-    // An alias holds no `-` and a made name always does.
-    if let Some(alias) = held.called(typed) {
+    let at = if let Some(alias) = held.called(typed) {
+        // An alias holds no `-` and a made name always does.
         let mut hits = known.iter().enumerate().filter(|(_, volume)| volume.identity == alias.identity);
         match (hits.next(), hits.next()) {
-            (Some((at, _)), None) => {
-                out.write_str(PLAIN)?;
-                return Ok(at);
+            (Some((at, _)), None) => Some(at),
+            (Some(_), Some(_)) => {
+                writeln!(out, "there are two of {}{PLAIN}", made_name(alias))?;
+                None
             }
-            (Some(_), Some(_)) => writeln!(out, "there are two of {}{PLAIN}", made_name(alias))?,
-            (None, _) => writeln!(out, "{} is not here; it is {}{PLAIN}", alias.name(), made_name(alias))?,
+            (None, _) => {
+                match (there.unread, there.away) {
+                    (Some((why, port)), _) if matches!(alias.identity, Identity::Fat { .. }) => say_unread(out, typed, why, port)?,
+                    (_, Some(why)) if matches!(alias.identity, Identity::Pool { .. }) => writeln!(out, "{typed}: {why}{PLAIN}")?,
+                    _ => writeln!(out, "{} is not here; it is {}{PLAIN}", alias.name(), made_name(alias))?,
+                }
+                None
+            }
         }
+    } else {
+        match find(known, typed) {
+            Found::One(at) => Some(at),
+            // A stick that cannot be read may be what was meant: its reason,
+            // not that there is no such volume.
+            Found::Unknown if there.unread.is_some() => {
+                let (why, port) = there.unread.unwrap_or_default();
+                say_unread(out, typed, why, port)?;
+                None
+            }
+            Found::Meant(at) => {
+                writeln!(out, "{typed}: did you mean {}:?{PLAIN}", called(at))?;
+                None
+            }
+            Found::Clash(one, other) => {
+                writeln!(out, "two volumes are {typed}: type {}: or {}:{PLAIN}", wide(one), wide(other))?;
+                None
+            }
+            Found::Two(at) => {
+                let mut name = name(known, at);
+                if let Some(name) = &mut name {
+                    name.mark = 0;
+                }
+                writeln!(out, "there are two of {}{PLAIN}", name.map(|name| name.to_string()).unwrap_or_default())?;
+                None
+            }
+            Found::Unknown if sources.off => {
+                writeln!(out, "there is no volume {typed} to use: {OFF}{PLAIN}")?;
+                None
+            }
+            Found::Unknown => {
+                match there.away.filter(|_| !there.pool) {
+                    Some(why) => writeln!(out, "{typed}: {why}{PLAIN}")?,
+                    None => writeln!(out, "there is no volume {typed} (a file of that name is /{typed}:{path}){PLAIN}")?,
+                }
+                None
+            }
+        }
+    };
+    let Some(at) = at else {
         return Err(Failure::Reported);
+    };
+    match there.away {
+        Some(why) if at == 0 && there.pool => {
+            writeln!(out, "{typed}: {why}{PLAIN}")?;
+            return Err(Failure::Reported);
+        }
+        // A pool that has never said what it is called may be called this
+        // too. After `off` nothing of it can be reached by any name, so the
+        // stick is used, and that is said; else nothing is.
+        Some(why) if !there.pool && sources.off => {
+            writeln!(out, "{PLAIN}{typed}: the stick; the pool was not asked what it is called ({why})")?
+        }
+        Some(why) if !there.pool => {
+            writeln!(out, "{typed}: not used: the pool may have that name, and {why}{PLAIN}")?;
+            return Err(Failure::Reported);
+        }
+        _ => out.write_str(PLAIN)?,
     }
-    match find(known, typed) {
-        Found::One(at) => {
-            out.write_str(PLAIN)?;
-            return Ok(at);
-        }
-        Found::Meant(at) => writeln!(out, "{typed}: did you mean {}:?{PLAIN}", called(at))?,
-        Found::Clash(one, other) => {
-            writeln!(out, "two volumes are {typed}: type {}: or {}:{PLAIN}", wide(one), wide(other))?
-        }
-        Found::Two(at) => {
-            let mut name = name(known, at);
-            if let Some(name) = &mut name {
-                name.mark = 0;
-            }
-            writeln!(out, "there are two of {}{PLAIN}", name.map(|name| name.to_string()).unwrap_or_default())?
-        }
-        Found::Unknown if sources.off => writeln!(out, "there is no volume {typed} to use: files are off until the next start{PLAIN}")?,
-        Found::Unknown => writeln!(out, "there is no volume {typed} (a file of that name is /{typed}:{path}){PLAIN}")?,
-    }
-    Err(Failure::Reported)
+    Ok(at)
 }
 
 /// The volume called `typed`, which must be there, to be given an alias.
 pub fn there(sources: Sources, held: &Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Named, Failure> {
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there.known, typed, "", out)?;
+    let at = which(sources, held, &there, typed, "", out)?;
     Ok(there.known[at])
 }
 
@@ -211,7 +317,7 @@ pub struct Chosen {
 pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Option<Chosen>, Failure> {
     held.load(sources, out)?;
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there.known, typed, "", out)?;
+    let at = which(sources, held, &there, typed, "", out)?;
     if at == 0 && there.pool {
         return Ok(None);
     }
@@ -230,7 +336,15 @@ pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, ou
 /// A session on the default volume, if it is still there as it was chosen.
 /// **A stick put in since is not it**, the same one again included.
 pub fn still(sources: Sources, chosen: &Chosen, out: &mut impl Write) -> Result<user::stick::Session, Failure> {
-    let session = sources.stick.and_then(|endpoint| user::stick::look(endpoint).ok());
+    let session = match sources.stick.map(look) {
+        Some(Ok(session)) => Some(session),
+        Some(Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _))) | None => None,
+        // It may be there and not read: its own reason.
+        Some(Err((error, _))) => {
+            writeln!(out, "{ERROR}{}: {}{PLAIN}", chosen.called, why_unread(error))?;
+            return Err(Failure::Reported);
+        }
+    };
     match session {
         Some(session) if session.number() == chosen.attachment && named_stick(&session).identity == chosen.identity => Ok(session),
         _ => {
@@ -243,8 +357,9 @@ pub fn still(sources: Sources, chosen: &Chosen, out: &mut impl Write) -> Result<
 /// The volume a path names, to do something there.
 pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interrupt: u64, out: &mut impl Write) -> Result<Place, Failure> {
     held.load(sources, out)?;
+    stopped(interrupt)?;
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there.known, typed, path, out)?;
+    let at = which(sources, held, &there, typed, path, out)?;
     let volume = there.known[at];
     let called = match held.of(volume.identity) {
         Some(alias) => {
@@ -267,6 +382,34 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
         writeln!(out, "{called} was taken out and put in again")?;
     }
     Ok(Place::Stick { called, session })
+}
+
+const OFF: &str = "files are off until the next start";
+
+/// Why the pool did not say what it is.
+fn why_not(failure: Failure) -> &'static str {
+    match failure {
+        Failure::Said(why) => why,
+        _ => "the file system does not answer",
+    }
+}
+
+fn why_unread(error: Error) -> &'static str {
+    match error {
+        Error::Status(status) => unread(status),
+        error => error.say(),
+    }
+}
+
+pub fn stopped(interrupt: u64) -> Result<(), Failure> {
+    match wait_until(interrupt, 0, 0) {
+        Ok(_) => Err(Failure::Said("interrupted")),
+        Err(_) => Ok(()),
+    }
+}
+
+fn look(endpoint: u64) -> Result<user::stick::Session, (Error, u32)> {
+    waiting::for_answer(What::Stick, || user::stick::look(endpoint))
 }
 
 /// The line under a volume's that shows its label where its name does not.
@@ -325,7 +468,8 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
     if let Some(grant) = sources.files {
         any = true;
         if sources.off {
-            writeln!(out, "Nacre pool: files are off until the next start")?;
+            writeln!(out, "Nacre pool: {OFF}")?;
+            known.extend(remembered());
         } else {
             match pool(grant) {
                 Ok(pool) => {
@@ -349,7 +493,10 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                     say_label(out, &pool.label[..pool.length], &pool.named)?;
                     say_alias(out, held, &pool.named)?;
                 }
-                Err(Failure::Said(why)) => writeln!(out, "Nacre pool: {why}")?,
+                Err(Failure::Said(why)) => {
+                    writeln!(out, "Nacre pool: {why}")?;
+                    known.extend(remembered());
+                }
                 Err(failure) => return Err(failure),
             }
         }
@@ -360,10 +507,10 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
         }
         return Ok(());
     };
-    if wait_until(interrupt, 0, 0).is_ok() {
-        return Err(Failure::Said("interrupted"));
-    }
-    match user::stick::look(endpoint) {
+    stopped(interrupt)?;
+    let asked = look(endpoint);
+    stopped(interrupt)?;
+    match asked {
         Ok(session) => {
             let (facts, port) = (session.facts(), session.port());
             let label = chosen(&facts.label, facts.partition.as_bytes());
@@ -384,7 +531,7 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
             // The pool's line was printed before this volume was known.
             if at > 0
                 && let Some(pool) = name(&known, 0)
-                && pool.wide
+                && (pool.wide || pool.mark != 0)
             {
                 writeln!(out, "    the pool's name is now {pool}")?;
             }
@@ -393,10 +540,7 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
         // Nothing in a port, or no USB: nothing to list.
         Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _)) => {}
         Err((error, port)) => {
-            let why = match error {
-                Error::Status(status) => unread(status),
-                error => error.say(),
-            };
+            let why = why_unread(error);
             match port {
                 0 => writeln!(out, "USB stick: {why}")?,
                 port => writeln!(out, "USB port {}: {why}", Port(port))?,

@@ -43,6 +43,8 @@ mod stick;
 mod alias;
 #[path = "shell/volumes.rs"]
 mod volumes;
+#[path = "shell/waiting.rs"]
+mod waiting;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -227,6 +229,8 @@ struct Jobs {
     boot: Boot,
     /// Signalled by the console when the attention key is pressed.
     interrupt: u64,
+    /// A command of the shell\'s own is being watched for it.
+    watched: bool,
     jobs: [Option<Job>; RUNNING],
     /// How many of `jobs` are used.
     running_most: usize,
@@ -341,8 +345,13 @@ impl Jobs {
     /// Does `work`, a command of the shell's own, with Ctrl-C signalling
     /// `interrupt` as the attention key always does: the shell watches the
     /// terminal as a program it runs would. What was pressed before is not for
-    /// it.
+    /// it. **One command, one watch**: within a command already watched
+    /// nothing is forgotten, so a Ctrl-C typed in one step is met by the next.
     fn attended<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        if self.watched {
+            return work(self);
+        }
+        self.watched = true;
         let watching = derive(CONSOLE, SEND | GRANT, LENT);
         let _ = self.console.reset();
         let _ = wait_until(self.interrupt, 0, 0);
@@ -353,10 +362,20 @@ impl Jobs {
             let _ = delete(endpoint);
         }
         let done = work(self);
+        self.watched = false;
         // The watch goes, and so does a key pressed as the command ended.
         let _ = self.console.reset();
         let _ = wait_until(self.interrupt, 0, 0);
         done
+    }
+
+    /// Refuses what is about to be done if Ctrl-C was typed in the command
+    /// so far: nothing is changed or started after it.
+    fn unstopped(&self) -> Result<(), Refusal> {
+        match wait_until(self.interrupt, 0, 0) {
+            Ok(_) => Err(Refusal::Said("interrupted")),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Whether a command on files may be begun.
@@ -736,6 +755,114 @@ impl Jobs {
     }
 }
 
+/// The commands that may change something, each under one watch.
+impl Jobs {
+    fn file_watched(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
+        let (at, to) = match command {
+            FileCommand::Rename(from, _, to) => (from, to.volume),
+            FileCommand::List(at)
+            | FileCommand::Show(at)
+            | FileCommand::Write(at, _)
+            | FileCommand::Remove(at, _)
+            | FileCommand::Folder(at) => (at, None),
+        };
+        let changes = !matches!(command, FileCommand::List(_) | FileCommand::Show(_));
+        // The second name first: the session that is kept is then `at`'s.
+        let to_stick = match to {
+            Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
+            None => false,
+        };
+        let place = match at.volume {
+            Some(name) => self.place(name, at.path)?,
+            None if changes => self.usual()?,
+            None => self.unnamed()?,
+        };
+        if let FileCommand::Rename(_, _, to) = command
+            && to.volume.is_none()
+        {
+            self.usual()?;
+        }
+        let interrupt = self.interrupt;
+        match place {
+            Place::Pool => {
+                if to_stick {
+                    return Err(Refusal::Said(ACROSS));
+                }
+                self.files_there()?;
+                self.read_names()?;
+                self.unstopped()?;
+                storage::run(command, FILES, interrupt, self)
+            }
+            Place::Stick { called, session } => {
+                let done = match command {
+                    FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
+                    FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
+                    FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
+                    _ => Err(self.stick_read_only(&called)),
+                };
+                done.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))
+            }
+        }
+    }
+
+    fn copy_watched(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        match to.volume {
+            Some(name) => {
+                if let Place::Stick { called, .. } = self.place(name, to.path)? {
+                    return Err(self.stick_read_only(&called));
+                }
+            }
+            // What changes files needs a name while the default is another.
+            None => {
+                self.usual()?;
+            }
+        }
+        let place = match from.volume {
+            Some(name) => self.place(name, from.path)?,
+            None => self.unnamed()?,
+        };
+        self.files_there()?;
+        self.read_names()?;
+        self.unstopped()?;
+        let interrupt = self.interrupt;
+        match place {
+            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, interrupt, shell)),
+            Place::Stick { called, session } => {
+                self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
+            }
+        }
+    }
+
+    fn net_watched(&mut self, command: NetCommand<'_>) -> Result<(), Refusal> {
+        if !self.network {
+            return Err(Refusal::Said("there is no network"));
+        }
+        if let NetCommand::Fetch(_, to) = command {
+            if to.volume.is_none() {
+                self.usual()?;
+            }
+            if let Some(name) = to.volume
+                && let Place::Stick { called, .. } = self.place(name, to.path)?
+            {
+                return Err(self.stick_read_only(&called));
+            }
+            if self.off.files_off() {
+                return Err(Refusal::Said(FILES_OFF));
+            }
+            if self.files {
+                self.read_names()?;
+            }
+            self.unstopped()?;
+        }
+        let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
+        // `fetch https://` needs the image, the generator and the clock; not every kernel has them.
+        let image = self.boot.image("tls");
+        let index = self.boot.entries().position(|(n, _)| n == "tls").unwrap_or(0);
+        let tls = (self.argument & WITH_TLS != 0 && !image.is_empty()).then_some(network::Tls { image, faults: self.faults, badge: index as u64 });
+        self.attended(|shell| network::run(command, NETWORK, files, interrupt, tls, shell))
+    }
+}
+
 impl System for Jobs {
     fn has_log(&self) -> bool {
         self.boot.has_log()
@@ -837,9 +964,51 @@ impl System for Jobs {
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         let mut files = alloc::vec::Vec::new();
-        let read = self.hand_over(&launch, &mut files);
+        let is_file = embedded.is_none();
+        // Said where the program is not from the usual volume.
+        let mut elsewhere = None;
+        let reading = |shell: &mut Self| {
+            shell.hand_over(&launch, &mut files)?;
+            let file = match is_file {
+                true => {
+                    // Where the file is: its volume and its path there.
+                    let at = At::typed(launch.program);
+                    let from = match at.volume {
+                        Some(name) => shell.place(name, at.path)?,
+                        None => shell.unnamed()?,
+                    };
+                    let interrupt = shell.interrupt;
+                    let file = match from {
+                        Place::Stick { called, session } => {
+                            let file = stick::read_program(session, at.path, interrupt, IMAGE, shell);
+                            let file = file.map_err(|failure| stick::said_on(shell, &alloc::format!("{called}:"), failure))?;
+                            elsewhere = Some((called, at.path));
+                            file
+                        }
+                        Place::Pool => {
+                            shell.files_there()?;
+                            storage::read_program(at.path, FILES, interrupt, IMAGE)?
+                        }
+                    };
+                    if let Err(refusal) = shell.unstopped() {
+                        let _ = delete(file.memory);
+                        return Err(refusal);
+                    }
+                    Some(file)
+                }
+                false => None,
+            };
+            shell.unstopped()?;
+            Ok::<_, Refusal>(file)
+        };
+        // A program that is in the kernel, with no file to read, needs no
+        // watch.
+        let read = match is_file || launch.reads[0].is_some() {
+            true => self.attended(reading),
+            false => Ok(None),
+        };
         let held = files.iter().map(|(name, memory)| (name.as_str(), *memory)).collect::<alloc::vec::Vec<_>>();
-        let started = read.and_then(|()| {
+        let started = read.and_then(|file| {
             // Said before the program can write: what it opens a volume's
             // file as.
             for (path, (opened, _)) in launch.reads.iter().copied().flatten().zip(&held) {
@@ -851,32 +1020,14 @@ impl System for Jobs {
                 let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held };
                 return self.take_on(&start).map_err(run_said);
             }
-            // Where the file is: its volume and its path there.
-            let at = At::typed(launch.program);
-            let from = match at.volume {
-                Some(name) => self.place(name, at.path)?,
-                None => self.unnamed()?,
-            };
-            let interrupt = self.interrupt;
-            // Said where it is not the usual volume.
-            let mut elsewhere = None;
-            let file = match from {
-                Place::Stick { called, session } => {
-                    let file = self.attended(|shell| stick::read_program(session, at.path, interrupt, IMAGE, shell));
-                    let file = file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
-                    elsewhere = Some(called);
-                    file
-                }
-                Place::Pool => {
-                    self.files_there()?;
-                    self.attended(|_| storage::read_program(at.path, FILES, interrupt, IMAGE))?
-                }
+            let Some(file) = file else {
+                return Err(Refusal::Said("no such program"));
             };
             // SAFETY: `read_program` left `bytes` bytes mapped there, which
             // nothing writes until the capability is deleted below.
             let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
-            let said = elsewhere.map(|called| {
-                let name = at.path.rsplit('/').next().unwrap_or("?");
+            let said = elsewhere.map(|(called, path): (alloc::string::String, &str)| {
+                let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
             let started = self.launch_file(&launch, image, &held, &arguments, pages, place, said.as_deref());
@@ -948,50 +1099,7 @@ impl System for Jobs {
     }
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
-        let (at, to) = match command {
-            FileCommand::Rename(from, _, to) => (from, to.volume),
-            FileCommand::List(at)
-            | FileCommand::Show(at)
-            | FileCommand::Write(at, _)
-            | FileCommand::Remove(at, _)
-            | FileCommand::Folder(at) => (at, None),
-        };
-        let changes = !matches!(command, FileCommand::List(_) | FileCommand::Show(_));
-        // The second name first: the session that is kept is then `at`'s.
-        let to_stick = match to {
-            Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
-            None => false,
-        };
-        let place = match at.volume {
-            Some(name) => self.place(name, at.path)?,
-            None if changes => self.usual()?,
-            None => self.unnamed()?,
-        };
-        if let FileCommand::Rename(_, _, to) = command
-            && to.volume.is_none()
-        {
-            self.usual()?;
-        }
-        let interrupt = self.interrupt;
-        match place {
-            Place::Pool => {
-                if to_stick {
-                    return Err(Refusal::Said(ACROSS));
-                }
-                self.files_there()?;
-                self.read_names()?;
-                self.attended(|shell| storage::run(command, FILES, interrupt, shell))
-            }
-            Place::Stick { called, session } => {
-                let done = match command {
-                    FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
-                    FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
-                    FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
-                    _ => Err(self.stick_read_only(&called)),
-                };
-                done.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))
-            }
-        }
+        self.attended(|shell| shell.file_watched(command))
     }
 
     fn has_stick(&self) -> bool {
@@ -999,30 +1107,7 @@ impl System for Jobs {
     }
 
     fn copy(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
-        match to.volume {
-            Some(name) => {
-                if let Place::Stick { called, .. } = self.place(name, to.path)? {
-                    return Err(self.stick_read_only(&called));
-                }
-            }
-            // What changes files needs a name while the default is another.
-            None => {
-                self.usual()?;
-            }
-        }
-        let place = match from.volume {
-            Some(name) => self.place(name, from.path)?,
-            None => self.unnamed()?,
-        };
-        self.files_there()?;
-        self.read_names()?;
-        let interrupt = self.interrupt;
-        match place {
-            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, interrupt, shell)),
-            Place::Stick { called, session } => {
-                self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
-            }
-        }
+        self.attended(|shell| shell.copy_watched(from, to))
     }
 
     fn choose(&mut self, volume: Option<&str>) -> Result<(), Refusal> {
@@ -1075,31 +1160,7 @@ impl System for Jobs {
     }
 
     fn net(&mut self, command: NetCommand<'_>) -> Result<(), Refusal> {
-        if !self.network {
-            return Err(Refusal::Said("there is no network"));
-        }
-        if let NetCommand::Fetch(_, to) = command {
-            if to.volume.is_none() {
-                self.usual()?;
-            }
-            if let Some(name) = to.volume
-                && let Place::Stick { called, .. } = self.place(name, to.path)?
-            {
-                return Err(self.stick_read_only(&called));
-            }
-            if self.off.files_off() {
-                return Err(Refusal::Said(FILES_OFF));
-            }
-            if self.files {
-                self.read_names()?;
-            }
-        }
-        let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
-        // `fetch https://` needs the image, the generator and the clock; not every kernel has them.
-        let image = self.boot.image("tls");
-        let index = self.boot.entries().position(|(n, _)| n == "tls").unwrap_or(0);
-        let tls = (self.argument & WITH_TLS != 0 && !image.is_empty()).then_some(network::Tls { image, faults: self.faults, badge: index as u64 });
-        self.attended(|shell| network::run(command, NETWORK, files, interrupt, tls, shell))
+        self.attended(|shell| shell.net_watched(command))
     }
 
     fn stats(&mut self) -> fmt::Result {
@@ -1151,12 +1212,16 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     let console = Client { endpoint: CONSOLE };
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
     let faults = hear_crashes(&boot)?;
+    if waiting::start().is_err() {
+        println!("shell: a long wait for a stick will not be said");
+    }
     Ok(Jobs {
         names: alias::Held::default(),
         default: None,
         console,
         boot,
         interrupt,
+        watched: false,
         jobs: [None; RUNNING],
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
@@ -1243,6 +1308,7 @@ fn main(argument: usize) {
 
 const _: () = assert!(user::mapping::apart(&[
     &[STACK, STATUSES, IMAGE],
+    waiting::SPOTS,
     user::boot::SPOTS,
     user::files::SPOTS,
     user::net::SPOTS,

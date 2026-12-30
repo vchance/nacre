@@ -186,6 +186,12 @@ begins a new one.
 **If the pool is read-only or missing**, the aliases that are there work, and a new one
 lasts until the next start and says so.
 
+A file that does not read (`CORRUPT`) is as a damaged one: none of it is used, and
+`unalias all` puts it aside. **A file that was not read, because it is damaged, because
+the service did not answer or because `off` came first, is never replaced** without that,
+and `alias` says that it was not read. A file (not a folder) that is called `.nacre` is
+in the way of saving: it can be renamed.
+
 ### 5.3 What a forged stick can do
 
 Anybody who has had a stick in their hands can make another with the same label and
@@ -278,6 +284,18 @@ the first word to be on the stick:
   The gap is on purpose, so that the habit does not quietly do something else.
 
 `write a:b text` made a file and is now refused with a message that shows `/a:b`.
+
+- **Nothing is changed or started after a Ctrl-C typed before it began**, though asking
+  a stick what it is may take long; after a second `waiting for the stick` is said.
+- The pool's identity and label are kept from the last time it said them. While it
+  cannot be asked, or after `off`, its name still means it, and says why it is not
+  reached. A pool that has not said them since the start may have any name: then no
+  stick is taken for a name, except after `off`, when nothing of the pool can be
+  reached and the line says that it was not asked.
+- A stick that cannot be read gives its reason, not that there is no such volume.
+- `run --read` takes nothing under `/vol` that is not a volume's file.
+- A `"` goes before the whole path (`"v:my notes"`); inside one it is refused, except
+  in what `remove` and `rename` take away.
 
 `volumes` prints the pool before it asks a stick, which can take 100 seconds to fail.
 Something in the port that cannot be read is listed too, with no name and the reason:

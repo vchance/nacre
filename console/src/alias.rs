@@ -206,3 +206,39 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     }
     Some(bytes)
 }
+
+/// What is known of the file.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    /// It has not been read: the file service did not answer, or `off` came
+    /// first.
+    #[default]
+    Unread,
+    Read,
+    /// It is there and is not one this program wrote whole, or does not read.
+    Damaged,
+}
+
+/// The state after reading the file (`None`: there is none; a file that does
+/// not read is given as an empty one), with every alias it holds given to
+/// `each`.
+pub fn state(file: Option<&[u8]>, each: impl FnMut(Alias)) -> State {
+    match file.map(|file| read(file, each)) {
+        None | Some(Ok(())) => State::Read,
+        Some(Err(Damaged)) => State::Damaged,
+    }
+}
+
+/// Why the list may not be changed, if it may not: **a file that was not read,
+/// or that is damaged, is never replaced**, except that `unalias all`
+/// (`drop_all`) puts a damaged one aside. `off`: files are off.
+pub fn unchangeable(state: State, drop_all: bool, off: bool) -> Option<&'static str> {
+    match state {
+        State::Read => None,
+        State::Damaged if drop_all && !off => None,
+        State::Damaged if drop_all => Some("files are off"),
+        State::Damaged => Some("the aliases cannot be read; `unalias all` puts them aside"),
+        State::Unread if off => Some("files are off, and the aliases were not read"),
+        State::Unread => Some("the aliases could not be read; try again"),
+    }
+}

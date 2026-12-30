@@ -21,9 +21,9 @@ use super::storage::{Incoming, PROGRAM_MOST, ProgramFile, TOO_MUCH, handed, held
 /// The most names one command prints.
 const SHOWN: usize = 500;
 /// How often a copy says how far it is.
-const PROGRESS_NS: u64 = 2_000_000_000;
-/// Bytes of the stick's file taken at a time.
-const PIECE: usize = 32 << 10;
+pub const PROGRESS_NS: u64 = 2_000_000_000;
+/// Bytes of a file that is copied, or of a stick's that is shown, at a time.
+pub const PIECE: usize = 32 << 10;
 
 /// What an error comes to for who typed the command.
 fn said(error: Error) -> Failure {
@@ -79,6 +79,9 @@ pub fn copy(
     let size = session.file(source.as_bytes()).map_err(|error| said_on(out, &stick, said(error)))?;
     let pool = super::storage::prefix(files)?;
     let (folder, name) = to.place(&source);
+    if wait_until(interrupt, 0, 0).is_ok() {
+        return Err(Failure::Said("interrupted"));
+    }
     let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_on(out, &pool, failure))?;
     if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
