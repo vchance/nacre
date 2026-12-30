@@ -14,11 +14,12 @@ use core::fmt::Write;
 
 use console::shell::{At, ERROR, Failure as Refusal, Launch, LibraryCommand, PLAIN, SHELLS, print_bytes};
 use nacre_linker::Library;
-use nacre_linker::list::{self, FILE_MOST, Hash, Kind, List, Loss, PER_PROGRAM, Program, Refused, SHOWN, Use, is_name, same_path, short, shown_path};
+use nacre_linker::list::{self, FILE_MOST, Hash, Kind, List, Loss, PER_PROGRAM, Program, Refused, Who, hex, is_copy, is_name, printable, same_path, shown_path};
 use user::link::shell::FILES;
 
 use super::storage::{self, ProgramFile};
-use super::{Jobs, LIBRARIES, SHIPPED, is_hex, stick};
+use super::volumes::{self, Place};
+use super::{Jobs, LIBRARIES, NO_ROOM, SHIPPED, is_hex, room_for, stick};
 
 /// The list's file, in [`SHELLS`].
 const FILE: &str = "libraries";
@@ -26,14 +27,38 @@ const FILE: &str = "libraries";
 const DAMAGED: &str = "libraries.damaged";
 const UNREADABLE: &str = "the library list cannot be read, so nothing on it is allowed\n    library remove all";
 
-/// The name of the copy of a library, in [`SHELLS`].
-fn copy_of(library: &Hash) -> String {
-    alloc::format!("lib-{}", list::hex(library))
+/// What is written to nowhere.
+struct Quiet;
+
+impl Write for Quiet {
+    fn write_str(&mut self, _: &str) -> core::fmt::Result {
+        Ok(())
+    }
 }
 
-/// `path` as a command that is suggested would have it typed.
+/// The path of a file as the list keeps it: with its volume's name where that
+/// is a stick's, and none for the pool.
+fn kept(volume: Option<&str>, typed: &str) -> String {
+    let path = At::typed(typed).path;
+    match volume {
+        Some(volume) => alloc::format!("{volume}:/{path}"),
+        None => alloc::format!("/{path}"),
+    }
+}
+
+/// Refuses what there is not the heap for: a shell that runs out of it ends.
+fn room(bytes: usize, pages: usize) -> Result<(), Refusal> {
+    if room_for(bytes.div_ceil(4096), pages) { Ok(()) } else { Err(Refusal::Said(NO_ROOM)) }
+}
+
+/// The name of the copy of a library, in [`SHELLS`].
+fn copy_of(library: &Hash) -> String {
+    alloc::format!("lib-{}", hex(library))
+}
+
+/// `path` as a command that is suggested would have it typed: all of it.
 fn typed(path: &str) -> String {
-    let shown = shown_path(path);
+    let shown = printable(path);
     if shown.contains(' ') { alloc::format!("\"{shown}\"") } else { shown }
 }
 
@@ -66,7 +91,7 @@ fn uses(image: &[u8]) -> Uses<'_> {
     let machine = user::spawn::MACHINE;
     let limits = loader::Limits::NACRE;
     let needs = Library::program(image, machine).map(|p| p.needs().to_vec()).unwrap_or_default();
-    let lends = needs.is_empty() && nacre_linker::exports(image, machine, 0).is_ok_and(|e| !e.is_empty());
+    let lends = needs.is_empty() && nacre_linker::lends(image, machine);
     let program = loader::parse(image, machine, &limits).is_ok()
         || !needs.is_empty() && loader::parse_needing(image, machine, &limits).is_ok();
     Uses { needs, lends, program }
@@ -115,8 +140,57 @@ impl Jobs {
             .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))
     }
 
+    /// Where the file typed as `path` is, and its path as the list keeps it.
+    fn locate(&mut self, path: &str) -> Result<(Place, String), Refusal> {
+        let at = At::typed(path);
+        let place = match at.volume {
+            Some(name) => self.place(name, at.path)?,
+            None => self.unnamed()?,
+        };
+        let kept = match &place {
+            Place::Pool => kept(None, path),
+            Place::Stick { called, .. } => kept(Some(called), path),
+        };
+        Ok((place, kept))
+    }
+
+    /// What the file typed as `path` holds, if it can be read, and its path as
+    /// the list keeps it. Nothing is said of a volume or a file that is not
+    /// there: `deny` goes on without.
+    fn look_quietly(&mut self, path: &str) -> Result<(Option<Hash>, String), Refusal> {
+        let at = At::typed(path);
+        let (sources, interrupt) = (self.sources(), self.interrupt);
+        let (place, volume) = match (at.volume, self.default.as_ref()) {
+            (Some(name), _) => {
+                let place = self.with_names(|_, names| volumes::place(sources, names, name, at.path, interrupt, &mut Quiet));
+                (place.ok(), Some(String::from(name)))
+            }
+            (None, Some(chosen)) => {
+                let session = volumes::still(sources, chosen, &mut Quiet).ok();
+                let called = chosen.called.clone();
+                (session.map(|session| Place::Stick { called: called.clone(), session }), Some(called))
+            }
+            (None, None) => (Some(Place::Pool), None),
+        };
+        self.unstopped()?;
+        let as_kept = match &place {
+            Some(Place::Pool) => kept(None, path),
+            Some(Place::Stick { called, .. }) => kept(Some(called), path),
+            None => kept(volume.as_deref(), path),
+        };
+        let mut now = None;
+        if let Some(place) = place
+            && let Ok(file) = self.read_in(place, path, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
+        {
+            now = Some(list::hash(read_bytes(0, &file)));
+            let _ = user::delete(file.memory);
+        }
+        Ok((now, as_kept))
+    }
+
     pub(super) fn library_watched(&mut self, command: LibraryCommand<'_>) -> Result<(), Refusal> {
         self.read_names()?;
+        room(list::ROOM + nacre_linker::LOOK_ROOM, 1)?;
         let pending = self.library_pending.take();
         match command {
             LibraryCommand::List => self.library_list(),
@@ -138,14 +212,14 @@ impl Jobs {
             }
         }
         for library in &list.libraries {
-            let (name, hash) = (&library.name, short(&library.hash));
+            let (name, hash) = (&library.name, list.digits(&library.hash));
             let mut used = false;
             for u in list.uses.iter().filter(|u| u.library == library.hash) {
                 self.unstopped()?;
                 used = true;
                 match &u.program {
                     None => self.say(format_args!("{name:<20} {hash}  any program"))?,
-                    Some(p) => self.say(format_args!("{name:<20} {hash}  {} {}", short(&p.hash), p.path))?,
+                    Some(p) => self.say(format_args!("{name:<20} {hash}  {} {}", list.digits(&p.hash), p.path))?,
                 }
             }
             if !used {
@@ -186,7 +260,7 @@ impl Jobs {
             if shipped(need) {
                 self.say(format_args!("  shipped"))?;
             } else if let Some(library) = hash.and_then(|h| list.choose(&h, need)) {
-                self.say(format_args!("  {}  it may use it", short(&library.hash)))?;
+                self.say(format_args!("  {}  it may use it", list.digits(&library.hash)))?;
             } else if list.find(name).is_empty() {
                 self.say(format_args!("  not here: library add FILE"))?;
             } else if hash.is_some() {
@@ -197,7 +271,7 @@ impl Jobs {
         }
         if let Some(hash) = hash {
             for library in list.theirs(&hash).filter(|l| !needs.contains(&l.name.as_bytes())) {
-                self.say(format_args!("{}  {}  handed to it for a plugin", library.name, short(&library.hash)))?;
+                self.say(format_args!("{}  {}  handed to it for a plugin", library.name, list.digits(&library.hash)))?;
             }
         }
         if needs.is_empty() {
@@ -256,12 +330,12 @@ impl Jobs {
         self.unstopped()?;
         storage::replace(FILES, SHELLS, &copy_of(&hash), bytes)?;
         if !new {
-            return self.say(format_args!("{name} (sha256 {}) is here already; its copy was written again", short(&hash)));
+            return self.say(format_args!("{name} (sha256 {}) is here already; its copy was written again", hex(&hash)));
         }
         self.save_list(&list)?;
-        self.say(format_args!("{name} is added (sha256 {}); no program may use it yet", short(&hash)))?;
+        self.say(format_args!("{name} is added (sha256 {}); no program may use it yet", hex(&hash)))?;
         if list.find(&name).len() > 1 {
-            self.say(format_args!("another build of that name is here: allow this one as {name}@{}", short(&hash)))?;
+            self.say(format_args!("another build of that name is here: allow this one as {name}@{}", list.digits(&hash)))?;
         }
         Ok(())
     }
@@ -275,7 +349,7 @@ impl Jobs {
             ref builds => {
                 for build in builds {
                     let name = name.split('@').next().unwrap_or(name);
-                    self.say(format_args!("    library {command} {name}@{}{rest}", short(build)))?;
+                    self.say(format_args!("    library {command} {name}@{}{rest}", list.digits(build)))?;
                 }
                 Err(self.no(format_args!("{} builds have that name: say which", builds.len())))
             }
@@ -293,10 +367,14 @@ impl Jobs {
             return Err(Refusal::Said("that library cannot be listed"));
         };
         let called = &library.name;
+        let mut needs: Vec<String> = Vec::new();
         let program = match who {
             "any" => None,
             _ => {
-                let file = self.read_typed(who, &storage::PROGRAM)?;
+                let (place, at) = self.locate(who)?;
+                let file = self
+                    .read_in(place, who, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
+                    .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))?;
                 let bytes = read_bytes(0, &file);
                 let found = uses(bytes);
                 let kind = if found.needs.contains(&called.as_bytes()) {
@@ -306,7 +384,8 @@ impl Jobs {
                 } else {
                     found.lends.then_some(Kind::Takes)
                 };
-                let program = kind.map(|kind| Program { hash: list::hash(bytes), kind, path: shown_path(who) });
+                let program = kind.map(|kind| Program { hash: list::hash(bytes), kind, path: shown_path(&at) });
+                needs.extend(found.needs.iter().filter_map(|n| core::str::from_utf8(n).ok()).map(String::from));
                 let is_one = found.program;
                 let _ = user::delete(file.memory);
                 if !is_one {
@@ -340,16 +419,36 @@ impl Jobs {
             ))),
             Err(_) => return Err(Refusal::Said("that library cannot be listed")),
         };
+        if let Some(p) = &program {
+            // What a start would take, the system's own among them.
+            let needs: Vec<&str> = needs.iter().map(String::as_str).collect();
+            let mut taken = list.taken(&p.hash, &needs);
+            if taken.contains(&"libm.so.1") && !taken.contains(&"libc.so.1") {
+                taken.push("libc.so.1");
+            }
+            if taken.len() > LIBRARIES.len() {
+                return Err(self.no(format_args!(
+                    "with that one {} would take {} libraries, the system's counted: a program takes {}",
+                    p.path, taken.len(), LIBRARIES.len()
+                )));
+            }
+        }
         self.save_list(&list)?;
         match &program {
-            None => self.say(format_args!("any program that needs {called} may use it (sha256 {})", short(&hash)))?,
-            Some(p) => self.say(format_args!("{} (sha256 {}) may use {called}", p.path, short(&p.hash)))?,
+            None => self.say(format_args!(
+                "any program that needs {called} may use it, also one from a stick, and one added later (sha256 {})",
+                hex(&hash)
+            ))?,
+            Some(p) => self.say(format_args!(
+                "{} (sha256 {}) may use {called} (sha256 {})", p.path, hex(&p.hash), hex(&hash)
+            ))?,
         }
         if let Some(old) = replaced {
-            self.say(format_args!("and no longer the build {}", short(&old)))?;
+            self.say(format_args!("and no longer the build {}", list.digits(&old)))?;
         }
         for old in earlier {
-            self.say(format_args!("an earlier {} still may: library deny {called} @{}", shown_path(who), short(&old)))?;
+            let digits = list.digits(&old);
+            self.say(format_args!("an earlier {} still may: library deny {called} @{digits}", shown_path(who)))?;
         }
         if let Some(p) = &program {
             for need in library.needs.iter().filter(|n| !shipped(n.as_bytes())) {
@@ -369,13 +468,13 @@ impl Jobs {
                     "a program that needs {name}, with no build of its own, will no longer start"
                 ))?,
                 (Some(p), Loss::Start) => {
-                    self.say(format_args!("{} (sha256 {}) will no longer start", p.path, short(&p.hash)))?;
+                    self.say(format_args!("{} (sha256 {}) will no longer start", p.path, list.digits(&p.hash)))?;
                 }
                 (Some(p), Loss::Without) => {
-                    self.say(format_args!("{} (sha256 {}) will start without {name}", p.path, short(&p.hash)))?;
+                    self.say(format_args!("{} (sha256 {}) will start without {name}", p.path, list.digits(&p.hash)))?;
                 }
                 (Some(p), Loss::Maybe) => self.say(format_args!(
-                    "{} (sha256 {}) may no longer start, or will go without {name}", p.path, short(&p.hash)
+                    "{} (sha256 {}) may no longer start, or will go without {name}", p.path, list.digits(&p.hash)
                 ))?,
             }
         }
@@ -392,22 +491,18 @@ impl Jobs {
         if builds.is_empty() {
             return Err(self.no(format_args!("no library called {} is on the list", shown_path(name))));
         }
-        // What the file holds now, if it can be read.
-        let mut now = None;
-        if who != "any"
-            && !who.starts_with('@')
-            && let Ok(file) = self.read_one(who, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
-        {
-            now = Some(list::hash(read_bytes(0, &file)));
-            let _ = user::delete(file.memory);
-        }
-        let meant = |u: &Use| match (&u.program, who.strip_prefix('@')) {
-            (None, _) => who == "any",
-            (Some(p), Some(digits)) => digits.len() >= SHOWN && list::hex(&p.hash).starts_with(digits),
-            (Some(p), None) => who != "any" && (Some(p.hash) == now || same_path(&p.path, &shown_path(who))),
-        };
         let mut after = list.clone();
-        after.uses.retain(|u| !(builds.contains(&u.library) && meant(u)));
+        match who.strip_prefix('@') {
+            _ if who == "any" => after.deny(&builds, Who::Any),
+            Some(digits) => after.deny(&builds, Who::Digits(digits)),
+            None => {
+                let (now, path) = self.look_quietly(who)?;
+                if now.is_none() {
+                    self.say(format_args!("{} cannot be read now: it is meant by its path", shown_path(who)))?;
+                }
+                after.deny(&builds, Who::File(now, &path));
+            }
+        }
         if after == list {
             return self.say(format_args!("it may not use {} anyway", shown_path(name)));
         }
@@ -430,6 +525,7 @@ impl Jobs {
             None if name == "all" => {
                 self.unstopped()?;
                 storage::put_aside(FILES, SHELLS, FILE, DAMAGED)?;
+                storage::discard_all(FILES, SHELLS, is_copy)?;
                 return self.say(format_args!("no libraries are on the list; the one that could not be read is {SHELLS}/{DAMAGED}"));
             }
             None => return Err(self.no(format_args!("{UNREADABLE}"))),
@@ -455,8 +551,13 @@ impl Jobs {
         }
         self.save_list(&after)?;
         // The list no longer names them: a copy that stays does no harm.
-        for library in &gone {
-            let _ = storage::discard(FILES, SHELLS, &copy_of(library));
+        if name == "all" {
+            // Those nothing names too, which a power cut can leave.
+            storage::discard_all(FILES, SHELLS, is_copy)?;
+        } else {
+            for library in &gone {
+                let _ = storage::discard(FILES, SHELLS, &copy_of(library));
+            }
         }
         match name {
             "all" => self.say(format_args!("no libraries are on the list")),
@@ -470,9 +571,12 @@ impl Jobs {
     pub(super) fn read_listed<'a>(
         &mut self,
         launch: &Launch<'a>,
+        from: Option<&str>,
         image: &[u8],
+        pages: usize,
         libraries: &mut Vec<(Cow<'a, str>, ProgramFile)>,
     ) -> Result<(), Refusal> {
+        room(nacre_linker::LOOK_ROOM, pages)?;
         let found = uses(image);
         let mut wanted: Vec<Vec<u8>> = found.needs.iter().map(|n| n.to_vec()).collect();
         // The names that are there: what `--lib` handed over.
@@ -497,6 +601,7 @@ impl Jobs {
         if wanted.is_empty() && (!self.files || self.off.files_off()) {
             return Ok(());
         }
+        room(list::ROOM, pages)?;
         let list = match self.load_list()? {
             Some(list) => list,
             None if wanted.is_empty() => {
@@ -509,12 +614,13 @@ impl Jobs {
         }
         let program = list::hash(image);
         let path = typed(launch.program);
+        let as_kept = kept(from, launch.program);
         // Those allowed to it by name are wanted too, but not missed.
         let theirs = list.theirs(&program).map(|l| l.name.clone().into_bytes());
         let mut wanted: Vec<(Vec<u8>, bool)> =
             wanted.into_iter().map(|n| (n, true)).chain(theirs.map(|n| (n, false))).collect();
         if found.lends {
-            self.say_changed(&list, &program, launch.program)?;
+            self.say_changed(&list, &program, launch.program, &as_kept)?;
         }
         let mut next = 0;
         while next < wanted.len() {
@@ -525,7 +631,7 @@ impl Jobs {
             }
             let Some(library) = list.choose(&program, &need) else {
                 if needed {
-                    return Err(self.not_allowed(&list, &program, launch.program, &need));
+                    return Err(self.not_allowed(&list, &program, launch.program, &as_kept, &need));
                 }
                 continue;
             };
@@ -565,12 +671,12 @@ impl Jobs {
 
     /// Of a program that takes plugins and starts without them: that it is not
     /// what was allowed them.
-    fn say_changed(&mut self, list: &List, program: &Hash, path: &str) -> Result<(), Refusal> {
+    fn say_changed(&mut self, list: &List, program: &Hash, path: &str, as_kept: &str) -> Result<(), Refusal> {
         let mut names: Vec<&str> = list.libraries.iter().map(|l| l.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         for name in names {
-            if list.changed(&shown_path(path), program, name.as_bytes()).is_some() {
+            if list.changed(&shown_path(as_kept), program, name.as_bytes()).is_some() {
                 self.say(format_args!(
                     "{} has changed since it was allowed {name}, which it is not handed\n    library allow {name} {}",
                     shown_path(path),
@@ -583,7 +689,7 @@ impl Jobs {
 
     /// Says why the program at `path` does not get `need`, and what would
     /// give it.
-    fn not_allowed(&mut self, list: &List, program: &Hash, path: &str, need: &[u8]) -> Refusal {
+    fn not_allowed(&mut self, list: &List, program: &Hash, path: &str, as_kept: &str, need: &[u8]) -> Refusal {
         let name = core::str::from_utf8(need).ok().filter(|_| is_name(need));
         let shown = shown_path(path);
         let Some(name) = name else {
@@ -604,13 +710,13 @@ impl Jobs {
         }
         let at = |build: &Hash| match builds.len() {
             1 => name.to_string(),
-            _ => alloc::format!("{name}@{}", short(build)),
+            _ => alloc::format!("{name}@{}", list.digits(build)),
         };
         let mut commands = String::new();
         for build in &builds {
             let _ = write!(commands, "\n    library allow {} {path_typed}", at(build));
         }
-        if list.changed(&shown, program, need).is_some() {
+        if list.changed(&shown_path(as_kept), program, need).is_some() {
             self.cannot(format_args!("{shown} is not the file that was allowed {name}: it has changed since{commands}"))
         } else {
             self.cannot(format_args!("{called} needs {name}, which it may not use{commands}"))

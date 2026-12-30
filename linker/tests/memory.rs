@@ -277,6 +277,59 @@ fn what_joining_takes() {
     assert!(used < 64 << 10, "{used}");
 
     together();
+    looking();
+    the_list();
+}
+
+/// What the shell does of a program before it asks for the room to join it:
+/// what it needs, and whether it lends.
+fn looking() {
+    for (symbols, relocations) in [(SYMBOLS_MOST, RELOCATIONS_MOST), (SYMBOLS_TOGETHER, RELOCATIONS_TOGETHER)] {
+        let program = versioned(PROGRAM, symbols.min(SYMBOLS_MOST), 8, relocations.min(RELOCATIONS_MOST), 0, false, VERSIONS_MOST);
+        let lender = file(PROGRAM, SYMBOLS_MOST, SYMBOLS_MOST, 0, 0, false);
+        let used = peak(|| {
+            let _ = Library::program(&program, X86).map(|p| p.needs().to_vec());
+            assert!(nacre_linker::lends(&lender, X86));
+        });
+        println!("looking at a program: {used} bytes");
+        assert!(used <= nacre_linker::LOOK_ROOM, "{used}");
+    }
+}
+
+/// What the owner's list takes at its fullest, as `library remove` handles it,
+/// which holds the most of it at once.
+fn the_list() {
+    use nacre_linker::list::{self, Kind, List, Program};
+    let hash = |n: usize| list::hash(&n.to_le_bytes());
+    let mut full = List::default();
+    for n in 0..list::LIBRARIES_MOST {
+        let need = format!("{n:n<64}");
+        let needs = (0..nacre_linker::NEEDED_MOST).map(|_| need.clone()).collect();
+        full.add(list::Library { hash: hash(n), name: need.clone(), needs }).unwrap();
+    }
+    let mut n = 1000;
+    while full.uses.len() < list::USES_MOST {
+        let program = Program { hash: hash(n), kind: Kind::Needs, path: "p".repeat(list::PATH_MOST) };
+        full.allow(&hash(n % list::LIBRARIES_MOST), Some(program)).unwrap();
+        n += 1;
+    }
+    let file = full.write();
+    let used = peak(|| {
+        // The file as it is read, the list, the one it becomes, what is said,
+        // what says it was asked for, and the file written.
+        let mut read = vec![0; list::FILE_MOST + 1];
+        read[..file.len()].copy_from_slice(&file);
+        let held = List::read(&read[..file.len()]).unwrap();
+        let mut after = held.clone();
+        after.remove(&hash(0));
+        let losses = held.losses(&after);
+        let mut meant = held.write();
+        meant.push(0);
+        let written = after.write();
+        assert!(!losses.is_empty() && !written.is_empty() && !meant.is_empty());
+    });
+    println!("the list at its fullest, {} bytes: {used} bytes of heap", file.len());
+    assert!(used <= list::ROOM, "{used}");
 }
 
 /// What wiring a program and its libraries takes at the limits they have

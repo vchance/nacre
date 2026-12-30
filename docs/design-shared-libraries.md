@@ -475,13 +475,19 @@ is needed. `--lib` comes before the list.
 **Names.** A soname is the file's own word. One is listed only if it is 1 to 64 of
 letters, digits and `._+-`, does not begin with `.` or `-`, is not `any` or `all` and
 is not a shipped library's. A path is kept and printed as printable ASCII, the rest
-as `?`. Look-alikes within ASCII (`l` and `1`) are not told apart by the name: every
-line has the first 16 digits of the hash, enough to compare by eye, and the path only
-says where a program was. **Every check is of the whole hash**: which program a pair is
-for, whether a copy is what was added, whether a library is shipped. Fewer digits only
-point at a line that is on the list already (`name@<hash>`, `deny ... @<hash>`), where
-two that began alike would be refused by `allow` and `remove` and both taken away by
-`deny`.
+as `?`. Look-alikes within ASCII (`l` and `1`) are not told apart by the name.
+
+**Hashes.** `add` and `allow` say the whole SHA-256. `library list` and what else
+names a line of the list say its first 16 digits, and more where two on the list
+begin alike: somebody who makes both files can make 16 digits agree in about 2^32
+tries, so they are not for judging that two files are one. Every check is of the
+whole hash: which program a pair is for, whether a copy is what was added, whether
+a library is shipped.
+
+**Paths.** A program on a stick is kept with the volume's name (`STICK:/bin/png`),
+one of the pool without, so that `deny /bin/png` does not take from a stick's. `deny`
+means what the file at the path holds now and what was allowed at that path; where
+the file cannot be read, a stick that is away for one, the path alone.
 
 **What is refused, and how it is said.** The program is not started:
 
@@ -503,7 +509,7 @@ the library list cannot be read, so nothing on it is allowed
 | The program's file is changed | It is another program: refused, or for one that only takes plugins, started without them and told |
 | The library's file is changed, or gone | Nothing: the list has a copy. `add` of the new one is another build, which nothing may use yet |
 | The copy is damaged | Refused; `add` of the same file writes it again |
-| The list is damaged or cut | None of it is used. Programs that need only shipped libraries, or take plugins, still start. `library remove all` puts it aside as `.nacre/libraries.damaged` |
+| The list is damaged or cut | None of it is used. Programs that need only shipped libraries, or take plugins, still start. `library remove all` puts it aside as `.nacre/libraries.damaged` and deletes every copy |
 | Power is cut in `add`, `allow`, `deny` | The list is replaced whole in one durable commit: the old or the new. The copy is written before the list names it |
 | Power is cut in `remove` | The list first, then the copy: at worst a copy nothing names |
 | Two builds of one soname | Both are listed. A program has at most one; its own comes before `any`'s; the commands ask for `name@<hash>` where the name is not enough |
@@ -511,7 +517,14 @@ the library list cannot be read, so nothing on it is allowed
 
 **Bounds.** 32 libraries, 256 pairs, 4 libraries allowed to one program by name, a
 file of at most 96 KiB. A start takes at most 4 libraries and 4 MiB, shipped ones
-included, as before.
+included, as before; `allow` counts what the program would then take, the shipped
+ones and what libraries need among them, and refuses what would not start.
+
+**The shell's memory.** A shell that runs out of heap ends, so it asks for the room
+first, and says `no room to start it` where there is none: 64 KiB before it looks at
+what a program needs, and 768 KiB before the list is read, at a start and at each
+`library` command (`linker/tests/memory.rs` measures both: 24 KiB, and 560 KiB for
+the fullest list).
 
 **`remove` and `deny`** say which programs will no longer start, which will start
 without the library and which may not start. `remove` does nothing the first time
@@ -530,6 +543,8 @@ not hashed.
 Where this differs from the text above:
 
 - `allow` takes a program's path, which must be there: it is read and hashed.
+- `any` is every program that needs the name, also one from a stick, and one added
+  later.
 - `allow` refuses a program that needs no library and lends a plugin no name.
 - The message for a changed program says the path as typed, and is by path: a changed
   program at another place is told only that it may not use the library.

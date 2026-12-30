@@ -21,6 +21,10 @@ pub const LIBRARIES_MOST: usize = 32;
 pub const USES_MOST: usize = 256;
 /// The most libraries one program is allowed by name: what a start takes.
 pub const PER_PROGRAM: usize = 4;
+/// The bytes of heap that reading the list, changing it and writing it take
+/// at the most. **To be asked for before the list is read**: a program that
+/// runs out of heap ends (`tests/memory.rs` fails if this is too little).
+pub const ROOM: usize = 768 << 10;
 /// The longest name of a library.
 pub const NAME_MOST: usize = 64;
 /// The longest path kept of a program.
@@ -83,16 +87,63 @@ pub fn is_name(name: &[u8]) -> bool {
         && name.iter().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(b))
 }
 
-/// `path` as it is kept and printed: printable ASCII, what is not being `?`,
-/// and the end of one that is too long, with `...` for its start.
+/// `path` as a path is printed: printable ASCII, what is not being `?`.
+pub fn printable(path: &str) -> String {
+    path.chars().map(|c| if matches!(c, ' '..='~') { c } else { '?' }).collect()
+}
+
+/// The volume a path names, if it names one, and the rest.
+fn volume(path: &str) -> (Option<&str>, &str) {
+    let first = path.find('/').unwrap_or(path.len());
+    match path[..first].find(':') {
+        Some(colon) => (Some(&path[..colon]), &path[colon + 1..]),
+        None => (None, path),
+    }
+}
+
+/// `path` as it is kept: [`printable`], and of one that is too long its
+/// volume and its end, with `...` between.
 pub fn shown_path(path: &str) -> String {
-    let all: String = path.chars().map(|c| if matches!(c, ' '..='~') { c } else { '?' }).collect();
+    let all = printable(path);
     if all.len() <= PATH_MOST {
         return all;
     }
-    let mut kept = String::from("...");
-    kept.push_str(&all[all.len() - (PATH_MOST - 3)..]);
+    let start = volume(&all).0.map_or(0, |v| v.len() + 1);
+    let start = if start > PATH_MOST / 2 { 0 } else { start };
+    let mut kept = String::from(&all[..start]);
+    kept.push_str("...");
+    kept.push_str(&all[all.len() - (PATH_MOST - 3 - start)..]);
     kept
+}
+
+/// Whether two paths are of one file, by their words: the pool's have no
+/// volume (`/bin/x` and `bin/x` are one), and a stick's has its name, where
+/// letters' case makes no difference.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let ((va, a), (vb, b)) = (volume(a), volume(b));
+    let (a, b) = (a.trim_start_matches('/'), b.trim_start_matches('/'));
+    match (va, vb) {
+        (None, None) => a == b,
+        (Some(va), Some(vb)) => va.eq_ignore_ascii_case(vb) && a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Whether a file of `.nacre` by this name is a copy of a library,
+/// or one that was on its way to be.
+pub fn is_copy(name: &str) -> bool {
+    name.strip_prefix(".incoming-").unwrap_or(name).starts_with("lib-")
+}
+
+/// Who `deny` takes from.
+#[derive(Clone, Copy, Debug)]
+pub enum Who<'a> {
+    Any,
+    /// Programs whose hash begins with these digits.
+    Digits(&'a str),
+    /// The file at this path: what it holds now, if it could be read, and
+    /// whatever was at the path.
+    File(Option<Hash>, &'a str),
 }
 
 /// How a program came to be allowed a library: what it is without it.
@@ -243,8 +294,9 @@ impl List {
     }
 
     /// What the program with `hash` is allowed by itself, and not as any is.
-    pub fn theirs<'a>(&'a self, program: &'a Hash) -> impl Iterator<Item = &'a Library> {
-        self.uses.iter().filter(|u| u.who() == Some(*program)).filter_map(|u| self.library(&u.library))
+    pub fn theirs<'a>(&'a self, program: &Hash) -> impl Iterator<Item = &'a Library> {
+        let program = *program;
+        self.uses.iter().filter(move |u| u.who() == Some(program)).filter_map(|u| self.library(&u.library))
     }
 
     /// The hash that the file at `path` had when it was allowed `name`, if it
@@ -261,6 +313,69 @@ impl List {
             .map(|p| p.hash)
     }
 
+    /// The first digits of `hash` that no other hash on the list begins
+    /// with, at least [`SHOWN`]: two files can be made to agree in those.
+    pub fn digits(&self, hash: &Hash) -> String {
+        let own = hex(hash);
+        let others = self.libraries.iter().map(|l| l.hash).chain(self.uses.iter().filter_map(Use::who));
+        let shared = others
+            .filter(|other| other != hash)
+            .map(|other| hex(&other).bytes().zip(own.bytes()).take_while(|(a, b)| a == b).count())
+            .max()
+            .unwrap_or(0);
+        String::from(&own[..(shared + 1).clamp(SHOWN, own.len())])
+    }
+
+    /// The names a start of `program` takes: what it needs (`needs`), what it
+    /// is allowed by name, and what those need in turn.
+    pub fn taken<'a>(&'a self, program: &Hash, needs: &[&'a str]) -> Vec<&'a str> {
+        let mut names: Vec<&str> = Vec::new();
+        let mut next: Vec<&str> = needs.to_vec();
+        next.extend(self.theirs(program).map(|l| l.name.as_str()));
+        while let Some(name) = next.pop() {
+            if names.contains(&name) {
+                continue;
+            }
+            names.push(name);
+            if let Some(library) = self.choose(program, name.as_bytes()) {
+                next.extend(library.needs.iter().map(String::as_str));
+            }
+        }
+        names
+    }
+
+    /// Whether a library that `program` is handed is led to `name`, through
+    /// however many.
+    fn led_to(&self, program: &Hash, name: &str) -> bool {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut next: Vec<&Library> = self.theirs(program).collect();
+        while let Some(library) = next.pop() {
+            for need in &library.needs {
+                if need == name {
+                    return true;
+                }
+                if !seen.contains(&need.as_str()) {
+                    seen.push(need);
+                    next.extend(self.choose(program, need.as_bytes()));
+                }
+            }
+        }
+        false
+    }
+
+    /// Takes the builds from whoever `who` means.
+    pub fn deny(&mut self, builds: &[Hash], who: Who<'_>) {
+        self.uses.retain(|u| {
+            let meant = match (&u.program, who) {
+                (None, Who::Any) => true,
+                (Some(p), Who::Digits(digits)) => digits.len() >= SHOWN && hex(&p.hash).starts_with(digits),
+                (Some(p), Who::File(now, path)) => Some(p.hash) == now || same_path(&p.path, &shown_path(path)),
+                _ => false,
+            };
+            !(meant && builds.contains(&u.library))
+        });
+    }
+
     /// Takes a build off the list, with all its uses.
     pub fn remove(&mut self, library: &Hash) {
         self.uses.retain(|u| u.library != *library);
@@ -275,7 +390,7 @@ impl List {
             let name = self.name_of(&gone.library);
             match &gone.program {
                 Some(program) if after.choose(&program.hash, name.as_bytes()).is_none() => {
-                    let through = self.theirs(&program.hash).any(|l| l.needs.iter().any(|n| n == name));
+                    let through = after.led_to(&program.hash, name) || self.led_to(&program.hash, name);
                     lose(&mut losses, Some(program), name, match program.kind {
                         Kind::Needs => Loss::Start,
                         _ if through => Loss::Start,
@@ -290,7 +405,7 @@ impl List {
                     for u in &self.uses {
                         if let Some(program) = &u.program
                             && after.choose(&program.hash, name.as_bytes()).is_none()
-                            && self.theirs(&program.hash).any(|l| l.needs.iter().any(|n| n == name))
+                            && self.led_to(&program.hash, name)
                         {
                             lose(&mut losses, Some(program), name, Loss::Start);
                         }
@@ -396,11 +511,6 @@ fn lose<'a>(losses: &mut Vec<(Option<&'a Program>, String, Loss)>, program: Opti
     if !losses.iter().any(|(p, n, _)| p.map(|p| p.hash) == program.map(|p| p.hash) && n == name) {
         losses.push((program, String::from(name), loss));
     }
-}
-
-/// Whether two paths, as typed, are one: `/bin/x` and `bin/x` are.
-pub fn same_path(a: &str, b: &str) -> bool {
-    a.trim_start_matches('/') == b.trim_start_matches('/')
 }
 
 /// The file is not one this program wrote whole.

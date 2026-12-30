@@ -118,6 +118,44 @@ pub fn discard(grant: u64, parent: &str, name: &str) -> Result<(), Failure> {
     done
 }
 
+/// Removes every file of the folder `parent` of the top one whose name `mine`
+/// takes.
+pub fn discard_all(grant: u64, parent: &str, mine: fn(&str) -> bool) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = (|| {
+        let dir = match folder(&mut session, 0, parent) {
+            Ok(dir) => dir,
+            Err(Error::Status(status::NOT_FOUND)) => return Ok(()),
+            Err(error) => return Err(said(error)),
+        };
+        let mut last = [0u8; 255];
+        let mut last_len = 0;
+        // Not on the stack, which is small.
+        let mut entries = vec![0; PIECE];
+        loop {
+            let (bytes, more) = session.list_stat(dir, 0, &last[..last_len], &mut entries).map_err(said)?;
+            let mut rest = &entries[..bytes];
+            let mut found: Vec<String> = Vec::new();
+            let mut seen = false;
+            while let Some((entry, next)) = proto::listed(rest) {
+                found.extend(core::str::from_utf8(entry.name).ok().filter(|name| mine(name)).map(String::from));
+                last[..entry.name.len()].copy_from_slice(entry.name);
+                last_len = entry.name.len();
+                seen = true;
+                rest = next;
+            }
+            for name in found {
+                remove_if_there(&mut session, dir, 0, &name).map_err(said)?;
+            }
+            if !more || !seen {
+                return Ok(());
+            }
+        }
+    })();
+    let _ = session.close();
+    done
+}
+
 const IN_THE_WAY: &str = "a file is called .nacre: rename it";
 
 fn is_dir(session: &mut Session, path: &str) -> Result<bool, Error> {

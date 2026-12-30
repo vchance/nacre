@@ -7074,6 +7074,10 @@ def lib_needed_case(_):
     return files, script
 
 
+# A copy of a library that no list names.
+LIB_ORPHAN = ".nacre/lib-" + "0" * 64
+
+
 def lib_list_said(number, name="example", code=1):
     """zlib's `example` ran, as the job `number`."""
     return ["uncompress(): hello, hello!", posix_said(number, name, code), "> "]
@@ -7146,7 +7150,9 @@ def lib_list_boots(built):
         ([OFF_SAFE, "> "], None),
     ]
     # Cut short, as no write of the shell's leaves it.
-    damaged_list = dict(files, **{".nacre/libraries": listed[:-9], f".nacre/lib-{z}": built["lib/libz.so.1.4"]})
+    # And a copy that no list names, as a power cut can leave.
+    damaged_list = dict(files, **{".nacre/libraries": listed[:-9], f".nacre/lib-{z}": built["lib/libz.so.1.4"],
+                                  LIB_ORPHAN: b"nobody names this"})
     fourth = [
         (start, run),
         (["the library list cannot be read, so nothing on it is allowed", "library remove all", "> "],
@@ -7192,6 +7198,9 @@ def run_lib_list(machine, name, log, timeout):
             found.append("saw 'WRONG'")
         found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
         found += host_check(disk)
+        # `library remove all` took every copy, the one nothing named too.
+        if number == 4 and not problem and not host_reads_nothing(disk, LIB_ORPHAN):
+            found.append(f"{LIB_ORPHAN} is still there")
         problems.extend(f"boot {number}: {p}" for p in found)
         if problem:
             break

@@ -802,13 +802,27 @@ impl Jobs {
         most: u64,
         words: &'static storage::Words,
     ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
-        let interrupt = self.interrupt;
         // Where the file is, as `--read` finds it.
         let at = At::typed(path);
         let place = match at.volume {
             Some(name) => self.place(name, at.path)?,
             None => self.unnamed()?,
         };
+        self.read_in(place, path, n, most, words)
+    }
+
+    /// [`Self::read_one`], where `place` is where `path` is.
+    #[allow(clippy::type_complexity)]
+    fn read_in(
+        &mut self,
+        place: Place,
+        path: &str,
+        n: usize,
+        most: u64,
+        words: &'static storage::Words,
+    ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
+        let interrupt = self.interrupt;
+        let at = At::typed(path);
         Ok(match place {
             Place::Pool => {
                 self.files_there()?;
@@ -869,8 +883,6 @@ impl Jobs {
                 Err((_, console::shell::Failure::Said(why))) => return Err(self.cannot(format_args!("{path}: {why}"))),
                 Err((prefix, failure)) => return Err(stick::said_on(self, &prefix, failure).into()),
             };
-            // SAFETY: as above, of what was just read.
-            let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
             let ours = hash.is_some_and(|hash| is_hex(&library::digest(n, &file), hash));
             // Kept with the others, to be deleted whatever follows.
             libraries.push((name.into(), file));
@@ -1411,7 +1423,8 @@ impl System for Jobs {
                 // bytes of it, which nothing writes until it has started.
                 let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
                 // Those of the owner's list first: they may need the system's.
-                shell.read_listed(&launch, image, &mut libraries)?;
+                let from = elsewhere.as_ref().map(|(called, _)| called.as_str());
+                shell.read_listed(&launch, from, image, pages, &mut libraries)?;
                 shell.read_shipped(&launch, image, &mut libraries)?;
             }
             shell.unstopped()
