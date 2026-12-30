@@ -6707,11 +6707,15 @@ POSIX_PIE = "\x1f".join(("-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-ar
                          "-Clink-arg=--apply-dynamic-relocs"))
 
 
-def startcheck_elf():
-    """`startcheck` built on the host as a file of its own, for a disk."""
-    target_dir = os.path.join(ROOT, "target", "posix")
+def startcheck_elf(old_abi=False):
+    """`startcheck` built on the host as a file of its own, for a disk.
+    `old_abi`: one that asks the kernel for ABI 4.5 (`rt/src/lib.rs`)."""
+    target_dir = os.path.join(ROOT, "target", "posix-old" if old_abi else "posix")
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
     env.pop("RUSTFLAGS", None)
+    env.pop("NACRE_TEST_OLD_ABI", None)
+    if old_abi:
+        env["NACRE_TEST_OLD_ABI"] = "1"
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "user", "--bin", "startcheck", "--target",
                     "x86_64-unknown-none", "--target-dir", target_dir], cwd=ROOT, check=True, env=env)
     with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "startcheck"), "rb") as f:
@@ -6814,11 +6818,13 @@ def posix_run_case(elf):
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
         ([posix_said(8, "check", 3), "> "], "end 7\r"),
-        (["ended 7", "> "], "off\r"),
+        (["ended 7", "> "], "run /bin/old\r"),
+        # One left from before ABI 5.0 says why it does not start.
+        (["abi mismatch: kernel 5.0, program needs 4.5+", "9 old ended without an exit code", "> "], "off\r"),
         ([OFF_SAFE, "> "], "run /bin/check\r"),
         ([OFF_FILES, "> "], None),
     ]
-    return {"bin/check": elf}, script
+    return {"bin/check": elf, "bin/old": startcheck_elf(old_abi=True)}, script
 
 
 def posix_denied_case(elf):
@@ -14041,7 +14047,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        f"version: {abi_version()} features 0xffff",
+        f"version: {abi_version()} features 0x1ffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -14093,6 +14099,9 @@ def check(text, cores, arm=False, machine=None, window=None):
         "reserve: a lower thread ran beside a higher one that never waits",
         "reserve: unbound, its thread ran on and ended",
         "reserve: a budget of 2 ms in 20 ms ran out 3 times and came back",
+        # The deadline class (7c): two reservations and a band thread that
+        # spins, on one core, miss no period.
+        "deadline: two reservations and a band thread that spins ran, none missing a period",
         # Unmap notices and recoverable faults (docs/ipc.md 4.15): a service
         # reads memory a client paid for while the client's budget is
         # destroyed, and lives: its copy fails and the notice says why.
@@ -14207,6 +14216,8 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("the priority program saw something wrong")
     if "reserve: WRONG" in text:
         problems.append("the test of CPU budgets saw something wrong")
+    if "deadline: WRONG" in text:
+        problems.append("the test of the deadline class saw something wrong")
     if "recover: WRONG" in text or "consumer: WRONG" in text:
         problems.append("the test of unmap notices and recoverable faults saw something wrong")
     # The kernel counts the faults a recovery range took, in the exit line:

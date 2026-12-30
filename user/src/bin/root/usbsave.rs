@@ -27,8 +27,6 @@ use nacre_report::Lines;
 use nacre_report::{nvme_report, Look};
 #[cfg(feature = "rt-report")]
 use nacre_report::rt_report;
-#[cfg(feature = "rt-report")]
-use user::domain_ceiling;
 #[cfg(feature = "collected")]
 use user::spawn::DEEP_STACK_PAGES;
 use nacre_usb::about::About;
@@ -363,19 +361,27 @@ fn drive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The measuring program's budget, and its priority ceiling: the highest, for
-/// the threads it measures (`rtlat`).
+/// The measuring program's pages. Its ceiling is the highest level, and its
+/// share a quarter of a core for each core it measures (`rtlat`).
 #[cfg(feature = "rt-report")]
 const RT_PAGES: usize = 8192;
 #[cfg(feature = "rt-report")]
 const RT_PATIENCE_NS: u64 = 900_000_000_000;
+#[cfg(feature = "rt-report")]
+const RT_SHARE_A_CORE: u64 = 250_000;
 
 /// The program `rtlat`, to its end, before anything of USB is started.
 #[cfg(feature = "rt-report")]
 fn measure(boot: &Boot) -> Result<(), &'static str> {
     let mut ceiling = Ok(());
     let started = crate::start_on_kept(boot, "rtlat", 0, &[], RT_PAGES, DEEP_STACK_PAGES, &mut |child| {
-        ceiling = domain_ceiling(child, abi::sched::LEVELS);
+        // The most this machine has for it, up to the sixteen cores it
+        // measures: what the root task holds says how many there are.
+        ceiling = (1..=16)
+            .rev()
+            .map(|cores| user::domain_share(child, abi::sched::LEVELS, cores * RT_SHARE_A_CORE))
+            .find(Result::is_ok)
+            .unwrap_or(Err(user::Error::NotAdmitted));
     });
     let Some((program, budget)) = started else {
         println!("rtsave: the measuring program did not start");

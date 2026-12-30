@@ -2,7 +2,7 @@
 //! program runs after the test of priorities.
 //!
 //! A thread with a budget of 2 ms in every 20 ms spins and never waits, at a
-//! priority above a second thread on the same core. The second can run only
+//! band level above a second thread on the same core. The second can run only
 //! while the first is out of budget and set aside, so that it ran at all
 //! shows the first was. The first's context signals a notification at every
 //! overrun: three of them, each waited for after the one before, show that
@@ -14,7 +14,7 @@ use core::sync::atomic::Ordering::SeqCst;
 
 use crate::{
     BUDGET, Error, allocate, clock, context_bind, context_info, context_notify,
-    context_set_budget, create_context, create_notification, delete, map, println, signal,
+    context_set_budget, context_set_reservation, create_context, create_notification, delete, map, println, signal,
     thread_create, thread_exit, thread_start, wait,
 };
 
@@ -62,35 +62,38 @@ fn test() -> Result<(), Error> {
         slot.store(done, SeqCst);
     }
     let context = create_context(BUDGET)?;
-    // A budget longer than its period, and a period too short, are refused.
+    // A budget longer than its period, a period too short, no budget at all
+    // and a level above the band are refused.
     if context_set_budget(context, 2, 0, PERIOD_NS + 1, PERIOD_NS) != Err(Error::Invalid)
         || context_set_budget(context, 2, 0, 1, 2) != Err(Error::Invalid)
+        || context_set_budget(context, 2, 0, 0, 0) != Err(Error::Invalid)
+        || context_set_budget(context, abi::sched::LEVELS + 1, 0, BUDGET_NS, PERIOD_NS)
+            != Err(Error::Invalid)
     {
         println!("reserve: WRONG, a budget that cannot be was not refused");
     }
     context_set_budget(context, 2, 0, BUDGET_NS, PERIOD_NS)?;
     // Admission (`docs/realtime.md` 7b). A second budget that the core
-    // cannot keep beside the first is refused, and so is binding one that
-    // is more than this program's share of CPU, a fifth of a core.
+    // cannot keep beside the first is refused.
     let greedy = create_context(BUDGET)?;
     let refused = context_set_budget(greedy, 1, 0, 15 * PERIOD_NS / 20, PERIOD_NS);
     let spending = thread_create(BUDGET)?;
-    // 4.5 ms in 20 ms fits the core, and is 0.225 of one.
-    context_set_budget(greedy, 1, 0, 9 * PERIOD_NS / 40, PERIOD_NS)?;
-    let beyond = context_bind(greedy, spending);
+    context_bind(context, spending)?;
+    // 9 ms in 20 ms fits the core as a reservation, and with the 2 ms set
+    // above is more than this program's share of CPU, half a core.
+    let beyond = context_set_reservation(greedy, 0, 9 * PERIOD_NS / 20, PERIOD_NS);
+    let waiting = thread_create(BUDGET)?;
     delete(greedy)?;
     if (refused, beyond) == (Err(Error::NotAdmitted), Err(Error::NotAdmitted)) {
         println!("reserve: a budget its core cannot keep and one beyond the share were refused");
     } else {
         println!("reserve: WRONG, admission answered {refused:?} and {beyond:?}");
     }
-    context_bind(context, spending)?;
     context_notify(context, over, 1)?;
     thread_start(spending, spender, STACKS.here() + STACK_PAGES * PAGE, 0)?;
     delete(spending)?;
     let below = create_context(BUDGET)?;
-    crate::context_set(below, 1, 0)?;
-    let waiting = thread_create(BUDGET)?;
+    context_set_budget(below, 1, 0, BUDGET_NS, PERIOD_NS)?;
     context_bind(below, waiting)?;
     thread_start(waiting, lower, STACKS.here() + 2 * STACK_PAGES * PAGE, 0)?;
     delete(waiting)?;
@@ -135,6 +138,7 @@ fn test() -> Result<(), Error> {
     for slot in [context, below, over, done[0], done[1]] {
         delete(slot)?;
     }
+    crate::let_contexts_go(PERIOD_NS)?;
     println!("reserve: unbound, its thread ran on and ended");
     Ok(())
 }

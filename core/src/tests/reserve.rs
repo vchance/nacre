@@ -23,6 +23,8 @@ struct Model {
     /// The budget of every period begun, less what was lost unused at its
     /// end or cut by a new budget: what the thread was entitled to run.
     granted: u64,
+    /// A reservation, which the wake rule applies to.
+    server: bool,
 }
 
 impl Model {
@@ -50,9 +52,70 @@ impl Model {
         self.throttled = self.throttled && self.left == 0;
     }
 
+    /// A new period at `now` if a reservation has more left than its rate
+    /// allows before its deadline, as `left / (deadline - now) > Q / T`.
+    fn restart(&mut self, now: u64) {
+        if !self.server || self.budget == 0 {
+            return;
+        }
+        if self.left * self.period <= (self.deadline - now) * self.budget {
+            return;
+        }
+        if let Some((budget, period)) = self.next.take() {
+            self.budget = budget;
+            self.period = period;
+        }
+        self.granted -= self.left;
+        self.left = self.budget;
+        self.granted += self.budget;
+        self.deadline = now + self.period;
+        self.slept = self.blocked;
+        self.totals.periods += 1;
+    }
+
+    /// When a supply at the rate would have given what was had of this
+    /// period.
+    fn zero_lag(&self) -> u64 {
+        if self.left == 0 {
+            return self.deadline;
+        }
+        self.deadline.saturating_sub(self.left * self.period / self.budget)
+    }
+
+    /// New numbers for a bound context, from `until` on.
+    fn change(&mut self, now: u64, until: u64, budget: u64, period: u64) {
+        self.granted -= self.left;
+        if until > now {
+            self.next = Some((budget, period));
+            self.left = 0;
+            self.deadline = until;
+            return;
+        }
+        self.next = None;
+        (self.budget, self.period) = (budget, period);
+        let pay = self.owed.min(budget);
+        self.owed -= pay;
+        self.left = budget - pay;
+        self.granted += budget;
+        self.deadline = now + period;
+        self.slept = self.blocked;
+        self.throttled &= self.left == 0;
+        self.totals.periods += 1;
+    }
+
+    /// The thread wants the CPU again.
+    fn wake(&mut self, now: u64) {
+        let waited = self.blocked;
+        self.blocked = false;
+        if waited {
+            self.restart(now);
+        }
+    }
+
     fn set(&mut self, now: u64, budget: u64, period: u64) {
         if budget == 0 {
             *self = Model {
+                server: self.server,
                 blocked: self.blocked,
                 slept: true,
                 totals: self.totals,
@@ -103,6 +166,10 @@ enum Op {
     Pass(u64),
     Block,
     Wake,
+    /// A blocked thread is handed a core without being queued.
+    Handed,
+    /// A call moves a bound context or gives it new numbers.
+    Change(u64, u64),
     Set(u64, u64),
     Unset,
 }
@@ -113,6 +180,8 @@ fn op() -> impl Strategy<Value = Op> {
         3 => (1..30u64).prop_map(Op::Pass),
         1 => Just(Op::Block),
         2 => Just(Op::Wake),
+        1 => Just(Op::Handed),
+        1 => (1..12u64, 0..12u64).prop_map(|(budget, more)| Op::Change(budget, budget + more)),
         1 => (1..12u64, 0..12u64).prop_map(|(budget, more)| Op::Set(budget, budget + more)),
         1 => Just(Op::Unset),
     ]
@@ -133,9 +202,13 @@ proptest! {
     /// at its replenishment) keeps the account equal to the model at every
     /// tick, and no period sees more than its budget run.
     #[test]
-    fn an_account_agrees_with_the_model(ops in prop::collection::vec(op(), 1..80)) {
+    fn an_account_agrees_with_the_model(
+        ops in prop::collection::vec(op(), 1..80),
+        server in any::<bool>(),
+    ) {
         let mut account = Account::NONE;
-        let mut model = Model { blocked: true, slept: true, ..Model::default() };
+        account.schedule_by_deadline(server);
+        let mut model = Model { blocked: true, slept: true, server, ..Model::default() };
         let mut now = 100;
         for op in ops {
             match op {
@@ -157,11 +230,31 @@ proptest! {
                 Op::Wake => {
                     account.wake(now);
                     model.boundary(now);
-                    model.blocked = false;
+                    model.wake(now);
                     if account.spent() && !account.is_throttled() {
                         // Woken out of budget: set aside, as `enqueue` does.
                         account.throttle();
                         model.throttle();
+                    }
+                }
+                Op::Handed => {
+                    model.boundary(now);
+                    if model.blocked && !model.throttled && model.budget != 0 {
+                        account.charge(now, 0);
+                        model.wake(now);
+                        if account.spent() {
+                            account.throttle();
+                            model.throttle();
+                        }
+                    }
+                }
+                Op::Change(budget, period) => {
+                    model.boundary(now);
+                    if model.budget != 0 {
+                        let until = account.zero_lag(now);
+                        prop_assert_eq!(until, model.zero_lag());
+                        account.change(now, until, budget, period, false);
+                        model.change(now, until, budget, period);
                     }
                 }
                 Op::Pass(ticks) => {
@@ -186,6 +279,7 @@ proptest! {
                         let event = account.charge(now, 0);
                         prop_assert!(event >= now);
                         prop_assert_eq!(account.spent(), model.budget != 0 && model.left == 0);
+                        model.wake(now);
                         if account.spent() {
                             // Out before it ran (it still owes): set aside.
                             prop_assert_eq!(event, now);
@@ -390,4 +484,42 @@ fn a_look_at_an_account_does_not_end_its_threads_wait() {
     account.throttle();
     account.set(13, 1, 10);
     assert!(!account.is_throttled());
+}
+
+#[test]
+fn new_numbers_start_at_the_zero_lag_time() {
+    // 400 of 1000, 100 had: paid for at 250.
+    let mut account = Account::bound(0, 400, 1000, 0);
+    account.charge(100, 100);
+    assert_eq!(account.zero_lag(100), 250);
+    account.change(100, 250, 4, 10, false);
+    assert!(account.spent());
+    account.roll(250);
+    assert_eq!((account.left(), account.deadline()), (4, 260));
+    // Behind its rate: at once.
+    let mut account = Account::bound(0, 400, 1000, 0);
+    account.charge(100, 100);
+    assert!(account.zero_lag(600) <= 600);
+    account.change(600, 250, 4, 10, false);
+    assert_eq!((account.left(), account.deadline()), (4, 610));
+}
+
+#[test]
+fn time_run_before_the_budget_was_taken_as_used_is_owed_by_nobody() {
+    let mut account = Account::bound(0, 40, 100, 0);
+    account.change(30, 100, 40, 100, true);
+    // What ran since the change, 1 ns, is owed all the same.
+    account.charge(31, 31);
+    assert_eq!((account.owed(), account.totals().used), (1, 31));
+    // Only that one charge.
+    account.charge(33, 2);
+    assert_eq!(account.owed(), 3);
+}
+
+#[test]
+fn what_is_owed_is_kept_when_unbound() {
+    let mut account = Account::bound(0, 10, 100, 0);
+    account.charge(35, 35);
+    // 25 owed: the rest of this period and three more.
+    assert_eq!(account.resume(35), 100 + 3 * 100);
 }

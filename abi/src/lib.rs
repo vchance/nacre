@@ -107,6 +107,7 @@ pub mod call {
     pub const SPLIT: u64 = 9;
     /// (budget, kind: one of `super::kind`, destination): a new object of that
     /// kind, in slot `destination`.
+    /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const CREATE: u64 = 10;
     /// (slot): drops that capability, and what its holder mapped through it.
     /// From version 3.0 the mappings are removed a bounded number at a time:
@@ -317,55 +318,84 @@ pub mod call {
     /// thread, the call does not return: the caller ends with it, after the rest
     /// is gone.
     pub const DESTROY: u64 = 35;
-    /// (context, priority, core, budget, period): the priority,
-    /// `1..=super::sched::LEVELS`, and the core of the scheduling context in
-    /// the slot (`docs/realtime.md`); `super::NONE` as the core is the
-    /// caller's. Since 3.4 the fourth and fifth words are its CPU budget and
-    /// its period in nanoseconds: its thread runs for at most the budget in
-    /// each period and then waits for the next. Both 0: no budget. A thread
-    /// bound to it takes priority and core at once, and a new budget or
-    /// period at the context's next period (what is left of this one is cut
-    /// to the new budget). Needs `rights::CONTROL`. `NOT_PERMITTED` for a
-    /// priority above the ceiling of the caller's domain, or of the bound
-    /// thread's; `INVALID` for a priority out of range, a core the kernel
-    /// does not run, a period outside `super::sched::PERIOD_MIN_NS` to
-    /// `PERIOD_MAX_NS`, or a budget below `BUDGET_MIN_NS` or above the period.
+    /// (context, level, core, budget, period): what the scheduling context in
+    /// the slot is (`docs/realtime.md` 7c), and its core; `super::NONE` as
+    /// the core is the caller's. The fourth and fifth words are its CPU
+    /// budget and its period in nanoseconds: the thread that runs on it does
+    /// so for at most the budget in each period and then waits for the next.
+    /// Since 5.0 both are required, and the three words after them are 0. A
+    /// level of `1..=super::sched::LEVELS` is a place in the driver band,
+    /// above every reservation; `super::sched::RESERVATION` (0) is a
+    /// reservation, scheduled earliest deadline first. A thread bound to it
+    /// takes level and core at once. A new budget, period, core or class
+    /// (band or reservation) starts a period at the context's zero-lag time,
+    /// its period's end less what is left of the budget at the budget's rate:
+    /// at once if the context is not ahead of its rate, and until then its
+    /// thread waits. (For a thread running on another core that time is
+    /// known once that core has charged it.) Needs `rights::CONTROL`.
+    /// `NOT_PERMITTED` for a level above the ceiling of the caller's domain,
+    /// or of the bound thread's; `INVALID` for a level out of range, a word
+    /// that must be 0, a core the kernel does not run, a period outside
+    /// `super::sched::PERIOD_MIN_NS` to `PERIOD_MAX_NS`, or a budget below
+    /// `BUDGET_MIN_NS` or above the period.
     ///
-    /// Version 3.5: a context with a budget is admitted to its core
-    /// (`docs/realtime.md` 7b) from this call until the budget is taken
-    /// away or the context goes; `NOT_ADMITTED` if the core cannot promise
-    /// it beside what it has promised, or if the context is bound and the
-    /// share of its thread's domain does not cover the new budget. Refused,
+    /// Since 3.5 a context is admitted to its core (`docs/realtime.md` 7b)
+    /// by this call, and since 5.0 paid for by it: what its core counts,
+    /// budget over period and for a reservation the kernel's longest hold
+    /// with the budget, is taken from the CPU share of the caller's domain,
+    /// whoever set the context before getting its own back, until the
+    /// context goes.
+    /// `NOT_ADMITTED` if the core cannot promise it beside what it has
+    /// promised, or the caller's share does not cover it. What a context had
+    /// ahead of its rate stays counted until its zero-lag time (up to two of
+    /// the longest periods), so a change can be refused only because the old
+    /// rate still counts, and be admitted later. Numbers replaced before
+    /// their first period began have had nothing and are not counted. Refused,
     /// the context is as it was.
+    ///
+    /// The kernel records what ran before a waiting change for 4 contexts of
+    /// each paying domain at a time. With none free, the whole old rate is
+    /// counted beside the new until its zero-lag time, so `NOT_ADMITTED` can
+    /// answer a change, a lowering too, that would else be admitted.
     pub const CONTEXT_SET: u64 = 36;
     /// (context, thread): binds the scheduling context to the thread, which
-    /// then runs at its priority, on its core only; `super::NONE` as the thread
-    /// unbinds it, which makes its thread best-effort again. Needs
-    /// `rights::CONTROL` on both. `INVALID` for a context never set; `FULL` if
-    /// the context has another thread or the thread another context;
-    /// `NOT_PERMITTED` above the ceiling of the thread's domain; `GONE` if the
-    /// thread has ended. A context whose last capability goes, or whose budget
-    /// is destroyed, is unbound. Version 3.5: binding a context with a budget
-    /// takes its rate (budget over period) from the CPU share of the
-    /// thread's domain while it is bound; `NOT_ADMITTED` if the share does
-    /// not cover it.
+    /// then runs at its level or deadline, on its core only; `super::NONE` as
+    /// the thread unbinds it, which makes its thread best-effort again. The
+    /// third word is 0. Needs `rights::CONTROL` on both. `INVALID` for a
+    /// context never set; `FULL` if the context has another thread or the
+    /// thread another context; `NOT_PERMITTED` above the ceiling of the
+    /// thread's domain (a reservation is above none); `GONE` if the thread
+    /// has ended. A context whose last capability goes, or whose budget is
+    /// destroyed, is unbound. Since 5.0 it takes nothing from a share.
+    /// Unbinding a thread that is running on another core uses up the rest
+    /// of the budget of its period.
     pub const CONTEXT_BIND: u64 = 37;
-    /// (domain, priority): the highest priority the domain's threads may have,
-    /// `super::sched::BEST_EFFORT` to `super::sched::LEVELS`. A new domain's is
+    /// (domain, priority): the highest level of the driver band the domain's
+    /// threads may have, `super::sched::BEST_EFFORT` to `super::sched::LEVELS`
+    /// (16 since version 5.0). A new domain's is
     /// `BEST_EFFORT`. Needs `rights::CONTROL` on the domain capability.
     /// `NOT_PERMITTED` above the caller's own domain's; `INVALID` above
     /// `LEVELS`; `GONE` if the domain is ending or has ended. Threads above a
     /// lowered ceiling are lowered to it at once.
     ///
     /// Version 3.5: (domain, priority, share). `share` is the CPU the
-    /// domain's threads may be promised by contexts with budgets, in parts
-    /// per million of one core (`super::sched::SHARE_WHOLE`), over all
+    /// contexts the domain sets may be promised (since 5.0; before, those
+    /// bound to its threads), in parts per million of one core (`super::sched::SHARE_WHOLE`), over all
     /// cores. It is split off the caller's own share while the domain
     /// lives, and comes back when it ends or the share is lowered. A new
-    /// domain's is 0, with which it can bind no context that has a budget.
+    /// domain's is 0, with which it can set no context. A share is guaranteed
+    /// CPU with any ceiling, 0 included: the domain sets reservations.
     /// `NOT_ADMITTED` for more than the caller has left, or less than the
     /// domain has spent; `NOT_PERMITTED` to change a share another domain
     /// gave (pass it as it is to change only the priority).
+    ///
+    /// Since 5.0, when a domain ends before one it gave a share to, its own
+    /// giver becomes that domain's: it may change the share, if it holds a
+    /// capability to the domain with `CONTROL`, and has it back when the
+    /// domain ends. The part of an ended domain's share held by
+    /// contexts others still hold, or still leaving (`CONTEXT_SET`), comes
+    /// back to the giver later, as those contexts go or their time passes.
+    /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const DOMAIN_CEILING: u64 = 38;
 
     // Version 2.2: entropy and wall-clock time (`docs/entropy-and-time.md`).
@@ -416,6 +446,7 @@ pub mod call {
     /// `rights::CONTROL` on the context and `rights::SIGNAL` on the
     /// notification; a badge on the notification capability limits the bits
     /// (`NOT_PERMITTED`). `INVALID` for no bits.
+    /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const CONTEXT_NOTIFY: u64 = 43;
     /// (context) -> (overruns, misses, used, periods, budget, period, left):
     /// what the context's account says. `overruns` counts the times its
@@ -424,7 +455,9 @@ pub mod call {
     /// all of them, `used` the nanoseconds charged to it, `periods` how many
     /// periods have begun; then its budget and period as set, and what is
     /// left of the budget in this period. Any capability to the context
-    /// reads it.
+    /// reads it. While a change waits for its first period (`CONTEXT_SET`),
+    /// budget and period are the new ones and `left` is 0.
+    /// The second word is 0 (since 5.0), else `INVALID`.
     pub const CONTEXT_INFO: u64 = 44;
 
     // PCI functions and DMA (`docs/iommu.md` sections 11 and 12, and
@@ -925,13 +958,16 @@ pub const fn destination_word(number: u64) -> Option<usize> {
     }
 }
 
-/// Priorities (`docs/realtime.md`): a higher number runs first.
+/// Scheduling (`docs/realtime.md` 7c): the driver band, a higher level
+/// first; then reservations, the earliest deadline first; then threads with no
+/// scheduling context.
 pub mod sched {
-    /// The band below every real-time priority, which a thread with no
-    /// scheduling context runs in.
+    /// No level: the ceiling of a domain that may use none of the band.
     pub const BEST_EFFORT: u64 = 0;
-    /// The real-time priorities are 1 to this.
-    pub const LEVELS: u64 = 256;
+    /// The level of a context that is a reservation (`call::CONTEXT_SET`).
+    pub const RESERVATION: u64 = 0;
+    /// The band's levels are 1 to this.
+    pub const LEVELS: u64 = 16;
     /// The shortest and the longest period a context may have, in
     /// nanoseconds: 1 ms and 1 s.
     pub const PERIOD_MIN_NS: u64 = 1_000_000;
@@ -948,8 +984,8 @@ pub mod sched {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 5;
+pub const VERSION_MAJOR: u64 = 5;
+pub const VERSION_MINOR: u64 = 0;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1024,6 +1060,9 @@ pub mod feature {
     pub const MESSAGE: u64 = 16384;
     /// Demand-paged regions (M1), including fault causes on recovery.
     pub const REGIONS: u64 = 32768;
+    /// Reservations by deadline and a driver band of 16 levels
+    /// (`CONTEXT_SET`, `docs/realtime.md` 7c).
+    pub const DEADLINE: u64 = 65536;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -1040,7 +1079,8 @@ pub mod feature {
         | VIRTIO
         | RANGE
         | MESSAGE
-        | REGIONS;
+        | REGIONS
+        | DEADLINE;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -1250,7 +1290,7 @@ pub mod status {
     pub const NOT_READY: u64 = 11;
     /// The CPU time asked for cannot be promised: the core has promised too
     /// much already, or the domain's share does not cover it (version 3.5,
-    /// `call::CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`).
+    /// `call::CONTEXT_SET`, `DOMAIN_CEILING`).
     pub const NOT_ADMITTED: u64 = 12;
 }
 

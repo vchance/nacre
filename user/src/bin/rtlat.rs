@@ -1,6 +1,6 @@
 //! The measuring program of the report build `rt-report`
 //! (`docs/realtime-measurement.md`). It runs alone, before any driver is
-//! started, and measures on every core how late a priority thread runs after
+//! started, and measures on every core how late a thread of the driver band runs after
 //! its due time, and how long it takes to run after a thread of another core
 //! signals it: first with nothing else to do, then with a best-effort thread
 //! on every core doing the kernel's long operations.
@@ -17,8 +17,8 @@ use nacre_report::hist;
 use user::mapping::Spot;
 use user::rights::{ALL, SIGNAL};
 use user::{
-    BUDGET, Error, Message, NEVER, allocate, allocate_from, call, clock, context_bind, context_set,
-    create_context, create_endpoint, create_notification, create_reply, delete, derive, destroy,
+    BUDGET, Error, Message, NEVER, allocate, allocate_from, call, clock, context_bind, context_info,
+    context_set_budget, create_context, create_endpoint, create_notification, create_reply, delete, derive, destroy,
     domain_create, domain_give, map, map_into, println, receive, reply, revoke, signal, split,
     thread_create, thread_exit, thread_start, wait_until,
 };
@@ -39,7 +39,12 @@ const SPREAD_NS: u64 = 300_000;
 /// How long a thread sleeps before it signals the next core, so that the
 /// thread there is waiting when it does.
 const GAP_NS: u64 = 100_000;
-const PRIORITY: u64 = 200;
+/// The measured threads run at the top of the driver band, each with a budget
+/// far above what it uses, so that none waits for its next period; the report
+/// counts those that did.
+const LEVEL: u64 = abi::sched::LEVELS;
+const BUDGET_NS: u64 = 5_000_000;
+const PERIOD_NS: u64 = 20_000_000;
 
 const PAGE: usize = 4096;
 const STACK_PAGES: usize = 8;
@@ -94,6 +99,8 @@ static END: AtomicU64 = AtomicU64::new(0);
 static SKEWED: AtomicU64 = AtomicU64::new(0);
 /// Timed waits that ended before their time.
 static EARLY: AtomicU64 = AtomicU64::new(0);
+/// The measuring threads' scheduling contexts.
+static CONTEXT: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 
 /// Capabilities: a notification of each measuring thread; one they say they
 /// have arrived on; one nobody signals, to sleep on; what the load copies; and
@@ -301,21 +308,23 @@ extern "C" fn server(_: usize) -> ! {
 fn cores() -> Result<usize, Error> {
     let probe = create_context(BUDGET)?;
     let mut count = 1;
-    while count <= MOST && context_set(probe, PRIORITY, count as u64) != Err(Error::Invalid) {
+    let there = |core| context_set_budget(probe, LEVEL, core, abi::sched::BUDGET_MIN_NS, PERIOD_NS);
+    while count <= MOST && there(count as u64) != Err(Error::Invalid) {
         count += 1;
     }
     delete(probe)?;
     Ok(count)
 }
 
-/// Starts thread `n` of this program, on `core` at `PRIORITY` if one is given,
+/// Starts thread `n` of this program, on `core` at `LEVEL` if one is given,
 /// else best effort on whichever core the kernel takes next. The context's
-/// slot is kept: the priority lasts as long as it does.
+/// slot is kept: the level lasts as long as it does.
 fn start(n: usize, core: Option<usize>, entry: extern "C" fn(usize) -> !, argument: usize) -> Result<(), Error> {
     let thread = thread_create(BUDGET)?;
     if let Some(core) = core {
         let context = create_context(BUDGET)?;
-        context_set(context, PRIORITY, core as u64)?;
+        context_set_budget(context, LEVEL, core as u64, BUDGET_NS, PERIOD_NS)?;
+        CONTEXT[core].store(context, SeqCst);
         context_bind(context, thread)?;
     }
     thread_start(thread, entry, STACKS.here() + (n + 1) * STACK_PAGES * PAGE, argument)?;
@@ -402,7 +411,9 @@ fn measure() -> Result<(), Error> {
         println!("rtr: cores measured: {cores} of {cores}");
     }
     println!(
-        "rtr: threads measured: priority {PRIORITY}, no budget; a clock reading costs at least {} us",
+        "rtr: threads measured: band level {LEVEL}, {} ms in {} ms; a clock reading costs at least {} us",
+        BUDGET_NS / 1_000_000,
+        PERIOD_NS / 1_000_000,
         Us(clock_step())
     );
     for core in 0..cores {
@@ -443,6 +454,12 @@ fn measure() -> Result<(), Error> {
             }
         }
     }
+    // Zero, or the figures hold waits for a next period.
+    let mut overruns = 0;
+    for context in CONTEXT.iter().take(cores) {
+        overruns += context_info(context.load(SeqCst))?.overruns;
+    }
+    println!("rtr: budgets the measured threads ran out of: {overruns}");
     println!("rtr: timed waits that ended early: {}", get(&EARLY));
     println!("rtr: wake-ups read as earlier than their signal: {}", get(&SKEWED));
     println!("rtr: load: {} rounds, {} calls failed", get(&ROUNDS), get(&FAILED));

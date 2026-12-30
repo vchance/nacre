@@ -192,6 +192,7 @@ fn main(_: usize) {
     user::priority::run();
     user::reserve::run();
     user::latency::run();
+    user::deadline::run();
     user::recover::run();
 
     let Ok(never) = create_notification(BUDGET) else {
@@ -236,6 +237,7 @@ fn main(_: usize) {
 const _: () = assert!(user::mapping::apart(&[
     &[STACKS],
     user::latency::SPOTS,
+    user::deadline::SPOTS,
     user::priority::SPOTS,
     user::recover::SPOTS,
     user::reserve::SPOTS,

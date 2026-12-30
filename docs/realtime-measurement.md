@@ -41,13 +41,13 @@ budget with a domain, capabilities and mapped memory in it; eight calls to a
 server; and every 64th round a line of console output. Copying and teardown are
 done by one thread at a time.
 
-1. **Timer wake latency.** On each core at once, a thread at priority 200, with
-   no budget, sleeps until a time 200 to 500 us ahead and reads the clock when
+1. **Timer wake latency.** On each core at once, a thread at band level
+   16, with 5 ms in 20 ms, sleeps until a time 200 to 500 us ahead and reads the clock when
    it runs. The figure is that reading less the time asked for. 20 000 samples a
    core and condition.
 2. **Wake on another core.** One wake-up at a time goes round the cores: a
    thread sleeps 100 us, reads the clock, and signals the notification the
-   priority thread of the next core waits on; that one reads the clock when it
+   measured thread of the next core waits on; that one reads the clock when it
    runs. 10 000 samples a core and condition. It needs two cores.
 3. **The longest time a core could not switch threads**, recorded by the kernel.
    The kernel takes interrupts only in a program, while a core sleeps, and
@@ -86,8 +86,11 @@ feature.
 - **Device interrupts.** No driver runs during the measurement, so nothing is
   said of the time from a device's interrupt to its driver, nor of a machine
   whose devices are busy.
-- **Reservations.** The measured threads have a fixed priority and no budget,
-  which is what the kernel runs today (stage 4); nothing is said of admission.
+- **Reservations.** The measured threads are band threads (`docs/realtime.md`
+  7c) with a budget they are not meant to run out of; the report counts the
+  times one did. Nothing is said of reservations or of admission. Figures from
+  before ABI 5.0 were of threads with a priority and no budget: the same place
+  above everything else, without the kernel's budget timer.
 - **Other cores' clocks.** Figure 2 compares two cores' timestamp counters. A
   difference between them is in the figure; a wake-up read as earlier than its
   signal is counted and reported.

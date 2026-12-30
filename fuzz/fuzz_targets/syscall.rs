@@ -459,15 +459,24 @@ impl Driver {
             }
             // A context it made, if it did, and sensible values.
             call::CREATE if seed & 1 == 0 => {
+                args[3] = 0;
                 args[0] = BUDGET_SLOT;
                 args[1] = abi::kind::CONTEXT;
             }
             call::CONTEXT_SET => {
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
+                // A reservation (0) as often as a level of the band.
                 args[1] %= abi::sched::LEVELS + 2;
+                if seed & 0x80 != 0 {
+                    args[1] = abi::sched::RESERVATION;
+                }
                 args[2] = [0, abi::NONE, args[2]][seed as usize % 3];
                 // A budget and a period, mostly ones that can be: short, so
                 // that the little time that passes here uses them up.
+                // The words it does not use, which must be 0, mostly are.
+                if seed % 16 != 0 {
+                    args[5..8].fill(0);
+                }
                 if seed & 0x30 != 0 {
                     args[3] = abi::sched::BUDGET_MIN_NS + args[3] % 300_000;
                     args[4] = abi::sched::PERIOD_MIN_NS + args[4] % 2_000_000;
@@ -476,6 +485,9 @@ impl Driver {
                 }
             }
             call::CONTEXT_NOTIFY => {
+                if seed % 16 != 0 {
+                    args[3] = 0;
+                }
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
                 args[1] = if seed & 3 == 0 {
                     abi::NONE
@@ -485,9 +497,15 @@ impl Driver {
                 args[2] %= 9;
             }
             call::CONTEXT_INFO => {
+                if seed % 16 != 0 {
+                    args[1] = 0;
+                }
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
             }
             call::CONTEXT_BIND => {
+                if seed % 16 != 0 {
+                    args[2] = 0;
+                }
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
                 let thread = self.held(p, Kind::Thread, seed >> 16);
                 args[1] = if seed & 3 == 0 {
@@ -497,6 +515,9 @@ impl Driver {
                 };
             }
             call::DOMAIN_CEILING => {
+                if seed % 16 != 0 {
+                    args[3] = 0;
+                }
                 args[0] = child.unwrap_or(args[0]);
                 args[1] %= abi::sched::LEVELS + 2;
                 // A share: none, some, or more than there is.
