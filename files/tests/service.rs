@@ -1743,7 +1743,7 @@ fn a_transaction_counts_what_the_heap_holds_for_it() {
     // folder's record, a key of its own.
     let before = txn.noted();
     fs.list(Some(&mut txn), &root, None, 10).unwrap();
-    assert_eq!(txn.noted() - before, (16 + 88) + (16 + 16 + 136));
+    assert_eq!(txn.noted() - before, (16 + 88) + (16 + 16 + 196));
     // A changed item: its key and value as they are held, and its place.
     let empty = txn.held();
     assert_eq!(empty, txn.noted());
@@ -1752,7 +1752,7 @@ fn a_transaction_counts_what_the_heap_holds_for_it() {
     fs.write(&mut txn, &file, 0, &[7; 3000]).unwrap();
     let (items, bytes) = txn.size();
     assert!(txn.held() - txn.noted() >= before + 4096, "a large value is whole pages");
-    assert!(txn.held() - txn.noted() >= bytes + items as u64 * 136);
+    assert!(txn.held() - txn.noted() >= bytes + items as u64 * 196);
 }
 
 /// A file of more chunks than one change may drop is cut and removed in

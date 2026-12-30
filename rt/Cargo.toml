@@ -9,6 +9,7 @@ description = "What a program needs to run on Nacre: entry point, system calls, 
 [dependencies]
 abi = { path = "../abi" }
 loader = { path = "../loader" }
+nacre-heap = { path = "../heap" }
 nacre-net = { path = "../net" }
 nacre-sha256 = { path = "../sha256" }
 ring = { package = "nacre-ring", path = "../ring" }
