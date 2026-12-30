@@ -269,11 +269,26 @@ enum Then {
     Pinned,
 }
 
+/// What the files hold, in blocks, and one for each file. Their number alone
+/// says little: the same space takes many small files or few large ones.
+fn held(fs: &mut Fs<MemDevice>, names: &[String]) -> u64 {
+    let root = fs.root();
+    names
+        .iter()
+        .map(|name| {
+            let mut txn = fs.begin();
+            let file = fs.lookup(Some(&mut txn), &root, name).unwrap();
+            1 + fs.stat(Some(&mut txn), &file).unwrap().size.div_ceil(BLOCK as u64)
+        })
+        .sum()
+}
+
 /// Fills a pool and removes every file again. Answers what was refused.
 fn fill_and_empty(version: u32, blocks: u64, way: usize, then: Then) -> Option<String> {
     let context = format!("version {version}, {blocks} blocks, way {way}, {then:?}");
     let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version, ..options() }).unwrap();
     let names = fill(&mut fs, way);
+    let went_in = held(&mut fs, &names);
     let mut pinned = false;
     if then == Then::Pinned {
         let head = fs.commits().unwrap().last().unwrap().sequence;
@@ -321,8 +336,9 @@ fn fill_and_empty(version: u32, blocks: u64, way: usize, then: Then) -> Option<S
         for name in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
             let _ = fs.drop_commit(name);
         }
-        let again = fill(&mut fs, way).len();
-        assert!(again * 4 >= names.len() * 3, "{context}: {} files, then {again}", names.len());
+        let again = fill(&mut fs, way);
+        let now = held(&mut fs, &again);
+        assert!(now * 4 >= went_in * 3, "{context}: {went_in} blocks went in, then {now}");
     }
     (refused > 0).then(|| format!("{context}: {refused} of {} removals refused, the first is number {first:?}; {:?}", names.len(), fs.info()))
 }
