@@ -212,6 +212,8 @@ struct Start<'a> {
     arguments: Option<&'a [&'a [u8]]>,
     /// Its job's place in `jobs`.
     place: usize,
+    /// A line said of it with its number, before it can write.
+    said: Option<&'a str>,
 }
 
 struct Jobs {
@@ -485,6 +487,9 @@ impl Jobs {
                 status = Some(held);
             }
             let _ = writeln!(console, "started {number}");
+            if let Some(line) = start.said {
+                let _ = writeln!(console, "{line}");
+            }
             Ok(argument)
         });
         match started {
@@ -546,7 +551,7 @@ impl Jobs {
     }
 
     /// `launch` of a file that has been read.
-    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], arguments: &[&[u8]], pages: usize, place: usize) -> Result<u32, Refusal> {
+    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], arguments: &[&[u8]], pages: usize, place: usize, said: Option<&str>) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
         match loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE) {
@@ -581,6 +586,7 @@ impl Jobs {
             pages,
             arguments: Some(arguments),
             place,
+            said,
         };
         self.take_on(&start).map_err(|error| match error {
             RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
@@ -753,7 +759,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -783,7 +789,7 @@ impl System for Jobs {
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         if let Some((image, index)) = embedded {
-            let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place };
+            let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None };
             return self.take_on(&start).map_err(run_said);
         }
         let interrupt = self.interrupt;
@@ -801,15 +807,13 @@ impl System for Jobs {
         // SAFETY: `read_program` left `bytes` bytes mapped there, which
         // nothing writes until the capability is deleted below.
         let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
-        let started = self.launch_file(&launch, image, &arguments, pages, place);
+        let said = elsewhere.map(|called| {
+            let name = at.path.rsplit('/').next().unwrap_or("?");
+            alloc::format!("started {name} from {called}")
+        });
+        let started = self.launch_file(&launch, image, &arguments, pages, place, said.as_deref());
         // The program has its own copy.
         let _ = delete(file.memory);
-        if started.is_ok()
-            && let Some(called) = elsewhere
-        {
-            let name = at.path.rsplit('/').next().unwrap_or("?");
-            writeln!(self, "started {name} from {called}").map_err(|_| Refusal::Print)?;
-        }
         started
     }
 
