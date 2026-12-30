@@ -381,7 +381,8 @@ shell.
   else. No file, no network, no disk, no device.
 - **What it can still do:** the budget does not limit how many threads, domains,
   endpoints and notifications a program makes, and those tables are the whole
-  machine's (section 10). A program can take what is free and so disturb the
+  machine's (section 10). A program can take the domains and threads that are
+  free (its 64 capability places bound what it holds by name) and so disturb the
   running system, until it ends or is ended: nothing new starts, and a service
   that ended meanwhile could not be started again. A limit per budget (section
   11, wish 3) is what closes it. `x86-full-nvme-serve` starts such a program and
