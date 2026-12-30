@@ -1405,8 +1405,10 @@ impl<D: BlockDevice> Fs<D> {
         for id in self.file_ids(txn)? {
             let Some(old) = self.current_file(id)? else { continue };
             let forget = txn.forget.contains(&id);
-            // As `archive_versions` leaves them.
-            if !forget && (old.no_history() || old.changed >= next) {
+            // As `archive_versions` leaves them: in the same checkpoint it
+            // files nothing, but still takes over the items of the version
+            // whose bytes the file names, where that is an older one.
+            if !forget && (old.no_history() || (old.changed >= next && old.content == old.changed)) {
                 continue;
             }
             bytes += if old.inline() { old.size + ITEM } else { old.size.div_ceil(old.chunk_size().max(1)) * ITEM };
@@ -1667,7 +1669,8 @@ impl<D: BlockDevice> Fs<D> {
                 if created {
                     record.created = next;
                 }
-                if owns {
+                // A file with the mark has one version, which owns its bytes.
+                if owns || (self.version == VERSION_2 && record.no_history()) {
                     record.content = next;
                 }
                 txn.update(at, record.encode());
