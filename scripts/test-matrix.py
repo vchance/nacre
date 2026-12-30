@@ -44,6 +44,7 @@ import hashlib
 import glob
 import importlib.util
 import itertools
+import json
 import os
 import random
 import re
@@ -6722,12 +6723,13 @@ def lua_elf():
     target_dir = os.path.join(ROOT, "target", "posix-c")
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
     env.pop("RUSTFLAGS", None)
-    shutil.rmtree(os.path.join(target_dir, "x86_64-unknown-none", "release", "build"), ignore_errors=True)
-    subprocess.run(["cargo", "build", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
-                    "--target-dir", target_dir], cwd=os.path.join(ROOT, "posix"), check=True, env=env)
-    built = glob.glob(os.path.join(target_dir, "x86_64-unknown-none", "release", "build", "nacre-lua-*", "out", "c0.o"))
-    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "posix-float.py"), os.path.dirname(built[0])],
-                   check=True)
+    # Cargo says where the build script left its objects.
+    said = subprocess.run(["cargo", "build", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
+                           "--target-dir", target_dir, "--message-format=json-render-diagnostics"],
+                          cwd=os.path.join(ROOT, "posix"), check=True, env=env, stdout=subprocess.PIPE, text=True).stdout
+    out_dirs = [message["out_dir"] for message in map(json.loads, said.splitlines())
+                if message["reason"] == "build-script-executed" and "nacre-lua" in message["package_id"]]
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "posix-float.py"), out_dirs[0]], check=True)
     with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "lua"), "rb") as f:
         return f.read()
 
