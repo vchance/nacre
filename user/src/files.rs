@@ -778,6 +778,50 @@ impl Session {
         Ok((words[0], words[1], words[2] != 0))
     }
 
+    /// A grant for a program: of the handles in `roots`, each with the rights
+    /// asked for, through which at most `mebibytes` are stored (0: any
+    /// amount). Answers the capability to open a session of it with, and its
+    /// number for [`Session::underive`].
+    pub fn derive(&mut self, roots: &[(u64, u64)], mebibytes: u64) -> Result<(u64, u64), Error> {
+        let mut input = [0; proto::ROOTS * proto::ROOT_BYTES];
+        if roots.len() > proto::ROOTS {
+            return Err(Error::Status(status::INVALID));
+        }
+        for (into, (handle, rights)) in input.chunks_exact_mut(proto::ROOT_BYTES).zip(roots) {
+            into[..8].copy_from_slice(&handle.to_le_bytes());
+            into[8..].copy_from_slice(&rights.to_le_bytes());
+        }
+        let bytes = roots.len() * proto::ROOT_BYTES;
+        if !self.open {
+            return Err(Error::Gone);
+        }
+        // SAFETY: as in `request_once`.
+        if let Err(lost) = unsafe { guarded::copy_out(&input[..bytes], self.base() as *mut u8) } {
+            return Err(self.lost(lost));
+        }
+        let asked = Message::new(op::DERIVE, [0, 0, bytes as u64, mebibytes]);
+        let answer = match call(self.endpoint, &asked, 1, self.deadline) {
+            Ok(answer) => answer,
+            Err(crate::Error::Gone | crate::Error::NoCapability) => {
+                self.drop_side();
+                return Err(Error::Restarted);
+            }
+            Err(error) => return Err(Error::Call(error)),
+        };
+        if answer.label != status::OK {
+            if answer.label == status::NO_SESSION {
+                self.drop_side();
+            }
+            return Err(Error::Status(answer.label));
+        }
+        Ok((u64::from(answer.slots[0]), answer.words[0]))
+    }
+
+    /// The derived grant of this number is gone, and every session of it.
+    pub fn underive(&mut self, number: u64) -> Result<(), Error> {
+        self.request(op::UNDERIVE, [number, 0, 0, 0], &[]).map(|_| ())
+    }
+
     /// Closes the session.
     pub fn close(mut self) -> Result<(), Error> {
         self.close_inner()

@@ -190,6 +190,8 @@ struct Job {
     /// The program's budget, which pays for it and all it makes: destroying
     /// it ends the program and takes everything back.
     budget: u64,
+    /// The number of its derived grant of folders, taken away when it ends.
+    folders: Option<u64>,
 }
 
 /// What a job is called: the image's name, or the last part of the file's
@@ -236,6 +238,18 @@ struct Start<'a> {
     files: &'a [(&'a str, u64)],
     /// What `--lib` names, read and checked.
     libraries: &'a [Joined<'a>],
+    /// What `--read` names of the pool.
+    folders: Option<&'a Folders>,
+}
+
+/// The folders and files of the pool that a program is handed: one derived
+/// grant of them all.
+struct Folders {
+    /// The capability the program opens its session with.
+    capability: u64,
+    number: u64,
+    /// What the program opens each as, in the order of the grant's handles.
+    paths: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// A shared library to be joined to a program.
@@ -414,6 +428,11 @@ impl Jobs {
                 if let Err(error) = reclaim(job) {
                     println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
                 }
+                if let Some(number) = job.folders
+                    && !self.off.files_off()
+                {
+                    storage::ungrant(number, FILES);
+                }
                 self.jobs[place] = None;
                 self.ended += 1;
             }
@@ -578,6 +597,10 @@ impl Jobs {
         for (i, &(_, memory)) in start.files.iter().enumerate() {
             capabilities.push(Give { from: memory, to: FIRST_FILE + i as u64, rights: rights::READ, badge: 0 });
         }
+        let granted = FIRST_FILE + start.files.len() as u64;
+        if let Some(folders) = start.folders {
+            capabilities.push(Give { from: folders.capability, to: granted, rights: SEND | GRANT, badge: 0 });
+        }
         let program = Program {
             name,
             image: start.image,
@@ -615,6 +638,9 @@ impl Jobs {
                 for (i, &(path, _)) in files.iter().enumerate() {
                     let slot = FIRST_FILE + i as u64;
                     handles.push(start::Handle { name: path, kind: start::kind::FILE, slot, rights: rights::READ as u32 });
+                }
+                for path in start.folders.iter().flat_map(|f| &f.paths) {
+                    handles.push(start::Handle { name: path, kind: start::kind::PATH, slot: granted, rights: storage::READING as u32 });
                 }
                 let page = STATUSES.part(place * 4096, 4096);
                 let (exports, starts) = if libraries.is_empty() {
@@ -684,6 +710,7 @@ impl Jobs {
             status,
             domain,
             budget,
+            folders: start.folders.map(|f| f.number),
         });
         Ok(self.number)
     }
@@ -703,31 +730,31 @@ impl Jobs {
         }
     }
 
-    /// Reads what `--read` names, one object each, into `files`, with what
-    /// the program opens it as. The IMAGE spot is free again when this
-    /// returns.
-    fn hand_over(&mut self, launch: &Launch<'_>, files: &mut alloc::vec::Vec<(alloc::string::String, u64)>) -> Result<(), Refusal> {
+    /// Gathers what `--read` names: a stick's files are read, one object
+    /// each, into `files`; the pool's folders and files become one derived
+    /// grant in `folders`. Both with what the program opens them as. The IMAGE
+    /// spot is free again when this returns.
+    fn hand_over(
+        &mut self,
+        launch: &Launch<'_>,
+        files: &mut alloc::vec::Vec<(alloc::string::String, u64)>,
+        folders: &mut Option<Folders>,
+    ) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
         let mut left = storage::PROGRAM_MOST;
+        // The pool's: their paths there, and what the program opens them as.
+        let (mut there, mut opened_as) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
         for path in launch.reads.iter().copied().flatten() {
             let at = At::typed(path);
             let place = match at.volume {
                 Some(name) => self.place(name, at.path)?,
                 None => self.unnamed()?,
             };
-            let file = match place {
-                Place::Pool => {
-                    self.files_there()?;
-                    // Without a name, as it was typed.
-                    let pool = if at.volume.is_some() { at.path } else { path };
-                    self.attended(|_| storage::read_handed(pool, FILES, interrupt, IMAGE, left))?
-                }
-                Place::Stick { called, session } => {
-                    let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
-                    file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?
-                }
+            // `.` and `..` as the program's `open` takes them.
+            let Ok(full) = nacre_posix::path::Full::of(at.path.as_bytes()) else {
+                return Err(Refusal::Said("not a name for a file"));
             };
-            left -= file.bytes as u64;
+            let resolved = core::str::from_utf8(full.bytes()).unwrap_or_default();
             // The name or alias as it was typed, in its own letter case.
             let opened = match at.volume {
                 Some(name) => {
@@ -737,11 +764,28 @@ impl Jobs {
                     } else {
                         own.make_ascii_lowercase();
                     }
-                    alloc::format!("/vol/{own}/{}", at.path)
+                    alloc::format!("/vol/{own}/{resolved}")
                 }
+                // As typed: the program reads it from the top.
                 None => path.into(),
             };
-            files.push((opened, file.memory));
+            match place {
+                Place::Pool => {
+                    self.files_there()?;
+                    there.push(alloc::string::String::from(resolved));
+                    opened_as.push(opened);
+                }
+                Place::Stick { called, session } => {
+                    let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
+                    let file = file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
+                    left -= file.bytes as u64;
+                    files.push((opened, file.memory));
+                }
+            }
+        }
+        if !there.is_empty() {
+            let (capability, number) = self.attended(|_| storage::grant(&there, FILES))?;
+            *folders = Some(Folders { capability, number, paths: opened_as });
         }
         Ok(())
     }
@@ -858,6 +902,7 @@ impl Jobs {
         pages: usize,
         place: usize,
         said: Option<&str>,
+        folders: Option<&Folders>,
     ) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
@@ -902,6 +947,7 @@ impl Jobs {
             said,
             files,
             libraries: &libraries,
+            folders,
         };
         self.take_on(&start).map_err(|error| match error {
             RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
@@ -1181,7 +1227,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[] })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], folders: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1201,6 +1247,7 @@ impl System for Jobs {
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         let mut files = alloc::vec::Vec::new();
+        let mut folders = None;
         let mut libraries = alloc::vec::Vec::new();
         let is_file = embedded.is_none();
         if !is_file && launch.libs[0].is_some() {
@@ -1211,7 +1258,7 @@ impl System for Jobs {
         // The program's file, once it is read.
         let mut program = None;
         let reading = |shell: &mut Self| {
-            shell.hand_over(&launch, &mut files)?;
+            shell.hand_over(&launch, &mut files, &mut folders)?;
             shell.read_libraries(&launch, &mut libraries)?;
             let file = match is_file {
                 true => {
@@ -1252,13 +1299,13 @@ impl System for Jobs {
         let started = read.and_then(|()| {
             // Said before the program can write: what it opens a volume's
             // file as.
-            for (path, (opened, _)) in launch.reads.iter().copied().flatten().zip(&held) {
-                if At::typed(path).volume.is_some() {
+            for opened in held.iter().map(|(name, _)| *name).chain(folders.iter().flat_map(|f: &Folders| f.paths.iter().map(alloc::string::String::as_str))) {
+                if opened.starts_with("/vol/") {
                     writeln!(self, "--read: it opens that as {opened}").map_err(|_| Refusal::Print)?;
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[] };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], folders: folders.as_ref() };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = &program else {
@@ -1271,7 +1318,7 @@ impl System for Jobs {
                 let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
-            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref())
+            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref(), folders.as_ref())
         });
         // The program, if there is one, has its own copy of its file and of
         // the libraries, and holds what was handed to it. What was read goes
@@ -1285,6 +1332,14 @@ impl System for Jobs {
         }
         for (_, memory) in files {
             let _ = delete(memory);
+        }
+        if let Some(folders) = folders {
+            // The program has its own capability. One that was not started
+            // leaves no grant.
+            let _ = delete(folders.capability);
+            if started.is_err() && !self.off.files_off() {
+                storage::ungrant(folders.number, FILES);
+            }
         }
         started
     }

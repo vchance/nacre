@@ -95,6 +95,33 @@ needs the source handle's rights to include the target's** (F-9, fixed in
 the core). History is a right like the others (`HISTORY`): a grant without
 it gets no version list, no older version and no folder as it was (12s.4).
 
+### 3.1 A grant made by a client (`DERIVE`)
+
+A program is handed folders and files by a grant that the shell has the service
+make (`docs/design-posix.md` 8.1). `DERIVE` names handles of the asking session,
+each of which carries `GRANT`, and the rights wanted of each: at most read,
+write, append, look up, list, create and remove, and never more than the handle
+has. The service answers with a capability badged for the new grant. A session
+opened through it has those objects as its handles 1, 2 and so on, which it
+cannot release, and nothing else: no root of the volume, and no way up.
+
+- **One session at a time.** An `OPEN` through it takes the place of the session
+  before, so that its holder cannot take the others' places.
+- **It lasts until `UNDERIVE`**, asked by a session of the grant that made it,
+  or until the service ends. Its sessions go with it. At most 16 are kept.
+- **What its sessions are refused** whatever the rights: history (no right to
+  it), mapping, `DERIVE`, the never-purge mark (set, cleared or made with), and
+  requests on the whole volume.
+- **A cap** of 0 to 2^20 - 1 MiB may be put on what is stored through it,
+  counted as for any capped grant (`docs/design-storage-fairness.md`). A capped
+  grant derives none, since what the new one stored would not count against it.
+- The grant is of the objects and not of their names: a folder moved is reached
+  where it went; one removed answers `REMOVED`, and a new one of its name is not
+  reached. After the pool was opened again, one that was never written is gone,
+  as a session's handle is.
+- The badge holds the instance, so that after a restart of the service no old
+  capability matches a new grant.
+
 ## 4. Sessions
 
 `CALL E: OPEN (version)`, on the grant's capability, moving one capability:
@@ -173,6 +200,8 @@ request alone".
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
 | 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+| 35 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
+| 36 | `UNDERIVE` | the grant's number | | | |
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
@@ -359,6 +388,7 @@ The client library adds what the kernel says of the call itself
 | What | Limit | Past it |
 |---|---|---|
 | Sessions | 8 | `FULL` at `OPEN` |
+| Derived grants, and the roots of one | 16 and 8 | `FULL`; `INVALID` |
 | A session's buffer, and so one `READ` or `WRITE` | 64 KiB | `TOO_LARGE`; a read is cut to it |
 | Handles a session | 32, the grant's among them | `FULL` |
 | Open transactions a session | 2 | `FULL` |

@@ -60,6 +60,12 @@ pub mod kind {
     /// eight little-endian bytes, and then its bytes. The handle's name is
     /// the path it was handed over under.
     pub const FILE: u32 = 3;
+    /// A folder or a file of the file service, which the program opens below
+    /// the handle's name, a path from the top. The slot is the capability of
+    /// a derived grant (`docs/filesystem-service.md` 3.1), the same for all of
+    /// them: the n-th handle of this kind of one slot is the handle `n` of a
+    /// session opened through it. The rights are the file service's.
+    pub const PATH: u32 = 4;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1253,3 +1253,181 @@ fn a_write_that_meets_damage_gives_its_transaction_up() {
         assert_eq!(rig.read(s, file, chunk - 10, 10).unwrap(), b"aaaaaaaaaa");
     }
 }
+
+/// What `DERIVE` is asked: a handle and rights for each root.
+fn roots(asked: &[(u64, u16)]) -> Vec<u8> {
+    asked.iter().flat_map(|&(handle, rights)| [handle, u64::from(rights)]).flat_map(u64::to_le_bytes).collect()
+}
+
+fn derive<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize, asked: &[(u64, u16)], cap: u64) -> Result<u64, u32> {
+    let input = roots(asked);
+    match rig.call(slot, op::DERIVE, [0, 0, input.len() as u64, cap], &input) {
+        (status::OK, words, _) => Ok(words[0]),
+        (status, ..) => Err(status),
+    }
+}
+
+const READING: u16 = Rights::READ.0 | Rights::LOOKUP.0 | Rights::LIST.0;
+const WRITING: u16 = proto::GIVEN as u16;
+
+/// The shell's session with `/in/a`, `/out/`, `/secret/s`, and handles of `in` and `out`.
+fn granting() -> (Rig<MemDevice>, usize, u64, u64) {
+    let mut rig = rig();
+    let shell = rig.open(Rights::ALL).unwrap();
+    let inside = rig.create(shell, ROOT_HANDLE, "in", kind::DIR);
+    let out = rig.create(shell, ROOT_HANDLE, "out", kind::DIR);
+    let secret = rig.create(shell, ROOT_HANDLE, "secret", kind::DIR);
+    let a = rig.create(shell, inside, "a", kind::FILE);
+    rig.write(shell, a, 0, b"inside");
+    let s = rig.create(shell, secret, "s", kind::FILE);
+    rig.write(shell, s, 0, b"secret");
+    (rig, shell, inside, out)
+}
+
+fn opened(rig: &mut Rig<MemDevice>, badge: u64) -> Result<usize, u32> {
+    rig.service.open(badge, proto::VERSION, rig.now).map(|o| o.slot)
+}
+
+#[test]
+fn a_derived_grant_reaches_its_roots_and_nothing_else() {
+    let (mut rig, shell, inside, out) = granting();
+    let badge = derive(&mut rig, shell, &[(inside, READING), (out, WRITING)], 0).unwrap();
+    assert_eq!(badge & proto::DERIVED_BADGE, proto::DERIVED_BADGE);
+    let program = opened(&mut rig, badge).unwrap();
+    // Its handles 1 and 2 are the folders, in the order asked for.
+    let a = rig.lookup(program, 1, "a").unwrap();
+    assert_eq!(rig.read(program, a, 0, 64).unwrap(), b"inside");
+    assert_eq!(rig.lookup(program, 1, "../secret"), Err(status::BAD_NAME));
+    assert_eq!(rig.lookup(program, 1, "secret"), Err(status::NOT_FOUND));
+    assert_eq!(rig.lookup(program, 2, "s"), Err(status::NOT_FOUND));
+    // No third root, and the roots stay.
+    assert_eq!(rig.lookup(program, 3, "a").unwrap_err(), status::NOT_DIR);
+    for root in [1, 2] {
+        assert_eq!(rig.call(program, op::RELEASE, [root, 0, 0, 0], &[]).0, status::INVALID);
+    }
+    // Reading only: nothing is changed below the first.
+    assert_eq!(rig.call(program, op::WRITE, [a, 0, 0, 1], b"x").0, status::DENIED);
+    assert_eq!(rig.call(program, op::REMOVE, [1, 0, 1, 0], b"a").0, status::DENIED);
+    assert_eq!(rig.call(program, op::CREATE, [1, 0, 1, kind::FILE], b"b").0, status::DENIED);
+    // And it gives no grant of its own.
+    assert_eq!(derive(&mut rig, program, &[(1, READING)], 0), Err(status::DENIED));
+    // Writing: below the second, and not from the first into it.
+    let made = rig.create(program, 2, "made", kind::FILE);
+    rig.write(program, made, 0, b"new");
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 2, 1 | 1 << 32], b"aa").0, status::DENIED);
+    assert_eq!(rig.call(program, op::RENAME, [2, 0, 1, 4 | 1 << 32], b"madem").0, status::DENIED);
+    // No history, no mark that would keep the pool full, no whole-volume request.
+    for (label, words) in [(op::VERSIONS, [made, 0, 0, 0]), (op::OPEN_AT, [made, 1, 0, 0]), (op::SET_NEVER_PURGE, [made, 0, 1, 0]), (op::COMMITS, [1, 0, 0, 0])] {
+        assert_eq!(rig.call(program, label, words, &[]).0, status::DENIED, "{label}");
+    }
+    let marked = rig.call(program, op::CREATE, [2, 0, 1, kind::FILE | mark::NEVER_PURGE << 8], b"k");
+    assert_eq!(marked.0, status::DENIED);
+}
+
+#[test]
+fn what_derive_refuses() {
+    let (mut rig, shell, inside, _) = granting();
+    // More than may be given, nothing, a handle that is none, too many, a part of a root.
+    assert_eq!(derive(&mut rig, shell, &[(inside, Rights::HISTORY.0)], 0), Err(status::INVALID));
+    assert_eq!(derive(&mut rig, shell, &[(inside, 0)], 0), Err(status::INVALID));
+    assert_eq!(derive(&mut rig, shell, &[(99, READING)], 0), Err(status::BAD_HANDLE));
+    assert_eq!(derive(&mut rig, shell, &[], 0), Err(status::INVALID));
+    assert_eq!(derive(&mut rig, shell, &[(inside, READING); proto::ROOTS + 1], 0), Err(status::INVALID));
+    assert_eq!(rig.call(shell, op::DERIVE, [0, 0, 15, 0], &[0; 15]).0, status::INVALID);
+    assert_eq!(derive(&mut rig, shell, &[(inside, READING)], proto::DERIVED_CAP_MOST + 1), Err(status::INVALID));
+    // A grant without `GRANT` derives nothing, and a capped one none either.
+    let plain = rig.open(Rights(READING)).unwrap();
+    assert_eq!(derive(&mut rig, plain, &[(ROOT_HANDLE, READING)], 0), Err(status::DENIED));
+    let capped = opened(&mut rig, proto::capped(0x3_0000 | u64::from(Rights::ALL.0), 1)).unwrap();
+    assert_eq!(derive(&mut rig, capped, &[(ROOT_HANDLE, READING)], 0), Err(status::DENIED));
+    // A badge nobody made.
+    assert_eq!(opened(&mut rig, proto::derived(0, 500, 0)), Err(status::DENIED));
+    // Rights are never more than the source's.
+    let looking = rig.open(Rights(Rights::GRANT.0 | READING)).unwrap();
+    let badge = derive(&mut rig, looking, &[(ROOT_HANDLE, WRITING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::CREATE, [1, 0, 1, kind::FILE], b"b").0, status::DENIED);
+    // And the table is bounded.
+    for _ in 0..proto::GRANTS - 1 {
+        derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
+    }
+    assert_eq!(derive(&mut rig, shell, &[(inside, READING)], 0), Err(status::FULL));
+}
+
+#[test]
+fn a_derived_grant_has_one_session_and_ends_with_underive() {
+    let (mut rig, shell, inside, _) = granting();
+    let badge = derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
+    let first = opened(&mut rig, badge).unwrap();
+    let sessions = rig.service.sessions();
+    // A second open takes the first's place, not another of the service's.
+    for _ in 0..SESSIONS * 2 {
+        assert_eq!(opened(&mut rig, badge), Ok(first));
+    }
+    assert_eq!(rig.service.sessions(), sessions);
+    // Only the grant that made it takes it away.
+    // Any session of that grant.
+    let other = rig.open(Rights::ALL).unwrap();
+    let of_others = rig.service.open(0x2_0000 | u64::from(Rights::ALL.0), proto::VERSION, rig.now).unwrap().slot;
+    assert_eq!(rig.call(of_others, op::UNDERIVE, [badge, 0, 0, 0], &[]).0, status::NOT_FOUND);
+    assert_eq!(rig.call(first, op::UNDERIVE, [badge, 0, 0, 0], &[]).0, status::NOT_FOUND);
+    assert_eq!(rig.call(other, op::UNDERIVE, [badge, 0, 0, 0], &[]).0, status::OK);
+    assert_eq!(rig.call(first, op::STAT, [1, 0, 0, 0], &[]).0, status::NO_SESSION);
+    assert_eq!(opened(&mut rig, badge), Err(status::DENIED));
+}
+
+#[test]
+fn a_derived_root_that_is_moved_or_removed() {
+    let (mut rig, shell, inside, out) = granting();
+    let badge = derive(&mut rig, shell, &[(inside, READING), (out, WRITING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    // Moved: the grant is of the folder, not of its name.
+    rig.ok(shell, op::RENAME | DURABLE, [ROOT_HANDLE, 0, out, 2 | 5 << 32], b"inmoved");
+    assert!(rig.lookup(program, 1, "a").is_ok());
+    // Removed, and another made under its name: the grant reaches neither.
+    let a = rig.lookup(shell, out, "moved/a").unwrap();
+    rig.ok(shell, op::REMOVE | DURABLE, [inside, 0, 1, 0], b"a");
+    assert_eq!(rig.call(shell, op::STAT, [a, 0, 0, 0], &[]).0, status::REMOVED);
+    rig.ok(shell, op::REMOVE | DURABLE, [out, 0, 5, 0], b"moved");
+    rig.create(shell, ROOT_HANDLE, "in", kind::DIR);
+    assert_eq!(rig.lookup(program, 1, "a"), Err(status::REMOVED));
+}
+
+#[test]
+fn a_derived_grant_stores_no_more_than_its_cap() {
+    let (mut rig, shell, _, out) = granting();
+    let badge = derive(&mut rig, shell, &[(out, WRITING)], 1).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    let file = rig.create(program, 1, "f", kind::FILE);
+    let piece = vec![7; BUFFER];
+    let mut stored = 0;
+    let end = loop {
+        match rig.call(program, op::WRITE | DURABLE, [file, 0, stored, BUFFER as u64], &piece).0 {
+            status::OK => stored += BUFFER as u64,
+            other => break other,
+        }
+        assert!(stored <= 4 << 20, "the cap held nothing back");
+    };
+    assert_eq!(end, status::NO_SPACE);
+    assert!(stored <= 1 << 20);
+    // Others go on.
+    let mine = rig.create(shell, out, "mine", kind::FILE);
+    rig.write(shell, mine, 0, &piece);
+}
+
+#[test]
+fn a_derived_grant_after_the_pool_lost_its_root() {
+    // A root made and not yet written is gone when the pool is opened again; its number goes to the next object.
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let shell = rig.open(Rights::ALL).unwrap();
+    let made = rig.ok(shell, op::CREATE, [ROOT_HANDLE, 0, 1, kind::DIR], b"d").0[0];
+    let badge = derive(&mut rig, shell, &[(made, WRITING)], 0).unwrap();
+    let program = rig.service.open(badge, proto::VERSION, rig.now).unwrap().slot;
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(rig.call(shell, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    rig.create(shell, ROOT_HANDLE, "other", kind::DIR);
+    assert_eq!(rig.call(program, op::STAT, [1, 0, 0, 0], &[]).0, status::REMOVED);
+    let again = rig.service.open(badge, proto::VERSION, rig.now).unwrap().slot;
+    assert_eq!(rig.call(again, op::STAT, [1, 0, 0, 0], &[]).0, status::REMOVED);
+}

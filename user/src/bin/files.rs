@@ -31,7 +31,7 @@ use nacre_files::service::{Clock, Config, Interrupted, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention};
 use user::files::{Error as Refused, Session, wiring};
-use user::rights::{READ, SEND, WRITE};
+use user::rights::{GRANT, READ, SEND, WRITE};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, call, clock, create_endpoint, create_notification, create_reply, delete,
     derive, guarded, map, println, receive, reply, revoke, send, slots, time, wait_until,
@@ -1100,9 +1100,25 @@ impl<D: BlockDevice + Clone> Server<D> {
                 user::storetime::report();
             }
         }
+        // A derived grant is its capability: made here, and moved with the
+        // answer to whoever asked.
+        let mut outcome = outcome;
+        let derived = (label == op::DERIVE && outcome.label == status::OK).then_some(outcome.words[0]);
+        if let Some(badge) = derived {
+            match derive(wiring::SERVICE, SEND | GRANT, badge) {
+                Ok(grant) => outcome = outcome.with_capabilities(&[grant as u16], true),
+                Err(_) => {
+                    self.service.forget_derived(badge);
+                    outcome = Message::new(status::FULL, [0; 4]);
+                }
+            }
+        }
         let mut sent = reply(answer, &outcome);
         if sent.is_err() && outcome.slots[0] != user::NO_SLOT {
             let _ = delete(u64::from(outcome.slots[0]));
+            if let Some(badge) = derived {
+                self.service.forget_derived(badge);
+            }
             place.unmap_version();
             if sent != Err(Error::Gone) {
                 sent = reply(answer, &Message::new(status::FULL, [0; 4]));

@@ -38,11 +38,47 @@ pub const CAP_SHIFT: u32 = 32;
 /// The badge of a grant with the rights and number of `grant` through which at
 /// most `mebibytes` are stored.
 pub const fn capped(grant: u64, mebibytes: u32) -> u64 {
-    assert!(mebibytes != 0 && mebibytes < 1 << 31 && grant >> CAP_SHIFT == 0);
+    assert!(mebibytes != 0 && mebibytes < 1 << 30 && grant >> CAP_SHIFT == 0);
     let badge = grant | (mebibytes as u64) << CAP_SHIFT;
     assert!(badge != REWIRE_BADGE);
     badge
 }
+/// Set in the badge of a grant made by [`op::DERIVE`], and in no grant of the
+/// root task's but [`REWIRE_BADGE`]. Below it: the MiB that may be stored
+/// through it (bits 40 to 59), the instance that made it (20 to 39) and a
+/// number never used again in that instance (0 to 19).
+pub const DERIVED_BADGE: u64 = 1 << 62;
+const DERIVED_NONCE_BITS: u32 = 20;
+const DERIVED_CAP_SHIFT: u32 = DERIVED_NONCE_BITS + INSTANCE_BITS;
+/// The most derived grants an instance makes.
+pub const DERIVED_MADE: u64 = 1 << DERIVED_NONCE_BITS;
+/// The most MiB a derived grant may be capped at.
+pub const DERIVED_CAP_MOST: u64 = (1 << 20) - 1;
+
+/// The badge of derived grant `nonce` of `instance`, through which at most
+/// `mebibytes` are stored (0: any amount).
+pub const fn derived(instance: u64, nonce: u64, mebibytes: u64) -> u64 {
+    assert!(instance <= MAX_INSTANCE as u64 && nonce < DERIVED_MADE && mebibytes <= DERIVED_CAP_MOST);
+    DERIVED_BADGE | mebibytes << DERIVED_CAP_SHIFT | instance << DERIVED_NONCE_BITS | nonce
+}
+
+/// The MiB that may be stored through the grant of this badge; 0 for any amount.
+pub const fn cap_mebibytes(grant: u64) -> u64 {
+    if grant & DERIVED_BADGE != 0 {
+        (grant >> DERIVED_CAP_SHIFT) & DERIVED_CAP_MOST
+    } else {
+        (grant & !SESSION_BADGE) >> CAP_SHIFT
+    }
+}
+
+/// The most folders and files one derived grant holds.
+pub const ROOTS: usize = 8;
+/// Derived grants the service keeps at once.
+pub const GRANTS: usize = 16;
+/// Bytes of one root in a [`op::DERIVE`]'s buffer: a handle and rights, eight
+/// bytes each.
+pub const ROOT_BYTES: usize = 16;
+
 /// Set in the badge of a session's endpoint capability, and never in a
 /// grant's.
 pub const SESSION_BADGE: u64 = 1 << 63;
@@ -163,13 +199,32 @@ pub mod op {
     /// buffer: the pool's identifier (16 bytes), then the volume's name in
     /// UTF-8 (`docs/design-volumes.md` 4). Any session may ask.
     pub const VOLUME: u32 = 34;
+    /// (-, -, bytes, MiB that may be stored, 0 for any) -> (the grant's
+    /// number, -, -, generation) and, moved with the answer, a capability to
+    /// open a session of it with. The buffer: for each of 1 to
+    /// [`super::ROOTS`] roots a handle of this session, which carries
+    /// `GRANT`, and the rights asked for ([`super::GIVEN`] at most; what the
+    /// handle lacks is left out). The session opened through it has the roots
+    /// as its handles 1, 2 and so on, and nothing else
+    /// (`docs/filesystem-service.md` 3.1).
+    pub const DERIVE: u32 = 35;
+    /// (the grant's number) -> (). The derived grant is gone, and every
+    /// session opened through it. Only for a session of the grant that made it.
+    pub const UNDERIVE: u32 = 36;
 }
+
+/// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:
+/// read, write, append, look up, list, create and remove. Never history,
+/// map, grant or admin.
+pub const GIVEN: u64 = 0b111_1111;
 
 /// The badge of the one capability that may send [`op::REWIRE`], which only
 /// the root task holds: no grant (a grant's low bits are rights) and no
 /// session (bit 63 is clear).
 pub const REWIRE_BADGE: u64 = 0x5257_4952_4500_0001;
 const _: () = assert!(REWIRE_BADGE & SESSION_BADGE == 0);
+// No derived grant has its badge.
+const _: () = assert!(REWIRE_BADGE & !(DERIVED_BADGE | ((1 << (DERIVED_CAP_SHIFT + 20)) - 1)) != 0);
 
 /// What an answer says.
 pub mod status {
@@ -274,7 +329,7 @@ pub mod mark {
 pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
     let [_, _, c, d] = words;
     let bytes = match label & OP_MASK {
-        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST => c,
+        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::DERIVE => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
         op::WRITE | op::APPEND | op::MAP_STORE => d,
         _ => 0,
