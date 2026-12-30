@@ -371,7 +371,10 @@ exception, drawn tightly:
 
 **Allowed by the owner on 2026-12-29, for testing:** the laptop's writing build
 starts programs from files, as `full` does everywhere. Report builds have no
-shell.
+shell. **What has run on a PC:** on the owner's laptop, 2026-12-30, the writing
+build of `c79aaf16`: `copy STARTCHK check`, `run /check exit 7`,
+`run /check reach`, `folder`, `rename` and `off` worked, as the owner reports.
+Lua, `run --read` and `startcheck`'s greedy run have not run there.
 
 - **A signed image then starts code that is not signed.** Secure Boot checks the
   image; it checks nothing that `run /path` reads. Whoever can write a file on
