@@ -1344,7 +1344,8 @@ fn what_derive_refuses() {
     assert_eq!(opened(&mut rig, proto::derived(0, 500, 0)), Err(status::DENIED));
     // Rights are never more than the source's.
     let looking = rig.open(Rights(Rights::GRANT.0 | READING)).unwrap();
-    let badge = derive(&mut rig, looking, &[(ROOT_HANDLE, WRITING)], 0).unwrap();
+    let folder = rig.lookup(looking, ROOT_HANDLE, "in").unwrap();
+    let badge = derive(&mut rig, looking, &[(folder, WRITING)], 0).unwrap();
     let program = opened(&mut rig, badge).unwrap();
     assert_eq!(rig.call(program, op::CREATE, [1, 0, 1, kind::FILE], b"b").0, status::DENIED);
     // And the table is bounded.
@@ -1675,4 +1676,48 @@ fn a_damaged_entry_is_said_to_be_damaged_and_the_others_are_listed() {
         }
     }
     assert!(damaged, "no block was found whose damage is some entries' alone");
+}
+
+/// Programs take no more places than their share, so that the shell and what
+/// else the root task serves can always open one.
+#[test]
+fn derived_grants_leave_places_for_the_others() {
+    let (mut rig, shell, inside, _) = granting();
+    let badges: Vec<u64> = (0..proto::DERIVED_SESSIONS + 1).map(|_| derive(&mut rig, shell, &[(inside, READING)], 0).unwrap()).collect();
+    for &badge in &badges[..proto::DERIVED_SESSIONS] {
+        opened(&mut rig, badge).unwrap();
+    }
+    assert_eq!(opened(&mut rig, badges[proto::DERIVED_SESSIONS]), Err(status::FULL));
+    // One that holds a place may open again, and the others still find one.
+    opened(&mut rig, badges[0]).unwrap();
+    rig.open(Rights::ALL).unwrap();
+    // An idle one of theirs makes room for one of theirs.
+    rig.now += 61 * SECOND;
+    opened(&mut rig, badges[proto::DERIVED_SESSIONS]).unwrap();
+}
+
+/// What the program of the service does when whoever made grants has ended.
+#[test]
+fn the_grants_of_a_maker_that_is_gone_end() {
+    let (mut rig, shell, inside, _) = granting();
+    let by = rig.service.grant_of(shell).unwrap();
+    let first = derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
+    let second = derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
+    let program = opened(&mut rig, first).unwrap();
+    assert_eq!(rig.service.end_made_by(by + 1), 0);
+    assert_eq!(rig.service.end_made_by(by), 1 << program);
+    assert_eq!(rig.call(program, op::STAT, [1, 0, 0, 0], &[]).0, status::NO_SESSION);
+    assert_eq!(opened(&mut rig, first), Err(status::DENIED));
+    assert_eq!(opened(&mut rig, second), Err(status::DENIED));
+}
+
+#[test]
+fn a_derived_grant_is_told_nothing_of_the_volume_and_the_top_is_not_derived() {
+    let (mut rig, shell, inside, _) = granting();
+    let badge = derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    for operation in [op::INFO, op::VOLUME] {
+        assert_eq!(rig.call(program, operation, [0; 4], &[]).0, status::DENIED, "{operation}");
+    }
+    assert_eq!(derive(&mut rig, shell, &[(ROOT_HANDLE, READING)], 0), Err(status::DENIED));
 }

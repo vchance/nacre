@@ -147,6 +147,10 @@ impl Handle {
     pub fn commit(&self) -> Option<u64> {
         self.at
     }
+    /// Whether it names the volume's top folder.
+    pub fn is_top(&self) -> bool {
+        self.object == ROOT
+    }
     /// This handle for an object that is not there and never will be: every use
     /// of it finds nothing. For a holder whose object was lost before it was
     /// written ([`Fs::has_made`]).

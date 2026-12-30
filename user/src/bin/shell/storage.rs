@@ -821,12 +821,15 @@ pub fn grant(paths: &[alloc::string::String], grant: u64) -> Result<(u64, u64), 
     made
 }
 
-/// The derived grant of `number` is gone, and any session of it.
-pub fn ungrant(number: u64, grant: u64) {
-    if let Ok(mut session) = open(grant) {
-        let _ = session.underive(number);
-        let _ = session.close();
-    }
+/// Takes the derived grant of `number` away, and any session of it. `false`
+/// if that could not be asked for now: all places of the service are taken, or
+/// its driver is being replaced.
+pub fn ungrant(number: u64, grant: u64) -> bool {
+    let Ok(mut session) = open(grant) else { return false };
+    // One that the service does not know is gone already.
+    let gone = matches!(session.underive(number), Ok(()) | Err(Error::Status(status::NOT_FOUND)));
+    let _ = session.close();
+    gone
 }
 
 /// Read, look up and list: what `--read` gives below a folder, or of a file.

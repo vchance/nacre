@@ -16,7 +16,7 @@ use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Open
 use crate::attach::{self, Resolution};
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
-    DERIVED_BADGE, DERIVED_CAP_MOST, DERIVED_MADE, GENERATION_SHIFT, GIVEN, GRANTS, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
+    DERIVED_BADGE, DERIVED_CAP_MOST, DERIVED_MADE, DERIVED_SESSIONS, GENERATION_SHIFT, GIVEN, GRANTS, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
     ROOT_BYTES, ROOTS,
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
@@ -451,10 +451,17 @@ impl<D: BlockDevice + Clone> Service<D> {
             return Err(status::DENIED);
         }
         let held = self.sessions.iter().position(|s| derived && s.as_ref().is_some_and(|s| s.grant == grant));
-        let slot = match held.or_else(|| self.sessions.iter().position(Option::is_none)) {
+        let of_derived = |s: &Option<Session>| s.as_ref().is_some_and(|s| s.grant & DERIVED_BADGE != 0);
+        // Their share of the places is used up: only one of theirs that is
+        // idle makes room.
+        let share_used = derived && held.is_none() && self.sessions.iter().filter(|s| of_derived(s)).count() >= DERIVED_SESSIONS;
+        let free = self.sessions.iter().position(Option::is_none).filter(|_| !share_used);
+        let slot = match held.or(free) {
             Some(slot) => slot,
             None => {
-                let idlest = (0..SESSIONS).min_by_key(|&slot| self.sessions[slot].as_ref().map_or(0, |s| s.used));
+                let idlest = (0..SESSIONS)
+                    .filter(|&slot| !share_used || of_derived(&self.sessions[slot]))
+                    .min_by_key(|&slot| self.sessions[slot].as_ref().map_or(0, |s| s.used));
                 match idlest {
                     Some(slot) if self.sessions[slot].as_ref().is_some_and(|s| now.saturating_sub(s.used) > self.config.idle) => slot,
                     _ => return Err(status::FULL),
@@ -525,6 +532,35 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             keep
         });
+    }
+
+    /// The grant the session in `slot` is of.
+    pub fn grant_of(&self, slot: usize) -> Option<u64> {
+        self.sessions.get(slot)?.as_ref().map(|s| s.grant)
+    }
+
+    /// Every grant that sessions of the grant `by` made ends, with its
+    /// sessions: whoever made them is gone. Answers the places closed, bit `n`
+    /// for the place `n`.
+    pub fn end_made_by(&mut self, by: u64) -> u8 {
+        let mut closed = 0;
+        while let Some(at) = self.derived.iter().position(|d| d.by == by) {
+            closed |= self.end_derived(at);
+        }
+        closed
+    }
+
+    fn end_derived(&mut self, at: usize) -> u8 {
+        let grant = self.derived.remove(at).badge;
+        let mut closed = 0;
+        for slot in 0..SESSIONS {
+            if self.sessions[slot].as_ref().is_some_and(|s| s.grant == grant) {
+                self.close(slot);
+                closed |= 1 << slot;
+            }
+        }
+        self.ledger.forget(grant);
+        closed
     }
 
     /// The program could not give the capability of the derived grant of
@@ -1156,13 +1192,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(at) = self.derived.iter().position(|d| d.badge == grant && d.by == by) else {
             return status::NOT_FOUND;
         };
-        self.derived.remove(at);
-        for slot in 0..SESSIONS {
-            if self.sessions[slot].as_ref().is_some_and(|s| s.grant == grant) {
-                self.close(slot);
-            }
-        }
-        self.ledger.forget(grant);
+        self.end_derived(at);
         status::OK
     }
 
@@ -1247,6 +1277,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let (result, output) = session.demand(fs, ledger, label, words, buffer)?;
                 Ok(([result[0], result[1], result[2], generation], output))
             }
+            // What a program that was handed folders has no use for.
+            op::INFO | op::VOLUME if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::VOLUME => {
                 // A name is at most a record's, far less than the buffer.
@@ -1534,6 +1566,11 @@ impl<D: BlockDevice + Clone> Service<D> {
                         return refuse(status::INVALID);
                     }
                     if !handle.rights().has(Rights::GRANT) || handle.commit().is_some() {
+                        return refuse(status::DENIED);
+                    }
+                    // The top is every name there is, also those that are
+                    // the shell's.
+                    if handle.is_top() {
                         return refuse(status::DENIED);
                     }
                     alive(fs, None, &handle)?;

@@ -75,6 +75,9 @@ pub const fn cap_mebibytes(grant: u64) -> u64 {
 pub const ROOTS: usize = 8;
 /// Derived grants the service keeps at once.
 pub const GRANTS: usize = 16;
+/// The most sessions of derived grants at once: the other places are kept for
+/// the grants the root task gave, so that programs cannot take the shell's.
+pub const DERIVED_SESSIONS: usize = SESSIONS - 2;
 /// Bytes of one root in a [`op::DERIVE`]'s buffer: a handle and rights, eight
 /// bytes each.
 pub const ROOT_BYTES: usize = 16;

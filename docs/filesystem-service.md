@@ -106,12 +106,19 @@ opened through it has those objects as its handles 1, 2 and so on, which it
 cannot release, and nothing else: no root of the volume, and no way up.
 
 - **One session at a time.** An `OPEN` through it takes the place of the session
-  before, so that its holder cannot take the others' places.
+  before, so that its holder cannot take the others' places. All derived grants
+  together hold at most 6 of the 8: the rest is for the grants the root task
+  gave.
 - **It lasts until `UNDERIVE`**, asked by a session of the grant that made it,
-  or until the service ends. Its sessions go with it. At most 16 are kept.
+  until the program that made it ends (the service keeps the token of its
+  session), or until the service ends. Its sessions go with it. At most 16 are
+  kept.
+- **The top folder is not derived**: it holds every name, also the shell's own.
 - **What its sessions are refused** whatever the rights: history (no right to
-  it), mapping, `DERIVE`, the never-purge mark (set, cleared or made with), and
-  requests on the whole volume.
+  it), mapping, `DERIVE`, the never-purge mark (set, cleared or made with),
+  `INFO`, `VOLUME` and the other requests on the whole volume. `SYNC` is not
+  refused. Commit numbers and the pool's generation are in its answers, as in
+  everyone's.
 - **A cap** of 0 to 2^20 - 1 MiB may be put on what is stored through it,
   counted as for any capped grant (`docs/design-storage-fairness.md`). A capped
   grant derives none, since what the new one stored would not count against it.

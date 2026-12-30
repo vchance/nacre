@@ -337,6 +337,9 @@ struct Jobs {
     /// A command of the shell\'s own is being watched for it.
     watched: bool,
     jobs: [Option<Job>; RUNNING],
+    /// Derived grants that are to be taken away and have not been: asked again
+    /// at the next `reap`, since the service keeps only so many.
+    stale: alloc::vec::Vec<u64>,
     /// How many of `jobs` are used.
     running_most: usize,
     /// The last number given.
@@ -428,14 +431,18 @@ impl Jobs {
                 if let Err(error) = reclaim(job) {
                     println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
                 }
-                if let Some(number) = job.folders
-                    && !self.off.files_off()
-                {
-                    storage::ungrant(number, FILES);
-                }
+                self.stale.extend(job.folders);
                 self.jobs[place] = None;
                 self.ended += 1;
             }
+        }
+        self.ungrant();
+    }
+
+    /// Takes away the derived grants that no program has any more.
+    fn ungrant(&mut self) {
+        if !self.off.files_off() {
+            self.stale.retain(|&number| !storage::ungrant(number, FILES));
         }
     }
 
@@ -784,6 +791,8 @@ impl Jobs {
             }
         }
         if !there.is_empty() {
+            // Those that wait to be taken away may be what has no room.
+            self.ungrant();
             let (capability, number) = self.attended(|_| storage::grant(&there, FILES))?;
             *folders = Some(Folders { capability, number, paths: opened_as });
         }
@@ -1337,8 +1346,9 @@ impl System for Jobs {
             // The program has its own capability. One that was not started
             // leaves no grant.
             let _ = delete(folders.capability);
-            if started.is_err() && !self.off.files_off() {
-                storage::ungrant(folders.number, FILES);
+            if started.is_err() {
+                self.stale.push(folders.number);
+                self.ungrant();
             }
         }
         started
@@ -1541,6 +1551,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         interrupt,
         watched: false,
         jobs: [None; RUNNING],
+        stale: alloc::vec::Vec::new(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
         faults,

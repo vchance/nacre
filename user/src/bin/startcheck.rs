@@ -375,6 +375,8 @@ fn folders(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Er
         ("no older version", op::OPEN_AT, [file, 1, 0, 0], b""),
         ("no commits", op::COMMITS, [ROOT_HANDLE, 0, 0, 0], b""),
         ("no retention", op::RETAIN, [ROOT_HANDLE, 100, 0, 0], b""),
+        ("nothing of the pool", op::INFO, [0; 4], b""),
+        ("nothing of the volume", op::VOLUME, [0; 4], b""),
     ];
     for (what, operation, words, input) in denied {
         check(console, what, said(session.request(operation, words, input)) == status::DENIED)?;
