@@ -159,6 +159,10 @@ pub mod op {
     /// back a read-only pool's refusal, `FAILED` if the pool did not open
     /// (`docs/restart-w2.md`). Any other badge: `UNSUPPORTED`.
     pub const REWIRE: u32 = 33;
+    /// () -> (bytes, the volume's number in the pool, 0, generation). The
+    /// buffer: the pool's identifier (16 bytes), then the volume's name in
+    /// UTF-8 (`docs/design-volumes.md` 4). Any session may ask.
+    pub const VOLUME: u32 = 34;
 }
 
 /// The badge of the one capability that may send [`op::REWIRE`], which only

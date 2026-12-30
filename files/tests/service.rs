@@ -1207,3 +1207,14 @@ fn a_fixed_handle_is_refused_the_mark_it_cannot_change() {
     let (words, _) = rig.ok(s, op::STAT, [file, 0, 0, 0], &[]);
     assert_eq!(words[1] >> 8 & 0xff, mark::NEVER_PURGE);
 }
+
+#[test]
+fn a_session_is_told_the_pool_and_the_volumes_name() {
+    let mut rig = Rig::new(MemDevice::new(4096));
+    let slot = rig.open(Rights::READ).unwrap();
+    let (status, words, bytes) = rig.call(slot, op::VOLUME, [0; 4], &[]);
+    assert_eq!((status, words[0], words[1], words[2]), (status::OK, 16, 0, 0));
+    assert_eq!(bytes, b"file service pl!");
+    assert_eq!(proto::input_len(op::VOLUME, [u64::MAX; 4]), Some(0));
+    assert_eq!(nacre_files::attach::class(op::VOLUME), nacre_files::attach::Class::Read);
+}

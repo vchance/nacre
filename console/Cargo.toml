@@ -7,6 +7,7 @@ license = "Apache-2.0"
 
 [dependencies]
 abi = { path = "../abi" }
+nacre-sha256 = { path = "../sha256" }
 
 [dev-dependencies]
 proptest = "1"

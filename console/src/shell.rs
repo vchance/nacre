@@ -45,6 +45,10 @@ const COPY_HELP: &str = "copy <on stick> <file>    copy a file of the stick
 copy <on stick> <folder>/  the same, into a folder, keeping its name
 ";
 
+/// And where there are volumes to name (`docs/design-volumes.md`).
+const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
+";
+
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
 const DATE_HELP: &str = "date                 the time, where it came from, and how often it was set
 date set <day> <time>  set the time (UTC): date set 2027-03-01 12:00:00
@@ -84,6 +88,8 @@ pub enum Command<'a> {
     Stick(&'a str),
     /// The path of a file of the stick, and where it goes.
     Copy(&'a str, Destination<'a>),
+    /// The volumes there are.
+    Volumes,
 }
 
 /// Where `copy` and `rename` put something. Typed with a `/` at its end, it
@@ -287,6 +293,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             Command::File(FileCommand::Remove(file(word)?, word.ends_with('/')))
         }
         "stick" => Command::Stick(words.name()?.unwrap_or("").trim_matches('/')),
+        "volumes" => Command::Volumes,
         "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
         "rename" => {
             let word = words.needed()?;
@@ -597,6 +604,10 @@ pub trait System: Write {
     fn copy(&mut self, _from: &str, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
+    /// Prints the volumes there are.
+    fn volumes(&mut self) -> Result<(), Failure> {
+        Err(Failure::Said("there are no volumes"))
+    }
     /// Whether there is a clock to read and set with `date`.
     fn has_clock(&self) -> bool {
         false
@@ -637,6 +648,9 @@ pub fn execute(
                     system.write_str(COPY_HELP)?;
                 }
             }
+            if system.has_files() || system.has_stick() {
+                system.write_str(VOLUMES_HELP)?;
+            }
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
@@ -654,6 +668,10 @@ pub fn execute(
         }
         Ok(Command::Stick(folder)) => {
             let done = system.stick(folder);
+            outcome(system, done)
+        }
+        Ok(Command::Volumes) => {
+            let done = system.volumes();
             outcome(system, done)
         }
         Ok(Command::Copy(from, to)) => {
@@ -702,7 +720,7 @@ fn page(system: &mut impl System, first: bool) -> Result<bool, core::fmt::Error>
 }
 
 /// A port path written as `usb-net=` takes it: `3`, `3.1.4`.
-struct Port(u32);
+pub struct Port(pub u32);
 
 impl core::fmt::Display for Port {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

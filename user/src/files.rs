@@ -253,7 +253,7 @@ pub struct Session {
 const fn generation_of(label: u32, words: [u64; 4]) -> Option<u64> {
     match label & proto::OP_MASK {
         op::INFO => Some(words[0]),
-        op::BEGIN | op::COMMIT | op::SYNC => Some(words[3]),
+        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME => Some(words[3]),
         _ => None,
     }
 }
@@ -620,6 +620,12 @@ impl Session {
     /// (generation, head commit, free blocks, flags).
     pub fn info(&mut self) -> Result<[u64; 4], Error> {
         self.request(op::INFO, [0; 4], &[])
+    }
+
+    /// (bytes, the volume's number, 0, generation); the pool's identifier and
+    /// then the volume's name are left for [`Session::fetch`].
+    pub fn volume(&mut self) -> Result<[u64; 4], Error> {
+        self.request(op::VOLUME, [0; 4], &[])
     }
 
     /// The handle of `path` below the folder `dir`.

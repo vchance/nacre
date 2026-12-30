@@ -20,7 +20,7 @@ const RESTARTED: &str = "the file system was restarted; try again";
 
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
-fn said(error: Error) -> Failure {
+pub(super) fn said(error: Error) -> Failure {
     Failure::Said(match error {
         Error::Status(status::DENIED) => "not allowed",
         Error::Status(status::NOT_FOUND) => "no such file or folder",
@@ -87,7 +87,7 @@ fn folder(session: &mut Session, txn: u64, path: &str) -> Result<u64, Error> {
     if path.is_empty() { Ok(ROOT_HANDLE) } else { session.lookup(ROOT_HANDLE, txn, path) }
 }
 
-fn open(grant: u64) -> Result<Session, Failure> {
+pub(super) fn open(grant: u64) -> Result<Session, Failure> {
     Session::open(grant).map_err(|error| match error {
         // Nobody will ever receive: the root task gave up on it, or its disk.
         Error::Call(user::Error::Gone) => Failure::Said("the file system is gone"),

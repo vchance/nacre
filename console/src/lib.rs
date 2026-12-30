@@ -25,6 +25,7 @@ pub mod shell;
 pub mod terminal;
 mod transmit;
 pub mod uart;
+pub mod volume;
 
 /// The bytes of a screen of `height` lines of `stride` pixels of four bytes,
 /// if a program can map that much (`most`). The firmware sets both numbers.

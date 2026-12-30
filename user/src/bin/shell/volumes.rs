@@ -1,0 +1,188 @@
+//! `volumes` (`docs/design-volumes.md` 4 and 7): what volumes there are and
+//! what each is called. The pool is asked of the file service and the stick of
+//! its reader; the names are made here, by `console::volume`. What a stick
+//! says is hostile: its label is printed with `print_bytes`.
+
+use core::fmt::Write;
+
+use console::shell::{Failure, Port, print_bytes};
+use console::volume::{Identity, Named, chosen, clean, name};
+use user::files::proto::flag;
+use user::link::shell::{ON_NVME, READ_ONLY, SAYS_FILES};
+use user::stick::{Error, Failed, Facts, Status};
+use user::wait_until;
+
+use super::storage;
+
+/// What the shell has to ask.
+pub struct Sources {
+    /// The grant of the file service; `None` where there is no file system.
+    pub files: Option<u64>,
+    /// `off` was typed: nothing more is asked of the files.
+    pub off: bool,
+    pub stick: Option<u64>,
+    /// What the shell was started with.
+    pub argument: u64,
+}
+
+/// A label of the file service's pool is no longer than this.
+const LABEL_BYTES: usize = 64;
+
+/// What the pool is.
+struct Pool {
+    named: Named,
+    /// Its label as it is, before cleaning.
+    label: [u8; LABEL_BYTES],
+    length: usize,
+    /// `flag`s of the file service.
+    flags: u64,
+}
+
+fn pool(grant: u64) -> Result<Pool, Failure> {
+    let mut session = storage::open(grant)?;
+    let asked = (|| {
+        let [bytes, number, ..] = session.volume().map_err(storage::said)?;
+        let odd = || Failure::Said("the file system's answer makes no sense");
+        let mut held = [0; 16 + LABEL_BYTES];
+        let bytes = usize::try_from(bytes).ok().filter(|&bytes| (16..=held.len()).contains(&bytes)).ok_or_else(odd)?;
+        session.fetch(&mut held[..bytes]).map_err(storage::said)?;
+        let flags = session.info().map_err(storage::said)?[3];
+        let (id, own) = held[..bytes].split_first_chunk::<16>().ok_or_else(odd)?;
+        let identity = Identity::Pool { pool: *id, number: u32::try_from(number).map_err(|_| odd())? };
+        let mut label = [0; LABEL_BYTES];
+        let chosen = chosen(own, b"");
+        label[..chosen.len()].copy_from_slice(chosen);
+        Ok(Pool { named: Named { identity, label: clean(chosen) }, label, length: chosen.len(), flags })
+    })();
+    let _ = session.close();
+    asked
+}
+
+/// The line under a volume's that shows its label where its name does not.
+fn say_label(out: &mut impl Write, label: &[u8], named: &Named) -> Result<(), Failure> {
+    if !label.is_empty() && label != named.label.text().as_bytes() {
+        out.write_str("    its label is \"")?;
+        print_bytes(out, label, false)?;
+        out.write_str("\"\n")?;
+    }
+    Ok(())
+}
+
+/// One volume's line: its name, what it is, what may be done with it.
+fn say(out: &mut impl Write, name: impl core::fmt::Display, kind: core::fmt::Arguments<'_>, state: &str, default: bool) -> core::fmt::Result {
+    // The kind is put together first: a width is not kept by `format_args`.
+    let mut held = alloc::string::String::new();
+    held.write_fmt(kind)?;
+    let mark = if default { "   default" } else { "" };
+    writeln!(out, "{name:<19} {held:<24} {state}{mark}")
+}
+
+/// Why something in a port that cannot be read is not.
+fn unread(status: Status) -> &'static str {
+    match status {
+        Status::Ntfs => "NTFS, which is not read",
+        Status::ExFat => "exFAT, which is not read",
+        Status::Fat16 => "FAT16, which is not read",
+        Status::Fat12 => "FAT12, which is not read",
+        Status::BitLocker => "encrypted with BitLocker, which is not read",
+        Status::NoVolume => "no FAT32 volume",
+        Status::Several => "more than one FAT32 volume, which is not read",
+        Status::BootStick => "a boot stick, which is not read",
+        Status::Damaged => "damaged: check it on another computer",
+        Status::Sector => "a sector size that is not read",
+        status => status.say(),
+    }
+}
+
+fn identity(facts: &Facts) -> Identity {
+    Identity::Fat { serial: facts.serial, sector: facts.sector, sectors: facts.sectors, guid: facts.guid }
+}
+
+/// Prints the volumes there are: the pool first, before the stick is asked,
+/// which can take long to fail.
+pub fn run(sources: Sources, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    let mut known = alloc::vec::Vec::new();
+    let mut any = false;
+    if let Some(grant) = sources.files {
+        any = true;
+        if sources.off {
+            writeln!(out, "Nacre pool: files are off until the next start")?;
+        } else {
+            match pool(grant) {
+                Ok(pool) => {
+                    known.push(pool.named);
+                    let drive = match (sources.argument & ON_NVME != 0, sources.argument & SAYS_FILES != 0) {
+                        (true, _) => ", NVMe drive",
+                        (false, true) => ", virtio disk",
+                        (false, false) => "",
+                    };
+                    let state = if pool.flags & flag::ROLLED_BACK != 0 {
+                        "read-only: its newest version does not read"
+                    } else if sources.argument & READ_ONLY != 0 {
+                        "read-only: this kernel does not write the drive"
+                    } else if pool.flags & flag::READ_ONLY != 0 {
+                        "read-only: the drive takes no writes"
+                    } else {
+                        "read and write"
+                    };
+                    let called = name(&known, 0).ok_or(Failure::Said("no name"))?;
+                    say(out, called, format_args!("Nacre pool{drive}"), state, true)?;
+                    say_label(out, &pool.label[..pool.length], &pool.named)?;
+                }
+                Err(Failure::Said(why)) => writeln!(out, "Nacre pool: {why}")?,
+                Err(failure) => return Err(failure),
+            }
+        }
+    }
+    let Some(endpoint) = sources.stick else {
+        if !any {
+            writeln!(out, "there are no volumes")?;
+        }
+        return Ok(());
+    };
+    if wait_until(interrupt, 0, 0).is_ok() {
+        return Err(Failure::Said("interrupted"));
+    }
+    match user::stick::look(endpoint) {
+        Ok(session) => {
+            let (facts, port) = (session.facts(), session.port());
+            let label = chosen(&facts.label, facts.partition.as_bytes());
+            let named = Named { identity: identity(facts), label: clean(label) };
+            known.push(named);
+            let at = known.len() - 1;
+            let called = name(&known, at).ok_or(Failure::Said("no name"))?;
+            say(out, called, format_args!("FAT32, USB port {}", Port(port)), "read-only: Nacre does not write FAT", false)?;
+            say_label(out, label, &named)?;
+            if !named.identity.known() {
+                writeln!(out, "    it has no identity: another stick can have the same name")?;
+            }
+            if !session.clean() {
+                writeln!(out, "    it was not put away cleanly")?;
+            }
+            // The pool's line was printed before this volume was known.
+            if at > 0
+                && let Some(pool) = name(&known, 0)
+                && pool.wide
+            {
+                writeln!(out, "    the pool's name is now {pool}")?;
+            }
+            let _ = session.close();
+        }
+        // Nothing in a port, or no USB: nothing to list.
+        Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _)) => {}
+        Err((error, port)) => {
+            let why = match error {
+                Error::Status(status) => unread(status),
+                error => error.say(),
+            };
+            match port {
+                0 => writeln!(out, "USB stick: {why}")?,
+                port => writeln!(out, "USB port {}: {why}", Port(port))?,
+            }
+        }
+    }
+    if known.is_empty() && !any {
+        writeln!(out, "there are no volumes")?;
+    }
+    Ok(())
+}

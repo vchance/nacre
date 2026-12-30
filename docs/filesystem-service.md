@@ -172,6 +172,10 @@ request alone".
 | 22 | `COMMITS` | root folder | | entries | commit (8), wall seconds (8), id (16), for each |
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
+| 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+
+`VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
+session may ask it: neither is a secret. A pool holds one volume, number 0.
 
 Kinds: 1 a file, 2 a folder. Marks: 1 `NO_HISTORY`, 2 `NEVER_PURGE`. A chunk
 shift of 0 is the default (128 KiB). A path is names joined by `/`, walked
