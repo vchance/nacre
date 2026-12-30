@@ -87,15 +87,15 @@ impl ConflictLog {
             return true;
         }
         let record = |key: &[u8]| record_of(key).is_some_and(|record| self.changed(&record, txn.base));
-        let since = |key: &Vec<u8>| self.changed(key, txn.base) || record(key);
-        txn.reads.iter().any(since)
-            || txn.over.keys().any(since)
-            || txn.ranges.iter().any(|(low, high)| {
+        let since = |key: &[u8]| self.changed(key, txn.base) || record(key);
+        txn.keys_read().any(since)
+            || txn.changes().any(|(key, _)| since(key))
+            || txn.ranges_listed().any(|(low, high)| {
                 low < high
                     && (record(low)
                         || self
                             .keys
-                            .range::<Vec<u8>, _>((Bound::Included(low), Bound::Excluded(high)))
+                            .range::<[u8], _>((Bound::Included(low), Bound::Excluded(high)))
                             .any(|(_, (tick, _))| *tick > txn.base))
             })
     }
@@ -199,8 +199,8 @@ impl ConflictLog {
         // The keys it would add to the log, and of these the ones that are not
         // its owner's already.
         let (mut wanted, mut new) = (0, 0);
-        let covered = |key: &[u8]| record_of(key).is_some_and(|record| txn.over.contains_key(&record));
-        for key in txn.over.keys().filter(|key| !covered(key)) {
+        let covered = |key: &[u8]| record_of(key).is_some_and(|record| txn.get(&record).is_some());
+        for (key, _) in txn.changes().filter(|(key, _)| !covered(key)) {
             wanted += 1;
             new += usize::from(self.keys.get(key).is_none_or(|(_, who)| *who != owner));
         }
@@ -224,7 +224,7 @@ impl ConflictLog {
         let (mut left, mut needed) = ([wanted; 3], 0);
         for (key, (tick, _)) in self.keys.iter().filter(|(_, (_, who))| *who == owner) {
             needed += usize::from(*tick > kept);
-            if !txn.over.contains_key(key) || covered(key) {
+            if txn.get(key).is_none() || covered(key) {
                 limits.iter().zip(&mut left).for_each(|(limit, left)| *left += usize::from(tick > limit));
             }
         }
@@ -248,7 +248,6 @@ impl ConflictLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::Over;
     use proptest::prelude::*;
 
     /// Some key of one of four objects: its record, an attribute, a name in it or
@@ -269,10 +268,10 @@ mod tests {
         assert_eq!(log.keys.len(), 1);
         for (base, conflicts) in [(4, true), (5, false)] {
             let mut t = Txn::at(base);
-            t.reads.insert(chunk.clone());
+            t.note_read(&chunk);
             assert_eq!(log.conflicts(2, &t), conflicts);
             let mut t = Txn::at(base);
-            t.ranges.insert((object_key(7, item::CHUNK, &[]), object_key(7, item::CHUNK + 1, &[])));
+            t.note_range(&object_key(7, item::CHUNK, &[]), &object_key(7, item::CHUNK + 1, &[]));
             assert_eq!(log.conflicts(2, &t), conflicts);
         }
     }
@@ -334,15 +333,19 @@ mod tests {
                 match step {
                     Step::Open(client, keys, range) => {
                         let mut t = Txn::at(tick);
-                        t.reads.extend(keys.into_iter().map(key));
+                        for k in keys {
+                            t.note_read(&key(k));
+                        }
                         if let Some(r) = range {
                             let (object, kind) = (u64::from(r) % 4, if r > 127 { item::ATTR } else { item::CHUNK });
-                            t.ranges.insert((object_key(object, kind, &[]), object_key(object, kind + 1, &[])));
-                            t.reads.insert(object_key(object, item::RECORD, &[]));
+                            t.note_range(&object_key(object, kind, &[]), &object_key(object, kind + 1, &[]));
+                            t.note_read(&object_key(object, item::RECORD, &[]));
                         }
                         // As `Fs` does: no part of an object without its record.
-                        let records: Vec<_> = t.reads.iter().filter_map(|k| record_of(k)).collect();
-                        t.reads.extend(records);
+                        let records: Vec<_> = t.keys_read().filter_map(record_of).collect();
+                        for record in records {
+                            t.note_read(&record);
+                        }
                         open.push((client, now, t));
                     }
                     Step::End(n) => {
@@ -357,7 +360,9 @@ mod tests {
                         };
                         let since = OpenSince { own: first(true, true), others: first(false, true), kept: first(false, false) };
                         let mut t = Txn::at(tick);
-                        t.over.extend(keys.iter().map(|&k| (key(k), Over::Gone)));
+                        for &k in &keys {
+                            t.gone(key(k));
+                        }
                         if asks {
                             let floors = |log: &ConflictLog| (log.floor, log.owners.get(&whose(client)).map_or(0, |o| o.floor));
                             let (before, held) = (floors(&log), log.keys.len());
@@ -373,13 +378,13 @@ mod tests {
                             everybody_asked = false;
                         }
                         tick += 1;
-                        let keys: Vec<Vec<u8>> = t.over.into_keys().collect();
+                        let keys: Vec<Vec<u8>> = t.changes().map(|(k, _)| k.to_vec()).collect();
                         all.extend(keys.iter().map(|k| (tick, k.clone())));
                         log.add(tick, whose(client), keys);
                     }
                 }
                 for (client, born, t) in &open {
-                    let read = |k: &Vec<u8>| t.reads.contains(k) || t.ranges.iter().any(|(low, high)| low <= k && k < high);
+                    let read = |k: &Vec<u8>| t.read(k) || t.ranges_listed().any(|(low, high)| low <= k.as_slice() && k.as_slice() < high);
                     let really = all.iter().any(|(at, k)| *at > t.base && read(k));
                     let says = log.conflicts(whose(*client), t);
                     prop_assert!(says || !really, "a conflict was missed");

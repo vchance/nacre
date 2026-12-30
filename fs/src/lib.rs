@@ -29,6 +29,7 @@ mod fs;
 mod history;
 pub mod model;
 mod ops;
+mod paged;
 mod store;
 mod tree;
 
