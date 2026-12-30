@@ -307,6 +307,16 @@ Rules, each of which the engine's tests hold it to:
   commit changed what the transaction read or wrote (two transactions that
   write one file conflict, whatever bytes: format note 12.8). A number that
   names no open transaction answers `ABORTED`.
+- A request inside a transaction can answer `CONFLICT` too: the transaction
+  sees what it changed over the pool as it now is, and another commit can
+  leave the two not fitting together (a record that says a file is small
+  enough to lie in the tree, over a file that no longer is). That is the race
+  its `COMMIT` would report, not damage. A read leaves the transaction open; a
+  change ends it, so a `COMMIT` after it answers `ABORTED`. Either way the
+  client does the whole transaction again. `CORRUPT` in a transaction means
+  damage: it is what is said when nothing that the transaction changed was
+  changed by another. A transaction that only reads is never told `CONFLICT`
+  in its place.
 - A transaction is aborted by the service when its session ends, when it is
   30 seconds old, when the pool is opened again after a failure, when it
   grows past its limit (`FULL`), and when an operation inside it fails in a

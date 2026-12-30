@@ -430,7 +430,7 @@ pub struct Fs<D: BlockDevice> {
     stamp: Stamp,
     note: String,
     tick: u64,
-    log: ConflictLog,
+    pub(crate) log: ConflictLog,
     /// Format version of the root in use.
     pub(crate) version: u32,
     /// The object tree, when [`version`](Self::version) is 2.
