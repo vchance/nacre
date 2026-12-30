@@ -12,6 +12,7 @@ mod devices;
 mod dma;
 mod closed;
 mod cores;
+mod deadline;
 mod domains;
 mod elf;
 mod ending;
