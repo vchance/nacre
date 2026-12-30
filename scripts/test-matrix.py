@@ -7575,6 +7575,19 @@ def run_full_console(machine, name, log, timeout):
             if not prompt_is_back(output, wait):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             problems += rings_under_attack(output, wait, serial)
+            # How long the pictures of the kernel's strip took is in its log.
+            start_of_log = len(output())
+            serial("log\r")
+            for _ in range(80):
+                seen = len(output())
+                wait(lambda: LOG_MORE in output()[seen:] or "\n> " in output()[seen:], "a screenful of the log")
+                if LOG_MORE not in output()[seen:]:
+                    break
+                serial("\r")
+            said = re.findall(r"screen: the kernel's strip drawn [^\n]*", output()[start_of_log:])
+            if not said:
+                problems.append("the log does not say how long the kernel's strip took to draw")
+            print("\n".join(said[-3:]), flush=True)
             mark = len(output())
             serial("files VOLUME-0000:big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
