@@ -6668,6 +6668,204 @@ def run_shell_files(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
+# `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
+# How the kernel's build links a program (kernel/build.rs `PIE`).
+POSIX_PIE = "\x1f".join(("-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker",
+                         "-Clink-arg=--apply-dynamic-relocs"))
+
+
+def startcheck_elf():
+    """`startcheck` built on the host as a file of its own, for a disk."""
+    target_dir = os.path.join(ROOT, "target", "posix")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
+    env.pop("RUSTFLAGS", None)
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "user", "--bin", "startcheck", "--target",
+                    "x86_64-unknown-none", "--target-dir", target_dir], cwd=ROOT, check=True, env=env)
+    with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "startcheck"), "rb") as f:
+        return f.read()
+
+
+def write_and_execute(elf):
+    """`elf` with its code segment writable too, which the loader refuses."""
+    out = bytearray(elf)
+    at, count = struct.unpack_from("<Q", out, 32)[0], struct.unpack_from("<H", out, 56)[0]
+    changed = 0
+    for i in range(count):
+        kind, flags = struct.unpack_from("<II", out, at + 56 * i)
+        if kind == 1 and flags & 1:  # PT_LOAD, PF_X
+            struct.pack_into("<I", out, at + 56 * i + 4, flags | 2)
+            changed += 1
+    assert changed, "no code segment"
+    return bytes(out)
+
+
+def posix_pool(disk, files):
+    """A pool holding `files` (path: bytes) in the data partition of `disk`,
+    made on the host by `nacre-fs`."""
+    image = disk + ".pool"
+    source = disk + ".source"
+    if os.path.exists(image):
+        os.remove(image)
+    subprocess.run([NACRE_FS, "mkfs", image, str(POOL_SECTORS * 512 >> 20)], check=True, capture_output=True)
+    for path, data in files.items():
+        with open(source, "wb") as f:
+            f.write(data)
+        subprocess.run([NACRE_FS, "put", image, path, source], check=True, capture_output=True)
+    with open(image, "rb") as f:
+        write_pool_partition(disk, f.read())
+    os.remove(image)
+    if files:
+        os.remove(source)
+
+
+def posix_said(number, name, code):
+    return f"{number} {name} exited with code {code}"
+
+
+def posix_run_case(elf):
+    """Arguments, the exit code and `--mem`."""
+    script = [
+        (["nacre shell; type help", "> "], "help\r"),
+        (["start a program from a file", "> "], 'run /bin/check exit 7 "two words"\r'),
+        (["argument 0: [/bin/check]", "argument 1: [exit]", "argument 2: [7]", "argument 3: [two words]",
+          "0 variables", "handle console at 0", "handle budget at 31", posix_said(1, "check", 7), "> "],
+         "run /bin/check\r"),
+        ([posix_said(2, "check", 0), "> "], "run /bin/check heap 4096\r"),
+        (["4096 KiB: no memory", posix_said(3, "check", 1), "> "], "run --mem 8M /bin/check heap 4096\r"),
+        (["4096 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 1G /bin/check\r"),
+        (["no room to start it", "> "], "run /bin/check exit 3\r"),
+        ([posix_said(5, "check", 3), "> "], None),
+    ]
+    return {"bin/check": elf}, script
+
+
+def posix_denied_case(elf):
+    """What the program was not given is not there."""
+    script = [
+        (["nacre shell; type help", "> "], "run /check reach\r"),
+        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(1, "check", 0), "> "],
+         "run /check write-block\r"),
+        (["writing the start block", "check crashed: write of", "> "], "run /check exit 4\r"),
+        ([posix_said(3, "check", 4), "> "], None),
+    ]
+    return {"check": elf}, script
+
+
+def posix_damaged_case(elf):
+    """Files that are no program, or a damaged one: each is refused, in words,
+    and the shell goes on."""
+    files = {"check": elf, "text": b"not a program at all\n" * 8, "half": elf[:len(elf) // 2],
+             "wx": write_and_execute(elf), "head": elf[:40], "empty": b"", "dir/x": b"x"}
+    # Each command waits for the answer to the one before it.
+    names = ["text", "half", "wx", "head", "empty", "dir", "nothing", "check exit 5"]
+    answers = ["not a program: ", "not a program: ", "not a program: ", "not a program: ",
+               "not a program: the file is empty", "that is not a file", "no such file or folder",
+               posix_said(1, "check", 5)]
+    script = [(["nacre shell; type help", "> "], f"run /{names[0]}\r")]
+    script += [([answer, "> "], f"run /{name}\r") for answer, name in zip(answers, names[1:])]
+    script.append(([answers[-1], "> "], None))
+    return files, script
+
+
+POSIX_CASES = {"run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+
+
+def posix_machine(what, note):
+    return dict(shell_files_machine(), name=f"x86-full-posix-{what}", runner=run_posix, what=what, note=note)
+
+
+def run_posix(machine, name, log, timeout):
+    """One boot of `full` with programs on its disk. `stick`: the program is on
+    a USB stick instead, and is copied from it first, as a person would."""
+    what = machine["what"]
+    elf = startcheck_elf()
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    stick = None
+    if what == "stick":
+        files = {}
+        stick = os.path.join(OUT, name + "-stick.img")
+        with open(stick, "wb") as f:
+            f.write(stick_disk(usb_volume({"STARTCHK": elf})))
+        command += ["-blockdev", f"driver=file,node-name=programs,filename={stick}",
+                    "-device", "usb-storage,id=programs,drive=programs,bus=usb.0,port=1,removable=on"]
+        served = lambda: "the stick is served" in log_text(log)
+        script = [
+            (["nacre shell; type help", "> "], ("the stick is served", served)),
+            ([], "copy STARTCHK check\r"),
+            ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
+            (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
+        ]
+    else:
+        files, script = POSIX_CASES[what](elf)
+    posix_pool(disk, files)
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    if stick:
+        os.remove(stick)
+    return text, problems
+
+
+def posix_arm_machine():
+    machine = log_machine("arm-posix-start", "shell",
+                          "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
+    return dict(machine, runner=run_posix_arm)
+
+
+def run_posix_arm(machine, name, log, timeout):
+    """One boot of the shell on Arm, which has no disk: the same start block,
+    with the program of the image."""
+    triple, features = machine["log"]
+    kernel = os.path.join(log_target(features), triple, "debug", "kernel")
+    os.makedirs(OUT, exist_ok=True)
+    made = os.path.join(OUT, name + "-posix.img")
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, made], check=True)
+    command = [a.replace(ARM_IMAGE, made) for a in machine["command"]]
+    assert command != machine["command"]
+    script = [
+        (["nacre shell; type help", "> "], 'run startcheck exit 5 "two words"\r'),
+        (["argument 0: [startcheck]", "argument 1: [exit]", "argument 2: [5]", "argument 3: [two words]",
+          "handle console at 0", "handle budget at 31", posix_said(1, "startcheck", 5), "> "],
+         "run startcheck reach\r"),
+        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(2, "startcheck", 0), "> "],
+         "run startcheck write-block\r"),
+        (["writing the start block", "startcheck crashed: write of", "> "], "run startcheck heap 4096\r"),
+        (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
+        (["4096 KiB: got", posix_said(5, "startcheck", 0), "> "], "run startcheck\r"),
+        (["started with nothing", "> "], "run /bin/check\r"),
+        (["there is no file system", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    return text, problems
+
+
 def host_reads(disk, path, wanted):
     """What is wrong with the file `path` as `nacre-fs` reads it on the host."""
     image = disk + ".pool"
@@ -13949,7 +14147,11 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
+        posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
+        posix_machine("damaged", "damaged program files and files that are none are refused"),
+        posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
