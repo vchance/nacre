@@ -346,6 +346,7 @@ format changes. What the sections above left open, and what was chosen:
 | Space and history | A program's grant has a limit of 64 MiB each run, `--space` to change it (step 2; how exact it is, below), and twice the limit must be free, so that no program fills the drive and pushes the history out |
 | Open files | 16 in a program (`EMFILE`), of 32 handles in its session |
 | Durability (step 2) | A `write` is all or nothing for each 64 KiB, and on the drive within 5 s; `fsync` is `SYNC`, `EIO` if it was lost; `close` promises nothing; `rename` over a file is one transaction. A full drive gives `ENOSPC` and keeps what was written before |
+| Writing unbuffered (step 2) | Each `write` is its own commit, so what a program pays for a stream it made unbuffered (`setvbuf` with `_IONBF`, Lua's `f:setvbuf("no")`), or for small `write`s of its own, is one commit for each call. A large `fwrite` goes in one `write`, of a commit for each 64 KiB (`__FAST_BUFIO`); a buffered stream gathers small ones, 512 bytes by default (`BUFSIZ`) |
 | `unlink` of an open file (step 2) | As the table above: renamed to a hidden name, removed at the last `close`. One left by a program that was killed stays to be seen and removed; nothing sweeps |
 | A stick | A single file is copied before the program starts, so that pulling the stick changes nothing. A folder is read where it is, through the stick's reader (step 3) |
 | Times, numbers | `st_mtime` is 0: the service gives commit numbers. `st_ino` is made from the path |
