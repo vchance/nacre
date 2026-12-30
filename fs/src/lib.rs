@@ -34,7 +34,7 @@ mod store;
 mod tree;
 
 pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
-pub use conflict::{LOG_BYTES, OWNER_KEYS, OWNERS, OpenSince};
+pub use conflict::{LOG_BYTES, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince};
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
 pub use fs::{CHANGED_LIMIT, DIRTY_LIMIT, Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};

@@ -14,9 +14,13 @@ use crate::fs::Txn;
 pub const OWNERS: usize = 8;
 /// Of the keys kept, the ones one owner may have that others still need.
 pub const OWNER_KEYS: usize = 1 << 13;
-/// The most memory the keys kept take ([`cost`]): long names fill it well
-/// before the counts above do, and then the oldest go, whoever's they are.
-pub const LOG_BYTES: usize = 2 << 20;
+/// The most memory the keys kept take ([`cost`]): it is met well before the
+/// counts above, and then the oldest half goes, whoever's they are.
+pub const LOG_BYTES: usize = 4 << 20;
+/// Of that, what one owner may have that others still need: one transaction of
+/// 4,096 changes to names of up to 55 bytes. All owners together may have half
+/// of the log, which is what stays when the oldest go.
+pub const OWNER_BYTES: usize = 640 << 10;
 /// Past this many owners, those that hold nothing are dropped.
 const OWNERS_KEPT: usize = 8 * OWNERS;
 
@@ -204,8 +208,24 @@ impl ConflictLog {
                 new_bytes += cost(key);
             }
         }
-        // A share of the keys, and of the memory, which long names fill first.
-        let (share, share_bytes) = (self.share, self.most / OWNERS);
+        // What a transaction that is kept needs stays in the half of the log that
+        // is never dropped, whoever changed it.
+        if let Some(kept) = open.kept
+            && self.bytes + wanted_bytes > self.most / 2
+        {
+            let needed = |(_, (tick, _)): &(&Vec<u8>, &(u64, u64))| *tick > kept;
+            let held: usize = self.keys.iter().filter(needed).map(|(key, _)| cost(key)).sum();
+            let more: usize = txn
+                .changes()
+                .filter(|(key, _)| !covered(key) && self.keys.get(*key).is_none_or(|(tick, _)| *tick <= kept))
+                .map(|(key, _)| cost(key))
+                .sum();
+            if held + more > self.most / 2 {
+                return false;
+            }
+        }
+        // A share of the keys, and of the memory, which is met first.
+        let (share, share_bytes) = (self.share, OWNER_BYTES.min(self.most / 2));
         let (count, bytes) = self.owners.get(&owner).map_or((0, 0), |o| (o.count, o.bytes));
         if count + new <= share && bytes + new_bytes <= share_bytes {
             return true;
@@ -308,14 +328,64 @@ mod tests {
             }
             tick += 1;
             log.add(tick, 7, alloc::vec![key]);
-            assert!(tick < 1000, "never refused");
+            assert!(tick < 3000, "never refused");
         };
-        assert!(refused > 200, "{refused}");
+        assert!((1000..1200).contains(&refused), "{refused}");
         assert!(!log.conflicts(8, &kept), "the kept transaction conflicts");
         // With nobody kept from anything, it goes on.
         let mut t = Txn::at(tick);
         t.put(object_key(2, item::ENTRY, b"next"), Vec::new());
         assert!(log.room(7, &mut t, &OpenSince::default(), tick));
+    }
+
+    #[test]
+    fn many_owners_do_not_push_out_a_transaction_that_is_kept() {
+        let mut log = ConflictLog::new();
+        let mut kept = Txn::at(0);
+        kept.note_read(&object_key(1, item::RECORD, &[]));
+        let open = OpenSince { own: None, others: Some(0), kept: Some(0) };
+        let (mut tick, mut taken) = (0, 0);
+        for n in 0..80_000u64 {
+            let key = object_key(2 + n, item::RECORD, &[]);
+            let mut t = Txn::at(tick);
+            t.put(key.clone(), Vec::new());
+            if log.room(n % 16, &mut t, &open, tick) {
+                tick += 1;
+                taken += 1;
+                log.add(tick, n % 16, alloc::vec![key]);
+            }
+        }
+        assert!(taken > 8192 && taken < 80_000, "{taken}");
+        assert!(!log.conflicts(99, &kept), "the kept transaction conflicts");
+    }
+
+    /// One commit larger than any share, taken while nobody was kept, leaves no
+    /// room that is paid for with what a later transaction needs.
+    #[test]
+    fn a_large_commit_before_does_not_cost_a_kept_transaction() {
+        let mut log = ConflictLog::new();
+        let long = |object: u64| {
+            let mut key = object_key(object, item::ENTRY, &[]);
+            key.resize(250, b'n');
+            key
+        };
+        let mut large = Txn::at(0);
+        (0..3000).for_each(|n| large.put(long(n), Vec::new()));
+        assert!(log.room(20, &mut large, &OpenSince::default(), 0));
+        log.add(1, 20, (0..3000).map(long).collect());
+        let mut kept = Txn::at(1);
+        kept.note_read(&object_key(1, item::RECORD, &[]));
+        let open = OpenSince { own: None, others: Some(1), kept: Some(1) };
+        let mut tick = 1;
+        for n in 10_000..30_000 {
+            let mut t = Txn::at(tick);
+            t.put(long(n), Vec::new());
+            if log.room(n % 6, &mut t, &open, tick) {
+                tick += 1;
+                log.add(tick, n % 6, alloc::vec![long(n)]);
+            }
+        }
+        assert!(!log.conflicts(99, &kept), "the kept transaction conflicts");
     }
 
     #[test]

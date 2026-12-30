@@ -662,6 +662,28 @@ fn a_flood_of_changes_does_not_break_an_open_transaction() {
     assert_eq!(rig.churn(greedy, 100_000, 5_000), (5_000, status::OK));
 }
 
+/// The share of the log's memory holds the largest ordinary transaction,
+/// while another client's is open.
+#[test]
+fn a_full_transaction_commits_while_another_is_open() {
+    for (files, bytes) in [(2040, 0), (1365, 300)] {
+        let mut rig = Rig::new();
+        let (shell, other) = (rig.open(NORMAL), rig.open(GREEDY));
+        let theirs = rig.ok(shell, op::BEGIN, [0; 4], &[]);
+        let txn = rig.ok(other, op::BEGIN, [0; 4], &[]);
+        for n in 0..files {
+            // Names of 30 bytes.
+            let file = rig.create(other, txn, &format!("a file of a program, no. {n:05}"));
+            if bytes > 0 {
+                assert_eq!(rig.write(other, txn, file, 0, &vec![1; bytes]), status::OK, "{n}");
+            }
+            rig.ok(other, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        assert_eq!(rig.call(other, op::COMMIT, [txn, 0, 0, 0], &[]).0, status::OK, "{files} files of {bytes}");
+        rig.ok(shell, op::ABORT, [theirs, 0, 0, 0], &[]);
+    }
+}
+
 /// Holding a transaction open is no way to stop the others either.
 #[test]
 fn an_idle_transaction_does_not_hold_the_others_up_for_long() {

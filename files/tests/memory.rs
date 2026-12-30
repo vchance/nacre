@@ -385,6 +385,9 @@ fn main() {
 
     // With all that held: more changes, a durable one, and the large file of
     // small chunks goes.
+    // The transactions are by now too old to be kept from anything, so that
+    // the log refuses nobody for them.
+    rig.now += 11_000_000_000;
     for n in 0..300 {
         for s in 0..SESSIONS {
             let name = format!("more{n:0>236}");
@@ -422,9 +425,6 @@ fn main() {
     // Every block a commit stops using is an entry in the pool's own tree,
     // whose changed nodes are held like any other's: many files one after
     // another, and one larger than anything above, of the smallest chunks.
-    // The transactions above are by now too old to be kept from anything, so
-    // that the log refuses nobody for them.
-    rig.now += 11_000_000_000;
     let zeros = vec![0; BUFFER];
     let chunked = |rig: &mut Rig, name: &str, pieces: u64| {
         let file = rig.create(0, ROOT_HANDLE, 0, name, kind::FILE | 12 << 16);

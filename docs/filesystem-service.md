@@ -464,14 +464,14 @@ client can make it hold has a bound. In MiB:
 | Content committed and not written | 2.0 | `nacre_fs::DIRTY_LIMIT`; it is written |
 | Tree nodes changed and not written, the pool's too | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
 | Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the cache is emptied |
-| The conflict log | 2.0 | `LOG_BYTES`, an eighth of it a grant; `FULL` while another's transaction is kept, else the oldest go |
+| The conflict log | 4.0 | `LOG_BYTES`, `OWNER_BYTES` a grant; `FULL` while another's transaction is kept, else the oldest go |
 | Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
 | Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
-| **Sum** | **24.3** | of 32 |
+| **Sum** | **26.3** | of 32 |
 
 `files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
-then fills these on the programs' heap (`heap/`). Filled, it had 18 MiB live
-and had used 24 MiB of heap: the heap does not merge small blocks, and a list
+then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
+and had used 26 MiB of heap: the heap does not merge small blocks, and a list
 that grows leaves its old place behind.
 
 Not bounded by any of this: the pool's map of its free space (more the more
