@@ -111,7 +111,10 @@ fn named(payer: u8, generation: u32) -> Option<(usize, u32)> {
 /// How many contexts that a domain pays for have, at once, the record of what
 /// ran before numbers that wait. One that gets none has all that ran counted
 /// until its zero-lag time and the new numbers beside it, which refuses more
-/// than it needs to, never less, and only of the domain that asked.
+/// than it needs to, never less. It is the domain that asked whose changes
+/// that refuses, except when a paying domain ends and its giver has no place
+/// for a record: the core and the giver's share then count it whole until
+/// its time, and can refuse others there.
 const PLACES: usize = 4;
 
 /// Every domain's places, those of domain `d` from `d * PLACES`.
@@ -271,11 +274,18 @@ impl<H: Host> Locked<'_, '_, H> {
         })
     }
 
-    /// Domain `d` is ending: its places will be another's. What they hold is
-    /// counted whole from now, as if there had been none, so that nothing
-    /// relies on a record that is gone.
+    /// Domain `d` is ending: its places will be another's. Each record in
+    /// them moves, with its context, to a free place of the giver, who pays
+    /// from then on. Where there is none, what it holds is counted whole from
+    /// now, as if there had been no record, so that nothing relies on one
+    /// that is gone.
     pub(super) fn surrender_places(&mut self, d: usize) {
         let now = H::now();
+        let dead = self.paying(d);
+        let giver = self.g.domains[d].as_ref().and_then(|domain| domain.giver);
+        let heir = giver
+            .filter(|&giver| self.g.domains[giver].is_some())
+            .and_then(|giver| self.paying(giver));
         for place in places(d) {
             let Some((id, _)) = self.g.kept[place] else {
                 continue;
@@ -284,20 +294,30 @@ impl<H: Host> Locked<'_, '_, H> {
                 && let Some(mut ran) = context.kept.filter(|ran| ran.until > now)
                 && context.unstarted
             {
-                let (load, share) = ran.excess(Some(&context), self.g.limits);
-                let (whole, all) = ran.excess(None, self.g.limits);
-                self.s.with_load(ran.core as usize, |ledger| {
-                    ledger.retract(now, ran.core_tag, load);
-                    ran.core_tag = ledger.linger(now, ran.until, whole);
-                });
-                if let Some(domain) = self.payer(ran.payer) {
-                    if domain.share_leaving.retract(ran.share_tag, share.into()) {
-                        domain.share_bound -= share;
+                if self.has_room(id, heir, now) {
+                    context.payer = heir;
+                    if ran.payer == dead {
+                        // Its share goes to the heir under another name.
+                        ran.payer = heir;
+                        ran.share_tag = 0;
                     }
-                    domain.share_leaving.push(ran.until, all.into());
-                    domain.share_bound += all;
+                    context.kept = Some(ran);
+                } else {
+                    let (load, share) = ran.excess(Some(&context), self.g.limits);
+                    let (whole, all) = ran.excess(None, self.g.limits);
+                    self.s.with_load(ran.core as usize, |ledger| {
+                        ledger.retract(now, ran.core_tag, load);
+                        ran.core_tag = ledger.linger(now, ran.until, whole);
+                    });
+                    if let Some(domain) = self.payer(ran.payer) {
+                        if domain.share_leaving.retract(ran.share_tag, share.into()) {
+                            domain.share_bound -= share;
+                        }
+                        domain.share_leaving.push(ran.until, all.into());
+                        domain.share_bound += all;
+                    }
+                    context.kept = None;
                 }
-                context.kept = None;
                 self.put_context(id, context);
             }
             self.g.kept[place] = None;

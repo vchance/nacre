@@ -390,8 +390,9 @@ pub mod call {
     /// gave (pass it as it is to change only the priority).
     ///
     /// Since 5.0, when a domain ends before one it gave a share to, its own
-    /// giver becomes that domain's: it may change the share, and has it back
-    /// when the domain ends. The part of an ended domain's share held by
+    /// giver becomes that domain's: it may change the share, if it holds a
+    /// capability to the domain with `CONTROL`, and has it back when the
+    /// domain ends. The part of an ended domain's share held by
     /// contexts others still hold, or still leaving (`CONTEXT_SET`), comes
     /// back to the giver later, as those contexts go or their time passes.
     /// The fourth word is 0 (since 5.0), else `INVALID`.

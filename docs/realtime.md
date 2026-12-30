@@ -527,8 +527,8 @@ left:
 
 A new domain's share is 0: it can set no context until it is given one. If
 the giver ends first the child keeps what it has, and the giver's own giver
-is the child's from then on: it may change the child's share, and has it
-back when the child ends (ABI 5.0; before, that part was lost). The share limits
+is the child's from then on: it may change the child's share, if it holds a
+capability to the domain with `CONTROL`, and has it back when the child ends (ABI 5.0; before, that part was lost). The share limits
 what a domain's threads may be promised in total, over all cores; the
 per-core test limits what a core promises. Both must hold.
 
@@ -636,10 +636,14 @@ To take the old numbers out of the larger-of count again, the kernel keeps
 what ran in a record. Each domain has 4 places for these (64 in all,
 `priority::KEPT`), and a record takes one of the domain that pays for the
 context. A domain that has used its own has the whole old rate counted
-beside the new until its time, which refuses more, never less, and only of
-that domain: there a change can be refused, a lowering too. A context that
-is deleted frees its place. A domain that ends has what its places held
-counted whole from then on, so the places are empty for the next domain.
+beside the new until its time, which refuses more, never less, and there a
+change can be refused, a lowering too. A context that is deleted frees its
+place. When a paying domain ends, its records move with their contexts to
+free places of its giver; where the giver has none, what a record held is
+counted whole until its time, and then the core and the giver's share can
+refuse for that time what they would else admit, to other domains on that
+core too. Apart from that, a domain that has used its places costs only
+itself.
 
 **Order on a core.** The band by level, then reservations by deadline
 (earliest first), then best effort; first in first out among equals,

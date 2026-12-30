@@ -477,11 +477,6 @@ fn a_share_is_not_lost_when_a_giver_ends_first() {
             rig.finish_work(u);
         }
         let global = rig.scheduler.global();
-        for (n, o) in global.domains.iter().enumerate() {
-            if let Some(o) = o {
-                eprintln!("DBG {n} share {} given {} bound {} giver {:?}", o.share, o.share_given, o.share_bound, o.giver);
-            }
-        }
         let domain = global.domains[d].as_ref().expect("p's");
         assert_eq!(domain.share_given, 0, "chain {chain}, order {order:?}");
     }
@@ -515,4 +510,213 @@ fn a_domain_s_end_leaves_what_ran_counted() {
     assert_eq!(set(&mut rig, p, x, 0, MS, 1000 * MS), OK);
     let other = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
     assert_eq!(set(&mut rig, p, other, 0, 90 * MS, 100 * MS), failed(status::NOT_ADMITTED));
+}
+
+/// A domain that ends leaves what others hold counted once: its record moves
+/// to the giver's places, and the larger of old and new stays counted, not
+/// both.
+#[test]
+fn a_payer_s_end_does_not_count_a_context_twice() {
+    let (mut rig, p, _) = one();
+    let (domain, q) = child(&mut rig, p, 450_000);
+    let (x, t) = spent(&mut rig, p, MS, 1000 * MS);
+    rig.ok(p, call::DOMAIN_GIVE, [domain, x, 9, rights::CONTROL.into()]);
+    let by_q = |rig: &mut Rig, budget| {
+        rig.call8(q, call::CONTEXT_SET, [9, 0, 1, budget, 1000 * MS, 0, 0, 0])
+    };
+    rig.advance(2000 * MS);
+    assert_eq!(by_q(&mut rig, 440 * MS), OK);
+    let id = rig.scheduler.id(t);
+    rig.world.advance(440 * MS);
+    charge(&mut rig, id, 440 * MS);
+    assert_eq!(by_q(&mut rig, 439 * MS), OK);
+    let y = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, p, y, 0, 40 * MS, 100 * MS), OK);
+    rig.call(q, call::THREAD_EXIT, [0; 4]);
+    while let Some(u) = rig.undertaker() {
+        rig.finish_work(u);
+    }
+    // 440 100 for `x`, the larger, and 401 000 for `y`.
+    assert_eq!(rig.scheduler.load_of(1).rate(), 841_100);
+    assert_eq!(set(&mut rig, p, y, 0, 30 * MS, 100 * MS), OK);
+}
+
+/// What one context has been set to, and what of earlier numbers has run and
+/// is not yet paid for by time: `(core, rate, until)`.
+#[derive(Default)]
+struct Owed {
+    cap: u64,
+    thread: u64,
+    slot: usize,
+    set: Option<(usize, u64)>,
+    ran: Vec<(usize, u64, u64)>,
+}
+
+/// Domains that come and go set, run, move and delete contexts at random.
+/// After every step each core, and the shares together, count at least what
+/// is owed: for each context the larger of what it is set to and what has
+/// run, never less. Once everything has had its time they count exactly what
+/// is set.
+#[test]
+fn what_is_owed_is_counted_through_any_order_of_changes() {
+    const CONTEXTS: usize = 12;
+    const CHILDREN: usize = 2;
+    for seed in 1..=300u64 {
+        let (mut rig, p, _) = one();
+        // Only the hold matters to a rate: 100 us unless set.
+        let limits = crate::admit::Limits { hold: 100_000, reserve: 0 };
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut owed: Vec<Owed> = (0..CONTEXTS).map(|_| Owed::default()).collect();
+        // Each child's capability to it, and the slot of its thread.
+        let mut children: [Option<(u64, u64, usize)>; CHILDREN] = [None; CHILDREN];
+        let make = |rig: &mut Rig, o: &mut Owed| {
+            let (thread_cap, slot) = thread(rig, p);
+            let cap = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+            (o.cap, o.thread, o.slot, o.set) = (cap, thread_cap, slot, None);
+        };
+        for o in &mut owed {
+            make(&mut rig, o);
+        }
+        for step in 0..300 {
+            let k = random(CONTEXTS as u64) as usize;
+            let c = random(CHILDREN as u64) as usize;
+            // What was done, for a failure to say.
+            let what = random(24);
+            match what {
+                // A child starts, or ends.
+                0 => match children[c].take() {
+                    None => {
+                        let domain = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+                        let cap = rig.ok(p, call::THREAD_CREATE, [B, domain, 0, 0])[1];
+                        rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+                        let object = rig.object_in(p, cap).expect("a capability");
+                        let q = match rig.scheduler.global().objects.get(object) {
+                            Some(&Object::Thread { slot, .. }) => slot,
+                            _ => panic!("not a thread"),
+                        };
+                        let share = 200_000 + random(600_000);
+                        rig.ok(p, call::DOMAIN_CEILING, [domain, 0, share, 0]);
+                        for (n, o) in owed.iter().enumerate() {
+                            let to = 9 + n as u64;
+                            rig.ok(p, call::DOMAIN_GIVE, [domain, o.cap, to, rights::CONTROL.into()]);
+                        }
+                        children[c] = Some((domain, cap, q));
+                    }
+                    Some((domain, cap, q)) => {
+                        rig.call(q, call::THREAD_EXIT, [0; 4]);
+                        while let Some(u) = rig.undertaker() {
+                            rig.finish_work(u);
+                        }
+                        rig.ok(p, call::DELETE, [domain, 0, 0, 0]);
+                        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+                    }
+                },
+                // New numbers, a new core, by any of them.
+                1..=10 => {
+                    let core = 1 + random(2);
+                    let period = [100, 1000, 1000][random(3) as usize] * MS;
+                    let budget = period / 100 * (1 + random(4));
+                    let (by, cap) = match children[c] {
+                        Some((_, _, q)) if random(2) != 0 => (q, 9 + k as u64),
+                        _ => (p, owed[k].cap),
+                    };
+                    let answer = rig.call8(by, call::CONTEXT_SET, [cap, 0, core, budget, period, 0, 0, 0]);
+                    if answer == OK {
+                        let new = owed[k].set.is_none();
+                        let rate = crate::admit::CoreLoad::rate_of(
+                            crate::admit::Class::Reservation,
+                            budget,
+                            period,
+                            limits,
+                        );
+                        owed[k].set = Some((core as usize, rate));
+                        if new {
+                            rig.ok(p, call::CONTEXT_BIND, [owed[k].cap, owed[k].thread, 0, 0]);
+                        }
+                    }
+                }
+                // Its thread runs some or all of what is left.
+                11..=19 => {
+                    if let Some((core, rate)) = owed[k].set {
+                        let now = rig.world.now();
+                        let mut account = rig.scheduler.account_of(owed[k].slot);
+                        if !account.unstarted(now) && account.left() != 0 {
+                            let ns = if random(4) != 0 { account.left() } else { 1 + random(account.left()) };
+                            rig.world.advance(ns);
+                            let id = rig.scheduler.id(owed[k].slot);
+                            let now = rig.world.now();
+                            rig.scheduler.charge(id, now, ns);
+                            let until = rig.scheduler.account_of(owed[k].slot).zero_lag(now);
+                            owed[k].ran.push((core, rate, until));
+                        }
+                    }
+                }
+                20 => rig.advance(random(100) * MS),
+                // Deleted by all who hold it, and another made.
+                21 => {
+                    for (_, _, q) in children.iter().flatten() {
+                        rig.ok(*q, call::DELETE, [9 + k as u64, 0, 0, 0]);
+                    }
+                    rig.ok(p, call::DELETE, [owed[k].cap, 0, 0, 0]);
+                    rig.ok(p, call::DELETE, [owed[k].thread, 0, 0, 0]);
+                    let mut o = core::mem::take(&mut owed[k]);
+                    make(&mut rig, &mut o);
+                    owed[k] = o;
+                    for (domain, _, _) in children.iter().flatten() {
+                        let to = 9 + k as u64;
+                        rig.ok(p, call::DOMAIN_GIVE, [*domain, owed[k].cap, to, rights::CONTROL.into()]);
+                    }
+                }
+                _ => rig.advance(MS),
+            }
+            let now = rig.world.now();
+            let mut all = 0;
+            for core in 1..=2 {
+                let least: u64 = owed
+                    .iter()
+                    .map(|o| {
+                        let ran = o.ran.iter().filter(|r| r.0 == core && r.2 > now).map(|r| r.1);
+                        let set = o.set.filter(|s| s.0 == core).map(|s| s.1);
+                        ran.chain(set).max().unwrap_or(0)
+                    })
+                    .sum();
+                let counted = rig.scheduler.load_of(core).rate();
+                assert!(counted >= least, "seed {seed}, step {step}, {what}: core {core} {counted} < {least}");
+            }
+            for o in &owed {
+                let ran = o.ran.iter().filter(|r| r.2 > now).map(|r| r.1);
+                all += ran.chain(o.set.map(|s| s.1)).max().unwrap_or(0);
+            }
+            let counted = shares(&mut rig);
+            assert!(counted >= all, "seed {seed}, step {step}, {what}: shares {counted} < {all}");
+        }
+        rig.advance(10_000 * MS);
+        for core in 1..=2 {
+            let set: u64 = owed.iter().filter_map(|o| o.set.filter(|s| s.0 == core)).map(|s| s.1).sum();
+            assert_eq!(rig.scheduler.load_of(core).rate(), set, "seed {seed}: core {core}");
+        }
+        let set: u64 = owed.iter().filter_map(|o| o.set).map(|s| s.1).sum();
+        assert_eq!(shares(&mut rig), set, "seed {seed}: shares");
+    }
+}
+
+/// What all domains' shares have taken by contexts, now.
+fn shares(rig: &mut Rig) -> u64 {
+    let now = rig.world.now();
+    let global = rig.scheduler.global();
+    global
+        .domains
+        .iter()
+        .flatten()
+        .map(|domain| {
+            let mut leaving = domain.share_leaving;
+            u64::from(domain.share_bound) - leaving.drain(now)
+        })
+        .sum()
 }

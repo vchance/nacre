@@ -26,8 +26,9 @@ version: arguments that 4.5 accepted change meaning or are refused.
   hold, to the domain that gave it its share. This changes owner decision
   12h.3, and is proposed with this version.
 - `DOMAIN_CEILING`: when a domain ends before one it gave a share to, its
-  own giver becomes that domain's, may change the share and has it back when
-  that domain ends (before: lost). What an ended domain's share holds for
+  own giver becomes that domain's, may change the share if it holds a
+  capability to the domain with `CONTROL`, and has it back when that domain
+  ends (before: lost). What an ended domain's share holds for
   contexts others still hold, or for rates still leaving, comes back later.
 - What a context had ahead of its rate stays counted, on its core and in its
   payer's share, until its zero-lag time or, gathered with others, up to two
