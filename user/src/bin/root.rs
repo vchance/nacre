@@ -1395,9 +1395,11 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Pages of the file service: its pool (4 MiB), eight sessions' buffers, a
-/// heap of 12 MiB in one piece, and their tables.
-const FILES_PAGES: usize = 6144;
+/// Pages of the file service (32 MiB): its pool where that is in memory
+/// (4 MiB), eight sessions' buffers, their tables, and a heap for all that it
+/// holds at once (`docs/filesystem-service.md`, "Who holds how much";
+/// `files/tests/memory.rs`).
+const FILES_PAGES: usize = 8192;
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
 /// The grant of the test's clients: every right over the root folder

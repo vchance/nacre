@@ -216,14 +216,28 @@ impl Written {
     }
 }
 
-const CACHE_NODES: usize = 512;
+/// The most memory the cached nodes hold, by [`Node::held`], where little may
+/// be held ([`crate::Fs::set_cache_limit`]). A count of nodes does not bound it:
+/// a node of short names holds several times its size on the device.
+pub const CACHE_BYTES: usize = 2 << 20;
+/// And otherwise: a walk of a long history reads every node again each time
+/// where what it walks does not fit.
+const CACHE_BYTES_ROOMY: usize = 16 << 20;
+/// What the chunks read ahead take at most.
+pub const STREAM_BYTES_MOST: usize = STREAMS * STREAM_BYTES;
 
 pub(crate) struct Store<D> {
     pub dev: D,
     pub geo: Geometry,
     pub space: Space,
-    /// Clean nodes, named by address and checked against the hash.
-    cache: BTreeMap<u64, (Hash, Arc<Node>)>,
+    /// Clean nodes, named by address and checked against the hash, in two
+    /// generations of half the bytes each: a node found in the older goes to
+    /// the newer, and when the newer is full the older is dropped. So what is
+    /// in use stays.
+    cache: [BTreeMap<u64, (Hash, Arc<Node>)>; 2],
+    /// What each generation holds, and the most both may.
+    cached: [usize; 2],
+    pub cache_limit: usize,
     pub written: Written,
     /// Calls of [`Store::read_run`].
     pub reads: u64,
@@ -407,7 +421,9 @@ impl<D: BlockDevice> Store<D> {
             dev,
             geo,
             space: Space::new(geo.data_blocks()),
-            cache: BTreeMap::new(),
+            cache: Default::default(),
+            cached: [0; 2],
+            cache_limit: CACHE_BYTES_ROOMY,
             written: Written::default(),
             reads: 0,
             streams: Vec::new(),
@@ -563,10 +579,13 @@ impl<D: BlockDevice> Store<D> {
         if pointer.kind != KIND_NODE {
             return Err(Error::Corrupt("pointer is not to a node"));
         }
-        if let Some((hash, node)) = self.cache.get(&pointer.address) {
-            if *hash == pointer.hash && node.level == pointer.level {
-                return Ok(node.clone());
-            }
+        let right = |(hash, node): &(Hash, Arc<Node>)| (*hash == pointer.hash && node.level == pointer.level).then(|| node.clone());
+        if let Some(node) = self.cache[0].get(&pointer.address).and_then(right) {
+            return Ok(node);
+        }
+        if let Some(node) = self.cache[1].get(&pointer.address).and_then(right) {
+            self.remember(pointer, node.clone());
+            return Ok(node);
         }
         let bytes = self.read_run(pointer)?;
         let image = NodeImage::decode_for(&bytes, self.key_max, Some(tree))?;
@@ -581,14 +600,28 @@ impl<D: BlockDevice> Store<D> {
     /// Drops the nodes in memory: what is read next is what the device holds.
     /// For the walks that judge the device.
     pub fn forget_nodes(&mut self) {
-        self.cache.clear();
+        self.cache.iter_mut().for_each(BTreeMap::clear);
+        self.cached = [0; 2];
+    }
+
+    fn forget_node(&mut self, address: u64) {
+        for (cache, cached) in self.cache.iter_mut().zip(&mut self.cached) {
+            if let Some((_, node)) = cache.remove(&address) {
+                *cached -= node.held();
+            }
+        }
     }
 
     pub fn remember(&mut self, pointer: &Pointer, node: Arc<Node>) {
-        if self.cache.len() >= CACHE_NODES {
-            self.cache.clear();
+        self.forget_node(pointer.address);
+        let held = node.held();
+        if self.cached[0] + held > self.cache_limit / 2 {
+            self.cache.swap(0, 1);
+            self.cache[0].clear();
+            self.cached = [0, self.cached[0]];
         }
-        self.cache.insert(pointer.address, (pointer.hash, node));
+        self.cached[0] += held;
+        self.cache[0].insert(pointer.address, (pointer.hash, node));
     }
 
     /// Writes `bytes` at a virtual address, zero-filled to whole blocks, and
@@ -599,7 +632,7 @@ impl<D: BlockDevice> Store<D> {
             Some(end) if end <= self.geo.data_blocks() => {}
             _ => return Err(Error::Corrupt("write outside the data area")),
         }
-        self.cache.remove(&address);
+        self.forget_node(address);
         self.forget_run();
         if blocks == 0 {
             return Ok(blake3::hash(bytes));

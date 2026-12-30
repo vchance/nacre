@@ -15,11 +15,16 @@ plan they follow, and say where a stage changed it.
 
 In force, with their dates:
 
-1. **Thread attributes, domain ceiling** (2026-12-13). Each real-time thread
-   runs on a scheduling context, named by a capability. Each domain has a
-   ceiling, set by whoever created it: what its threads may use at most. A
-   domain cannot give its threads more than its ceiling, so a sandbox cannot
-   exceed what it was granted.
+1. **Thread attributes, domain ceiling** (2026-12-13, changed 2026-12-30).
+   Each real-time thread runs on a scheduling context, named by a capability.
+   Each domain has a ceiling, set by whoever created it: the highest level the
+   domain can give its own threads. A thread serving a donating endpoint runs
+   at its caller's level while it serves, above that ceiling if the caller is
+   (section 9). A ceiling limits what a domain can set up itself, not what it
+   can be lent.
+   *Until 2026-12-30 it read:* "what its threads may use at most. A domain
+   cannot give its threads more than its ceiling, so a sandbox cannot exceed
+   what it was granted."
 2. **Admission control** (2026-12-13). The kernel refuses a context that would
    overload a core. Every admitted thread is guaranteed its budget within each
    period, provided kernel paths are bounded (section 3).
@@ -137,10 +142,10 @@ behaving as before.
 5. **The deadline class and the driver band (section 7c).** Reservations
    queued by deadline; the band cut to 16 levels, every band context with a
    budget.
-6. **Donation** (IPC step 10, not built): a passive server runs on its
-   caller's context, at its caller's deadline and on its caller's budget
-   (section 9). Until then a server runs on its own context and a caller
-   waits for it.
+6. **Donation** (IPC step 10; designed in section 9, not built): a passive
+   server runs on its caller's context, at its caller's deadline or level and
+   on its caller's budget. Until then a server runs on its own context and a
+   caller waits for it.
 
 The order was 3 (budgets, deadlines and the band together), 4, 5 in the plan
 of 2026-12-15; it is built in four steps so that each is small enough to
@@ -875,44 +880,508 @@ thread with budget left starts within 2B + L of becoming ready. None of this
 says anything about a thread's own
 blocking on other threads (section 9).
 
-## 9. Donation and inheritance (proposal)
+## 9. Donation and inheritance (stage 6; approved 2026-12-30)
 
-**Donation** is stage 5 and docs/ipc.md 4.6, unchanged in shape:
+**Approved by the owner on 2026-12-30** with ABI 5.1; the answers are in 9.13.
+Stage 6a is built; 6b to 6d are not. It refines docs/ipc.md 4.6 and owner decision 12b.5,
+and says where it differs.
 
-- A passive server thread receiving on a donating endpoint runs on its
-  caller's context. With a reservation that means: at the caller's deadline,
-  spending the caller's q. With a band context: at the caller's level and on
-  its budget. Nested calls pass the context on; each reply returns it a step.
-- The server moves to the context's core. Admission is not consulted: no
-  utilisation was added, the same reservation is running somewhere else.
-- Nothing needs priority assignment: a server has no priority of its own to
-  get wrong, which was the main cost of the fixed-priority plan.
-- The home context of docs/ipc.md 4.6 is a small reservation of the server's
-  own, admitted like any other. Withdrawal (deadline passed, caller
-  cancelled, caller's budget destroyed) is as written there.
-- A barrier between trust groups on the switch (docs/speculation.md section 6)
-  is time on the context being switched to, so the caller pays for calling
-  across groups.
-- When the donated budget runs out in the middle of a call, other callers of
-  that server wait behind a throttled thread. docs/ipc.md 4.6 accepts that
-  ("the client paid for slowness it caused"); for a server shared by
-  distrusting callers it lets one caller with a small budget and a long
-  period stall the rest. That is question 5.
+### 9.1 What donation is for
 
-**Inheritance.**
+A service (files, the console, a driver) is a program that others call. Today
+it runs on its own context, so its urgency has nothing to do with its
+caller's. A caller of high urgency waits for a server of low urgency, and any
+thread between the two can run for as long as it likes while the caller
+waits: priority inversion. Giving every server a high level instead lets one
+client's work delay everybody at that level.
 
-- The kernel needs none. Its locks are held with interrupts masked, so no
-  thread is preempted holding one; what they cost is the L of section 8.
-- Between programs, a lock is a server: a call to a donating endpoint, where
-  the holder runs on the waiter's context. That is inheritance by donation,
-  and the only kind the kernel provides.
-- Inside one program, `user`'s lock sleeps on a notification, and a
-  notification carries no context. A thread waiting for a lock held by a
-  throttled thread waits out the holder's period. First version: stated, not
-  solved. Threads that share such a lock should share a reservation's
-  parameters, or the holder should not be throttled while it holds (a later
-  option: the lock tells the kernel, and the overrun is charged to the next
-  period).
+With donation a server works **on its caller's context**: the caller's level
+or deadline, and the caller's budget. The client pays for what is done for it,
+and the service needs no priority of its own to be chosen right.
+
+**This ends the inversion for a caller whose request is being served**, not for
+every caller. One that queues behind another on the same server thread can
+still be held up by threads in between; callers that must not be get their own
+endpoint and thread (9.4, 9.7).
+
+### 9.2 How it works
+
+Words used here. The **home context** is the server thread's own, bound to it
+as any context is (`CONTEXT_BIND`). The **lent context** is the caller's,
+while the server runs on it. A context is never copied or moved between
+tables; only which thread runs on its account changes.
+
+- An endpoint is made **donating** or not (9.6). Only calls through a donating
+  endpoint lend anything, so a service chooses.
+- A thread may `RECEIVE` on a donating endpoint only if it has a home context.
+  While it waits it is **passive**: it uses nothing.
+- `CALL` from a caller with a budget: the server runs on the caller's context,
+  with what is left of its budget, and with its deadline as the wake rule
+  leaves it (below). Admission is not consulted: no utilisation was added.
+- `CALL` from a caller with no context: the server runs as the caller does, as
+  best effort. (Running it on home would limit best-effort service to the home
+  budget; most programs today have no context.) **When a caller with a budget
+  queues while the server runs so, the server goes home** and finishes there:
+  best effort has no time that anybody promised. The promise is **only for a
+  server that is not itself in a call through a donating endpoint**, and on one
+  core (9.4).
+- `SEND`, fault messages and a bound notification lend nothing: the server
+  runs on its home context. A driver handles its interrupts on its own time.
+- **A context belongs to a core**, so the server moves to the lent context's
+  core for the request, and back.
+- **The reply returns it.** A loan belongs to the call, that is, to the reply
+  object. If the server waits for a new message without having answered (it
+  keeps the reply for later), it goes back to its home context and the loan
+  ends; that answer is made on the server's own time. A reply moved to
+  another thread takes no loan with it.
+- While a server on a lent context is blocked on something else (an interrupt,
+  a call to a plain endpoint, its pager), it keeps the loan and uses nothing.
+
+**Reservations and the wake rule.** A reservation's account counts as
+**blocked whenever nobody runs or is ready on it**, and the wake rule (7c)
+applies whenever somebody becomes ready on it: the caller, a server, later a
+helper (9.12). A direct handoff from a running caller is not such a moment: the
+account was never without a thread, so deadline and budget go over as they
+are. Two cases are, and each is a test by name:
+
+- *A queued call taken later.* One core. A has 5 ms every 10 ms; its period
+  ends at 10 ms, it has all 5 ms left, and its call stays queued until 9 ms.
+  Z, 0.2 ms every 1 ms, is released at 9.05 ms and due at 10.05 ms. If the
+  server ran on A's old deadline it would hold the core from 9 ms on and Z
+  would miss, on a core that is 70% taken. With the wake rule, A's deadline is
+  19 ms when the server takes the call, and Z runs first.
+- *A server that slept on the loan* (waiting for an interrupt, say) and wakes
+  late in the caller's period: the same numbers, the same rule.
+
+**Band contexts.** The server has the caller's level and grid; the wake rule is
+not theirs. Whether a level above the server's own ceiling may be lent is 9.8.
+
+**Chains.** A server that calls a donating endpoint passes the loan on: A
+calls B, B calls C, and C runs on A's context. Each reply returns it one step.
+A cycle (A calls B, B calls A) deadlocks as it does today, and only a
+deadline ends it.
+
+### 9.3 When the loan cannot go on
+
+The kernel never aborts the server: a server stopped half way through a
+change could leave its files or its device wrong for everyone. It takes the
+context back and the server **finishes on its home context**. T1 below is the
+thread that received the call and runs on the loan. "Caller" is T1's own
+caller, and "lender" the thread whose context is lent: the same thread unless
+there is a chain.
+
+| What happens | The caller | T1's `REPLY` | T1 |
+|---|---|---|---|
+| The lender's budget runs out | goes on waiting | delivers the answer | goes home now, and stays there for this request |
+| The caller's deadline passes | `TIMED_OUT` | `GONE` | goes home |
+| The caller's thread or domain ends, or its budget is destroyed | (gone) | `GONE` | goes home |
+| The lent context is unbound, deleted, or given another core or class | goes on waiting | delivers the answer | goes home |
+| The lender's domain ceiling is lowered | goes on waiting | delivers the answer | keeps the loan, at the lowered level |
+| Another thread of the server's domain answers with the reply object | has its answer | `GONE` | goes home: the lender runs again, and two threads must not use one account |
+| The reply object is deleted | `GONE` | `NO_CAPABILITY` | goes home |
+| T1 dies | `GONE`, its context back, even if the reply object lives on in T1's domain | — | — |
+
+And for a server thread that lends nothing yet:
+
+| What happens | The server thread |
+|---|---|
+| Its home context is unbound or deleted while it waits in `RECEIVE` on a donating endpoint | woken with `INVALID`, as a `RECEIVE` made then would be |
+| Its home context is unbound or deleted while it runs on a loan | nothing now; if the loan is taken back it finishes as best effort. Its `REPLY_RECEIVE` on the donating endpoint is `INVALID` and **has answered nobody**, as for any bad argument: it uses `REPLY` (`REPLY_INFO` still shows `BOUND`) |
+
+- **A difference from docs/ipc.md 4.6, to confirm.** There, withdrawal
+  "unbinds the reply". For a caller that is only out of budget, or whose
+  context changed, that would throw away an answer somebody is waiting for.
+  So the reply stays bound in those two cases. docs/ipc.md 4.6 and 4.16
+  are corrected with stage 6a: there, a late reply is delivered.
+- **The server is not stuck, on one condition.** A home context is periodic:
+  it always has a next period. If it serves nothing else in the meantime, a
+  request is finished after at most (work left) divided by (home budget)
+  periods of it. The same thread's messages, faults, notifications and
+  answers made later are also served on home and come on top. A server whose
+  home context has been destroyed finishes as best effort, with no bound.
+- **A server that sleeps is not sent home.** One that blocks just before the
+  budget ends keeps the loan, since nothing runs the budget out. This hurts
+  only a caller that set no deadline on its call, which can wait as long as on
+  a plain endpoint.
+- **The server learns of a withdrawal** from `REPLY_INFO` (9.6), when it cares
+  to ask: a long request can be dropped early if nobody waits.
+- **In a chain** (A calls B, B calls C; C runs on A's context). A is the
+  lender; B is C's caller.
+  - A's budget runs out: C goes home; B and C both finish this request on
+    their homes; both answers are delivered.
+  - A dies or its deadline passes: C goes home. **B, C's caller, is still
+    there, so C's answer is delivered to B.** B's own `REPLY` to A is `GONE`.
+  - B dies: A has `GONE` and its context back; C goes home and its `REPLY` is
+    `GONE`.
+  - B's deadline on its call to C passes: C goes home and its `REPLY` is
+    `GONE`; B goes on, on A's context if A still waits.
+- What was run before the withdrawal is charged to the lent context first. Its
+  zero-lag time and the record of what ran (7c) are as for any context.
+- A server on another core than the event (an answer, a deletion or a
+  `THREAD_STOP` from another core, a deadline) is interrupted, as for a lowered
+  ceiling. **What its core has not charged yet is split when it does, at the
+  moment of the event**: what ran before is charged to the lent context, what
+  ran after to the server's home, or to nobody if it serves as best effort.
+  The lender is charged what was run and no more. What ran past a period's end
+  is the next period's, as in any charge. If the lender's account has begun a
+  later period by the time the charge comes (an answer also wakes the caller,
+  which can begin one), what ran before that period is counted as used and is
+  taken from no budget: the one it ran in is gone.
+- **What a late charge relies on.** It does not change whether the account is
+  blocked, so an account must not stay blocked while a core still owes it more
+  than a moment: the end of a `CALL`, or, for a loan taken back from another
+  core, what ran there until that core takes the interrupt. `recall` does block
+  such an account, and that interrupt is the bound. Otherwise the wake rule
+  would give the time out again.
+- **What this can lose.** Between the kernel noting that the time so far is the
+  lender's and the server having its home budget again, a charge finds the
+  server with none: at most that stretch, once for each time a loan is taken
+  back, is charged to nobody.
+- **A new exception to 7c's rule is not needed for the context's own changes.**
+  Unbinding it or deleting it takes the account away, so there is nothing to
+  charge the time to later: **its budget of that period counts as used up**, as
+  when a running thread's context is unbound. The same is done for another
+  core or class, and for new numbers given while some core still has time of
+  it to charge: nothing of the new budget comes before the old period's end.
+  Only whoever holds the context, or ends its domain, can do that.
+- **A hostile server cannot take more from a caller than it runs.** It can have
+  another of its threads answer, delete the reply object or stop the serving
+  thread from another core as often as it likes; each costs the caller the time
+  run on its context up to then. What it can do is what donation allows any
+  server: run the caller's budget out, each period, for as long as the call
+  lasts. The caller's deadline ends that.
+- A server that ends answers `GONE` to every call it took through a donating
+  endpoint and had not answered when it last received: on a loan, on a loan
+  taken back, or as best effort.
+
+**What a program can rely on.** A caller cannot tell a donating endpoint from
+another, and one that does not trust the server sets a deadline on its call. A
+call received without `info::LENT` may leave the server at best effort.
+`REPLY_INFO` is a snapshot: another core may have changed what it says by the
+time it is read.
+
+### 9.4 A server with several callers waiting
+
+**Donation alone does not protect one caller from another that uses the same
+server thread.**
+
+- A serves a low caller on that caller's context; a high caller queues; a
+  thread between the two preempts the server. The high caller waits for the
+  middle thread, for as long as that runs.
+- A weak caller holds the thread. A best-effort caller under reservations of
+  95% with long periods (1 s is allowed) makes a 5 ms request wait most of a
+  second to run at all, and longer with each other best-effort thread: the
+  service's owner can state no limit.
+- A small budget does it at will. A caller with 10 us every 1 ms asks for 5 ms
+  of work: after 10 us the server goes home with 4.99 ms left, and on a home
+  of 1 ms every 10 ms that takes about 50 ms. It can ask again and again.
+
+So: **callers that do not trust each other, or run on different cores, get
+their own endpoint and their own server thread** (with its own home context).
+Then one caller's shortfall delays only itself. This costs a thread of the 64
+and a home context's share for each, so it is for a few services and their
+important clients, not for every program. It does not cover what those
+threads share: a lock in the server's memory carries no context (9.7), so
+the shared part must be short, and nothing here bounds it.
+
+What the kernel does for callers who share a thread is one thing: **the next
+caller is chosen by urgency** (band level, then the deadline the wake rule
+would give it at that moment, then best effort; first come among equals), not
+by arrival. Plain endpoints are unchanged. It decides who is next, not how
+fast the request in hand goes. Several passive threads on one endpoint (a
+pool) let a second caller in without waiting, and are for callers that trust
+each other.
+
+**A best-effort server that waits for another.** Best-effort A calls B, B
+calls C through a donating endpoint, and H, with a budget, queues on B's
+endpoint. B goes home but waits for C, which still runs as best effort: H
+waits without a limit. The rule is **not** carried on to C. To do it, H's call
+would have to find which thread holds B's call, and so on down the chain,
+without the global lock: reply objects have one lock rank, only one thread's
+lock is held at a time, and every step can change under the walk. So the
+promise stops at B. B finishes on its home context once C has answered, and
+what B calls from then on is lent that context. A service that calls donating
+services and has urgent callers gives them their own endpoint and thread.
+
+**Across cores.** A caller on another core than the server's waits; the server
+is not pulled over before its turn. (A call moves the server to the caller's
+core when it is delivered.) The rule that a budgeted caller sends a
+best-effort server home is plain on one core. Across cores it is **not shown
+to hold**: the call would have to re-rank, or move, a server that is running
+or blocked elsewhere without the global lock, which no IPC path does today,
+and the endpoint would have to know which threads serve it (one 64-bit mask).
+6a shows it with a loom model or does not offer it across cores; callers on
+different cores have their own endpoint and thread in either case.
+
+### 9.5 What it costs on the IPC path
+
+None of these is measured. The plan is the `scale` program's call-and-reply
+case, before and after, on the same machine.
+
+As built in 6a, more than the table's first line is added to a plain call:
+`CALL`'s fast path reads the endpoint's donating bit; `REPLY_RECEIVE`'s also
+reads one word, the threads that are on either side of a loan; the general
+`REPLY` and `RECEIVE` read two such words; and each system call that returns
+to its caller reads one, to learn whether its account changed. **A plain
+`REPLY_RECEIVE` leaves the fast path if either side is part of a loan**, or if
+the server has taken a call through a donating endpoint since it last received.
+A charge reads more too: whether another core moved the thread under the core
+that charges (one word, again under the account's lock); for a thread without a
+budget, whether it has lent one; and for a thread with one, who is on the
+account, to publish that thread's deadline (three words).
+
+| Case | Added to today's path |
+|---|---|
+| A plain endpoint | one test of the endpoint's donating bit |
+| Donating, caller with no context | that test, and whether the caller has a budget (one atomic load) |
+| Donating, caller with a context, same core (fast path) | charge the account up to now; note which account the server runs on and who runs on it (two words); publish the server's rank. The timer is left armed: the account is the same |
+| Reply of such a call | the same in reverse |
+| Server parked on another core | the general path, an interrupt and an address space there, as a cross-core call has today, and the server's caches |
+| A call taken from the queue, or a server waking on a loan | the wake rule: one comparison on the account |
+| Caller queues on a busy donating endpoint | if the server runs as best effort: find it and send it home |
+| Server takes the next caller | chosen then, at most 64 queued callers and their accounts looked at |
+| Withdrawal | constant: the account says who runs on it |
+
+Kernel state: fixed, per thread slot: the account it runs on, the thread that
+runs on its own account, the call it was lent by. The account stays in the
+slot of the thread the context is bound to, as 7c foresaw. No allocation.
+
+### 9.6 The ABI: version 5.1
+
+A minor version: a program built for 5.0 runs as before. A program built for
+5.1 refuses a 5.0 kernel at its start, as for any minor version.
+
+- `abi::feature::DONATION` (bit 17, value 131072).
+- **What a 5.0 program can notice**, all only once somebody uses a donating
+  endpoint: the ceiling of a domain no longer bounds the level its code can
+  run at (9.8, if the answer is (a)); and a client with a budget **pays for a
+  service's work once that service moves to a donating endpoint**, and can run
+  out where it did not before. A running program cannot ask which kind an
+  endpoint is, so each service's move is made visible to its clients: one
+  service at a time, stated in its documentation and in the change that makes
+  it, with its clients that have budgets checked.
+- **`CREATE` (budget, kind, destination, flags).** For `kind::ENDPOINT` the
+  fourth word may be `abi::endpoint::DONATING` (1). Every other bit, and any
+  bit for another kind, is `INVALID`; 5.0 refuses the word unless it is 0, so
+  nothing that runs today changes. The property is the endpoint's and cannot
+  be changed.
+- **`RECEIVE`, `REPLY_RECEIVE`** on a donating endpoint by a thread with no
+  home context: `INVALID`, checked before anything is done, so a
+  `REPLY_RECEIVE` refused for it has not answered and the server uses `REPLY`.
+  `user`'s serving loop will do that (stage 6d; no program serves a donating
+  endpoint yet).
+- **`abi::info::LENT`** (bit 36), received with `CALLED`: the call came with
+  the caller's context. Only the kernel sets it; a message sent with it has
+  the bit dropped silently, as every flag but `FAULT` is today, so no 5.0
+  program's send starts to fail.
+- **`REPLY_INFO` (reply)**, call 67: (state). `abi::reply::BOUND` (a caller
+  waits), `LENT` (the calling thread runs on that caller's context now),
+  `WITHDRAWN` (it did, and the loan was taken back). Needs the reply
+  capability: any thread of the domain that holds it may ask, since a
+  capability belongs to a domain, not to a thread.
+- `CONTEXT_SET`, `CONTEXT_BIND`, `CONTEXT_INFO`: unchanged in form. On a lent
+  context `CONTEXT_INFO` shows the account as it is used by the server. A
+  change of core or class, or unbinding, withdraws the loan (9.3); a change of
+  budget or period applies to what the server runs on.
+- No new status and no new right.
+- `user`: `endpoint_donating()`, `reply_info()`, and the home context set by
+  whoever starts the service, who pays for it from its share.
+
+### 9.7 What inheritance there is
+
+- The kernel's locks need none: they are held with interrupts masked, and what
+  they cost is the L of section 8.
+- Between programs, a lock is a server: a call to a donating endpoint. The
+  holder runs on the context of the caller it serves. **It is not raised by
+  those who queue behind that caller**: that is inheritance in the full sense,
+  and it is helping (9.12), which stage 6 does not have.
+- Inside one program, `user`'s lock sleeps on a notification, which carries no
+  context. A thread waiting for a lock that a throttled thread holds waits out
+  that thread's period. Stated, not solved.
+- A server's own locks, its pager and its disk are not covered either: the
+  loan bounds who runs, not what the server waits for.
+
+### 9.8 Question 6: the level lent (decided 2026-12-30: (a))
+
+**May a server run at its client's band level above its own domain's
+ceiling?** A yes **changes decision 1 of section 1** ("what its threads may use
+at most... a sandbox cannot exceed what it was granted") and the promise of
+`DOMAIN_CEILING`, which `CONTEXT_BIND` enforces today with `NOT_PERMITTED`. Who
+is affected, exactly:
+
+- **Other threads lose no CPU**: the time is the client's, already admitted.
+- **Whoever gave the server's domain its ceiling loses the limit it set.** A
+  driver with ceiling 8 calls a sandbox with ceiling 0: the sandbox's code
+  runs at level 8, ahead of lower levels and of every reservation, for up to
+  the driver's budget in each period.
+- **The client risks its own budget**, on code it chose to call.
+
+It needs both sides: an endpoint made donating and a server thread with a home
+context. The same holds for a reservation lent to a domain with no share.
+
+- **(a) Yes: the level lent is the client's.** `DOMAIN_CEILING`'s text becomes:
+  the highest level a domain can give its own threads; a thread serving a
+  donating endpoint runs at its caller's level while it serves. A ceiling then
+  limits **what a domain can set up itself, not what it can be lent**.
+- **(b) No: capped at the server's ceiling.** Nothing runs above what its
+  domain was granted. But a capped server is preempted by threads between its
+  ceiling and its client, which is the inversion donation is for. To avoid it
+  every service needs a ceiling as high as its highest client, so ceilings
+  stop meaning much.
+- **(c) The server's own level, always, with the client's budget** (seL4 MCS:
+  a passive server runs at its own priority, set to the ceiling of its
+  clients). Simple and analysable, with no inversion and no need for helping
+  among band clients, if that level is right. But somebody has to know all
+  clients' levels in advance, a low client's time is used at a high level, and
+  it says nothing about deadlines of reservations.
+- **(d) A limit per endpoint**, set by its maker within the maker's ceiling: a
+  service states how high it may be lent. (a) with a knob, and one more thing
+  to set right.
+
+**The owner chose (a)** on 2026-12-30; decision 1 of section 1 is rewritten. It needs no
+number anyone can get wrong, gives a service no time of its own, and works the
+same for reservations, which no ceiling limits. Whoever must keep a domain's
+code below a level does not give it a home context, or does not call it
+through a donating endpoint. (d) can be added later as a further word without
+changing callers.
+
+With (a), a client lends to whoever answers its call. A program that does not
+trust a service sets a deadline on the call. A per-call "do not lend" is not
+proposed; Fiasco lets the sender decide, and so did the seL4 MCS design of
+2016.
+
+### 9.9 What other systems do
+
+- **seL4 MCS**: a passive server runs on the caller's scheduling context,
+  returned with the reply; reply objects track the chain. The server's
+  priority is its own (the priority ceiling protocol). A budget that runs out
+  raises a timeout exception for a handler to decide; with no handler the
+  thread is only rate limited.
+  <https://docs.sel4.systems/Tutorials/mcs.html>, and Lyons and Heiser,
+  "It's Time" (2016 preprint) <https://arxiv.org/pdf/1606.00111>.
+- **Fiasco.OC**: scheduling contexts pass over IPC and the sender may forbid
+  it; it has bandwidth inheritance, which the same paper criticises for
+  letting one client spend another's budget. (From that paper; I read no
+  Fiasco or L4Re documentation.)
+- **NOVA**: donation gives the server the client's priority and budget;
+  "helping" adds that of a higher caller that waits, and finishes the request
+  of a caller that ran out, aborted or died. Priorities are worked out from
+  the chain when the scheduler runs, not stored. No cross-processor helping.
+  Steinberg, Böttcher, Kauer, "Timeslice donation in component-based systems"
+  <https://hypervisor.org/ospert2010.pdf>.
+- **QNX Neutrino**: the receiving thread inherits the sender's priority, from
+  the moment of sending; a server without the ability is raised only to the
+  highest unprivileged priority. It is priority that is inherited, and it
+  stays after the reply.
+  <https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc_Priority_inheritance_messages.html>.
+- **Fuchsia**: a futex has an owner, which inherits from those that wait.
+  <https://fuchsia.dev/fuchsia-src/reference/kernel_objects/futex>. I found
+  nothing that says a call over a channel lends anything.
+
+Where this differs: a home context finishes the request (seL4 asks a handler,
+NOVA waits for a helper). Helping is left for later (9.12).
+
+### 9.10 Tests
+
+- Host: lend and return, chains of three, each row of the tables in 9.3 at
+  each place in a chain, a server that keeps a reply, the words refused, a
+  message sent with bit 36.
+- **A queued call taken late** and **a server waking on a loan**, with the
+  numbers of 9.2: Z misses nothing.
+- A budgeted caller queueing sends a best-effort server home.
+- The chain of 9.4 (best-effort A, B, C, then H on B): B is marked to go home
+  at once, finishes on its home context when C has answered, and C is left as
+  it was.
+- `REPLY_RECEIVE` after the home context went: `INVALID`, the caller still
+  waits, and `REPLY` delivers.
+- The random test of 7c extended with calls, replies and ends: the time run
+  equals the time charged, each nanosecond to one context, and what is counted
+  never falls below what is owed.
+- The deadline simulator with a server: no admitted job misses when its
+  blocking by one request is allowed for.
+- Loom: handoff against `CONTEXT_SET` and unbind; handoff against the caller's
+  timeout on another core; a charge against withdrawal; withdrawal against
+  reply and against the end of either thread.
+- Matrix, both architectures: a low and a high client, each with its own
+  endpoint and thread, and a spinning thread between: the high client's worst
+  time is bounded. The same work through one plain endpoint fails.
+- The fuzzer, with the new call and flags.
+
+### 9.11 Stages
+
+1. **6a, lending.** The flag, home contexts, lend and return on the general
+   path, the wake rule of 9.2, chains, every row of 9.3, the best-effort
+   server sent home, `REPLY_INFO`, ABI 5.1, and the corrections to
+   docs/ipc.md 4.6 and 4.16.
+2. **6b, the fast path**, with the measurement of 9.5.
+3. **6c, the next caller by urgency.**
+4. **6d, the services.** Files, console and a driver get donating endpoints
+   and home contexts, one at a time, each with its matrix line.
+5. **Later, each its own question:** helping (9.12), then helping across cores.
+
+Notes for the build:
+
+- **Taking a loan back** is done under the account's lock: read who runs on the
+  account, lock that thread, then the account, and check again. Two reply
+  objects have one lock rank, so no path can rely on holding both.
+  `CONTEXT_SET`, unbinding and deletion take every table and an IPC path holds
+  its caller's, so none of them runs while a loan is being made. What can race
+  with one holds no table: a deadline, a charge, a budget running out.
+- `runs_elsewhere` (`core/src/scheduler/priority.rs`) must look at the thread
+  that runs on the account, not at the thread the context is bound to.
+- A charge that arrives late must not land on a new thread in the same slot.
+
+Not verified: everything about cost; that the rules of 9.2 and 9.3 keep the
+analysis of section 8 (argued, not proved or simulated); that withdrawal can
+be made constant time against a running server on another core within the
+lock order; sending a best-effort server home across cores.
+
+### 9.12 A possible later step: helping
+
+Not asked now. 6a and 6b stand without it. It would be asked separately, with
+measurements.
+
+While a more urgent caller waits on the same core and no thread of the
+endpoint is idle, the server would run on **that caller's** context until it
+has answered the request in hand, then receive the waiter. Each budget is used
+at its own level on its own core, and nobody is raised above what some
+admitted context holds. It would end the first inversion of 9.4 for one shared
+thread.
+
+- **Its cost falls on the helper.** H has 2 ms every 10 ms and needs 0.2 ms
+  from the server and 1 ms of its own. It first pays 1.5 ms for the rest of
+  somebody else's request, and is stopped until its next period.
+- **Not designed yet:** what happens when the helper's budget runs out. By 9.3
+  the server would go home for the request, while the first lender may still
+  have budget; this and helping's own rule disagree.
+- It goes beyond decision 12b.5: it is option (c) of question 5, not taken
+  then, proposed against inversion rather than overruns.
+- Not across cores: as NOVA found, two cores' priorities cannot be compared
+  stably, time cannot move between cores without overloading one, and moving a
+  server costs its caches.
+
+### 9.13 The owner's answers (2026-12-30)
+
+1. **A server may run at its caller's level above its own domain's ceiling.**
+   Example: a driver at level 8 calls a sandbox limited to 0, and the
+   sandbox's code runs at level 8 for that call. This changes decision 1 of
+   2026-12-13 (section 1; 9.8).
+2. **When the loan ends because the budget ran out** (or the context changed),
+   the server finishes on its home context and the caller still gets its
+   answer. docs/ipc.md 4.6 had thrown it away.
+3. **A caller without a budget is served as best effort**, and the server goes
+   home when a caller with a budget is waiting. Promised on one core only, and
+   not while the server is itself waiting in a donating call: then the urgent
+   caller waits without a limit.
+4. **Version 5.1, with services moved to donating endpoints one at a time,
+   each move announced to its clients.** A client with a budget then pays for
+   the work, and a program may run out of budget where it did not before.
+5. **Helping is left for later**, to be asked again with measurements (9.12).
+
+On a shared server thread, urgent callers wait behind whoever is being served,
+also a trusted one, and a weak or hostile caller can delay them without a limit
+worth the name (9.4). A caller for which that matters gets its own endpoint
+and server thread.
 
 ## 10. Stage 1's priorities, and what changes in code
 
@@ -926,7 +1395,7 @@ use levels 1 and 5, which stay valid for any N of 8 or more. Until stage 3
 is built nothing changes.
 
 **The list** (as planned; stage 5's part is done, section 7c says where it
-differs; donation is not done):
+differs; donation is section 9):
 
 | Where | Change |
 |---|---|
@@ -947,7 +1416,9 @@ differs; donation is not done):
 ## 11. Questions for the owner
 
 Numbered across the documents: 1 is in ARCHITECTURE.md section 17, 2 and 3
-in docs/speculation.md section 10.
+in docs/speculation.md section 10, 6 is in section 9.8, with the rest of
+stage 6's in 9.13 (open). 4 and 5 were decided on 2026-12-15
+(docs/review-2026-12-15.md 12b).
 
 4. **How small is the driver band, and must a band context have a budget?**
    (a) 16 levels, and a budget is required: no thread on the machine can

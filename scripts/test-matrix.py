@@ -14489,7 +14489,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        f"version: {abi_version()} features 0x1ffff",
+        f"version: {abi_version()} features 0x3ffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -14544,6 +14544,10 @@ def check(text, cores, arm=False, machine=None, window=None):
         # The deadline class (7c): two reservations and a band thread that
         # spins, on one core, miss no period.
         "deadline: two reservations and a band thread that spins ran, none missing a period",
+        # Donation (docs/realtime.md 9): a server is moved to its
+        # caller's context and back without leaving its core, whose budget
+        # timer must follow.
+        "donation: a server was sent home when its caller's budget ran out",
         # Unmap notices and recoverable faults (docs/ipc.md 4.15): a service
         # reads memory a client paid for while the client's budget is
         # destroyed, and lives: its copy fails and the notice says why.
@@ -14656,6 +14660,12 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("root's check of a child it spawned saw something wrong")
     if "priority: WRONG" in text:
         problems.append("the priority program saw something wrong")
+    if "donation: WRONG" in text:
+        problems.append("the test of donation saw something wrong")
+    # With one core there is no other to take a loan back from.
+    if ("donation: a loan taken back from another core left the server on its own budget" if cores > 1
+            else "donation: one core, no other to take a loan back from") not in text:
+        problems.append("no line for the loan taken back from another core")
     if "reserve: WRONG" in text:
         problems.append("the test of CPU budgets saw something wrong")
     if "deadline: WRONG" in text:
