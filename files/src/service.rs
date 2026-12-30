@@ -402,7 +402,9 @@ fn alive<D: BlockDevice>(fs: &mut Fs<D>, txn: Option<&mut Txn>, handle: &Handle)
 
 impl<D: BlockDevice + Clone> Service<D> {
     /// The service over an open pool, with no session.
-    pub fn new(fs: Fs<D>, config: Config) -> Self {
+    pub fn new(mut fs: Fs<D>, config: Config) -> Self {
+        // The service's heap is bounded.
+        fs.set_cache_limit(nacre_fs::CACHE_BYTES);
         Self {
             fs: Some(fs),
             config,
@@ -728,6 +730,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
+                self.bound_cache();
                 self.forget_unmade();
                 Ok(())
             }
@@ -834,6 +837,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }) {
             self.fs = None;
         }
+        self.bound_cache();
         if self.fs.is_none() {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
@@ -1209,11 +1213,19 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
     }
 
+    /// For a pool opened again.
+    fn bound_cache(&mut self) {
+        if let Some(fs) = &mut self.fs {
+            fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+        }
+    }
+
     /// Where the open transactions began, as the session in `slot` sees them.
     fn open_since(&self, slot: usize, now: u64) -> OpenSince {
         let mut open = OpenSince::default();
         let earlier = |known: Option<u64>, began: u64| Some(known.map_or(began, |k| k.min(began)));
         for (place, session) in self.sessions.iter().enumerate() {
+            open.live[place] = session.as_ref().map_or(0, |s| s.grant);
             for t in session.iter().flat_map(|s| &s.txns) {
                 let began = t.txn.began();
                 if place == slot {

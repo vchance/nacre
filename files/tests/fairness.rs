@@ -717,3 +717,78 @@ fn a_refused_commit_stays_open() {
     rig.ok(greedy, op::COMMIT, [txn, 0, 0, 0], &[]);
     rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, 0, 7, 0], b"mine 19");
 }
+
+/// What a grant other than the shell's and the watcher's is called.
+fn other(n: u64) -> u64 {
+    (0x10 + n) << 16 | 0x7ff
+}
+
+impl Rig {
+    /// Makes a file with a long name outside a transaction: the status.
+    fn long(&mut self, slot: usize, n: usize) -> u32 {
+        let name = format!("{n:0>240}");
+        let (status, words) = self.call(slot, op::CREATE, [ROOT_HANDLE, 0, name.len() as u64, kind::FILE], name.as_bytes());
+        if status == status::OK {
+            self.ok(slot, op::RELEASE, [words[0], 0, 0, 0], &[]);
+        }
+        status
+    }
+
+    /// How many of `times` short names the shell, which was there before,
+    /// makes before it is refused.
+    fn shell_makes(&mut self, slot: usize, times: usize) -> usize {
+        (0..times)
+            .take_while(|n| {
+                let name = format!("shell {n}");
+                let words = [ROOT_HANDLE, 0, name.len() as u64, kind::FILE];
+                let (status, made) = self.call(slot, op::CREATE, words, name.as_bytes());
+                if status == status::OK {
+                    self.ok(slot, op::RELEASE, [made[0], 0, 0, 0], &[]);
+                }
+                status == status::OK
+            })
+            .count()
+    }
+}
+
+/// Seven grants change all they can, each with a transaction open: the eighth
+/// still has its sure part.
+#[test]
+fn seven_grants_flooding_do_not_shut_the_shell_out() {
+    let mut rig = Rig::new();
+    let shell = rig.open(NORMAL);
+    rig.create(shell, 0, "here before");
+    let greedy: Vec<usize> = (0..7).map(|n| rig.open(other(n))).collect();
+    let theirs: Vec<u64> = greedy.iter().map(|&slot| rig.ok(slot, op::BEGIN, [0; 4], &[])).collect();
+    let mut refused = 0;
+    for n in 0..2500 {
+        for (g, &slot) in greedy.iter().enumerate() {
+            refused += usize::from(rig.long(slot, n * 10 + g) == status::FULL);
+        }
+    }
+    assert!(refused > 0, "the flood met nothing");
+    let made = rig.shell_makes(shell, 1000);
+    assert_eq!(made, 1000);
+    drop(theirs);
+}
+
+/// A program started again and again, a new grant each time, takes what the
+/// others that are new or gone have among them, and no more.
+#[test]
+fn twenty_grants_that_ended_do_not_shut_the_shell_out() {
+    let mut rig = Rig::new();
+    let (shell, watcher) = (rig.open(NORMAL), rig.open(other(99)));
+    rig.create(shell, 0, "here before");
+    rig.ok(watcher, op::BEGIN, [0; 4], &[]);
+    let mut first = 0;
+    for grant in 0..20 {
+        let slot = rig.open(other(grant));
+        let made = (0..4000).take_while(|n| rig.long(slot, grant as usize * 10_000 + n) == status::OK).count();
+        if grant == 0 {
+            first = made;
+        }
+        rig.service.close(slot);
+    }
+    assert!(first > 100, "{first}");
+    assert_eq!(rig.shell_makes(shell, 1000), 1000);
+}

@@ -82,16 +82,27 @@ make all long transactions of the others fail, for ever.
   transaction needs is forgotten, then what only the client's own transactions
   need. If that is not enough the commit answers `FULL`, and nothing has changed:
   the transaction stays open and can be tried again.
-- The file service's heap is bounded, so the log is 4 MiB, and a grant also has
-  a share of that memory, 640 KiB: 5,120 keys with names of up to 23 bytes,
-  4,096 of up to 55, or 1,077 of 255. A grant meets this before the 8,192:
-  files made one at a time, with short names, about 2,700 of them. A transaction
-  of the most items fits where its names are of up to 55 bytes; with longer
-  ones it may get `FULL` while another transaction is kept. All
-  grants together may have half of the log, 2 MiB, that a kept transaction
-  could still need: that half is never dropped. Past either the commit answers
-  `FULL`, stays open, and is taken once the other transaction is no longer kept,
-  at most 10 s. Where none is kept, a commit is taken whatever its size.
+- The file service's heap is bounded, so the log is 4 MiB, and what grants may
+  have in it that a kept transaction could still need is bounded in bytes too.
+  Past a bound the commit answers `FULL`, stays open, and is taken once that
+  transaction is no longer kept, at most 10 s. The bounds apply once the log
+  holds 1 MiB, and always leave what a kept transaction needs inside the 7/8 of
+  the log that is never dropped:
+  - A grant that has a session and was there before the oldest kept
+    transaction is sure of 256 KiB: about 1,090 files with short names, made
+    one at a time.
+  - All other grants, those without a session and those that came since, have
+    one such part among them.
+  - What a grant needs above its part comes from 1 MiB that all share, and one
+    grant never has more than 640 KiB: 5,120 keys with names of up to 23 bytes,
+    4,096 of up to 55, or 1,077 of 255.
+
+  Where no transaction is kept, a commit is taken whatever its size. Less than
+  without a bound in memory: single creations beside another's transaction are
+  sure up to about 1,090 and not 4,096, and of several transactions of the most
+  items beside a kept one the fourth gets `FULL`. A grant that first changes
+  something while others flood has no sure part until the flood's transactions
+  are no longer kept.
 - So a client that changes more than 8,192 keys beside its own open transaction
   can make that transaction conflict. Before, it took 65,536 changes.
 - **Clients with the same grant are not protected from each other here:** when one

@@ -17,10 +17,13 @@ pub const OWNER_KEYS: usize = 1 << 13;
 /// The most memory the keys kept take ([`cost`]): it is met well before the
 /// counts above, and then the oldest half goes, whoever's they are.
 pub const LOG_BYTES: usize = 4 << 20;
-/// Of that, what one owner may have that others still need: one transaction of
-/// 4,096 changes to names of up to 55 bytes. All owners together may have half
-/// of the log, which is what stays when the oldest go.
+/// Of that, the most one owner may have that others still need: one transaction
+/// of 4,096 changes to names of up to 55 bytes.
 pub const OWNER_BYTES: usize = 640 << 10;
+// What a transaction that is kept needs is within the 7/8 of the log that stays
+// when the oldest go. Each owner that was there before it and still is has a
+// sure 1/16; all the others, those that ended and those that are new, one 1/16
+// among them; and what any needs above that comes from a common 1/4.
 /// Past this many owners, those that hold nothing are dropped.
 const OWNERS_KEPT: usize = 8 * OWNERS;
 
@@ -39,10 +42,18 @@ pub struct OpenSince {
     /// Of these, among those that must not be made to conflict to make room. Not
     /// older than `others`.
     pub kept: Option<u64>,
+    /// The owners that have a session; 0 for none.
+    pub live: [u64; OWNERS],
 }
 
 #[derive(Default)]
 struct Owner {
+    /// The commit at which it was first seen.
+    since: u64,
+    /// The refusal for the sake of a kept transaction: `OpenSince::kept`, the
+    /// bytes it then had, and those it wanted and would have added. So that
+    /// asking again does not have the log looked through again.
+    held_off: Option<(u64, usize, usize, usize)>,
     /// How many of the keys are its, and what they cost.
     count: usize,
     bytes: usize,
@@ -123,7 +134,7 @@ impl ConflictLog {
                 }
                 None => self.bytes += takes,
             }
-            let known = self.owners.entry(owner).or_default();
+            let known = self.owners.entry(owner).or_insert_with(|| Owner { since: tick, ..Owner::default() });
             known.count += 1;
             known.bytes += takes;
         }
@@ -136,7 +147,7 @@ impl ConflictLog {
             let floor = kept.into_iter().find(|(_, takes)| {
                 count += 1;
                 bytes += takes;
-                count > self.share * OWNERS / 2 || bytes > self.most / 2
+                count > self.share * OWNERS / 2 || bytes > self.most / 8 * 7
             });
             if let Some((floor, _)) = floor {
                 self.floor = self.floor.max(floor);
@@ -144,8 +155,12 @@ impl ConflictLog {
             }
         }
         if self.owners.len() > OWNERS_KEPT {
-            // Nothing is lost with an owner that has no key and no floor.
-            self.owners.retain(|_, o| o.count > 0 || o.floor > 0);
+            // Nothing is lost with an owner that has no key and no floor, but
+            // that it was there: the first seen stay.
+            let mut first: Vec<u64> = self.owners.values().map(|o| o.since).collect();
+            first.sort_unstable();
+            let first = first[OWNERS - 1];
+            self.owners.retain(|_, o| o.count > 0 || o.floor > 0 || o.since <= first);
         }
         if self.owners.len() > OWNERS_KEPT {
             // A floor that goes with its owner stays for everybody.
@@ -185,7 +200,7 @@ impl ConflictLog {
         if self.conflicts(owner, txn) {
             return true;
         }
-        if !self.make_room(owner, txn, open) {
+        if !self.make_room(owner, txn, open, now) {
             return false;
         }
         // Nothing it depends on changed until now, so what was forgotten to make
@@ -194,7 +209,48 @@ impl ConflictLog {
         true
     }
 
-    fn make_room(&mut self, owner: u64, txn: &Txn, open: &OpenSince) -> bool {
+    /// Whether what the transactions kept since `kept` need stays within what
+    /// is never dropped, with this commit in: see [`OWNER_BYTES`].
+    #[allow(clippy::too_many_arguments)]
+    fn kept_has_room(&mut self, owner: u64, txn: &Txn, open: &OpenSince, kept: u64, now: u64, wanted: usize, new: usize) -> bool {
+        let (protected, part, shared) = (self.most / 8 * 7, self.most / 16, self.most / 4);
+        let known = self.owners.entry(owner).or_insert_with(|| Owner { since: now, ..Owner::default() });
+        let (since, bytes) = (known.since, known.bytes);
+        // Its sure part holds all it has: nothing has to be looked at.
+        if since <= kept && bytes + new <= part && self.bytes + wanted <= protected {
+            return true;
+        }
+        if known.held_off.is_some_and(|(at, had, asked, added)| at == kept && had == bytes && wanted >= asked && new >= added) {
+            return false;
+        }
+        let covered = |key: &[u8]| record_of(key).is_some_and(|record| txn.get(&record).is_some());
+        let mut needed: BTreeMap<u64, usize> = BTreeMap::new();
+        for (key, (_, who)) in self.keys.iter().filter(|(_, (tick, _))| *tick > kept) {
+            if *who != owner || txn.get(key).is_none() || covered(key) {
+                *needed.entry(*who).or_default() += cost(key);
+            }
+        }
+        let own = needed.remove(&owner).unwrap_or(0) + wanted;
+        let total: usize = own + needed.values().sum::<usize>();
+        // What is above the sure parts, those without one counted as one.
+        let past = |bytes: usize| bytes.saturating_sub(part);
+        let (mut taken, mut rest) = (0, 0);
+        for (who, bytes) in &needed {
+            if open.live.contains(who) && self.owners.get(who).is_some_and(|o| o.since <= kept) {
+                taken += past(*bytes);
+            } else {
+                rest += bytes;
+            }
+        }
+        let (mine, taken) = if since <= kept { (past(own), taken + past(rest)) } else { (past(rest + own), taken) };
+        let fits = total <= protected && (mine == 0 || taken + mine <= shared);
+        if !fits && let Some(known) = self.owners.get_mut(&owner) {
+            known.held_off = Some((kept, bytes, wanted, new));
+        }
+        fits
+    }
+
+    fn make_room(&mut self, owner: u64, txn: &Txn, open: &OpenSince, now: u64) -> bool {
         // The keys it would add to the log, and of these the ones that are not
         // its owner's already.
         let (mut wanted, mut new) = (0, 0);
@@ -208,21 +264,11 @@ impl ConflictLog {
                 new_bytes += cost(key);
             }
         }
-        // What a transaction that is kept needs stays in the half of the log that
-        // is never dropped, whoever changed it.
         if let Some(kept) = open.kept
-            && self.bytes + wanted_bytes > self.most / 2
+            && self.bytes + wanted_bytes > self.most / 4
+            && !self.kept_has_room(owner, txn, open, kept, now, wanted_bytes, new_bytes)
         {
-            let needed = |(_, (tick, _)): &(&Vec<u8>, &(u64, u64))| *tick > kept;
-            let held: usize = self.keys.iter().filter(needed).map(|(key, _)| cost(key)).sum();
-            let more: usize = txn
-                .changes()
-                .filter(|(key, _)| !covered(key) && self.keys.get(*key).is_none_or(|(tick, _)| *tick <= kept))
-                .map(|(key, _)| cost(key))
-                .sum();
-            if held + more > self.most / 2 {
-                return false;
-            }
+            return false;
         }
         // A share of the keys, and of the memory, which is met first.
         let (share, share_bytes) = (self.share, OWNER_BYTES.min(self.most / 2));
@@ -315,7 +361,7 @@ mod tests {
         let mut log = ConflictLog::new();
         let mut kept = Txn::at(0);
         kept.note_read(&object_key(1, item::RECORD, &[]));
-        let open = OpenSince { own: None, others: Some(0), kept: Some(0) };
+        let open = OpenSince { others: Some(0), kept: Some(0), ..OpenSince::default() };
         let mut tick = 0;
         let refused = loop {
             let mut key = object_key(2, item::ENTRY, &[]);
@@ -343,7 +389,7 @@ mod tests {
         let mut log = ConflictLog::new();
         let mut kept = Txn::at(0);
         kept.note_read(&object_key(1, item::RECORD, &[]));
-        let open = OpenSince { own: None, others: Some(0), kept: Some(0) };
+        let open = OpenSince { others: Some(0), kept: Some(0), ..OpenSince::default() };
         let (mut tick, mut taken) = (0, 0);
         for n in 0..80_000u64 {
             let key = object_key(2 + n, item::RECORD, &[]);
@@ -375,7 +421,7 @@ mod tests {
         log.add(1, 20, (0..3000).map(long).collect());
         let mut kept = Txn::at(1);
         kept.note_read(&object_key(1, item::RECORD, &[]));
-        let open = OpenSince { own: None, others: Some(1), kept: Some(1) };
+        let open = OpenSince { others: Some(1), kept: Some(1), ..OpenSince::default() };
         let mut tick = 1;
         for n in 10_000..30_000 {
             let mut t = Txn::at(tick);
@@ -470,7 +516,9 @@ mod tests {
                             let these = open.iter().filter(|(c, born, _)| (*c == client) == own && (all || kept(*born)));
                             these.map(|(.., t)| t.base).min()
                         };
-                        let since = OpenSince { own: first(true, true), others: first(false, true), kept: first(false, false) };
+                        let mut live = [0; OWNERS];
+                        live.iter_mut().zip(open.iter().map(|(c, ..)| whose(*c))).for_each(|(place, who)| *place = who);
+                        let since = OpenSince { own: first(true, true), others: first(false, true), kept: first(false, false), live };
                         let mut t = Txn::at(tick);
                         for &k in &keys {
                             t.gone(key(k));

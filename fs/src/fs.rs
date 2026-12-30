@@ -1846,6 +1846,13 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// The most memory the cached nodes may hold: [`crate::CACHE_BYTES`] for a
+    /// program whose heap is bounded.
+    pub fn set_cache_limit(&mut self, bytes: usize) {
+        self.st.cache_limit = bytes;
+        self.st.forget_nodes();
+    }
+
     /// Sets what [`DIRTY_LIMIT`] says, for tests: no scenario of theirs
     /// reaches it.
     #[doc(hidden)]

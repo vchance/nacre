@@ -216,10 +216,13 @@ impl Written {
     }
 }
 
-/// The most memory the cached nodes hold, by [`Node::held`]. A count of nodes
-/// does not bound it: a node of short names holds several times its size on the
-/// device.
+/// The most memory the cached nodes hold, by [`Node::held`], where little may
+/// be held ([`crate::Fs::set_cache_limit`]). A count of nodes does not bound it:
+/// a node of short names holds several times its size on the device.
 pub const CACHE_BYTES: usize = 2 << 20;
+/// And otherwise: a walk of a long history reads every node again each time
+/// where what it walks does not fit.
+const CACHE_BYTES_ROOMY: usize = 16 << 20;
 /// What the chunks read ahead take at most.
 pub const STREAM_BYTES_MOST: usize = STREAMS * STREAM_BYTES;
 
@@ -229,8 +232,9 @@ pub(crate) struct Store<D> {
     pub space: Space,
     /// Clean nodes, named by address and checked against the hash.
     cache: BTreeMap<u64, (Hash, Arc<Node>)>,
-    /// What the cached nodes hold.
+    /// What the cached nodes hold, and the most they may.
     cached: usize,
+    pub cache_limit: usize,
     pub written: Written,
     /// Calls of [`Store::read_run`].
     pub reads: u64,
@@ -416,6 +420,7 @@ impl<D: BlockDevice> Store<D> {
             space: Space::new(geo.data_blocks()),
             cache: BTreeMap::new(),
             cached: 0,
+            cache_limit: CACHE_BYTES_ROOMY,
             written: Written::default(),
             reads: 0,
             streams: Vec::new(),
@@ -602,7 +607,7 @@ impl<D: BlockDevice> Store<D> {
     pub fn remember(&mut self, pointer: &Pointer, node: Arc<Node>) {
         self.forget_node(pointer.address);
         let held = node.held();
-        if self.cached + held > CACHE_BYTES {
+        if self.cached + held > self.cache_limit {
             self.forget_nodes();
         }
         self.cached += held;
