@@ -13,9 +13,10 @@ use core::fmt::Write;
 
 use console::shell::{At, Destination, ERROR, Failure, PLAIN, Short, print_bytes, print_listed, split_path, typeable};
 use user::stick::{Error, Seen, Session, Status, typed};
+use user::mapping::Spot;
 use user::{clock, wait_until};
 
-use super::storage::Incoming;
+use super::storage::{Incoming, ProgramFile, TOO_MUCH, handed};
 
 /// The most names one command prints.
 const SHOWN: usize = 500;
@@ -96,6 +97,31 @@ pub fn copy(
     writeln!(out)?;
     let _ = session.close();
     Ok(())
+}
+
+/// The file at `path` of the stick as `--read` hands it over
+/// (`super::storage::handed`), of at most `most` bytes.
+pub fn read_handed(mut session: Session, path: &str, interrupt: u64, at: Spot, most: u64, out: &mut impl Write) -> Result<ProgramFile, Failure> {
+    say_unclean(&session, out)?;
+    let size = session.file(named(path)?.as_bytes()).map_err(said)?;
+    if u64::from(size) > most {
+        return Err(Failure::Said(TOO_MUCH));
+    }
+    let file = handed(size as usize, at, |into| {
+        let mut got = 0;
+        while got < into.len() {
+            if wait_until(interrupt, 0, 0).is_ok() {
+                return Err(Failure::Said("interrupted"));
+            }
+            match session.read(got as u32, &mut into[got..]).map_err(said)? {
+                0 => return Err(Failure::Said("the stick gave less than the file's size")),
+                more => got += more,
+            }
+        }
+        Ok(())
+    })?;
+    let _ = session.close();
+    Ok(file)
 }
 
 /// Prints the file at `path` of the stick.

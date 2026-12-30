@@ -159,7 +159,11 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
             "--read" => {
                 let free = reads.iter_mut().find(|r| r.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
-                if !nacre_posix::path::openable(path.as_bytes()) {
+                // With a volume's name, the path there is what is looked at;
+                // the program is given `/vol/<name>/<path>`.
+                let at = At::typed(path);
+                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
                     return Err(ParseError::Read);
                 }
                 *free = Some(path);

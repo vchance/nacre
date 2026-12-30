@@ -613,16 +613,23 @@ pub fn read_handed(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) 
 }
 
 fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
-    const HEADER: usize = 8;
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
     if stat.kind != kind::FILE {
         return Err(Failure::Said("--read takes a file"));
     }
     if stat.size > most {
-        return Err(Failure::Said("too much for --read: 4 MiB at most, all files together"));
+        return Err(Failure::Said(TOO_MUCH));
     }
-    let bytes = stat.size as usize;
+    handed(stat.size as usize, at, |into| fill(session, file, interrupt, into))
+}
+
+pub const TOO_MUCH: &str = "too much for --read: 4 MiB at most, all files together";
+
+/// The object `--read` hands over for a file of `bytes` bytes, which `fill`
+/// reads: its length, 8 bytes, and then them.
+pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(), Failure>) -> Result<ProgramFile, Failure> {
+    const HEADER: usize = 8;
     let no_room = |_| Failure::Said("no room to read it");
     let memory = user::allocate((HEADER + bytes).div_ceil(4096)).map_err(no_room)?;
     let through = match user::derive(memory, user::rights::READ | user::rights::WRITE, 0) {
@@ -637,7 +644,7 @@ fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most
         // writable at `at`, where nothing else of this program's is.
         let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, HEADER + bytes) };
         into[..HEADER].copy_from_slice(&(bytes as u64).to_le_bytes());
-        fill(session, file, interrupt, &mut into[HEADER..])
+        fill(&mut into[HEADER..])
     });
     // The mapping goes with the capability it was made through.
     let _ = user::delete(through);

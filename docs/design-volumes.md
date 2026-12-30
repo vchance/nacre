@@ -351,7 +351,9 @@ examples:
   The alias or the name, as it was typed, but in its own letter case.
 - With an alias the path stays the same when a stick gets a new label.
 - A folder `/vol` of the default volume cannot be handed over under that name.
-- `run` prints what it handed over. Arguments stay text and grant nothing.
+- `run` prints what it handed over. Arguments stay text and grant nothing. So far single
+  files are handed over this way (`run --read`), a volume's as `/vol/<name>/<path>`;
+  folders are stage 5.
 - The current folder is `/`, a list of what was handed over. `chdir` changes text.
 - `rename` between volumes gives `EXDEV`, writing where it is not allowed `EROFS`, and a
   volume that has gone `EIO`, also when a stick with the same name is put in.

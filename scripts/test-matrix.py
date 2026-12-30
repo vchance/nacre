@@ -11899,7 +11899,8 @@ def run_full_volumes_paths(machine, name, log, timeout):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
-    volume = usb_volume({"B.TXT": b"from the stick\n", "MY NOTES.TXT": b"notes\n"}, label=b"My Stick",
+    volume = usb_volume({"B.TXT": b"from the stick\n", "MY NOTES.TXT": b"notes\n", "STARTCHK": startcheck_elf()},
+                        label=b"My Stick",
                         serial=0x1234ABCD)
     called = volume_name("MY-STICK", volume)
     data = stick_disk(volume)
@@ -11937,6 +11938,19 @@ def run_full_volumes_paths(machine, name, log, timeout):
         b.answered("write a.txt hello", f"wrote 6 bytes to {pool}:a.txt")
         b.answered(f"rename a.txt {pool}:c", f"renamed {pool}:a.txt to {pool}:c")
         b.answered("remove nothing", f"{pool}: no such file or folder")
+        # What `--read` hands over from a volume is opened under /vol; a name
+        # that is not there hands over nothing.
+        b.answered(f"copy {called}:STARTCHK check", f"to {pool}:check")
+
+        def once(line, *expected):
+            text = b.ended(b.start(line))
+            if missing := [e for e in expected if e not in text]:
+                raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+
+        once(f"run --read {called.lower()}:B.TXT /check handed",
+             f"startcheck: handed /vol/{called}/B.TXT: 15 bytes [from the stick]", "exited with code 0")
+        once(f"run --read {pool}:b /check handed", f"startcheck: handed /vol/{pool}/b: 15 bytes", "exited with code 0")
+        once("run --read NOPE-1234:b /check handed", "there is no volume NOPE-1234")
         # A file whose name looks like a volume's is that file, and no name
         # that is not there reaches it.
         b.answered("write /NOPE-1234:a kept", f"wrote 5 bytes to {pool}:NOPE-1234:a")

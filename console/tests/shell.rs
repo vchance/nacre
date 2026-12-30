@@ -665,3 +665,16 @@ fn stick_and_the_old_copy_are_refused_and_reach_nothing() {
         "type volumes, then files NAME:\n> type volumes, then files NAME:\n> say where NOTE.TXT is\n> "
     );
 }
+
+#[test]
+fn what_read_hands_over_may_name_a_volume() {
+    let read = |line: &'static str| match parse(line.as_bytes()) {
+        Ok(Command::Launch(launch)) => Ok(launch.reads[0]),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(read("run --read v:a /p"), Ok(Some("v:a")));
+    for line in ["run --read v: /p", "run --read v:a/ /p", "run --read v:.. /p"] {
+        assert_eq!(read(line), Err(ParseError::Read), "{line}");
+    }
+}

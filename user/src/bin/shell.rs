@@ -553,15 +553,45 @@ impl Jobs {
         }
     }
 
-    /// Reads what `--read` names, one object each, into `files`. The IMAGE
-    /// spot is free again when this returns.
-    fn hand_over<'a>(&mut self, launch: &Launch<'a>, files: &mut alloc::vec::Vec<(&'a str, u64)>) -> Result<(), Refusal> {
+    /// Reads what `--read` names, one object each, into `files`, with what
+    /// the program opens it as. The IMAGE spot is free again when this
+    /// returns.
+    fn hand_over(&mut self, launch: &Launch<'_>, files: &mut alloc::vec::Vec<(alloc::string::String, u64)>) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
         let mut left = storage::PROGRAM_MOST;
         for path in launch.reads.iter().copied().flatten() {
-            let file = self.attended(|_| storage::read_handed(path, FILES, interrupt, IMAGE, left))?;
+            let at = At::typed(path);
+            let place = match at.volume {
+                Some(name) => self.place(name, at.path)?,
+                None => Place::Pool,
+            };
+            let file = match place {
+                Place::Pool => {
+                    self.files_there()?;
+                    // Without a name, as it was typed.
+                    let pool = if at.volume.is_some() { at.path } else { path };
+                    self.attended(|_| storage::read_handed(pool, FILES, interrupt, IMAGE, left))?
+                }
+                Place::Stick { called, session } => {
+                    let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
+                    file.map_err(|failure| stick::said_of(self, &alloc::format!("{called}:"), failure))?
+                }
+            };
             left -= file.bytes as u64;
-            files.push((path, file.memory));
+            // The name or alias as it was typed, in its own letter case.
+            let opened = match at.volume {
+                Some(name) => {
+                    let mut own = alloc::string::String::from(name);
+                    if name.contains('-') {
+                        own.make_ascii_uppercase();
+                    } else {
+                        own.make_ascii_lowercase();
+                    }
+                    alloc::format!("/vol/{own}/{}", at.path)
+                }
+                None => path.into(),
+            };
+            files.push((opened, file.memory));
         }
         Ok(())
     }
@@ -741,7 +771,7 @@ impl System for Jobs {
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
-        if launch.is_file() || launch.reads[0].is_some() {
+        if launch.is_file() {
             self.files_there()?;
         }
         let embedded = if launch.is_file() {
@@ -759,9 +789,18 @@ impl System for Jobs {
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         let mut files = alloc::vec::Vec::new();
-        let started = self.hand_over(&launch, &mut files).and_then(|()| {
+        let read = self.hand_over(&launch, &mut files);
+        let held = files.iter().map(|(name, memory)| (name.as_str(), *memory)).collect::<alloc::vec::Vec<_>>();
+        let started = read.and_then(|()| {
+            // Said before the program can write: what it opens a volume's
+            // file as.
+            for (path, (opened, _)) in launch.reads.iter().copied().flatten().zip(&held) {
+                if At::typed(path).volume.is_some() {
+                    writeln!(self, "--read: it opens that as {opened}").map_err(|_| Refusal::Print)?;
+                }
+            }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, files: &files };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, files: &held };
                 return self.take_on(&start).map_err(run_said);
             }
             let interrupt = self.interrupt;
@@ -769,7 +808,7 @@ impl System for Jobs {
             // SAFETY: `read_program` left `bytes` bytes mapped there, which
             // nothing writes until the capability is deleted below.
             let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
-            let started = self.launch_file(&launch, image, &files, &arguments, pages, place);
+            let started = self.launch_file(&launch, image, &held, &arguments, pages, place);
             // The program has its own copy.
             let _ = delete(file.memory);
             started
