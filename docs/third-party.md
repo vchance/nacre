@@ -9,6 +9,12 @@ for TLS, and for TLS only, as the first third-party code in Nacre's programs,
 with exact versions fixed. The network stack, the kernel and every other program
 stay our own. This file is how that code is held and how it is changed.
 
+The owner's decision of 2026-12-29 adds one exception: C code from outside may be
+taken in for the POSIX layer and the programs that run on it
+(`docs/design-posix.md`, section 9), in a tree of its own beside this one, with
+fixed versions and hashes, and **never in a kernel image**. None is in yet; how
+that tree is held is written here when it comes.
+
 ## What is where
 
 | Path | What |

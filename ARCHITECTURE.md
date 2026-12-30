@@ -27,7 +27,7 @@ Goals, in priority order:
 
 Non-goals:
 
-- POSIX, the Linux ABI, `fork`, signals in the kernel. A compatibility library in user space is not ruled out; none is planned.
+- POSIX, the Linux ABI, `fork`, signals in the kernel. A POSIX library in user space, which changes nothing in how the kernel protects programs, is planned (docs/design-posix.md; owner, 2026-12-29).
 - 32-bit CPUs, CPUs older than the baseline in section 4, and CPUs the speculation policy refuses (docs/speculation.md).
 - Kernel drivers for devices, including a kernel virtio transport (section 10).
 - Swap, overcommit, and demand paging by the kernel.
@@ -229,9 +229,10 @@ Proposed, none built, in this order:
 - **WASI components** are the planned way to run existing code. WASI 0.2 and the component model are released; the state of 0.3 (native async) should be checked before committing **(unverified)**.
 - The runtime is Wasmtime, which has a `no_std` embedding mode for custom platforms. Modules are compiled ahead of time on the build host, so no JIT runs in the guest and sandboxes never need writable-executable memory.
 - **Wasm is not the security boundary.** The hardware domain is. The runtime sits inside the domain, so a runtime bug stays there.
+- **C programs** come first of the planned routes: a POSIX library inside each program, over the calls there are, with no change to the kernel's protection (docs/design-posix.md; owner, 2026-12-29). Then a Rust `std` target, then WASI. Nothing of it is built yet.
 - There is no Linux compatibility layer, and none is planned.
 
-The honest consequence: most software people expect of a general OS (Python with native extensions, Node, git, shells, compilers, browsers) runs on neither. See sections 17 and 18.
+The honest consequence: most software people expect of a general OS (Python with native extensions, Node, git, shells, compilers, browsers) runs on none of these today. See sections 17 and 18.
 
 ## 14. Unsafe Rust
 
