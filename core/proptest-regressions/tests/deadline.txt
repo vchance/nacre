@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 38fe9472ab67d696584c248355a44311c6544ba43b9d5f80e92c1d603c7ed330 # shrinks to wanted = [Program { level: 0, budget: 250000, period: 1000000, start: 0, work: 50000, sleep: 0 }], seed = 0, holds = false
+cc 4d49a2949b3eb0b623d4c3d491e2a738ad0fb675f0bad3a707794a9100f14277

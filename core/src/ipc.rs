@@ -416,6 +416,9 @@ pub struct Endpoint {
     /// and set under the endpoint's lock, so a send either finds it set or
     /// has queued before the close, which wakes it. Never cleared.
     closed: bool,
+    /// Calls through it lend the caller's context (`docs/realtime.md` 9).
+    /// Set as the endpoint is made, and never changed.
+    donating: bool,
 }
 
 impl Endpoint {
@@ -425,7 +428,16 @@ impl Endpoint {
             receivers: List::new(),
             slot: 0,
             closed: false,
+            donating: false,
         }
+    }
+
+    pub fn is_donating(&self) -> bool {
+        self.donating
+    }
+
+    pub fn set_donating(&mut self) {
+        self.donating = true;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -444,6 +456,10 @@ impl Endpoint {
 
     pub fn set_slot(&mut self, slot: u16) {
         self.slot = slot;
+    }
+
+    pub fn slot(&self) -> u16 {
+        self.slot
     }
 
     /// The receiver that has waited longest, left in place: a sender may find

@@ -42,6 +42,7 @@ pub use faults::FaultReport;
 use faults::Pending;
 
 mod devices;
+pub mod donation;
 use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 mod dma;
 
@@ -1061,6 +1062,8 @@ pub struct Scheduler<H: Host> {
     /// Per thread: its priority and core, packed (`Placement`), for a core to
     /// read without a lock. Written under the global lock.
     placements: [AtomicU64; MAX_THREADS],
+    /// Who runs on whose account (`donation`).
+    loans: donation::Loans,
     /// Per thread slot: the CPU account of the context bound to the thread
     /// there (`budget`), `Account::NONE` otherwise, under a lock of its own.
     accounts: [SpinLock<crate::reserve::Account>; MAX_THREADS],
@@ -1180,6 +1183,7 @@ macro_rules! scheduler_body {
             line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
             placements: array_of!(MAX_THREADS, AtomicU64::new(0)),
+            loans: donation::Loans::new(),
             accounts: array_of!(MAX_THREADS, SpinLock::new(crate::reserve::Account::NONE)),
             overruns: array_of!(MAX_THREADS, SpinLock::new(None)),
             deadlines: array_of!(MAX_THREADS, AtomicU64::new(0)),
@@ -1821,6 +1825,16 @@ impl<H: Host> Scheduler<H> {
         }
         if thread.woken {
             thread.woken = false;
+            // Sent home while it waited (`run_out`), its account is its own
+            // again: it wants it now, and is ranked by its deadline.
+            if self.budgeted(i) {
+                let a = self.runs_on(i);
+                self.with_account(a, |account| {
+                    if self.runner(a) == i && self.runs_on(i) == a {
+                        account.wake(H::now());
+                    }
+                });
+            }
             // This core goes on with it: it still holds it.
             let context = thread.context.take().expect("a woken thread has its context");
             return LetGo::Kept(Some(Run {
@@ -1835,8 +1849,13 @@ impl<H: Host> Scheduler<H> {
         thread.parked = true;
         if self.budgeted(i) {
             // It no longer wants the CPU: its context's period is not missed
-            // for it.
-            self.with_account(i, |account| account.block(H::now()));
+            // for it. Unless the account is another's by now.
+            let a = self.runs_on(i);
+            self.with_account(a, |account| {
+                if self.runner(a) == i && self.runs_on(i) == a {
+                    account.block(H::now());
+                }
+            });
         }
         LetGo::Kept(None)
     }
@@ -2059,6 +2078,9 @@ impl<H: Host> Scheduler<H> {
                     if reply.state() == ReplyState::Bound(t) {
                         reply.clear();
                     }
+                    self.call_ended(t);
+                    // Nobody waits for what was lent: it goes back.
+                    self.recall(t, donation::Back::Withdrawn, false);
                     return self.ended(t, how);
                 }
                 Queued::No => return false,
@@ -2262,8 +2284,14 @@ impl<H: Host> Scheduler<H> {
             call::TIME_READ => self.time_read(i, args[0]),
             call::TIME_SET => self.time_set(i, args[0], args[1]),
             call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
-            call::CREATE if args[3] != 0 => self.complete(i, Err(status::INVALID)),
-            call::CREATE => self.create_call(i, args[0], args[1], args[2]),
+            call::CREATE if !create_flags(args[1], args[3]) => {
+                self.complete(i, Err(status::INVALID))
+            }
+            call::CREATE => self.create_call(i, args[0], args[1], args[2], args[3] != 0),
+            call::REPLY_INFO => {
+                let reply = self.reply_info_call(i, args[0]);
+                self.complete(i, reply)
+            }
             call::RANGE_CREATE => self.range_create_call(i, args),
             call::RANGE_DERIVE => self.range_derive_call(i, args),
             call::RANGE_INFO => self.range_info_call(i, args),
@@ -2431,7 +2459,9 @@ impl<H: Host> Scheduler<H> {
             let mut endpoint = self.endpoint(sending.slot);
             // A closed endpoint has no receiver, so this would fall back; it
             // is said anyway, for the general path to answer `GONE`.
-            if endpoint.is_closed() {
+            // A donating endpoint is the general path's (stage 6b will change
+            // that).
+            if endpoint.is_closed() || endpoint.is_donating() {
                 return None;
             }
             let receiver = endpoint.receiver(&self.threads)?;
@@ -2478,8 +2508,12 @@ impl<H: Host> Scheduler<H> {
             let ReplyState::Bound(caller) = state.state() else {
                 return None;
             };
-            // An answer to a fault is for the general path to read.
+            // An answer to a fault is for the general path to read, as is
+            // everything about a loan.
             if queue.has_senders()
+                || queue.is_donating()
+                || self.any_loan(i, caller)
+                || self.has_taken(i)
                 || !self.stopped_on(caller, core)
                 || self.thread(caller).fault.is_some()
             {
@@ -2488,6 +2522,7 @@ impl<H: Host> Scheduler<H> {
             // No capabilities (checked above): only the label and words go.
             self.threads.release_hold(caller);
             state.clear();
+            self.call_ended(caller);
             self.wake_directly(
                 caller,
                 [
@@ -2601,6 +2636,9 @@ impl<H: Host> Scheduler<H> {
             if call {
                 flags |= info::CALLED;
                 reply.bind(i, parcel.accept);
+                if endpoint.is_donating() && self.lend(i, receiver, armed.slot, sending.slot) {
+                    flags |= info::LENT;
+                }
             } else {
                 reply.clear();
             }
@@ -2633,6 +2671,11 @@ impl<H: Host> Scheduler<H> {
         let epoch = endpoint.queue_sender(&self.threads, i, parcel);
         self.thread(i).state = State::Sending(sending.object);
         self.set_deadline(i, epoch, deadline);
+        // A caller with a context waits: whoever serves here as best effort
+        // goes home.
+        if call && endpoint.is_donating() && self.budgeted(i) {
+            self.call_queued(sending.slot);
+        }
         Ok(None)
     }
 
@@ -2653,7 +2696,7 @@ impl<H: Host> Scheduler<H> {
         let (endpoint, reply, accept) = self.receiving(held.table(who.domain), target)?;
         let mut queue = self.endpoint(endpoint.slot);
         let mut state = self.reply_object(reply.slot);
-        if state.state() != ReplyState::Idle {
+        if state.state() != ReplyState::Idle || self.without_home(who.thread, &queue) {
             return Err(status::INVALID);
         }
         self.receive_on(
@@ -2665,6 +2708,12 @@ impl<H: Host> Scheduler<H> {
             deadline,
             0,
         )
+    }
+
+    /// Whether thread `i` may not receive from `endpoint` for lack of a
+    /// context of its own to go back to.
+    fn without_home(&self, i: usize, endpoint: &Endpoint) -> bool {
+        endpoint.is_donating() && self.thread(i).sched.is_none()
     }
 
     /// Takes the sender or caller that has waited longest, or waits for one
@@ -2686,6 +2735,8 @@ impl<H: Host> Scheduler<H> {
         if !held.is_slow() && endpoint.senders_carry(&self.threads) {
             return Err(RETRY);
         }
+        // It waits for a new message: what it was lent for the last goes back.
+        self.end_loan(i);
         // Longest waiting first; one whose capabilities cannot be taken is
         // told so, and the next is tried.
         while let Some((sender, parcel)) =
@@ -2714,6 +2765,13 @@ impl<H: Host> Scheduler<H> {
                         self.thread(sender).state = State::Calling(reply_capability.object);
                         reply.bind(sender, parcel.accept);
                         flags |= info::CALLED;
+                        // A fault lends nothing.
+                        if endpoint.is_donating()
+                            && parcel.info & info::FAULT == 0
+                            && self.lend(sender, i, reply_capability.slot, endpoint.slot())
+                        {
+                            flags |= info::LENT;
+                        }
                     } else {
                         self.wake(sender, short([status::OK, 0, 0, 0]));
                     }
@@ -2757,6 +2815,19 @@ impl<H: Host> Scheduler<H> {
         Ok(None)
     }
 
+    /// `REPLY_INFO`: what became of the call the reply object in `slot`
+    /// answers. Any thread of the domain that holds the capability may ask.
+    fn reply_info_call(&self, i: usize, slot: u64) -> Reply {
+        let table = self.table(self.domain_of(i));
+        let reply = ipc_capability(&table, slot, 0, Kind::Reply)?;
+        let state = self.reply_object(reply.slot);
+        let caller = match state.state() {
+            ReplyState::Bound(caller) => Some(caller),
+            _ => None,
+        };
+        Ok(Some(short([status::OK, self.reply_info(i, reply.slot, caller), 0, 0])))
+    }
+
     /// `REPLY`: answers the caller bound to the reply object in `w0`.
     fn reply(&self, held: &mut Held<'_, H>, who: Caller, args: [u64; WORDS]) -> Reply {
         let [slot, info, slots, _, w0, w1, w2, w3] = args;
@@ -2778,7 +2849,7 @@ impl<H: Host> Scheduler<H> {
         let (endpoint, reply, accept) = self.receiving(held.table(who.domain), target)?;
         let mut queue = self.endpoint(endpoint.slot);
         let mut state = self.reply_object(reply.slot);
-        if matches!(state.state(), ReplyState::Armed(_)) {
+        if matches!(state.state(), ReplyState::Armed(_)) || self.without_home(who.thread, &queue) {
             return Err(status::INVALID);
         }
         let answer = parcel(held.table(who.domain), true, [info, slots, w0, w1, w2, w3], None, None)?;
@@ -2860,6 +2931,16 @@ impl<H: Host> Scheduler<H> {
         };
         self.threads.release_hold(caller);
         reply.clear();
+        // What was lent goes back before the caller runs. A server that
+        // answers for itself returns it; another thread takes it from it.
+        let why = if matches!(self.loan(who.thread), donation::Loan::Lent { caller: c, .. } | donation::Loan::Unhomed { caller: c, .. } if c == caller)
+        {
+            donation::Back::Returned
+        } else {
+            donation::Back::Withdrawn
+        };
+        self.call_ended(caller);
+        self.recall(caller, why, false);
         let [w0, w1, w2, w3] = answer.words;
         self.wake(
             caller,
@@ -3105,6 +3186,11 @@ fn parcel(
         call: call.is_some(),
         accept: call.unwrap_or(Window::NONE),
     })
+}
+
+/// Whether `CREATE` of `made` takes the flags `flags`.
+fn create_flags(made: u64, flags: u64) -> bool {
+    flags == 0 || (made == abi::kind::ENDPOINT && flags == abi::endpoint::DONATING)
 }
 
 /// Who makes a call: the thread, which waits and is woken, and the domain
@@ -3527,6 +3613,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let core = domain % self.g.cores;
         // A program the kernel starts may be given any priority.
         self.domain(domain).ceiling = abi::sched::LEVELS as u16;
+        self.s.loans.ceilings[domain].store(abi::sched::LEVELS as u16, Release);
         // And all the CPU there is: a core's worth a core.
         self.domain(domain).share = (abi::sched::SHARE_WHOLE as usize)
             .saturating_mul(self.g.cores)
@@ -3633,6 +3720,8 @@ impl<H: Host> Locked<'_, '_, H> {
             self.g.objects.hold(object);
         }
         self.g.domain_generation[d] += 1;
+        // The slot's last domain's is not this one's.
+        self.s.loans.ceilings[d].store(0, crate::sync::atomic::Ordering::SeqCst);
         self.g.domains[d] = Some(DomainState {
             name,
             budget,
