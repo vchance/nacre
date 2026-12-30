@@ -584,10 +584,12 @@ fn history_and_reuse() {
 
 #[test]
 fn marked_files() {
-    // Version 2 needs a larger device, which this scenario does not fill.
-    assert!(reuses(512, &marked()) || common::VERSION.get() != 1, "the scenario must write freed blocks again");
+    // Version 2 is given more room than asked for (`formatted`), and this
+    // scenario has to fill it for blocks to be written again.
+    let blocks = if common::VERSION.get() == 1 { 512 } else { 400 };
+    assert!(reuses(blocks, &marked()), "the scenario must write freed blocks again");
     let mut stats = Stats::default();
-    scenario("marked", 512, &marked(), &Depth::chosen(), &mut stats);
+    scenario("marked", blocks, &marked(), &Depth::chosen(), &mut stats);
     println!("{stats:?}");
 }
 

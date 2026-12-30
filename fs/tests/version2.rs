@@ -131,6 +131,7 @@ fn dropping_a_snapshot_keeps_a_never_purge_version() {
 
 #[test]
 fn version_1_refuses_set_no_history() {
+    common::VERSION.set(1);
     let mut fs = fresh(512);
     let root = fs.root();
     let file = with(&mut fs, Durability::Durable, |fs, txn| fs.create_file(txn, &root, "f")).unwrap();
@@ -140,6 +141,7 @@ fn version_1_refuses_set_no_history() {
 
 #[test]
 fn convert_keeps_both_contents_and_the_label() {
+    common::VERSION.set(1);
     let mut fs = fresh(2048);
     let root = fs.root();
     let file = with(&mut fs, Durability::Durable, |fs, txn| {
@@ -172,6 +174,7 @@ fn convert_keeps_both_contents_and_the_label() {
 
 #[test]
 fn convert_writes_nothing_when_the_new_trees_do_not_fit() {
+    common::VERSION.set(1);
     let mut fs = fresh(256);
     let image = fs.device().image().to_vec();
     assert_eq!(fs.convert().unwrap_err(), Error::NoSpace);
@@ -273,5 +276,51 @@ fn a_file_made_and_removed_or_cut_at_once_leaves_no_chunks() {
         }
         fs.checkpoint().unwrap();
         sound(&mut fs).unwrap_or_else(|e| panic!("variant {variant}: {e}"));
+    }
+}
+
+/// The first write after a change of metadata takes over every chunk's item,
+/// also within one checkpoint: the room for that is asked for, and a pool
+/// without it says so and goes on.
+#[test]
+fn the_items_taken_over_after_a_change_of_metadata_are_admitted() {
+    const CHUNKS: u64 = 10_000;
+    let mut fs = v2(16 << 10);
+    let root = fs.root();
+    let file = with(&mut fs, Durability::Durable, |fs, txn| fs.create_file_with(txn, &root, "f", 12)).unwrap();
+    for n in 0..CHUNKS / 2000 {
+        with(&mut fs, Durability::Durable, |fs, txn| fs.write(txn, &file, n * 2000 * 4096, &vec![1; 2000 * 4096]))
+            .unwrap();
+    }
+    let fill = with(&mut fs, Durability::Durable, |fs, txn| fs.create_file(txn, &root, "fill")).unwrap();
+    let base = fs.into_device().into_image();
+    // Fill levels at which the room not asked for was missing.
+    for level in [8, 11, 14] {
+        let mut fs = Fs::open(MemDevice::from_image(base.clone()), OpenOptions::default()).unwrap();
+        let wanted = 790 + level * 20u64;
+        let mut at = 0;
+        while fs.info().free_blocks > wanted + 8 {
+            let blocks = (fs.info().free_blocks - wanted).min(512);
+            let piece = vec![2; blocks as usize * BLOCK];
+            if with(&mut fs, Durability::Durable, |fs, txn| fs.write(txn, &fill, at, &piece)).is_err() {
+                break;
+            }
+            at += piece.len() as u64;
+        }
+        fs.pin("head", fs.head()).unwrap();
+        let attr = with(&mut fs, Durability::Atomic, |fs, txn| fs.set_attr(txn, &file, "user.a", Some(b"a")));
+        let write = with(&mut fs, Durability::Atomic, |fs, txn| fs.write(txn, &file, 10, &[9; 5]));
+        for result in [&attr, &write] {
+            assert!(matches!(result, Ok(()) | Err(Error::NoSpace)), "level {level}: {result:?}");
+        }
+        fs.checkpoint().unwrap_or_else(|e| panic!("level {level}: {e:?}"));
+        let got = fs.read(None, &file, 0, 4096).unwrap();
+        let mut expect = vec![1; 4096];
+        if write.is_ok() {
+            expect[10..15].fill(9);
+        }
+        assert_eq!(got, expect, "level {level}");
+        assert_eq!(fs.read(None, &file, (CHUNKS - 1) * 4096, 4096).unwrap(), vec![1; 4096], "level {level}");
+        sound(&mut fs).unwrap_or_else(|e| panic!("level {level}: {e}"));
     }
 }
