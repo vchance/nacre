@@ -124,6 +124,10 @@ pub(crate) enum Over {
     Gone,
 }
 
+/// What one noted key holds beside its bytes: its place in the set and the
+/// heap's rounding of the allocation.
+pub const NOTE_BYTES: u64 = 48;
+
 /// An open transaction: a private view that starts at the head
 /// (`docs/filesystem.md` section 10). It holds what the transaction wrote and
 /// what it read; nothing of it is in the volume until `Fs::commit`.
@@ -132,7 +136,9 @@ pub struct Txn {
     pub(crate) base: u64,
     pub(crate) over: BTreeMap<Vec<u8>, Over>,
     pub(crate) reads: BTreeSet<Vec<u8>>,
-    pub(crate) ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) ranges: BTreeSet<(Vec<u8>, Vec<u8>)>,
+    /// Bytes of memory `reads` and `ranges` hold ([`Txn::noted`]).
+    noted: u64,
     /// Whether anything it did needs space.
     pub(crate) grows: bool,
     /// Objects whose change stamp this transaction set, and whether it
@@ -153,12 +159,32 @@ impl Txn {
             base,
             over: BTreeMap::new(),
             reads: BTreeSet::new(),
-            ranges: Vec::new(),
+            ranges: BTreeSet::new(),
+            noted: 0,
             grows: false,
             stamps: BTreeMap::new(),
             flagged: false,
             forget: BTreeSet::new(),
         }
+    }
+    /// Notes that `key` was read, for the conflict check.
+    pub(crate) fn note_read(&mut self, key: &[u8]) {
+        if !self.reads.contains(key) {
+            self.noted += key.len() as u64 + NOTE_BYTES;
+            self.reads.insert(key.to_vec());
+        }
+    }
+    /// Notes that the keys in `[low, high)` were listed.
+    pub(crate) fn note_range(&mut self, low: &[u8], high: &[u8]) {
+        if self.ranges.insert((low.to_vec(), high.to_vec())) {
+            self.noted += (low.len() + high.len()) as u64 + 2 * NOTE_BYTES;
+        }
+    }
+    /// The bytes of memory that what it read holds, kept until it ends: the
+    /// keys noted and [`NOTE_BYTES`] for each. A key noted again adds
+    /// nothing. Not part of [`Txn::size`].
+    pub fn noted(&self) -> u64 {
+        self.noted
     }
     pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.grows = true;
@@ -795,6 +821,12 @@ impl<D: BlockDevice> Fs<D> {
         self.st.written
     }
 
+    /// Runs of blocks read from the device for the trees and files since the
+    /// pool was opened, for a caller that bounds what one request costs.
+    pub fn device_reads(&self) -> u64 {
+        self.st.reads
+    }
+
     /// Sets the time the next checkpoints are stamped with. The core has no
     /// clock: time is an input.
     pub fn set_time(&mut self, stamp: Stamp) {
@@ -873,7 +905,7 @@ impl<D: BlockDevice> Fs<D> {
             Src::Head => self.tree.get(&mut self.st, key),
             Src::At(root) => Tree::open(*root, TREE_VOLUME).get(&mut self.st, key),
             Src::Txn(txn) => {
-                txn.reads.insert(key.to_vec());
+                txn.note_read(key);
                 match txn.over.get(key) {
                     Some(Over::Put(value)) => Ok(Some(value.clone())),
                     Some(Over::Gone) => Ok(None),
@@ -885,34 +917,60 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// The first `most` of [`Self::items`] in a range of directory entries.
-    /// Unless the transaction changed something in the range, no more of the
-    /// tree is read than holds them, so that a listing of a long folder costs
-    /// each request its own names and not all that follow.
+    /// No more of the tree is read than holds them, and no more than them is
+    /// held, so that a listing of a long folder costs each request its own
+    /// names and not all that follow.
     #[allow(clippy::type_complexity)]
     pub(crate) fn entries_first(&mut self, src: &mut Src<'_>, low: &[u8], high: &[u8], most: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
         if let Src::Txn(txn) = src {
-            let range = (core::ops::Bound::Included(low), core::ops::Bound::Excluded(high));
-            if txn.over.range::<[u8], _>(range).next().is_some() {
-                let mut all = self.items(src, low, high)?;
-                all.truncate(most);
-                return Ok(all);
-            }
-            txn.ranges.push((low.to_vec(), high.to_vec()));
+            txn.note_range(low, high);
         }
         let mut out = Vec::new();
         if most == 0 {
             return Ok(out);
         }
+        // What the transaction changed, laid over the tree as it is read: no
+        // more than `most` entries are ever held, however long the folder.
+        let range = (core::ops::Bound::Included(low), core::ops::Bound::Excluded(high));
+        let at = match src {
+            Src::At(root) => Some(*root),
+            _ => None,
+        };
+        let mut over = match src {
+            Src::Txn(txn) => Some(txn.over.range::<[u8], _>(range).peekable()),
+            _ => None,
+        };
         let mut take = |k: &[u8], v: &[u8]| {
-            out.push((k.to_vec(), v.to_vec()));
+            let mut stored = true;
+            while let Some((key, change)) = over.as_mut().and_then(|over| over.next_if(|(key, _)| key.as_slice() <= k)) {
+                stored &= key.as_slice() != k;
+                if let Over::Put(value) = change {
+                    out.push((key.clone(), value.clone()));
+                    if out.len() == most {
+                        return false;
+                    }
+                }
+            }
+            if stored {
+                out.push((k.to_vec(), v.to_vec()));
+            }
             out.len() < most
         };
-        match src {
-            Src::At(root) => {
+        match at {
+            Some(root) => {
                 let kind = if self.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
-                Tree::open(*root, kind).scan(&mut self.st, low, Some(high), &mut take)?
+                Tree::open(root, kind).scan(&mut self.st, low, Some(high), &mut take)?
             }
-            _ => self.tree.scan(&mut self.st, low, Some(high), &mut take)?,
+            None => self.tree.scan(&mut self.st, low, Some(high), &mut take)?,
+        }
+        // What was added after the last entry of the tree.
+        for (key, change) in over.into_iter().flatten() {
+            if out.len() == most {
+                break;
+            }
+            if let Over::Put(value) = change {
+                out.push((key.clone(), value.clone()));
+            }
         }
         Ok(out)
     }
@@ -928,7 +986,7 @@ impl<D: BlockDevice> Fs<D> {
             Src::Head => self.tree.range(&mut self.st, low, Some(high)),
             Src::At(root) => Tree::open(*root, TREE_VOLUME).range(&mut self.st, low, Some(high)),
             Src::Txn(txn) => {
-                txn.ranges.push((low.to_vec(), high.to_vec()));
+                txn.note_range(low, high);
                 let mut merged: BTreeMap<Vec<u8>, Vec<u8>> =
                     self.tree.range(&mut self.st, low, Some(high))?.into_iter().collect();
                 for (k, over) in txn.over.range::<[u8], _>((
@@ -1045,7 +1103,7 @@ impl<D: BlockDevice> Fs<D> {
             return self.stored_chunk(src, &ChunkPlace::At(tree), object, offset, Pointer::decode(&value)?, reading).map(Some);
         }
         if let Src::Txn(txn) = src {
-            txn.reads.insert(k.clone());
+            txn.note_read(&k);
             match txn.over.get(&k) {
                 Some(Over::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.clone()))),
                 Some(Over::Gone) => return Ok(None),
@@ -1089,7 +1147,7 @@ impl<D: BlockDevice> Fs<D> {
             offsets.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| offset));
         }
         if let Src::Txn(txn) = src {
-            txn.ranges.push((low.clone(), high.clone()));
+            txn.note_range(&low, &high);
             for (k, over) in txn.over.range(low..high) {
                 let offset = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest))?;
                 match over {

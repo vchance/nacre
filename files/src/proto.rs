@@ -69,6 +69,17 @@ pub const VERSION_BYTES: usize = 24;
 /// See `VERSION_BYTES`.
 pub const COMMIT_BYTES: usize = 32;
 
+/// Beyond this, what the open transactions of a session hold comes out of
+/// [`TXN_SHARED`]. No session can take another's.
+pub const TXN_SHARE: u64 = 640 << 10;
+/// What all sessions together may hold past their shares. With its share, one
+/// session alone has room for [`TXNS`] transactions of [`TXN_BYTES`].
+pub const TXN_SHARED: u64 = 3584 << 10;
+/// What a changed item holds beside its key and value.
+pub const ITEM_BYTES: u64 = 96;
+/// A `LIST_STAT` that has read the device this often answers with what it has.
+pub const LIST_STAT_READS: u64 = 64;
+
 /// Bytes of one entry of `LIST_STAT` before its name.
 pub const ENTRY_BYTES: usize = 32;
 /// The least `LIST_STAT` may be asked for: one entry with the longest name.

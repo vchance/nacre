@@ -1136,7 +1136,7 @@ impl Rig {
         }
         let given_up = match op {
             op::COMMIT => Some(a).filter(|_| !matches!(answered, status::LATER | status::FULL | status::INVALID)),
-            op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE => {
+            op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT => {
                 Some(b).filter(|_| matches!(answered, status::FULL | status::NO_SPACE | status::CONFLICT))
             }
             _ => None,
@@ -1394,9 +1394,10 @@ impl Rig {
                     let next = expect.next();
                     if words[2] == 0 {
                         assert!(next.is_none(), "a list ended early");
-                    } else if (count as usize) < proto::LIST_STAT_BATCH {
-                        let (name, _) = next.expect("more, and there is none");
-                        assert!(out.len() + proto::ENTRY_BYTES + name.len() > room, "a list cut with room left");
+                    } else {
+                        // Cut by the room, the reads of the drive or the batch,
+                        // and never with nothing.
+                        assert!(count > 0 && next.is_some(), "a list with more to come that is not there, or does not go on");
                     }
                 }
             }

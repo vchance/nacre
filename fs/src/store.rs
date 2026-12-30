@@ -225,6 +225,8 @@ pub(crate) struct Store<D> {
     /// Clean nodes, named by address and checked against the hash.
     cache: BTreeMap<u64, (Hash, Arc<Node>)>,
     pub written: Written,
+    /// Calls of [`Store::read_run`].
+    pub reads: u64,
     /// The files being read and the chunks kept for each, the one used last
     /// at the end: reading a file in pieces smaller than its chunks reads each
     /// chunk from the device once, and a file read in order has its next
@@ -407,6 +409,7 @@ impl<D: BlockDevice> Store<D> {
             space: Space::new(geo.data_blocks()),
             cache: BTreeMap::new(),
             written: Written::default(),
+            reads: 0,
             streams: Vec::new(),
             behind: Vec::new(),
             behind_bytes: 0,
@@ -423,6 +426,7 @@ impl<D: BlockDevice> Store<D> {
             Some(end) if end <= self.geo.data_blocks() && blocks > 0 => {}
             _ => return Err(Error::Corrupt("pointer outside the data area")),
         }
+        self.reads += 1;
         self.drain_if_queued(self.geo.device_block(pointer.address), blocks)?;
         let mut bytes = vec![0; blocks as usize * BLOCK];
         self.dev

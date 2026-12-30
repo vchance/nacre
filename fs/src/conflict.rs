@@ -220,7 +220,7 @@ mod tests {
             t.reads.insert(chunk.clone());
             assert_eq!(log.conflicts(2, &t), conflicts);
             let mut t = Txn::at(base);
-            t.ranges.push((object_key(7, item::CHUNK, &[]), object_key(7, item::CHUNK + 1, &[])));
+            t.ranges.insert((object_key(7, item::CHUNK, &[]), object_key(7, item::CHUNK + 1, &[])));
             assert_eq!(log.conflicts(2, &t), conflicts);
         }
     }
@@ -269,7 +269,7 @@ mod tests {
                         t.reads.extend(keys.into_iter().map(key));
                         if let Some(r) = range {
                             let (object, kind) = (u64::from(r) % 4, if r > 127 { item::ATTR } else { item::CHUNK });
-                            t.ranges.push((object_key(object, kind, &[]), object_key(object, kind + 1, &[])));
+                            t.ranges.insert((object_key(object, kind, &[]), object_key(object, kind + 1, &[])));
                             t.reads.insert(object_key(object, item::RECORD, &[]));
                         }
                         // As `Fs` does: no part of an object without its record.

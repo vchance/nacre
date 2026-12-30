@@ -134,8 +134,8 @@ holds. Handle 1 of the new session is the grant's folder.
 
 Nothing of a session lives in memory the client pays for (F-4): handles,
 transactions and their changes are the service's, counted against the
-limits of section 8, and the service's budget is sized for eight times
-those.
+limits of section 8, which also bound what all sessions' transactions hold
+together.
 
 ## 5. Requests
 
@@ -186,7 +186,9 @@ otherwise `OK`, or what `LOOKUP` and `STAT` of that name would have answered
 (`CORRUPT` for a damaged one; the others are still listed). A drive that does
 not answer fails the request, as it does a `STAT`. Only whole entries are
 given, at most 512 and at most the bytes asked for, which are at least 287
-(`INVALID`). The answer is in the session's buffer, which is the service's own
+(`INVALID`). The answer also ends, with more to come, once the request has
+read the drive 64 times, so that others are not kept waiting for names
+scattered over it; it always has one entry at least. The answer is in the session's buffer, which is the service's own
 memory, so nothing a caller does while the request runs changes what is read.
 
 A list longer than one answer is continued from its last name, in `LIST` and
@@ -384,11 +386,23 @@ The client library adds what the kernel says of the call itself
 | Handles a session | 32, the grant's among them | `FULL` |
 | Open transactions a session | 2 | `FULL` |
 | Items a transaction changes | 4096 | `FULL`, and it is aborted |
-| Bytes a transaction holds | 2 MiB | the same |
+| Bytes a transaction holds, what it changed and what it read | 2 MiB | the same |
+| What a session's transactions hold that no other can take | 640 KiB | comes out of what all share |
+| What all sessions' transactions hold past their 640 KiB | 3.5 MiB | `FULL`, and the transaction is aborted |
 | A path | 1024 bytes | `TOO_LARGE` |
 | Entries of one `LIST` or `LIST_STAT` | 512 | the rest is asked for from the last name |
+| Drive reads of one `LIST_STAT` | 64, and what the entry that passes it takes | the same |
 | A transaction's age | 30 s | aborted |
 | Checkpoints | one in 20 ms | the request waits, with the others that arrive in the gap |
+
+What a transaction read is kept until it ends, for the check at its commit:
+each key once, with 48 bytes counted beside it, and each listed range once.
+Reads and refused requests add to it as changes do, so it is checked after
+every request in a transaction. For the shared part an item changed counts 96
+bytes beside its key and value. The service's heap does not grow past what its
+budget pays for, and an allocation that fails ends the service; with these
+limits the transactions of all sessions hold 8.5 MiB at most, and one request
+of a listing holds its own answer and not the whole folder.
 
 The byte and item counts are `Txn::size` in the core (F-19, the part F3
 needs: a transaction's memory is bounded; removal of a large file is one
