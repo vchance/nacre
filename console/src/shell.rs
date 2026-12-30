@@ -43,6 +43,8 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
 run --mem 8M </path> with that much memory, not 2 MiB
 run --read <path> </path>  and that file or folder to read
+run --write <path> </path> or to read and change
+run --space 128M ... </path>  and it may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
 ";
 
@@ -149,8 +151,13 @@ pub struct Launch<'a> {
     pub arguments: &'a str,
     /// `--mem`, in bytes.
     pub mem: Option<u64>,
-    /// `--read`: the files handed to the program, filled from the front.
+    /// `--read` and `--write`: the files and folders handed to the program,
+    /// filled from the front.
     pub reads: [Option<&'a str>; READS],
+    /// Those of `reads` that `--write` gave: bit `n` for the `n`-th.
+    pub writes: u8,
+    /// `--space`: the most the program may store through them, in MiB.
+    pub space: Option<u64>,
     /// `--lib`: the shared libraries it is handed, filled from the front.
     pub libs: [Option<&'a str>; LIBS],
 }
@@ -208,8 +215,31 @@ fn under_vol(path: &str) -> bool {
     names > 1 && first == "vol"
 }
 
-/// The most files `run` hands over.
+/// The most files and folders `run` hands over.
 pub const READS: usize = 4;
+/// The most `--space` takes, in MiB.
+pub const SPACE_MOST: u64 = 4096;
+
+/// `--space`'s `128M` or `1G`, in MiB.
+fn space(word: &str) -> Option<u64> {
+    let (digits, unit) = match word.as_bytes().last()? {
+        b'M' | b'm' => (&word[..word.len() - 1], 1),
+        b'G' | b'g' => (&word[..word.len() - 1], 1024),
+        _ => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mebibytes = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+    (1..=SPACE_MOST).contains(&mebibytes).then_some(mebibytes)
+}
+
+/// Why `--write` is refused in a build, if it is. Whether programs from files
+/// change anything in the laptop's writing build is the owner's to say:
+/// `opened` is that answer.
+pub fn write_refusal(writing_build: bool, opened: bool) -> Option<&'static str> {
+    (writing_build && !opened).then_some("--write is not open in the laptop's writing build: a program there changes no file. --read works")
+}
 /// The most libraries `run` hands over.
 pub const LIBS: usize = 4;
 
@@ -218,14 +248,18 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let mut mem = None;
     let mut reads = [None; READS];
     let mut libs = [None; LIBS];
+    let (mut writes, mut mebibytes) = (0u8, None);
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
             "--mem" if mem.is_none() => {
                 mem = Some(size(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Size)?);
             }
-            "--read" => {
-                let free = reads.iter_mut().find(|r| r.is_none()).ok_or(ParseError::Option)?;
+            "--space" if mebibytes.is_none() => {
+                mebibytes = Some(space(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Space)?);
+            }
+            "--read" | "--write" => {
+                let n = reads.iter().position(Option::is_none).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
                 // With a volume's name, the path there is what is looked at;
                 // the program is given `/vol/<name>/<path>`.
@@ -237,7 +271,10 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 if at.volume.is_none() && under_vol(path) {
                     return Err(ParseError::Vol);
                 }
-                *free = Some(path);
+                reads[n] = Some(path);
+                if program == "--write" {
+                    writes |= 1 << n;
+                }
             }
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
@@ -255,6 +292,9 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
         }
         program = words.needed()?;
     }
+    if mebibytes.is_some() && writes == 0 {
+        return Err(ParseError::Space);
+    }
     if !is_path(program) && program.len() > NAME {
         return Err(ParseError::Name);
     }
@@ -262,7 +302,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     // A quote that is not closed is refused here, not met half way.
     while words.name()?.is_some() {}
     Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
-        Command::Launch(Launch { program, arguments, mem, reads, libs })
+        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs })
     } else {
         Command::Run(program)
     })
@@ -419,6 +459,8 @@ pub enum ParseError {
     Lib,
     /// Not a size `--mem` takes.
     Size,
+    /// Not a size `--space` takes, or no `--write` with it.
+    Space,
 }
 
 impl ParseError {
@@ -437,8 +479,9 @@ impl ParseError {
             ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
-            ParseError::Option => "run has --mem, once, and --read and --lib, 4 times each at most",
-            ParseError::Read => "--read takes the path of a file or folder: no / at its end, 32 names at most",
+            ParseError::Option => "run has --mem and --space, once, --read and --write, 4 together, and --lib, 4 times",
+            ParseError::Space => "--space goes with --write and is 1M to 4G",
+            ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",

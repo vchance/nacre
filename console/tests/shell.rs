@@ -594,7 +594,7 @@ fn a_folders_ending_slash_is_not_a_files() {
 
 #[test]
 fn run_of_a_file_takes_arguments_and_memory() {
-    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], libs: [None; 4] }));
+    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], writes: 0, space: None, libs: [None; 4] }));
     assert_eq!(parse(b"run /bin/x"), launch("/bin/x", "", None));
     assert_eq!(parse(b"run /bin/x a \"b c\"  d"), launch("/bin/x", "a \"b c\"  d", None));
     assert_eq!(parse(b"run --mem 8M /x"), launch("/x", "", Some(8 << 20)));
@@ -611,9 +611,10 @@ fn run_of_a_file_takes_arguments_and_memory() {
     // More than the shell has at all.
     assert_eq!(parse(b"run --mem 17M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem 8M --mem 8M /x"), Err(ParseError::Option));
-    assert_eq!(parse(b"run --write /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --wrote /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --write /x"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --read /x"), Err(ParseError::Missing));
-    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, libs: [None; 4] }));
+    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, writes: 0, space: None, libs: [None; 4] }));
     assert_eq!(parse(b"run --read \"a b\" /x"), read("/x", [Some("a b"), None, None, None]));
     assert_eq!(parse(b"run --read /1 --read 2 demo"), read("demo", [Some("/1"), Some("2"), None, None]));
     assert_eq!(parse(b"run --read /words/ /x"), Err(ParseError::Read));
@@ -624,7 +625,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
     // `--lib`, as often as `--read` and as strict.
     let lib = |program, libs| {
-        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], libs }))
+        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs }))
     };
     assert_eq!(parse(b"run --lib /lib/v.so /x"), lib("/x", [Some("/lib/v.so"), None, None, None]));
     assert_eq!(parse(b"run --lib 1 --lib 2 demo"), lib("demo", [Some("1"), Some("2"), None, None]));
@@ -634,6 +635,33 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run --lib /x"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --lib 1 --lib 2 --lib 3 --lib 4 --lib 5 /x"), Err(ParseError::Option));
     assert_eq!(console::shell::words("a \"b c\"  d").collect::<Vec<_>>(), ["a", "b c", "d"]);
+}
+
+#[test]
+fn run_hands_over_what_may_be_written() {
+    use console::shell::write_refusal;
+    let launch = |reads, writes, space| {
+        Ok(Command::Launch(Launch { program: "/x", arguments: "", mem: None, reads, writes, space, libs: [None; 4] }))
+    };
+    let all = [Some("/a"), Some("/b"), Some("c"), Some("d")];
+    assert_eq!(parse(b"run --read /a --write /b --read c --write d /x"), launch(all, 0b1010, None));
+    let one = [Some("/a"), None, None, None];
+    assert_eq!(parse(b"run --write /a --space 1M /x"), launch(one, 1, Some(1)));
+    assert_eq!(parse(b"run --space 4G --write /a /x"), launch(one, 1, Some(4096)));
+    for refused in ["--space 0M", "--space 5G", "--space 4097M", "--space 64", "--space 1K", "--space M", "--space +1M"] {
+        assert_eq!(parse(format!("run --write /a {refused} /x").as_bytes()), Err(ParseError::Space), "{refused}");
+    }
+    assert_eq!(parse(b"run --read /a --space 8M /x"), Err(ParseError::Space));
+    assert_eq!(parse(b"run --write /a --space 8M --space 8M /x"), Err(ParseError::Option));
+    // Read and written are four together.
+    assert_eq!(parse(b"run --read 1 --read 2 --write 3 --write 4 --write 5 /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --write /a/ /x"), Err(ParseError::Read));
+    assert_eq!(parse(b"run --write vol/x /x"), Err(ParseError::Vol));
+    // Both answers to whether the laptop's writing build takes it.
+    assert!(write_refusal(true, false).is_some());
+    assert_eq!(write_refusal(true, true), None);
+    assert_eq!(write_refusal(false, false), None);
+    assert_eq!(write_refusal(false, true), None);
 }
 
 /// `docs/design-volumes.md` 6, rule by rule.

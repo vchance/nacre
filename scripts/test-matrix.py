@@ -7089,6 +7089,103 @@ print("held: " .. #held .. " " .. select(2, io.open("/in/a")))
 """
 FILES_MANY = 300
 
+# And what it then runs to change what it may: two folders to write, one to
+# read. Every answer is a line, so that a wrong one is seen beside its name.
+WRITE_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local function why(ok, said) if ok then return "done" end return said end
+local function all(path)
+  local f, w = io.open(path)
+  if not f then return w end
+  local text = f:read("a")
+  f:close()
+  return text
+end
+local function put(path, text, mode)
+  local f, w = io.open(path, mode or "w")
+  if not f then return w end
+  local wrote, w2 = f:write(text)
+  local closed, w3 = f:close()
+  if wrote and closed then return "done" end
+  return w2 or w3
+end
+local function list(path)
+  local names, w = dir.list(path)
+  if not names then return w end
+  table.sort(names)
+  return table.concat(names, " ")
+end
+print("new: " .. put("/out/a", "one") .. " " .. all("/out/a"))
+print("append: " .. put("/out/a", " two", "a") .. " " .. all("/out/a"))
+print("over: " .. put("/out/a", "3") .. " " .. all("/out/a"))
+local f = assert(io.open("/out/a", "r+"))
+f:seek("set", 5)
+f:write("end")
+f:seek("set", 0)
+print("gap: " .. #f:read("a"))
+f:flush()
+print("synced: " .. why(dir.sync("/out/a")))
+f:close()
+print("exclusive: " .. put("/out/a", "x", "wx"))
+local big = string.rep("0123456789abcdef", 16384)
+print("big: " .. put("/out/big", big) .. " " .. tostring(all("/out/big") == big))
+big = nil
+collectgarbage()
+print("mkdir: " .. why(dir.mkdir("/out/d")) .. " " .. why(dir.mkdir("/out/d")))
+print("moved: " .. why(os.rename("/out/a", "/out/d/a")) .. " " .. list("/out/d"))
+print("across: " .. why(os.rename("/out/d", "/also/d")) .. " " .. list("/also"))
+put("/also/b", "bee")
+print("over a file: " .. why(os.rename("/also/b", "/also/d/a")) .. " " .. all("/also/d/a"))
+print("not empty: " .. why(dir.rmdir("/also/d")))
+f = assert(io.open("/also/d/a"))
+print("removed open: " .. why(os.remove("/also/d/a")) .. " " .. f:read("a") .. " " .. all("/also/d/a"))
+f:close()
+print("after: [" .. list("/also/d") .. "]")
+put("/also/d/x", "old")
+put("/also/d/y", "new")
+f = assert(io.open("/also/d/x"))
+print("replaced open: " .. why(os.rename("/also/d/y", "/also/d/x")) .. " " .. f:read("a") .. " " .. all("/also/d/x"))
+f:close()
+print("tidy: " .. list("/also/d"))
+print("truncate: " .. why(dir.truncate("/out/big", 4)) .. " " .. all("/out/big"))
+print("emptied: " .. why(os.remove("/also/d/x")) .. " " .. why(os.remove("/also/d")))
+print("kept: " .. put("/in/a", "x"))
+print("out: " .. why(os.rename("/out/big", "/in/big")))
+print("in: " .. why(os.rename("/in/a", "/out/a")))
+print("itself: " .. why(dir.rmdir("/out")))
+print("beyond: " .. put("/out/../secret/s", "x"))
+dir.mkdir("/out/e")
+print("under itself: " .. why(os.rename("/out/e", "/out/e/f")))
+-- Not closed: the end of the program writes it.
+io.open("/out/left", "w"):write("left")
+"""
+
+
+def write_steps():
+    """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
+    grants = "--write /out --write /also --read /in"
+    said = ["new: done one", "append: done one two", "over: done 3", "gap: 8", "synced: done",
+            "exclusive: /out/a: File exists", "big: done true", "mkdir: done File exists", "moved: done a",
+            "across: done d/ first", "over a file: done bee", "not empty: Directory not empty",
+            "removed open: done bee /also/d/a: No such file or directory", "after: []",
+            "replaced open: done old new", "tidy: x", "truncate: done 0123", "emptied: done done",
+            "kept: /in/a: Read-only file system", "out: Read-only file system", "in: Read-only file system",
+            "itself: Read-only file system", "beyond: /out/../secret/s: No such file or directory",
+            "under itself: Invalid argument"]
+    checks = ["a file is made: ok", "no move out: ok", "no move in: ok", "none made never-purge: ok",
+              "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
+              "and can be removed: ok"]
+    refused = [("run --read /out/d --write /out /bin/check\r", "is inside what --write names"),
+               ("run --write /.nacre /bin/check\r", "what is in .nacre is the shell's"),
+               ("run --write /none /bin/check\r", "no such file or folder"),
+               ("run --write /out --space 9G /bin/check\r", "--space goes with --write")]
+    steps = [(said, "run --write /out --read /in --space 1M /bin/check written\r"),
+             (checks, "run --read /out/left /bin/check handed\r"),
+             (["handed /out/left: 4 bytes [left]", "> "], refused[0][0])]
+    for (_, answer), (command, _) in zip(refused, refused[1:]):
+        steps.append(([answer, "> "], command))
+    steps.append(([refused[-1][1], "> "], None))
+    return f"run --mem 8M {grants} --lib /lib/dir.so --read /write.lua /bin/lua /write.lua\r", steps
+
 
 def posix_files_case(elf):
     """Folders handed to a program: Lua and a module in C read below them, and a program that skips the C library
@@ -7113,10 +7210,12 @@ def posix_files_case(elf):
               "opened again sixteen times: ok", "the last one answers: ok", posix_said(2, "check", 0), "> "]
     again = "run --read /words /bin/check exit 0\r"
     script.append((checks, again))
+    first, writing = write_steps()
     for number in range(3, 22):
-        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else None))
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else first))
+    script += writing
     files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
-             "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "write.lua": WRITE_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
              "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
              **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
     return files, script
@@ -10515,6 +10614,8 @@ def programs_from_files(b, program_bytes):
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
+    # Programs change nothing here: the owner has not said they may.
+    said("run --write /w /check", "--write is not open in the laptop's writing build")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")

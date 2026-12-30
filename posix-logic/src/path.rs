@@ -127,6 +127,16 @@ pub fn below<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
+/// A path handed over to be read that lies in one handed over to be written,
+/// both resolved, `(read, written)`: what is written there could not be kept
+/// from writing, so it is not handed over at all.
+pub fn kept_inside<'a>(paths: impl Iterator<Item = (&'a [u8], bool)> + Clone) -> Option<(usize, usize)> {
+    paths.clone().enumerate().filter(|(_, (_, write))| !write).find_map(|(read, (inner, _))| {
+        let written = paths.clone().position(|(outer, write)| write && below(inner, outer).is_some())?;
+        Some((read, written))
+    })
+}
+
 /// If `root` is somewhere below `path`, the name in `path` that leads there:
 /// how a folder above what was handed over is listed.
 pub fn towards<'a>(path: &[u8], root: &'a [u8]) -> Option<&'a [u8]> {

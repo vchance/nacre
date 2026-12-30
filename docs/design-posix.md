@@ -363,6 +363,29 @@ format changes. What the sections above left open, and what was chosen:
 - There is no working folder but the top: `chdir` is not there.
 - SQLite, zlib and xz of section 12 are not part of these steps.
 
+**Step 2, writing, is built:**
+
+- `run --write <path>` hands over a folder or a file of the pool to be read and
+  changed; `--read` and `--write` are 4 together. `--space 128M` (1M to 4G)
+  changes the 64 MiB a program may store.
+- Refused, with the reason said: a `--read` inside what `--write` names; the top
+  folder; `.nacre` and what is in it; a stick's path; a name that is not there.
+- `open` with any of `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`; `write`,
+  `ftruncate`, `truncate`, `fsync`, `fdatasync`, `mkdir`, `rmdir`, `unlink`,
+  `remove`, `rename`. A change under `--read` is `EROFS`.
+- A `write` is a commit of the service's for each 64 KiB: **no large
+  transaction**. Only `rename` over a name that is there uses one, of two
+  changes.
+- `fsync` asks about everything the program has changed, not one file. `EIO`,
+  once, if a change may have been lost: the pool was opened again between two
+  of them, or a request ended with no answer.
+- A file removed or replaced while the program holds it open is renamed to
+  `.unlinked-<n>` beside itself, which the program's own listing shows, and is
+  removed at the last `close` or at `exit`.
+- A never-purge file that is handed over to be written is written like any
+  other, and what is written is then kept for good, `--space` for each run at
+  most. The program cannot set or clear the mark, nor make a file with it.
+
 ## 9. Security
 
 **The layer must never**
@@ -416,8 +439,11 @@ Lua, `run --read` and `startcheck`'s greedy run have not run there.
   image; it checks nothing that `run /path` reads. Whoever can write a file on
   the drive or the stick a file is copied from chooses that code, once someone
   types its name.
-- **What such a program gets:** the console, a budget of its own, and nothing
-  else. No file, no network, no disk, no device.
+- **What such a program gets:** the console, a budget of its own, and what
+  `run` names with `--read`. Nothing else: no network, no disk, no device.
+- **It changes no file in the laptop's writing build.** `--write` is refused
+  there until the owner says otherwise: one constant in the shell,
+  `WRITE_IN_THE_WRITING_BUILD`, and `x86-full-nvme-serve` checks the refusal.
 - **What it can still do:** the budget does not limit how many threads, domains,
   endpoints and notifications a program makes, and those tables are the whole
   machine's (section 10). A program can take the domains and threads that are
@@ -717,7 +743,9 @@ loader, and the Linux build of clang was not tried.**
   functions whose files were not taken, `signal`, the link script, picolibc's
   configuration) and `third_party/` (picolibc 1.8.12 and Lua 5.4.8, only the
   files a Lua build reads). `posix-logic/` holds what decides and needs no
-  `unsafe`: handed paths and the calendar.
+  `unsafe`: handed paths, the calendar, and since 8.1 step 2 the descriptors
+  and what they ask of the file service, which `posix-logic/tests` runs
+  against the service's engine.
 - `scripts/posix-third-party.py` compares the tree with the two releases, by
   their SHA-256, and accepts a notice only if it is one of `posix/licences.txt`.
 - The compiler on a runner is Ubuntu 26.04's clang 22.1.2, five packages by
