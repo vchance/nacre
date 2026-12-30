@@ -240,9 +240,10 @@ impl Account {
     /// and may be waiting, which this does not change.
     ///
     /// That is safe because an account is not left blocked while a core still
-    /// owes it more than a moment: what is owed is the end of a `CALL`, or
-    /// what ran until the interrupt that a loan taken back sends. A wake that
-    /// comes first judges without that much, and is off by no more. An
+    /// owes it more than a moment: what is owed is the end of a `CALL`, or,
+    /// for a loan taken back from another core (which may block the account),
+    /// what ran there until that core takes the interrupt. A wake that comes
+    /// first judges without that much, and is off by no more. An
     /// account left blocked while its time was being run would have the wake
     /// rule give that time out again.
     pub fn late(&mut self, at: u64, ns: u64) {

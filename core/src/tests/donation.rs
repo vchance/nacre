@@ -1944,4 +1944,35 @@ pub(super) mod two_cores {
         assert!(!account.is_blocked());
     }
 
+
+    /// A band thread signalled before its core has parked it goes on at once,
+    /// with what it had left of its period, or a whole budget in a later one.
+    #[test]
+    fn a_band_thread_woken_before_it_is_parked_goes_on_with_its_budget() {
+        for (later, left) in [(0, MS), (1100 * MS, 30 * MS)] {
+            let (mut m, _) = Machine::new();
+            let t = m.bound_on(1, 5, 30 * MS, 1000 * MS);
+            let note = m.made(kind::NOTIFICATION, 0);
+            m.takes(t, 1);
+            m.rig.world.advance(29 * MS);
+            m.charges(t, 1, 29 * MS);
+            let id = m.id(t);
+            let number = call::WAIT;
+            let event = crate::scheduler::Event::Syscall { number, args: [note, 0, 0, NEVER, 0, 0, 0, 0] };
+            let after = m.rig.scheduler.finish(id, FakeContext::default(), event, 1);
+            assert!(matches!(after, crate::scheduler::After::Stop));
+            m.rig.world.advance(later);
+            let p = m.p;
+            m.rig.ok(p, call::SIGNAL, [note, 1, 0, 0]);
+            m.rig.world.set_core(1);
+            assert_eq!(m.rig.scheduler.park(id).expect("woken").thread, t.t);
+            let account = m.rig.scheduler.account_of(t.t);
+            assert!(!account.is_blocked());
+            m.rig.world.advance(MS / 2);
+            let now = m.rig.world.now();
+            assert!(m.rig.scheduler.charge(id, now, MS / 2) > now, "set aside with budget left");
+            assert_eq!(m.rig.scheduler.account_of(t.t).left(), left - MS / 2);
+        }
+    }
+
 }

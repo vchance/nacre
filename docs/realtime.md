@@ -1029,8 +1029,10 @@ And for a server thread that lends nothing yet:
   taken from no budget: the one it ran in is gone.
 - **What a late charge relies on.** It does not change whether the account is
   blocked, so an account must not stay blocked while a core still owes it more
-  than a moment (the end of a `CALL`, or what ran until the interrupt a loan
-  taken back sends): the wake rule would give that time out again.
+  than a moment: the end of a `CALL`, or, for a loan taken back from another
+  core, what ran there until that core takes the interrupt. `recall` does block
+  such an account, and that interrupt is the bound. Otherwise the wake rule
+  would give the time out again.
 - **What this can lose.** Between the kernel noting that the time so far is the
   lender's and the server having its home budget again, a charge finds the
   server with none: at most that stretch, once for each time a loan is taken
