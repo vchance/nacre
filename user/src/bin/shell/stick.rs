@@ -197,13 +197,14 @@ pub fn is_root(path: &str) -> bool {
     named(path).is_ok_and(|path| path.trim_matches('/').is_empty())
 }
 
-/// Grants the folders at `paths` of the stick the session is on: the number.
-pub fn grant(mut session: Session, paths: &[&str]) -> Result<u64, Failure> {
+/// Grants the folders at `paths` of the stick the session is on, under
+/// `number`. On a failure the grant may be there all the same.
+pub fn grant(mut session: Session, paths: &[&str], number: u64) -> Result<(), Failure> {
     let paths = paths.iter().map(|path| named(path)).collect::<Result<alloc::vec::Vec<_>, _>>()?;
     let paths = paths.iter().map(|path| path.as_bytes()).collect::<alloc::vec::Vec<_>>();
-    let number = session.grant(&paths).map_err(said)?;
+    session.grant(&paths, number).map_err(said)?;
     let _ = session.close();
-    Ok(number)
+    Ok(())
 }
 
 /// Prints the file at `path` of the stick.

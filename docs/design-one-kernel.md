@@ -132,7 +132,7 @@ shell. `usbread` touches it only through `user::guarded`.
 | `FILE` | A file's path | Its size; it is now the open file |
 | `READ` | An offset | At most 64 KiB in the buffer: one run of clusters, so one call to the disk |
 | `CLOSE` | | The buffer is not touched any more |
-| `GRANT` | The paths of 1 to 4 folders in the buffer | A number: the badge of a program that may read below them (`docs/design-posix.md` 8.2) |
+| `GRANT` | The paths of 1 to 4 folders in the buffer, and a number the shell chooses, above all before | The number: the badge of a program that may read below them (`docs/design-posix.md` 8.2) |
 | `UNGRANT` | That number | |
 | `ATTACH` | The buffer, by a badge of a grant | The program's session |
 

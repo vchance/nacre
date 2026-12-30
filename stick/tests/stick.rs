@@ -854,7 +854,9 @@ fn paths(folders: &[&str]) -> Vec<u8> {
 fn grant(server: &Reader, shell: &Memory, folders: &[&str]) -> (Status, u64) {
     let bytes = paths(folders);
     put(shell, &bytes);
-    let (status, words) = server.borrow_mut().handle(0, op::GRANT, [77, bytes.len() as u64, folders.len() as u64, 0], None);
+    static NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+    let number = NUMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (status, words) = server.borrow_mut().handle(0, op::GRANT, [77, bytes.len() as u64, folders.len() as u64, number], None);
     (status, words[0])
 }
 
@@ -1067,8 +1069,10 @@ fn what_an_end_leaves() {
     });
 }
 
+/// A program's request is followed by a pause of its own, and of no other:
+/// the shell is never made to wait, and does not end a program's pause.
 #[test]
-fn the_shell_waits_for_one_request_of_a_program() {
+fn a_program_that_read_waits_as_long_again_and_nobody_else() {
     serve(two_folders().finish(), |server, drive| {
         let shell = Memory::new();
         assert_eq!(open(server, &shell).0, Status::Ok);
@@ -1080,19 +1084,61 @@ fn the_shell_waits_for_one_request_of_a_program() {
         drive.borrow_mut().read_ns = 5_000_000;
         put(&memory, b"A.TXT");
         assert_eq!(ask(server, badge, op::FILE, [77, 5, 0, 0]), Status::Ok);
-        // Whatever programs ask now is answered with nothing read.
         let reads = drive.borrow().asked.len();
         assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Later);
-        assert_eq!(ask(server, other, op::LIST, [77, 0, 0, 0]), Status::Later);
         assert_eq!(drive.borrow().asked.len(), reads);
-        // The shell has its turn, and then a program again.
+        // Another program is not held up by this one.
+        assert_eq!(ask(server, other, op::LIST, [77, 0, 0, 0]), Status::Ok);
+        // Nor does the shell's asking end the pause.
         assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
-        assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Ok);
         assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Later);
-        // With no shell asking, as long again is waited.
         let now = drive.borrow().now.clone();
         now.set(now.get() + 100_000_000);
         assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Ok);
+    });
+}
+
+/// A program that asks without rest between the shell's requests: they are
+/// not each made to wait for one of its.
+#[test]
+fn a_busy_program_does_not_slow_the_shell() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        let memory = Memory::new();
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        drive.borrow_mut().read_ns = 100_000_000;
+        let now = drive.borrow().now.clone();
+        let began = now.get();
+        let mut programs = 0;
+        for _ in 0..20 {
+            put(&memory, b"");
+            programs += u64::from(ask(server, badge, op::LIST, [77, 0, 0, 0]) == Status::Ok);
+            assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        }
+        // The shell's twenty, and half as long again at most for the program.
+        let shells = now.get() - began;
+        assert!(programs <= 11, "{programs}, {shells}");
+    });
+}
+
+/// The shell names a grant's number, so that it can take back one whose
+/// answer it did not get. A number is used once.
+#[test]
+fn the_shell_names_the_grant() {
+    serve(two_folders().finish(), |server, _| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let bytes = paths(&["IN"]);
+        put(&shell, &bytes);
+        let with = |number| server.borrow_mut().handle(0, op::GRANT, [77, bytes.len() as u64, 1, number], None);
+        assert_eq!(with(0).0, Status::Invalid);
+        assert_eq!(with(5000).1[0], 5000);
+        assert_eq!(ask(server, 0, op::UNGRANT, [5000, 0, 0, 0]), Status::Ok);
+        assert_eq!(with(5000).0, Status::Invalid);
+        assert_eq!(with(4999).0, Status::Invalid);
+        assert_eq!(with(5001).0, Status::Ok);
     });
 }
 

@@ -21,7 +21,7 @@
 //! | [`op::FILE`] | session, length of the path | the path | size | |
 //! | [`op::READ`] | session, offset, bytes wanted | | bytes | the bytes |
 //! | [`op::CLOSE`] | session | | | |
-//! | [`op::GRANT`] | session, bytes of the paths, how many | the folders | the grant's number | |
+//! | [`op::GRANT`] | session, bytes of the paths, how many, the grant's number | the folders | the grant's number | |
 //! | [`op::UNGRANT`] | the grant's number | | | |
 //! | [`op::ATTACH`] | [`VERSION`]; with the buffer's capability | | session | |
 //!
@@ -31,7 +31,9 @@
 //! names up to [`ROOTS`] folders of the volume that the shell's session has
 //! open, each a path below the root (never the root itself), written one after
 //! another as its length in 2 bytes, little end first, and its bytes. Its
-//! number is the badge the shell puts on the capability it hands the program.
+//! number is the badge the shell puts on the capability it hands the program,
+//! and **the shell chooses it**, above every one used before (it takes the
+//! time): so it can take back a grant whose answer never came.
 //! With that badge a program may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`,
 //! and a path is read **below one of its folders**: the third word of `FILE`
 //! says which, and the fourth of `LIST`. Every request walks from the root of
@@ -47,10 +49,12 @@
 //! shell's session, which no program can take.
 //!
 //! A program's request reads the disk [`PROGRAM_READS`] times at most and for
-//! [`PROGRAM_NS`] at most. After one that read, the programs' next are answered
-//! [`Status::Later`], with nothing read, until the shell has had a request or
-//! as long again has passed: so what the shell asks waits for one of theirs at
-//! most.
+//! [`PROGRAM_NS`] at most. After one that read, **that grant's** next are
+//! answered [`Status::Later`], with nothing read, until as long again has
+//! passed, whatever others ask. So a program has half of `usbread`'s time at
+//! most and another is not held up by it. The shell is never made to wait
+//! but behind the requests already on their way: one of each program that is
+//! reading. A program asks again for [`LATER_WAIT_NS`] before it gives up.
 //!
 //! The buffer is [`BUFFER`] bytes of the **caller's** memory. A session number
 //! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]). A
@@ -98,6 +102,13 @@ pub const PROGRAM_READS: u32 = 8192;
 pub const PROGRAM_NS: u64 = 10_000_000_000;
 /// The least time after a program's request that the next one waits.
 pub const PAUSE_NS: u64 = 1_000_000;
+/// How long a request that is answered [`Status::Later`] is made again:
+/// longer than the longest pause, which is as long as a request can take,
+/// [`PROGRAM_NS`] and the one call to the disk that may be running then.
+pub const LATER_WAIT_NS: u64 = PROGRAM_NS + nacre_blk::DRIVER_CALL_WAIT_NS + 10_000_000_000;
+/// The longest the shell waits for the answer to `UNGRANT`, which it asks
+/// again at its next command: it is not to stand still behind a program.
+pub const UNGRANT_WAIT_NS: u64 = 2_000_000_000;
 /// Bytes of the caller's buffer: what one `READ` gives at most.
 pub const BUFFER: usize = 64 << 10;
 /// The same in pages of 4 KiB.

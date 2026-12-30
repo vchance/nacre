@@ -93,7 +93,11 @@ impl Wire for Link {
         Err(Refused::Lost)
     }
 
-    fn wait(&mut self, _: u32) {}
+    fn clock(&mut self) -> u64 {
+        0
+    }
+
+    fn wait(&mut self, _: u64) {}
 
     fn connect(&mut self) -> Result<(), Refused> {
         let mut pool = self.pool.borrow_mut();

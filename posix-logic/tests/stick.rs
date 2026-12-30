@@ -14,12 +14,14 @@ use nacre_posix::files::{Files, Refused, Wire, O_CREAT, O_WRONLY};
 use nacre_stick::client::{Client, Failed, Link};
 use nacre_stick::disk::{self, Disk};
 use nacre_stick::server::{Buffer, Limit, Server};
-use nacre_stick::{BUFFER, PAUSE_NS};
+use nacre_stick::BUFFER;
 
-/// A disk in memory.
+/// A disk in memory, whose reads each take some time.
 struct Cable {
     bytes: Vec<u8>,
     held: Vec<u8>,
+    now: Rc<Cell<u64>>,
+    read_ns: u64,
 }
 
 impl disk::Wire for Cable {
@@ -32,6 +34,7 @@ impl disk::Wire for Cable {
             blk::INFO => Some([512, (self.bytes.len() / 512) as u64, 65536, 0]),
             blk::READ => {
                 let (at, count) = (words[0] as usize * 512, words[1] as usize * 512);
+                self.now.set(self.now.get() + self.read_ns);
                 self.held = self.bytes.get(at..at + count)?.to_vec();
                 Some([0; 4])
             }
@@ -108,8 +111,12 @@ impl Wire for Program {
         Ok(Line { server: self.server.clone(), badge: self.badge, memory: Memory::new() })
     }
 
-    fn wait(&mut self, _: u32) {
-        self.now.set(self.now.get() + PAUSE_NS);
+    fn clock(&mut self) -> u64 {
+        self.now.get()
+    }
+
+    fn wait(&mut self, ns: u64) {
+        self.now.set(self.now.get() + ns);
     }
 
     fn connect(&mut self) -> Result<(), Refused> {
@@ -143,17 +150,23 @@ fn volume() -> Vec<u8> {
 
 /// A program handed `/vol/s/IN` of the volume, and the shell's link.
 fn start() -> (Files<'static, Program>, Line) {
+    start_on(volume(), 0)
+}
+
+fn start_on(bytes: Vec<u8>, read_ns: u64) -> (Files<'static, Program>, Line) {
     let now = Rc::new(Cell::new(1));
     let clock = Box::leak(Box::new({
         let now = now.clone();
         move || now.get()
     }));
     let limit = Box::leak(Box::new(Limit::new(clock)));
-    let disk = Box::leak(Box::new(RefCell::new(Disk::new(Cable { bytes: volume(), held: Vec::new() }).unwrap())));
+    let cable = Cable { bytes, held: Vec::new(), now: now.clone(), read_ns };
+    let disk = Box::leak(Box::new(RefCell::new(Disk::new(cable).unwrap())));
     let server: Reader = Rc::new(RefCell::new(Server::new(disk, limit, 77)));
     let mut shell = Line { server: server.clone(), badge: 0, memory: Memory::new() };
     let mut client = Client::look(Line { server: server.clone(), badge: 0, memory: shell.memory.clone() }).map_err(|e| e.0).unwrap();
-    let badge = client.grant(&[b"IN"]).unwrap();
+    let badge = 1000;
+    client.grant(&[b"IN"], badge).unwrap();
     shell.badge = 0;
     let mut files = Files::new(Program { server, badge, now });
     files.add_stick_root(b"/vol/s/IN");
@@ -247,4 +260,39 @@ fn a_grant_that_is_taken_back_reads_nothing() {
     assert_eq!(files.read(fd, &mut piece), Err(EIO));
     assert_eq!(files.read(fd, &mut piece), Err(EIO));
     assert_eq!(files.open(b"/vol/s/IN/NOTES.TXT", 0), Err(EIO));
+}
+
+/// A file in a folder that takes seconds to read through, so that the pause
+/// after each request is as long: it is read, and what is not there is said
+/// to be not there.
+#[test]
+fn a_file_of_a_large_folder_is_read_however_long_its_pauses() {
+    const MANY: usize = 9999;
+    let mut b = Build::new(Shape { clusters: 1000, ..SMALL });
+    let folder = b.dir(2, b"IN         ");
+    // Its clusters, and the entries written where they go: the helper for one
+    // entry looks through all before it.
+    let clusters: Vec<u32> = std::iter::once(folder).chain(100..100 + (MANY as u32 + 2) / 16).collect();
+    for pair in clusters.windows(2) {
+        b.set_fat(pair[0], pair[1]);
+    }
+    b.set_fat(*clusters.last().unwrap(), 0x0FFF_FFFF);
+    b.set_fat(900, 0x0FFF_FFFF);
+    let data = b.shape.cluster_at(900);
+    b.v[data..data + 4].copy_from_slice(b"last");
+    for n in 0..MANY {
+        let at = b.shape.cluster_at(clusters[(n + 2) / 16]) + (n + 2) % 16 * 32;
+        b.v[at..at + 32].fill(0);
+        b.v[at..at + 11].copy_from_slice(format!("F{n:07}TXT").as_bytes());
+        b.v[at + 11] = 0x20;
+        if n + 1 == MANY {
+            b.v[at + 26..at + 28].copy_from_slice(&900u16.to_le_bytes());
+            b.v[at + 28] = 4;
+        }
+    }
+    let (mut files, _) = start_on(b.v.clone(), 400_000);
+    let fd = files.open(b"/vol/s/IN/F0009998.TXT", 0).unwrap();
+    let mut piece = [0; 8];
+    assert_eq!(files.read(fd, &mut piece), Ok(4));
+    assert_eq!(files.open(b"/vol/s/IN/NONE", 0), Err(ENOENT));
 }

@@ -147,9 +147,11 @@ impl<L: Link> Client<L> {
         self.root = root;
     }
 
-    /// Hands the folders at `paths` to a program: the number to badge its
-    /// capability with.
-    pub fn grant(&mut self, paths: &[&[u8]]) -> Result<u64, Error> {
+    /// Hands the folders at `paths` to a program, under `number`, which is
+    /// the badge to put on its capability: above every number used before,
+    /// as the time is. What is not answered may still have been made: take
+    /// `number` back.
+    pub fn grant(&mut self, paths: &[&[u8]], number: u64) -> Result<(), Error> {
         self.going()?;
         let mut bytes = Vec::new();
         for path in paths {
@@ -163,11 +165,11 @@ impl<L: Link> Client<L> {
             return Err(Error::Path);
         }
         self.link.put(&bytes);
-        let [number, ..] = self.ask(op::GRANT, [bytes.len() as u64, paths.len() as u64, 0])?;
-        if number == 0 {
+        let [made, ..] = self.ask(op::GRANT, [bytes.len() as u64, paths.len() as u64, number])?;
+        if made != number {
             return Err(Error::Answer);
         }
-        Ok(number)
+        Ok(())
     }
 
     /// What tells this volume from others, as it was found when it was opened.

@@ -468,9 +468,17 @@ impl Jobs {
             self.stale.retain(|&number| !storage::ungrant(number, FILES));
         }
         // A reader that does not know one, or that is gone, holds nothing.
+        // One that does not answer in a moment is not asked about the rest:
+        // the next command asks again.
+        let mut silent = false;
         self.stale_on_stick.retain(|&number| {
-            use user::stick::{Error, Status};
-            !matches!(user::stick::ungrant(STICK, number), Ok(()) | Err(Error::Status(Status::NoGrant | Status::NoStick)))
+            use user::stick::{Error, Failed, Status};
+            if silent {
+                return true;
+            }
+            let answer = user::stick::ungrant(STICK, number);
+            silent = matches!(answer, Err(Error::Call(Failed::TimedOut)));
+            !matches!(answer, Ok(()) | Err(Error::Status(Status::NoGrant | Status::NoStick)))
         });
     }
 
@@ -901,7 +909,12 @@ impl Jobs {
             if nacre_posix::path::twice(paths.iter().map(|path| path.as_bytes())) {
                 return Err(Refusal::Said("one file or folder is named twice: name it once"));
             }
-            let number = stick::grant(session, &paths).map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
+            // Named here: a grant whose answer does not come is taken back.
+            let number = user::clock();
+            if let Err(failure) = stick::grant(session, &paths, number) {
+                self.stale_on_stick.push(number);
+                return Err(stick::said_on(self, &alloc::format!("{called}:"), failure).into());
+            }
             let Ok(capability) = derive(STICK, SEND | GRANT, number) else {
                 self.stale_on_stick.push(number);
                 self.ungrant();

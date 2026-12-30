@@ -52,9 +52,17 @@ impl Wire for Link {
         stick::link(self.stick).map_err(|_| Refused::Status(status::FAILED))
     }
 
-    fn wait(&mut self, _: u32) {
-        // The reader's pause between two requests of a program.
-        let then = user::clock().saturating_add(stick::PAUSE_NS);
+    fn clock(&mut self) -> u64 {
+        user::clock()
+    }
+
+    fn wait(&mut self, ns: u64) {
+        let then = user::clock().saturating_add(ns);
+        // Asleep on a notification nobody signals.
+        if let Ok(never) = user::create_notification(abi::BUDGET_SLOT as u64) {
+            let _ = user::wait_until(never, u64::MAX, then);
+            let _ = user::delete(never);
+        }
         while user::clock() < then {
             core::hint::spin_loop();
         }

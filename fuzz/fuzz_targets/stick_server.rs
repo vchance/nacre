@@ -114,6 +114,7 @@ fuzz_target!(|data: &[u8]| {
     // granted as `IN`'s, and which of the memories its program has.
     let mut grants: Vec<(u64, bool, usize)> = Vec::new();
     let mut gone: Vec<u64> = Vec::new();
+    let mut numbers = 1000u64;
     for request in requests.chunks_exact(6) {
         let [who, label, path, number, extra, wait] = [request[0], request[1], request[2], request[3], request[4], request[5]];
         now.set(now.get() + u64::from(wait) * 100_000);
@@ -134,7 +135,11 @@ fuzz_target!(|data: &[u8]| {
             op::LIST => [number, path.len() as u64, u64::from(extra % 4), u64::from(extra / 64)],
             op::FILE => [number, path.len() as u64, u64::from(extra / 64), 0],
             op::READ => [number, u64::from(extra), 64, 0],
-            op::GRANT => [number, path.len() as u64 + 2, u64::from(extra % 6), 0],
+            op::GRANT => {
+                // Mostly a new number; sometimes one that may be used.
+                numbers += 1;
+                [number, path.len() as u64 + 2, u64::from(extra % 6), if extra % 16 == 7 { u64::from(extra) } else { numbers }]
+            }
             op::UNGRANT => [grants.get(usize::from(extra % 4)).map_or(u64::from(extra), |g| g.0), 0, 0, 0],
             _ => [number, 0, 0, 0],
         };
@@ -162,6 +167,7 @@ fuzz_target!(|data: &[u8]| {
         match (badge, label) {
             (0, op::GRANT) => {
                 assert!(answer[0] != 0 && !grants.iter().any(|g| g.0 == answer[0]) && !gone.contains(&answer[0]));
+                assert_eq!(answer[0], words[3]);
                 let free = (1..=GRANTS).find(|m| grants.iter().all(|g| g.2 != *m)).expect("a memory for each grant");
                 grants.push((answer[0], path.eq_ignore_ascii_case(b"IN") || path.eq_ignore_ascii_case(b"IN/SUB"), free));
                 assert!(grants.len() <= GRANTS);

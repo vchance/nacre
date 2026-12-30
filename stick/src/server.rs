@@ -114,6 +114,10 @@ struct Session<'a, D: Stepped, B> {
 struct Grant<B> {
     /// The badge of its capability.
     badge: u64,
+    /// The place of its buffer, which no other grant has.
+    place: usize,
+    /// Until then its requests that would read are answered `Later`.
+    paused: u64,
     /// The folders, each as its path from the root.
     roots: Vec<String>,
     /// Its buffer, once it has brought one.
@@ -139,8 +143,6 @@ pub struct Server<'a, D: Stepped, B> {
     /// One open file of one grant, so that one chain at most is held for all
     /// of them: another's read finds its own again.
     file: Option<(u64, File)>,
-    /// Until then a program's request that would read is answered `Later`.
-    paused: u64,
     /// Holds what goes to or from the buffer, [`BUFFER`] bytes.
     bytes: Vec<u8>,
 }
@@ -173,7 +175,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
         let number = number.max(1);
         let bytes = vec![0; BUFFER];
-        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, paused: 0, bytes }
+        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, bytes }
     }
 
     /// The USB port the stick is on, which `OPEN` says.
@@ -194,17 +196,11 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             (_, op::ATTACH) => {
                 let i = self.grants.iter().position(|g| g.badge == badge)?;
                 self.grants[i].buffer = None;
-                // Each grant has a place; a grant that is taken away gives its
-                // buffer up with it.
-                Some(self.place(i))
+                // A grant that is taken away gives its buffer up with it.
+                Some(self.grants[i].place)
             }
             _ => None,
         }
-    }
-
-    /// The place of the buffer of the `i`-th grant: one no other holds.
-    fn place(&self, i: usize) -> usize {
-        1 + (self.grants[i].badge % GRANTS as u64) as usize
     }
 
     /// Whether the volume can be read, for whoever chooses among sticks
@@ -238,8 +234,6 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     }
 
     fn shell(&mut self, label: u32, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], Status> {
-        // The shell has had its turn.
-        self.paused = 0;
         self.limit.start(false);
         match label {
             op::OPEN => self.open(words, brought),
@@ -287,7 +281,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             op::READ => session.file.as_ref().ok_or(Status::NoFile).and_then(|file| {
                 read(&mut session.volume, &mut session.buffer, &mut self.bytes, file, words[1], words[2], self.limit)
             }),
-            op::GRANT => return self.grant(words[1], words[2]),
+            op::GRANT => return self.grant(words[1], words[2], words[3]),
             _ => {
                 self.session = None;
                 return Ok([0; 4]);
@@ -301,10 +295,12 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     }
 
     /// Makes a grant of the `count` folders whose paths are the first `length`
-    /// bytes of the shell's buffer.
-    fn grant(&mut self, length: u64, count: u64) -> Result<[u64; 4], Status> {
+    /// bytes of the shell's buffer, numbered `badge`: the shell's choice,
+    /// so that it can take back a grant whose answer it did not get. Above
+    /// every earlier one, and so never a second time.
+    fn grant(&mut self, length: u64, count: u64, badge: u64) -> Result<[u64; 4], Status> {
         let session = self.session.as_mut().ok_or(Status::NoSession)?;
-        if count == 0 || count > ROOTS as u64 || length > (ROOTS * (2 + MAX_PATH)) as u64 {
+        if badge <= self.granted || count == 0 || count > ROOTS as u64 || length > (ROOTS * (2 + MAX_PATH)) as u64 {
             return Err(Status::Invalid);
         }
         let bytes = &mut self.bytes[..length as usize];
@@ -326,14 +322,9 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         if self.grants.len() >= GRANTS {
             return Err(Status::NoRoom);
         }
-        // The time, which no grant of an earlier `usbread` had; and a place
-        // no other grant has.
-        let mut badge = (self.limit.clock)().max(self.granted + 1).max(1);
-        while self.grants.iter().any(|g| g.badge % GRANTS as u64 == badge % GRANTS as u64) {
-            badge += 1;
-        }
+        let place = (1..=GRANTS).find(|place| self.grants.iter().all(|g| g.place != *place)).ok_or(Status::NoRoom)?;
         self.granted = badge;
-        self.grants.push(Grant { badge, roots, buffer: None, open: None });
+        self.grants.push(Grant { badge, place, paused: 0, roots, buffer: None, open: None });
         Ok([badge, 0, 0, 0])
     }
 
@@ -372,13 +363,13 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             return Ok([0; 4]);
         }
         let began = (self.limit.clock)();
-        if began < self.paused {
+        if began < self.grants[i].paused {
             return Err(Status::Later);
         }
         self.limit.start(true);
         let done = self.read_for(i, label, words);
         let ended = (self.limit.clock)();
-        self.paused = ended.saturating_add(ended.saturating_sub(began).max(PAUSE_NS));
+        self.grants[i].paused = ended.saturating_add(ended.saturating_sub(began).max(PAUSE_NS));
         if done == Err(Status::BadBuffer) {
             (self.grants[i].buffer, self.grants[i].open) = (None, None);
         }

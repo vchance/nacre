@@ -50,9 +50,8 @@ pub enum Refused {
     Lost,
 }
 
-/// The most times a request of a stick's is made again that was answered
-/// `Later`.
-const LATER_TRIES: u32 = 200;
+/// The longest between two askings of a stick's reader that says `Later`.
+const LATER_STEP_NS: u64 = 20_000_000;
 
 /// One session of the program's grant of folders, and what carries the calls
 /// about a stick's.
@@ -61,8 +60,10 @@ pub trait Wire {
     type Stick: Link;
     /// A new one, for a session.
     fn stick(&mut self) -> Result<Self::Stick, Refused>;
-    /// Waits a moment before a request is made again, the `tries`-th time.
-    fn wait(&mut self, tries: u32);
+    /// The time, in nanoseconds.
+    fn clock(&mut self) -> u64;
+    /// Lets `ns` pass, off the processor.
+    fn wait(&mut self, ns: u64);
     /// Opens a session; whatever one there was is over. Its handles 1, 2 and
     /// so on are what was handed over.
     fn connect(&mut self) -> Result<(), Refused>;
@@ -417,11 +418,17 @@ impl<'m, W: Wire> Files<'m, W> {
             self.stick.client = Some(Client::attach(link).map_err(stick_errno)?);
             self.stick.open = None;
         }
-        for tries in 0..LATER_TRIES {
+        // By time: the reader's pause is as long as the request before took.
+        let until = self.tree.wire.clock().saturating_add(nacre_stick::LATER_WAIT_NS);
+        let mut pause = nacre_stick::PAUSE_NS;
+        while self.tree.wire.clock() < until {
             let client = self.stick.client.as_mut().ok_or(EIO)?;
             match what(client) {
                 Ok(value) => return Ok(value),
-                Err(StickError::Status(Status::Later)) => self.tree.wire.wait(tries),
+                Err(StickError::Status(Status::Later)) => {
+                    self.tree.wire.wait(pause);
+                    pause = (pause * 2).min(LATER_STEP_NS);
+                }
                 Err(error) => {
                     // The session is over, or the reader is another one.
                     if matches!(error, StickError::Call(_) | StickError::Status(Status::NoSession | Status::BadBuffer)) {

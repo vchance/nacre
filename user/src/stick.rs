@@ -12,7 +12,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
-pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES, PAUSE_NS, ROOTS};
+pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 
@@ -55,7 +55,7 @@ struct Bare(u64);
 
 impl Link for Bare {
     fn call(&mut self, label: u32, words: [u64; 4], _: bool) -> Result<(u32, [u64; 4]), Failed> {
-        sent(self.0, &Message::new(label, words))
+        answered(self.0, &Message::new(label, words), UNGRANT_WAIT_NS)
     }
 
     fn put(&mut self, _: &[u8]) {}
@@ -63,8 +63,8 @@ impl Link for Bare {
     fn take(&mut self, _: &mut [u8]) {}
 }
 
-fn sent(endpoint: u64, message: &Message) -> Result<(u32, [u64; 4]), Failed> {
-    match call(endpoint, message, 0, clock().saturating_add(ANSWER_WAIT_NS)) {
+fn answered(endpoint: u64, message: &Message, within: u64) -> Result<(u32, [u64; 4]), Failed> {
+    match call(endpoint, message, 0, clock().saturating_add(within)) {
         Ok(answer) => Ok((answer.label, answer.words)),
         Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
         Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
@@ -109,7 +109,7 @@ impl Link for Shared {
         }
         // What was put in the buffer is there before the call says so.
         fence(Ordering::Release);
-        sent(self.endpoint, &message)
+        answered(self.endpoint, &message, ANSWER_WAIT_NS)
     }
 
     fn put(&mut self, from: &[u8]) {

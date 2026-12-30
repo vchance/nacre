@@ -413,8 +413,10 @@ format changes. What the sections above left open, and what was chosen:
 - The grant is of the volume in the port then. A stick pulled out, or another in
   its place also of the same label, is `EIO` from then on. It is taken back when
   the program ends.
-- A program's requests take turns with the shell's: after one request of a
-  program the shell's comes first, and one request reads a bounded amount.
+- One request of a program reads a bounded amount, and after it that
+  program's next waits as long as it took (`Later`, which the C library asks
+  again through). The shell is not made to wait but behind the requests
+  already on their way, one of each program that is reading.
 - `open`, `read`, `lseek`, `stat`, `opendir` and `readdir` work; what would
   change anything is `EROFS`. Names are the long ones where there is one;
   either name opens a file. A path through a file is `ENOENT`, not `ENOTDIR`.
