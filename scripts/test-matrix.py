@@ -12231,7 +12231,7 @@ def run_full_volumes_run(machine, name, log, timeout):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
-    volume = usb_volume({"STARTCHK": startcheck_elf()}, label=b"Tools", serial=0x0C0FFEE5)
+    volume = usb_volume({"STARTCHK": startcheck_elf(), "B.TXT": b"one\n"}, label=b"Tools", serial=0x0C0FFEE5)
     called = volume_name("TOOLS", volume)
     image = os.path.join(OUT, f"stick-{name}.img")
     with open(image, "wb") as f:
@@ -12275,6 +12275,8 @@ def run_full_volumes_run(machine, name, log, timeout):
         tools = "\ntools> "
         once("default tools", "paths with no name are on tools", prompt=tools)
         once("run /STARTCHK exit 5", "started STARTCHK from tools", "exited with code 5", prompt=tools)
+        # What `--read` hands over with no volume's name is on the default too.
+        once("run --read B.TXT /STARTCHK handed", "startcheck: handed B.TXT: 4 bytes [one]", prompt=tools)
         gone = len(b.lines(USB_GONE))
         b.monitor.command("device_del s1")
         b.until(USB_GONE, gone + 1)
