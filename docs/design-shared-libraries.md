@@ -406,17 +406,23 @@ SHA-256, and is not in this tree. x86-64 only.
   versions in it, defined and asked for together. Circles are refused. Start
   functions of the needed run first.
 - The limits of 12.1 hold for each file, and besides them, for the program and
-  all its libraries together, 8192 symbols, 8192 relocations and 512 versions:
-  wiring them takes under 1 MiB of the shell's memory
-  (`linker/tests/memory.rs`; the worst measured is 909 KiB). The room left:
+  all its libraries together, 4096 symbols, 4096 relocations and 256 versions.
+  Wiring them at those limits takes up to 1,004 KiB of the shell's heap,
+  measured on the heap the programs have (`linker/tests/memory.rs`, on
+  `rt/src/blocks.rs`). The shell may have little more than that, so **before it
+  wires it asks for the room**, worked out from the counts
+  (`nacre_linker::room`), beside the program's own pages, and says `no room to
+  start it` if it cannot have both. A small program asks for some 70 KiB. The
+  room left under the limits:
 
   | | Symbols | Relocations |
   |---|---|---|
   | zlib's `example`, `libz.so`, `libc.so`, `libm.so` together | 329 | 420 |
   | Lua as built today (it lends; the loader applies its own) | 330 | 733 |
-  | SQLite (from memory, not measured) | about 500 | a few thousand |
+  | SQLite 3.55.0 alone, as a library with `SQLITE_OS_OTHER` | 289 | 830 |
 
-  SQLite's large tables of functions are what would come nearest.
+  SQLite's was built and counted once, not kept: without its own layer for
+  files, which needs headers that are not here.
 - A program with a C library of its own takes none of the system's.
 - A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
 - `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of

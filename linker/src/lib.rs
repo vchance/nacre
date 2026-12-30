@@ -28,7 +28,7 @@ extern crate alloc;
 
 pub mod list;
 mod wire;
-pub use wire::{Joined, Unjoined, Wiring, wire};
+pub use wire::{Joined, Unjoined, Wiring, room, wire};
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -61,11 +61,11 @@ pub const VERSIONS_MOST: usize = 256;
 // holds at once while it wires them (`tests/memory.rs` counts it).
 
 /// The most symbols of a program and its libraries together.
-pub const SYMBOLS_TOGETHER: usize = 8192;
+pub const SYMBOLS_TOGETHER: usize = 4096;
 /// The most relocations of a program and its libraries together.
-pub const RELOCATIONS_TOGETHER: usize = 8192;
+pub const RELOCATIONS_TOGETHER: usize = 4096;
 /// The most symbol versions of a program and its libraries together.
-pub const VERSIONS_TOGETHER: usize = 512;
+pub const VERSIONS_TOGETHER: usize = 256;
 /// The bytes every C library of Nacre's holds: a library that has one of its
 /// own would have a second heap and a second `errno` (design, section 6).
 pub const LIBC_MARK: &[u8] = b"NACRE-LIBC-ONCE";
@@ -688,6 +688,19 @@ enum Role {
     /// One that the system ships, known by its content: the C library.
     Shipped,
     Program,
+}
+
+/// How many symbols `image`, a program that lends, has, and how many versions:
+/// what [`exports`] would go through, counted.
+fn lending<'a>(image: &'a [u8], machine: u16) -> Result<(usize, usize), Refusal<'a>> {
+    let (_, table) = headers(image, machine).map_err(Refusal::Image)?;
+    let file = match file(image, table, &Limits::NACRE) {
+        Ok(file) => file,
+        Err(Refusal::NotALibrary) => return Ok((0, 0)),
+        Err(why) => return Err(why),
+    };
+    let symbols = Symbols::read(&file.dynamic, &file.segments)?;
+    Ok(symbols.map_or((0, 0), |s| (s.count(), s.versions.len())))
 }
 
 /// A shared library, or a program that needs some, that passed every check
