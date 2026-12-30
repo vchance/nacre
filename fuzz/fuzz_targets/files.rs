@@ -102,6 +102,8 @@ struct Damage {
     once: Vec<(u32, Rot)>,
     /// Wrong blocks handed out so far.
     lies: u32,
+    /// Which blocks they were, in order.
+    lied: Vec<u64>,
     /// The root slots a wrong block was handed out of, by ring.
     roots: [u64; 2],
 }
@@ -189,6 +191,7 @@ impl Drive {
             return;
         }
         self.damage.lies += 1;
+        self.damage.lied.push(at);
         if !quiet {
             self.faults += 1;
         }
@@ -198,6 +201,28 @@ impl Drive {
                 self.damage.roots[ring] |= 1 << (at - first);
             }
         }
+    }
+
+    /// Whether the blocks read wrongly since there were `from` of them are
+    /// more than one copy of something a pool keeps two of: one of the
+    /// labels, and of each root record one ring. A pool that could not be
+    /// opened needs more than that to have gone wrong.
+    fn beyond_one_copy(&self, from: usize) -> bool {
+        let (blocks, lied) = (self.blocks(), &self.damage.lied[from..]);
+        let mut labels = [false; 2];
+        let mut slots = [0u64; 2];
+        for &at in lied {
+            if at == 0 || at == blocks - 1 {
+                labels[usize::from(at != 0)] = true;
+            } else if (1..1 + SLOTS).contains(&at) {
+                slots[0] |= 1 << (at - 1);
+            } else if (blocks - 1 - SLOTS..blocks - 1).contains(&at) {
+                slots[1] |= 1 << (at - (blocks - 1 - SLOTS));
+            } else {
+                return true;
+            }
+        }
+        labels == [true; 2] || slots[0] & slots[1] != 0
     }
 
     /// Every root slot that holds something was read wrongly, at some time.
@@ -710,6 +735,12 @@ struct Rig {
     interrupted: Option<Kept>,
     /// The faults that have been answered for by a reopening.
     seen: u32,
+    /// How many wrong blocks had been handed out when what is being answered
+    /// was asked.
+    asked_at: usize,
+    /// Whether the pool was then at a checkpoint the model does not know to
+    /// be durable: one only read, which a failed flush may lose.
+    asked_newer: bool,
     /// Histories the model left behind when the pool was found older: what
     /// the drive still has of one may come to be read again.
     forks: Vec<BTreeMap<u64, Tree>>,
@@ -749,6 +780,8 @@ impl Rig {
             next_ticket: 1,
             interrupted: None,
             seen: 0,
+            asked_at: 0,
+            asked_newer: false,
             forks: Vec::new(),
             blind: false,
         }
@@ -899,11 +932,23 @@ impl Rig {
         self.faults() != before || self.service.detached() || self.service.fs().is_none()
     }
 
+    fn asked(&mut self) {
+        self.asked_at = self.driver.drive.borrow().damage.lied.len();
+        self.asked_newer = self.service.pool_sequence() > self.durable;
+    }
+
     fn notice_reopen(&mut self, doubt: &[Change]) {
         if self.service.generation() != self.generation && !self.service.detached() {
             assert!(self.faults() > self.seen, "the pool failed by itself");
             self.seen = self.faults();
             self.reopened(doubt, false);
+            if self.service.fs().is_none() {
+                let drive = self.driver.drive.borrow();
+                assert!(
+                    self.asked_newer || drive.beyond_one_copy(self.asked_at),
+                    "the pool was given up, and one copy would have done"
+                );
+            }
         }
     }
 
@@ -966,6 +1011,7 @@ impl Rig {
         }
         self.now += 1_000_000;
         let faults = self.faults();
+        self.asked();
         // The request's own periodic work, done first, so that the model sees a
         // pool it reopens before it judges the answer. If it finds the driver
         // gone the request still goes in, as it would have.
@@ -1517,6 +1563,7 @@ impl Rig {
         }
         let clock = self.clock();
         let faults = self.faults();
+        self.asked();
         let answered = self.service.flush(&clock);
         let hit = self.hit(faults);
         self.answered(&answered, hit);
@@ -1612,6 +1659,7 @@ impl Rig {
         self.buffer[..kept.call.input.len()].copy_from_slice(&kept.call.input);
         let clock = self.clock();
         let ran = kept.request.ran;
+        self.asked();
         let reply = self.service.resolve(kept.request, 0, &mut self.buffer, &clock);
         assert!(!self.service.take_alarm(), "the interrupted request was resolved against an older pool");
         if ran && kept.call.label & OP_MASK == op::COMMIT {
@@ -1658,10 +1706,12 @@ impl Rig {
         // As a machine does: with leave to format a blank partition.
         let held = DAMAGE.then(|| self.contents());
         let lies = self.lies();
+        let from = self.driver.drive.borrow().damage.lied.len();
         let (fs, opened) = match open_pool(self.driver.clone(), DAMAGE.then(options)) {
             Ok(opened) => opened,
             Err(e) => {
                 assert!(self.lies() != lies, "the pool does not open again: {e}");
+                assert!(self.driver.drive.borrow().beyond_one_copy(from), "one copy would have done: {e}");
                 assert!(held.is_none_or(|held| held == self.contents()), "a pool that was not opened was written: {e}");
                 self.blind = true;
                 return;

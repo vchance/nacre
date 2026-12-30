@@ -753,9 +753,11 @@ impl<D: BlockDevice + Clone> Service<D> {
         } else {
             Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
         };
-        // A drive that now shows no trace of a checkpoint that was durable (both
-        // copies of its root record read wrong) shows an older pool. Nothing is
-        // served from it and nothing more is written to it, as after a rewire. A
+        // A drive that now shows no trace of the checkpoint the pool was at
+        // (both copies of its root record read wrong) shows an older pool.
+        // That checkpoint is one that was durable, or one the opening only
+        // read, which nothing has flushed since. Nothing is served from the
+        // older pool and nothing more is written to it, as after a rewire. A
         // newest root that is there with trees that do not read is the other
         // case: the older one is then served, read-only, and says so.
         if self.fs.as_ref().is_some_and(|fs| {
