@@ -143,7 +143,7 @@ ring, at most 8 KiB, which appears.
 **Tested.** Host tests and the loom model (`console/tests/stream*.rs`), a fuzz
 target (`console_stream`), and in `x86-full-console`: a flood ended by Ctrl-C,
 one that is deaf to it and is taken from, a fault with text not yet taken, and
-`startcheck hostile`, which sends what is no ring (and checks
+`startcheck hostile` (run from a file), which sends what is no ring (and checks
 `guarded::reaches_past`, which other services use).
 
 ## 7. Who uses it

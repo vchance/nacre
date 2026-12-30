@@ -7498,6 +7498,8 @@ def run_full_console(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
+    # What `rings_under_attack` runs: the image of `full` does not have it.
+    posix_pool(disk, {"bin/check": startcheck_elf()})
     image = os.path.join(OUT, f"stick-{name}.img")
     with open(image, "wb") as f:
         f.write(stick_contents("fat"))
@@ -7626,7 +7628,7 @@ def rings_under_attack(output, wait, serial):
 
     # Ctrl-C: the program's own to hear, at once although it floods.
     mark = len(output())
-    serial("run startcheck flood\r")
+    serial("run /bin/check flood\r")
     wait(lambda: "\nflood 500\n" in output()[mark:], "the flood")
     pressed = time.monotonic()
     serial("\x03")
@@ -7636,7 +7638,7 @@ def rings_under_attack(output, wait, serial):
     answers()
 
     mark = len(output())
-    serial("run startcheck flood 1\r")
+    serial("run /bin/check flood 1\r")
     wait(lambda: "\nflood 500\n" in output()[mark:], "the second flood")
     serial("\x1d")
     said = after(mark, "console taken back: ")
@@ -7652,15 +7654,15 @@ def rings_under_attack(output, wait, serial):
     after(mark, f"ended {number.group(1)}\n")
 
     mark = len(output())
-    serial("run startcheck unread\r")
-    said = after(mark, "unread 199\n", "startcheck crashed: write of")
+    serial("run /bin/check unread\r")
+    said = after(mark, "unread 199\n", "check crashed: write of")
     missing = [n for n in range(200) if f"unread {n}\n" not in said]
     if missing:
         problems.append(f"{len(missing)} lines written before a crash are missing, unread {missing[0]} first")
     answers()
 
     mark = len(output())
-    serial("run startcheck hostile\r")
+    serial("run --mem 16M /bin/check hostile\r")
     after(mark, "their places come back: ok\n", "and a ring is taken on: ok\n", "exited with code 0\n")
     answers()
     return problems
