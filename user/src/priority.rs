@@ -41,7 +41,8 @@ const BUDGET_NS: u64 = 30_000_000;
 /// The two threads' of the first test. A signal there costs the higher one
 /// about 0.5 ms under TCG, and 1.4 ms on a slow host of GitHub's, where 30 ms
 /// ran out after 21 signals of the 50 and the rest waited for the next period.
-const PAIR_NS: u64 = 150_000_000;
+/// A core admits about 255 ms of band budgets with periods of a second.
+const PAIR_NS: u64 = 100_000_000;
 /// The signaller's, which spins while it waits for a slow host.
 const SIGNALLER_NS: u64 = 100_000_000;
 /// The spinner's beside the higher thread: it spins for as long as the
