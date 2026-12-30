@@ -124,9 +124,22 @@ pub(crate) enum Over {
     Gone,
 }
 
-/// What one noted key holds beside its bytes: its place in the set and the
-/// heap's rounding of the allocation.
-pub const NOTE_BYTES: u64 = 48;
+/// What the heap takes for `bytes` in one allocation: a small block of a
+/// power of two, or whole pages (`rt/src/heap.rs`).
+fn allocated(bytes: usize) -> u64 {
+    match bytes {
+        0 => 0,
+        1..=2048 => bytes.max(16).next_power_of_two() as u64,
+        _ => bytes.next_multiple_of(4096) as u64,
+    }
+}
+
+/// What a noted key holds beside its own block: its place in a set whose
+/// nodes may be half full.
+const KEY_PLACE: u64 = 88;
+/// The same for a listed range, and for a changed item with what is noted of
+/// the object it changed.
+const PAIR_PLACE: u64 = 136;
 
 /// An open transaction: a private view that starts at the head
 /// (`docs/filesystem.md` section 10). It holds what the transaction wrote and
@@ -170,21 +183,39 @@ impl Txn {
     /// Notes that `key` was read, for the conflict check.
     pub(crate) fn note_read(&mut self, key: &[u8]) {
         if !self.reads.contains(key) {
-            self.noted += key.len() as u64 + NOTE_BYTES;
+            self.noted += allocated(key.len()) + KEY_PLACE;
             self.reads.insert(key.to_vec());
         }
     }
     /// Notes that the keys in `[low, high)` were listed.
     pub(crate) fn note_range(&mut self, low: &[u8], high: &[u8]) {
         if self.ranges.insert((low.to_vec(), high.to_vec())) {
-            self.noted += (low.len() + high.len()) as u64 + 2 * NOTE_BYTES;
+            self.noted += allocated(low.len()) + allocated(high.len()) + PAIR_PLACE;
         }
     }
-    /// The bytes of memory that what it read holds, kept until it ends: the
-    /// keys noted and [`NOTE_BYTES`] for each. A key noted again adds
-    /// nothing. Not part of [`Txn::size`].
+    /// The bytes of the heap that what it read holds, kept until it ends:
+    /// each key or range noted, as allocated and with its place in its set.
+    /// One noted again adds nothing. Not part of [`Txn::size`].
     pub fn noted(&self) -> u64 {
         self.noted
+    }
+    /// The bytes of the heap the whole transaction holds: [`Txn::noted`], and
+    /// each changed item's key and value as allocated, with its place. For a
+    /// caller that bounds what all transactions hold together.
+    pub fn held(&self) -> u64 {
+        let changed: u64 = self
+            .over
+            .iter()
+            .map(|(k, over)| {
+                PAIR_PLACE
+                    + allocated(k.len())
+                    + match over {
+                        Over::Put(v) | Over::Data(v) => allocated(v.len()),
+                        Over::Gone => 0,
+                    }
+            })
+            .sum();
+        self.noted + changed
     }
     pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.grows = true;

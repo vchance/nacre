@@ -1585,7 +1585,7 @@ fn no_session_takes_the_share_of_another() {
     let (held, said) = misses(&mut rig, b, txn, 1000);
     assert_eq!(said, Some(status::FULL));
     // Its share and what is left of the rest, and no more.
-    assert!((2048 / 80..alone / 2).contains(&held), "{held} of {alone}");
+    assert!((2048 / 130..alone / 2).contains(&held), "{held} of {alone}");
     assert_eq!(misses(&mut rig, a, theirs, 1), (1, None), "the other keeps what it had");
     // Given back, it is there for anybody.
     rig.ok(a, op::ABORT, [theirs, 0, 0, 0], &[]);
@@ -1664,4 +1664,93 @@ fn a_folder_changed_in_a_transaction_is_listed_as_the_transaction_has_it() {
     assert!(all(&mut rig, s, dir, txn).is_empty());
     rig.ok(s, op::REMOVE, [ROOT_HANDLE, txn, 4, 0], b"many");
     rig.ok(s, op::ABORT, [txn, 0, 0, 0], &[]);
+}
+
+#[test]
+fn a_handle_is_not_kept_for_a_request_that_ends_in_full() {
+    let (mut rig, s) = configured(Config { txn_bytes: 0, ..NO_AGE });
+    rig.create(s, ROOT_HANDLE, "there", kind::FILE);
+    for n in 0..HANDLES + 8 {
+        let txn = begin(&mut rig, s);
+        assert_eq!(rig.call(s, op::LOOKUP, [ROOT_HANDLE, txn, 5, 0], b"there").0, status::FULL, "{n}");
+        let txn = begin(&mut rig, s);
+        assert_eq!(rig.call(s, op::CREATE, [ROOT_HANDLE, txn, 3, kind::FILE], b"new").0, status::FULL, "{n}");
+    }
+    assert!(rig.lookup(s, ROOT_HANDLE, "there").is_ok());
+}
+
+#[test]
+fn a_read_that_finds_damage_is_bounded_all_the_same() {
+    let (mut rig, s) = configured(Config { txn_bytes: 8 << 10, ..NO_AGE });
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    many(&mut rig, s, dir, &(0..600).map(|n| format!("f{n:05}")).collect::<Vec<_>>());
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    // A block whose damage a list of the folder finds, and its lookup not.
+    let (mut rig, s, dir) = (0..image.len() / 4096)
+        .filter(|block| image[block * 4096..][..4096].iter().any(|&b| b != 0))
+        .find_map(|block| {
+            let mut copy = image.clone();
+            copy[block * 4096 + 100] ^= 1;
+            let fs = Fs::open(MemDevice::from_image(copy), Default::default()).ok()?;
+            let service = Service::new(fs, Config { txn_bytes: 8 << 10, ..NO_AGE });
+            let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+            let s = rig.open(Rights::ALL).unwrap();
+            let dir = rig.lookup(s, ROOT_HANDLE, "many").ok()?;
+            (rig.call(s, op::LIST, [dir, 0, 0, 0], &[]).0 == status::CORRUPT).then_some((rig, s, dir))
+        })
+        .expect("no block was found whose damage a list finds");
+    for label in [op::LIST, op::LIST_STAT] {
+        let txn = begin(&mut rig, s);
+        let mut said = Vec::new();
+        for n in 0..200 {
+            let after = format!("a{n:0100}");
+            let status = rig.call(s, label, [dir, txn, after.len() as u64, BUFFER as u64], after.as_bytes()).0;
+            said.push(status);
+            if status != status::CORRUPT {
+                break;
+            }
+        }
+        // What is wrong is still what is said, and then the transaction is gone.
+        assert_eq!(said.last(), Some(&status::ABORTED), "{label}: {said:?}");
+        assert!((5..100).contains(&said.len()), "{label}: {}", said.len());
+    }
+}
+
+#[test]
+fn a_list_starts_after_no_more_than_a_name() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let long = [b'a'; 256];
+    for label in [op::LIST, op::LIST_STAT] {
+        assert_eq!(rig.call(s, label, [ROOT_HANDLE, 0, 255, BUFFER as u64], &long[..255]).0, status::OK);
+        assert_eq!(rig.call(s, label, [ROOT_HANDLE, 0, 256, BUFFER as u64], &long).0, status::BAD_NAME);
+    }
+}
+
+#[test]
+fn a_transaction_counts_what_the_heap_holds_for_it() {
+    let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() }).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    // A key is 9 bytes and the name, in a block of a power of two, with its
+    // place in a set that is half full.
+    for (name, held) in [(8, 32 + 88), (248, 512 + 88)] {
+        let before = txn.noted();
+        assert!(fs.lookup(Some(&mut txn), &root, &"n".repeat(name)).is_err());
+        assert_eq!(txn.noted() - before, held, "a name of {name} bytes");
+    }
+    // A listed range: two keys, and a larger place in its set; and the
+    // folder's record, a key of its own.
+    let before = txn.noted();
+    fs.list(Some(&mut txn), &root, None, 10).unwrap();
+    assert_eq!(txn.noted() - before, (16 + 88) + (16 + 16 + 136));
+    // A changed item: its key and value as they are held, and its place.
+    let empty = txn.held();
+    assert_eq!(empty, txn.noted());
+    let file = fs.create_file(&mut txn, &root, "name").unwrap();
+    let before = txn.held() - txn.noted();
+    fs.write(&mut txn, &file, 0, &[7; 3000]).unwrap();
+    let (items, bytes) = txn.size();
+    assert!(txn.held() - txn.noted() >= before + 4096, "a large value is whole pages");
+    assert!(txn.held() - txn.noted() >= bytes + items as u64 * 136);
 }

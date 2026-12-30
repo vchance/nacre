@@ -1136,16 +1136,10 @@ impl<D: BlockDevice + Clone> Service<D> {
     fn bounded(&mut self, slot: usize, label: u32, words: [u64; 4], result: Result<([u64; 4], usize), Stop>) -> Result<([u64; 4], usize), Stop> {
         let id = words[1];
         let in_txn = matches!(label & OP_MASK, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
-        // What went wrong with the pool is said first.
-        if !in_txn || id == 0 || matches!(result, Err(Stop::Fs(error)) if !harmless(error)) {
+        if !in_txn || id == 0 {
             return result;
         }
-        let held = |session: &Session| -> u64 {
-            session.txns.iter().map(|open| {
-                let (items, bytes) = open.txn.size();
-                items as u64 * proto::ITEM_BYTES + bytes + open.txn.noted()
-            }).sum()
-        };
+        let held = |session: &Session| -> u64 { session.txns.iter().map(|open| open.txn.held()).sum() };
         let Some(session) = self.sessions[slot].as_ref() else { return result };
         let Some(open) = session.txns.iter().find(|open| open.id == id) else { return result };
         let (items, bytes) = open.txn.size();
@@ -1159,8 +1153,18 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         if let Some(session) = self.sessions[slot].as_mut() {
             session.take(id)?;
+            // The handle the answer would have named was never given out.
+            if let Ok((words, _)) = result
+                && matches!(label & OP_MASK, op::LOOKUP | op::CREATE)
+            {
+                session.handles[words[0] as usize - 1] = None;
+            }
         }
-        refuse(status::FULL)
+        // What is wrong with the pool is still what is said.
+        match result {
+            Err(Stop::Fs(error)) if !harmless(error) => Err(Stop::Fs(error)),
+            _ => refuse(status::FULL),
+        }
     }
 
     /// Where the open transactions began, as the session in `slot` sees them.
@@ -1303,6 +1307,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 });
                 done(0, sequence)
             }
+            // A list starts after a name, and what is noted of one is bounded
+            // with it.
+            op::LIST | op::LIST_STAT if input > nacre_fs::format::NAME_MAX => refuse(status::BAD_NAME),
             op::LIST => {
                 let after = if input == 0 { None } else { Some(String::from(text(&buffer[..input])?)) };
                 let dir = session.handle(a)?;

@@ -155,7 +155,7 @@ request alone".
 | 5 | `CREATE` | folder, txn, name bytes, kind \| marks ≪ 8 \| chunk shift ≪ 16 | name | handle, –, commit, generation | |
 | 6 | `REMOVE` | folder, txn, name bytes | name | –, –, commit, generation | |
 | 7 | `RENAME` | folder, txn, folder to, name bytes \| new name bytes ≪ 32 | both names | –, –, commit, generation | |
-| 8 | `LIST` | folder, txn, bytes of the name to start after | that name | entries, bytes, more | kind (1), length (1), name, for each |
+| 8 | `LIST` | folder, txn, bytes of the name to start after (at most 255) | that name | entries, bytes, more | kind (1), length (1), name, for each |
 | 9 | `STAT` | handle, txn | | size, kind \| marks ≪ 8 \| links ≪ 32, changed, created | |
 | 10 | `READ` | file, txn, offset, bytes | | bytes read | the data |
 | 11 | `WRITE` | file, txn, offset, bytes | the data | –, –, commit, generation | |
@@ -386,7 +386,7 @@ The client library adds what the kernel says of the call itself
 | Handles a session | 32, the grant's among them | `FULL` |
 | Open transactions a session | 2 | `FULL` |
 | Items a transaction changes | 4096 | `FULL`, and it is aborted |
-| Bytes a transaction holds, what it changed and what it read | 2 MiB | the same |
+| Bytes a transaction holds: its changes' keys and values, and what it read as the heap holds it | 2 MiB | the same |
 | What a session's transactions hold that no other can take | 640 KiB | comes out of what all share |
 | What all sessions' transactions hold past their 640 KiB | 3.5 MiB | `FULL`, and the transaction is aborted |
 | A path | 1024 bytes | `TOO_LARGE` |
@@ -396,13 +396,22 @@ The client library adds what the kernel says of the call itself
 | Checkpoints | one in 20 ms | the request waits, with the others that arrive in the gap |
 
 What a transaction read is kept until it ends, for the check at its commit:
-each key once, with 48 bytes counted beside it, and each listed range once.
-Reads and refused requests add to it as changes do, so it is checked after
-every request in a transaction. For the shared part an item changed counts 96
-bytes beside its key and value. The service's heap does not grow past what its
-budget pays for, and an allocation that fails ends the service; with these
-limits the transactions of all sessions hold 8.5 MiB at most, and one request
-of a listing holds its own answer and not the whole folder.
+each key once, and each listed range once. It is counted as the heap holds
+it: the key's block, a power of two, and 88 bytes for its place (136 for a
+range's two keys). Reads and refused requests add to it as changes do, so it
+is checked after every request in a transaction; a request that finds damage
+says so, and if the transaction is then past a limit it is aborted all the
+same. For the two limits on what sessions hold, a changed item is counted the
+same way, its key's block, its value's and 136 bytes. A list starts after a
+name of 255 bytes at most (`BAD_NAME`).
+
+What is promised: each open session has 640 KiB for its transactions whatever
+the others do, and all transactions of all sessions hold 8.5 MiB at most, one
+request more. The other 3.5 MiB is first come, first served: one session with
+two large transactions can hold nearly all of it for their 30 s, and do it
+again. A session itself is not promised: one program can open all eight. These
+are limits on transactions, not on the service's heap as a whole, and an
+allocation that fails ends the service.
 
 The byte and item counts are `Txn::size` in the core (F-19, the part F3
 needs: a transaction's memory is bounded; removal of a large file is one
