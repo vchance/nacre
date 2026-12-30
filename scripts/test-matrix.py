@@ -10621,7 +10621,8 @@ def programs_from_files(b, program_bytes):
     said("run --write /out --read /in --space 1M /check written", "a file is made: ok", "no move out: ok", "no move in: ok",
          "no history: ok", "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
          "and can be removed: ok", "exited with code 0")
-    said("run --write / /check", "the top folder is not handed over to be written")
+    # The top folder has no name that the parser takes.
+    said("run --write / /check", "--read and --write take the path of a file or folder")
     said("run --write /.nacre /check", "what is in .nacre is the shell's")
     b.answered("show in/a", "x")
     number = greedy()

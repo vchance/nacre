@@ -448,7 +448,8 @@ Lua, `run --read` and `startcheck`'s greedy run have not run there.
   most unless `--space` says otherwise; `.nacre` and the top folder are not
   handed over to be written, a stick is not written, and nothing else on the
   drive is within reach: the gates that hold the build to one drive and one
-  area are as they were. The answer is one constant in the shell,
+  area are as they were. A single file may be named too: it is narrower than
+  a folder. The answer is one constant in the shell,
   `WRITE_IN_THE_WRITING_BUILD`. `x86-full-nvme-serve` has a program write
   there and try what it may not. **It has not run on a PC.**
 - **What it can still do:** the budget does not limit how many threads, domains,
