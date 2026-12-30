@@ -16,7 +16,8 @@ Some PCs are typed at through QEMU's PS/2 keyboard instead (the monitor's
 `sendkey`), and one of them has no serial port: its screen is read back from a
 `screendump` with the kernel's own font.
 
-Runs on macOS and Linux. The stick image is written in Python (GPT and FAT32),
+Runs on macOS and Linux; on a Mac it boots nothing unless NACRE_MAC_BOOTS=allowed
+is set, because boots run on GitHub (daily.yml). The stick image is written in Python (GPT and FAT32),
 so no disk tool is needed. Machines that use Apple's hypervisor (hvf) run only
 on macOS; everything else runs under TCG. Needs qemu-system-x86_64,
 qemu-system-aarch64, dtc, and the edk2 firmware (see `firmware`).
@@ -3551,6 +3552,15 @@ def said_in(text, said):
     return any(re.search(cut.join(map(re.escape, way)), said) for way in ways)
 
 
+def refuse_mac_boots(platform=sys.platform, environ=os.environ):
+    """Ends the script on a Mac, before anything is built, unless its user allowed boots there."""
+    if platform == "darwin" and environ.get("NACRE_MAC_BOOTS") != "allowed":
+        sys.exit("no boots on a Mac: test boots run on GitHub, on a branch that is pushed:\n"
+                 "    gh workflow run daily.yml --ref <branch> -f only=<part of a machine's name>\n"
+                 "Boots that need more than 4 cores: the same with -f large=true (a paid machine, so only for those).\n"
+                 "Only if the user of this Mac has asked for boots here, set NACRE_MAC_BOOTS=allowed for that one command.")
+
+
 def self_test():
     nvme_trace_self_test()
     """Checks of this script's own checks, with no machine. Raises."""
@@ -3560,6 +3570,15 @@ def self_test():
             parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
             assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
     assert shard_of("2/6") == (2, 6)
+    refuse_mac_boots("linux", {})
+    refuse_mac_boots("darwin", {"NACRE_MAC_BOOTS": "allowed"})
+    for environ in ({}, {"NACRE_MAC_BOOTS": ""}, {"NACRE_MAC_BOOTS": "1"}):
+        try:
+            refuse_mac_boots("darwin", environ)
+        except SystemExit as refusal:
+            assert "daily.yml" in str(refusal), refusal
+        else:
+            raise AssertionError(f"boots on a Mac were not refused: {environ}")
     for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
         try:
             shard_of(bad)
@@ -4374,7 +4393,9 @@ def usb_save_machine(what, note):
     machine = usb_disk_machine(f"x86-usb-save-{what}", "qemu-xhci", note)
     if what in ("shared", "refused"):
         machine["command"] = [a.replace("qemu-xhci,id=usb,addr=3", "qemu-xhci,id=usb,addr=3.0,multifunction=on")
-                              for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
+                              for a in machine["command"]] + (
+            # Four functions: the kernel's line about them is longer than 240 bytes, as a laptop's was.
+            [x for n in (1, 2, 3) for x in ("-device", f"e1000,addr=3.{n}")] if what == "shared" else ["-device", "edu,addr=3.1"])
     # The kernel's own limits are 110 s for the look and 200 s for the save, and
     # the firmware comes before them.
     machine.update(runner=run_usb_save, what=what, usbsave=True, timeout=330)
@@ -14142,6 +14163,8 @@ def main():
         with open(args.make_disk, "xb") as f:
             f.write(virtio_gpt())
         return 0
+    if not args.list:
+        refuse_mac_boots()
     if not 1 <= args.service_kills <= 5:
         parser.error("--service-kills: 1 to 5 (a sixth restart in ten minutes is given up on)")
     global FAST_PATH_FLOOR
