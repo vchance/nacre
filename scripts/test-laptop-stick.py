@@ -847,6 +847,8 @@ def main():
             print(f"on the stick: {name}, {len(content)} bytes")
             problems += check_report(content.decode("ascii"), args.cores, args.threads)
             if args.max_call_cycles:
+                # A boot on a processor: its figures are worth keeping in the log.
+                print(content.decode("ascii"))
                 problems += check_cost(content.decode("ascii"), args.max_call_cycles)
         # The serial port's copy is the same, and the runner for Arm reads it.
         runner = load("runner", "bench-kernel.py")

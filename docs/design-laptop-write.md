@@ -26,7 +26,13 @@ three starts of the laptop.
 | 2 | Which commands may change files? | **`write`, `copy` and `remove`**, as on a virtual machine's disk. `fetch` has no network on the laptop |
 | 2, `folder` and `rename` | May the two, which came after that answer, change files on the laptop's drive? | **Yes, after the run of section 5** (2026-12-29). The run was made the same day and the owner took it as a success, so `full-nvme-write` has the two |
 | 3 | Compare the drive outside the partition before and after the first run? | **Yes, once.** It is one start of the report stick before and one after. As it went: the two reports before the run were equal; **the one after it was not made** (owner, 2026-12-29), so that nothing outside the partition changed rests on the driver's gate and the boots in QEMU, not on a comparison of the real drive |
-| 4 | Does the writing kernel then become the everyday stick? | **Decide after the first run.** Until then the reading one stays the default |
+| 4 | Does the writing kernel then become the everyday stick? | **Yes** (the owner, 2026-12-29, after the run). Programs from files are on in it, allowed by the owner the same day for testing (`docs/design-posix.md` 9.1) |
+
+**Programs from files** (the owner, 2026-12-29, for testing; `docs/design-posix.md` 9.1). The writing build starts them.
+Such a program gets the console and a budget of its own, and nothing else: no file, no network, no drive. It can take
+the threads, domains and endpoints that are free on the whole machine, and so disturb the running system until it ends,
+because no limit on those exists yet (`docs/design-posix.md` 11, wish 3). And a signed image then starts code that is
+not signed: whoever can write a file on the drive or the stick chooses it, once someone types its name.
 
 ## 1. What keeps Windows safe
 

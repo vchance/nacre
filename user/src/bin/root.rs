@@ -266,6 +266,44 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Starts `intruder` once for each register access the kernel refuses, one at a
+/// time, until it says there is no more: each must end for its fault.
+fn refused(boot: &Boot) -> Result<(), &'static str> {
+    for number in 0.. {
+        let (child, budget) = start_on_kept(boot, "intruder", number, &[], PAGES, STACK_PAGES, &mut |_| {})
+            .ok_or("could not start an intruder")?;
+        let ended = create_notification(BUDGET).map_err(|_| "no notification")?;
+        user::domain_notify(child, ended, 1).map_err(|_| "could not ask to be told")?;
+        if wait_until(ended, 0, clock() + PATIENCE) != Ok(1) {
+            return Err("an intruder did not end");
+        }
+        let give_up = clock() + PATIENCE;
+        let how = loop {
+            let info = domain_info(child).map_err(|_| "no information")?;
+            if info.state == abi::domain::state::ENDED {
+                break info.how;
+            }
+            if clock() > give_up {
+                return Err("an intruder did not end");
+            }
+        };
+        destroy(budget).map_err(|_| "could not destroy an intruder's budget")?;
+        for slot in [child, budget, ended] {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+        // It exits only past the last number, or where nothing refused it,
+        // which it says itself.
+        if how != abi::domain::how::FAULT {
+            if number == 0 {
+                return Err("the first access was not refused");
+            }
+            println!("root: intruders tried {number} register accesses");
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Puts more copies of a notification in an empty domain's table than one hold
 /// of the kernel's lock deletes, and takes them all back with `REVOKE`
 /// (docs/revocation.md): the walk is preempted and still gets them all.
@@ -968,7 +1006,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log` and `tls` are the shell's alone from here.
-    forget_images(boot, &["shell", "demo", "crash", "log", "tls"])?;
+    forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
     Ok(shell)
@@ -2494,6 +2532,9 @@ fn main(argument: usize) {
     if let Err(what) = lazy(&boot) {
         println!("root: WRONG, {what}");
     }
+    if let Err(what) = refused(&boot) {
+        println!("root: WRONG, {what}");
+    }
     if let Err(what) = code(&boot) {
         println!("root: WRONG, {what}");
     }
@@ -2573,14 +2614,6 @@ fn main(argument: usize) {
         programs.len(),
         (clock() - from) / 1_000_000
     );
-    // Not one of the thirteen: only AArch64 has the register it tries.
-    #[cfg(target_arch = "aarch64")]
-    match start(&boot, "intruder", 0, &[], PAGES) {
-        Some(child) => {
-            let _ = delete(child);
-        }
-        None => println!("root: WRONG, could not start the second intruder"),
-    }
     // Exiting drops this program's capabilities; the children keep theirs.
 }
 

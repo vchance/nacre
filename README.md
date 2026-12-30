@@ -114,6 +114,15 @@ On x86-64 the kernel `full` (below) has the shell with a disk, a network and USB
 x86-shell-net`. With `DISK=target/shell-disk.img cargo x86-full` there is a disk
 under the shell (`docs/design-shell-files.md`): `files [folder]`, `show <file>`,
 `write <file> <text>`, `remove <file>`, `folder <path>` and `rename <old> <new>`.
+
+A program may also be a file (`docs/design-posix.md`, stage 1): `run /path
+args` reads it from the pool and starts it with the console and a budget of its
+own, and nothing else. When it ends, the shell says with what exit code.
+`run --mem 8M /path` gives it that much memory instead of 2 MiB (the shell's
+own budget, 16 MiB, is what it can be taken from). The file must be a static,
+position independent program of ours, 4 MiB at most; `--mem` goes up to 16M, and
+what it can really be is less. `nacre-fs put <image>
+<path> <file>` puts one in a pool from the host; from a stick, `copy` it first.
 A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and

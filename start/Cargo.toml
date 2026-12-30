@@ -1,0 +1,9 @@
+[package]
+name = "nacre-start"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "What a parent tells a program it starts: arguments, environment, named handles and where its exit code goes (docs/design-posix.md 4.2). Plain bytes; no unsafe, no system calls."
+
+[lib]
+bench = false
