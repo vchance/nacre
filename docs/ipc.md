@@ -329,8 +329,8 @@ comes from the worker, still to the right caller.
 
 ### 4.6 Scheduling-context donation
 
-Built as stage 6a of `docs/realtime.md` section 9 (ABI 5.1; **proposed, not
-yet approved**), which has the whole of it; this is the outline.
+Built as stage 6a of `docs/realtime.md` section 9 (ABI 5.1, approved
+2026-12-30), which has the whole of it; this is the outline.
 
 - An endpoint created `DONATING` lends the caller's scheduling context to the
   receiving thread for the duration of the call. The server's work is charged

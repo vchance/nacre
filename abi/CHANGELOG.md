@@ -7,10 +7,11 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
-## 5.1 (proposed): donation, step 6a
+## 5.1 (2026-12-30): donation, step 6a
 
-**Proposed, not approved by the owner**, and not merged: the questions of
-`docs/realtime.md` 9.13 are open. A minor version: nothing a 5.0 program
+**Approved by the owner 2026-12-30**, with the change to decision 1 of
+2026-12-13: a server may run at its caller's level above its own domain's
+ceiling (`docs/realtime.md` 1 and 9.13). A minor version: nothing a 5.0 program
 passed changes meaning.
 
 - `CREATE` of an endpoint takes the flag `endpoint::DONATING`: a server that

@@ -15,11 +15,16 @@ plan they follow, and say where a stage changed it.
 
 In force, with their dates:
 
-1. **Thread attributes, domain ceiling** (2026-12-13). Each real-time thread
-   runs on a scheduling context, named by a capability. Each domain has a
-   ceiling, set by whoever created it: what its threads may use at most. A
-   domain cannot give its threads more than its ceiling, so a sandbox cannot
-   exceed what it was granted.
+1. **Thread attributes, domain ceiling** (2026-12-13, changed 2026-12-30).
+   Each real-time thread runs on a scheduling context, named by a capability.
+   Each domain has a ceiling, set by whoever created it: the highest level the
+   domain can give its own threads. A thread serving a donating endpoint runs
+   at its caller's level while it serves, above that ceiling if the caller is
+   (section 9). A ceiling limits what a domain can set up itself, not what it
+   can be lent.
+   *Until 2026-12-30 it read:* "what its threads may use at most. A domain
+   cannot give its threads more than its ceiling, so a sandbox cannot exceed
+   what it was granted."
 2. **Admission control** (2026-12-13). The kernel refuses a context that would
    overload a core. Every admitted thread is guaranteed its budget within each
    period, provided kernel paths are bounded (section 3).
@@ -875,10 +880,10 @@ thread with budget left starts within 2B + L of becoming ready. None of this
 says anything about a thread's own
 blocking on other threads (section 9).
 
-## 9. Donation and inheritance (stage 6; proposed 2026-12-30, for the owner)
+## 9. Donation and inheritance (stage 6; approved 2026-12-30)
 
-**Stage 6a is built on this branch and is not merged: the owner has not yet
-confirmed the answers to 9.13, and what follows stays a proposal.** It refines docs/ipc.md 4.6 and owner decision 12b.5,
+**Approved by the owner on 2026-12-30** with ABI 5.1; the answers are in 9.13.
+Stage 6a is built; 6b to 6d are not. It refines docs/ipc.md 4.6 and owner decision 12b.5,
 and says where it differs.
 
 ### 9.1 What donation is for
@@ -986,7 +991,7 @@ And for a server thread that lends nothing yet:
 - **A difference from docs/ipc.md 4.6, to confirm.** There, withdrawal
   "unbinds the reply". For a caller that is only out of budget, or whose
   context changed, that would throw away an answer somebody is waiting for.
-  Proposed: the reply stays bound in those two cases. docs/ipc.md 4.6 and 4.16
+  So the reply stays bound in those two cases. docs/ipc.md 4.6 and 4.16
   are corrected with stage 6a: there, a late reply is delivered.
 - **The server is not stuck, on one condition.** A home context is periodic:
   it always has a next period. If it serves nothing else in the meantime, a
@@ -1184,7 +1189,7 @@ A minor version: a program built for 5.0 runs as before. A program built for
 - A server's own locks, its pager and its disk are not covered either: the
   loan bounds who runs, not what the server waits for.
 
-### 9.8 Question 6, for the owner
+### 9.8 Question 6: the level lent (decided 2026-12-30: (a))
 
 **May a server run at its client's band level above its own domain's
 ceiling?** A yes **changes decision 1 of section 1** ("what its threads may use
@@ -1221,7 +1226,7 @@ context. The same holds for a reservation lent to a domain with no share.
   service states how high it may be lent. (a) with a knob, and one more thing
   to set right.
 
-**Recommend (a)**, with the change to decision 1 written there. It needs no
+**The owner chose (a)** on 2026-12-30; decision 1 of section 1 is rewritten. It needs no
 number anyone can get wrong, gives a service no time of its own, and works the
 same for reservations, which no ceiling limits. Whoever must keep a domain's
 code below a level does not give it a home context, or does not call it
@@ -1343,28 +1348,28 @@ thread.
   stably, time cannot move between cores without overloading one, and moving a
   server costs its caches.
 
-### 9.13 Questions for the owner
+### 9.13 The owner's answers (2026-12-30)
 
-1. **May a server run at its client's level above its own domain's ceiling?**
+1. **A server may run at its caller's level above its own domain's ceiling.**
    Example: a driver at level 8 calls a sandbox limited to 0, and the
-   sandbox's code runs at level 8 for that call. This changes the decision of
-   2026-12-13 (decision 1 of section 1; 9.8). *Recommend yes.*
-2. **When the loan is taken back because the budget ran out or the context
-   changed, is the answer still delivered?** docs/ipc.md 4.6 throws it away.
-   *Recommend yes, deliver it.*
-3. **A caller with no context: does the server work as best effort, and go
-   home when a caller with a budget is waiting?** Promised on one core only,
-   and only while the server is not itself waiting in a donating call: then
-   the urgent caller waits without a limit. *Recommend yes.*
-4. **Is it enough for stage 6 that callers get their own endpoint and server
-   thread where it matters?** On a shared thread, urgent callers wait behind
-   whoever is being served, also a trusted one, and a weak or hostile caller
-   can delay them without a limit worth the name (9.4). *Recommend yes.*
-5. **Leave helping out now and ask again with measurements?** *Recommend yes.*
-6. **Version 5.1, with services moved to donating endpoints one at a time,
-   each move announced to its clients?** A client with a budget then pays for
+   sandbox's code runs at level 8 for that call. This changes decision 1 of
+   2026-12-13 (section 1; 9.8).
+2. **When the loan ends because the budget ran out** (or the context changed),
+   the server finishes on its home context and the caller still gets its
+   answer. docs/ipc.md 4.6 had thrown it away.
+3. **A caller without a budget is served as best effort**, and the server goes
+   home when a caller with a budget is waiting. Promised on one core only, and
+   not while the server is itself waiting in a donating call: then the urgent
+   caller waits without a limit.
+4. **Version 5.1, with services moved to donating endpoints one at a time,
+   each move announced to its clients.** A client with a budget then pays for
    the work, and a program may run out of budget where it did not before.
-   *Recommend yes.*
+5. **Helping is left for later**, to be asked again with measurements (9.12).
+
+On a shared server thread, urgent callers wait behind whoever is being served,
+also a trusted one, and a weak or hostile caller can delay them without a limit
+worth the name (9.4). A caller for which that matters gets its own endpoint
+and server thread.
 
 ## 10. Stage 1's priorities, and what changes in code
 
@@ -1378,7 +1383,7 @@ use levels 1 and 5, which stay valid for any N of 8 or more. Until stage 3
 is built nothing changes.
 
 **The list** (as planned; stage 5's part is done, section 7c says where it
-differs; donation is not done):
+differs; donation is section 9):
 
 | Where | Change |
 |---|---|

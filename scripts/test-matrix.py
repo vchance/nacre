@@ -14331,7 +14331,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         # The deadline class (7c): two reservations and a band thread that
         # spins, on one core, miss no period.
         "deadline: two reservations and a band thread that spins ran, none missing a period",
-        # Donation (docs/realtime.md 9, proposed): a server is moved to its
+        # Donation (docs/realtime.md 9): a server is moved to its
         # caller's context and back without leaving its core, whose budget
         # timer must follow.
         "donation: a server was sent home when its caller's budget ran out",

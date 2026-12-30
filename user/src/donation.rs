@@ -1,4 +1,4 @@
-//! The test of donation (`docs/realtime.md` section 9, step 6a; proposed),
+//! The test of donation (`docs/realtime.md` section 9, step 6a),
 //! which the `threads` program runs after the test of CPU budgets.
 //!
 //! A server takes a call that was waiting for it, so that it is moved to its

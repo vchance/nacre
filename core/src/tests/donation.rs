@@ -1,4 +1,4 @@
-//! Donation (`docs/realtime.md` section 9, step 6a; proposed): what a call
+//! Donation (`docs/realtime.md` section 9, step 6a): what a call
 //! through a donating endpoint lends, and every way a loan ends.
 //!
 //! The client, the servers and whoever manages them are threads of one domain,
@@ -488,7 +488,7 @@ fn a_lowered_ceiling_of_the_caller_lowers_what_is_lent() {
     m.rig.check();
 }
 
-/// Question 1, as proposed: a server in a domain with ceiling 0 runs at its
+/// Question 1, as approved: a server in a domain with ceiling 0 runs at its
 /// caller's level while it serves.
 #[test]
 fn a_server_is_lent_a_level_above_its_domains_ceiling() {
@@ -554,7 +554,7 @@ fn the_level_a_server_runs_at_under_either_answer() {
     assert_eq!(lent_level(Above::Lent, 3, 8), 3);
     assert_eq!(lent_level(Above::Capped, 8, 0), 0);
     assert_eq!(lent_level(Above::Capped, 3, 8), 3);
-    assert_eq!(ABOVE, Above::Lent, "the proposed answer");
+    assert_eq!(ABOVE, Above::Lent, "the approved answer");
 }
 
 /// A calls B, B calls C: C runs on A's context.

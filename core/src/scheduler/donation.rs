@@ -1,4 +1,4 @@
-//! Donation (`docs/realtime.md` section 9, step 6a; proposed): a server that
+//! Donation (`docs/realtime.md` section 9, step 6a): a server that
 //! receives a call through a donating endpoint works on its caller's context.
 //!
 //! A context never moves. Its account stays in the slot of the thread it is
@@ -32,7 +32,7 @@ pub enum Above {
     Capped,
 }
 
-/// The proposed answer.
+/// The answer the owner approved, 2026-12-30.
 pub const ABOVE: Above = Above::Lent;
 
 /// The band level a server runs at, whose caller's level is `caller` and whose

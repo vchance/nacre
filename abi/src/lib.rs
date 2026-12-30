@@ -374,7 +374,7 @@ pub mod call {
     /// threads may have, `super::sched::BEST_EFFORT` to `super::sched::LEVELS`
     /// (16 since version 5.0). A new domain's is
     /// `BEST_EFFORT`. Needs `rights::CONTROL` on the domain capability.
-    /// Version 5.1, **proposed**: this is the highest level a domain can give
+    /// Since version 5.1 (approved 2026-12-30) this is the highest level a domain can give
     /// its own threads; a thread serving a donating endpoint runs at its
     /// caller's level while it serves.
     /// `NOT_PERMITTED` above the caller's own domain's; `INVALID` above
@@ -683,7 +683,7 @@ pub mod call {
     /// a signal as it does an interrupt with no cause.
     pub const CONSOLE_WRITE: u64 = 66;
     /// (reply): what became of the call the reply object answers, as bits of
-    /// `super::reply` (version 5.1, `feature::DONATION`; **proposed**,
+    /// `super::reply` (version 5.1, `feature::DONATION`;
     /// `docs/realtime.md` 9). `NO_CAPABILITY` for anything but a reply
     /// object. Any thread of the domain that holds the capability may ask;
     /// `LENT` and `WITHDRAWN` are about the calling thread.
@@ -691,7 +691,7 @@ pub mod call {
 }
 
 /// Flags of an endpoint, the fourth word of `call::CREATE` of
-/// `kind::ENDPOINT` (version 5.1; **proposed**). Any other bit, and any bit
+/// `kind::ENDPOINT` (version 5.1). Any other bit, and any bit
 /// for another kind, is `INVALID`.
 pub mod endpoint {
     /// A call through it lends the caller's scheduling context to the thread
@@ -702,7 +702,7 @@ pub mod endpoint {
     pub const DONATING: u64 = 1;
 }
 
-/// What `call::REPLY_INFO` says (version 5.1; **proposed**).
+/// What `call::REPLY_INFO` says (version 5.1).
 pub mod reply {
     /// A caller waits for the answer.
     pub const BOUND: u64 = 1;
@@ -1095,7 +1095,7 @@ pub mod feature {
     /// (`CONTEXT_SET`, `docs/realtime.md` 7c).
     pub const DEADLINE: u64 = 65536;
     /// Donation: `endpoint::DONATING`, `info::LENT` and `call::REPLY_INFO`
-    /// (version 5.1; **proposed**).
+    /// (version 5.1).
     pub const DONATION: u64 = 131072;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
@@ -1207,7 +1207,7 @@ pub mod info {
     /// `REPLY_RECEIVE` answer `status::INVALID` to a message that has it.
     pub const FAULT: u64 = 1 << 35;
     /// Received with `CALLED`: the call came with the caller's scheduling
-    /// context, on which the receiver now runs (version 5.1; **proposed**).
+    /// context, on which the receiver now runs (version 5.1).
     /// Only the kernel sets it: a message sent with it has the bit dropped.
     pub const LENT: u64 = 1 << 36;
 }
