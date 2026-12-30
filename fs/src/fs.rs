@@ -97,7 +97,7 @@ pub struct PoolInfo {
     pub data_blocks: u64,
     /// Free blocks. A writable pool that has not written its own root yet
     /// ([`Fs::open`]) counts the waiting runs that are due here: it has them
-    /// before its first change.
+    /// before a change that needs them.
     pub free_blocks: u64,
     /// Blocks waiting for reuse.
     pub waiting_blocks: u64,

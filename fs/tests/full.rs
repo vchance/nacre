@@ -1,6 +1,6 @@
 //! A nearly full pool that is opened again (format note, sections 7 and 8):
-//! the root the opening owes takes no block, and the runs that wait are free
-//! once it is flushed, so nothing can be done less than by the instance that
+//! the root the opening owes takes no block where there is no room for a tree,
+//! and the runs that wait are free once it is flushed, so nothing can be done less than by the instance that
 //! filled the pool.
 
 mod common;

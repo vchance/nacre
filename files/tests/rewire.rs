@@ -4,7 +4,7 @@
 //! if it changed anything, and nothing touches the device while it is lost.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use nacre_files::attach::{self, Attachment, Caller, Facts, Verdict};
@@ -82,6 +82,8 @@ struct Driver {
     /// Every write to the data area fails with a medium error; the labels and
     /// the root slots take theirs.
     bad_data: Rc<Cell<bool>>,
+    /// Blocks no write reaches: a medium error each.
+    bad_blocks: Rc<RefCell<BTreeSet<u64>>>,
     /// Flushes that succeed before one that gives the cached writes up, and
     /// takes the driver with it.
     forget_after: Rc<Cell<Option<usize>>>,
@@ -103,6 +105,7 @@ impl Driver {
             forget_after: Rc::default(),
             fail_reads: Rc::default(),
             bad_data: Rc::default(),
+            bad_blocks: Rc::default(),
         }
     }
 
@@ -167,6 +170,10 @@ impl BlockDevice for Driver {
         let data_first = nacre_fs::format::DATA_FIRST;
         if self.bad_data.get() && (data_first..self.info().blocks - data_first).contains(&block) {
             return Err(DeviceError::Medium(block));
+        }
+        let end = block + data.len().div_ceil(BLOCK) as u64;
+        if let Some(&bad) = self.bad_blocks.borrow().range(block..end).next() {
+            return Err(DeviceError::Medium(bad));
         }
         let apply = self.apply && self.budget.get() == Some(0) && !self.lost.get();
         if !apply {
@@ -264,7 +271,12 @@ const SECOND: u64 = 1_000_000_000;
 
 impl Rig {
     fn new() -> Self {
-        let disk = Drive::new(1024);
+        Self::of(1024)
+    }
+
+    /// The same on a pool of `blocks`.
+    fn of(blocks: u64) -> Self {
+        let disk = Drive::new(blocks);
         let driver = Driver::on(disk);
         let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
         let fs = Fs::format(driver.clone(), options).unwrap();
@@ -1133,4 +1145,65 @@ fn a_drive_that_takes_no_data_leaves_the_pool_read_only() {
         assert_eq!(statuses[..2], [status::FAILED; 2], "durable {durable}");
         assert!(statuses[2..].iter().all(|&s| s == status::READ_ONLY), "durable {durable}: {statuses:?}");
     }
+}
+
+/// A nearly full pool on a drive with a few bad blocks. Making room writes
+/// checkpoints of its own inside a request, and one that lands says nothing of
+/// the commit that fails after it: the pool must not be opened for writing
+/// again for that, request after request.
+#[test]
+fn a_nearly_full_pool_with_bad_blocks_does_not_fail_for_ever() {
+    let (mut full, mut failed, mut read_only) = (0, 0, 0);
+    for seed in 1..=120u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let blocks = 420 + 92 * (seed % 2);
+        let mut rig = Rig::of(blocks);
+        let slot = rig.open();
+        let (count, from) = (3 + next(18), 60 + next(60));
+        let first = nacre_fs::format::DATA_FIRST;
+        let mut in_a_row = 0;
+        for n in 0..400u64 {
+            if n == from {
+                let bad = (0..count).map(|_| first + next(blocks - 2 * first)).collect();
+                *rig.driver.bad_blocks.borrow_mut() = bad;
+            }
+            let name = [b'x', b'A' + (n % 26) as u8, b'A' + (n / 26 % 26) as u8];
+            let (made, words, _) = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 3, kind::FILE], &name);
+            let answer = if made == status::OK {
+                let value = [n as u8; 5000];
+                let written = rig.call(slot, op::WRITE | DURABLE, [words[0], 0, 0, value.len() as u64], &value).0;
+                rig.call(slot, op::RELEASE, [words[0], 0, 0, 0], &[]);
+                in_a_row = 0;
+                written
+            } else {
+                made
+            };
+            match answer {
+                status::OK => in_a_row = 0,
+                status::FAILED => {
+                    in_a_row += 1;
+                    failed += 1;
+                }
+                // Refused after the pool wrote what it had, to make room: a
+                // checkpoint on its own, which does prove something.
+                status::NO_SPACE => {
+                    in_a_row = 0;
+                    full += 1;
+                }
+                status::READ_ONLY => {
+                    read_only += 1;
+                    break;
+                }
+                other => panic!("seed {seed}, request {n}: status {other}"),
+            }
+            assert!(in_a_row <= 2, "seed {seed}: {in_a_row} requests in a row failed by request {n}");
+        }
+    }
+    assert!(full > 0 && failed > 0 && read_only > 0, "full {full}, failed {failed}, read-only {read_only}");
 }

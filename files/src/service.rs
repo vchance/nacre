@@ -554,14 +554,16 @@ impl<D: BlockDevice + Clone> Service<D> {
 
     /// After anything that may have made a checkpoint or failed the pool;
     /// `before` is [`Fs::checkpointed`] as it was. The copied root an opening
-    /// may owe does not count: it proves nothing of the data area.
+    /// may owe does not count: it proves nothing of the data area. Nor does one
+    /// that made room within a request that then failed: on a nearly full pool
+    /// with bad blocks there would be one each time, and no end to it.
     /// Says whether the pool had failed and was opened again.
     fn settle(&mut self, before: u64, now: u64) -> bool {
         let Some(fs) = self.fs.as_ref() else { return false };
         let info = fs.info();
         if fs.checkpointed() != before {
             self.last_checkpoint = now;
-            self.unproven = false;
+            self.unproven &= info.failed;
         }
         if info.failed {
             // The driver is gone, not the pool: opening it again on the same
