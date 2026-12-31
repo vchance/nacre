@@ -282,17 +282,17 @@ jobs:
         run: |
           cargo-deny --manifest-path tls/Cargo.toml check advisories
           cargo-deny --manifest-path wasm/Cargo.toml check advisories
-      # docs/third-party.md, "std's own crates": builds `hello` with the pinned release and its library, and holds each
-      # crate it took from crates.io to the archive there.
-      - name: The outside crates of std's build
-        id: std
-        if: ${{ !cancelled() }}
+      # docs/third-party.md, "std's own crates". First the advisories and licences, which build nothing; then every
+      # program is built with the pinned release and its library, and each crate from crates.io held to the archive there.
+      - name: Advisories for the library std is built from, and its programs
+        id: std_deny
+        if: ${{ !cancelled() && steps.deny.outcome == 'success' }}
         run: |
           python3 -I scripts/rust-std.py self-test
-          python3 scripts/rust-std.py verify
-      - name: Advisories for the library std is built from, and its programs
-        if: ${{ !cancelled() && steps.deny.outcome == 'success' && steps.std.outcome == 'success' }}
-        run: python3 scripts/rust-std.py deny
+          python3 scripts/rust-std.py deny
+      - name: The outside crates of std's build
+        if: ${{ !cancelled() && steps.std_deny.outcome == 'success' }}
+        run: python3 scripts/rust-std.py verify
       - name: The roots were looked at in the last 90 days
         if: ${{ !cancelled() }}
         run: |
