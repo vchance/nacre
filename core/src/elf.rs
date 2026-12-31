@@ -97,7 +97,9 @@ pub fn segments<'a, A: Arch>(
         }
     }
     for i in 0..count {
-        let header = table + i * entry_size;
+        let header = i.checked_mul(entry_size).and_then(|at| table.checked_add(at)).ok_or("program header table too large")?;
+        // The fields below are at most 56 bytes in.
+        header.checked_add(64).ok_or("program header table too large")?;
         if u32_at(image, header)? != LOAD {
             continue;
         }
