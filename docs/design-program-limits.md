@@ -125,7 +125,7 @@ gave back. **Checked in the code:** `supervise_storage` (`reap_driver`, `reap_fi
 `files` restart from root's own pool, the network from `netroot`'s, xhci and the stick from `usbroot`'s.
 **Honest programs that hit it.**
 - *Lua, a check:* one domain, one thread. No limit seen.
-- *A pipeline of three:* needs 3 domains; the shell has 3 with itself. The **domain table** wall, as today (L5, L6).
+- *A pipeline of three:* needs 3 domains; the shell has 4 with USB, 9 without. The **domain table** wall, as today (L5, L6).
 - *A program with 50 threads:* default 4, then `NO_MEMORY`; `posix/` has no `pthread_create` yet (stage 6), so
   nothing maps it. No `run`-able program in `user/` uses more than 4 (`scale`, `donation`, `threads` are tests
   started by root). **50 cannot be had** next to an OS using about 49 of 64: only L4 gives it.

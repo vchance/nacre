@@ -122,6 +122,19 @@ fn start(
     start_then(boot, name, argument, capabilities, pages, &mut |_| {})
 }
 
+/// Destroys the budget in `budget`, and what it paid for, and lets go of the capability:
+/// the pages and counts it took are back with root.
+fn gone(budget: u64) {
+    let _ = destroy(budget);
+    let _ = delete(budget);
+}
+
+/// [`start`] for the file service on a partition, on a deeper stack, with its
+/// budget kept: the child and the budget.
+fn start_files_kept(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<(u64, u64)> {
+    start_on_kept(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+}
+
 /// [`start`] for the file service on a partition, on a deeper stack.
 fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
     start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
@@ -201,6 +214,10 @@ const SHARES: &[(&str, [u8; 3])] = &[
     ("usbroot", [5, 20, 1]),
     ("xhci", [1, 4, 1]),
     ("usbdisk", [1, 4, 0]),
+    ("usbkbd", [1, 4, 0]),
+    ("usbread", [1, 4, 0]),
+    // The storage manager of the first start.
+    ("store", [1, 4, 0]),
 ];
 
 /// The shell's share when `usbroot` runs: the shell runs two programs then
@@ -310,10 +327,18 @@ const _: () = {
     let usb = share_const("usbroot");
     let xhci = share_const("xhci");
     let disk = share_const("usbdisk");
-    // `usbkbd` and `usbread` have the default.
-    assert!(1 + xhci[0] + disk[0] + 2 <= usb[0]);
-    assert!(3 + xhci[1] + disk[1] + 8 <= usb[1]);
+    let (kbd, read) = (share_const("usbkbd"), share_const("usbread"));
+    assert!(1 + xhci[0] + disk[0] + kbd[0] + read[0] <= usb[0]);
+    assert!(3 + xhci[1] + disk[1] + kbd[1] + read[1] <= usb[1]);
     assert!(xhci[2] <= usb[2]);
+    // The first start of the file system, before the shell: the storage manager
+    // takes what the shell will, and is gone before it (`virtio_steps`).
+    let store = share_const("store");
+    let mut k = 0;
+    while k < 3 {
+        assert!(store[k] <= SHELL_ALONE[k] && store[k] <= SHELL_USB[k]);
+        k += 1;
+    }
     // The shell: itself, its programs, and with USB the TLS helper.
     assert!(SHELL_ALONE[0] >= 1 + 8 && SHELL_ALONE[1] >= 3 + 8 * 4);
     assert!(SHELL_USB[0] >= 1 + 2 + 1 && SHELL_USB[1] >= 3 + 3 * 4);
@@ -359,9 +384,24 @@ fn start_image_kept(
     // A kernel without the shell copies its parent's counts to a budget split
     // off: `NOT_PERMITTED`, and there is no share to set (section 3).
     if let Some(counts) = share_of(name) {
-        match user::set_limits(budget, counts) {
-            Ok(_) | Err(Error::NotPermitted) => {}
-            Err(error) => {
+        // A kernel that copies has a total as big as its parent's; one with the
+        // shell cut the budget to at most the default.
+        let copies = user::limits(budget).is_ok_and(|now| !(now.total[0] <= 1 && now.total[1] <= 4 && now.total[2] == 0));
+        if !copies {
+            let mut set = user::set_limits(budget, counts);
+            if set.is_err() && name == "shell" {
+                // A machine never stays without a shell for a limit: it starts with what is left.
+                if let (Ok(mine), Ok(root)) = (user::limits(budget), user::limits(BUDGET)) {
+                    let most: [u8; 3] = core::array::from_fn(|k| counts[k].min(mine.total[k].saturating_add(root.left[k])));
+                    println!("root: WRONG, the shell's share {counts:?} does not fit: it gets {most:?}");
+                    set = user::set_limits(budget, most);
+                }
+                if set.is_err() {
+                    println!("root: WRONG, the shell starts with the default share of the fixed tables");
+                    set = Ok(user::Limits { left: [0; 3], total: [0; 3] });
+                }
+            }
+            if let Err(error) = set {
                 // A share that cannot be set is a fault of the kernel's configuration
                 // (the tables, or the sum of the shares): the boot does not go on
                 // with it; a restart later is one start that failed.
@@ -369,7 +409,7 @@ fn start_image_kept(
                 if ROOT_PROPER.load(Relaxed) && !BOOTED.load(Relaxed) {
                     panic!("root: {name} has no share of the fixed tables");
                 }
-                let _ = delete(budget);
+                gone(budget);
                 return None;
             }
         }
@@ -393,7 +433,7 @@ fn start_image_kept(
             Some((spawned.child, budget))
         }
         Err(failure) => {
-            let _ = delete(budget);
+            gone(budget);
             println!("root: could not start {name}: {failure:?}");
             None
         }
@@ -1800,7 +1840,11 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     // returns, so that a failed run does not end with power cut at a drive
     // with a volatile cache full.
     let mut asked = None;
-    let result = virtio_steps(boot, &mut asked, terminal);
+    // The budgets of the storage manager, the first file service and the
+    // first disk driver: given back on every way out of the first start, so
+    // that the shell has its share left however it ended.
+    let mut kept = [None; 3];
+    let result = virtio_steps(boot, &mut asked, terminal, &mut kept);
     if let Some(endpoint) = asked
         && result.is_err()
     {
@@ -1813,10 +1857,25 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
         // Its driver, or the file service, may have begun to write.
         SHELL_SAYS.fetch_or(user::link::shell::DISK_IN_DOUBT, Relaxed);
     }
+    // After the drive's shutdown: the driver's budget goes last.
+    for (at, budget) in kept.into_iter().enumerate() {
+        // A first start that went well leaves the driver's budget to the tests that
+        // go on with it.
+        if let Some(budget) = budget
+            && (at < 2 || result.is_err())
+        {
+            gone(budget);
+        }
+    }
     result
 }
 
-fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static str> {
+fn virtio_steps(
+    boot: &Boot,
+    asked: &mut Option<u64>,
+    terminal: &Cell<Option<Terminal>>,
+    kept: &mut [Option<u64>; 3],
+) -> Result<(), &'static str> {
     use user::files::wiring;
     // The NVMe driver instead, where there is a function it may have
     // (docs/design-nvme.md). The EFI partition of such a disk is another
@@ -1834,6 +1893,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, supervise_storage::FIRST_INSTANCE[0], false, nacre_blk::driver::SERVE)
         .ok_or("the disk driver did not start")?;
     let driving = first.domain;
+    kept[2] = Some(first.budget);
     let mut driver = Some(first);
     if nvme {
         *asked = Some(driver_ep);
@@ -1853,7 +1913,9 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         give(client_ep, 1, RECEIVE, 0),
         give(range_cap, 3, SEND, 0),
     ];
-    let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
+    let (store, store_budget) = start_on_kept(boot, "store", u64::from(nvme), &manager, 2048, STACK_PAGES, &mut |_| {})
+        .ok_or("storage manager did not start")?;
+    kept[0] = Some(store_budget);
     // The child holds its own; this slot is for the next capability.
     delete(store_cap).map_err(|_| "could not release the storage manager's capability")?;
     delete(range_cap).map_err(|_| "could not release the storage manager's range capability")?;
@@ -1906,7 +1968,9 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         give(first_driver, 2, SEND | GRANT, 0),
         give(data_cap, 3, SEND, 0),
     ];
-    let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
+    let (files, files_budget) =
+        start_files_kept(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
+    kept[1] = Some(files_budget);
     delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
     if shell {
         forget_images(boot, &["store"])?;
@@ -1916,9 +1980,13 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         domain_end(files).map_err(|_| "the file service did not end")?;
         wait_ended(files, "the file service did not end")?;
         delete(files).map_err(|_| "virtio-blk could not delete")?;
+        gone(files_budget);
+        kept[1] = None;
         let range = take_range(data_cap);
         domain_end(store).map_err(|_| "storage manager did not end")?;
         wait_ended(store, "storage manager did not end")?;
+        gone(store_budget);
+        kept[0] = None;
         // Its session and the file service's first, as below. The supervisor
         // retries what fails here.
         for badge in nacre_blk::FIRST_START_BADGES {
@@ -1935,6 +2003,8 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         // Nothing here hands the driver back: this program ends when the shell
         // does, which is never, and what a commit made durable stays so.
         let first = driver.take().ok_or("no driver")?;
+        // The supervisor has the driver and its budget from here.
+        kept[2] = None;
         return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range?, terminal).0;
     }
     // The `storage-bench` kernel's marker: the client on the data partition
@@ -2043,6 +2113,8 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
             let (result, outcome) =
                 supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range, terminal);
             driver = outcome.driver;
+            // What came back may be another instance, on a budget of its own.
+            kept[2] = driver.as_ref().map(|d| d.budget);
             again = Some(outcome.range);
             // A given-up pair closed the driver's endpoint: nothing to send a shutdown through.
             if outcome.closed {
