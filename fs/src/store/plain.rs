@@ -314,7 +314,7 @@ fn many_due_at_once() {
         calls += 1;
     }
     assert!(!new.has_due(9));
-    assert!(calls >= 6, "{calls}");
+    assert!(calls >= 50_000 / crate::store::MATURE_RUNS, "{calls}");
 }
 
 /// What is refused is refused with the same error and changes nothing: freed

@@ -14,7 +14,7 @@ use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer
 use crate::tree::Node;
 
 /// The most waiting runs one checkpoint frees.
-pub(crate) const MATURE_RUNS: usize = 8192;
+pub(crate) const MATURE_RUNS: usize = 16 << 10;
 
 /// Free space and blocks waiting for reuse (format note, section 8), with a
 /// record of which entries changed since they were last written to the pool
@@ -32,6 +32,9 @@ pub(crate) struct Space {
     touched_free: Runs,
     touched_waiting: BTreeMap<u64, Runs>,
     touched_waiting_runs: usize,
+    /// Calls of [`Self::defer`] that added a run, since the tables were last
+    /// written.
+    deferred: usize,
 }
 
 impl Space {
@@ -139,6 +142,7 @@ impl Space {
         }
         self.waiting.entry(sequence).or_default().insert(first, length);
         self.touch_waiting(sequence, first);
+        self.deferred += usize::from(length == count);
         self.waiting_blocks += count;
         Ok(())
     }
@@ -160,6 +164,11 @@ impl Space {
     /// The blocks of the runs that have waited since `upto` or earlier.
     pub fn due(&self, upto: u64) -> u64 {
         self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).map(|(_, count)| count).sum()
+    }
+
+    /// The blocks of the due runs one call of [`Self::mature`] frees.
+    pub fn due_next(&self, upto: u64) -> u64 {
+        self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).take(MATURE_RUNS).map(|(_, count)| count).sum()
     }
 
     /// How many runs have waited since `upto` or earlier.
@@ -206,6 +215,7 @@ impl Space {
         let free = core::mem::take(&mut self.touched_free);
         let waiting = core::mem::take(&mut self.touched_waiting);
         self.touched_waiting_runs = 0;
+        self.deferred = 0;
         let free = free.iter().map(|(at, _)| (at, self.free.get(at))).collect();
         let waiting = waiting
             .iter()
@@ -213,6 +223,11 @@ impl Space {
             .map(|(sequence, at)| ((sequence, at), self.waiting.get(&sequence).and_then(|runs| runs.get(at))))
             .collect();
         (free, waiting)
+    }
+
+    /// The runs given up and not written yet, those matured aside.
+    pub fn deferred_runs(&self) -> usize {
+        self.deferred
     }
 
     /// The waiting runs that changed and are not written yet. Each is held

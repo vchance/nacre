@@ -422,18 +422,28 @@ impl<D: BlockDevice> Fs<D> {
             .iter()
             .filter_map(|ring| ring.get((seq.wrapping_sub(1) % SLOTS) as usize).copied().flatten())
             .any(|before| before.sequence.checked_add(1) == Some(seq) && before.epoch == root.epoch);
+        let (mut overdue, mut first_overdue) = (0u64, None);
         for &(sequence, start, count) in &waiting {
             if sequence > seq {
                 report.fault(format!("a run waits since {sequence}, after the root"));
             }
-            // On a larger pool there may be more due than a checkpoint
-            // frees.
-            let all_at_once = self.st.geo.data_blocks() <= MATURE_RUNS as u64;
-            if settled && all_at_once && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
-                report.fault(format!("a run freed at {sequence} is still waiting at {seq}"));
+            if settled && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
+                overdue += 1;
+                first_overdue.get_or_insert(sequence);
             }
             claim(&mut owner, &mut report, start, count, 2, "a waiting run");
             report.waiting_blocks += count;
+        }
+        if let Some(sequence) = first_overdue {
+            let words = format!("{overdue} runs, the first freed at {sequence}, are still waiting at {seq}");
+            // A checkpoint frees only so many. A pool too small to have more
+            // runs than that leaves none; on a larger one the tables alone
+            // cannot say whether these are what was left over.
+            if self.st.geo.data_blocks() <= MATURE_RUNS as u64 {
+                report.fault(words);
+            } else {
+                report.notes.push(words);
+            }
         }
         if report.free_blocks != root.free || report.waiting_blocks != root.waiting {
             report.fault(format!(
