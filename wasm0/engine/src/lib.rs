@@ -62,6 +62,8 @@ pub fn config() -> Result<Config> {
     config.signals_based_traps(false);
     config.memory_reservation(0);
     config.memory_guard_size(0);
+    // The compiler tool has virtual memory and would otherwise bake copy-on-write memory images into the file.
+    config.memory_init_cow(false);
     config.wasm_component_model_async(true);
     config.max_wasm_stack(256 << 10);
     config.async_stack_size(512 << 10);
