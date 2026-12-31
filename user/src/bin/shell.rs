@@ -23,8 +23,8 @@ use user::link::shell::{
     CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
-use nacre_linker::Library;
-use user::spawn::{Failure, Give, Program, spawn_prepared};
+use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
+use user::spawn::{Failure, Give, Program, spawn_linked, spawn_prepared};
 use user::start;
 use user::stream;
 use user::terminal::{Client, Input, LENT};
@@ -261,8 +261,10 @@ struct Start<'a> {
     said: Option<&'a str>,
     /// What `--read` hands it: (the path as typed, the object).
     files: &'a [(&'a str, u64)],
-    /// What `--lib` names, read and checked.
+    /// What `--lib` names, and the system's that are needed, read and checked.
     libraries: &'a [Joined<'a>],
+    /// The program itself, if it needs libraries.
+    needing: Option<&'a Library<'a>>,
     /// What `--read` and `--write` name of the pool.
     folders: Option<&'a Folders>,
     /// The folders `--read` names of the stick.
@@ -295,18 +297,42 @@ struct OnStick {
     paths: alloc::vec::Vec<alloc::string::String>,
 }
 
+/// What is said when the shell cannot pay for a start.
+const NO_ROOM: &str = "no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)";
+
+/// Whether the shell can still have `heap` pages for itself beside the `pages`
+/// of a program: both are taken and given back at once.
+fn room_for(heap: usize, pages: usize) -> bool {
+    // And what the heap's objects take beside their pages.
+    let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
+    let theirs = user::allocate(pages);
+    let _ = user::delete(ours);
+    theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
+}
+
+/// The libraries the system ships, those that need others first, each with
+/// the SHA-256 of its content where this build was told it
+/// (`scripts/posix-sysroot.py`): their files are on a volume, and what is there
+/// is taken only if it is what was shipped.
+const SHIPPED: [(&str, Option<&str>); 2] =
+    [("libm.so.1", option_env!("NACRE_LIBM_SHA256")), ("libc.so.1", option_env!("NACRE_LIBC_SHA256"))];
+
+/// Whether `bytes` have the SHA-256 that `hex` says.
+fn hashes_to(bytes: &[u8], hex: &str) -> bool {
+    let mut hash = nacre_sha256::Sha256::default();
+    hash.update(bytes);
+    let digest = hash.finish();
+    hex.len() == 2 * digest.len()
+        && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, byte)| {
+            core::str::from_utf8(pair).is_ok_and(|pair| u8::from_str_radix(pair, 16) == Ok(byte))
+        })
+}
+
 /// What a running program was handed: the paths, as it opens them, each with
 /// whether it may write there too, and the libraries mapped into it.
 struct Handed {
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     libraries: alloc::vec::Vec<alloc::string::String>,
-}
-
-/// A shared library to be joined to a program.
-struct Joined<'a> {
-    /// What `dlopen` finds it by: its soname, or the name of its file.
-    name: &'a [u8],
-    library: Library<'a>,
 }
 
 /// The bytes of addresses a program's image and its libraries take.
@@ -330,51 +356,24 @@ fn somewhere(n: usize, span: u64, taken: &[Taken]) -> Option<u64> {
     }
 }
 
-/// Why the libraries could not be mapped.
-enum Unjoined {
-    /// No address was found for one.
-    NoPlace,
-    Call(Error),
-}
-
-impl From<Error> for Unjoined {
-    fn from(error: Error) -> Self {
-        Unjoined::Call(error)
-    }
-}
-
-/// Maps `libraries` into `child`, out of `budget`, joined to `image`, which is
-/// loaded at `slide` from where it was linked: what the start block says of
-/// each, and the functions to run before `main`.
-#[allow(clippy::type_complexity)]
-fn join<'a>(
-    child: u64,
-    budget: u64,
+/// [`wire`] where the program and the libraries are to be: the libraries at
+/// random, on none of each other and not on the program.
+fn wire_at<'a>(
     image: &'a [u8],
     slide: u64,
+    needing: Option<&Library<'a>>,
     libraries: &[Joined<'a>],
-) -> Result<(alloc::vec::Vec<alloc::vec::Vec<(&'a [u8], u64)>>, alloc::vec::Vec<u64>), Unjoined> {
-    let machine = user::spawn::MACHINE;
-    // All of this was done once before the program was made, and said.
-    let lent = nacre_linker::exports(image, machine, slide).map_err(|_| Error::Invalid)?;
-    let parsed = loader::parse(image, machine, &loader::Limits::NACRE).map_err(|_| Error::Invalid)?;
+) -> Result<Wiring<'a>, Unjoined<'a>> {
+    let read = if needing.is_some() { loader::parse_needing } else { loader::parse };
+    let parsed = read(image, user::spawn::MACHINE, &loader::Limits::NACRE)
+        .map_err(|why| Unjoined::Refused(None, nacre_linker::Refusal::Image(why), alloc::vec::Vec::new()))?;
     let (low, high) = parsed.span();
     let mut taken = alloc::vec![(low + slide, high + slide)];
-    let (mut exports, mut starts) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-    for (n, joined) in libraries.iter().enumerate() {
-        let span = joined.library.span();
-        let base = somewhere(n, span, &taken).ok_or(Unjoined::NoPlace)?;
+    wire(image, user::spawn::MACHINE, slide, needing, libraries, |n, span| {
+        let base = somewhere(n, span, &taken)?;
         taken.push((base, base + span));
-        let linked = joined.library.link(base, &lent).map_err(|_| Error::Invalid)?;
-        for piece in &linked.pieces {
-            user::spawn::map_segment(
-                child, budget, piece.address, piece.pages, piece.offset, piece.data, &piece.writes, piece.access,
-            )?;
-        }
-        exports.push(linked.exports);
-        starts.extend(linked.starts);
-    }
-    Ok((exports, starts))
+        Some(base)
+    })
 }
 
 struct Jobs {
@@ -721,9 +720,12 @@ impl Jobs {
         };
         keep_name(start.index, name.as_bytes());
         let (arguments, index, place, files) = (start.arguments, start.index, start.place, start.files);
-        let (image, libraries) = (start.image, start.libraries);
+        let (image, libraries, needing) = (start.image, start.libraries, start.needing);
         let mut status = None;
-        let started = spawn_prepared(&program, budget, stack, &mut |child| {
+        // Of a program that needs libraries, made before anything is for it,
+        // since its own words say where they are.
+        let wired = core::cell::RefCell::new(None);
+        let mut ready = |child| {
             let badge = u64::from(number) << 8 | index as u64;
             if let Err(error) = fault_handler(child, faults, badge) {
                 println!("shell: WRONG, could not handle its faults: {error:?}");
@@ -757,14 +759,25 @@ impl Jobs {
                 let (exports, starts) = if libraries.is_empty() {
                     Default::default()
                 } else {
-                    match join(child, budget, image, user::spawn::child_slide(), libraries) {
-                        Ok(joined) => joined,
-                        Err(Unjoined::NoPlace) => {
-                            let _ = writeln!(console, "{ERROR}no free place for a library{PLAIN}");
-                            return Err(Error::Invalid);
-                        }
-                        Err(Unjoined::Call(error)) => return Err(error),
+                    let wiring = match wired.borrow_mut().take() {
+                        Some(wiring) => wiring,
+                        None => match wire_at(image, user::spawn::child_slide(), None, libraries) {
+                            Ok(wiring) => wiring,
+                            Err(Unjoined::NoPlace) => {
+                                let _ = writeln!(console, "{ERROR}no free place for a library{PLAIN}");
+                                return Err(Error::Invalid);
+                            }
+                            // All of this was done once, and said.
+                            Err(Unjoined::Refused(..)) => return Err(Error::Invalid),
+                        },
+                    };
+                    for piece in &wiring.pieces {
+                        user::spawn::map_segment(
+                            child, budget, piece.address, piece.pages, piece.offset, piece.data, &piece.writes,
+                            piece.access,
+                        )?;
                     }
+                    (wiring.exports, wiring.starts)
                 };
                 let mapped: alloc::vec::Vec<start::Library<'_>> = libraries
                     .iter()
@@ -781,7 +794,19 @@ impl Jobs {
                 let _ = writeln!(console, "{line}");
             }
             Ok(argument)
-        });
+        };
+        let started = match needing {
+            None => spawn_prepared(&program, budget, stack, &mut ready),
+            Some(needing) => {
+                let mut link = |slide| {
+                    let mut wiring = wire_at(image, slide, Some(needing), libraries).map_err(|_| Error::Invalid)?;
+                    let table = core::mem::take(&mut wiring.program);
+                    *wired.borrow_mut() = Some(wiring);
+                    Ok(table)
+                };
+                spawn_linked(&program, budget, stack, &mut link, &mut ready)
+            }
+        };
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
@@ -1053,28 +1078,105 @@ impl Jobs {
         launch: &Launch<'a>,
         libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
-        let interrupt = self.interrupt;
         let mut left = storage::PROGRAM_MOST;
         for (n, path) in launch.libs.iter().copied().flatten().enumerate() {
-            // Where the file is, as `--read` finds it.
-            let at = At::typed(path);
-            let place = match at.volume {
-                Some(name) => self.place(name, at.path)?,
-                None => self.unnamed()?,
-            };
-            let file = match place {
-                Place::Pool => {
-                    self.files_there()?;
-                    let pool = if at.volume.is_some() { at.path } else { path };
-                    self.attended(|_| storage::read_library(pool, FILES, interrupt, LIBRARIES[n], left))?
-                }
-                Place::Stick { called, session } => {
-                    let file = self.attended(|shell| stick::read_library(session, at.path, interrupt, LIBRARIES[n], left, shell));
-                    file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?
-                }
-            };
+            let file = self
+                .read_one(path, n, left, &storage::LIBRARY)?
+                .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))?;
             left -= file.bytes as u64;
             libraries.push((path, file));
+        }
+        Ok(())
+    }
+
+    /// Reads the library at `path`, of at most `most` bytes, as the `n`th.
+    /// What went wrong with the file is answered and not said: with it, what
+    /// its volume is said as, empty for the pool that has no name typed.
+    #[allow(clippy::type_complexity)]
+    fn read_one(
+        &mut self,
+        path: &str,
+        n: usize,
+        most: u64,
+        words: &'static storage::Words,
+    ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
+        let interrupt = self.interrupt;
+        // Where the file is, as `--read` finds it.
+        let at = At::typed(path);
+        let place = match at.volume {
+            Some(name) => self.place(name, at.path)?,
+            None => self.unnamed()?,
+        };
+        Ok(match place {
+            Place::Pool => {
+                self.files_there()?;
+                let pool = if at.volume.is_some() { at.path } else { path };
+                self.attended(|_| storage::read_library(pool, FILES, interrupt, LIBRARIES[n], most, words))
+                    .map_err(|failure| (alloc::string::String::new(), failure))
+            }
+            Place::Stick { called, session } => self
+                .attended(|shell| stick::read_library(session, at.path, interrupt, LIBRARIES[n], most, words, shell))
+                .map_err(|failure| (alloc::format!("{called}:"), failure)),
+        })
+    }
+
+    /// Reads, from `lib/` of the program's volume, each library of the
+    /// system's that the program, or a library it was given, needs and was not
+    /// given.
+    fn read_shipped<'a>(
+        &mut self,
+        launch: &Launch<'a>,
+        image: &[u8],
+        libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
+    ) -> Result<(), Refusal> {
+        let machine = user::spawn::MACHINE;
+        for (name, hash) in SHIPPED {
+            // What is wrong with a file is said when all are checked.
+            let needs = |found: Result<Library<'_>, _>| {
+                found.is_ok_and(|file| file.needs().contains(&name.as_bytes()))
+            };
+            let mut needed = needs(Library::program(image, machine));
+            let mut given = false;
+            for (n, &(path, ref file)) in libraries.iter().enumerate() {
+                // SAFETY: `read_library` left `bytes` bytes mapped there,
+                // which nothing writes while this looks at them.
+                let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
+                needed |= needs(Library::needing(bytes, machine).or_else(|_| Library::shipped(bytes, machine)));
+                given |= nacre_posix::path::last(path.as_bytes()) == name.as_bytes();
+            }
+            if !needed || given {
+                continue;
+            }
+            if hash.is_none() {
+                return Err(self.cannot(format_args!("{name} is needed, and this system ships none")));
+            }
+            let n = libraries.len();
+            if n == LIBRARIES.len() {
+                return Err(self.cannot(format_args!("too many libraries")));
+            }
+            let taken: u64 = libraries.iter().map(|(_, file)| file.bytes as u64).sum();
+            let path = match At::typed(launch.program).volume {
+                Some(volume) => alloc::format!("{volume}:/lib/{name}"),
+                None => alloc::format!("/lib/{name}"),
+            };
+            let file = match self.read_one(&path, n, storage::PROGRAM_MOST - taken, &storage::SHIPPED_LIBRARY)? {
+                Ok(file) => file,
+                Err((_, console::shell::Failure::Said(why))) if why == storage::NOT_THERE => {
+                    return Err(self.cannot(format_args!("{name} is needed: it belongs at {path}")));
+                }
+                Err((_, console::shell::Failure::Said(why))) => return Err(self.cannot(format_args!("{path}: {why}"))),
+                Err((prefix, failure)) => return Err(stick::said_on(self, &prefix, failure).into()),
+            };
+            // SAFETY: as above, of what was just read.
+            let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
+            let ours = hash.is_some_and(|hash| hashes_to(bytes, hash));
+            // Kept with the others, to be deleted whatever follows.
+            libraries.push((name, file));
+            if !ours {
+                return Err(self.cannot(format_args!(
+                    "{path} is not from the version of Nacre that is running: copy this version's {name} there"
+                )));
+            }
         }
         Ok(())
     }
@@ -1095,21 +1197,18 @@ impl Jobs {
 
     /// Checks each library that was read against the program in `image`, which
     /// is called `program`, and says what is wrong with one before anything is
-    /// made for the program.
+    /// made for the program. `needing` is the program if it needs libraries.
     fn check_libraries<'a>(
         &mut self,
         read: &[(&'a str, storage::ProgramFile)],
         image: &'a [u8],
+        needing: Option<&Library<'a>>,
         program: &str,
+        pages: usize,
     ) -> Result<alloc::vec::Vec<Joined<'a>>, Refusal> {
         let mut joined: alloc::vec::Vec<Joined<'a>> = alloc::vec::Vec::new();
-        if read.is_empty() {
+        if read.is_empty() && needing.is_none() {
             return Ok(joined);
-        }
-        let lent = nacre_linker::exports(image, user::spawn::MACHINE, 0)
-            .map_err(|why| self.not_joined(program.as_bytes(), why, program))?;
-        if lent.is_empty() {
-            return Err(self.cannot(format_args!("{program} takes no libraries: it was not linked to lend them its names")));
         }
         // What the start block holds of their names, and leaves room for.
         let mut listed = 0;
@@ -1120,21 +1219,69 @@ impl Jobs {
             let bytes: &'a [u8] =
                 unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
             let by_path = nacre_posix::path::last(At::typed(path).path.as_bytes());
-            let library = Library::parse(bytes, user::spawn::MACHINE).map_err(|why| self.not_joined(by_path, why, program))?;
-            // At no address in particular: what would refuse it at any.
-            let linked = library.link(1 << 40, &lent).map_err(|why| self.not_joined(by_path, why, program))?;
-            listed += linked.exports.iter().map(|(name, _)| name.len() + 17).sum::<usize>() + linked.starts.len() * 8;
-            if listed > nacre_start::MOST / 2 {
-                return Err(self.cannot(format_args!("the libraries have too many names, or start functions")));
-            }
+            let ours = SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| hashes_to(bytes, hash)));
+            let library = match ours {
+                true => Library::shipped(bytes, user::spawn::MACHINE),
+                false => Library::needing(bytes, user::spawn::MACHINE),
+            };
+            let library = library.map_err(|why| self.not_joined(by_path, why, program))?;
             // The name a soname says, which is the file's, and so anyone's.
             let name = library.name().unwrap_or(by_path);
+            // A name of the system's is its own libraries' alone.
+            if !ours && SHIPPED.iter().any(|(shipped, _)| [name, by_path].contains(&shipped.as_bytes())) {
+                return Err(self.cannot(format_args!("a library has the name of one the system ships, and is not it")));
+            }
             if joined.iter().any(|j| j.name == name) {
                 return Err(self.cannot(format_args!("two of the libraries have one name")));
             }
-            joined.push(Joined { name, library });
+            joined.push(Joined { name, library, shipped: ours });
+        }
+        // Before the names are collected: a shell that runs out of heap ends.
+        // With the program's own pages, which are split off before the second
+        // wiring.
+        let need = match nacre_linker::room(image, user::spawn::MACHINE, needing, &joined) {
+            Ok(bytes) => bytes,
+            Err(why) => return Err(self.not_wired(&why, &joined, program)),
+        };
+        if !room_for(need.div_ceil(4096), pages) {
+            return Err(Refusal::Said(NO_ROOM));
+        }
+        if needing.is_none() {
+            let lent = nacre_linker::exports(image, user::spawn::MACHINE, 0)
+                .map_err(|why| self.not_joined(program.as_bytes(), why, program))?;
+            if lent.is_empty() {
+                return Err(self.cannot(format_args!("{program} takes no libraries: it was not linked to lend them its names")));
+            }
+        }
+        // At no address in particular: what would refuse them at any.
+        let mut at = 0;
+        let wiring = wire(image, user::spawn::MACHINE, 0, needing, &joined, |_, span| {
+            at += 2 * nacre_linker::SPAN_MOST;
+            Some(at).filter(|_| span <= nacre_linker::SPAN_MOST)
+        });
+        match wiring {
+            Ok(wiring) => {
+                listed += wiring.exports.iter().flatten().map(|(name, _)| name.len() + 17).sum::<usize>();
+                listed += wiring.starts.len() * 8;
+            }
+            Err(why) => return Err(self.not_wired(&why, &joined, program)),
+        }
+        if listed > nacre_start::MOST / 2 {
+            return Err(self.cannot(format_args!("the libraries have too many names, or start functions")));
         }
         Ok(joined)
+    }
+
+    /// Prints why the program and its libraries are not joined.
+    fn not_wired(&mut self, why: &Unjoined<'_>, joined: &[Joined<'_>], program: &str) -> Refusal {
+        self.failed += 1;
+        let said = write!(self, "{ERROR}")
+            .and_then(|()| why.say(self, joined, program))
+            .and_then(|()| writeln!(self, "{PLAIN}"));
+        match said {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        }
     }
 
     /// Prints why the program is not started with what it was to have.
@@ -1163,7 +1310,24 @@ impl Jobs {
     ) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
-        match loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE) {
+        let name = At::typed(launch.program).path.rsplit('/').next().unwrap_or("?");
+        let mut needing = None;
+        let mut parsed = loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE);
+        // One that needs libraries is the loader's to check but for what they
+        // are joined by, which is the linker's.
+        if let Err(error) = parsed {
+            match Library::program(image, user::spawn::MACHINE) {
+                Ok(found) if !found.needs().is_empty() => {
+                    needing = Some(found);
+                    parsed = loader::parse_needing(image, user::spawn::MACHINE, &loader::Limits::NACRE);
+                }
+                Err(why) if error == loader::ElfError::Needs => {
+                    return Err(self.not_joined(name.as_bytes(), why, name));
+                }
+                _ => {}
+            }
+        }
+        match parsed {
             Err(error) => return Err(self.not_a_program(format_args!("{error:?}"))),
             // Its addresses are random, as other programs' are.
             Ok(parsed) if !parsed.position_independent() => {
@@ -1187,8 +1351,7 @@ impl Jobs {
                 }
             }
         }
-        let name = At::typed(launch.program).path.rsplit('/').next().unwrap_or("?");
-        let libraries = self.check_libraries(read, image, name)?;
+        let libraries = self.check_libraries(read, image, needing.as_ref(), name, pages)?;
         // Their pages come out of the program's budget too.
         let theirs: u64 = libraries.iter().map(|l| l.library.pages()).sum();
         if theirs >= pages as u64 {
@@ -1204,11 +1367,12 @@ impl Jobs {
             said,
             files,
             libraries: &libraries,
+            needing: needing.as_ref(),
             folders,
             on_stick,
         };
         self.take_on(&start).map_err(|error| match error {
-            RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
+            RunError::NoRoom => Refusal::Said(NO_ROOM),
             other => run_said(other),
         })
     }
@@ -1493,7 +1657,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], folders: None, on_stick: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], needing: None, folders: None, on_stick: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1554,6 +1718,12 @@ impl System for Jobs {
             };
             // Kept where it is deleted whatever follows.
             program = file;
+            if let Some(file) = &program {
+                // SAFETY: the program's file was just read there, `bytes`
+                // bytes of it, which nothing writes until it has started.
+                let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+                shell.read_shipped(&launch, image, &mut libraries)?;
+            }
             shell.unstopped()
         };
         // A program that is in the kernel, with no file to read, needs no
@@ -1575,7 +1745,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], folders: folders.as_ref(), on_stick: on_stick.as_ref() };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = &program else {

@@ -24,6 +24,9 @@ const PIECE: usize = 1024;
 /// was not made.
 const RESTARTED: &str = "the file system was restarted; try again";
 
+/// What is said of a file that is not there.
+pub(super) const NOT_THERE: &str = "no such file or folder";
+
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
 pub(super) fn said(error: Error) -> Failure {
@@ -33,7 +36,7 @@ pub(super) fn said(error: Error) -> Failure {
     Failure::Said(match error {
         Error::Status(status::NO_HISTORY) => "it is marked to keep no versions",
         Error::Status(status::DENIED) => "not allowed",
-        Error::Status(status::NOT_FOUND) => "no such file or folder",
+        Error::Status(status::NOT_FOUND) => NOT_THERE,
         Error::Status(status::EXISTS) => "there is one of that name",
         Error::Status(status::NOT_DIR) => "a part of the path is not a folder",
         Error::Status(status::IS_DIR) => "that is a folder",
@@ -855,9 +858,16 @@ pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<
 
 /// Reads the file at `path`, a shared library of at most `most` bytes, as
 /// [`read_program`] reads a program.
-pub fn read_library(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+pub fn read_library(
+    path: &str,
+    grant: u64,
+    interrupt: u64,
+    at: Spot,
+    most: u64,
+    words: &Words,
+) -> Result<ProgramFile, Failure> {
     let mut session = open(grant)?;
-    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &LIBRARY, most);
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, words, most);
     let _ = session.close();
     read
 }
@@ -873,6 +883,13 @@ pub(super) const PROGRAM: Words = Words {
     not_a_file: "that is not a file",
     empty: "not a program: the file is empty",
     large: "too large a program: 4 MiB at most",
+};
+
+/// Of one of the system's, which nobody typed.
+pub(super) const SHIPPED_LIBRARY: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "the file is empty",
+    large: "larger than the room for libraries: 4 MiB at most, all together",
 };
 
 pub(super) const LIBRARY: Words = Words {

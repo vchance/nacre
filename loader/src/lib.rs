@@ -26,7 +26,9 @@ mod elf;
 mod exec;
 mod plan;
 
-pub use elf::{Access, ElfError, Image, Limits, Relocations, Segment, Segments, headers, machine, parse, segment, PROGRAM_HEADER};
+pub use elf::{
+    Access, ElfError, Image, Limits, Relocations, Segment, Segments, headers, machine, parse, parse_needing, segment, PROGRAM_HEADER,
+};
 
 pub use exec::{Builder, Give, SpawnError, SpawnRequest, Spawned, Stage, execute};
 pub use plan::{Plan, PlanError, Stack, Step, StepKind, Steps};

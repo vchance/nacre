@@ -960,6 +960,7 @@ dependencies = [
  "nacre-report",
  "nacre-ring",
  "nacre-rt",
+ "nacre-sha256",
  "nacre-start",
  "nacre-stick",
  "nacre-store",

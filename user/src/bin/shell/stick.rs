@@ -113,8 +113,16 @@ pub fn read_program(session: Session, path: &str, interrupt: u64, at: Spot, out:
 
 /// As [`read_program`] reads a program: a shared library of at most `most`
 /// bytes.
-pub fn read_library(session: Session, path: &str, interrupt: u64, at: Spot, most: u64, out: &mut impl Write) -> Result<ProgramFile, Failure> {
-    read_whole(session, path, interrupt, at, &super::storage::LIBRARY, most, out)
+pub fn read_library(
+    session: Session,
+    path: &str,
+    interrupt: u64,
+    at: Spot,
+    most: u64,
+    words: &super::storage::Words,
+    out: &mut impl Write,
+) -> Result<ProgramFile, Failure> {
+    read_whole(session, path, interrupt, at, words, most, out)
 }
 
 fn read_whole(
