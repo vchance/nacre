@@ -418,7 +418,7 @@ cd wasm-tools && cargo build --locked --release -p nacre-wasm-compile
 | Input | A WebAssembly **component** (WASI 0.3, built for `wasm32-wasip3`; `wasm-guests/` has examples). A core module and WASI 0.1 or 0.2 are not taken |
 | Version | Wasmtime **48.0.12**, pinned in `wasm-tools/Cargo.lock`; the compiler is Rust 1.101.0 (`wasm-tools/rust-toolchain.toml`). The runner is the same version, and a compiled file names the **major** only (`48`): the runner and the shell refuse another in words |
 | Configuration | Taken from `nacre_wasm_engine::config`, the runner's own, so that the file and the runner cannot disagree: target `pulley64`, no native code |
-| Output | One `.cwasm`, a component of at most 4 MiB for the runner (the file may be larger on disk only up to that: a larger one is refused in words). Copy it to the pool, anywhere a program may be; the name decides nothing |
+| Output | One `.cwasm` of at most 4 MiB (the runner maps no more; a larger one is refused in words). Copy it to the pool, anywhere a program may be; the name decides nothing |
 | Run | `run --mem 8M /bin/out.cwasm ARGS`: 8M is the least that has run anything (part 3); a larger component needs more |
 | Trust | The file runs as native code does, with the rights of the run. Run only what the tool made from a `.wasm` you trust; a forged `.cwasm` is part 3's worst case |
 | Building here | The matrix builds the same tool with `scripts/wasm-build.sh` on GitHub's runners; nothing is built on a person's Mac by the repository's scripts |
