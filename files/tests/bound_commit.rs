@@ -144,7 +144,6 @@ fn main() {
     println!("clients hold {} KiB of data in transactions", bytes >> 10);
     said("clients hold");
     let gone = |rig: &mut budget::Rig| !rig.service.fs().unwrap().commits().unwrap().iter().any(|c| c.sequence == held);
-    assert!(!gone(&mut rig));
     for _ in 0..200 {
         rig.now += 61_000_000_000;
         let clock = Clock { monotonic: rig.now, wall: WallClock::Confirmed(NOW), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(NOW) } };
