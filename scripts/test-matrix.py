@@ -8516,7 +8516,7 @@ def run_console_lines(machine, name, log, timeout):
             whole = sum(1 for said in lines if said.endswith(line))
             if whole < sent:
                 problems.append(f"'{line}' is a whole line {whole} times of {sent}")
-        ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+$",
+        ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+?(?:, \d+ direct switches)?$",
                               text, re.MULTILINE))
         said = sum(1 for line in lines if line == "spinner: finished")
         if ends != spinners + 1:
