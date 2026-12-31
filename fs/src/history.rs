@@ -430,7 +430,7 @@ impl<D: BlockDevice> Fs<D> {
         let mine = self.commit_record(sequence)?.tree;
         let next = self.commit_record(after)?.tree;
         // The records of this commit that the next one lacks or has changed.
-        let mut changed: Vec<Vec<u8>> = Vec::new();
+        let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
         tree::diff(&mut self.st, TREE_VOLUME, mine, next, &mut |k, old, _| {
             if let (Some(old), Ok((object, item::RECORD, _))) = (old, object_key_parts(k)) {
                 changed.push((object, old.to_vec()));
