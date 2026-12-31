@@ -1636,6 +1636,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let name = String::from(text(&buffer[..first])?);
                 let new_name = String::from(text(&buffer[first..input])?);
                 let (from, to) = (session.handle(a)?, session.handle(c)?);
+                let derived = session.grant & DERIVED_BADGE != 0;
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &from)?;
                     alive(fs, Some(&mut *txn), &to)?;
@@ -1643,7 +1644,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     // remove would go to another name, and one of its own take
                     // its place (the POSIX layer does so for a file that is
                     // removed or replaced while open).
-                    if session.grant & DERIVED_BADGE != 0
+                    if derived
                         && let Ok(moved) = fs.lookup(Some(&mut *txn), &from, &name)
                         && fs.stat(Some(&mut *txn), &moved)?.flags.has(FileFlags::NEVER_PURGE)
                     {
