@@ -72,9 +72,10 @@ No change of the disk format or of the kernel ABI.
    and not one. Measured before and after: the longest checkpoint and the total
    for an ordinary load.
 
-Two writes of one block between two flushes: the queue is emptied after each
-early writing, so the second is given to the device after the first has
-completed, and the block is one no root names until the flush after it.
+**The device is flushed after each early writing**, so no block is written
+twice between two flushes (the format's rule, and what `FaultDevice` counts).
+That is a flush for each 4 MiB of changed nodes, and none in a checkpoint that
+stays under the bound.
 
 ## The other trees
 

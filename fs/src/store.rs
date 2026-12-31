@@ -350,6 +350,12 @@ pub(crate) struct Store<D> {
     behind_bytes: usize,
     /// False only under the fuzzer, to reach the code behind the hashes.
     pub verify: bool,
+    /// Nodes of the pool's tree changed and held, while a checkpoint counts
+    /// them ([`Store::writing`]).
+    pub held: usize,
+    /// The number of the checkpoint whose pool tree is being written early: a
+    /// node born in it keeps its place when it is changed again.
+    pub writing: Option<u64>,
     /// Key limit used by the next [`Store::load`]. A caller sets it to the
     /// tree it is about to read. The default is [`KEY_MAX`].
     pub key_max: usize,
@@ -512,6 +518,8 @@ impl<D: BlockDevice> Store<D> {
             behind: Vec::new(),
             behind_bytes: 0,
             verify: true,
+            held: 0,
+            writing: None,
             key_max: KEY_MAX,
         }
     }
