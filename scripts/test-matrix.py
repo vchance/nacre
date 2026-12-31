@@ -6831,6 +6831,54 @@ def std_hello_built():
         return f.read()
 
 
+@functools.cache
+def translate_elf():
+    """rust-std/translate, built with `std` for Nacre (scripts/rust-std.py)."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "translate")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()[-1]
+        with open(made, "rb") as f:
+            return f.read()
+
+
+# The components `x86-full-translate` compiles: the name on the stick, the file scripts/wasm-build.sh leaves, and what the
+# compiler tool on Linux made of it, in W1_DIR.
+TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"))
+
+
+def translate_inputs():
+    """{name on the stick: (the component, what Linux made of it)}."""
+    folder = os.environ.get("W1_DIR")
+    if not folder:
+        raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+    guests = os.path.join(ROOT, "wasm-guests", "target", "wasm32-wasip3", "release")
+    found = {}
+    for name, source, compiled in TRANSLATED:
+        with open(os.path.join(guests, source), "rb") as f, open(os.path.join(folder, compiled), "rb") as g:
+            found[name] = (f.read(), g.read())
+    return found
+
+
+def translate_case(elf):
+    """`translate` of a file of a stick: its bytes are those the compiler tool on Linux makes, told by their length and
+    SHA-256, since there is no object for the result yet. Without an input it says so."""
+    steps = []
+    for number, (name, (wasm, compiled)) in enumerate(translate_inputs().items(), 1):
+        path = f"/vol/VOLUME-0000/{name}"
+        steps.append((f"run --mem 48M --read VOLUME-0000:{name} /bin/translate {path}\r",
+                      [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes, sha256 {hashlib.sha256(compiled).hexdigest()}",
+                       posix_said(number, "translate", 0), "> "]))
+    steps.append(("run /bin/translate\r", ["translate: no input called input was handed over",
+                                           posix_said(len(steps) + 1, "translate", 2), "> "]))
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return {"bin/translate": elf}, script
+
+
 def lua_elf():
     """Lua built from posix/: C by the pinned clang (scripts/posix-toolchain.py),
     linked with the floating-point check done on what was made."""
@@ -7922,7 +7970,7 @@ def limits_case(elf, large):
 
 
 POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "translate": translate_case}
 
 
 def posix_machine(what, note):
@@ -8016,6 +8064,13 @@ def std_machine():
                 note="a program built with Rust's `std` for Nacre: arguments, heap, output, exit code, panic")
 
 
+def translate_machine():
+    """`translate` (rust-std/translate) on a machine where the shell has 64 MiB, its inputs on a stick."""
+    base = usb_keyboard_machine("x86-full-translate", "full",
+                                "Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
+    return dict(with_memory(base, "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True, timeout=900)
+
+
 def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would.
@@ -8023,6 +8078,8 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
+    elif what == "translate":
+        elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
@@ -8037,6 +8094,8 @@ def run_posix(machine, name, log, timeout):
         if callable(script):
             script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
+        if what == "translate":
+            on_stick = {name: wasm for name, (wasm, _) in translate_inputs().items()}
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
@@ -8055,7 +8114,7 @@ def run_posix(machine, name, log, timeout):
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
         ] + stick_script
-    elif what in ("plugin", "policy"):
+    elif what in ("plugin", "policy", "translate"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -8081,7 +8140,9 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
-    if what.startswith("limits"):
+    if what == "translate":
+        print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
+    if what.startswith("limits") or what == "translate":
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
@@ -17525,6 +17586,7 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
+        translate_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),
