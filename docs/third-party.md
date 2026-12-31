@@ -15,6 +15,10 @@ taken in for the POSIX layer and the programs that run on it
 fixed versions and hashes, and **never in a kernel image**. None is in yet; how
 that tree is held is written here when it comes.
 
+The owner's decision of 2026-12-31 adds a third: **Wasmtime**, for the WebAssembly runner
+(`docs/design-wasm-programs.md`), in a workspace of its own, `wasm/`, in the same `third_party/crates/`, **in programs only,
+never in the kernel**, and kept up to date by us (section "Wasmtime" below).
+
 ## What is where
 
 | Path | What |
@@ -241,3 +245,26 @@ checks above instead, and is not counted in ours.
 - There is no `cargo fmt` check in CI; nothing formats `third_party/`.
 - `scripts/check-addresses.py` reads `user/src` only.
 - `.gitattributes` is untouched; the files are stored exactly as the archive has them.
+
+## Wasmtime
+
+The `wasm/` workspace (`docs/design-wasm-programs.md`) is held as `tls/` is: its own lock file, every outside dependency pinned with
+`=` in `wasm/Cargo.toml` alone, no build script or dev-dependency in a member, builds from `third_party/crates/` with no network
+(`wasm/.cargo/config.toml`), the same compiler as `tls/` (`wasm/rust-toolchain.toml`; `verify` fails if the two differ). The crates of both
+workspaces are in one tree: a crate both need is there once, in full if either builds it. `scripts/third-party.py` reads both lock files.
+
+- **What it is.** Wasmtime 48 (the long-term-support line, security fixes to 2028) with `default-features = false` and the features
+  `runtime, component-model, component-model-async, pulley, anyhow`: no `std`, no virtual memory, no signals, no compiler. The
+  compiler (Cranelift) is not in this tree; it runs on a Linux machine in `wasm-tools/` (a host tool with crates.io, not in any image).
+- **How many.** 53 outside crates are linked into the runner on x86-64, 52 on AArch64 (W0, `docs/wasi-w0-results.md` section 1);
+  the tree holds more, because it holds what only the build uses (proc-macros and what they use), and every crate that a lock file
+  names but no build compiles is a stub, as for `tls`.
+- **`cc` is in the tree and runs nowhere.** Wasmtime's runtime names it as a build dependency (for the assembly of fibers on
+  Windows). `deny.toml` bans `cc` for every crate but `wasmtime` and `wasmtime-internal-fiber`, and CI builds `wasm/` with `CC` and
+  `CXX` set to `/bin/false`, which would fail the build if any build script compiled C.
+- **Licence.** Its own crates are `Apache-2.0 WITH LLVM-exception`, which `deny.toml` allows; it only adds permissions.
+- **Updates.** Patch releases of the 48 line (security) are taken by editing the `=` pins, running `vendor` and `notices` on a
+  runner, and reading the diff; a move to the next long-term line is a stage of its own, decided by the owner. Advisories for
+  `wasm/` are checked every day with those of `tls/` (`daily.yml`) and on every change to the tree.
+- **No patch.** No crate is edited (the plan of W0 stopped the trial at a patch, and none was needed). If one is, it is a
+  change to this file and the owner's yes first.

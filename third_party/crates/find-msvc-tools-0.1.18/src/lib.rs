@@ -1,1 +1,33 @@
-compile_error!("A stub, not the crate: scripts/third-party.py wrote it so that cargo can resolve the lock file offline, and no build of tls/ needs the crate (docs/third-party.md). A build that reaches this needs the crate vendored in full.");
+//! These modules are all glue to support reading the MSVC version from
+//! the registry and from COM interfaces.
+
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+
+// This is used in the crate's public API, so don't use #[cfg(windows)]
+mod find_tools;
+pub use find_tools::*;
+
+mod tool;
+pub use tool::*;
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_link;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_sys;
+#[cfg(windows)]
+#[allow(clippy::style)]
+pub(crate) mod windows_sys_bindings;
+
+#[cfg(windows)]
+mod registry;
+#[cfg(windows)]
+#[macro_use]
+mod winapi;
+#[cfg(windows)]
+mod com;
+#[cfg(windows)]
+mod setup_config;
+#[cfg(windows)]
+mod vs_instances;
