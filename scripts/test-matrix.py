@@ -2727,8 +2727,7 @@ def run_tls(machine, name, log, timeout):
         return f"https://10.0.2.2:{servers[-1].port}"
 
     def files_ready():
-        with open(log, "rb") as f:
-            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
 
     start = [(["nacre shell; type help", "> "], ("wait", files_ready))]
     wait_address = [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
@@ -6967,8 +6966,7 @@ def console_bench(process, log, timeout):
     """Times the long outputs and takes the console's counts before and after
     each; returns (the lines to report, the problem or None)."""
     def text():
-        with open(log, "rb") as f:
-            return f.read().decode("utf-8", "replace").replace("\r", "")
+        return log_text(log).replace("\0", "")
 
     def run(typed, end):
         """Types `typed` and waits for `end` and a prompt; the seconds it took
@@ -13188,8 +13186,7 @@ def run_shell_net(machine, name, log, timeout):
     def files_ready():
         """The shell's prompt does not wait for its file service, whose last
         line at the start would land in the middle of the help text."""
-        with open(log, "rb") as f:
-            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
 
     script = [
         (["nacre shell; type help", "> "], ("wait", files_ready)),
@@ -14280,8 +14277,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
     for expected, typed in script or SCRIPT:
         for want in expected:
             while True:
-                with open(log, "rb") as f:
-                    text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+                text = log_text(log)
                 if len(text) != said:
                     said, since = len(text), time.monotonic()
                 end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
@@ -14852,9 +14848,9 @@ def wait_for_end(process, log, timeout):
 # there, `[name] ` (docs/design-write-capability.md): `untag` takes it off so that the
 # patterns of every machine, which say `^net: ...`, read the same lines in both. Only a
 # line whose text has the shape of a program's (`word: `) loses its tag, and not one
-# whose word is one the kernel's own lines begin with: a program cannot make a line
+# whose word is one the kernel's or the root task's own lines begin with: a program cannot make a line
 # of the kernel's by tagging it.
-KERNEL_WORDS = frozenset(("kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
+KERNEL_WORDS = frozenset(("root", "kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
 TAGGED_LINE = re.compile(r"^\[[A-Za-z0-9_.-]{1,11}\] (?=([a-z0-9]+): )", re.MULTILINE)
 
 
@@ -14867,6 +14863,8 @@ def check_untag():
     assert untag("root: up\n[files] files: ready\n") == "root: up\nfiles: ready\n"
     # Not a program's line: the kernel's, or a spoof of it, keeps its tag and so does not match.
     assert untag("[net] kernel: fault\n") == "[net] kernel: fault\n"
+    # The root task prints with no tag: a line that says it is the root's, with one, is not.
+    assert untag("[nvme] root: up\n") == "[nvme] root: up\n"
     assert untag("[net] timer 1\n") == "[net] timer 1\n"
     assert not re.search(r"^kernel: ", untag("[net] kernel: fault\n"), re.MULTILINE)
     # A tag in the middle of a line, or too long, is left alone.
