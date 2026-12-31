@@ -437,7 +437,7 @@ The model of section 4, with these choices:
   the cached-reserved rule, is applied to the addresses firmware's tables give
   for a remapping unit, an I/O APIC and the configuration window: one that
   fails is not used, and what depends on it is refused as on a machine
-  without it. Left open: a function that already holds a BAR when an
+  without it. Left open: the screen's function is chosen at boot from the BAR values devices report, so a device that puts a BAR closer below the frame buffer than the real graphics function is taken for it and keeps decoding when refused (and the real one could be switched off if refused): a nuisance, as it gets no registers and no DMA. Left open: a function that already holds a BAR when an
   unmeasured function's larger BAR is found to contain it keeps what it was
   given (the kernel cannot size a function without writing its BARs): it
   keeps its mapping, and its DMA if it is attached; `barred` stops new maps

@@ -119,6 +119,13 @@ pub fn judge(
     Ok(())
 }
 
+/// The most a BAR at `base` whose size is not known can be: a page, or less
+/// if `base` is not aligned to one, since a BAR is aligned to its size, so its
+/// size is no more than the lowest set bit of its base.
+pub fn at_most(base: u64) -> u64 {
+    4096.min(base & base.wrapping_neg())
+}
+
 /// What a claim does to the function's command register once its BARs are
 /// judged: bits to set and to clear (memory decoding is bit 1, bus mastering
 /// bit 2). With no BAR refused the function decodes, and a trusted one masters

@@ -120,3 +120,16 @@ fn what_a_claim_does_to_the_command_register() {
     assert_eq!(command_after(true, true, false), (0, 0));
     assert_eq!(command_after(true, true, true), (0, 0));
 }
+
+#[test]
+fn a_bar_of_no_known_size_is_at_most_what_its_base_allows() {
+    use pci::at_most;
+    assert_eq!(at_most(0xc000_0000), 4096);
+    assert_eq!(at_most(0xc000_0f80), 128);
+    assert_eq!(at_most(0xc000_1000), 4096);
+    // A 128-byte BAR at 0xc0000f80 beside a page BAR at 0xc0001000 do not meet.
+    let first = (0xc000_0f80, at_most(0xc000_0f80));
+    assert_eq!(judge((0xc000_1000, 0x1000), RAM, MACHINE, [first]), Ok(()));
+    // Taken as a page, the same neighbour was refused.
+    assert_eq!(judge((0xc000_1000, 0x1000), RAM, MACHINE, [(0xc000_0f80, 4096)]), Err(Refusal::Neighbour));
+}

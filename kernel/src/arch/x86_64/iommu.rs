@@ -1720,7 +1720,7 @@ fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u6
             if let Some(set) = unmeasured[n]
                 .filter(|set| !matches!(set.kind, pci::BarKind::Io) && set.address != 0)
             {
-                *whole = (set.address, 4096);
+                *whole = (set.address, pci::at_most(set.address));
                 unknown |= 1 << n;
             }
             continue;
@@ -1731,7 +1731,7 @@ fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u6
             // A size not known is taken as a page at least.
             // Its true size: `pci::judge` rounds to pages, and a BAR of 128
             // bytes does not reach into the next page.
-            *whole = (bar.address, if size == 0 { 4096 } else { size });
+            *whole = (bar.address, if size == 0 { pci::at_most(bar.address) } else { size });
             if size == 0 {
                 unknown |= 1 << n;
             }
@@ -1755,7 +1755,7 @@ fn programmed(space: &Space, function: &pci::Function) -> [pci::Span; 6] {
     }
     for (span, bar) in spans.iter_mut().zip(pci::read_bars(space, function)) {
         if let Some(bar) = bar.filter(|bar| !matches!(bar.kind, pci::BarKind::Io) && bar.address != 0) {
-            *span = (bar.address, bar.size.unwrap_or(4096));
+            *span = (bar.address, bar.size.unwrap_or_else(|| pci::at_most(bar.address)));
         }
     }
     spans
@@ -2151,7 +2151,8 @@ impl DmaHost for Hw {
         // a BAR refused decodes nothing and masters nothing.
         // A function with a BAR refused is switched off (`pci::command_after`),
         // whatever firmware left on, the screen's function apart.
-        let (set, clear) = pci::command_after(refused.is_some(), unknown != 0, trusted);
+        let screen = state.screen == Some(at);
+        let (set, clear) = pci::command_after(refused.is_some(), screen, trusted);
         state.set_command(at, set, clear);
         if let Some(found) = state.functions[index].as_mut() {
             found.claimed = true;
@@ -2163,9 +2164,10 @@ impl DmaHost for Hw {
         drop(state);
         if let Some((n, why, (base, bytes))) = refused {
             log(format_args!(
-                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}; the function is switched off and not attached this boot",
+                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}; the function is {} and not attached this boot",
                 Bdf(address),
-                why.why()
+                why.why(),
+                if screen { "left decoding, as it holds the screen" } else { "switched off" }
             ));
         }
     }
