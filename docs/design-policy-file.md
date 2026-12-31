@@ -1,7 +1,7 @@
 # A permission file for programs, shared with watoots
 
-Status: **design, for review; nothing is built** (2026-12-31). The owner asked for the design on 2026-12-31. Read for
-it: Nacre with ABI 6.0 (601c6db6) and watoots 0.7.1 (855a432), whose files were only read. No code was compiled or
+Status: **stage 1 approved by the owner on 2026-12-31, with a reader of our own and a question before each start
+(section 10, 1 and 2); stages 2 and 3 are not decided.** Read for it: Nacre with ABI 6.0 (601c6db6) and watoots 0.7.1 (855a432), whose files were only read. No code was compiled or
 run. Line counts are estimates. `docs/design-wasi.md` section 7 plans the same file for WebAssembly components; where
 the two differ, section 9 says so.
 
