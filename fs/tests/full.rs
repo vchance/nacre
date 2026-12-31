@@ -359,7 +359,8 @@ fn empties(sizes: &[u64]) {
 
 #[test]
 fn every_removal_succeeds_on_a_full_pool() {
-    empties(&[256, 280, 300, 384, 512]);
+    let sizes: &[u64] = &[256, 280, 300, 384, 512];
+    empties(if common::short() { &sizes[..3] } else { sizes });
 }
 
 /// Minutes long, in release: `cargo test --release -p nacre-fs --test full --
@@ -436,7 +437,8 @@ fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle,
 /// the version that is past: where there is no room for that, it is refused.
 #[test]
 fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
-    for (blocks, chunks) in [(4096, 2000), (4096, 3000), (2048, 1500)] {
+    let pools: &[(u64, u64)] = &[(2048, 1500), (4096, 2000), (4096, 3000)];
+    for &(blocks, chunks) in if common::short() { &pools[..1] } else { pools } {
         let (mut fs, file, names) = long_file_in_a_full_pool(blocks, chunks);
         let size = fs.stat(None, &file).unwrap().size;
         for new in [size - BLOCK as u64, size + BLOCK as u64] {

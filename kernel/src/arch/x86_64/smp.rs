@@ -253,6 +253,9 @@ fn start_unlisted(page: usize) -> usize {
 }
 
 extern "sysv64" fn ap_entry(core: u32) -> ! {
+    // This core is on the kernel's tables, which name entry 1 for the screen:
+    // before anything it draws.
+    super::paging::set_pat();
     exception::init(core as usize);
     #[cfg(feature = "ap-stack-test")]
     if core == 1 {

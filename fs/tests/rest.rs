@@ -46,7 +46,8 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
     let mut failed = Vec::new();
     // The cases lie where between 60 and 100 small files fill the rest.
     for files in 0..=100 {
-        for more in [20, 120].into_iter().filter(|_| files >= 60) {
+        let sizes: &[usize] = if common::short() { &[120] } else { &[20, 120] };
+        for &more in sizes.iter().filter(|_| files >= 60) {
             let mut fs = again(&fs);
             let head = fs.head();
             if fs.pin("all", head).and_then(|()| fs.checkpoint()).is_err() {
