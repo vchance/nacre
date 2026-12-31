@@ -2141,7 +2141,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Writes the pool tree's changed nodes where there are more than may be
     /// held, and flushes: they are written again, in the same places, if they
     /// change again, and no block is written twice between flushes.
-    fn spill(&mut self, k: u64) -> Result<(), Error> {
+    fn write_early(&mut self, k: u64) -> Result<(), Error> {
         // A node written early keeps its place and must never be released,
         // which would make the place free at once: only a frozen tree does
         // not merge, remove or give up its root.
@@ -2233,7 +2233,7 @@ impl<D: BlockDevice> Fs<D> {
                     Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
                     None => self.pool.delete(&mut self.st, &at)?,
                 };
-                self.spill(k)?;
+                self.write_early(k)?;
             }
             for ((sequence, start), now) in waiting {
                 let at = key(table::WAITING, &[sequence, start], &[]);
@@ -2241,7 +2241,7 @@ impl<D: BlockDevice> Fs<D> {
                     Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
                     None => self.pool.delete(&mut self.st, &at)?,
                 };
-                self.spill(k)?;
+                self.write_early(k)?;
             }
             rounds += 1;
             if rounds > 100_000 {
