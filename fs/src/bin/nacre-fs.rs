@@ -6,7 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nacre_fs::device::FileDevice;
+use nacre_fs::device::{BLOCK, BlockDevice, FileDevice};
+use nacre_fs::format::Label;
 use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, Handle, Kind, OpenOptions, Retention, Stamp};
 
 const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
@@ -20,7 +21,8 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
   put <image> <path> <file>    a new file in the pool holding the host file's
                                bytes; folders of the path are made. The pool
                                must pass `check`, and the image must not be in
-                               use
+                               use. It does not look for a second label, as
+                               the others do
   export <image> <directory> [@commit]   copy the tree out to a directory
   tar <image> <file.tar> [@commit]       copy the tree out to a tar archive
   rollback <image> [--allow-rollback]    when the newest root does not read:
@@ -36,7 +38,28 @@ fn fail<T>(what: impl std::fmt::Display) -> Result<T, String> {
 
 fn open(image: &str) -> Result<Fs<FileDevice>, String> {
     let device = FileDevice::open(Path::new(image), true).map_err(|e| format!("{image}: {e}"))?;
-    Fs::open(device, OpenOptions { read_only: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))
+    open_searching(image, device, OpenOptions { read_only: true, ..OpenOptions::default() })
+}
+
+/// Opens with the search for a second label, saying when there is one: it can
+/// read the whole drive.
+fn open_searching(image: &str, mut device: FileDevice, options: OpenOptions) -> Result<Fs<FileDevice>, String> {
+    let blocks = device.info().blocks;
+    let mut block = vec![0; BLOCK];
+    // As the library decides: neither place holds a label.
+    let search = blocks > 0
+        && [0, blocks - 1].iter().all(|&at| {
+            device.read(at, &mut block).map_or(true, |()| matches!(Label::decode(&block), Err(Error::NotFormatted)))
+        });
+    if search {
+        eprintln!("{image}: no label at its start or end; looking for the second copy of a smaller pool's, which can take long");
+    }
+    let fs = Fs::open(device, OpenOptions { search_for_label: true, ..options }).map_err(|e| format!("{image}: {e}"))?;
+    if search {
+        let found = fs.info().blocks;
+        eprintln!("{image}: label found in block {}: a pool of {found} blocks on a device of {blocks}", found - 1);
+    }
+    Ok(fs)
 }
 
 /// Says so when the pool is open at an older root than its newest.
@@ -342,7 +365,7 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 return Ok(false);
             }
             let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
-            let fs = Fs::open(device, OpenOptions { allow_rollback: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))?;
+            let fs = open_searching(image, device, OpenOptions { allow_rollback: true, ..OpenOptions::default() })?;
             let now = fs.info();
             if now.read_only {
                 return fail(format!("{image}: the pool opens read-only; nothing was changed"));

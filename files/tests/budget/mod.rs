@@ -44,6 +44,10 @@ pub fn on_a_larger_machine(step: &str) {
 /// What of it is not heap: the image, the stack, the sessions' buffers and the
 /// disk's, and the page tables. In a boot it was 600 pages at the opening of a
 /// pool on a partition: 8192 less the 4520 left and the 3072 of the reserve.
+/// Not counted: the mappings of versions a session may hold
+/// (`Shared::snapshot`), up to 16 pages a session, 128 in all. 40 of them fit
+/// between the 600 measured and these; the other 88 (352 KiB) come out of the
+/// 2 to 4 MiB the tests keep spare.
 pub const NOT_HEAP_PAGES: usize = 640;
 /// What the program takes at its start (`HEAP_BYTES`).
 pub const RESERVED: usize = 12 << 20;
