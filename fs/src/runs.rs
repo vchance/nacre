@@ -9,8 +9,10 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// The most entries of one slice. An insertion moves at most this many, and
-/// evening out neighbours a few times as many.
-const SLICE: usize = 256;
+/// evening out neighbours a few times as many. One less than 256, so that a
+/// slice with the entry that is one too many is 2 KiB, a small block of the
+/// heap's: a larger one takes a page (`rt/src/blocks.rs`).
+const SLICE: usize = 255;
 /// A slice a removal leaves with fewer takes from its neighbours, or goes into
 /// them.
 const LOW: usize = SLICE * 5 / 8;
@@ -143,7 +145,8 @@ impl Runs {
         let (before, after) = (self.before(base), self.after(base));
         // Entries that come in order leave full slices behind them.
         if n == SLICE && after.is_none() {
-            return self.split(base, SLICE);
+            self.split(base, SLICE);
+            return;
         }
         let len = |runs: &Self, base: u64| runs.slices[&base].len();
         for (a, b, other) in [(Some(base), after, after), (before, Some(base), before)] {
@@ -331,10 +334,12 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 11) % m
         };
-        // The entries' room, and 48 bytes a slice for the tree that holds them.
+        // What the heap gives each slice's room (a power of two up to 2 KiB,
+        // else pages: `rt/src/blocks.rs`), and 48 bytes a slice for the tree
+        // that holds them.
         let say = |runs: &Runs, what: &str, ops: u64, from: std::time::Instant| {
-            let room: usize = runs.slices.values().map(Vec::capacity).sum();
-            let bytes = room * size_of::<Entry>() + runs.slices.len() * 48;
+            let block = |bytes: usize| if bytes <= 2048 { bytes.next_power_of_two() } else { bytes.next_multiple_of(4096) };
+            let bytes: usize = runs.slices.values().map(|e| block(e.capacity() * size_of::<Entry>()) + 48).sum();
             let full = runs.len as f64 / (runs.slices.len() * SLICE) as f64;
             std::println!(
                 "{what}: {} runs, {:.2} bytes a run, slices {:.0}% full, {:.0} ns an operation",
@@ -383,6 +388,7 @@ mod tests {
                 runs.remove(at);
             }
         }
+        // (No time: nothing is timed here.)
         say(&runs, "three of four gone", 1, std::time::Instant::now());
         from = std::time::Instant::now();
         let mut grown = 0;
