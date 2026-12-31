@@ -571,6 +571,15 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --not-usb
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --hot-plug-port
+      # A failed boot is read from its serial log: kept, as the other boot jobs do.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: hardware-report-logs
+          path: |
+            /tmp/nacre-stick-*/serial*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # docs/design-nvme.md N5: the read-only NVMe report stick under OVMF, with a
   # Windows-like disk behind a root port whose every byte must stay as it is.
@@ -635,6 +644,16 @@ jobs:
           image=target/laptop/nacre-usbreport-$(git rev-parse HEAD | cut -c1-7).img
           python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G --not-usb
+      # A failed boot is read from its serial log: kept, as the other boot jobs do.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: report-stick-logs-${{ matrix.part }}
+          path: |
+            target/matrix/*.log
+            /tmp/nacre-stick-*/serial*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # docs/design-signed-boot.md section 6: the firmware refuses what the owner's
   # key did not sign, and the kernel then leaves the unsigned options file
