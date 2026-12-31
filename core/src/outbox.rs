@@ -9,7 +9,7 @@
 use core::fmt::{self, Write};
 
 use crate::serial::{Break, SerialLine};
-use crate::sync::atomic::AtomicBool;
+use crate::sync::atomic::{AtomicBool, fence};
 use crate::sync::atomic::Ordering::SeqCst;
 
 /// Bytes of the queue of what programs print, headers included.
@@ -84,6 +84,9 @@ impl Turn {
     /// is woken for however many lines come before it looks.
     pub fn appended(&self) -> bool {
         self.unwritten.store(true, SeqCst);
+        // With `give_up`'s: either it sees the line said, or `take` after
+        // this sees the turn given up.
+        fence(SeqCst);
         !self.woken.swap(true, SeqCst)
     }
 
@@ -110,6 +113,7 @@ impl Turn {
     /// Gives the turn up; whether something waits.
     pub fn give_up(&self) -> bool {
         self.writing.store(false, SeqCst);
+        fence(SeqCst);
         self.waits()
     }
 }
