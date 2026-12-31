@@ -1319,10 +1319,6 @@ impl<D: BlockDevice> Fs<D> {
         } else {
             reach.insert(pointer.address, (pointer.blocks(), pointer.birth, index, index));
         }
-        if reach.get(&pointer.address).is_some_and(|entry| entry.2 != index && entry.3 == index) && pointer.level > 0 {
-            // A shared node: children were marked on the first visit. Update
-            // them too, so a node reached only through this parent moves forward.
-        }
         self.st.key_max = KEY_MAX;
         let node = self.st.load(pointer, TREE_SNAPSHOT)?;
         let children: Vec<Pointer> = match &node.body {
@@ -1372,18 +1368,19 @@ fn logical_key(key: &[u8]) -> Result<Vec<u8>, Error> {
     }
 }
 
-fn enqueue_drop(files: &BTreeMap<u64, FileInfo>, id: u64, seq: u64, held: &BTreeSet<(u64, u64)>, out: &mut BTreeSet<(u64, u64)>) {
-    if held.contains(&(id, seq)) || !out.insert((id, seq)) {
-        return;
-    }
-    let Some(info) = files.get(&id) else { return };
-    if info.current.as_ref().is_some_and(|record| record.changed == seq) {
-        out.remove(&(id, seq));
-        return;
-    }
-    if let Some(record) = info.past.get(&seq) {
-        if record.content != seq {
-            enqueue_drop(files, id, record.content, held, out);
+/// Marks version `seq` of file `id` for dropping, and every one whose content
+/// it goes back to. A loop: a file can have any number of versions, and a
+/// service's stack is small.
+fn enqueue_drop(files: &BTreeMap<u64, FileInfo>, id: u64, mut seq: u64, held: &BTreeSet<(u64, u64)>, out: &mut BTreeSet<(u64, u64)>) {
+    while !held.contains(&(id, seq)) && out.insert((id, seq)) {
+        let Some(info) = files.get(&id) else { return };
+        if info.current.as_ref().is_some_and(|record| record.changed == seq) {
+            out.remove(&(id, seq));
+            return;
+        }
+        match info.past.get(&seq) {
+            Some(record) if record.content != seq => seq = record.content,
+            _ => return,
         }
     }
 }
@@ -1467,8 +1464,11 @@ impl Birth for Node {
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::{BTreeMap, BTreeSet};
+
+    use super::{FileInfo, enqueue_drop};
     use crate::device::MemDevice;
-    use crate::format::{Pointer, chunk_key, past_key};
+    use crate::format::{Kind, ObjectRecord, Pointer, chunk_key, past_key};
     use crate::fs::{Durability, FormatOptions, Fs};
     use crate::ops::FileFlags;
 
@@ -1476,6 +1476,31 @@ mod tests {
         let mut options = FormatOptions::default();
         options.version = 2;
         Fs::format(MemDevice::new(2048), options).unwrap()
+    }
+
+    #[test]
+    fn a_long_chain_of_versions_is_marked_without_recursion() {
+        const CHAIN: u64 = 200_000;
+        let past = (1..=CHAIN)
+            .map(|seq| {
+                let record = ObjectRecord {
+                    kind: Kind::File,
+                    chunk_shift: 12,
+                    flags: 0,
+                    links: 1,
+                    size: 0,
+                    created: 1,
+                    changed: seq,
+                    parent: 0,
+                    content: seq.saturating_sub(1).max(1),
+                };
+                (seq, record)
+            })
+            .collect();
+        let files = BTreeMap::from([(7, FileInfo { current: None, past, forgot: false })]);
+        let mut out = BTreeSet::new();
+        enqueue_drop(&files, 7, CHAIN, &BTreeSet::new(), &mut out);
+        assert_eq!(out.len() as u64, CHAIN);
     }
 
     #[test]

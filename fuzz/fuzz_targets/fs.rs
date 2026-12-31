@@ -85,7 +85,7 @@ fn exercise(image: Vec<u8>, verify: bool, write: bool, patched: bool) {
     let base = base();
     // A writer goes on from an older root too: the point is to reach the
     // code that writes, over damage.
-    let options = OpenOptions { read_only: !write, allow_rollback: write, skip_verification_for_fuzzing: !verify, cache_limit: None };
+    let options = OpenOptions { read_only: !write, allow_rollback: write, skip_verification_for_fuzzing: !verify, cache_limit: None, refuse_version_2: false };
     let Ok(mut fs) = Fs::open(MemDevice::from_image(image), options) else {
         assert!(patched, "the pool as it was made does not open");
         return;
