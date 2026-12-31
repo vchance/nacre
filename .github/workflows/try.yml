@@ -54,13 +54,14 @@ jobs:
       - name: Run it
         env:
           ARGS: ${{ inputs.args }}
-          MIRI: ${{ inputs.miri }}
-          LOOM: ${{ inputs.loom }}
+          # Not `MIRI` or `LOOM`: cargo-miri takes MIRI as the path of its program.
+          WITH_MIRI: ${{ inputs.miri }}
+          WITH_LOOM: ${{ inputs.loom }}
           NACRE_SHORT: ${{ inputs.short && '1' || '' }}
         run: |
           read -r -a words <<< "$ARGS"
-          if [ "$LOOM" = true ]; then export RUSTFLAGS="--cfg loom"; fi
-          if [ "$MIRI" = true ]; then
+          if [ "$WITH_LOOM" = true ]; then export RUSTFLAGS="--cfg loom"; fi
+          if [ "$WITH_MIRI" = true ]; then
             export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" PROPTEST_CASES=2
             cargo +nightly miri "${words[@]}"
           else
