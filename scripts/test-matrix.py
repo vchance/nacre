@@ -14398,9 +14398,10 @@ SCREEN_SCRIPT = [
     ("help\r", ["stats       counters"]),
     # Backspace, on the screen too.
     ("lisx\x08t\r", ["> list\nprograms:"]),
-    ("run demo\r", ["started 1\ndemo: type a line:"]),
+    # Since 6.0 what a program says goes to its own terminal, not to the log.
+    ("run demo\r", ["started 1\ndemo: at code ", "demo: type a line:"]),
     ("Hello There\r", ["demo: you typed: Hello There"]),
-    ("run demo\r", ["started 2\ndemo: type a line:"]),
+    ("run demo\r", ["started 2\ndemo: at code ", "demo: type a line:"]),
     (["caps_lock"], []),
     ("ab-1", []),
     (["caps_lock"], []),
