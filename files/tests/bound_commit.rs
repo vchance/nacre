@@ -17,7 +17,7 @@ use nacre_fs::{Durability, FormatOptions, Fs, Retention, Stamp, WallClock};
 /// Free runs the drive has whatever else: of one block and of two, mixed all
 /// through the map.
 const ONES: u64 = MOST_PIECES[1] * 2 / 5;
-const TWOS: u64 = MOST_PIECES[1] * 3 / 5 - GIVE_UP_RUNS;
+const TWOS: u64 = MOST_PIECES[1] * 3 / 5 - 2 * GIVE_UP_RUNS;
 /// Runs the commit given up alone holds, a little under the bound.
 const HELD: u64 = GIVE_UP_RUNS - 500;
 /// The service's time, and the pool's: long enough after for every old commit
@@ -99,6 +99,7 @@ fn main() {
     let mut rig = budget::start(drive);
     rig.now = 100_000_000_000;
     said("opened");
+    println!("{} runs at the opening", rig.service.fs().unwrap().free_pieces());
     assert!(rig.service.fs().unwrap().free_pieces() > MOST_PIECES[1] - 3 * GIVE_UP_RUNS);
     // Chunks of two blocks go to the holes of two, all through the map, and
     // leave its slices partly empty: the worst case for what a run costs.
