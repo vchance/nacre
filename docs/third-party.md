@@ -274,16 +274,22 @@ stick.
     two lists, `std`'s own and the program's, no more and no fewer;
   - in it, a folder that is not the program, the prepared library or one named in `PATH_CRATES`, and any other source;
   - in `rust-std/`: `.cargo`, `rust-toolchain`, and in a program's folder also `rust-toolchain.toml` and `deny.toml`,
-    which would change how cargo, rustup or cargo-deny behave; links; a program inside another.
+    which would change how cargo, rustup or cargo-deny behave; links; a program inside another, or one whose manifest has
+    `package.workspace`;
+  - a cargo configuration above `rust-std/` (the repository's `.cargo/config.toml`, the folders above it, `CARGO_HOME`)
+    that may change what is built or how, by the rule for `tls/` and `wasm/` (`harmless_config`); the repository's own may
+    set its AArch64 `rustflags`. `RUSTC_WRAPPER` is set empty.
 
   After the build the licence each compiled crate states is held to the lists too. A licence text is therefore read only
   once its crate's build script has run.
-- **Checked** on a change to `rust-std/`, the script or a file of the repository that goes into `std`, before it is merged
-  (`ci.yml`, job `third-party`), and once a day (`daily.yml`, job `third-party`). `scripts/rust-std.py verify` builds every
-  program and downloads each outside crate's archive from crates.io, compares its SHA-256 with the lock's, and its files
-  with the folder compiled from: a changed, missing or added file fails the step. `scripts/rust-std.py deny` runs
-  `cargo deny` by `rust-std/deny.toml`, which names no targets, so no crate is left out for the system it is for: the
-  advisories of the library's whole lock, and for every program its advisories, licences, bans and sources.
+- **Checked** on a change to `rust-std/`, `.cargo/`, the script, `third-party.py`, `deny.toml` or a file of the repository
+  that goes into `std`, before it is merged (`ci.yml`, job `third-party`), and once a day (`daily.yml`, job
+  `third-party`). First `scripts/rust-std.py deny`, which builds nothing: `cargo deny` by `rust-std/deny.toml`, which names
+  no targets, so no crate is left out for the system it is for; the advisories of the library's whole lock, and for every
+  program its advisories, licences, bans and sources. Those rules are `deny.toml`'s but for the targets, which the
+  self-test holds. Then, only if that passed, `scripts/rust-std.py verify` builds every program and downloads each outside
+  crate's archive from crates.io, compares its SHA-256 with the lock's, and its files with the folder compiled from: a
+  changed, missing or added file fails the step.
 - **Not done:** no `THIRD-PARTY-NOTICES` for a program built this way; one that is shipped needs it.
 
 ## Wasmtime

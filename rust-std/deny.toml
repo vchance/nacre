@@ -56,8 +56,8 @@ deny = [
 ]
 
 [sources]
-# Only crates.io; cargo's source replacement then takes them from third_party/crates/
-# (tls/.cargo/config.toml, wasm/.cargo/config.toml), which scripts/third-party.py verify proves is crates.io's.
+# Only crates.io. cargo takes the crates from there itself: `rust-std.py verify` holds what was compiled to the
+# archives.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

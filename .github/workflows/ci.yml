@@ -338,20 +338,24 @@ jobs:
         if: needs.placement.outputs.ruststd == 'true'
         run: |
           python3 -I scripts/rust-std.py self-test
-          python3 scripts/rust-std.py verify
+          # Before a build script of an outside crate runs: its advisories and licences.
           python3 scripts/rust-std.py deny
+          python3 scripts/rust-std.py verify
       - name: A disassembler for x86-64 and AArch64 (GNU objdump reads only its own machine)
+        if: needs.placement.outputs.outside == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends llvm
           command -v llvm-objdump
       - name: The program links for the bare targets, from the tree alone, with no vector code
+        if: needs.placement.outputs.outside == 'true'
         run: python3 -I scripts/third-party.py build-check
       # The engine and the runner's library build, and are linted, for the two bare targets from the tree alone. `cc` is compiled and
       # its `Build::new` is called by Wasmtime's build scripts (no C is compiled, and with CC and CXX set to /bin/false a build
       # script that tried would fail). The programs `w1` and `w1-smash` need a compiled component (`W1_PROBE`) and are built and
       # linked by scripts/wasm-build.sh in the boot tests (daily.yml), not here.
       - name: The wasm/ engine and runner library build and are linted for the bare targets, from the tree alone, with no C compiler
+        if: needs.placement.outputs.outside == 'true'
         env:
           CC: /bin/false
           CXX: /bin/false

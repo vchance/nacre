@@ -35,7 +35,7 @@ def std_files():
 # A check, and the files (a regular expression, searched for) that need it.
 PARTS = {
     # `std` for Nacre: its programs, their outside crates, and what of the repository goes into it.
-    "ruststd": r"^rust-std/|^scripts/rust-std\.py$|" + "|".join(f"^{re.escape(name)}$" for name in std_files()),
+    "ruststd": r"^rust-std/|^scripts/(rust-std|third-party)\.py$|^deny\.toml$|^\.cargo/|" + "|".join(f"^{re.escape(name)}$" for name in std_files()),
     # The crates.io tree, and the TLS client that is built from it.
     "outside": r"^(third_party|tls|tls-host|tlswire|wasm)/|^deny\.toml$|^THIRD-PARTY-NOTICES$"
                r"|^scripts/(third-party|check-tls|make-vectors|mutate-tls)\.py$|^scripts/update-roots",
@@ -93,7 +93,9 @@ def self_test():
 
     every = set(PARTS) | {"daily"}
     assert on("docs/a.md", "README.md", "files/src/service.rs") == set()
-    assert on("third_party/crates/x/src/lib.rs") == on("deny.toml") == on("tls/Cargo.lock") == on("wasm/Cargo.lock") == {"outside"}
+    assert on("third_party/crates/x/src/lib.rs") == on("tls/Cargo.lock") == on("wasm/Cargo.lock") == {"outside"}
+    assert on("deny.toml") == on("scripts/third-party.py") == {"outside", "ruststd"}
+    assert on(".cargo/config.toml") == {"ruststd"}
     assert on("rust-std/hello/Cargo.lock") == on("rust-std/deny.toml") == on("scripts/rust-std.py") == {"ruststd"}
     assert all("ruststd" in on(name) for name in ("abi/src/lib.rs", "start/src/lib.rs", "rt/src/blocks.rs", "loader/src/place.rs"))
     assert "ruststd" not in on("abi/Cargo.toml", "start/tests/start.rs", "rt/src/heap.rs", "loader/src/elf.rs")

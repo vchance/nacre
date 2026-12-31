@@ -25,12 +25,14 @@ Before anything of it is compiled, what cargo would compile is held to lists:
 from crates.io, std's own crates (rust-std/crates.txt) for std and, for the
 program, those of its own crates.txt and no others; from folders, the program's,
 the prepared library's and those of PATH_CRATES. A program folder has no cargo
-configuration, toolchain file or deny.toml of its own.
+configuration, toolchain file or deny.toml of its own, and the cargo
+configuration from above rust-std/ changes nothing of what is built or how.
 """
 
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -61,6 +63,12 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 DENY = os.path.join(HOME, "deny.toml")
 # The crates of this repository a program may depend on by path: name, folder.
 PATH_CRATES = {}
+# What deny.toml here may say that the repository's does not, or leave out: (table, key). `targets` is left out so that
+# no crate is left out for the system it is for.
+DENY_DIFFERS = [("graph", "targets")]
+# What the repository's own .cargo/config.toml sets for its kernel, and `scripts/third-party.py` would not let by: a
+# flag of a target nothing here is built for.
+ROOT_MAY_SET = ["target.aarch64-unknown-none-softfloat.rustflags"]
 
 NACRE = 'target_os = "nacre"'
 
@@ -142,7 +150,51 @@ def environment():
     env = {name: os.environ[name] for name in PASS if name in os.environ}
     # The toolchain is installed by `rust_src`, and nothing else installs one.
     env["RUSTUP_AUTO_INSTALL"] = "0"
+    # Over `build.rustc-wrapper` of any configuration: nothing stands between cargo and the compiler.
+    env["RUSTC_WRAPPER"] = ""
     return env
+
+
+def beside(name):
+    """scripts/`name`.py as a module."""
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), os.path.join(ROOT, "scripts", name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_config(folder=HOME, root=ROOT):
+    """Every cargo configuration that would apply to a build below `folder`:
+    those of the folders above it and of CARGO_HOME. Each may change nothing of
+    what is built or how, by the rule for tls/ and wasm/
+    (`harmless_config` of scripts/third-party.py). The repository's own, `root`'s,
+    is judged too, and may set ROOT_MAY_SET."""
+    import tomllib
+
+    harmless_config = beside("third-party").harmless_config
+    own = [os.path.join(root, ".cargo", "config.toml")]
+    # A worktree is below its main checkout, whose configuration applies too.
+    if "/.claude/worktrees/" in root:
+        own.append(os.path.join(root.split("/.claude/worktrees/")[0], ".cargo", "config.toml"))
+    above = [os.path.realpath(folder)]
+    while os.path.dirname(above[-1]) != above[-1]:
+        above.append(os.path.dirname(above[-1]))
+    folders = [os.path.join(at, ".cargo") for at in above]
+    folders.append(os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
+    for at in folders:
+        for name in ("config.toml", "config"):
+            path = os.path.join(at, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                found = harmless_config(tomllib.loads(read(path)))
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as why:
+                raise SystemExit(f"{path}: cannot be read with certainty: {why}") from None
+            if os.path.realpath(path) in map(os.path.realpath, own):
+                found = [key for key in found if key not in ROOT_MAY_SET]
+            if found:
+                raise SystemExit(f"{path} sets {', '.join(found)}, which may change what a program of rust-std/ is made with")
 
 
 @contextlib.contextmanager
@@ -221,7 +273,10 @@ def prepare():
 def programs(home=HOME):
     """The program folders of `home`. Refused, before anything runs: what would
     change how cargo, rustup or cargo-deny behave there, and a program that is
-    not a folder directly in `home`, which `verify` and `deny` would miss."""
+    not a folder directly in `home`, which `verify` and `deny` would miss, or
+    whose manifest names a workspace elsewhere."""
+    import tomllib
+
     found = []
     for at, folders, files in os.walk(home):
         names = set(folders) | set(files)
@@ -236,6 +291,14 @@ def programs(home=HOME):
         if "Cargo.toml" in files:
             if inside == "." or os.sep in inside:
                 raise SystemExit(f"{at}: a program is a folder directly in rust-std/")
+            manifest = os.path.join(at, "Cargo.toml")
+            try:
+                package = tomllib.loads(read(manifest)).get("package", {})
+            except tomllib.TOMLDecodeError as why:
+                raise SystemExit(f"{manifest} cannot be read: {why}") from None
+            if "workspace" in package:
+                # Its lock file, patches and profiles would be that workspace's.
+                raise SystemExit(f"{manifest}: package.workspace is not taken")
             found.append(at)
     return sorted(found)
 
@@ -287,6 +350,7 @@ def build(program, more=()):
     """Builds `program` for the target; its path, and the packages compiled."""
     if os.path.realpath(program) not in map(os.path.realpath, programs()):
         raise SystemExit(f"{program} is no program of rust-std/")
+    check_config()
     # Before cargo fetches anything: nothing but crates.io is a source.
     check_lock(program)
     prepare()
@@ -419,8 +483,11 @@ def verify():
 
 def deny():
     found = programs()
+    check_config()
+    for program in found:
+        check_lock(program)
     prepare()
-    env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+    env = dict(os.environ, RUSTC_BOOTSTRAP="1", RUSTC_WRAPPER="")
     checks = [(COPY, ["advisories"])] + [(p, ["bans", "licenses", "sources", "advisories"]) for p in found]
     for folder, what in checks:
         print(f"cargo-deny: {os.path.relpath(folder, ROOT)}: {' '.join(what)}", flush=True)
@@ -436,6 +503,13 @@ def self_test():
         except SystemExit:
             return True
         return False
+
+    def said(check, *args):
+        try:
+            check(*args)
+        except SystemExit as why:
+            return str(why)
+        return ""
 
     def unit(package, std=False):
         return {"pkg_id": package, "is_std": True} if std else {"pkg_id": package}
@@ -467,6 +541,62 @@ def self_test():
             with contextlib.suppress(OSError):
                 os.removedirs(os.path.dirname(path))
         assert programs(home) == [program]
+        os.symlink(program, os.path.join(home, "linked"))
+        assert "no links" in said(programs, home)
+        os.remove(os.path.join(home, "linked"))
+        put("prog/Cargo.toml", '[package]\nname = "prog"\nworkspace = "../.."\n')
+        assert "package.workspace" in said(programs, home)
+        put("prog/Cargo.toml", "not a manifest [")
+        assert refused(programs, home)
+        put("prog/Cargo.toml")
+
+        # A folder that is no program of rust-std/ is not built, whatever is in it.
+        assert "is no program of rust-std/" in said(build, program)
+
+        # Cargo configuration from above, and from the repository itself.
+        with tempfile.TemporaryDirectory() as empty:
+            before = os.environ.get("CARGO_HOME")
+            os.environ["CARGO_HOME"] = empty
+            try:
+                check_config(program, home)
+                put(".cargo/config.toml", '[target.aarch64-unknown-none-softfloat]\nrustflags = ["-Cx"]\nrunner = "r"\n'
+                                          '[alias]\nx = "run"\n')
+                check_config(program, home)
+                # The same from a folder that is not the repository's.
+                assert "rustflags" in said(check_config, program, os.path.join(home, "other"))
+                for text in ('[build]\nrustflags = ["-Cx"]\n', '[target.x86_64-unknown-linux-gnu]\nlinker = "l"\n',
+                             '[source.crates-io]\nreplace-with = "x"\n', '[env]\nX = "y"\n', "not a configuration ["):
+                    put(".cargo/config.toml", text)
+                    assert refused(check_config, program, home), text
+                os.remove(os.path.join(home, ".cargo", "config.toml"))
+                write(os.path.join(empty, "config"), '[build]\nrustc = "r"\n')
+                assert "build.rustc" in said(check_config, program, home)
+            finally:
+                if before is None:
+                    del os.environ["CARGO_HOME"]
+                else:
+                    os.environ["CARGO_HOME"] = before
+        assert environment()["RUSTC_WRAPPER"] == ""
+
+        # What was compiled, with its licence.
+        packages = {f"path+file://{program}#0.0.0": program}
+        for line in sorted(listed(CRATES)):
+            name, version, stated = line.split(" ", 2)
+            folder = os.path.dirname(put(f"compiled/{name}/Cargo.toml", f'license = "{stated}"\n'))
+            packages[crate(f"{name} {version}")] = folder
+        check_crates(program, packages)
+        put(f"compiled/{name}/Cargo.toml", 'license = "GPL-3.0"\n')
+        assert "GPL-3.0" in said(check_crates, program, packages)
+        shutil.rmtree(os.path.join(home, "compiled"))
+
+        # The rules are the repository's, but for what DENY_DIFFERS names.
+        import tomllib
+
+        rules = [tomllib.loads(read(path)) for path in (os.path.join(ROOT, "deny.toml"), DENY)]
+        for table, key in DENY_DIFFERS:
+            for said_by in rules:
+                said_by.get(table, {}).pop(key, None)
+        assert rules[0] == rules[1], "rust-std/deny.toml and deny.toml differ beyond DENY_DIFFERS"
 
         # The lock file.
         assert refused(check_lock, program), "no lock file"
