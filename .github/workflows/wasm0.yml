@@ -47,10 +47,10 @@ jobs:
           name: Cargo.lock
           path: ${{ runner.temp }}/Cargo.lock
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p w0-probe 2>&1 | tail -60; exit "${PIPESTATUS[0]}"
+        run: cargo build --locked --release --target ${{ matrix.target }} -p w0-probe 2>&1 | tail -60; exit "${PIPESTATUS[0]}"
       - name: Build with the Pulley target call (may fail; it says whether Config::target exists without cranelift)
         continue-on-error: true
-        run: cargo build --release --target ${{ matrix.target }} -p w0-probe --features target-call --target-dir target-call 2>&1 | tail -30; exit "${PIPESTATUS[0]}"
+        run: cargo build --locked --release --target ${{ matrix.target }} -p w0-probe --features target-call --target-dir target-call 2>&1 | tail -30; exit "${PIPESTATUS[0]}"
       - name: Size
         run: |
           f=target/${{ matrix.target }}/release/w0-probe
@@ -60,7 +60,7 @@ jobs:
         run: |
           t=${{ matrix.target }}
           echo "== compiled for the target (normal and build, unique)"
-          cargo tree -p w0-probe --target "$t" -e normal --prefix none | sort -u | wc -l
+          cargo tree -p w0-probe --target "$t" -e normal --prefix none | sed -E 's/ \((\*|proc-macro)\)//g; s/ \(.*\)$//' | sort -u | wc -l
           echo "== with build and proc-macro side"
           cargo tree -p w0-probe --target "$t" -e normal,build --prefix none | sort -u | wc -l
           cargo metadata --format-version 1 --filter-platform "$t" > "$RUNNER_TEMP/meta.json"
