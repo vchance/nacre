@@ -2484,11 +2484,20 @@ fn a_drive_in_too_many_pieces_takes_no_more_small_ones() {
     rig.ok(capped, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 6, 0], b"before");
     // Past the level for everybody nobody stores a small chunk, and removing
     // and giving up history still go through: they are what makes room.
+    // A pair at a time, for the writes themselves are refused at the level.
     while rig.service.fs().unwrap().free_pieces() < 60 {
-        holes(&mut rig, n, n + 8);
-        n += 8;
+        let (a, b) = (&files[n], &files[n + 1]);
+        if small(&mut rig, s, a) != status::OK || small(&mut rig, s, b) != status::OK {
+            break;
+        }
+        rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, a.len() as u64, 0], a.as_bytes());
+        n += 2;
     }
+    assert!(rig.service.fs().unwrap().free_pieces() >= 60);
     assert_eq!(small(&mut rig, s, "nobody"), status::NO_SPACE);
+    for name in &files[n..n + 2] {
+        rig.call(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+    }
     for name in files[..n].iter().skip(1).step_by(2) {
         rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
     }
