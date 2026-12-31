@@ -461,6 +461,10 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+/// The most changed waiting runs that giving up history holds before it writes
+/// them: commit after commit given up from a file whose chunks lie apart would
+/// name every block of it at once.
+pub(crate) const UNWRITTEN_RUNS: usize = 8192;
 
 /// Runs kept back for the pool tree's own nodes while a checkpoint is made.
 const POOL_RUNS: u64 = 8;
@@ -2181,9 +2185,9 @@ impl<D: BlockDevice> Fs<D> {
     /// `objects` of the object tree. A change that runs out of places fails
     /// the pool: `NoSpace`, with nothing changed, where the nodes that stay
     /// written have none.
-    pub(crate) fn room_to_drop<'a>(
+    pub(crate) fn room_to_drop(
         &mut self,
-        keys: impl Iterator<Item = &'a [u8]>,
+        mut doomed: Vec<(Vec<u8>, Vec<u8>)>,
         objects: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), Error> {
         // Where there is room for both trees whole, nothing has to be read.
@@ -2194,7 +2198,6 @@ impl<D: BlockDevice> Fs<D> {
         if self.st.space.slots(NODE_BLOCKS, all) {
             return Ok(());
         }
-        let mut doomed: Vec<_> = keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect();
         doomed.sort();
         // One node on the way out, and its neighbour, beside what stays.
         let mut nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
@@ -2212,6 +2215,16 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(POOL_RUNS);
         }
         Ok(POOL_RUNS.min(self.pool.nodes(&mut self.st)? + 2))
+    }
+
+    /// Between two commits given up: writes what waits once there is much of
+    /// it, by checkpoints, which also free it. False where there is no room
+    /// for one.
+    pub(crate) fn write_runs(&mut self) -> Result<bool, Error> {
+        if self.st.space.unwritten_runs() <= UNWRITTEN_RUNS {
+            return Ok(true);
+        }
+        self.mature()
     }
 
     /// Makes the checkpoints after which what waits is free. False where
@@ -2260,7 +2273,7 @@ impl<D: BlockDevice> Fs<D> {
         };
         // More commits each round: the free space may have the blocks and
         // not the runs, and only freeing more can join its pieces.
-        let mut batch = 8;
+        let mut batch = 8usize;
         loop {
             if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
                 return Ok(());
@@ -2301,6 +2314,9 @@ impl<D: BlockDevice> Fs<D> {
                 if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
                     break;
                 }
+                if dropped > 0 && !self.write_runs()? {
+                    break;
+                }
                 #[cfg(test)]
                 {
                     self.drop_tries += 1;
@@ -2320,7 +2336,7 @@ impl<D: BlockDevice> Fs<D> {
             if dropped == 0 {
                 return Ok(());
             }
-            batch *= 4;
+            batch = batch.saturating_mul(4);
         }
     }
 }
