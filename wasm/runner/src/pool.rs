@@ -106,8 +106,8 @@ pub fn depth_of(address: usize) -> Option<usize> {
 /// The most that any stack has had written, in bytes from its top (live stacks are looked at now, the others when they went).
 pub fn high_water() -> usize {
     let mut most = HIGH.load(Relaxed);
-    for i in 0..SLOTS {
-        let bytes = BYTES[i].load(Relaxed);
+    for (i, bytes) in BYTES.iter().enumerate() {
+        let bytes = bytes.load(Relaxed);
         if bytes != 0 {
             let start = SPOT.here() + i * STRIDE + GUARD;
             most = most.max(written(&(start..start + bytes)));
