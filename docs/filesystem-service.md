@@ -580,11 +580,17 @@ real one. Cutting such a change into
 several requests of the service's own loop, with others served between them, is
 work for later.
 
-Not bounded by any of this: the pool's map of its free space, 8 bytes a free
-or waiting run just after opening and, as the drive is used, 12 to 16 (21 where
-it has thinned out badly; calculated). The service opens some 2 million runs
-and has room to work with about 1 million; a drive can have that many only with
-more than 8 GiB in pieces of one block. Nor the
+Not bounded by any of this: **a pool with its free space in very many pieces**.
+The map of it is 8 bytes a free or waiting run just after opening and 12 to 16
+in use (21 where it has thinned out badly; calculated). Far more than the map,
+a checkpoint whose changes are spread over the pool's free table holds every
+changed node in memory until it is written, and with a few thousand changes
+that is the whole table: about 3.6 nodes per 1,000 runs. Measured, the heap
+peaked at 16 MiB with 123,000 runs, 24 MiB with 249,000 and 33 MiB with
+561,000, and the service has 29.5: **past some 300,000 runs it can run out of
+memory**. In a simulated year about 200 runs came of each MiB of a database
+written at random in chunks of 4 KiB, so 1 to 2 GiB of such a database is
+enough. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
