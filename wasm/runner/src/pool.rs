@@ -58,11 +58,17 @@ impl StackSource for Source {
             let free = || {
                 USED.fetch_and(!bit, AcqRel);
             };
-            let Ok(memory) = nacre_rt::allocate(bytes / 4096) else {
-                free();
-                return None;
+            let memory = match nacre_rt::allocate(bytes / 4096) {
+                Ok(memory) => memory,
+                Err(why) => {
+                    // Said, because the engine's own words (no stack to give) do not say which.
+                    nacre_rt::println!("runner: a fiber stack of {} KiB could not be allocated: {why:?}", bytes / 1024);
+                    free();
+                    return None;
+                }
             };
-            if nacre_rt::map(memory, SPOT.part(i * STRIDE + GUARD, bytes)).is_err() {
+            if let Err(why) = nacre_rt::map(memory, SPOT.part(i * STRIDE + GUARD, bytes)) {
+                nacre_rt::println!("runner: a fiber stack could not be mapped: {why:?}");
                 let _ = nacre_rt::delete(memory);
                 free();
                 return None;
