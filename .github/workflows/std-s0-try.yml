@@ -1,4 +1,4 @@
-# Temporary, on the try branch only: not merged.
+# Temporary, on the try branch only: not merged. The trial of Wasmtime's compiler is in this branch's history.
 name: std S0 try
 on:
   push:
@@ -11,5 +11,30 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: The outside crates of std's build
+      - name: Green as it is
         run: python3 scripts/rust-std.py verify
+      - name: Red with a changed file
+        run: |
+          f=$(echo ~/.cargo/registry/src/*/cfg-if-1.0.4)/src/lib.rs
+          cp "$f" /tmp/kept && echo "// changed" >> "$f"
+          if python3 scripts/rust-std.py verify > out.txt 2>&1; then cat out.txt; echo "::error::passed with a changed file"; exit 1; fi
+          tail -3 out.txt; grep -q "cfg-if 1.0.4: src/lib.rs differs" out.txt
+          cp /tmp/kept "$f"
+      - name: Red with an added file
+        run: |
+          d=$(echo ~/.cargo/registry/src/*/cfg-if-1.0.4)
+          echo x > "$d/src/added.rs"
+          if python3 scripts/rust-std.py verify > out.txt 2>&1; then cat out.txt; echo "::error::passed with an added file"; exit 1; fi
+          tail -3 out.txt; grep -q "cfg-if 1.0.4: src/added.rs is not in the archive" out.txt
+          rm "$d/src/added.rs"
+      - name: Two at once
+        run: |
+          python3 scripts/rust-std.py build > one.txt & a=$!
+          python3 scripts/rust-std.py build > two.txt & b=$!
+          wait $a && wait $b && ls -l "$(cat one.txt)" "$(cat two.txt)"
+      - name: Advisories for the library std is built from
+        run: |
+          curl -fsSL --retry 3 -o d.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  d.tar.gz" | sha256sum -c -
+          mkdir d && tar -xzf d.tar.gz -C d --strip-components=1
+          RUSTC_BOOTSTRAP=1 d/cargo-deny --manifest-path target/rust-std/library/Cargo.toml check advisories

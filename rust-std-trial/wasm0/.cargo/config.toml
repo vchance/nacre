@@ -1,6 +1,0 @@
-# The flags the repository's own build gives a program (kernel/build.rs `PIE`): position independent, no dynamic linker.
-[target.x86_64-unknown-none]
-rustflags = ["-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker", "-Clink-arg=--apply-dynamic-relocs"]
-
-[target.aarch64-unknown-none]
-rustflags = ["-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker", "-Clink-arg=--apply-dynamic-relocs"]

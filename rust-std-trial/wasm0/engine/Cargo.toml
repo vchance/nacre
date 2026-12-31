@@ -1,9 +1,0 @@
-[package]
-name = "w0-engine"
-version = "0.0.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-w0-bench = { path = "../bench" }
-wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "component-model", "component-model-async", "pulley", "anyhow"] }
