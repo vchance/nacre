@@ -114,11 +114,11 @@ fn serve(path: &std::path::Path, save: &str) {
     let mut service = Service::new(fs, Config::F3);
     let mut now = 1_000_000_000u64;
     let slot = service.open(1 << 16 | u64::from(Rights::ALL.0), nacre_files::proto::VERSION, now).unwrap().slot;
-    let mut buffer = vec![0u8; BUFFER];
     let clock = |now: u64| Clock { monotonic: now, wall: WallClock::Confirmed(NOW), stamp: Stamp { boot: [7; 16], monotonic: now, wall: Some(NOW) } };
-    let mut ok = |service: &mut Service<Shared>, label: u32, words: [u64; 4], input: &[u8]| {
+    let ok = |service: &mut Service<Shared>, label: u32, words: [u64; 4], input: &[u8]| {
+        let mut buffer = vec![0u8; BUFFER];
         buffer[..input.len()].copy_from_slice(input);
-        let reply = service.request(slot, label, words, &mut buffer, &clock(now));
+        let reply = service.request(slot, label, words, &mut buffer, &clock(1_000_000_000));
         assert_eq!(reply.status, status::OK, "operation {label:#x}");
         reply.words
     };
@@ -126,6 +126,31 @@ fn serve(path: &std::path::Path, save: &str) {
     ok(&mut service, op::WRITE | DURABLE, [file, 0, 0, save.len() as u64], save.as_bytes());
     println!("SAVED {save}");
     said("saved");
+    // What a person does next: writes a large file, 1.5 GiB, into the holes.
+    let thin = format!("thin-{save}");
+    let file = ok(&mut service, op::CREATE, [ROOT_HANDLE, 0, thin.len() as u64, kind::FILE | 13 << 16], thin.as_bytes())[0];
+    let mut at = 0;
+    let data = vec![0u8; BUFFER];
+    let mut buffer = vec![0u8; BUFFER];
+    while at < TWOS * 6 / 10 * 8192 {
+        now += 100_000_000;
+        buffer.copy_from_slice(&data);
+        let reply = service.request(slot, op::WRITE, [file, 0, at, BUFFER as u64], &mut buffer, &clock(now));
+        if reply.status == status::LATER {
+            now += 3_000_000_000;
+            continue;
+        }
+        if reply.status != status::OK {
+            println!("write refused with {} at {} MiB", reply.status, at >> 20);
+            break;
+        }
+        at += BUFFER as u64;
+        if at % (64 << 20) == 0 {
+            println!("wrote {} MiB", at >> 20);
+            said("writing");
+        }
+    }
+    println!("WROTE {} MiB", at >> 20);
     for _ in 0..10 {
         now += 61_000_000_000;
         service.tick(&clock(now));
