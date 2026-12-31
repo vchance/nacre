@@ -33,6 +33,9 @@ fn smash() -> u32 {
     let marker = 0u8;
     let on_a_fiber = pool::depth_of(core::ptr::addr_of!(marker) as usize).is_some();
     println!("w1-smash: the host function is on a fiber stack of the pool: {on_a_fiber}");
+    if let Some(guard) = pool::guard_of(core::ptr::addr_of!(marker) as usize) {
+        println!("w1-smash: guard page {:#x}..{:#x}", guard.start, guard.end);
+    }
     println!("w1-smash: about to overflow a host frame");
     let n = eat(0);
     println!("w1-smash WRONG: survived the overflow ({n})");
@@ -48,7 +51,8 @@ fn main(_: usize) {
         Ok(e) => e,
         Err(e) => return println!("w1-smash WRONG: engine: {e:#}"),
     };
-    let mut loaded = match load(&engine, PROBE, &give_smash) {
+    // SAFETY: PROBE is the component this build was made with, compiled by our own tool (scripts/wasm-build.sh).
+    let mut loaded = match unsafe { load(&engine, PROBE, &give_smash) } {
         Ok(l) => l,
         Err(e) => return println!("w1-smash WRONG: load: {e:#}"),
     };

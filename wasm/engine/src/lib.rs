@@ -19,7 +19,7 @@ use wasmtime::{Config, Engine, Result};
 pub use wasmtime;
 
 pub use exec::{Pause, block_on};
-pub use host::{Loaded, add_clocks_and_random, load};
+pub use host::{Loaded, add_clocks_and_random, escape, load, plain};
 pub use stacks::{GUARD, StackSource, Stacks};
 
 /// One thread, so two statics: slot 0 is the runtime's, slot 1 the async components' (wasmtime-platform.h).

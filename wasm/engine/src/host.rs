@@ -16,9 +16,9 @@ use crate::now;
 /// The interfaces given, without version. The version is the one the component names, as long as it is a 0.3 one: a component
 /// built against another release of 0.3 (the release candidates have dates in them) asks for another name, and this lets it start
 /// or be refused for what it is, not for a string.
-const MONOTONIC: &str = "wasi:clocks/monotonic-clock@0.3";
-const INSECURE: &str = "wasi:random/insecure@0.3";
-const INSECURE_SEED: &str = "wasi:random/insecure-seed@0.3";
+const MONOTONIC: &str = "wasi:clocks/monotonic-clock@0.3.";
+const INSECURE: &str = "wasi:random/insecure@0.3.";
+const INSECURE_SEED: &str = "wasi:random/insecure-seed@0.3.";
 /// The most bytes a component may ask for at once.
 const MOST: u64 = 64 << 10;
 
@@ -62,13 +62,13 @@ pub fn add_clocks_and_random(linker: &mut Linker<()>, imports: &[String]) -> Res
             clock.func_wrap("get-resolution", |_, (): ()| Ok((1u64,)))?;
             clock.func_wrap_concurrent("wait-until", |_: &Accessor<()>, (when,): (u64,)| {
                 Box::pin(async move {
-                    Pause(when).await;
+                    Pause::new(when).await;
                     Ok(())
                 })
             })?;
             clock.func_wrap_concurrent("wait-for", |_: &Accessor<()>, (how_long,): (u64,)| {
                 Box::pin(async move {
-                    Pause(now().saturating_add(how_long)).await;
+                    Pause::new(now().saturating_add(how_long)).await;
                     Ok(())
                 })
             })?;
@@ -94,10 +94,14 @@ pub struct Loaded {
 
 /// Reads a file made by the compiler tool, gives it the clocks and random numbers and what `extra` adds, and instantiates.
 /// Anything it imports that nobody gives becomes a trap when called, and is listed in `imports`.
-pub fn load(engine: &Engine, bytes: &[u8], extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
+///
+/// # Safety
+/// `bytes` must be a file made by our compiler tool (`nacre_wasm_engine::config`, Pulley), or one a person chose to trust:
+/// Wasmtime runs it as native code is run, with all the rights of the program, and checks nothing of it
+/// (docs/design-wasm-programs.md section 1). It is not sandboxed by WebAssembly.
+pub unsafe fn load(engine: &Engine, bytes: &[u8], extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
     let start = now();
-    // SAFETY: the file is the compiler tool's own, which this runner trusts as Wasmtime asks of a compiled file: it is run with
-    // exactly the rights of the run, no more (docs/design-wasm-programs.md 1; it is never called sandboxed by WebAssembly).
+    // SAFETY: the caller's: the file is trusted as a native program is.
     let component = unsafe { Component::deserialize(engine, bytes)? };
     let imports: Vec<String> = component.component_type().imports(engine).map(|(name, _)| name.to_string()).collect();
     let mut linker = Linker::<()>::new(engine);
@@ -123,4 +127,29 @@ impl Loaded {
         let (r,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(u32,)> { f.call_concurrent(accessor, (n,)).await }))??;
         Ok(r)
     }
+}
+
+/// Text from a component, or about one, as one safe line for a person: control characters (a newline, an escape sequence)
+/// are written out, so that it cannot move the cursor, end the line or pass for a line of the runner's.
+pub fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            out.push_str(&alloc::format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// An error as one plain line for a person: for an import that was not given, what the component asked for; for a trap, its
+/// reason; no backtrace. Escaped (see [`escape`]).
+pub fn plain(e: &Error) -> String {
+    let root = alloc::format!("{}", e.root_cause());
+    let line = match root.strip_prefix("unknown import: `").and_then(|r| r.strip_suffix("` has not been defined")) {
+        Some(name) => alloc::format!("the component asked for `{name}`, which it is not given"),
+        None => root,
+    };
+    escape(&line)
 }

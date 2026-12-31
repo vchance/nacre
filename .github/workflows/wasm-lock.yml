@@ -1,0 +1,32 @@
+# TEMPORARY, for the branch wasm-runner only: makes the lock files of wasm-guests/ and wasm-tools/ and says which compiler and
+# versions they hold. Removed again in the commit that adds the files.
+name: Wasm lock
+on:
+  push:
+    branches: [wasm-runner]
+    paths: [".github/workflows/wasm-lock.yml"]
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stable, and the locks
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc +stable -V
+          (cd wasm-guests && cargo +stable generate-lockfile)
+          (cd wasm-tools && cargo +stable generate-lockfile)
+          grep -A1 -E '^name = "(wit-bindgen|wasip3|wasmtime|wasm-component-ld)"' wasm-guests/Cargo.lock wasm-tools/Cargo.lock | grep -E "name|version" || true
+          mkdir -p "$RUNNER_TEMP/locks/guests" "$RUNNER_TEMP/locks/tools"
+          cp wasm-guests/Cargo.lock "$RUNNER_TEMP/locks/guests/"
+          cp wasm-tools/Cargo.lock "$RUNNER_TEMP/locks/tools/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: locks
+          path: ${{ runner.temp }}/locks

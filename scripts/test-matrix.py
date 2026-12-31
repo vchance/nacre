@@ -7757,7 +7757,7 @@ def wasm1_machine(smash=False):
     clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
     host frame on purpose and the domain must end with the shell at its prompt again. Built by scripts/wasm-build.sh (W1_DIR)."""
     return dict(shell_files_machine(), name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
-                what="smash" if smash else "w1",
+                what="smash" if smash else "w1", wasm=True,
                 note="the runner: a host frame that overflows its fiber stack ends the domain, not the heap beside it" if smash
                 else "the runner: a component is given the monotonic clock and insecure random numbers, and refused the date; the depth of host frames")
 
@@ -7765,12 +7765,16 @@ def wasm1_machine(smash=False):
 def run_wasm1(machine, name, log, timeout):
     """One boot of `full` with `w1` and `w1-smash` (the folder W1_DIR, from scripts/wasm-build.sh) on its disk: `run --mem 12M /bin/w1`."""
     folder = os.environ.get("W1_DIR")
-    if not folder:
-        raise SystemExit("W1_DIR names the folder of scripts/wasm-build.sh")
     files = {}
-    for program in ("w1", "w1-smash"):
-        with open(os.path.join(folder, program), "rb") as f:
-            files["bin/" + program] = f.read()
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        for program in ("w1", "w1-smash"):
+            with open(os.path.join(folder, program), "rb") as f:
+                files["bin/" + program] = f.read()
+    except OSError as why:
+        # A problem of this one machine, and no SystemExit: that would lose the results of every machine of its part.
+        return "", [f"the test programs are not there: {why}"]
     smash = machine["what"] == "smash"
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
@@ -7798,8 +7802,26 @@ def run_wasm1(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
-    if smash and ("survived" in text or "the call came back" in text or "exited with code" in text):
-        problems.append("the program lived through the overflow of a host frame")
+    if smash:
+        if "survived" in text or "the call came back" in text or "exited with code" in text:
+            problems.append("the program lived through the overflow of a host frame")
+        if "w1-smash: the host function is on a fiber stack of the pool: true" not in text:
+            problems.append("the host function was not on a fiber stack of the pool")
+        crash = re.search(r"w1-smash crashed: write of 0x([0-9a-f]+) at", text)
+        if not crash:
+            problems.append("the shell did not say that w1-smash crashed on a write")
+        else:
+            # The address the program printed for the guard page: the fault must be inside it.
+            guard = re.search(r"w1-smash: guard page 0x([0-9a-f]+)\.\.0x([0-9a-f]+)", text)
+            if not guard:
+                problems.append("w1-smash did not print where its guard page is")
+            elif not int(guard.group(1), 16) <= int(crash.group(1), 16) < int(guard.group(2), 16):
+                problems.append(f"the fault at 0x{crash.group(1)} is not in the guard page 0x{guard.group(1)}..0x{guard.group(2)}")
+    elif "w1 refusal ok: " in text:
+        if "system-clock" not in text.split("w1 refusal ok: ", 1)[1].split("\n", 1)[0]:
+            problems.append("the refusal does not name system-clock")
+        if "call stack exhausted" not in text.split("w1 overflow ok: ", 1)[-1].split("\n", 1)[0]:
+            problems.append("the overflow of the guest's stack was not `call stack exhausted`")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -16197,10 +16219,12 @@ def main():
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
     parser.add_argument("--needs-c", action="store_true",
                         help="print `needed=true` if a machine that would run builds a C program, else `needed=false`")
+    parser.add_argument("--needs-wasm", action="store_true",
+                        help="print `wasm=true` if a machine that would run needs the WebAssembly test programs (scripts/wasm-build.sh), else `wasm=false`")
     parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
-    args.list = args.list or args.needs_c
+    args.list = args.list or args.needs_c or args.needs_wasm
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
@@ -16411,6 +16435,9 @@ def main():
         chosen = [m for m in chosen if m["cores"] <= host_cores()]
     if args.needs_c:
         print(f"needed={str(any(m.get('c') for m in chosen)).lower()}")
+        return 0
+    if args.needs_wasm:
+        print(f"wasm={str(any(m.get('wasm') for m in chosen)).lower()}")
         return 0
     if args.list:
         for m in chosen:

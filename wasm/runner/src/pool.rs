@@ -20,7 +20,7 @@ const STRIDE: usize = GUARD + CAPACITY;
 /// Where the stacks are: slot `i` at `i * STRIDE`, its guard page first.
 pub const SPOT: Spot = nacre_rt::spot!(0x8000_0000, SLOTS * STRIDE);
 pub const SPOTS: &[Spot] = &[SPOT];
-const _: () = assert!(nacre_rt::mapping::apart(&[SPOTS]));
+const _: () = assert!(nacre_rt::mapping::apart(&[SPOTS, nacre_rt::SPOTS]));
 
 static USED: AtomicU32 = AtomicU32::new(0);
 static MEMORY: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -114,4 +114,11 @@ pub fn high_water() -> usize {
         }
     }
     most
+}
+
+/// The guard page below the stack that `address` is on: the one page nobody maps.
+pub fn guard_of(address: usize) -> Option<Range<usize>> {
+    let (i, _) = stack_of(address)?;
+    let start = SPOT.here() + i * STRIDE;
+    Some(start..start + GUARD)
 }
