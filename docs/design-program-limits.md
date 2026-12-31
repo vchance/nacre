@@ -164,8 +164,8 @@ gave back. **Checked in the code:** `supervise_storage` (`reap_driver`, `reap_fi
 
 Host (`core/src/tests/program_limits.rs`, built with step 1): charge and return for domains, threads and DMA;
 copy and cut shares; a share given back on `DESTROY`; the refusal at the count; `LIMITS` refusals come with
-step 2. **Miri** runs the host tests of `core`. **Loom** (`loom_tests.rs` models `SPLIT` and `DESTROY`): add
-two with step 2: two cores split the last count, one wins; a split races `DESTROY`, counts equal at the end.
+step 2. **Miri** runs the host tests of `core`. **Loom** (`loom_tests.rs`), built: two cores take the last thread, one
+wins; a split and a `LIMITS` race a `DESTROY` and one another (also on the parent); counts equal at the end.
 
 Boots, **at most two**, on the GitHub runners: (1) `x86-full-*`: a hostile `run` program takes every thread,
 domain and DMA space it can; meanwhile `usbdisk` (or the network driver) is killed with the existing fault
@@ -194,7 +194,7 @@ So: this first, then L4.
 
 ## 9. Owner's questions, and what is not verified
 1. `LIMITS` in ABI 6.0, with the new default for programs built before (4 threads, not 64)?
-2. Default 1/4/0 for a `run` program? 3. Root's reserve (1, 15, 5): keep, or give `run` more?
+2. Default 1/4/0 for a `run` program? 3. Root's reserve (0, 4, 1): keep, or give `run` more?
 Checked: chunk assert; `PRINT` is 68, so `LIMITS` is 69; only root holds `DeviceControl`, and gives it
 to drivers (`root.rs` 485, 2275, 2288, `supervise_storage` 236, `usbsave` 346), never to `run`.
 Not verified: real thread counts (read from the boot's `slots:` lines); the new code has been compiled only by CI.
