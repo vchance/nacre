@@ -318,8 +318,7 @@ runner's own (the component's own standard output is its own, as any program's i
 `wasi:filesystem` 0.3 over exactly the folders of `run --read` and `run --write`, and nothing else. The runner holds one file
 service session, opened through the grant the shell handed over (`start::kind::PATH`, `PATH_WRITE`, as `docs/design-posix.md` 4.2).
 It takes no right that it was not given: the session's handles 1, 2 and so on are the folders, in the order of the start block. No
-kernel or ABI change, no raised limit (program 4 MiB, `--mem` 16 MiB). **[R]** until the boot `x86-full-wasm3` has run, nothing here is
-**[M]**.
+kernel or ABI change, no raised limit (program 4 MiB, `--mem` 16 MiB). **[M]** boot `x86-full-wasm3` (every row below passed, 21.7 s).
 
 | Rule | How it holds | Test (`x86-full-wasm3`, `wasm-guests/cli/src/files.rs`) |
 |---|---|---|
@@ -334,3 +333,16 @@ kernel or ABI change, no raised limit (program 4 MiB, `--mem` 16 MiB). **[R]** u
 Not in 2c: transactions, history, and the length of a path past 4096 bytes. A component is trusted like a native program (it holds the
 grant the shell gave the program, nothing more); this is a runner that keeps a component to the folders it was given, not a sandbox
 made by WebAssembly.
+
+**Size and speed [M]** (the program file is read by the shell, at most 4 MiB, and `--mem` comes out of the same 16 MiB):
+
+| Build of `w2` | Bytes | `bench` in the boot (fib 25, a 800k-step loop, a sort of 20k), ms |
+|---|---|---|
+| opt-level 3 throughout, with symbols (first 2c build) | 4,050,808 | not run |
+| opt-level 3 throughout, no symbols | 3,405,000 | 143 / 808 / 193 and 156 / 746 / 194 |
+| `s`, Pulley's interpreter at 3, no symbols (now) | 2,127,056 | 145 / 721 / 212 and 150 / 780 / 217 |
+
+The symbols were 0.67 MB and the loader does not read them; `s` takes another 1.3 MB. The interpreter at 3 costs 28 KB (with symbols). The test
+component `cli.cwasm` is inside this file (649,488 bytes), so **the runner alone is about 1.4 MiB**, which is what part 3 starts from.
+The speed is within what TCG varies between two runs of one build, except the sort, about 10% slower. The cost is per typed host function
+(about 12 KB each, 24 for `wasi:filesystem`); making the rarely used ones untyped is the next cut and is not needed now.

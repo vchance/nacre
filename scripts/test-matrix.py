@@ -7959,9 +7959,6 @@ def run_wasm3(machine, name, log, timeout):
             raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
         with open(os.path.join(folder, "w2"), "rb") as f:
             files = {"bin/w2": f.read()}
-        # TEMPORARY (part 2c): the same runner built with opt-level 3 throughout, for the speed of the two.
-        with open(os.path.join(folder, "w2-o3"), "rb") as f:
-            files["bin/w2o3"] = f.read()
     except OSError as why:
         return "", [f"the test programs are not there: {why}"]
     files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
@@ -7971,16 +7968,14 @@ def run_wasm3(machine, name, log, timeout):
         f.write(virtio_gpt())
     command = on_disk(machine, disk)
     posix_pool(disk, files)
-    # The program file (3.85 MiB of the 4 MiB the shell reads) and `--mem` both come out of the shell's 16 MiB.
+    # The program file (2 MiB of the 4 MiB the shell reads) and `--mem` both come out of the shell's 16 MiB.
     run = "run --mem 11M"
     script = [
         (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
         # Nothing given: no preopens at all.
         (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
-        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} /bin/w2o3 bench\r"),
-        (["cli: bench: fib ", "exited with code 0", "> "], f"{run} /bin/w2 bench\r"),
-        (["cli: bench: fib ", "exited with code 0", "> "], f"{run} /bin/w2o3 bench\r"),
-        (["cli: bench: fib ", "exited with code 0", "> "], f"{run} /bin/w2 bench\r"),
+        # Computing only, to see the speed of Pulley's interpreter in this build (reported, not judged: TCG varies).
+        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} /bin/w2 bench\r"),
         (["cli: bench: fib ", "exited with code 0", "> "], None),
     ]
     with open(log, "wb") as out:
@@ -7991,7 +7986,7 @@ def run_wasm3(machine, name, log, timeout):
             process.kill()
             process.wait()
     text = log_text(log)
-    print(f"w2 program: {len(files['bin/w2'])} bytes (opt-level 3 throughout: {len(files['bin/w2o3'])}), the component {os.path.getsize(os.path.join(folder, 'cli.cwasm'))}", flush=True)
+    print(f"w2 program: {len(files['bin/w2'])} bytes, of which the component {os.path.getsize(os.path.join(folder, 'cli.cwasm'))}", flush=True)
     print("\n".join(line for line in text.splitlines() if "fs:" in line or "w2" in line or "bench" in line), flush=True)
     problems = [problem] if problem else []
     if PANIC.search(text):

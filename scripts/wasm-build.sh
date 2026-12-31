@@ -23,8 +23,4 @@ for bin in w1 w1-smash w2; do
     -- "-Clink-arg=-T$root/user/user.ld")
   cp "$root/wasm/target/x86_64-unknown-none/release/$bin" "$out/$bin"
 done
-# TEMPORARY, to compare the speed of two builds in one boot (part 2c): `w2-o3` is `w2` with the engine at opt-level 3 throughout.
-(cd "$root/wasm" && W1_PROBE="$out/probe.cwasm" W2_CLI="$out/cli.cwasm" CARGO_TARGET_DIR="$root/wasm/target/o3" cargo rustc $locked --offline --release --target x86_64-unknown-none -p nacre-wasm-runner --bin w2 \
-  --config 'profile.release.opt-level=3' -- "-Clink-arg=-T$root/user/user.ld")
-cp "$root/wasm/target/o3/x86_64-unknown-none/release/w2" "$out/w2-o3"
 echo "$out"
