@@ -17,6 +17,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
+use console::policy::Asked;
 use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
@@ -49,6 +50,8 @@ mod stick;
 mod alias;
 #[path = "shell/volumes.rs"]
 mod volumes;
+
+mod policy;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -429,6 +432,9 @@ struct Jobs {
     library_pending: Option<nacre_linker::list::Hash>,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
+    /// What a policy gives the program that `launch` is to start: with it, that
+    /// is shown and asked about first.
+    showing: Option<policy::Showing>,
 }
 
 impl Write for Jobs {
@@ -977,6 +983,9 @@ impl Jobs {
                 // As typed: the program reads it from the top.
                 None => path.into(),
             };
+            if let Some(showing) = &mut self.showing {
+                showing.path(&place, resolved, write, &opened);
+            }
             match place {
                 Place::Pool => {
                     self.files_there()?;
@@ -1030,6 +1039,9 @@ impl Jobs {
                 0 => 0,
                 _ => self.space(launch.space)?,
             };
+            if let Some(showing) = &mut self.showing {
+                showing.store = (launch.writes != 0).then_some(space);
+            }
             let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
             *folders = Some(Folders { capability, number, paths: opened_as });
         }
@@ -1396,6 +1408,10 @@ impl Jobs {
         if theirs >= pages as u64 {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
+        // Everything is read and checked, and what is handed over is there.
+        if let Some(showing) = self.showing.take() {
+            self.wanted(showing, read, pages)?;
+        }
         let start = Start {
             name: Name::new(name),
             image,
@@ -1739,6 +1755,9 @@ impl System for Jobs {
                         Some(name) => shell.place(name, at.path)?,
                         None => shell.unnamed()?,
                     };
+                    if let Some(showing) = &mut shell.showing {
+                        showing.program(&from, at.path);
+                    }
                     let interrupt = shell.interrupt;
                     let file = match from {
                         Place::Stick { called, session } => {
@@ -1782,7 +1801,8 @@ impl System for Jobs {
             let handed = folders.iter().flat_map(|f: &Folders| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
             let of_stick = on_stick.iter().flat_map(|s: &OnStick| s.paths.iter().map(|path| (path.as_str(), false)));
             for (opened, write) in held.iter().map(|(name, _)| (*name, false)).chain(handed).chain(of_stick) {
-                if opened.starts_with("/vol/") {
+                // With a policy it is in what is shown.
+                if opened.starts_with("/vol/") && self.showing.is_none() {
                     let option = if write { "--write" } else { "--read" };
                     writeln!(self, "{option}: it opens that as {opened}").map_err(|_| Refusal::Print)?;
                 }
@@ -1833,6 +1853,10 @@ impl System for Jobs {
             }
         }
         started
+    }
+
+    fn policy(&mut self, asked: Asked<'_>) -> Result<u32, Refusal> {
+        self.run_policy(asked)
     }
 
     /// `start` has said it, before the program could write.
@@ -2081,6 +2105,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,
+        showing: None,
         library_pending: None,
     })
 }
