@@ -33,12 +33,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the compiler for nacre
         run: |
-          python3 scripts/rust-std.py digest | tail -1 > rust-std/library.sha256
           (cd rust-std-trial && cargo +stable generate-lockfile -q) || (rustup toolchain install stable --profile minimal && cd rust-std-trial && cargo +stable generate-lockfile)
+          echo "=== the plain name"
+          python3 scripts/rust-std.py build rust-std-trial --keep-going 2>&1 | grep -E "^error|Invalid target|panicked" | head -20 || true
+          # A name `target-lexicon` reads: an unknown vendor, no OS. `target_os` still comes from the file.
+          cp rust-std/x86_64-unknown-nacre.json rust-std/x86_64-nacre-none.json
+          sed -i "s/x86_64-unknown-nacre.json/x86_64-nacre-none.json/" scripts/rust-std.py
           for features in "" runtime; do
             echo "=== features: [$features]"
             if python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going; then
-              b=target/rust-std/build/rust-std-trial/x86_64-unknown-nacre/release/w0-compile
+              b=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release/w0-compile
               ls -l $b; size $b
               CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features"
               echo "--- std functions in it"
