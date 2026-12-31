@@ -32,11 +32,14 @@ fn give_up_all_but(fs: &mut Fs<budget::Drive>) {
             fs.drop_commit(commit.sequence).unwrap();
         }
     }
-    // What waits for reuse is free before anything goes on.
-    for n in 0..4 {
+    // What waits for reuse is free before anything goes on: a checkpoint
+    // frees only so much of it.
+    let mut n = 0;
+    while n < 4 || fs.info().waiting_blocks > 1000 {
         let (mut txn, root) = (fs.begin(), fs.root());
         fs.create_file(&mut txn, &root, &format!("s{}.{n}", fs.head())).unwrap();
         fs.commit(txn, Durability::Durable).unwrap();
+        n += 1;
     }
 }
 

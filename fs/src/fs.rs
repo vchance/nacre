@@ -980,9 +980,10 @@ impl<D: BlockDevice> Fs<D> {
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
-        // first change, and has these then: they are counted as free.
+        // first change, and has as many of these then as one checkpoint
+        // frees: they are counted as free.
         let due = match self.next().checked_sub(REUSE_DELAY) {
-            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due(upto),
+            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due_next(upto),
             _ => 0,
         };
         PoolInfo {
@@ -1908,7 +1909,7 @@ impl<D: BlockDevice> Fs<D> {
                 // Blocks no older commit holds go straight to the waiting
                 // runs, and a change that removes them shrinks the tree: the
                 // look at what changed nodes hold does not see them.
-                if self.st.space.unwritten_runs() > UNWRITTEN_RUNS {
+                if self.st.space.deferred_runs() > UNWRITTEN_RUNS {
                     self.checkpoint()?;
                 }
                 if self.changed_keys >= CHANGED_LOOK {
