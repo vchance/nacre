@@ -36,6 +36,8 @@ fn world() -> World {
     let notification = rig.notification();
     let endpoint = rig.endpoint();
     let reply = rig.reply();
+    // The last slot, 4: a print capability.
+    let print = rig.service(crate::object::Service::Print);
     let budget = rig.budget(BUDGET);
     let p = rig.spawn(
         &[
@@ -43,6 +45,7 @@ fn world() -> World {
             (notification, rights::SIGNAL | rights::WAIT),
             (endpoint, rights::SEND | rights::RECEIVE | rights::GRANT),
             (reply, 0),
+            (print, rights::WRITE),
         ],
         budget,
     );
@@ -145,7 +148,7 @@ fn device_memory_is_mapped_uncached_never_executable_and_never_charged_as_ram() 
     let entry = w.entry(w.p, AT + 0x1_0000).expect("mapped");
     assert!(entry.device && !entry.writable && !entry.executable);
     // The kernel does not read device registers for a program.
-    w.refused(call::WRITE, [AT, 8, 0, 0], status::BAD_ADDRESS);
+    w.refused(call::PRINT, [4, AT, 8, 0], status::BAD_ADDRESS);
     // Not executable: the capability has no such right.
     let child = w.ok(call::DOMAIN_CREATE, [B, 0, 0, 0]);
     w.refused(
@@ -616,12 +619,12 @@ fn a_line_of_the_log_ends_the_programs_open_one_and_says_so_once() {
     assert_eq!(w.serial(port, b"> ls"), (3, false));
     w.rig.world.serial_takes(16);
     assert_eq!(w.serial(port, b"s"), (1, false));
-    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    w.rig.ok(w.p, call::PRINT, [4, 0, 0, 0]);
     assert_eq!(w.rig.world.output(), b"> ls\r\n");
     assert_eq!(w.serial(port, b"-l"), (0, true));
     assert_eq!(w.serial(port, b"> ls\r\n"), (6, false));
     // A line that ended needs nothing before the kernel's, and nothing is cut.
-    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    w.rig.ok(w.p, call::PRINT, [4, 0, 0, 0]);
     assert_eq!(w.serial(port, b"x\r\n"), (3, false));
     assert_eq!(w.rig.world.output(), b"> ls\r\n> ls\r\nx\r\n");
 }
@@ -750,9 +753,9 @@ impl World {
         }
     }
 
-    /// A line of the log, from the program's `WRITE`.
+    /// A line of the log, from the program's `PRINT`.
     fn log_line(&mut self) {
-        self.rig.ok(self.p, call::WRITE, [0, 0, 0, 0]);
+        self.rig.ok(self.p, call::PRINT, [4, 0, 0, 0]);
     }
 
     /// The kernel ends a line the console has open on `port`.

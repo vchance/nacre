@@ -7,6 +7,35 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 6.0 (2026-12-31): printing needs a capability
+
+**Approved by the owner 2026-12-31:** "Printing through the kernel needs a
+permission. That becomes kernel version 6.0, and all programs are adapted to
+it." A major version: a 5.x program is refused at its start by `rt`'s version
+check, and cannot say so (it has no way to print). Design:
+`docs/design-write-capability.md`. This entry has two parts, one for each
+change; each change writes its own lines.
+
+**Printing** (this part is written by the print change):
+
+- `WRITE` (call 0) is retired: it is in `call::RETIRED` and returns `INVALID`,
+  as an unknown number does. The number is never reused.
+- New `PRINT (service, address, length)`, call 68. The service is a print
+  capability (`Service::Print`, right `WRITE`), which the kernel gives the root
+  task in `boot::PRINT_SLOT` (5; the images move up to slots 6 and on). A
+  capability with a badge prints at most 32 bytes a call, as a line of its own
+  that starts `[badge] `, with every byte that is not printable ASCII (or tab
+  and newline) written as `?`. One without a badge prints up to 256 bytes as
+  `WRITE` did, and only the root task holds one, to hand on.
+- `abi::PRINT_SLOT` (30): where `rt` looks for the program's print capability,
+  beside `BUDGET_SLOT`. `rt::write` and `println!` use it; a program without
+  one cannot print, and `rt`'s panic handler then faults on purpose, so the
+  kernel's own fault line says where.
+- The metrics bucket and name of number 0, `write`, are `print`'s.
+
+**Limits** (written by the change that builds `LIMITS`, call 69): see its own
+section below when it is in.
+
 ## 5.2 (2026-12-31): a driver may ask for MSI
 
 **Approved by the owner 2026-12-31.** A minor version: a program that passed

@@ -147,9 +147,8 @@ pub fn check(status: u64) -> Result<(), Error> {
 /// capability (`abi::PRINT_SLOT`, `call::PRINT`). Through a capability with a
 /// badge the kernel takes 32 bytes at a time and writes each call as a line of
 /// its own, so a longer text goes in pieces of that size once the kernel has
-/// said so. A program with no print capability writes with the retired call 0
-/// until this library is built for 6.0 (the last step of
-/// `docs/design-write-capability.md`).
+/// said so. A program that holds none gets `Error::NoCapability`: there is no
+/// other way to print (`docs/design-write-capability.md`).
 pub fn write(bytes: &[u8]) -> Result<(), Error> {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
     /// The capability takes only short texts: it has a badge.
@@ -159,7 +158,6 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
     if !SHORT.load(Relaxed) {
         match print(bytes) {
             Err(Error::BadAddress) if bytes.len() > abi::print::MAX => SHORT.store(true, Relaxed),
-            Err(Error::NoCapability) => return legacy_write(bytes),
             other => return other,
         }
     }
@@ -167,14 +165,6 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
         print(piece)?;
     }
     Ok(())
-}
-
-fn legacy_write(bytes: &[u8]) -> Result<(), Error> {
-    syscall(
-        call::WRITE,
-        [bytes.as_ptr() as u64, bytes.len() as u64, 0, 0],
-    )
-    .map(drop)
 }
 
 pub fn exit() -> ! {
@@ -1086,8 +1076,31 @@ macro_rules! program {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("panic: {}", info.message());
-    exit()
+    let mut line = Line::new();
+    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("panic: {}\n", info.message()));
+    // With a print capability the message is said and the program exits. Without
+    // one it cannot say it: it faults on purpose, so that the kernel's own line
+    // names the domain and where, and the program's parent sees a fault and not
+    // a clean exit.
+    match write(line.as_bytes()) {
+        Ok(()) => exit(),
+        Err(_) => fault_on_purpose(),
+    }
+}
+
+/// Ends the program with a fault the kernel reports: an undefined instruction.
+fn fault_on_purpose() -> ! {
+    // SAFETY: an instruction that is undefined on purpose, which raises the
+    // fault and does not return; it reads and writes nothing.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn, nomem, nostack))
+    }
+    // SAFETY: as above, with the breakpoint instruction.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #0", options(noreturn, nomem, nostack))
+    }
 }
 
 /// The registers of a device: `pages` pages at physical `base`, asked for with

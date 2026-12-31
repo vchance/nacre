@@ -105,3 +105,39 @@ a 5.x program ends with nothing said.
 Kernel lines: the old `write` (about 30) and its dispatch arm go; `print` (about 40, with the tag and
 sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; counted at the end with
 `scripts/unsafe-lines.py` and `wc`. No new `unsafe`. The hold bound falls and AArch64 is bounded.
+
+## 8. As built, and what changed from the design above
+
+- **Who holds what.** The root task derives one capability into `abi::PRINT_SLOT` (30) of itself. Every
+  program started through `user::spawn` gets a copy of its parent's there, unless the caller named another
+  (the root's own start helper may badge it). A program a program starts holds the print capability its
+  parent held, with the badge it had. So in `full` the shell's programs print through the shell's capability
+  and not through `out`: `out` is the console handle for input and output a program means to show, and
+  `println!` lines of fault and restart are not that. This differs from section 3.
+- **Tags are built and off.** The kernel tags, cuts to 32 bytes and sanitises for a capability with a badge
+  (host tests). The root hands every program a badge-0 capability, because the test matrix anchors lines of
+  programs with `^` (`^net: `, `^igb: `) in the machines with the shell too, and a tag in front breaks them.
+  Turning tags on is one switch in the root task (`TAGGED`) and a matrix that takes an optional `[name] `
+  prefix; it is a separate change. Until then every program holds a badge-0 capability, and that is the
+  long hold of 256 bytes today's `WRITE` has, for whoever has the capability: a program can hold a core with
+  interrupts masked for about 22 ms at 115200 baud. What is changed is that it must be given the capability,
+  and the root can leave it out for a program it does not trust.
+- **A badge passes on and cannot change.** A holder of a badged capability cannot derive another badge from it
+  or remove its own (host test). A program that starts programs passes its own on.
+- **A driver that holds the capability can print without a pause.** It is not rate-limited. What the root can do
+  is not give it one (the driver then cannot print, and faults on a panic), or give it one with a badge, which
+  limits one call to 32 bytes and tags it, when tags are on.
+- **A panic without the capability is a fault on purpose** (`ud2` on x86, `brk` on AArch64). The kernel
+  prints one line of its own for each such domain, as for any fault, and the domain ends with `how` = FAULT,
+  where a panic with the capability ends with EXIT. A supervisor that restarts a program on a fault but not
+  on an exit will now restart one that panics without a capability; and a program that may create domains
+  could make one that faults, again and again, a line each time. Not solved: it is the same as any program
+  that faults on purpose today.
+- **No kernel line for call 0.** A program built for 5.x that calls it gets `INVALID` and says nothing; the
+  version check in its own `rt` runs first and refuses it, silently, so the shell reads "ended without an
+  exit code" for it. What is missing to tell that apart: a program file records no ABI, and the status page has
+  no code for "built for another kernel". The cheap fix is in the shell's `say_exit`: a program that ends
+  with no exit code and no fault within its first second is probably that; the better one is a code in the
+  status page that `rt`'s check sets before it exits.
+- **Metrics.** Number 68 and the retired 0 are counted in bucket 0, now called `print`; no counter layout
+  changed.

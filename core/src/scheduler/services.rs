@@ -109,7 +109,7 @@ impl<H: Host> Scheduler<H> {
             .ok_or(status::BAD_ADDRESS)?;
         let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
         {
-            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::WRITE));
+            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::PRINT));
             let mut locked = slow.view();
             let d = self.domain_of(i);
             // A kernel copy of program memory holds the domain's memory lock

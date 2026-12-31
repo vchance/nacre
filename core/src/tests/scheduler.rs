@@ -129,7 +129,7 @@ fn spawn_refuses_what_it_cannot_start() {
 #[test]
 fn an_unknown_or_retired_system_call_returns_invalid() {
     let (mut rig, p, _) = one(&[]);
-    for number in [99, call::RETIRED[0], call::RETIRED[1], u64::MAX] {
+    for number in [99, call::RETIRED[0], call::RETIRED[1], call::RETIRED[2], u64::MAX] {
         assert_eq!(
             rig.call(p, number, [0; 4]),
             Outcome::Reply([status::INVALID, 0, 0]),
@@ -167,66 +167,6 @@ fn exit_ends_the_process_and_gives_back_all_it_used() {
     // `started` is told the domain's slot, not the thread's.
     let d = rig.domain(p);
     assert_eq!(rig.world.started(), [d, d]);
-}
-
-#[test]
-fn write_prints_what_the_program_holds() {
-    let (mut rig, p, _) = one(&[]);
-    let at = USER_BASE as u64;
-    assert_eq!(rig.call(p, call::WRITE, args(at, 5)), Outcome::Reply(OK));
-    assert_eq!(rig.world.output(), b"nacre");
-    // Nothing at all is fine too.
-    assert_eq!(rig.call(p, call::WRITE, args(at, 0)), Outcome::Reply(OK));
-    assert_eq!(rig.world.output(), b"nacre");
-    rig.check();
-}
-
-#[test]
-fn write_checks_its_arguments() {
-    let (mut rig, p, _) = one(&[]);
-    let at = USER_BASE as u64;
-    let bad = failed(status::BAD_ADDRESS);
-    // Not mapped, in the kernel's half, past the end of the address space.
-    assert_eq!(
-        rig.call(p, call::WRITE, args(at + 64 * PAGE_SIZE as u64, 1)),
-        bad
-    );
-    assert_eq!(rig.call(p, call::WRITE, args(0, 1)), bad);
-    assert_eq!(rig.call(p, call::WRITE, args(u64::MAX, 1)), bad);
-    assert_eq!(rig.call(p, call::WRITE, args(u64::MAX - 3, 8)), bad);
-    // Too long, or only partly mapped.
-    assert_eq!(rig.call(p, call::WRITE, args(at, 257)), bad);
-    assert_eq!(rig.call(p, call::WRITE, args(at, u64::MAX)), bad);
-    assert_eq!(
-        rig.call(p, call::WRITE, args(at + PAGE_SIZE as u64 - 4, 8)),
-        bad
-    );
-    assert_eq!(rig.world.output(), b"");
-    assert!(rig.alive(p));
-}
-
-#[test]
-fn the_longest_write_is_256_bytes() {
-    let mut rig = Rig::new(BIG);
-    let budget = rig.budget(BUDGET);
-    let bytes = vec![b'x'; 300];
-    let image = crate::tests::elf::image(
-        USER_BASE as u64,
-        183,
-        &[crate::tests::elf::load_segment(
-            crate::tests::elf::EXECUTE,
-            USER_BASE,
-            300,
-            300,
-        )],
-        &bytes,
-    );
-    let p = rig.try_spawn_image(&image, &[], budget).unwrap();
-    assert_eq!(
-        rig.call(p, call::WRITE, args(USER_BASE as u64, 256)),
-        Outcome::Reply(OK)
-    );
-    assert_eq!(rig.world.output().len(), 256);
 }
 
 /// Every call that takes a capability fails the same way for these.
@@ -1816,12 +1756,6 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
             _ => u64::MAX,
         };
         let arguments = match number {
-            call::WRITE => [
-                USER_BASE as u64 + u64::from(a % 12),
-                u64::from(b % 12),
-                0,
-                0,
-            ],
             call::CALL | call::SEND => [
                 slot(a) & 0xffff | u64::from(c % 6) << 32,
                 u64::from(b) | u64::from(c & 1) << 32,
@@ -1899,8 +1833,11 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
 }
 
 #[test]
-fn write_reads_shared_memory_across_a_page_boundary_through_the_window() {
-    let (mut rig, p, _) = one(&[]);
+fn print_reads_shared_memory_across_a_page_boundary_through_the_window() {
+    let mut rig = Rig::new(BIG);
+    let print = rig.service(crate::object::Service::Print);
+    let budget = rig.budget(BUDGET);
+    let p = rig.spawn(&[(print, rights::WRITE)], budget);
     let slot = BUDGET_SLOT as u64;
     let made = rig.ok(p, call::ALLOCATE, args(slot, 2));
     assert_eq!(rig.call(p, call::MAP, args(made[1], AT)), Outcome::Reply(OK));
@@ -1918,7 +1855,7 @@ fn write_reads_shared_memory_across_a_page_boundary_through_the_window() {
     }
     let before = rig.world.window_maps();
     assert_eq!(
-        rig.call(p, call::WRITE, args(AT + PAGE_SIZE as u64 - 4, 8)),
+        rig.call(p, call::PRINT, [0, AT + PAGE_SIZE as u64 - 4, 8, 0]),
         Outcome::Reply(OK)
     );
     assert_eq!(rig.world.output(), b"abcdefgh");

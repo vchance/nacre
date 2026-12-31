@@ -121,7 +121,6 @@ pub const WORDS: usize = 8;
 pub const BUDGET_SLOT: usize = abi::BUDGET_SLOT;
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
-const MAX_WRITE: usize = 256;
 
 /// What the scheduler needs from the kernel it runs in. Everything is an
 /// associated function, as in `Arch`: there is one kernel, and the scheduler
@@ -2297,10 +2296,6 @@ impl<H: Host> Scheduler<H> {
             call::RANGE_INFO => self.range_info_call(i, args),
             call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
             call::REGION_MAP | call::REGION_UNMAP => self.region_change_call(i, number, args),
-            call::WRITE => {
-                let reply = self.write(i, args[0], args[1]);
-                self.complete(i, reply)
-            }
             call::PRINT => {
                 let reply = self.print(i, args[0], args[1], args[2]);
                 self.complete(i, reply)
@@ -2310,37 +2305,6 @@ impl<H: Host> Scheduler<H> {
                 slow.view().syscall(i, number, args)
             }
         }
-    }
-
-    /// `WRITE` by thread `i`: copies the text under the global lock, which
-    /// keeps the program's memory there, and writes it out under the console
-    /// lock alone, so that a slow port stalls no other core's calls. The core
-    /// that writes still has interrupts masked (`docs/realtime.md`).
-    fn write(&self, i: usize, address: u64, length: u64) -> Reply {
-        let mut buffer = [0; MAX_WRITE];
-        let text = usize::try_from(length)
-            .ok()
-            .and_then(|n| buffer.get_mut(..n));
-        let text = text.ok_or(status::BAD_ADDRESS)?;
-        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
-        {
-            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::WRITE));
-            let mut locked = slow.view();
-            let d = self.domain_of(i);
-            // A kernel copy of program memory holds the domain's memory lock
-            // (`docs/design-fault-locking.md` section 3.1), as this one does
-            // the world too.
-            let mut guard = self.memory(d);
-            let memory = &locked.domain(d).memory;
-            if !guard.get_mut(memory).space.read(address, text) {
-                return Err(status::BAD_ADDRESS);
-            }
-        }
-        self.console_write();
-        let mut console = self.console.lock();
-        H::serial_break(console.kernel().bytes());
-        H::output(text);
-        DONE
     }
 
     /// A line of the kernel's log, kept whole.

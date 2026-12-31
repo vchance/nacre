@@ -39,12 +39,15 @@ const _: () = assert!(PRINT_SLOT < BUDGET_SLOT);
 
 /// System call numbers.
 pub mod call {
-    /// (address, length)
+    /// Retired in 6.0 (it was `WRITE (address, length)`, which needed no
+    /// capability): in `RETIRED`, it returns `status::INVALID`. Printing is
+    /// `PRINT`, through a capability.
     pub const WRITE: u64 = 0;
     pub const EXIT: u64 = 1;
-    /// Retired: the numbers 2 and 3 were the one-word `SEND` and `RECEIVE`.
-    /// They return `status::INVALID`, as any unknown number does.
-    pub const RETIRED: [u64; 2] = [2, 3];
+    /// Retired: the numbers 2 and 3 were the one-word `SEND` and `RECEIVE`, and
+    /// 0 the `WRITE` that needed no capability. They return `status::INVALID`,
+    /// as any unknown number does, and are never reused.
+    pub const RETIRED: [u64; 3] = [2, 3, 0];
     /// (notification)
     pub const SIGNAL: u64 = 4;
     /// (notification, mask: 0 for every bit, -, deadline: the time to give up,
@@ -1071,8 +1074,8 @@ pub mod message {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 5;
-pub const VERSION_MINOR: u64 = 2;
+pub const VERSION_MAJOR: u64 = 6;
+pub const VERSION_MINOR: u64 = 0;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
