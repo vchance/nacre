@@ -12,7 +12,7 @@ use crate::Error;
 use crate::conflict::{ConflictLog, OpenSince};
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{
-    self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KNOWN_INCOMPAT,
+    self, CHUNK_SHIFT_MIN, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KNOWN_INCOMPAT,
     KNOWN_RO_COMPAT, Kind, Label, NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS,
     Stamp, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION, VERSION_2, VolumeRecord, item, key, key_numbers, object_key, table,
 };
@@ -473,6 +473,9 @@ const REFUSALS: usize = 8;
 /// See [`Fs::stores_small`].
 pub const SMALL_CHUNK: usize = 64 << 10;
 
+
+/// See [`Fs::chunk_shift_for`].
+const CHUNKS_AHEAD: u64 = 1 << 20;
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;
@@ -1536,6 +1539,42 @@ impl<D: BlockDevice> Fs<D> {
         // The quick estimate is generous; count before giving history up.
         let nodes = self.tree.nodes(&mut self.st)?;
         Ok(self.needs(txn, Some(nodes)).with_nodes(copies))
+    }
+
+    /// The chunk size, as a shift, for a file that stores its first chunk or
+    /// is written anew by `txn`, `bytes` of it now: the largest from `most`
+    /// down to 16 KiB that the free space has places for, and 4 KiB where it
+    /// has none even of those. It asks for at least [`CHUNKS_AHEAD`] bytes of
+    /// places: a file is written in parts, and its size is not known.
+    ///
+    /// The file keeps what is chosen here until it is written anew, and a
+    /// write anew does not raise it again.
+    pub(crate) fn chunk_shift_for(&self, txn: &Txn, most: u8, bytes: u64) -> u8 {
+        /// The smallest chunk that is one run of a node's length.
+        const SHRUNK: u8 = 14;
+        if most <= SHRUNK {
+            return most;
+        }
+        // Where it is room that is short and not pieces of a size, history is
+        // given up for it, and what that frees is not known here.
+        let size = 1u64 << (most - 12);
+        if self.st.space.free_blocks < 2 * size * (2 * CHUNKS_AHEAD.div_ceil(1 << most) + 2) {
+            return most;
+        }
+        // The long runs that are to be written already.
+        let waiting = self.dirty_long
+            + txn
+                .changes()
+                .filter(|(_, over)| matches!(over, Change::Data(d) if blocks_of(d.len()) > NODE_BLOCKS))
+                .count() as u64;
+        for shift in (SHRUNK..=most).rev() {
+            let own = bytes.max(CHUNKS_AHEAD).div_ceil(1 << shift);
+            // As [`Self::enough`] counts places.
+            if self.st.space.slots(1 << (shift - 12), 2 * (waiting + own) + 2) {
+                return shift;
+            }
+        }
+        CHUNK_SHIFT_MIN
     }
 
     /// Whether the free space holds what `needs` asks for and what earlier

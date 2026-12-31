@@ -54,6 +54,12 @@ fn main() {
         grow(&mut rig, &format!("rest{n}"), 17, u64::MAX);
     }
     said("the drive filled, history given up");
+    // The later of them were written into the holes, in smaller chunks: they go
+    // again, and leave the holes to what follows.
+    for n in 1..5u8 {
+        let name = format!("rest{n}");
+        rig.ok(0, op::REMOVE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+    }
     let holes = grow(&mut rig, "z", 12, u64::MAX) * 16;
     assert!(holes > every / 4, "{holes}");
     said("a file in the holes");
