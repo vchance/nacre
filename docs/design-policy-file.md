@@ -32,9 +32,10 @@ required = false         # nobody has signed it
 
 ```
 > run --policy /etc/tool.toml /bin/tool a.txt
-tool may
+/bin/tool may
   read       /src
-  change     /out, 64 MiB at most
+  change     /out
+  store      64 MiB at most, in what it may change
   memory     8 MiB
   clock      time since the start (every program can read it)
   not        date and time, random numbers, network
@@ -220,6 +221,25 @@ gains both rights.
 | 2 | Ask before each start until the file was allowed? `--lib` is taken without a question | **Ask.** A typed path to a library names one thing; a policy file can hold anything |
 | 3 | After `policy allow`, does plain `run` use the policy? | **Yes**, and it says so in one line |
 | 4 | Build stage 1 now, or after the file system and 6.0 are settled? | **After.** It changes the shell, as several open branches do |
+
+## 11. Stage 1 as built
+
+`console/src/toml.rs` reads, `console/src/policy.rs` says what it means and how it is shown, both without a heap;
+`user/src/bin/shell/policy.rs` is the shell's part. The test files are in `console/tests/policies`, the comparison with
+`toml` is the fuzz target `policy`, and the boot is `x86-full-lib-policy`. Where the text above left something open, the
+stricter reading was taken:
+
+- **The program is a file.** A program of the image has no file and no folder, so `--policy` refuses it.
+- **A path begins with `/` or with a volume's name.** `src` would be below the working folder in watoots and below the top
+  folder here. A path with `\` is refused too, since on a stick `\u{2e}` is another way to write a dot.
+- **Sizes are whole numbers of bytes, or have `KiB`, `MiB` or `GiB`.** watoots also takes `MB` and `M`, which are not
+  what `--mem 8M` means. `memory` is rounded down to whole pages; `--mem` rounds up.
+- **`[permissions.fs]` is refused**, and `"text"` with a `\` in it: a file for both systems writes `fs.read =` and `'text'`.
+- **More limits of the reader:** 32 keys, 8 tables, names of 64 letters, and 4 `--var`.
+- **The question** is asked when nothing has come from the keyboard for 0.2 s. What came before is thrown away, also a
+  line that was begun. Paths are never cut; where the list is longer than the screen, a line says so.
+- **`env = {}` and `clocks = "monotonic"`** would give nothing more, but are refused with the other keys of stage 2. So
+  each of watoots' 13 policies is refused as it is.
 
 **Not checked:** how much the shell's image grows; whether one line is enough to show long paths on an 80-column
 screen; whether `timeout` needs a thread of the shell; and how watoots' C and C++ users write their policies.
