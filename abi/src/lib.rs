@@ -32,6 +32,10 @@ pub const SLOTS: usize = 64;
 /// The slot every program starts with its budget in.
 pub const BUDGET_SLOT: usize = 31;
 const _: () = assert!(BUDGET_SLOT < SLOTS);
+/// The slot a program holds its print capability in, if it has one
+/// (`call::PRINT`): the one beside the budget's. The root task puts it there.
+pub const PRINT_SLOT: usize = 30;
+const _: () = assert!(PRINT_SLOT < BUDGET_SLOT);
 
 /// System call numbers.
 pub mod call {

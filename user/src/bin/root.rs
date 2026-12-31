@@ -11,7 +11,7 @@ use crate::spots::{SEED_AT, WRITE_CODE_AT, WRITE_MAILBOX_AT};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, SEED_SLOT};
+use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, PRINT_SLOT, SEED_SLOT};
 use user::boot::Boot;
 use user::device_memory;
 use user::link::lazy::{NOWHERE, PAGE_AT};
@@ -84,6 +84,10 @@ mod usbreport;
 /// The USB controller and its device list (stage U4, `docs/design-usb.md`).
 #[path = "root/usb.rs"]
 mod usb;
+
+/// Whether the programs it starts print as lines of their own, each tagged
+/// with its name: in a kernel with the shell. Set once, before the first start.
+static TAGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
     Give {
@@ -184,11 +188,15 @@ fn start_image_kept(
     };
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); abi::SLOTS];
     gives[..capabilities.len()].copy_from_slice(capabilities);
+    // What it prints goes out as its own lines, tagged with its name, in a
+    // kernel with the shell; in the others as it is, for the tests' scripts.
+    let badge = if TAGGED.load(Relaxed) { abi::print::badge(name) } else { 0 };
+    gives[capabilities.len() + 1] = give(PRINT_SLOT as u64, abi::PRINT_SLOT as u64, WRITE, badge);
     let program = Program {
         name,
         image,
         argument,
-        capabilities: &gives[..capabilities.len() + 1],
+        capabilities: &gives[..capabilities.len() + 2],
         starts_programs,
     };
     match spawn_with(&program, budget, stack_pages, ready) {
@@ -2490,11 +2498,12 @@ fn main(argument: usize) {
     }
     // The kernel filled these, and the library cannot know of it
     // (`Boot::read` reserves the information's and the images').
-    for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT] {
+    for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT, PRINT_SLOT] {
         user::slots::reserve(slot as u64);
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
+        TAGGED.store(true, Relaxed);
         if let Err(what) = interactive(&boot) {
             println!("root: could not start the shell: {what}");
         }
