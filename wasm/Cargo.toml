@@ -21,6 +21,7 @@ wasmtime = { version = "=48.0.12", default-features = false, features = ["runtim
 # Our own crates of this workspace and of the repository (`scripts/third-party.py` lists the repository's: WASM_OWN_CRATES).
 nacre-wasm-engine = { path = "engine" }
 nacre-rt = { path = "../rt" }
+nacre-start = { path = "../start" }
 
 # The repository's release profile (programs are built with it).
 [profile.release]

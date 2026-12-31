@@ -525,8 +525,8 @@ def wasm_own_problems():
 # list and is seen in review.
 OWN_CRATES = {"nacre-rt": "rt", "nacre-net": "net", "nacre-tlswire": "tlswire", "nacre-ring": "ring", "nacre-sha256": "sha256",
               "abi": "abi", "loader": "loader"}
-# What the `wasm` runner is made with: `nacre-rt` and what it uses; not the TLS wire crate.
-WASM_OWN_CRATES = {k: v for k, v in OWN_CRATES.items() if k != "nacre-tlswire"}
+# What the `wasm` runner is made with: `nacre-rt` and what it uses, and `nacre-start` (the bytes of a start block); not the TLS wire crate.
+WASM_OWN_CRATES = {**{k: v for k, v in OWN_CRATES.items() if k != "nacre-tlswire"}, "nacre-start": "start"}
 OWN_PACKAGE_KEYS = {"name", "version", "edition", "description", "license", "publish", "rust-version", "authors", "repository"}
 OWN_TABLES = {"package", "lib", "dependencies", "dev-dependencies", "features", "lints"}
 OWN_LIB_KEYS = {"name", "test", "bench", "doctest"}

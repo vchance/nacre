@@ -3,6 +3,7 @@
 //! (or by the caller) becomes a trap that names it (`define_unknown_imports_as_traps`), and the runner goes on.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -10,6 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use wasmtime::component::{Accessor, Component, Instance, Linker};
 use wasmtime::{Engine, Error, Result, Store};
 
+use crate::cli::{Cli, Exit, add_cli};
 use crate::exec::{Pause, block_on};
 use crate::now;
 
@@ -90,6 +92,8 @@ pub struct Loaded {
     pub load_ns: u64,
     /// The names of what it imports.
     pub imports: Vec<String>,
+    /// The name it exports `wasi:cli/run` under, if it does: a command.
+    run_name: Option<String>,
 }
 
 /// Reads a file made by the compiler tool, gives it the clocks and random numbers and what `extra` adds, and instantiates.
@@ -99,57 +103,64 @@ pub struct Loaded {
 /// `bytes` must be a file made by our compiler tool (`nacre_wasm_engine::config`, Pulley), or one a person chose to trust:
 /// Wasmtime runs it as native code is run, with all the rights of the program, and checks nothing of it
 /// (docs/design-wasm-programs.md section 1). It is not sandboxed by WebAssembly.
-pub unsafe fn load(engine: &Engine, bytes: &[u8], extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
+pub unsafe fn load(engine: &Engine, bytes: &[u8], cli: Option<&Arc<Cli>>, extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
     let start = now();
     // SAFETY: the caller's: the file is trusted as a native program is.
     let component = unsafe { Component::deserialize(engine, bytes)? };
     let imports: Vec<String> = component.component_type().imports(engine).map(|(name, _)| name.to_string()).collect();
     let mut linker = Linker::<()>::new(engine);
     add_clocks_and_random(&mut linker, &imports)?;
+    if let Some(cli) = cli {
+        add_cli(&mut linker, &imports, cli)?;
+    }
+    let run_name = component.component_type().exports(engine).map(|(name, _)| name).find(|name| name.starts_with("wasi:cli/run@0.3.")).map(ToString::to_string);
     extra(&mut linker)?;
     linker.define_unknown_imports_as_traps(&component)?;
     let mut store = Store::new(engine, ());
-    let instance = block_on(linker.instantiate_async(&mut store, &component))?;
-    Ok(Loaded { store, instance, load_ns: now() - start, imports })
+    let instance = block_on(linker.instantiate_async(&mut store, &component))??;
+    Ok(Loaded { store, instance, load_ns: now() - start, imports, run_name })
 }
 
 impl Loaded {
+    /// Runs a command: the component's `wasi:cli/run`. Gives the exit status (0 for `ok`, 1 for `error`, or the code of
+    /// `exit-with-code`). A trap, or a component that is no command, is an `Err`: a refusal, for [`plain`] to say.
+    pub fn run_command(&mut self) -> Result<u32> {
+        let name = self.run_name.clone().ok_or_else(|| Error::msg("the component has no `wasi:cli/run`: it is not a command"))?;
+        let missing = || Error::msg("the component's `wasi:cli/run` has no `run`");
+        let instance = self.instance.get_export_index(&mut self.store, None, &name).ok_or_else(missing)?;
+        let run = self.instance.get_export_index(&mut self.store, Some(&instance), "run").ok_or_else(missing)?;
+        let f = self.instance.get_typed_func::<(), (core::result::Result<(), ()>,)>(&mut self.store, &run)?;
+        let said = block_on(self.store.run_concurrent(async |accessor| -> Result<(core::result::Result<(), ()>,)> {
+            f.call_concurrent(accessor, ()).await
+        }));
+        match said.and_then(|r| r).and_then(|r| r) {
+            Ok((result,)) => Ok(u32::from(result.is_err())),
+            Err(e) => match e.root_cause().downcast_ref::<Exit>() {
+                Some(Exit(code)) => Ok(*code),
+                None => Err(e),
+            },
+        }
+    }
+
     /// Calls an export that takes nothing and gives a list of numbers.
     pub fn call_list(&mut self, name: &str) -> Result<Vec<u64>> {
         let f = self.instance.get_typed_func::<(), (Vec<u64>,)>(&mut self.store, name)?;
-        let (list,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(Vec<u64>,)> { f.call_concurrent(accessor, ()).await }))??;
+        let (list,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(Vec<u64>,)> { f.call_concurrent(accessor, ()).await }))???;
         Ok(list)
     }
 
     /// Calls an export that takes a number and gives one. A trap is an `Err`: the runner goes on, a trap is a refusal.
     pub fn call_number(&mut self, name: &str, n: u32) -> Result<u32> {
         let f = self.instance.get_typed_func::<(u32,), (u32,)>(&mut self.store, name)?;
-        let (r,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(u32,)> { f.call_concurrent(accessor, (n,)).await }))??;
+        let (r,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(u32,)> { f.call_concurrent(accessor, (n,)).await }))???;
         Ok(r)
     }
 }
 
-/// Text from a component, or about one, as one safe line for a person: control characters (a newline, an escape sequence)
-/// are written out, so that it cannot move the cursor, end the line or pass for a line of the runner's.
-pub fn escape(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_control() {
-            out.push_str(&alloc::format!("\\u{{{:x}}}", u32::from(c)));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+pub use crate::text::escape;
 
 /// An error as one plain line for a person: for an import that was not given, what the component asked for; for a trap, its
 /// reason; no backtrace. Escaped (see [`escape`]).
 pub fn plain(e: &Error) -> String {
-    let root = alloc::format!("{}", e.root_cause());
-    let line = match root.strip_prefix("unknown import: `").and_then(|r| r.strip_suffix("` has not been defined")) {
-        Some(name) => alloc::format!("the component asked for `{name}`, which it is not given"),
-        None => root,
-    };
-    escape(&line)
+    crate::text::line(&alloc::format!("{}", e.root_cause()))
 }

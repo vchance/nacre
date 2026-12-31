@@ -394,6 +394,10 @@ name = "nacre-sha256"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-start"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-wasm-engine"
 version = "0.0.0"
 dependencies = [
@@ -405,6 +409,7 @@ name = "nacre-wasm-runner"
 version = "0.0.0"
 dependencies = [
  "nacre-rt",
+ "nacre-start",
  "nacre-wasm-engine",
 ]
 

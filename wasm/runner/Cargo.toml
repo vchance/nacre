@@ -16,6 +16,12 @@ path = "src/w1.rs"
 name = "w1-smash"
 path = "src/smash.rs"
 
+# `w2` runs a component that is a command (part 2b): arguments, standard streams, exit status.
+[[bin]]
+name = "w2"
+path = "src/w2.rs"
+
 [dependencies]
 nacre-wasm-engine.workspace = true
 nacre-rt.workspace = true
+nacre-start.workspace = true

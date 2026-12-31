@@ -5,9 +5,11 @@
 
 extern crate alloc;
 
+mod cli;
 mod exec;
 mod host;
 mod stacks;
+mod text;
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
@@ -18,6 +20,7 @@ use wasmtime::{Config, Engine, Result};
 /// The runtime itself, for the programs that link the engine: one dependency, one version.
 pub use wasmtime;
 
+pub use cli::{Cli, Exit};
 pub use exec::{Pause, block_on};
 pub use host::{Loaded, add_clocks_and_random, escape, load, plain};
 pub use stacks::{GUARD, StackSource, Stacks};

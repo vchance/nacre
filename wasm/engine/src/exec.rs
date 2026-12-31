@@ -1,11 +1,15 @@
 //! One thread, and a future run to its end on it: the timers of what waits, and what to do when everything does.
 
+use alloc::sync::Arc;
+use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Relaxed}};
 use core::task::{Context, Poll, Waker};
+
+use wasmtime::{Error, Result};
 
 use crate::{idle, now};
 
@@ -35,18 +39,43 @@ fn wake_due() -> bool {
     woke
 }
 
-/// Runs a future to its end on this thread. When it waits, wakes what is due, or else calls `idle`.
-pub fn block_on<F: Future>(future: F) -> F::Output {
+/// What wakes the future that `block_on` runs: a flag, which tells the loop that something is ready to be polled again.
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Relaxed);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// What a wait that nothing can end says.
+const STUCK: &str = "it waits for something that cannot happen";
+
+/// Runs a future to its end on this thread. When it waits it is polled again as soon as something wakes it; when a timer is due it
+/// is woken; when only timers are left, `idle` waits for the first. When it waits and nothing has woken it and there is no timer,
+/// nothing can ever end the wait (one thread, and everything that could wake it is on this thread): that is an error, not a spin.
+pub fn block_on<F: Future>(future: F) -> Result<F::Output> {
     let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
     loop {
         if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-            return value;
+            return Ok(value);
+        }
+        if woken.0.swap(false, AcqRel) {
+            continue;
         }
         if !wake_due() {
             // SAFETY: one thread, and not inside `Pause::poll`.
-            let until = unsafe { &*TIMERS.0.get() }.iter().map(|t| t.1).min().unwrap_or(u64::MAX);
-            idle(until);
+            let until = unsafe { &*TIMERS.0.get() }.iter().map(|t| t.1).min();
+            match until {
+                Some(until) => idle(until),
+                None => return Err(Error::msg(STUCK)),
+            }
         }
     }
 }

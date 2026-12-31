@@ -90,7 +90,7 @@ fn dive(loaded: &mut Loaded) {
 fn refusal(engine: &Engine) {
     // The date and time are not given: the component asked for them, and what it gets is a trap.
     // SAFETY: as in `main`: the probe of this build.
-    let loaded = unsafe { load(engine, PROBE, &give_ping) };
+    let loaded = unsafe { load(engine, PROBE, None, &give_ping) };
     let Ok(mut loaded) = loaded else { return wrong("refusal", "load") };
     match loaded.call_number("wall", 0) {
         Ok(v) => wrong("refusal", alloc::format!("the date and time were given ({v})")),
@@ -101,7 +101,7 @@ fn refusal(engine: &Engine) {
 fn overflow(engine: &Engine) {
     // The guest's own stack is limited (256 KiB): far past it is a trap in the guest, not a fault of the program.
     // SAFETY: as in `main`: the probe of this build.
-    let loaded = unsafe { load(engine, PROBE, &give_ping) };
+    let loaded = unsafe { load(engine, PROBE, None, &give_ping) };
     let Ok(mut loaded) = loaded else { return wrong("overflow", "load") };
     match loaded.call_number("dive", 1_000_000) {
         Ok(v) => wrong("overflow", alloc::format!("a recursion of a million levels returned {v}")),
@@ -117,7 +117,7 @@ fn main(_: usize) {
         Err(e) => return wrong("engine", alloc::format!("{e:#}")),
     };
     // SAFETY: PROBE is the component this build was made with, compiled by our own tool (scripts/wasm-build.sh).
-    let mut loaded = match unsafe { load(&engine, PROBE, &give_ping) } {
+    let mut loaded = match unsafe { load(&engine, PROBE, None, &give_ping) } {
         Ok(l) => l,
         Err(e) => return wrong("load", alloc::format!("{e:#}")),
     };
