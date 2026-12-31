@@ -17,6 +17,12 @@ fn main() {
             let blocks: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 1 << 20]).collect();
             println!("grown: {}", blocks.iter().map(|b| b.iter().map(|&x| usize::from(x)).sum::<usize>()).sum::<usize>());
         }
+        // Most of `--mem 12M` in small blocks: past what the heap's doubling
+        // reaches, where it must still take what is left in few objects.
+        Some("fill") => {
+            let blocks: Vec<Box<[u8; 1000]>> = (0..10_000).map(|i| Box::new([i as u8; 1000])).collect();
+            println!("filled: {}", blocks.iter().map(|b| usize::from(b[999])).sum::<usize>());
+        }
         Some(code) => {
             println!("exiting with {code}");
             std::process::exit(code.parse().unwrap_or(2));

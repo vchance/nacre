@@ -16,6 +16,8 @@ library source is in the repository.
   rust-std.py digest           the digest of rust-src's library/ (to raise the pin)
 """
 
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -79,7 +81,7 @@ EDITS = [
              ("EXE_SUFFIX", ""), ("EXE_EXTENSION", "")))
      + '}\n\n#[cfg(target_os = "zkvm")]\npub mod os {'),
     # One thread, though the target has atomics: `std`'s single-threaded
-    # pieces refuse that unless excused, as VEXos is. Threads are S1.
+    # pieces refuse that unless excused, as VEXos is. Threads are S3.
     *((f"src/sys/{name}/no_threads.rs", 'not(target_os = "vexos"),', f'not(any(target_os = "vexos", {NACRE})),')
       for name in ("sync/condvar", "sync/mutex", "sync/once", "sync/rwlock", "thread_local")),
 ]
@@ -100,13 +102,25 @@ FILES = [
 ]
 
 
+# What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can
+# choose another compiler or other flags than the pinned ones.
+PASS = ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR")
+
+
 def environment():
-    env = dict(os.environ)
-    # What would choose another compiler or other flags than the pinned ones.
-    for name in ("RUSTUP_TOOLCHAIN", "RUSTC", "RUSTDOC", "RUSTFLAGS", "CARGO", "CARGO_ENCODED_RUSTFLAGS",
-                 "RUSTC_WRAPPER", "CARGO_TARGET_DIR", "NACRE_TEST_OLD_ABI"):
-        env.pop(name, None)
+    env = {name: os.environ[name] for name in PASS if name in os.environ}
+    # The toolchain is installed by `rust_src`, and nothing else installs one.
+    env["RUSTUP_AUTO_INSTALL"] = "0"
     return env
+
+
+@contextlib.contextmanager
+def locked():
+    """One at a time: the copy of the library is deleted and made again."""
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def rust_src():
@@ -148,11 +162,12 @@ def write(path, text):
 
 def prepare():
     source = rust_src()
-    want, have = read(DIGEST).split()[0], digest(source)
+    shutil.rmtree(COPY, ignore_errors=True)
+    shutil.copytree(source, COPY, symlinks=True)
+    # The copy is what is compiled, so it is what is held to the pin.
+    want, have = read(DIGEST).split()[0], digest(COPY)
     if want != have:
         raise SystemExit(f"rust-src's library is not the pinned one: digest {have}, pinned {want}")
-    shutil.rmtree(COPY, ignore_errors=True)
-    shutil.copytree(source, COPY)
     std = os.path.join(COPY, "std")
     for name, old, new in EDITS:
         path = os.path.join(std, name)
@@ -235,6 +250,7 @@ def verify():
     _, packages = build(os.path.join(HOME, "hello"))
     check_crates(packages)
     pinned = checksums()
+    wrong = []
     for (name, version), folder in sorted(outside(packages).items()):
         url = f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
         request = urllib.request.Request(url, headers={"User-Agent": "crate-verify"})
@@ -243,12 +259,13 @@ def verify():
         have = hashlib.sha256(data).hexdigest()
         if have != pinned[name, version]:
             raise SystemExit(f"{name} {version}: crates.io's archive is {have}, the lock says {pinned[name, version]}")
-        different, count = [], 0
+        different, count, archived = [], 0, set()
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             for member in archive:
                 if not member.isfile():
                     continue
                 relative = member.name.split("/", 1)[1]
+                archived.add(os.path.normpath(relative))
                 path = os.path.join(folder, relative)
                 count += 1
                 if not os.path.isfile(path):
@@ -257,27 +274,37 @@ def verify():
                 with open(path, "rb") as f:
                     if f.read() != archive.extractfile(member).read():
                         different.append(f"{relative} differs")
+        # Nothing but the archive's files, and the mark cargo leaves when it has unpacked one.
+        for at, folders, files in os.walk(folder):
+            for file in files + [f for f in folders if os.path.islink(os.path.join(at, f))]:
+                relative = os.path.relpath(os.path.join(at, file), folder)
+                if relative not in archived and relative != ".cargo-ok":
+                    different.append(f"{relative} is not in the archive")
+        wrong += [f"{name} {version}: {d}" for d in different]
         print(f"{name} {version}: {licence(folder)}; archive {have}; {count} files, "
               f"{len(different)} unlike the archive's: {', '.join(different[:8])}")
         print(f"  compiled from {folder}")
+    if wrong:
+        raise SystemExit("what was compiled is not what crates.io has:\n" + "\n".join(wrong))
 
 
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
-    if what == "digest":
-        print(digest(rust_src()))
-    elif what == "prepare":
-        prepare()
-    elif what == "build":
-        program = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(HOME, "hello")
-        made, packages = build(program, sys.argv[3:])
-        if program == os.path.join(HOME, "hello"):
-            check_crates(packages)
-        print(made)
-    elif what == "verify":
-        verify()
-    else:
+    if what not in ("digest", "prepare", "build", "verify"):
         raise SystemExit(__doc__)
+    with locked():
+        if what == "digest":
+            print(digest(rust_src()))
+        elif what == "prepare":
+            prepare()
+        elif what == "build":
+            program = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(HOME, "hello")
+            made, packages = build(program, sys.argv[3:])
+            if program == os.path.join(HOME, "hello"):
+                check_crates(packages)
+            print(made)
+        else:
+            verify()
 
 
 if __name__ == "__main__":

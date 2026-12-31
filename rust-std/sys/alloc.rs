@@ -7,7 +7,7 @@ use crate::cell::UnsafeCell;
 use crate::sync::atomic::AtomicBool;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sys::pal::abi;
-use crate::sys::pal::blocks::{Blocks, PAGE};
+use crate::sys::pal::blocks::{Blocks, PAGE, largest_object};
 use crate::sys::pal::sys::{HEAP, syscall};
 
 const FIRST_GROWTH: usize = 16;
@@ -69,38 +69,28 @@ fn allocate(next: &mut u64, pages: usize) -> Option<u64> {
     None
 }
 
+/// As `rt/src/heap.rs`: one object, twice the last, or half of that and half
+/// again where the budget does not pay for so large a one
+/// (`blocks::largest_object`).
 fn grow(growth: &mut usize, next: &mut u64, blocks: &mut Blocks, bytes: usize) -> bool {
     let needed = bytes.div_ceil(PAGE);
-    let mut pages = (*growth).max(needed);
-    let fits = |pages: usize| pages <= (HEAP.load(Relaxed) + ROOM - blocks.end()) / PAGE;
-    if !fits(needed) {
-        return false;
-    }
-    if !fits(pages) {
-        pages = needed;
-    }
-    let slot = match allocate(next, pages) {
-        Some(slot) => slot,
-        // Near the end of the budget, ask for only what is needed.
-        None if pages > needed => {
-            pages = needed;
-            match allocate(next, pages) {
-                Some(slot) => slot,
-                None => return false,
-            }
+    let end = blocks.end();
+    let room = (HEAP.load(Relaxed) + ROOM - end) / PAGE;
+    let taken = largest_object(*growth, needed, room, |pages| {
+        let Some(slot) = allocate(next, pages) else { return false };
+        let args = [slot, end as u64, 0, 0, 0, 0, 0, 0];
+        // SAFETY: maps new memory above the heap's end, where nothing is.
+        if unsafe { syscall(abi::call::MAP, args) }[0] != abi::status::OK {
+            // The budget paid for the pages and cannot pay for their page
+            // tables: the pages go back, and the slot is tried again.
+            // SAFETY: the object is mapped nowhere.
+            unsafe { syscall(abi::call::DELETE, [slot, 0, 0, 0, 0, 0, 0, 0]) };
+            *next = slot + 1;
+            return false;
         }
-        None => return false,
-    };
-    let args = [slot, blocks.end() as u64, 0, 0, 0, 0, 0, 0];
-    // SAFETY: maps new memory above the heap's end, where nothing is.
-    if unsafe { syscall(abi::call::MAP, args) }[0] != abi::status::OK {
-        // The budget paid for the pages and cannot pay for their page tables:
-        // the pages go back, and the slot is tried again.
-        // SAFETY: the object is mapped nowhere.
-        unsafe { syscall(abi::call::DELETE, [slot, 0, 0, 0, 0, 0, 0, 0]) };
-        *next = slot + 1;
-        return false;
-    }
+        true
+    });
+    let Some(pages) = taken else { return false };
     // SAFETY: just mapped there, writable, and nothing else is given these
     // addresses.
     unsafe { blocks.mapped(pages * PAGE) };

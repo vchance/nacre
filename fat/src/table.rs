@@ -199,6 +199,21 @@ impl<D: Device> Volume<D> {
         Err(if all > MAX_SEARCH { Error::Searched } else { Error::Full })
     }
 
+    /// Whether `count` clusters are free, looked for as [`Self::free_clusters`]
+    /// does. A volume of which only a part is searched is not said to be full.
+    pub(crate) fn has_free(&mut self, mut count: u64, hint: u32) -> Result<bool, Error> {
+        let all = self.layout.clusters;
+        let from = if self.layout.holds(hint) { hint - 2 } else { 0 };
+        for step in 0..all.min(MAX_SEARCH) {
+            if count == 0 {
+                break;
+            }
+            let cluster = 2 + ((u64::from(from) + u64::from(step)) % u64::from(all)) as u32;
+            count -= u64::from(self.free(cluster)?);
+        }
+        Ok(count == 0 || all > MAX_SEARCH)
+    }
+
     /// Sets entries, in every copy in use. `changes` is `(cluster, value)`.
     /// The copies are written one after the other with a flush after each, so
     /// that one cut cannot tear both, and a copy is never ahead of the one

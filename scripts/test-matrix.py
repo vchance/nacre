@@ -566,10 +566,17 @@ FIRMWARE = (
 )
 
 
+# True when the run only prints names (`--list`, `--needs-c`, `--needs-wasm`): nothing is started, so no firmware is looked for, and
+# which machines are chosen does not depend on it (a machine's command line only holds its path).
+LISTING = False
+
+
 def firmware():
     """The UEFI firmware for x86 machines, read-only. NACRE_X86_FIRMWARE names
     it; else QEMU_SHARE/edk2-x86_64-code.fd; else Homebrew's QEMU; else the
     usual Linux paths."""
+    if LISTING:
+        return "firmware-is-not-looked-for-when-only-listing"
     named = os.environ.get("NACRE_X86_FIRMWARE")
     if named:
         return named
@@ -6778,6 +6785,16 @@ def startcheck_elf(old_abi=False):
 
 
 def std_hello_elf():
+    """`std_hello_built`, built once however many boots ask at once."""
+    with STD_HELLO:
+        return std_hello_built()
+
+
+STD_HELLO = threading.Lock()
+
+
+@functools.cache
+def std_hello_built():
     """rust-std/hello, built with `std` for Nacre by the release it pins
     (scripts/rust-std.py, docs/plan-rust-std.md)."""
     made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build"], cwd=ROOT,
@@ -6958,7 +6975,8 @@ def std_hello_case(elf):
           posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
         (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
-        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run /bin/hello panic\r"),
+        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
+        (["filled: 1273080", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
         (["asked to panic", "hello crashed", "> "], None),
     ]
     return {"bin/hello": elf}, script
@@ -7902,6 +7920,82 @@ def run_posix(machine, name, log, timeout):
     os.remove(disk)
     if stick:
         os.remove(stick)
+    return text, problems
+
+
+def wasm1_machine(smash=False):
+    """The WebAssembly runner, part 2a (docs/design-wasm-programs.md): `w1` is read from the pool and run once, and says what the
+    clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
+    host frame on purpose and the domain must end with the shell at its prompt again. Built by scripts/wasm-build.sh (W1_DIR)."""
+    return dict(shell_files_machine(), name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
+                what="smash" if smash else "w1", wasm=True,
+                note="the runner: a host frame that overflows its fiber stack ends the domain, not the heap beside it" if smash
+                else "the runner: a component is given the monotonic clock and insecure random numbers, and refused the date; the depth of host frames")
+
+
+def run_wasm1(machine, name, log, timeout):
+    """One boot of `full` with `w1` and `w1-smash` (the folder W1_DIR, from scripts/wasm-build.sh) on its disk: `run --mem 12M /bin/w1`."""
+    folder = os.environ.get("W1_DIR")
+    files = {}
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        for program in ("w1", "w1-smash"):
+            with open(os.path.join(folder, program), "rb") as f:
+                files["bin/" + program] = f.read()
+    except OSError as why:
+        # A problem of this one machine, and no SystemExit: that would lose the results of every machine of its part.
+        return "", [f"the test programs are not there: {why}"]
+    smash = machine["what"] == "smash"
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    if smash:
+        script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1-smash\r"),
+                  (["w1-smash: about to overflow a host frame", "> "], None)]
+    else:
+        script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1\r"),
+                  (["w1 start", "w1 clocks ok", "w1 random ok", "w1 depth ok", "w1 refusal ok", "w1 overflow ok", "w1 all done in", "> "], None)]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"w1 programs: {', '.join(f'{k} {len(v)} bytes' for k, v in files.items())}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "w1" in line or "fault" in line.lower()), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if smash:
+        if "survived" in text or "the call came back" in text or "exited with code" in text:
+            problems.append("the program lived through the overflow of a host frame")
+        if "w1-smash: the host function is on a fiber stack of the pool: true" not in text:
+            problems.append("the host function was not on a fiber stack of the pool")
+        crash = re.search(r"w1-smash crashed: write of 0x([0-9a-f]+) at", text)
+        if not crash:
+            problems.append("the shell did not say that w1-smash crashed on a write")
+        else:
+            # The address the program printed for the guard page: the fault must be inside it.
+            guard = re.search(r"w1-smash: guard page 0x([0-9a-f]+)\.\.0x([0-9a-f]+)", text)
+            if not guard:
+                problems.append("w1-smash did not print where its guard page is")
+            elif not int(guard.group(1), 16) <= int(crash.group(1), 16) < int(guard.group(2), 16):
+                problems.append(f"the fault at 0x{crash.group(1)} is not in the guard page 0x{guard.group(1)}..0x{guard.group(2)}")
+    elif "w1 refusal ok: " in text:
+        if "system-clock" not in text.split("w1 refusal ok: ", 1)[1].split("\n", 1)[0]:
+            problems.append("the refusal does not name system-clock")
+        if "call stack exhausted" not in text.split("w1 overflow ok: ", 1)[-1].split("\n", 1)[0]:
+            problems.append("the overflow of the guest's stack was not `call stack exhausted`")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
     return text, problems
 
 
@@ -13592,10 +13686,12 @@ def full_save_machines():
                                "put in its place as the reader makes way, which is never written"),
         "x86-full-save-two": ("fullsave", "two marked sticks: the one that is saved to is read again after each save, while the other "
                               "waits and is not written"),
+        "x86-full-save-many": ("fullsave", "several files in one change of readers: each by itself; two of one name, one taken, no room: nothing "
+                               "is written; Ctrl-C, a pull, the end of the time, a file changed or removed: those before it stay"),
         "x86-full-save-crash": ("fullsavecrash", "usbput ended while it takes the file and while it writes, and hung; "
                                 "usbdisk and xhci ended while it writes: never `copied`, and the stick is read again"),
     }
-    return [dict(full_nvme_machine(name, kind, "save", note), runner=run_full_save, timeout=1500 if name.endswith(("crash", "save")) else 900)
+    return [dict(full_nvme_machine(name, kind, "save", note), runner=run_full_save, timeout=1500 if name.endswith(("crash", "save", "many")) else 900)
             for name, (kind, note) in notes.items()]
 
 
@@ -13712,8 +13808,9 @@ def run_full_save(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
     what = name.removeprefix("x86-full-save").lstrip("-") or "works"
-    script = {"works": save_works, "refused": save_refused, "pull": save_pulled, "two": save_beside, "crash": save_crashes}[what]
-    # Of each stick: its disk, its name, what QEMU is told of it.
+    script = {"works": save_works, "refused": save_refused, "pull": save_pulled, "two": save_beside, "many": save_many,
+              "crash": save_crashes}[what]
+    # Of each stick: its disk, its name, what QEMU is told of it, or how many KiB of writes it takes in a second.
     sticks = {}
     unmarked_files = {path: data for path, data in usb_files().items() if path != "NACRE.RPT"}
     if what == "works":
@@ -13731,9 +13828,16 @@ def run_full_save(machine, name, log, timeout):
     elif what == "two":
         sticks["mine"] = (*save_stick("Mine", 0x600D000B), "")
         sticks["other"] = (*save_stick("Other", 0x600D000C, taken=dict(usb_files(), **{"OTHER.TXT": b"another stick\n"})), "")
+    elif what == "many":
+        sticks["good"] = (*save_stick("Good", 0x600D0020), "")
+        # Room for one file of 4 MiB, not for two.
+        sticks["full"] = (*save_stick("Full", 0x600D0021, leave=12000), "")
+        sticks["late"] = (*save_stick("Late", 0x600D0022), 512)
+        # Some 55 s for 4 MiB: two leave time to begin a third, and three none for a fourth.
+        sticks["slow"] = (*save_stick("Slow", 0x600D0023), 80)
     elif what == "pull":
         sticks["early"] = (*save_stick("Early", 0x600D0007), "")
-        sticks["late"] = (*save_stick("Late", 0x600D0008), "slow")
+        sticks["late"] = (*save_stick("Late", 0x600D0008), 512)
         # Two of one identity, as a clone is; both marked.
         sticks["mine"] = (*save_stick("Twin", 0x600D0009), "")
         sticks["other"] = (*save_stick("Twin", 0x600D0009, taken=dict(usb_files(), **{"OTHER.TXT": b"another stick\n"})), "")
@@ -13745,10 +13849,10 @@ def run_full_save(machine, name, log, timeout):
     for one, (data, _, more) in sticks.items():
         with open(paths[one], "wb") as f:
             f.write(data)
-        if more == "slow":
-            command += ["-object", "throttle-group,id=slowly,x-bps-write=524288",
+        if isinstance(more, int):
+            command += ["-object", f"throttle-group,id=slow{one},x-bps-write={more << 10}",
                         "-blockdev", f"driver=file,node-name={one}file,filename={paths[one]}",
-                        "-blockdev", f"driver=throttle,node-name={one},throttle-group=slowly,file={one}file"]
+                        "-blockdev", f"driver=throttle,node-name={one},throttle-group=slow{one},file={one}file"]
         else:
             command += ["-blockdev", f"driver=file,node-name={one},filename={paths[one]}{more}"]
     problems, said, wanted = [], "", {one: ({}, None) for one in sticks}
@@ -13759,7 +13863,7 @@ def run_full_save(machine, name, log, timeout):
         s = SaveBoot(b, sticks)
         for file, data in SAVE_FILES.items():
             b.answered(f"copy VOLUME-0000:{file.upper()}.BIN {file}", f"copied {len(data)} bytes")
-        if what == "works":
+        if what in ("works", "many"):
             b.answered("copy VOLUME-0000:STARTCHK check", "copied ")
         s.held = "main"
         s.unplug()
@@ -13778,7 +13882,7 @@ def run_full_save(machine, name, log, timeout):
         with open(disk, "wb") as f:
             f.write(virtio_gpt())
         more_files = {f"{file.upper()}.BIN": data for file, data in SAVE_FILES.items()}
-        if what == "works":
+        if what in ("works", "many"):
             more_files["STARTCHK"] = startcheck_elf()
         try:
             said = full_nvme_boot(dict(machine, command=command), name, log, timeout, machine["kernel"], [virtio], boot,
@@ -13923,6 +14027,116 @@ def save_beside(s, wanted):
     b.until(third)
     s.held = "other"
     s.listed(other, "OTHER.TXT")
+
+
+def save_many(s, wanted):
+    """Several files with one `copy`, in one change of readers."""
+    b, called = s.b, {one: s.sticks[one][1] for one in s.sticks}
+    four, odd = SAVE_FILES["four"], SAVE_FILES["odd"]
+    b.answered("folder out", "")
+    for source, copy in (("odd", "out/odd"), ("odd", "new"), ("four", "again"), ("four", "third"), ("four", "last"), ("odd", "out/gone"),
+                         ("odd", "out/later")):
+        b.answered(f"copy {source} {copy}", "copied ")
+
+    def many(one, files, *expected, wait=200, copied=(), left=()):
+        """`copy` of `files` to the stick `one`: says which are on it and which not, or that all are."""
+        name = called[one]
+        away = len(b.lines(SAVE_AWAY))
+        line = f"copy {' '.join(files)} {name}:"
+        said = s.once(line, *expected, wait=wait)
+        ended(name, line, said, copied, left)
+        return len(b.lines(SAVE_AWAY)) - away
+
+    def ended(name, line, said, copied, left):
+        # The files named, not the lines: one that the log cut is written again whole.
+        named = set(re.findall(rf"copied \d+ bytes from \S+ to {name}:(\w+)", said))
+        if named != {file.upper() for file in copied}:
+            raise OSError(f"'{line}' says that {sorted(named)} are copied, not {copied}: {said[-900:]!r}")
+        for what, files in (("copied to", copied if left else ()), ("not copied to", left)):
+            if files and not said_in(f"{what} {name}: {' '.join(file.upper() for file in files)}", said):
+                raise OSError(f"'{line}' does not end with what was {what} the stick: {said[-900:]!r}")
+
+    good = called["good"]
+    s.plug("good", good)
+    # Said before the reader makes way.
+    switched = [
+        many("good", ["odd", "out/odd"], "odd and out/odd would both be ODD on the stick"),
+        many("good", ["odd", "nothing"], "nothing: no such file", left=["odd", "nothing"]),
+        many("good", ["odd", "five"], "five: the file is larger than 4 MiB", left=["odd", "five"]),
+        many("good", ["odd", f"{good}:KEEP.TXT"], "a file of a stick is not copied to a stick"),
+        many("good", ["odd"] * 17, "at most 16 files are copied to a stick at once"),
+    ]
+    s.refused(f"copy odd none {good}:NEW.BIN", "several files keep their names")
+    s.refused("copy odd none out/", "several files at once go to a USB stick alone")
+    if any(switched) or b.lines(SAVE_AWAY):
+        raise OSError(f"the reader made way for a save that was refused: {switched}")
+    if (n := many("good", ["odd", "none", "four"], f"copied {len(four)} bytes", copied=["odd", "none", "four"])) != 1:
+        raise OSError(f"the reader made way {n} times for one copy of three files")
+    wanted["good"][0].update({"ODD": odd, "NONE": b"", "FOUR": four})
+    if not all(said_in(f"{good}: {n} more to write: leave the stick in", b.output()) for n in (2, 1)):
+        raise OSError("it was not said after each file that the stick is to stay in")
+    s.listed(good, "ODD", "NONE", "FOUR", wait=0)
+    s.once(f"copy {good}:FOUR third", f"copied {len(four)} bytes", wait=120)
+    many("good", ["new", "odd"], f"{good}:ODD: that name is taken on the stick", left=["new", "odd"])
+    s.listed(good)
+    s.keyboard("good")
+    s.unplug()
+
+    s.plug("full", called["full"])
+    many("full", ["four", "again"], "the stick is full", left=["four", "again"])
+    s.listed(called["full"])
+    s.unplug()
+
+    # Ctrl-C while the first is written: it gets there, and the second is not begun.
+    late = called["late"]
+    s.plug("late", late)
+    writing = rf"writing to {late}: leave the stick in$"
+    mark, line = len(b.output()), f"copy four new {late}:"
+    b.serial(line + "\r")
+    b.until(writing)
+    b.serial("\x03")
+    ended(late, line, s.finish(line, mark, ["interrupted", "not copied to"], 120), ["four"], ["new"])
+    s.listed(late, "FOUR")
+    # Pulled while the second is written.
+    mark, line = len(b.output()), f"copy again third new {late}:"
+    gone = len(b.lines(USB_GONE))
+    b.serial(line + "\r")
+    b.wait(lambda: said_in(f"to {late}:AGAIN", b.output()[mark:]), "the first of three to be copied")
+    time.sleep(4)
+    b.monitor.command("device_del late")
+    b.until(USB_GONE, gone + 1)
+    prompt_after(b.output, b.wait, b.serial, mark, line)
+    said = b.output()[mark:]
+    unsure = said_in("NOT CONFIRMED: THIRD may be there or not", said)
+    print(f"the second file was {'being written' if unsure else 'not begun'} when the stick was pulled")
+    ended(late, line, said, ["again"], ["new"] if unsure else ["third", "new"])
+    wanted["late"] = ({"FOUR": four, "AGAIN": four}, ("THIRD", four))
+    b.idle()
+    s.keyboard("late")
+
+    # The time for all of them is over before the fourth.
+    slow = called["slow"]
+    s.plug("slow", slow)
+    many("slow", ["four", "again", "third", "last"], "no time is left", wait=400, copied=["four", "again", "third"], left=["last"])
+    wanted["slow"][0].update({"FOUR": four, "AGAIN": four, "THIRD": four})
+    s.listed(slow, "FOUR", "AGAIN", "THIRD")
+
+    # A program changes the second, or removes it, while the first is written.
+    for first, second, why in (("last", "out/later", "it was changed after the copy had begun"), ("long", "out/gone", "no such file")):
+        if first == "long":
+            # A name that is new on the stick; the pool has no room for more files as large.
+            b.answered("rename last long", "")
+        b.start(f"run --write /out /check change 30 {second[4:]}")
+        b.until(rf"startcheck: changing {second[4:]} later$")
+        taken = len(b.lines(r"console taken back: \d+ is still running$"))
+        b.serial("\x1d")
+        b.until(r"console taken back: (\d+) is still running$", taken + 1)
+        b.idle()
+        line = f"copy {first} {second} {slow}:"
+        said = s.once(line, f"{second}: {why}", "not copied to", wait=200)
+        ended(slow, line, said, [first], [second[4:]])
+        wanted["slow"][0][first.upper()] = four
+        s.listed(slow, first.upper())
 
 
 def save_refused(s, wanted):
@@ -16767,10 +16981,13 @@ def main():
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
     parser.add_argument("--needs-c", action="store_true",
                         help="print `needed=true` if a machine that would run builds a C program, else `needed=false`")
+    parser.add_argument("--needs-wasm", action="store_true",
+                        help="print `wasm=true` if a machine that would run needs the WebAssembly test programs (scripts/wasm-build.sh), else `wasm=false`")
     parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
-    args.list = args.list or args.needs_c
+    args.list = args.list or args.needs_c or args.needs_wasm
+    sys.modules[__name__].LISTING = args.list
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
@@ -16794,7 +17011,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
@@ -16982,6 +17199,9 @@ def main():
         chosen = [m for m in chosen if m["cores"] <= host_cores()]
     if args.needs_c:
         print(f"needed={str(any(m.get('c') for m in chosen)).lower()}")
+        return 0
+    if args.needs_wasm:
+        print(f"wasm={str(any(m.get('wasm') for m in chosen)).lower()}")
         return 0
     if args.list:
         for m in chosen:

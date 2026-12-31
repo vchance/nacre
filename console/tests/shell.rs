@@ -305,7 +305,17 @@ fn a_name_with_blanks_goes_in_quotes() {
     assert_eq!(parse(b"copy"), Err(ParseError::Missing));
     assert_eq!(parse(b"copy a"), Err(ParseError::Missing));
     assert_eq!(parse(b"copy \"a b\""), Err(ParseError::Missing));
-    assert_eq!(parse(b"copy a b c"), Err(ParseError::Extra));
+    // More than one file: each is as if typed alone, and the last path says where to.
+    let all = |line: &'static [u8]| match parse(line) {
+        Ok(Command::CopyAll(from, to)) => (from.each().collect::<Vec<_>>(), to),
+        other => panic!("{other:?}"),
+    };
+    let root = |volume| Destination { volume: Some(volume), path: "", into: true };
+    assert_eq!(all(b"copy a b c"), (vec![at("a"), at("b")], Destination { volume: None, path: "c", into: false }));
+    assert_eq!(all(b"copy  /x/a.txt \"a b\"\tc  S:  "), (vec![at("x/a.txt"), at("a b"), at("c")], root("S")));
+    assert_eq!(all(b"copy v:a b v:"), (vec![At { volume: Some("v"), path: "a" }, at("b")], root("v")));
+    assert_eq!(parse(b"copy a / S:"), Err(ParseError::Missing));
+    assert_eq!(parse(b"copy a \"b S:"), Err(ParseError::Quote));
     assert_eq!(parse(b"copy / b"), Err(ParseError::Missing));
     // No blank between the quotes, or no quote at a word's end: as typed.
     assert_eq!(parse(b"show \"a\""), Ok(Command::File(FileCommand::Show(at("\"a\"")))));

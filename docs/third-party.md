@@ -256,19 +256,22 @@ tree**: the library itself, from the `rust-src` component of one stable release,
 build it. Nothing of either is stored here; a program that has them is built by a test, and is in no kernel image and on no
 stick.
 
-- **The compiler and the library.** `rust-std/rust-toolchain.toml` names the release exactly. `rust-std/library.sha256` is one
-  digest over every file of its `rust-src` library (`scripts/rust-std.py digest`); the script refuses to build from any other.
-  The edits to it are in the script, each found exactly once or nothing is built. To raise the release: change the pin, read the
-  changes to the places edited, write the new digest.
+- **The compiler and the library.** `rust-std/rust-toolchain.toml` names the release exactly. The compiler and cargo are
+  held by that version and by rustup, with **no hash of ours**. The library is held by ours: `rust-std/library.sha256` is one
+  digest over every file of the `rust-src` library (`scripts/rust-std.py digest`), taken of the copy that is compiled, before
+  it is edited; the script refuses to build from any other. The edits to it are in the script, each found exactly once or
+  nothing is built. To raise the release: change the pin, read the changes to the places edited, write the new digest.
 - **The crates.** `rust-std/crates.txt` lists what is compiled from crates.io, by name, version and licence: `cfg-if`,
   `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and SHA-256 are in the
-  library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. The script refuses a build with another
-  crate, version or licence text in its `Cargo.toml`. `compiler_builtins`, `std_detect` and the rest of the library are part of
+  library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. The script refuses a build **of `hello`**
+  with another crate, version or licence text in its `Cargo.toml`; another program is not held to the list yet, and one with
+  dependencies of its own needs that first. `compiler_builtins`, `std_detect` and the rest of the library are part of
   `rust-src`, under the digest.
 - **Checked** once a day (`daily.yml`, job `third-party`, `scripts/rust-std.py verify`): each of those crates' archives is
-  downloaded from crates.io, its SHA-256 compared with the lock's, and every file of it compared with what was compiled.
-- **Not done:** no `cargo deny` advisory check of these five, and no `THIRD-PARTY-NOTICES` for a program built this way; one
-  that is shipped needs both.
+  downloaded from crates.io, its SHA-256 compared with the lock's, and its files compared with the folder compiled from: a
+  changed, missing or added file fails the step. The next step runs `cargo deny check advisories` on the library's whole
+  lock, which also holds crates of other systems that are not compiled for Nacre.
+- **Not done:** no `THIRD-PARTY-NOTICES` for a program built this way; one that is shipped needs it.
 
 ## Wasmtime
 
@@ -278,11 +281,14 @@ The `wasm/` workspace (`docs/design-wasm-programs.md`) is held as `tls/` is: its
 configuration there as for `tls/`), the same compiler as `tls/` (`wasm/rust-toolchain.toml`; `verify` fails if the two differ). The
 crates of both workspaces are in one tree: a crate both need is there once, in full if either needs it.
 `scripts/third-party.py` reads both lock files.
+The runner is made with `nacre-rt` and what it uses (`WASM_OWN_CRATES`: those of `tls`'s list but the TLS wire crate), checked by the same
+rules as for `tls`: each at its folder, no build script, no `[target]` table, path dependencies only to the others.
 
 - **What it is.** Wasmtime 48 (the long-term-support line, security fixes to 2028) with `default-features = false` and the features
   `runtime, component-model, component-model-async, pulley, anyhow`: no `std`, no virtual memory, no signals, no compiler. The
   compiler (Cranelift) is not in this tree. It will run on a Linux machine, from a host tool that uses crates.io and is in no
-  image; **that tool is not written yet** (part 4 of W1).
+  image. Today it is `wasm-tools/compile` (`nacre-wasm-compile in.wasm out.cwasm`, built from crates.io on a GitHub runner by
+  `scripts/wasm-build.sh`, for the test components only); the one a person uses is part 4 of W1, not written yet.
 - **How many.** 53 outside crates are linked into the engine's probe on x86-64, 52 on AArch64 (W0, `docs/wasi-w0-results.md`
   section 1); the tree holds more, because it also holds what only the build uses (proc-macros and what they use), and every crate
   that a lock file names but no build compiles is a stub, as for `tls`.

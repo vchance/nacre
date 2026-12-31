@@ -300,6 +300,29 @@ fn create_takes_only_a_new_name() {
     assert_eq!(volume.read(&["DIR", "LABEL.BIN"], 10).unwrap(), b"x");
 }
 
+/// What is asked before several files are created, and nothing written for it.
+#[test]
+fn room_for_several_files_is_known_before_the_first() {
+    let mut b = Build::new(SMALL);
+    b.dir(2, b"DIR        ");
+    let mut device = Mem::new(b.finish(), 512);
+    let mut volume = Volume::open(&mut device).unwrap();
+    // The root and `DIR` have two of the 200 clusters.
+    let (half, rest) = (99 * 512, 99 * 512 - 511);
+    volume.room_for(&[]).unwrap();
+    volume.room_for(&[half, 0, rest]).unwrap();
+    assert_eq!(volume.room_for(&[half, rest, 1]), Err(Error::Full));
+    assert_eq!(volume.room_for(&[u32::MAX; 16]), Err(Error::Full));
+    volume.can_create(&["NEW.TXT"]).unwrap();
+    assert_eq!(volume.can_create(&["dir"]), Err(Error::Exists));
+    assert!(device.log.is_empty());
+    // And so it is.
+    let mut volume = Volume::open(&mut device).unwrap();
+    volume.create(&["A"], &pattern(1, half as usize)).unwrap();
+    volume.create(&["B"], &pattern(2, rest as usize)).unwrap();
+    assert_eq!(volume.create(&["C"], b"x"), Err(Error::Full));
+}
+
 #[test]
 fn windows_device_names_are_not_made() {
     let mut device = Mem::new(base().finish(), 512);
