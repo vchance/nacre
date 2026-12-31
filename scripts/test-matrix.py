@@ -7958,6 +7958,9 @@ def run_wasm3(machine, name, log, timeout):
             raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
         with open(os.path.join(folder, "w2"), "rb") as f:
             files = {"bin/w2": f.read()}
+        # TEMPORARY (part 2c): the same runner built with opt-level 3 throughout, for the speed of the two.
+        with open(os.path.join(folder, "w2-o3"), "rb") as f:
+            files["bin/w2o3"] = f.read()
     except OSError as why:
         return "", [f"the test programs are not there: {why}"]
     files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
@@ -7973,7 +7976,11 @@ def run_wasm3(machine, name, log, timeout):
         (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
         # Nothing given: no preopens at all.
         (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
-        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], None),
+        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} /bin/w2o3 bench\r"),
+        (["cli: bench: fib ", "exited with code 0", "> "], f"{run} /bin/w2 bench\r"),
+        (["cli: bench: fib ", "exited with code 0", "> "], f"{run} /bin/w2o3 bench\r"),
+        (["cli: bench: fib ", "exited with code 0", "> "], f"{run} /bin/w2 bench\r"),
+        (["cli: bench: fib ", "exited with code 0", "> "], None),
     ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -7983,8 +7990,8 @@ def run_wasm3(machine, name, log, timeout):
             process.kill()
             process.wait()
     text = log_text(log)
-    print(f"w2 program: {len(files['bin/w2'])} bytes", flush=True)
-    print("\n".join(line for line in text.splitlines() if "fs:" in line or "w2" in line), flush=True)
+    print(f"w2 program: {len(files['bin/w2'])} bytes (opt-level 3 throughout: {len(files['bin/w2o3'])}), the component {os.path.getsize(os.path.join(folder, 'cli.cwasm'))}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "fs:" in line or "w2" in line or "bench" in line), flush=True)
     problems = [problem] if problem else []
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")

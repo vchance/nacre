@@ -1047,7 +1047,15 @@ pub fn add_filesystem(linker: &mut Linker<()>, imports: &[String], fs: &Arc<Fs>)
     for name in imports {
         if name.starts_with(PREOPENS) {
             let f = fs.clone();
-            linker.instance(name)?.func_wrap("get-directories", move |_, (): ()| Ok((f.directories()?,)))?;
+            let mut i = linker.instance(name)?;
+            // `preopens` uses the type of `types`: an import that is equal to it. Left out, the stub that unknown imports get makes
+            // another type for it, and the two are "mismatched resource types". Said here, it is the same one.
+            let g = fs.clone();
+            i.resource("descriptor", ResourceType::host::<Descriptor>(), move |_, rep| {
+                g.forget(rep);
+                Ok(())
+            })?;
+            i.func_wrap("get-directories", move |_, (): ()| Ok((f.directories()?,)))?;
         } else if name.starts_with(TYPES) {
             let mut i = linker.instance(name)?;
             let f = fs.clone();

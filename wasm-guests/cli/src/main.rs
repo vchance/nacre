@@ -30,6 +30,7 @@ fn main() {
             println!("cli: flood flood flood flood flood flood flood flood");
         },
         Some("fs") => files::run(),
+        Some("bench") => bench(),
         Some("pause") => {
             println!("cli: pausing");
             std::thread::sleep(std::time::Duration::from_secs(30));
@@ -37,4 +38,28 @@ fn main() {
         _ => {}
     }
     println!("cli: done");
+}
+
+/// Computing only, to compare two builds of the runner (the speed of Pulley's interpreter): a recursion, a loop with memory, a sort.
+fn bench() {
+    fn fib(n: u32) -> u32 {
+        if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+    }
+    let t = std::time::Instant::now();
+    let a = std::hint::black_box(fib(std::hint::black_box(25)));
+    let fib_ms = t.elapsed().as_millis();
+    let t = std::time::Instant::now();
+    let mut v: Vec<u32> = (0..20_000u32).map(|i| i.wrapping_mul(2_654_435_761) ^ (i >> 3)).collect();
+    let mut sum = 0u64;
+    for round in 0..40u32 {
+        for x in v.iter_mut() {
+            *x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345 + round);
+            sum += u64::from(*x >> 7);
+        }
+    }
+    let loop_ms = t.elapsed().as_millis();
+    let t = std::time::Instant::now();
+    v.sort_unstable();
+    let sort_ms = t.elapsed().as_millis();
+    println!("cli: bench: fib {fib_ms} ms, loop {loop_ms} ms, sort {sort_ms} ms (checks {a} {sum} {})", v[0]);
 }
