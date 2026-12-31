@@ -515,10 +515,6 @@ def one_workspace_problems(label, folder, tls):
     return problems
 
 
-# What the `wasm` runner is made with: `nacre-rt` and what it uses; not the TLS wire crate.
-WASM_OWN_CRATES = {k: v for k, v in OWN_CRATES.items() if k != "nacre-tlswire"}
-
-
 def wasm_own_problems():
     """The crates of ours that the `wasm` runner is made with (WASM_OWN_CRATES), by the rules of `tls`'s."""
     return path_crate_problems("wasm", WASM, WASM_LOCK, WASM_OWN_CRATES)
@@ -529,6 +525,8 @@ def wasm_own_problems():
 # list and is seen in review.
 OWN_CRATES = {"nacre-rt": "rt", "nacre-net": "net", "nacre-tlswire": "tlswire", "nacre-ring": "ring", "nacre-sha256": "sha256",
               "abi": "abi", "loader": "loader"}
+# What the `wasm` runner is made with: `nacre-rt` and what it uses; not the TLS wire crate.
+WASM_OWN_CRATES = {k: v for k, v in OWN_CRATES.items() if k != "nacre-tlswire"}
 OWN_PACKAGE_KEYS = {"name", "version", "edition", "description", "license", "publish", "rust-version", "authors", "repository"}
 OWN_TABLES = {"package", "lib", "dependencies", "dev-dependencies", "features", "lints"}
 OWN_LIB_KEYS = {"name", "test", "bench", "doctest"}
@@ -547,7 +545,7 @@ def path_crate_problems(label="tls", folder=None, lock_path=None, crates=None):
     members = set()
     for member in tomllib.loads((folder / "Cargo.toml").read_text()).get("workspace", {}).get("members", []):
         members.add(tomllib.loads((folder / member / "Cargo.toml").read_text())["package"]["name"])
-    if own - members != set(OWN_CRATES):
+    if own - members != set(crates):
         problems.append(f"{label}/Cargo.lock has crates of ours {sorted(own - members)}, and the list is {sorted(crates)}")
     wanted = {name: (ROOT / home).resolve() for name, home in crates.items()}
     spec = tomllib.loads((folder / "Cargo.toml").read_text()).get("workspace", {}).get("dependencies", {})
