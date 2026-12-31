@@ -13,8 +13,9 @@ impl Instant {
     pub fn now() -> Instant {
         // SAFETY: the call reads the clock and changes nothing.
         let [status, nanoseconds, ..] = unsafe { syscall(abi::call::CLOCK, [0; 8]) };
-        // The kernel does not refuse it.
-        Instant(Duration::from_nanos(if status == abi::status::OK { nanoseconds } else { 0 }))
+        // The kernel does not refuse it. A time made up would be worse than the end.
+        assert!(status == abi::status::OK, "the clock could not be read");
+        Instant(Duration::from_nanos(nanoseconds))
     }
 
     pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {

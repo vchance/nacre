@@ -14,15 +14,18 @@ library source is in the repository.
   rust-std.py verify           builds every program of rust-std/; each outside
                                crate compiled is the archive crates.io has, by
                                the lock files
-  rust-std.py deny             cargo-deny: the advisories of the library's lock
-                               and, for every program, its advisories, licences,
-                               bans and sources (deny.toml)
+  rust-std.py deny             cargo-deny, by rust-std/deny.toml: the advisories
+                               of the library's lock and, for every program, its
+                               advisories, licences, bans and sources
+  rust-std.py digest           the digest of rust-src's library/ (to raise the pin)
   rust-std.py self-test        the checks of this script on made-up builds
 
-A program is a folder of rust-std/ with a Cargo.toml and a Cargo.lock. It is
-built only with the outside crates of std (rust-std/crates.txt) and those its
-own crates.txt lists, from crates.io, and path crates of this repository.
-  rust-std.py digest           the digest of rust-src's library/ (to raise the pin)
+A program is a folder directly in rust-std/ with a Cargo.toml and a Cargo.lock.
+Before anything of it is compiled, what cargo would compile is held to lists:
+from crates.io, std's own crates (rust-std/crates.txt) for std and, for the
+program, those of its own crates.txt and no others; from folders, the program's,
+the prepared library's and those of PATH_CRATES. A program folder has no cargo
+configuration, toolchain file or deny.toml of its own.
 """
 
 import contextlib
@@ -36,6 +39,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,6 +57,10 @@ TARGET = os.path.join(HOME, "x86_64-nacre-none.json")
 DIGEST = os.path.join(HOME, "library.sha256")
 CRATES = os.path.join(HOME, "crates.txt")
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+# The one set of rules `deny` goes by.
+DENY = os.path.join(HOME, "deny.toml")
+# The crates of this repository a program may depend on by path: name, folder.
+PATH_CRATES = {}
 
 NACRE = 'target_os = "nacre"'
 
@@ -117,6 +126,10 @@ FILES = [
     ("rust-std/sys/args.rs", "args/nacre.rs"),
     ("rust-std/sys/time.rs", "time/nacre.rs"),
 ]
+# Two constants of this file are taken into `std` too.
+PLACE = "loader/src/place.rs"
+# Every file of the repository that goes into `std` (scripts/ci-changed.py).
+COPIED = [name for name, _ in FILES] + [PLACE]
 
 
 # What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can
@@ -196,20 +209,85 @@ def prepare():
     for name, to in FILES:
         # A crate's own `no_std` has no place in a module of `std`.
         write(os.path.join(sys_dir, to), re.sub(r"(?m)^#!\[no_std\]\n", "", read(os.path.join(ROOT, name))))
-    place = read(os.path.join(ROOT, "loader", "src", "place.rs"))
+    place = read(os.path.join(ROOT, PLACE))
     consts = [re.search(rf"(?m)^(?:pub )?const {name}: [^\n]*;$", place) for name in ("BLOCK", "MAGIC")]
     if not all(consts):
-        raise SystemExit("loader/src/place.rs: BLOCK or MAGIC is not where it was")
+        raise SystemExit(f"{PLACE}: BLOCK or MAGIC is not where it was")
     write(os.path.join(sys_dir, "pal", "nacre", "consts.rs"),
-          "//! From `loader/src/place.rs`.\n" + "".join(f"pub {c[0].removeprefix('pub ')}\n" for c in consts))
+          f"//! From `{PLACE}`.\n" + "".join(f"pub {c[0].removeprefix('pub ')}\n" for c in consts))
+
+
+def programs(home=HOME):
+    """The program folders of `home`. Refused, before anything runs: what would
+    change how cargo, rustup or cargo-deny behave there, and a program that is
+    not a folder directly in `home`, which `verify` and `deny` would miss."""
+    found = []
+    for at, folders, files in os.walk(home):
+        names = set(folders) | set(files)
+        inside = os.path.relpath(at, home)
+        for name in sorted(names):
+            if os.path.islink(os.path.join(at, name)):
+                raise SystemExit(f"{os.path.join(at, name)}: no links in rust-std/")
+        # Beside the programs, the pin (rust-toolchain.toml) and the rules (deny.toml) are ours.
+        refused = {".cargo", "rust-toolchain"} | (set() if inside == "." else {"rust-toolchain.toml", "deny.toml"})
+        for name in sorted(names & refused):
+            raise SystemExit(f"{os.path.join(at, name)}: rust-std/ takes no such file or folder")
+        if "Cargo.toml" in files:
+            if inside == "." or os.sep in inside:
+                raise SystemExit(f"{at}: a program is a folder directly in rust-std/")
+            found.append(at)
+    return sorted(found)
+
+
+def lock_packages(lock):
+    """The packages of a lock file."""
+    import tomllib  # Python 3.11: not asked of who only reads this script's lists.
+
+    if not os.path.isfile(lock):
+        raise SystemExit(f"{lock}: there is no lock file, and a program is built from one")
+    try:
+        return tomllib.loads(read(lock)).get("package", [])
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{lock}: the lock file cannot be read: {error}") from None
+
+
+def check_lock(program):
+    lock = os.path.join(program, "Cargo.lock")
+    other = sorted({p["source"] for p in lock_packages(lock) if "source" in p} - {CRATES_IO})
+    if other:
+        raise SystemExit(f"{lock} has another source than crates.io: {other}")
+
+
+def path_of(package):
+    """The folder of a package id that is a path, or None."""
+    if not package.startswith("path+file://"):
+        return None
+    return urllib.parse.unquote(urllib.parse.urlsplit(package.removeprefix("path+")).path)
+
+
+def check_units(program, units):
+    """Before anything is compiled: the `units` cargo would compile. Those of
+    `std` and the program's own are held to their own lists, so a crate of
+    `std`'s that the program uses itself is in the program's list too."""
+    of = {True: {}, False: {}}
+    for unit in units:
+        of[bool(unit.get("is_std"))][unit["pkg_id"]] = path_of(unit["pkg_id"])
+    own = os.path.join(program, "crates.txt")
+    for is_std, path in ((True, CRATES), (False, own)):
+        have = {f"{name} {version}" for name, version in outside(program, of[is_std])}
+        want = {" ".join(line.split()[:2]) for line in listed(path)} if os.path.exists(path) else set()
+        if have != want:
+            raise SystemExit(f"{program}: what would be compiled from crates.io is not what {path} lists; nothing was:\n"
+                             + "".join(f"  not listed: {crate}\n" for crate in sorted(have - want))
+                             + "".join(f"  listed, not used: {crate}\n" for crate in sorted(want - have)))
 
 
 def build(program, more=()):
     """Builds `program` for the target; its path, and the packages compiled."""
-    # Before cargo fetches or runs anything: nothing but crates.io is a source.
-    sources = set(re.findall(r'(?m)^source = "([^"]*)"', read(os.path.join(program, "Cargo.lock"))))
-    if sources - {CRATES_IO}:
-        raise SystemExit(f"{program}/Cargo.lock has another source than crates.io: {sorted(sources - {CRATES_IO})}")
+    if os.path.realpath(program) not in map(os.path.realpath, programs()):
+        raise SystemExit(f"{program} is no program of rust-std/")
+    # Before cargo fetches anything: nothing but crates.io is a source.
+    check_lock(program)
     prepare()
     env = environment()
     # The flags of the other programs that are files (scripts/test-matrix.py,
@@ -223,7 +301,14 @@ def build(program, more=()):
     target_dir = os.path.join(OUT, "build", os.path.basename(program))
     command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
                "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
-               "--target-dir", target_dir, "--message-format=json-render-diagnostics", *more]
+               "--target-dir", target_dir, *more]
+    # What would be compiled, asked first: no build script or macro has run.
+    graph = subprocess.run([*command, "--unit-graph", "-Zunstable-options"], cwd=program, env=env,
+                           stdout=subprocess.PIPE, text=True)
+    if graph.returncode:
+        raise SystemExit(f"cargo could not say what it would compile for {program}")
+    check_units(program, json.loads(graph.stdout)["units"])
+    command.append("--message-format=json-render-diagnostics")
     done = subprocess.run(command, cwd=program, env=env, stdout=subprocess.PIPE, text=True)
     if done.returncode:
         raise SystemExit(f"cargo build of {program} failed")
@@ -238,17 +323,22 @@ def build(program, more=()):
     return made, packages
 
 
-def outside(packages):
-    """{(name, version): folder} of the compiled packages that are from
-    crates.io. The rest must be folders of this repository (the prepared
-    library is one, below target/)."""
+def outside(program, packages):
+    """{(name, version): folder} of the packages ({id: folder}) that are from
+    crates.io. The rest must be the program, the prepared library's or a crate
+    of PATH_CRATES."""
     found = {}
     for package, folder in packages.items():
         if package.startswith(CRATES_IO + "#"):
             name, version = package.rsplit("#", 1)[1].rsplit("@", 1)
             found[name, version] = folder
-        elif not (package.startswith("path+") and os.path.realpath(folder).startswith(os.path.realpath(ROOT) + os.sep)):
-            raise SystemExit(f"compiled, and neither from crates.io nor of this repository: {package}")
+            continue
+        url, _, fragment = package.partition("#")
+        name = fragment.split("@")[0] if "@" in fragment else os.path.basename(url)
+        real = os.path.realpath(folder) if package.startswith("path+") else ""
+        if not (real.startswith(os.path.realpath(COPY) + os.sep) or real == os.path.realpath(program)
+                or (name in PATH_CRATES and real == os.path.realpath(os.path.join(ROOT, PATH_CRATES[name])))):
+            raise SystemExit(f"{program} would compile what is neither from crates.io nor a folder it may: {package}")
     return found
 
 
@@ -262,25 +352,19 @@ def listed(path):
 
 
 def check_crates(program, packages):
-    """The outside crates compiled are std's and the program's own list, no
-    more and no fewer."""
+    """What was compiled, with the licence each crate states, is std's list and
+    the program's own."""
     own = os.path.join(program, "crates.txt")
     want = listed(CRATES) | (listed(own) if os.path.exists(own) else set())
-    have = {f"{name} {version} {licence(folder)}" for (name, version), folder in outside(packages).items()}
+    have = {f"{name} {version} {licence(folder)}" for (name, version), folder in outside(program, packages).items()}
     if have != want:
         raise SystemExit(f"the outside crates of {program} are not those of rust-std/crates.txt and its own crates.txt:\n"
                          + "".join(f"  compiled, not listed: {line}\n" for line in sorted(have - want))
                          + "".join(f"  listed, not compiled: {line}\n" for line in sorted(want - have)))
 
 
-def programs():
-    return sorted(os.path.join(HOME, name) for name in os.listdir(HOME)
-                  if os.path.exists(os.path.join(HOME, name, "Cargo.toml")))
-
-
 def checksums(lock):
-    return {(name, version): sum_ for name, version, sum_ in re.findall(
-        r'(?m)^name = "([^"]+)"\nversion = "([^"]+)"\nsource = "[^"]+"\nchecksum = "([0-9a-f]{64})"$', read(lock))}
+    return {(p["name"], p["version"]): p["checksum"] for p in lock_packages(lock) if "checksum" in p}
 
 
 def verify():
@@ -289,7 +373,7 @@ def verify():
     compiled, pinned = {}, {}
     for program in programs():
         _, packages = build(program)
-        compiled.update(outside(packages))
+        compiled.update(outside(program, packages))
         for lock in (os.path.join(COPY, "Cargo.lock"), os.path.join(program, "Cargo.lock")):
             for crate, sum_ in checksums(lock).items():
                 if pinned.setdefault(crate, sum_) != sum_:
@@ -333,13 +417,14 @@ def verify():
 
 
 def deny():
+    found = programs()
     prepare()
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
-    checks = [(COPY, ["advisories"])] + [(p, ["bans", "licenses", "sources", "advisories"]) for p in programs()]
+    checks = [(COPY, ["advisories"])] + [(p, ["bans", "licenses", "sources", "advisories"]) for p in found]
     for folder, what in checks:
         print(f"cargo-deny: {os.path.relpath(folder, ROOT)}: {' '.join(what)}", flush=True)
-        subprocess.run(["cargo-deny", "--manifest-path", os.path.join(folder, "Cargo.toml"), "check", *what],
-                       cwd=ROOT, env=env, check=True)
+        subprocess.run(["cargo-deny", "--manifest-path", os.path.join(folder, "Cargo.toml"), "--config", DENY, "--locked",
+                        "check", *what], cwd=ROOT, env=env, check=True)
 
 
 def self_test():
@@ -351,14 +436,67 @@ def self_test():
             return True
         return False
 
-    ours = f"path+file://{HOME}/hello#0.0.0"
-    assert outside({ours: os.path.join(HOME, "hello")}) == {}
-    assert outside({CRATES_IO + "#cfg-if@1.0.4": "/anywhere"}) == {("cfg-if", "1.0.4"): "/anywhere"}
-    assert refused(outside, {"git+https://example.invalid/x#1.0.0": HOME})
-    assert refused(outside, {"registry+https://example.invalid/index#x@1.0.0": HOME})
-    assert refused(outside, {"path+file:///elsewhere/x#1.0.0": "/elsewhere/x"})
-    # std's list is exact: a build that compiled none of it is refused.
-    assert refused(check_crates, os.path.join(HOME, "hello"), {ours: os.path.join(HOME, "hello")})
+    def unit(package, std=False):
+        return {"pkg_id": package, "is_std": True} if std else {"pkg_id": package}
+
+    def crate(name_version):
+        return f"{CRATES_IO}#{name_version.replace(' ', '@')}"
+
+    with tempfile.TemporaryDirectory() as home:
+        program = os.path.join(home, "prog")
+        os.makedirs(os.path.join(program, "src"))
+
+        def put(name, text=""):
+            path = os.path.join(home, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write(path, text)
+            return path
+
+        # The programs of a folder, and what no such folder takes.
+        put("prog/Cargo.toml")
+        put("rust-toolchain.toml")
+        put("deny.toml")
+        assert programs(home) == [program]
+        for name in (".cargo/config.toml", "rust-toolchain", "prog/.cargo/config", "prog/.cargo/config.toml",
+                     "prog/src/.cargo/config.toml", "prog/rust-toolchain", "prog/rust-toolchain.toml", "prog/deny.toml",
+                     "prog/inner/Cargo.toml", "Cargo.toml"):
+            path = put(name)
+            assert refused(programs, home), name
+            os.remove(path)
+            with contextlib.suppress(OSError):
+                os.removedirs(os.path.dirname(path))
+        assert programs(home) == [program]
+
+        # The lock file.
+        assert refused(check_lock, program), "no lock file"
+        for text in ('[[package]]\nname = "x"\nversion = "1"\nsource = "git+https://example.invalid/x"\n',
+                     "[[package]]\nname = 'x'\nversion = '1'\nsource='registry+https://example.invalid/index'\n",
+                     "not a lock file ["):
+            put("prog/Cargo.lock", text)
+            assert refused(check_lock, program), text
+        put("prog/Cargo.lock", f'[[package]]\nname = "x"\nversion = "1"\nsource = "{CRATES_IO}"\nchecksum = "0"\n'
+                               '[[package]]\nname = "prog"\nversion = "0.0.0"\n')
+        check_lock(program)
+        assert checksums(os.path.join(program, "Cargo.lock")) == {("x", "1"): "0"}
+
+        # What would be compiled.
+        ours = unit(f"path+file://{program}#0.0.0")
+        std = [unit(crate(" ".join(line.split()[:2])), std=True) for line in sorted(listed(CRATES))]
+        assert std and not refused(check_units, program, std + [ours])
+        assert refused(check_units, program, std[1:] + [ours]), "a crate of std's list not compiled"
+        assert refused(check_units, program, std + [ours, unit(crate("other 1.0.0"), std=True)])
+        assert refused(check_units, program, std + [ours, unit(crate("other 1.0.0"))])
+        # A crate of std's that the program uses itself.
+        again = {"pkg_id": std[0]["pkg_id"]}
+        assert refused(check_units, program, std + [ours, again])
+        put("prog/crates.txt", std[0]["pkg_id"].split("#")[1].replace("@", " ") + " MIT\n")
+        assert not refused(check_units, program, std + [ours, again])
+        assert refused(check_units, program, std + [ours]), "listed and not used"
+        os.remove(os.path.join(program, "crates.txt"))
+        for package in ("git+https://example.invalid/x#1.0.0", "registry+https://example.invalid/index#x@1.0.0",
+                        "path+file:///elsewhere/x#1.0.0", f"path+file://{ROOT}/abi#nacre-abi@0.1.0"):
+            assert refused(check_units, program, std + [ours, unit(package)]), package
+        assert not refused(outside, program, {f"path+file://{COPY}/std#0.0.0": os.path.join(COPY, "std")})
     print("rust-std: self-test passed")
 
 
