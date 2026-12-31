@@ -292,9 +292,8 @@ the microseconds. (2) QEMU emulation gave the same order of ratios with
 millisecond-sized, noisy times: it only shows the bench runs. (3) The jumping
 case with 16 pages a fault (0.42) is a readahead artefact: 64 jumps in 256
 pages touch every 16-page group. (4) No eviction, one program, one session.
-(5) **One core is not measured**: every call to the file service took about
-10 ms there (a timer tick), so the 1-core boot says nothing about cost; the
-cause is being looked for.
+(5) One core: every call took about 10 ms in that run, because root spun
+(section 12); the one-core figures are in section 12.3.
 
 ## 12. One core: why a call cost 10 ms, and the one-core figures (2026-12-31)
 
