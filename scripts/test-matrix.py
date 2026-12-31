@@ -8435,7 +8435,7 @@ def run_wasm4(machine, name, log, timeout):
          f"{run} /bin/tool exit 3\r"),
         # Told by its content, not its name.
         (["cli: argument 1: [exit]", "tool exited with code 3", "> "], f"{run} /bin/cli.cwasm wall\r"),
-        (["cli.cwasm: refused: the component asked for `", "cli.cwasm was refused by the WebAssembly runner", "> "], f"{run} /bin/plain.wasm\r"),
+        (["cli.cwasm: refused: the component asked for `", "cli.cwasm was refused or stopped by the WebAssembly runner", "> "], f"{run} /bin/plain.wasm\r"),
         (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
         (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
