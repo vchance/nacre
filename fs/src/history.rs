@@ -478,7 +478,7 @@ impl<D: BlockDevice> Fs<D> {
             usize::MAX
         };
         for &sequence in &drops {
-            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? {
+            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? || !self.write_runs()? {
                 pass.left += 1;
                 continue;
             }
@@ -617,5 +617,44 @@ impl<D: BlockDevice> Fs<D> {
             change.chunks.dedup();
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::fs::UNWRITTEN_RUNS;
+    use crate::{Durability, FormatOptions, Tier};
+
+    #[test]
+    fn a_retention_pass_over_scattered_chunks_holds_few_runs_at_once() {
+        const CHUNKS: u64 = 40 << 10;
+        let mut fs = Fs::format(MemDevice::new(96 << 10), FormatOptions::default()).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_with(&mut txn, &root, "f", 12).unwrap();
+        for n in 0..CHUNKS {
+            fs.write(&mut txn, &file, n * 4096, &[1; 4096]).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        // Every second chunk again, so that what each commit held lies apart.
+        for part in 0..CHUNKS / 2000 {
+            let mut txn = fs.begin();
+            for n in 0..1000 {
+                fs.write(&mut txn, &file, (part * 2000 + 2 * n) * 4096, &[2; 4096]).unwrap();
+            }
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+        // No tiers: all but the head goes, in one pass.
+        fs.set_retention(Retention([Tier { age: 0, interval: 0 }; 4])).unwrap();
+        fs.checkpoint().unwrap();
+        let kept = fs.commits().unwrap().len();
+        let pass = fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+        assert_eq!((pass.dropped.len(), pass.left), (kept - 1, 0));
+        let held = fs.st.space.unwritten_runs();
+        assert!(held <= UNWRITTEN_RUNS + 2000, "{held}");
+        fs.checkpoint().unwrap();
+        assert!(fs.check().unwrap().ok());
     }
 }

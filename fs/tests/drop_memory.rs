@@ -53,6 +53,13 @@ fn giving_up_a_large_file_takes_little_memory() {
     let mut txn = fs.begin();
     fs.remove(&mut txn, &root, "f").unwrap();
     fs.commit(txn, Durability::Durable).unwrap();
+    // The checkpoints made while the file was written go first, so that
+    // `held` alone holds all of it.
+    let older: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).filter(|&c| c < held).collect();
+    for commit in older {
+        fs.drop_commit(commit).unwrap();
+    }
+    fs.checkpoint().unwrap();
 
     let before = LIVE.load(SeqCst);
     PEAK.store(before, SeqCst);

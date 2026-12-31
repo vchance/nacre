@@ -178,6 +178,13 @@ impl Space {
         )
     }
 
+    /// The waiting runs that changed and are not written yet. Each is held
+    /// three times until a checkpoint: in the map, here, and then among the
+    /// pool tree's changed nodes.
+    pub fn unwritten_runs(&self) -> usize {
+        self.touched_waiting.len()
+    }
+
     pub fn untouched(&self) -> bool {
         self.touched_free.is_empty() && self.touched_waiting.is_empty()
     }

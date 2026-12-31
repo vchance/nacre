@@ -484,6 +484,19 @@ then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
 and had used 26 MiB of heap: the heap does not merge small blocks, and a list
 that grows leaves its old place behind.
 
+Giving up history, for space or by retention, writes what it has freed
+whenever more than 8,192 runs of blocks wait to be written down, so commit
+after commit of a file whose chunks lie apart does not add up. **One commit
+alone is not bounded:** it is given up in one change, since on the disk no
+commit is half given up, and each run it frees is held until that change is
+written. 75,000 chunks lying apart fit; a commit that alone holds 150,000 (600
+MiB of 4 KiB chunks in the holes of another file) takes 31.6 MiB and ends the
+service, again at each start that gives it up. Through the service it takes
+that file, its removal, and retention having thinned the commits of the
+removal's pieces before the older commit goes. A bound needs either retention
+to keep some of those commits, or a commit given up over several checkpoints
+in the format.
+
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and
 each grant's count of what it stored. A format 2 pool, which no program makes,
