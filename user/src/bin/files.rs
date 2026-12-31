@@ -2964,7 +2964,7 @@ fn callbench(variant: u64) -> Result<(), &'static str> {
         }
     } else {
         let mut session = Session::open(wiring::SERVICE).map_err(|_| "no session")?;
-        let file = session.create(ROOT, 0, "callbench", kind::FILE, 0, false).map_err(|_| "no file")?;
+        let file = session.create(ROOT, 0, &format!("callbench {variant} {}", clock()), kind::FILE, 0, false).map_err(|_| "no file")?;
         let data = vec![7u8; 64 * 1024];
         if variant >= 4 {
             session.write(file, 0, 0, &data, variant == 5).map_err(|_| "no write")?;

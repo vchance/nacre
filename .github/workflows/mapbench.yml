@@ -19,6 +19,7 @@ env:
 jobs:
   tcg:
     name: QEMU emulation, x86
+    if: false # run 52966938820 has its figures
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

@@ -1795,7 +1795,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     // notification (`docs/plan-mapped-files-1.md`, step 0). Only measures: what
     // goes wrong is said and the boot goes on. The mapping bench (role
     // `ROLE_MAPBENCH`) is not run in this build: its figures are in the plan.
-    for (variant, sleeping) in [(0u64, false), (1, false), (2, false), (3, false), (4, false), (5, false), (0, true), (1, true), (3, true), (5, true)] {
+    for (variant, sleeping) in [(0u64, false), (1, false), (2, false), (3, false), (4, false), (5, false), (0, true), (1, true), (3, true), (4, true), (5, true)] {
         let argument = wiring::ROLE_CALLBENCH as u64 | variant << 16;
         println!("callbench: root is {}", if sleeping { "waiting on a notification" } else { "spinning" });
         match start_kept(boot, "callbench", "files", argument, &client[..1], PAGES) {
