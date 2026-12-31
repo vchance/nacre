@@ -23,10 +23,12 @@ change; each change writes its own lines.
 - New `PRINT (service, address, length)`, call 68. The service is a print
   capability (`Service::Print`, right `WRITE`), which the kernel gives the root
   task in `boot::PRINT_SLOT` (5; the images move up to slots 6 and on). A
-  capability with a badge prints at most 32 bytes and one line a call; a line
+  capability with a badge prints one line a call, at most 256 bytes; a line
   starts with `[badge] ` where it starts, whatever the calls it comes in. Every byte that is not printable ASCII (or
-  tab and newline) is written as `?`. One without a badge prints up to 256 bytes as
-  `WRITE` did, and only the root task holds one, to hand on. The reply's first
+  tab and newline) is written as `?`. One without a badge prints all of up to 256 bytes as
+  `WRITE` did, and only the root task holds one, to hand on. A call may take
+  fewer bytes than it was given (the reply says how many; call again with the
+  rest), so a kernel with a log ring can change the size without a new ABI. The reply's first
   word after the status is how many bytes it took: through a badge, the text up
   to and including the first line break, or all of it; the caller sends the
   rest with the next call. Empty text takes 0. A line that does not end in a
@@ -34,9 +36,8 @@ change; each change writes its own lines.
   tag, until anyone else writes (another badge, an unbadged print, the console
   program, the kernel) or the line has 256 bytes of text; the call that reaches
   256 takes only what is left, and the next begins a line with the name. A
-  length above 32 through a badge is `BAD_ADDRESS`: that is how `rt` learns the
-  capability has a badge. A program started by a supervisor prints under the
-  supervisor's name.
+  program started by a supervisor prints under the supervisor's name, and a
+  line of one of the two can go on the other's open line.
 - `abi::PRINT_SLOT` (63, the last slot): where `rt` looks for the program's print capability. `rt::write` and `println!` use it; a program without
   one cannot print, and `rt`'s panic handler then faults on purpose, so the
   kernel's own fault line says where.

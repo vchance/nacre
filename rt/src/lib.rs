@@ -144,17 +144,14 @@ pub fn check(status: u64) -> Result<(), Error> {
 }
 
 /// Writes `bytes` to the kernel's console through the program's print
-/// capability (`abi::PRINT_SLOT`, `call::PRINT`). Through a capability with a
-/// badge the kernel takes at most 32 bytes at a time, and one line at most,
-/// and tags a line where it starts, so a longer text goes in pieces of that
-/// size once the kernel has said so (a piece of 256 without a badge, until a badge has refused one that
-/// long). A program that holds none writes to its sink (`set_sink`, which
-/// `user::program!` sets to the console it was lent) and gets `Error::NoCapability`
-/// if it has none (`docs/design-write-capability.md`).
+/// capability (`abi::PRINT_SLOT`, `call::PRINT`), at most `abi::print::MAX`
+/// bytes a call. The kernel says how many it took (through a badge a line at
+/// most, and it may take fewer), and the rest goes with the next call. A
+/// program that holds none writes to its sink (`set_sink`, which
+/// `user::program!` sets to the console it was lent) and gets
+/// `Error::NoCapability` if it has none (`docs/design-write-capability.md`).
 pub fn write(bytes: &[u8]) -> Result<(), Error> {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    /// The capability takes only short texts: it has a badge.
-    static SHORT: AtomicBool = AtomicBool::new(false);
     /// This program has been told once that it has no print capability.
     static NONE: AtomicBool = AtomicBool::new(false);
     if NONE.load(Relaxed) {
@@ -163,22 +160,16 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
     let slot = abi::PRINT_SLOT as u64;
     let mut rest = bytes;
     while !rest.is_empty() {
-        // The most a capability with no badge takes, until one that has a
-        // badge has refused that: then the most it takes.
-        let most = if SHORT.load(Relaxed) { abi::print::MAX } else { abi::print::MAX_UNBADGED };
-        let piece = &rest[..rest.len().min(most)];
+        let piece = &rest[..rest.len().min(abi::print::MAX)];
         match syscall(call::PRINT, [slot, piece.as_ptr() as u64, piece.len() as u64, 0]) {
-            // The kernel says how much it took: through a badge, a line at most.
             Ok([taken, _]) => {
                 let taken = usize::try_from(taken).unwrap_or(usize::MAX).min(piece.len());
+                // Nothing taken of text that is not empty: not a way to go on.
                 if taken == 0 {
                     return Err(Error::Invalid);
                 }
                 rest = &rest[taken..];
             }
-            // Another thread may have set `SHORT` meanwhile: the piece's own
-            // length says whether it was too long for a badge.
-            Err(Error::BadAddress) if piece.len() > abi::print::MAX => SHORT.store(true, Relaxed),
             Err(Error::NoCapability) => {
                 NONE.store(true, Relaxed);
                 return write_elsewhere(rest);

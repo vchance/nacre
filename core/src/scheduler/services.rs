@@ -98,7 +98,7 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// `PRINT` by thread `i`: the text of its memory, at most `print::MAX`
-    /// bytes (`print::MAX_UNBADGED` for a capability with no badge), is copied
+    /// bytes, is copied
     /// as `WRITE` copied it, under the caller's memory lock and the world's,
     /// and written under the console lock alone. A badged capability's text is
     /// a line of its own: the tag the badge makes before it, anything but
@@ -109,8 +109,8 @@ impl<H: Host> Scheduler<H> {
     pub(super) fn print(&self, i: usize, slot: u64, address: u64, length: u64) -> Reply {
         let capability = self.service(i, slot, rights::WRITE, Service::Print)?;
         let badge = capability.badge;
-        let most = if badge == 0 { abi::print::MAX_UNBADGED } else { abi::print::MAX };
-        let mut buffer = [0; abi::print::MAX_UNBADGED];
+        let most = abi::print::MAX;
+        let mut buffer = [0; abi::print::MAX];
         let text = usize::try_from(length)
             .ok()
             .filter(|&n| n <= most)

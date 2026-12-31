@@ -24,14 +24,19 @@ to print).
 
 Number 0 is **retired**: it joins `RETIRED` (answers `INVALID`, as an unknown number). Numbers are never
 reused, so a program built for 5.x never has its address read as a slot. New number 68:
-`PRINT (service, address, length)`. At most 32 bytes (was 256). Same copy as today (`write`, under the
+`PRINT (service, address, length)`. At most 256 bytes, as `write` took. Same copy as today (`write`, under the
 caller's memory lock), then:
 
-- **Bound**: copy at most 32 bytes under the world lock (was 256); the console lock is taken alone.
-  With the tag below at most 40 bytes go out: about 3.5 ms at 115200 baud with the port draining, against
-  22 ms. A stuck port is bounded by the per-byte cap on both architectures (part 1 gives AArch64 the
-  PC's). `rt` cuts a long print into pieces of the size the kernel takes. The per-core admission count
-  (`console_write()`) stays.
+- **Bound**: copy at most 256 bytes under the world lock; the console lock is taken alone. The hold is
+  what master's `write` has: up to about 22 ms at 115200 baud with the port draining and interrupts masked,
+  not better and not worse. We first meant 32 bytes a call (3.5 ms), and took it back: with several cores,
+  a line that needs several calls is torn by another program's between them, and nothing in the console can
+  mend that. The short hold comes with the log ring (`log-ring`), which keeps a line whole in the kernel and
+  lets the console take it later. **The ABI keeps the door open**: a call "takes at most `print::MAX` (256)
+  bytes and may take fewer: the answer says how many it took, call again with the rest", so the ring can change
+  the size without a new ABI. `rt::write` sends, looks at the count and goes on; a count of 0 for text that is
+  not empty is an error. A stuck port is bounded by the per-byte cap on both architectures (part 1 gives
+  AArch64 the PC's). The per-core admission count (`console_write()`) stays.
 - **Told from the kernel's lines**: if the capability's badge is not 0, each line the call starts is
   preceded by `[` the badge as up to 8 printable ASCII characters `] ` (`abi::pack_name`-style). A
   badge of 0 prints as today (for the test kernel, below). The call keeps the console's line state
@@ -94,7 +99,7 @@ a 5.x program ends with nothing said.
 
 ## 7. Steps, each builds and passes
 
-1. Kernel: `Service::Print`, `PRINT_SLOT`, call 68 with the tag, the sanitising and the 32-byte bound; call 0
+1. Kernel: `Service::Print`, `PRINT_SLOT`, call 68 with the tag, the sanitising and the 256-byte bound; call 0
    stays working (both calls, 5.2). Host tests: right, badge tag, sanitising, bound, line state.
 2. `rt`: `PRINT`, `println!`, panic and `check_version` use the capability; root derives it for every
    program (badge 0 under test kernels). All boots unchanged.
@@ -119,13 +124,14 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   loses its text and faults on a panic. Boot test: `startcheck print` (a program started with `run`) says its
   `PRINT` got `NoCapability` and its call 0 got `Invalid`.
 - **Tags.** In the kernels with the shell, drivers and services get a badge, their name: the kernel writes
-  `[name] ` at the start of the line, at most 32 bytes a call, every byte but printable ASCII, tab and newline
+  `[name] ` at the start of the line, at most 256 bytes and one line a call, every byte but printable ASCII, tab and newline
   as `?`. A line the program means to be one is told by its newline: a call that does not end in one leaves
   the line open, and the next call with the same badge goes on without a tag; another badge, an unbadged print
-  or a line of the kernel's ends it first (`SerialLine::tagged_start`). `rt` cuts a longer line into pieces of
-  32 bytes, so a line stays one line unless another program writes between the pieces, which ends it and
-  starts a tagged one: tagged lines are not atomic across programs as the root's are. The root's own lines have
-  no badge and stay whole at 256 bytes, in test kernels and in the others. The matrix reads a tag off a line
+  or a line of the kernel's ends it first (`SerialLine::tagged_start`). A line of up to 256 bytes goes in one call
+  and stays whole, as it did with `write`; a longer one goes in calls of 256, and another program's line can come
+  between them (each piece has its name). The open line is per badge, not per program: two programs under one
+  name (`usbroot` and `usbread`) can go on each other's open line when one of them ends a call without a
+  newline. The root's own lines have no badge and stay whole at 256 bytes, in test kernels and in the others. The matrix reads a tag off a line
   that has the shape of a program's (`untag` in `scripts/test-matrix.py`, applied in `log_text`, with a check
   that a line of the kernel's, or a program's imitation of one, keeps its tag and so does not match). Where a
   check reads the log without `log_text` it does not see through a tag, and the boots will say.
@@ -163,7 +169,7 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   or remove its own (host test).
 - **A driver that holds the capability can print without a pause.** It is not rate-limited. What the root can
   do is not give it one (the driver then cannot print, and its panic is a fault), or give it a badge, which
-  limits one call to 32 bytes and tags it.
+  tags its lines.
 - **A panic without anything to say it through is a fault on purpose** (`ud2` on x86, `brk` on AArch64): the
   kernel prints one line of its own for the domain as for any fault, and the domain ends with `how` = FAULT,
   not EXIT. Checked: the supervisors use the end's `how` only to say it in a line (`netsup.rs`,

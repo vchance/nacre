@@ -1041,8 +1041,8 @@ fn a_badged_capability_prints_tagged_lines_and_nothing_else() {
     put(&rig, p, b"\x1b[2J\rroot: \x9b\xc3\xa9\x7f\n");
     rig.ok(p, call::PRINT, [4, TEXT, 16, 0]);
     assert_eq!(rig.world.output(), b"[shell] hi\tthere?[2J?root: ????\n".as_slice());
-    // At most 32 bytes.
-    assert_eq!(rig.call(p, call::PRINT, [4, TEXT, 33, 0]), failed(status::BAD_ADDRESS));
+    // At most 256 bytes, as without a badge.
+    assert_eq!(rig.call(p, call::PRINT, [4, TEXT, 257, 0]), failed(status::BAD_ADDRESS));
     rig.ok(p, call::PRINT, [4, TEXT, 32, 0]);
 }
 
@@ -1281,4 +1281,32 @@ fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name(
         }
     }
     rig.check();
+}
+
+#[test]
+fn a_line_of_200_characters_goes_in_one_call_and_nobody_breaks_it() {
+    let (mut rig, p) = printer();
+    let mut line = vec![b'a'; 200];
+    line.push(b'\n');
+    // The page holds it: one call takes all of it, the newline too.
+    put(&rig, p, &line);
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 201, 0])[1], 201);
+    // Another badge and the unbadged one after it: each its own line.
+    put(&rig, p, b"b\n");
+    rig.ok(p, call::DERIVE, [0, rights::WRITE, abi::print::badge("other"), 5]);
+    assert_eq!(rig.ok(p, call::PRINT, [5, TEXT, 2, 0])[1], 2);
+    assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 2, 0])[1], 2);
+    let output = rig.world.output();
+    let mut want = b"[shell] ".to_vec();
+    want.extend_from_slice(&line);
+    assert!(output.starts_with(&want), "the line is whole and first");
+    assert!(output.ends_with(b"[other] b\nb\n"));
+    // A line of 200 with no end stays open, and the next badge ends it whole.
+    let (mut rig, p) = printer();
+    put(&rig, p, &[b'c'; 200]);
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 200, 0])[1], 200);
+    rig.ok(p, call::PRINT, [0, TEXT, 0, 0]);
+    let output = rig.world.output();
+    assert!(output.starts_with(b"[shell] cccc"));
+    assert!(output.ends_with(b"cc\r\n"));
 }
