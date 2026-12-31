@@ -89,6 +89,25 @@ twice between two flushes (the format's rule, and what `FaultDevice` counts).
 That is a flush for each 4 MiB of changed nodes, and none in a checkpoint that
 stays under the bound.
 
+## Measured
+
+The file service's heap through thinning, clients full of data and the giving
+up of a commit (30,208 KiB to map):
+
+| runs at the opening | heap used at most, before | after | mapped, after |
+|---|---|---|---|
+| 123,000 | 15.9 MiB | 15.9 MiB | 15.9 MiB |
+| 249,000 | 24.0 MiB | 17.0 MiB | 19.9 MiB |
+| 561,000 | 33.2 MiB (over) | 20.8 MiB | 27.9 MiB of 29.5 |
+
+The changed nodes stay under 250 at all three. What still grows with the runs
+is the free map itself (2.6 to 7.4 MiB live).
+
+A pool made of 1.1 million 4 KiB chunks, six checkpoints of scattered changes,
+on a file: longest 1.6 s without early writing and 1.7 s with it, total 8.5 s
+both, five flushes more, the same node bytes written; at most 258 nodes held
+and not 994. (The first run of each pair reads a cold copy and is left out.)
+
 ## The other trees
 
 The volume's tree and the object tree change only by a transaction's items,
