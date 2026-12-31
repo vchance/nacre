@@ -618,9 +618,13 @@ Not bounded by any of this: **a pool with its free space in very many pieces**.
 The map of it is in memory, in sorted slices kept full (`fs/src/runs.rs`):
 about 8 bytes a free or waiting run just after opening, 9.6 to 12 as it
 changes (measured on the map alone at 75,000 to 600,000 runs taken and given
-back at random, run 52985661911, with what the heap gives each block counted),
-and at most about 16 (calculated). Before the slices were kept full it was 13
-to 16 in use (run 52985165267), and each operation took as long or longer. It
+back at random, run 52985661911, with what the heap gives each block counted
+and about 48 bytes a slice for the tree of slices, which may be twice that:
+0.3 bytes a run more at most), and at most about 16 (calculated: a slice that
+loses an entry below 159 takes from its neighbours or goes into them, so it
+costs at most its 2 KiB block for 129 entries or more; not so the two slices at
+a map's ends, neighbours more than 16 TiB apart, or a map of a few runs). Before the slices were kept full it was 13
+to 16 in use (run 52985165267), and each operation took about as long or longer. It
 grows with the runs. A checkpoint writes the changed nodes of the pool's tree
 early past 32 of them (`docs/design-checkpoint-memory.md`), so what it holds
 no longer grows with them.

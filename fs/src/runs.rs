@@ -409,6 +409,35 @@ mod tests {
         say(&runs, "grown again", grown, from);
     }
 
+    /// Runs that go and come anywhere leave the slices mostly full (78% as
+    /// measured; splitting a full one in half left about half).
+    #[test]
+    fn slices_stay_full_under_use() {
+        const N: u64 = 20_000;
+        let mut seed = 1u64;
+        let mut r = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % m
+        };
+        let mut runs = Runs::default();
+        (0..N).for_each(|n| runs.insert(n * 16, 1));
+        for step in 0..4 * N {
+            let at = runs.from(r(N * 16)).next().map_or(0, |e| e.0);
+            runs.remove(at);
+            let mut new = r(N * 16);
+            while runs.get(new).is_some() {
+                new = r(N * 16);
+            }
+            runs.insert(new, 1);
+            if step % 1000 == 999 {
+                assert!(runs.slices.values().all(|e| e.len() <= SLICE && e.capacity() <= SLICE + 1));
+                assert!(runs.len() * 10 >= runs.slices.len() * SLICE * 7, "step {step}: {} entries in {} slices", runs.len(), runs.slices.len());
+            }
+        }
+    }
+
     #[test]
     fn the_same_as_a_map_of_one_entry_each() {
         let mut seed = 1u64;
@@ -418,10 +447,11 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 11) % m
         };
-        // Near each other, and further apart than a slice can count.
-        for round in 0..60 {
+        // Near each other, further apart than a slice can count, and about as
+        // far as it can.
+        for round in 0..80 {
             let (mut runs, mut map) = (Runs::default(), BTreeMap::new());
-            let far = [1, 1, 1 << 33][round % 3];
+            let far = [1, 1, 1 << 33, (1 << 32) - 50_000][round % 4];
             let span = [64, 2000, 100_000][r(3) as usize];
             let mut ordered = 0;
             for step in 0..6000 {
@@ -447,6 +477,7 @@ mod tests {
                 if step % 100 == 0 {
                     assert_eq!(runs.slices.values().map(Vec::len).sum::<usize>(), map.len());
                     assert!(runs.slices.iter().all(|(&base, entries)| (1..=SLICE).contains(&entries.len())
+                        && entries.capacity() <= SLICE + 1
                         && entries.windows(2).all(|w| w[0].at < w[1].at)
                         && base + u64::from(entries[entries.len() - 1].at) < runs.after(base).unwrap_or(u64::MAX)));
                 }
