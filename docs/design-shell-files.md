@@ -165,6 +165,10 @@ folder had, from the differences between kept commits. Each request looks at 128
 commits at most and reads the drive a bounded number of times, so Ctrl-C is
 heard and others are served in between. The shell gets `HISTORY` and no
 `ADMIN`; no program it starts is given `HISTORY` (`DERIVE` refuses it).
+`GONE` compares only the folder's own entries of two commits, a few names at a
+time, and may end inside a pair: commits that lay far apart, because those
+between were given up, are no more work for one request. Where the volume takes
+no writes, `versions` and `info` answer from what is saved and say so.
 
 **`.nacre` is closed in the past too.** A path is walked down from the top of a
 commit, and the parser refuses every path that begins with `.nacre`, now or

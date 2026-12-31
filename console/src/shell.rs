@@ -526,8 +526,6 @@ impl<'a> Words<'a> {
     }
 }
 
-/// Parses one line, without its `\n`. Words are separated by spaces or tabs;
-/// a name with blanks goes in quotes ([`Words::name`]).
 impl FileCommand<'_> {
     /// Whether it may change anything.
     pub fn changes(&self) -> bool {
@@ -546,6 +544,8 @@ fn version(words: &mut Words<'_>) -> Result<Option<u64>, ParseError> {
     }
 }
 
+/// Parses one line, without its `\n`. Words are separated by spaces or tabs;
+/// a name with blanks goes in quotes ([`Words::name`]).
 pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     if line.len() > LINE {
         return Err(ParseError::TooLong);

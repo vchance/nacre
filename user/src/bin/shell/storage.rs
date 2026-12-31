@@ -342,15 +342,15 @@ impl Temporary {
     }
 }
 
+#[path = "storage/past.rs"]
+mod past;
+
 /// Test only, in `full-crash`: a file holds `END.BLK!` in a block at which the
 /// disk's driver ends when it writes it (`user/src/bin/block.rs`). After the
 /// commit of that piece the shell waits for the end, so that it lands where a
 /// commit that is not durable yet is lost and the next transaction is not begun.
 /// `SLOW.ONE` in a file has it wait after the first commit too, which the
 /// service then makes durable: what is lost later leaves a hole behind it.
-#[path = "storage/past.rs"]
-mod past;
-
 #[cfg(feature = "usb-crash-test")]
 mod test {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};

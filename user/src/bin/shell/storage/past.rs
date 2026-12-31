@@ -34,6 +34,19 @@ struct Version {
     current: bool,
 }
 
+/// Asks for what was saved to be in a commit, so that it has its number. A
+/// volume that takes no writes, or has no room for one, is looked at as it is:
+/// answers whether it could be.
+fn settle(session: &mut Session) -> Result<bool, Failure> {
+    match session.sync() {
+        Ok(_) => Ok(true),
+        Err(Error::Status(status::READ_ONLY | status::NO_SPACE)) => Ok(false),
+        Err(error) => Err(said_of_change(error)),
+    }
+}
+
+const UNSAVED: &str = "the volume takes no writes now: changes not yet saved are not in the list";
+
 /// Calls `each` with every version of `path`, the newest first, what it names
 /// now among them. The service looks at a bounded number of commits at a time,
 /// and Ctrl-C is heard in between.
@@ -110,7 +123,9 @@ fn line(out: &mut (impl Write + ?Sized), version: &Version) -> core::fmt::Result
 
 pub fn versions(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
     // So that what was just saved has its number.
-    session.sync().map_err(said_of_change)?;
+    if !settle(session)? {
+        writeln!(out, "{UNSAVED}")?;
+    }
     let folder = match path.is_empty() {
         true => Some(ROOT_HANDLE),
         false => match session.lookup(ROOT_HANDLE, 0, path).and_then(|found| Ok((found, session.stat(found, 0)?))) {
@@ -147,6 +162,10 @@ pub fn versions(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> boo
     Ok(())
 }
 
+/// The most gone names one `versions` keeps, so as to say each once: the
+/// shell's memory is small and the history is not.
+const GONE_MOST: usize = 4096;
+
 /// The names that were in the folder and are not.
 fn gone(session: &mut Session, folder: u64, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
     let mut page = vec![0; proto::BUFFER];
@@ -165,8 +184,15 @@ fn gone(session: &mut Session, folder: u64, path: &str, stop: &mut dyn FnMut() -
             let Ok(name) = core::str::from_utf8(name) else { continue };
             last = name;
             // A file that was on its way in, and the shell's own.
-            if name.starts_with(PREFIX) || path.is_empty() && name == SHELLS || seen.contains(name) {
+            if commit == 0 || name.starts_with(PREFIX) || path.is_empty() && name == SHELLS || seen.contains(name) {
                 continue;
+            }
+            if seen.len() == GONE_MOST {
+                writeln!(out, "and more: only the first {GONE_MOST} names found are listed")?;
+                if folders {
+                    writeln!(out, "{IN_A_REMOVED_FOLDER}")?;
+                }
+                return Ok(());
             }
             if seen.is_empty() {
                 writeln!(out, "no longer there; `versions <name>` lists what a name held")?;
@@ -215,7 +241,7 @@ pub fn then(session: &mut Session, number: u64, path: &str) -> Result<u64, Failu
 
 /// The number of the newest version of a file that is not there now.
 fn newest(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool) -> Result<u64, Failure> {
-    session.sync().map_err(said_of_change)?;
+    settle(session)?;
     match session.lookup(ROOT_HANDLE, 0, path) {
         Ok(_) => return Err(Failure::Said("it is there: say which version, as `versions` lists them")),
         Err(Error::Status(status::NOT_FOUND | status::NOT_DIR)) => {}
@@ -289,7 +315,9 @@ pub fn restore(
 }
 
 pub fn info(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
-    session.sync().map_err(said_of_change)?;
+    if !settle(session)? {
+        writeln!(out, "{UNSAVED}")?;
+    }
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
     print_bytes(out, path.as_bytes(), false)?;

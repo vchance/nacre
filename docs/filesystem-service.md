@@ -219,7 +219,9 @@ object unchanged, with the run's oldest commit. Nothing is said for commits in
 which the path names nothing. `GONE` says names that the folder had in a kept
 commit and has not now; a name may come again. A top bit in the commit it
 answers means that the answer ended inside that commit: ask with it as it is,
-with the last name. What was removed since the last checkpoint is not there, so
+with the name of the last entry. An entry whose commit is 0 is only such a
+name. Of a pair of commits only the folder's own entries are compared. A cursor
+whose commit has been given up goes on with the next newer kept one. What was removed since the last checkpoint is not there, so
 ask for `SYNC` first. Both look at 128 commits at most for one request, both
 need `HISTORY` (`GONE` `LIST` too) and a folder that is not fixed at a commit,
 and a derived grant never has the right.

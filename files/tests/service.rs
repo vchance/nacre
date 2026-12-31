@@ -2108,9 +2108,11 @@ fn gone(rig: &mut Rig<MemDevice>, slot: usize, dir: u64) -> Vec<String> {
         let (words, out) = rig.ok(slot, op::GONE, [dir, cursor, after.len() as u64, 0], after.as_bytes());
         let mut rest = &out[..];
         let mut last = String::new();
-        while let Some(((_, _, _, name), more)) = proto::gone(rest) {
+        while let Some(((commit, _, _, name), more)) = proto::gone(rest) {
             last = String::from_utf8(name.to_vec()).unwrap();
-            all.push(last.clone());
+            if commit != 0 {
+                all.push(last.clone());
+            }
             rest = more;
         }
         if words[2] == 0 {
@@ -2272,4 +2274,90 @@ fn every_name_that_left_is_said_however_the_answers_are_cut() {
     }
     rig.ok(shell, op::SYNC, [0; 4], &[]);
     assert_eq!(gone(&mut rig, shell, dir), (0..600).map(long).collect::<Vec<_>>());
+}
+
+/// Reads of the drive that one request made.
+fn reads_of(rig: &mut Rig<MemDevice>, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> (u64, [u64; 4]) {
+    let before = rig.service.fs().unwrap().device_reads();
+    let (words, _) = rig.ok(slot, label, words, input);
+    (rig.service.fs().unwrap().device_reads() - before, words)
+}
+
+/// One pair of commits with much changed in it, in the folder and beside it,
+/// as when the commits between have been given up: no request does it all.
+#[test]
+fn one_request_of_gone_stays_small_within_one_commit() {
+    // Room for every commit, until they are given up here.
+    let mut rig = Rig::new(MemDevice::new(256 << 10));
+    rig.confirmed = false;
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let other = rig.create(shell, ROOT_HANDLE, "other", kind::DIR);
+    let name = |n: usize| format!("name-{n:05}-{}", "x".repeat(100));
+    for n in 0..3000 {
+        for folder in [dir, other] {
+            let made = rig.create(shell, folder, &name(n), kind::FILE);
+            rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+        }
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let before = *rig.service.fs().unwrap().commits().unwrap().last().map(|c| &c.sequence).unwrap();
+    for n in 0..3000 {
+        for folder in [dir, other] {
+            // Every second name of `d` goes; the rest of both get another object.
+            rig.ok(shell, op::REMOVE, [folder, 0, name(n).len() as u64, 0], name(n).as_bytes());
+            if n % 2 == 1 || folder == other {
+                let made = rig.create(shell, folder, &name(n), kind::FILE);
+                rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+            }
+        }
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let fs = rig.service.fs().unwrap();
+    let all: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+    for &between in &all[..all.len() - 1] {
+        if between != before {
+            fs.drop_commit(between).unwrap();
+        }
+    }
+    assert_eq!(fs.commits().unwrap().len(), 2);
+    let (reads, words) = reads_of(&mut rig, shell, op::GONE, [dir, 0, 0, 0], &[]);
+    assert!(reads < 400, "{reads}");
+    assert_ne!(words[2] & proto::GONE_CUT, 0);
+    let names = gone(&mut rig, shell, dir);
+    assert_eq!(names, (0..3000).step_by(2).map(name).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_cursor_of_gone_whose_commit_was_given_up_goes_on() {
+    let (mut rig, shell, inside, _) = granting();
+    rig.create(shell, inside, "early", kind::FILE);
+    rig.ok(shell, op::REMOVE | DURABLE, [inside, 0, 5, 0], b"early");
+    for n in 0..proto::PAST_BATCH + 10 {
+        let made = rig.create(shell, ROOT_HANDLE, &format!("other-{n}"), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    let (words, _) = rig.ok(shell, op::GONE, [inside, 0, 0, 0], &[]);
+    let cursor = words[2];
+    assert!(cursor != 0 && cursor & proto::GONE_CUT == 0);
+    rig.service.fs().unwrap().drop_commit(cursor).unwrap();
+    let (words, _) = rig.ok(shell, op::GONE, [inside, cursor, 0, 0], &[]);
+    assert_eq!(words[0], 1, "`early` is still to be said");
+}
+
+/// A pool that takes no writes: asking to save fails, and the past is there.
+#[test]
+fn the_past_is_read_where_nothing_can_be_saved() {
+    let (mut rig, shell, _, _) = granting();
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let image = rig.service.fs().unwrap().device().clone().into_image();
+    let options = nacre_fs::OpenOptions { read_only: true, ..Default::default() };
+    let fs = Fs::open(MemDevice::from_image(image), options).unwrap();
+    let mut rig = Rig { service: Service::new(fs, Config::F3), ..rig };
+    let shell = rig.open(Rights::ALL).unwrap();
+    let inside_now = rig.lookup(shell, ROOT_HANDLE, "in").unwrap();
+    assert_eq!(past(&mut rig, shell, "in/a")[0].size, 6);
+    assert_eq!(gone(&mut rig, shell, inside_now), Vec::<String>::new());
+    let saved = rig.call(shell, op::SYNC, [0; 4], &[]).0;
+    assert!(matches!(saved, status::OK | status::READ_ONLY), "{saved}");
 }

@@ -1443,6 +1443,8 @@ impl System for Jobs {
     }
 
     fn access(&mut self) -> Result<(), Refusal> {
+        // One that ended by itself is not running.
+        self.reap();
         let mut any = false;
         for n in 0..self.handed.len() {
             let number = self.handed[n].0;

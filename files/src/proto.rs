@@ -162,7 +162,8 @@ impl Past {
 }
 
 /// In the commit that `GONE` says to ask with next: it ended inside one, and
-/// is to go on after the last name it said.
+/// is to go on after the name of its last entry. An entry whose commit is 0 is
+/// such a name only, and no name that is gone.
 pub const GONE_CUT: u64 = 1 << 63;
 
 /// The first entry of an answer to `GONE` and what follows it: (the newest

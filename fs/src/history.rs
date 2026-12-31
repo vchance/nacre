@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
-    CommitRecord, Hash, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key_parts,
+    CommitRecord, Hash, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key, object_key_parts,
     table,
 };
 use crate::fs::{Fs, Src, VOLUME};
@@ -184,6 +184,39 @@ impl<D: BlockDevice> Fs<D> {
         let end = if before == 0 { u64::MAX } else { before };
         let found: Vec<u64> = self.commits.range(..end).rev().take(limit).copied().collect();
         found.into_iter().map(|sequence| Ok((sequence, self.commit_record(sequence)?.stamp.wall))).collect()
+    }
+
+    /// The oldest kept commit that is `sequence` or newer.
+    pub fn commit_from(&self, sequence: u64) -> Option<u64> {
+        self.commits.range(sequence..).next().copied()
+    }
+
+    /// The names of the folder with the object number `folder` that differ
+    /// between the kept commits `old` and `new`, in byte order: those after
+    /// `after`, `limit` at most, each with whether `old` has it. Only that
+    /// folder's part of the two trees is read, and of it what differs.
+    pub fn names_changed(&mut self, old: u64, new: u64, folder: u64, after: &str, limit: usize) -> Result<Vec<(String, bool)>, Error> {
+        let a = self.commit_record(old)?.tree;
+        let b = self.commit_record(new)?.tree;
+        let mut low = object_key(folder, item::ENTRY, after.as_bytes());
+        if !after.is_empty() {
+            // The smallest key above `after`.
+            low.push(0);
+        }
+        let high = object_key(folder, item::ENTRY + 1, &[]);
+        let kind = if self.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
+        let (mut names, mut bad) = (Vec::new(), false);
+        tree::diff_within(&mut self.st, kind, a, b, &low, Some(&high), &mut |k, before, _| {
+            match object_key_parts(k).ok().and_then(|(_, _, rest)| core::str::from_utf8(rest).ok()) {
+                Some(name) => names.push((String::from(name), before.is_some())),
+                None => bad = true,
+            }
+            names.len() < limit
+        })?;
+        if bad {
+            return Err(Error::Corrupt("volume tree key"));
+        }
+        Ok(names)
     }
 
     /// One kept commit.

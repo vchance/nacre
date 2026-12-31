@@ -472,56 +472,85 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
     Ok((count, out, if whole && !stopped { 0 } else { last }))
 }
 
+/// Names of one pair of commits that `GONE` takes from the file system at once.
+const GONE_NAMES: usize = 64;
+
+/// An entry of an answer to `GONE`.
+fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, name: &str) -> usize {
+    let end = out + proto::GONE_BYTES + name.len();
+    let record = &mut buffer[out..end];
+    record[..8].copy_from_slice(&commit.to_le_bytes());
+    record[8..16].copy_from_slice(&size.to_le_bytes());
+    record[16..proto::GONE_BYTES].fill(0);
+    record[16] = kind;
+    record[17] = name.len() as u8;
+    record[proto::GONE_BYTES..].copy_from_slice(name.as_bytes());
+    end
+}
+
 /// `GONE`: what the commits, each against the one after it, had in the folder
-/// `dir` that it has not now.
+/// `dir` that it has not now. Of a pair only the folder's own names are
+/// compared, a few at a time, and the request ends inside one when it has read
+/// enough.
 fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, reads: u64, buffer: &mut [u8]) -> Result<(u64, usize, u64), Stop> {
+    // Room for where to go on, past the last entry.
+    const MARKER: usize = proto::GONE_BYTES + nacre_fs::format::NAME_MAX;
     let folder = fs.stat(None, dir)?.id;
-    // The commit `cursor` against the one before it, then down from there.
-    let mut newer = match cursor & !proto::GONE_CUT {
+    let asked = cursor & !proto::GONE_CUT;
+    // The commit `asked` against the one before it, then down from there. If
+    // that one has been given up, the next that is kept.
+    let mut newer = match asked {
         0 => fs.commits_before(0, 1)?.first().map_or(0, |one| one.0),
-        commit => commit,
+        asked => fs.commit_from(asked).ok_or(Error::NotFound)?,
     };
+    let mut after = String::from(if cursor & proto::GONE_CUT != 0 && newer == asked { after } else { "" });
     let older = fs.commits_before(newer, proto::PAST_BATCH)?;
     let whole = older.len() < proto::PAST_BATCH;
     let (mut count, mut out) = (0, 0);
     let read = fs.device_reads();
-    let mut after = if cursor & proto::GONE_CUT == 0 { "" } else { after };
     for (nth, (older, _)) in older.into_iter().enumerate() {
         if nth != 0 && fs.device_reads() - read >= reads {
             return Ok((count, out, newer));
         }
-        let changes = fs.diff(older, newer)?;
         let then = match fs.open_at(dir, older) {
             Ok(then) => Some(then),
             Err(Error::NotFound) => None,
             Err(error) => return Err(error.into()),
         };
-        let names = changes.into_iter().find(|change| change.id == folder).map(|change| change.names);
-        let mut names = names.unwrap_or_default();
-        names.sort_unstable();
-        let first = count;
-        for name in names {
-            let (Some(then), true) = (then.as_ref(), name.as_str() > after) else { continue };
-            if named(fs, dir, &name)?.is_some() {
-                continue;
+        // The last name of this pair that was said, or "".
+        let mut said = after.clone();
+        while let Some(then) = then.as_ref() {
+            let names = fs.names_changed(older, newer, folder, &after, GONE_NAMES)?;
+            let more = names.len() == GONE_NAMES;
+            for (name, was) in names {
+                let mut had = None;
+                if was && named(fs, dir, &name)?.is_none() {
+                    had = named(fs, then, &name)?;
+                }
+                let full = had.is_some() && out + proto::GONE_BYTES + name.len() + MARKER > BUFFER;
+                if !full {
+                    if let Some(had) = had {
+                        out = put_gone(buffer, out, older, had.size, had.kind, &name);
+                        count += 1;
+                        said.clone_from(&name);
+                    }
+                    after = name;
+                }
+                if full || fs.device_reads() - read >= reads {
+                    // An entry of commit 0 is no name, only where to go on.
+                    if said != after {
+                        out = put_gone(buffer, out, 0, 0, 0, &after);
+                        count += 1;
+                    }
+                    return Ok((count, out, newer | proto::GONE_CUT));
+                }
             }
-            let Some(had) = named(fs, then, &name)? else { continue };
-            let end = out + proto::GONE_BYTES + name.len();
-            if end > BUFFER {
-                // The rest of this pair with the next request.
-                return Ok((count, out, if count == first { newer } else { newer | proto::GONE_CUT }));
+            if !more {
+                break;
             }
-            let record = &mut buffer[out..end];
-            record[..8].copy_from_slice(&older.to_le_bytes());
-            record[8..16].copy_from_slice(&had.size.to_le_bytes());
-            record[16..proto::GONE_BYTES].fill(0);
-            record[16] = had.kind;
-            record[17] = name.len() as u8;
-            record[proto::GONE_BYTES..].copy_from_slice(name.as_bytes());
-            (count, out) = (count + 1, end);
         }
         newer = older;
-        after = "";
+        after.clear();
     }
     Ok((count, out, if whole { 0 } else { newer }))
 }
