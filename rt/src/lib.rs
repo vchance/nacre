@@ -200,6 +200,9 @@ pub fn lent_console_write(bytes: &[u8]) -> bool {
     const WRITE: u32 = 0x434f_0001;
     const MOST: usize = 24;
     let mut rest = bytes;
+    // `Written(0)` is the console busy (its port has no room, or the other side has its turn): the
+    // rest is sent again, as the full client does, but not for ever.
+    let mut idle = 0u32;
     while !rest.is_empty() {
         let n = rest.len().min(MOST);
         let mut words = [0u64; 4];
@@ -210,9 +213,13 @@ pub fn lent_console_write(bytes: &[u8]) -> bool {
         let Ok(answer) = call(0, &Message::new(WRITE, words), 0, NEVER) else {
             return false;
         };
-        // The error byte of the label is zero in an answer that took something.
+        // A write reply, with no error byte.
+        if answer.label != 0x434f_0081 {
+            return false;
+        }
         let taken = usize::try_from(answer.words[0]).unwrap_or(0).min(n);
-        if answer.label >> 8 & 0xff != 0 || taken == 0 {
+        idle = if taken == 0 { idle + 1 } else { 0 };
+        if idle > 100_000 {
             return false;
         }
         rest = &rest[taken..];

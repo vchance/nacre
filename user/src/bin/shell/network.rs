@@ -519,7 +519,7 @@ impl<'a> Helper<'a> {
         helper.answer = Some(create_reply(BUDGET).map_err(|_| no_room())?);
         let call_wire = derive(wire, SEND, 0).map_err(|_| no_room())?;
         let pool = derive(memory, READ | WRITE, 0).map_err(|_| no_room())?;
-        helper.lent = [Some(call_wire), Some(pool)];
+        helper.lent = [Some(call_wire), Some(pool), None];
         let budget = split(BUDGET, TLS_PAGES).map_err(|_| no_room())?;
         helper.budget = Some(budget);
         // The test image only (feature `tls-test-console`, which the kernel's `full-tls-test` turns on and

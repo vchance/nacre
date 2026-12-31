@@ -8451,7 +8451,7 @@ def console_lines_machine(machine):
     started, and prints while they write to the log and end."""
     shell = shell_machine(machine)
     return dict(shell, name=machine["name"] + "-console", runner=run_console_lines, shell=False,
-                note="programs write to the log while the shell prints: every line of both is whole")
+                note="programs are taken back from and end while the shell prints: the kernel's lines and the shell's are whole, and what a program says after it lost its console is said nowhere")
 
 
 def run_console_lines(machine, name, log, timeout):
@@ -8526,8 +8526,6 @@ def run_console_lines(machine, name, log, timeout):
         if said:
             problems.append(f"{said} lines of a program of the shell reached the log or the console it had lost")
         problems += whole_lines(text)
-        problems += [f"the program's line starts inside a line: {line[:160]!r}"
-                     for line in lines if re.search(r"(?<=.)spinner: (floating|finished)", line)][:3]
     return log_text(log), problems
 
 
@@ -16060,7 +16058,7 @@ def wait_for_end(process, log, timeout):
 # root task (`usbroot`, `netroot`) do print `root: ` lines, under their own names.
 KERNEL_WORDS = frozenset(("root", "kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
 ROOT_COPIES = frozenset(("usbroot", "netroot"))
-# Colour sequences the shell wrote just before may stand in front of the tag; they stay.
+# Colour sequences the shell wrote just before may stand in front of the tag; they go with it, so that `^root: ` finds the line.
 TAGGED_LINE = re.compile(r"^((?:\x1b\[[0-9;]*m)*)\[([A-Za-z0-9_.-]{1,11})\] (?=([a-z0-9]+): )", re.MULTILINE)
 
 
@@ -16069,7 +16067,7 @@ def untag(text):
         tag, word = m.group(2), m.group(3)
         if word in KERNEL_WORDS and not (word == "root" and tag in ROOT_COPIES):
             return m.group(0)
-        return m.group(1)
+        return ""
     return TAGGED_LINE.sub(strip, text)
 
 
@@ -16088,7 +16086,7 @@ def check_untag():
     assert untag("[netroot] root: net: up\n") == "root: net: up\n"
     assert re.search(r"^root: usb: up$", untag("[usbroot] root: usb: up\n"), re.MULTILINE)
     # Colours written by the shell just before a tag do not hide it.
-    assert untag("\x1b[91m\x1b[0m[usbroot] root: usb: up\n") == "\x1b[91m\x1b[0mroot: usb: up\n"
+    assert untag("\x1b[91m\x1b[0m[usbroot] root: usb: up\n") == "root: usb: up\n"
     # A tag in the middle of a line, or too long, is left alone.
     assert untag("x [net] net: up\n") == "x [net] net: up\n"
     assert untag("[twelve-chars] net: up\n") == "[twelve-chars] net: up\n"
