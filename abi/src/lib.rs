@@ -33,9 +33,11 @@ pub const SLOTS: usize = 64;
 pub const BUDGET_SLOT: usize = 31;
 const _: () = assert!(BUDGET_SLOT < SLOTS);
 /// The slot a program holds its print capability in, if it has one
-/// (`call::PRINT`): the one beside the budget's. The root task puts it there.
-pub const PRINT_SLOT: usize = 29;
-const _: () = assert!(PRINT_SLOT < BUDGET_SLOT);
+/// (`call::PRINT`): the last slot of the table, which no image, no fixed
+/// capability and no library's first choice is (`rt::slots` hands out from the
+/// top, and skips it). The root task puts it there.
+pub const PRINT_SLOT: usize = SLOTS - 1;
+const _: () = assert!(PRINT_SLOT != BUDGET_SLOT);
 
 /// System call numbers.
 pub mod call {
@@ -702,7 +704,7 @@ pub mod call {
     /// object. Any thread of the domain that holds the capability may ask;
     /// `LENT` and `WITHDRAWN` are about the calling thread.
     pub const REPLY_INFO: u64 = 67;
-    /// (print, address, length) -> status: writes the text of the caller's
+    /// (print, address, length) -> taken: writes the text of the caller's
     /// memory to the kernel's console, through a capability for the print
     /// service with `rights::WRITE` (version 6.0; `docs/design-write-capability.md`).
     /// `print` names a `Service` capability: `NO_CAPABILITY` for anything
@@ -710,6 +712,9 @@ pub mod call {
     /// capability has a badge, `print::MAX_UNBADGED` if it has none;
     /// `BAD_ADDRESS` for more, or for memory that is not the caller's. A
     /// badged capability's text goes out as lines of its own: see `print`.
+    /// The first result word is how many bytes the call took: with a badge the
+    /// text up to and including the first line break, or all of it if there is
+    /// none (the caller sends the rest with the next call); with none, all.
     pub const PRINT: u64 = 68;
 }
 

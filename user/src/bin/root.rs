@@ -1440,7 +1440,8 @@ fn start_kept_then(boot: &Boot, name: &str, image: &str, argument: u64, capabili
     let budget = split(BUDGET, pages).map_err(|_| "no budget")?;
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); 8];
     gives[..capabilities.len()].copy_from_slice(capabilities);
-    gives[capabilities.len() + 1] = printing(0);
+    let badge = if TAGGED.load(Relaxed) { abi::print::badge(name) } else { 0 };
+    gives[capabilities.len() + 1] = printing(badge);
     let program = Program {
         name,
         image: boot.image(image),
@@ -2462,8 +2463,13 @@ fn main(argument: usize) {
     // The kernel's print capability is in the boot slot of the first of these
     // only; each of them and the programs it starts have it in `abi::PRINT_SLOT`,
     // where `rt` looks, and derive from it there.
-    if argument == 0 {
-        let _ = user::derive_at(PRINT_SLOT as u64, WRITE, 0, abi::PRINT_SLOT as u64);
+    if argument == 0
+        && let Err(error) = user::derive_at(PRINT_SLOT as u64, WRITE, 0, abi::PRINT_SLOT as u64)
+    {
+        // Nothing can be printed the usual way: through the boot slot itself.
+        let text = b"root: WRONG, no print capability for the programs\n";
+        let _ = user::syscall(abi::call::PRINT, [PRINT_SLOT as u64, text.as_ptr() as u64, text.len() as u64, 0]);
+        let _ = error;
     }
     // The seed is this program's alone: taken and given up before any other
     // program exists, and before anything is mapped, as where this program

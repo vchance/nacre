@@ -169,9 +169,15 @@ pub struct SerialLine {
     /// The badge of the print capability whose line is open: its piece did not
     /// end in a newline, and the next from the same badge goes on from there.
     program: Option<u64>,
+    /// How many bytes that open line has: one of 256 is ended, and the next
+    /// call begins a line with its name.
+    program_bytes: usize,
     /// What waits to be written (`docs/design-log-ring.md`).
     pub(crate) out: Outbox,
 }
+
+/// The most bytes one open line of a print capability has before it is ended.
+const MAX_OPEN: usize = 256;
 
 /// What goes before the kernel's own line.
 pub struct Break {
@@ -187,15 +193,21 @@ impl Break {
 
 impl SerialLine {
     pub const fn new() -> Self {
-        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None, out: Outbox::new() }
+        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None, program_bytes: 0, out: Outbox::new() }
     }
 
     /// The program's `bytes`, given to `write`, which takes what the port does
     /// now: how many it took, and whether the line was cut since the last
     /// call, in which case nothing is written.
-    pub fn program(&mut self, bytes: &[u8], write: impl FnOnce(&[u8]) -> usize) -> (usize, bool) {
+    pub fn program(&mut self, bytes: &[u8], mut write: impl FnMut(&[u8]) -> usize) -> (usize, bool) {
         if core::mem::take(&mut self.cut) {
             return (0, true);
+        }
+        // A line of a driver's, through a print capability, is open: it is
+        // ended first, and does not go on after this text without its name.
+        if self.program.take().is_some() {
+            self.program_bytes = 0;
+            let _ = write(b"\r\n");
         }
         let taken = write(bytes).min(bytes.len());
         for &byte in &bytes[..taken] {
@@ -228,15 +240,16 @@ impl SerialLine {
     /// Otherwise what `kernel` writes, which ends any other line, and the tag
     /// is due.
     pub fn tagged_start(&mut self, badge: u64) -> (Break, bool) {
-        if self.program == Some(badge) {
+        if self.program == Some(badge) && self.program_bytes < MAX_OPEN {
             return (Break { bytes: [0; 8], length: 0 }, false);
         }
         (self.kernel(), true)
     }
 
     /// After the piece: whether it left the line open.
-    pub fn tagged_wrote(&mut self, badge: u64, open: bool) {
+    pub fn tagged_wrote(&mut self, badge: u64, open: bool, written: usize) {
         self.program = open.then_some(badge);
+        self.program_bytes = if open { self.program_bytes + written } else { 0 };
     }
 
     /// Before the kernel writes: CAN if a sequence is open, so that it takes
@@ -259,6 +272,7 @@ impl SerialLine {
             add(b"\r\n");
         }
         self.program = None;
+        self.program_bytes = 0;
         // A colour alone too: writing the line again brings it back.
         self.cut |= self.open || self.painted || escaped;
         (self.within, self.open) = (Within::Nothing, false);

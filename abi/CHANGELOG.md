@@ -26,9 +26,11 @@ change; each change writes its own lines.
   capability with a badge prints at most 32 bytes a call, as a line of its own
   that starts `[badge] `, with every byte that is not printable ASCII (or tab
   and newline) written as `?`. One without a badge prints up to 256 bytes as
-  `WRITE` did, and only the root task holds one, to hand on.
-- `abi::PRINT_SLOT` (29): where `rt` looks for the program's print capability,
-  beside `BUDGET_SLOT`. `rt::write` and `println!` use it; a program without
+  `WRITE` did, and only the root task holds one, to hand on. The reply's first
+  word after the status is how many bytes it took: through a badge, the text up
+  to and including the first line break, or all of it; the caller sends the
+  rest with the next call.
+- `abi::PRINT_SLOT` (63, the last slot): where `rt` looks for the program's print capability. `rt::write` and `println!` use it; a program without
   one cannot print, and `rt`'s panic handler then faults on purpose, so the
   kernel's own fault line says where.
 - The metrics bucket and name of number 0, `write`, are `print`'s.

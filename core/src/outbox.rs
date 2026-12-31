@@ -233,7 +233,7 @@ impl SerialLine {
             self.stage_text(last, crlf);
         }
         if badge != 0 {
-            self.tagged_wrote(badge, last != b'\n');
+            self.tagged_wrote(badge, last != b'\n', length);
         }
         self.out.first = (self.out.first + HEADER + length) % QUEUE;
         self.out.used -= HEADER + length;
