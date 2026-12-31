@@ -239,6 +239,21 @@ pub fn firmware_window(base: u64, bytes: u64) -> Result<(), pci::Refusal> {
     pci::judge((base, bytes), ram_spans(false), [(0xfee0_0000, 0x10_0000)], [])
 }
 
+/// Calls `f` with the kind, base, bytes and attributes of each range the map
+/// calls reserved (0) or memory-mapped I/O (11, 12): where a device's window
+/// may be listed. For the boot log, so that a refusal is plain to read.
+pub fn windows(mut f: impl FnMut(u32, u64, u64, u64)) {
+    for entry in map_entries().filter(|entry| matches!(entry[0] as u32, 0 | 11 | 12)) {
+        f(entry[0] as u32, entry[1], entry[3].saturating_mul(4096), entry[4]);
+    }
+}
+
+/// Whether the range is clear of RAM of every kind the map lists (and only
+/// that): for an address the processor itself names.
+pub fn not_ram(base: u64, bytes: u64) -> bool {
+    pci::judge((base, bytes), ram_spans(false), [], []).is_ok()
+}
+
 /// Whether every range the firmware's runtime services use lies below `limit`.
 #[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 pub fn runtime_below(limit: u64) -> bool {

@@ -114,7 +114,7 @@ pub fn start() {
     // The registers of a local APIC are not memory: the base is the processor's
     // own word, and the kernel writes there (a stop, as for the address above).
     assert!(
-        X2APIC.load(Relaxed) || super::efi::firmware_window(base as u64, 4096).is_ok(),
+        X2APIC.load(Relaxed) || super::efi::not_ram(base as u64, 4096),
         "APIC on RAM"
     );
     BASE.store(super::DIRECT + base, Relaxed);

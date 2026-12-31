@@ -1,4 +1,4 @@
-use pci::{Refusal, judge, ram_like};
+use pci::{Refusal, command_after, judge, ram_like};
 
 const G: u64 = 1 << 30;
 const RAM: [(u64, u64); 2] = [(0x10_0000, 0x7ff0_0000), (4 * G, 4 * G)];
@@ -91,5 +91,32 @@ fn memory_map_kinds() {
     assert!(!ram_like(12, 1));
     assert!(!ram_like(0, 1 | 1 << 63));
     assert!(ram_like(0, 0xf));
-    assert!(!ram_like(15, 0xf));
+    assert!(ram_like(15, 0xf));
+    assert!(!ram_like(15, 1));
+    assert!(ram_like(0x8000_0000, 0xf));
+    assert!(!ram_like(11, 0xf));
+}
+
+#[test]
+fn small_bars_in_one_page_do_not_clash_unless_their_bytes_do() {
+    let other = [(0xc000_0f80u64, 0x80u64)];
+    assert_eq!(judge((0xc000_0f00, 0x80), RAM, MACHINE, other), Ok(()));
+    assert_eq!(judge((0xc000_0f40, 0x40), RAM, MACHINE, other), Ok(()));
+    assert_eq!(judge((0xc000_0f60, 0x40), RAM, MACHINE, other), Err(Refusal::Neighbour));
+    // A whole page beside a small BAR in it clashes.
+    assert_eq!(judge((0xc000_0000, 0x1000), RAM, MACHINE, other), Err(Refusal::Neighbour));
+    // A small BAR near the end of the page below RAM is judged by its true size.
+    assert_eq!(bar((0x10_0000 - 0x80, 0x80)), Ok(()));
+}
+
+#[test]
+fn what_a_claim_does_to_the_command_register() {
+    assert_eq!(command_after(false, false, false), (2, 0));
+    assert_eq!(command_after(false, false, true), (2 | 4, 0));
+    // Refused: off, whatever firmware left on; trusted or not.
+    assert_eq!(command_after(true, false, false), (0, 2 | 4));
+    assert_eq!(command_after(true, false, true), (0, 2 | 4));
+    // The screen's function is left alone.
+    assert_eq!(command_after(true, true, false), (0, 0));
+    assert_eq!(command_after(true, true, true), (0, 0));
 }

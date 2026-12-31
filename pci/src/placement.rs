@@ -37,7 +37,7 @@ impl Refusal {
     pub fn why(self) -> &'static str {
         match self {
             Refusal::Unsized => "its size is not known",
-            Refusal::Wraps => "it runs past the end of the address space",
+            Refusal::Wraps => "it runs past the end of the address space or of what the processor addresses",
             Refusal::Ram => "it overlaps RAM",
             Refusal::Machine => "it overlaps registers the kernel uses",
             Refusal::Neighbour => "it overlaps another BAR",
@@ -47,15 +47,18 @@ impl Refusal {
 
 /// UEFI memory types that are memory the machine's software may use: loader,
 /// boot services and runtime services code and data, conventional, unusable,
-/// ACPI reclaim and NVS, PAL code, persistent memory. A reserved range (0) is
-/// memory only if it can be cached write-back (attribute bit 3), which a
-/// window of device registers never can. Memory-mapped I/O (11, 12) is not.
+/// ACPI reclaim and NVS, PAL code, persistent memory. A reserved range (0), or
+/// one of a kind not known, is taken as memory only if it can be cached
+/// write-back (attribute bit 3): the attributes say what a range *can* do, not
+/// what it is, so this is a further check and not proof. Memory-mapped I/O
+/// (11, 12) is not RAM.
 pub fn ram_like(kind: u32, attributes: u64) -> bool {
     const WRITE_BACK: u64 = 1 << 3;
     match kind {
         1..=10 | 13 | 14 => true,
-        0 => attributes & WRITE_BACK != 0,
-        _ => false,
+        11 | 12 => false,
+        // Reserved, and kinds this does not know: memory if it can be cached.
+        _ => attributes & WRITE_BACK != 0,
     }
 }
 
@@ -67,6 +70,17 @@ fn pages(span: Span) -> Option<(u128, u128)> {
         return None;
     }
     Some((base & !(PAGE - 1), end.div_ceil(PAGE) * PAGE))
+}
+
+/// Two BARs smaller than a page that share one do not overlap unless their
+/// bytes do: neither is given out (only whole pages are), so neither holds the
+/// other's registers.
+fn meets_other(bar: Span, a: (u128, u128), other: Span) -> bool {
+    if u128::from(bar.1) < PAGE && u128::from(other.1) < PAGE {
+        let (b, o) = (u128::from(bar.0), u128::from(other.0));
+        return other.1 != 0 && b < o + u128::from(other.1) && o < b + u128::from(bar.1);
+    }
+    meets(a, other)
 }
 
 fn meets(a: (u128, u128), other: Span) -> bool {
@@ -99,8 +113,24 @@ pub fn judge(
     if machine.into_iter().any(|r| meets(span, r)) {
         return Err(Refusal::Machine);
     }
-    if others.into_iter().any(|r| meets(span, r)) {
+    if others.into_iter().any(|r| meets_other(bar, span, r)) {
         return Err(Refusal::Neighbour);
     }
     Ok(())
+}
+
+/// What a claim does to the function's command register once its BARs are
+/// judged: bits to set and to clear (memory decoding is bit 1, bus mastering
+/// bit 2). With no BAR refused the function decodes, and a trusted one masters
+/// the bus at once. With one refused it is switched off whatever firmware left
+/// on, except the screen's function, whose size is unknown: that one is left
+/// as it is, or the display goes dark.
+pub fn command_after(refused: bool, screen: bool, trusted: bool) -> (u32, u32) {
+    const MEMORY: u32 = 2;
+    const MASTER: u32 = 4;
+    match (refused, screen) {
+        (false, _) => (MEMORY | if trusted { MASTER } else { 0 }, 0),
+        (true, false) => (0, MEMORY | MASTER),
+        (true, true) => (0, 0),
+    }
 }
