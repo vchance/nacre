@@ -38,7 +38,7 @@ keep <file>          it cannot be removed or replaced, and no version of it
                      may write above its folder can still rename the folder
                      and put another file at the old path; the kept one stays
                      whole under the new
-access               what running programs were given to read
+access               what running programs were given, and how
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none
                      files of a removed folder are not listed, but kept
