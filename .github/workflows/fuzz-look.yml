@@ -1,0 +1,20 @@
+name: Fuzz look (temporary, fuzz-targets)
+on:
+  push:
+    branches: [fuzz-targets]
+    paths: [.github/workflows/fuzz-look.yml]
+permissions:
+  contents: read
+jobs:
+  seeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: NACRE_FUZZ_SEEDS=$PWD/seeds cargo test -p nacre-linker --test link -- --ignored seeds
+      - run: ls -la seeds
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linker-seeds
+          path: seeds
+          retention-days: 1

@@ -696,3 +696,38 @@ mod wired {
         );
     }
 }
+
+/// The seeds of the `linker` fuzz target (`fuzz/corpus/linker`): its first byte
+/// says what to do with the rest (`fuzz/fuzz_targets/linker.rs`), and the rest is
+/// a file the checks accept, which the fuzzer then changes. Without them it never
+/// got past the first check of a file (coverage 37 to 38 in 98 million runs).
+/// Run by hand: `NACRE_FUZZ_SEEDS=dir cargo test -p nacre-linker --test link -- --ignored seeds`.
+#[test]
+#[ignore]
+fn seeds() {
+    let Ok(dir) = std::env::var("NACRE_FUZZ_SEEDS") else {
+        println!("NACRE_FUZZ_SEEDS is not set: no seeds written");
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = build(&good());
+    let program = program_image();
+    let mut plain = good();
+    plain.relro = false;
+    plain.symbols.truncate(1);
+    // One flag byte for each way the target reads the file: as a library, one
+    // that needs others, one that is the system's; with a second library, and
+    // the file read as the program as well (bit 1: the same file twice).
+    for (name, flags, bytes) in [
+        ("library", 0b0000_0010u8, &library),
+        ("needing", 0b0000_0110, &library),
+        ("shipped", 0b0001_1010, &library),
+        ("two", 0b0010_0110, &library),
+        ("program", 0b0000_0010, &program),
+        ("plain", 0b0000_0110, &build(&plain)),
+    ] {
+        let mut out = vec![flags];
+        out.extend_from_slice(bytes);
+        std::fs::write(std::path::Path::new(&dir).join(name), out).unwrap();
+    }
+}
