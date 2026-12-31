@@ -95,6 +95,7 @@ FILES = [
     ("rust-std/sys/sys.rs", "pal/nacre/sys.rs"),
     ("abi/src/lib.rs", "pal/nacre/abi.rs"),
     ("start/src/lib.rs", "pal/nacre/start.rs"),
+    ("start/src/wasm.rs", "pal/nacre/start/wasm.rs"),
     ("rt/src/blocks.rs", "pal/nacre/blocks.rs"),
     ("rust-std/sys/alloc.rs", "alloc/nacre.rs"),
     ("rust-std/sys/stdio.rs", "stdio/nacre.rs"),
