@@ -95,4 +95,5 @@ def main(argv):
     return 1 if problems else 0
 
 
-sys.exit(main(sys.argv))
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
