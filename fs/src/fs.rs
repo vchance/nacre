@@ -466,6 +466,9 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+/// The most entries of the free and waiting tables held at once at opening,
+/// beside the maps they are loaded into.
+const LOAD_SLICE: usize = 1024;
 /// The most changed waiting runs that giving up history holds before it writes
 /// them: commit after commit given up from a file whose chunks lie apart would
 /// name every block of it at once.
@@ -809,30 +812,44 @@ impl<D: BlockDevice> Fs<D> {
             (Tree::open(head.tree, TREE_VOLUME), None)
         };
 
+        // In slices: there is an entry for every run, and a list of them all
+        // beside the maps they go into is several MiB.
+        let mut from = alloc::vec![table::FREE];
         let mut runs: Vec<(u8, [u64; 2], u64)> = Vec::new();
-        pool.scan(st, &[table::FREE], Some(&[table::WAITING + 1]), &mut |k, v| {
-            let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
-            let numbers = if k[0] == table::FREE {
-                key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
-            } else {
-                key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
-            };
-            match (numbers, length) {
-                (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
-                _ => bad = true,
+        loop {
+            let mut next = None;
+            pool.scan(st, &from, Some(&[table::WAITING + 1]), &mut |k, v| {
+                let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
+                let numbers = if k[0] == table::FREE {
+                    key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
+                } else {
+                    key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
+                };
+                match (numbers, length) {
+                    (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
+                    _ => bad = true,
+                }
+                let more = runs.len() < LOAD_SLICE;
+                if !more {
+                    next = Some([k, &[0]].concat());
+                }
+                more
+            })?;
+            if bad {
+                return Err(Error::Corrupt("free table"));
             }
-            true
-        })?;
-        if bad {
-            return Err(Error::Corrupt("free table"));
-        }
-        for (which, [sequence, start], length) in runs {
-            if which == table::FREE {
-                st.space.load_free(start, length)?;
-            } else if sequence <= record.sequence {
-                st.space.load_waiting(sequence, start, length)?;
-            } else {
-                return Err(Error::Corrupt("waiting table"));
+            for (which, [sequence, start], length) in runs.drain(..) {
+                if which == table::FREE {
+                    st.space.load_free(start, length)?;
+                } else if sequence <= record.sequence {
+                    st.space.load_waiting(sequence, start, length)?;
+                } else {
+                    return Err(Error::Corrupt("waiting table"));
+                }
+            }
+            match next {
+                Some(next) => from = next,
+                None => break,
             }
         }
         if st.space.free_blocks != record.free || st.space.waiting_blocks != record.waiting {
