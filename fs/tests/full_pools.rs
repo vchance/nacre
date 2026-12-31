@@ -105,6 +105,17 @@ fn seeds(version: u32, to: u64, crash: bool) {
     assert!(seen.drops > 0 && (!crash || seen.cuts > 0), "no history was given up");
 }
 
+/// The history that found a version of format 2 left without its content
+/// (`docs/filesystem-format.md` 14.5).
+#[test]
+fn seed_59_of_format_2() {
+    let mut seen = Seen { drops: 0, dropped: 0, cuts: 0 };
+    let mut log = String::new();
+    if let Err(error) = run(59, 2, true, &mut log, &mut seen) {
+        panic!("{error}\n{log}");
+    }
+}
+
 #[test]
 fn histories_on_full_pools() {
     let long = std::env::var_os("NACRE_LONG").is_some_and(|v| !v.is_empty());
