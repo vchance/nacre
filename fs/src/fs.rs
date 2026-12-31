@@ -477,9 +477,9 @@ pub const SMALL_CHUNK: usize = 64 << 10;
 
 
 /// The most changed nodes of the pool's tree a checkpoint holds before it
-/// writes them (`docs/design-checkpoint-memory.md`); 4 for the suites that
-/// try it.
-const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 4 } else { 256 };
+/// writes them (`docs/design-checkpoint-memory.md`); none for the suites that
+/// try it, so that every checkpoint of theirs writes early.
+const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 0 } else { 256 };
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;
@@ -2160,7 +2160,7 @@ impl<D: BlockDevice> Fs<D> {
         // A node written early keeps its place and must never be released,
         // which would make the place free at once: only a frozen tree does
         // not merge, remove or give up its root.
-        debug_assert!(self.pool.frozen, "nodes written early from a tree that may release them");
+        assert!(self.pool.frozen, "nodes written early from a tree that may release them");
         self.st.held_peak = self.st.held_peak.max(self.st.held);
         if self.st.held <= self.spill_nodes {
             return Ok(());
