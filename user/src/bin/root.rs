@@ -1093,9 +1093,9 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
 /// What `scale` is given of each core.
 const SCALE_SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 95 / 100;
 
-/// Pages of the console and of the shell, which pays for what it runs.
+/// Pages of the console. The shell's, which pays for what it runs, are
+/// `user::link::shell::PAGES`, or `PAGES_MORE` ([`choose_pages`]).
 const CONSOLE_PAGES: usize = 256;
-const SHELL_PAGES: usize = 4096;
 
 /// The serial port: its registers or ports, its interrupt line and the first
 /// port (0 for registers).
@@ -1230,6 +1230,11 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     if !tables_are_known() {
         panic!("root: the kernel's tables are not the size root's shares were made for");
     }
+    let mut shell_pages = user::link::shell::PAGES;
+    if SHELL_MORE.load(Relaxed) {
+        argument |= user::link::shell::WITH_MORE;
+        shell_pages = user::link::shell::PAGES_MORE;
+    }
     if let Some(grants) = files {
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
         argument |= user::link::shell::WITH_FILES;
@@ -1275,7 +1280,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         count += 1;
     }
     // Its commands on files and the network go deeper than most programs do.
-    let shell = start_parent(boot, "shell", argument, &capabilities[..count], SHELL_PAGES)
+    let shell = start_parent(boot, "shell", argument, &capabilities[..count], shell_pages)
         .ok_or("no shell")?;
     let tls = terminal.tls.into_iter().flat_map(|(entropy, wall)| [entropy, wall]);
     for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save].into_iter().flatten().chain(tls) {
@@ -1714,16 +1719,24 @@ const FILES_PAGES_MOST: usize = 16384;
 /// gets what the first start did.
 static FILES_BUDGET: AtomicUsize = AtomicUsize::new(FILES_PAGES);
 
+/// The shell has 64 MiB and not 16 where the test that gives the file service
+/// its 64 MiB passes (`docs/filesystem-service.md`, "Who holds how much").
+static SHELL_MORE: AtomicBool = AtomicBool::new(false);
+
 fn files_pages() -> usize {
     FILES_BUDGET.load(Relaxed)
 }
 
-/// Sets [`files_pages`] by what is free now, and says it.
-fn choose_files_pages() {
+/// Sets [`files_pages`] and [`SHELL_MORE`] by what is free now, and says it.
+fn choose_pages() {
     let free = left(BUDGET);
     let pages = [FILES_PAGES_MOST, FILES_PAGES_MIDDLE].into_iter().find(|&pages| free / 8 >= pages).unwrap_or(FILES_PAGES);
     FILES_BUDGET.store(pages, Relaxed);
     println!("root: the file service has {} MiB", pages / 256);
+    if free / 8 >= user::link::shell::PAGES_MORE {
+        SHELL_MORE.store(true, Relaxed);
+        println!("root: the shell has {} MiB", user::link::shell::PAGES_MORE / 256);
+    }
 }
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
@@ -2878,7 +2891,7 @@ fn main(argument: usize) {
     }
     // While nothing is started yet: what is free is the machine's.
     if !boot.image("files").is_empty() {
-        choose_files_pages();
+        choose_pages();
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {

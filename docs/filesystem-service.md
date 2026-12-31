@@ -674,6 +674,41 @@ session waiting.
 Identifiers (F-8): the pool's and the boot's are not secrets, and are made
 from the clocks at start. The service holds no entropy capability.
 
+### The shell's memory
+
+A program's budget comes out of the shell's, and so does the program's file
+while it is read. The shell's budget, its own use included, is chosen by the
+same test as the file service's largest:
+
+| Free at the start | The shell's budget | `--mem` gives at most |
+|---|---|---|
+| under 512 MiB | 16 MiB | what of the 16 is free |
+| 512 MiB or more (machines of 1 GiB and up) | 64 MiB | what of the 64 is free |
+
+The 48 MiB more are kept for programs asked for with `--mem`: those are paid
+from them first, and the others share the first 16 MiB, the shell's own use
+included. A program started without `--mem` starts only if what is kept and not
+yet taken would still be free beside it. So it may start where a shell of 16 MiB
+would refuse it, because the running programs that were asked for took nothing
+from the 16. The TLS helper's 2 MiB is not checked in this way. A policy file's
+`memory` is not the person's asking: it counts as not asked for, and stays at
+16 MiB at most.
+
+A budget is taken from its parent when it is split, so a program that was let
+start has its memory until it ends; a shortage is said at the start. The
+shell's 64 MiB are held for good. At the threshold, the file service's 64 MiB
+and the shell's 64 are a quarter of what is free: 384 MiB or more are left to
+drivers, the network, programs of the system and restarts. The boot
+`x86-full-limits-restart` keeps a program of 48 MiB while a driver is ended and
+started again, on 1 GiB, of which 940 MiB were free at boot: about 810 MiB are
+left beside the two 64s. The file service's budget is taken whole when it
+starts, so a full one takes nothing more from the others.
+
+A program file may be 8 MiB; libraries (together) and the files of `--read`
+(together) stay at 4 MiB each. In a shell of 16 MiB a program file of more than
+about 6 MiB, with its copy in the program's budget, does not fit and is refused
+for want of room.
+
 ## 10. When things go wrong (F-20)
 
 | Event | What the service does |

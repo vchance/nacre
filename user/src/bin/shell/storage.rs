@@ -790,9 +790,12 @@ fn rename(session: &mut Session, v: &str, from: &str, is_folder: bool, to: Desti
 }
 
 /// The largest program file the shell reads. It is held in the shell's memory,
-/// of which there are 16 MiB, while the program's own budget is taken from the
-/// same.
-pub const PROGRAM_MOST: u64 = 4 << 20;
+/// while the program's own budget is taken from the same.
+pub const PROGRAM_MOST: u64 = 8 << 20;
+/// The most bytes of a program's libraries, all together.
+pub const LIBRARY_MOST: u64 = 4 << 20;
+/// The most bytes of the files `--read` hands over, all together.
+pub const HANDED_MOST: u64 = 4 << 20;
 
 /// A program file, read whole into a memory object of the shell's own that is
 /// mapped at `at`: no change to the file reaches a program that runs, and
@@ -998,7 +1001,7 @@ pub(super) struct Words {
 pub(super) const PROGRAM: Words = Words {
     not_a_file: "that is not a file",
     empty: "not a program: the file is empty",
-    large: "too large a program: 4 MiB at most",
+    large: "too large a program: 8 MiB at most",
 };
 
 /// Of one of the system's, which nobody typed.
