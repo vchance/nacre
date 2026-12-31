@@ -1552,6 +1552,12 @@ impl<D: BlockDevice> Fs<D> {
         if most <= SHRUNK {
             return most;
         }
+        // Where it is room that is short and not pieces of a size, history is
+        // given up for it, and what that frees is not known here.
+        let size = 1u64 << (most - 12);
+        if self.st.space.free_blocks < 2 * size * (2 * CHUNKS_AHEAD.div_ceil(1 << most) + 2) {
+            return most;
+        }
         // The long runs that are to be written already.
         let waiting = self.dirty_long
             + txn

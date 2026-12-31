@@ -26,7 +26,13 @@ fn stored_into_holes(hole: usize, length: usize) -> u64 {
         fs.remove(&mut txn, &root, &format!("h{n}")).unwrap();
         fs.commit(txn, Durability::Durable).unwrap();
     }
-    // Twice more, so that what waits is free.
+    // Their history too, or the blocks are not free.
+    for commit in fs.commits().unwrap() {
+        if commit.sequence != fs.head() {
+            fs.drop_commit(commit.sequence).unwrap();
+        }
+    }
+    // A few times more, so that what waits is free.
     for _ in 0..4 {
         let mut txn = fs.begin();
         fs.create_file(&mut txn, &root, "tick").unwrap();
