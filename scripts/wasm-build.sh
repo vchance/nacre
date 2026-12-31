@@ -9,13 +9,13 @@ out=${1:-$root/target/wasm-build}
 mkdir -p "$out"
 locked=--locked
 if [ "${WASM_LOCK:-}" = update ]; then locked=; fi
-# The stable that has wasm32-wasip3 (Rust 1.100 and later), for the guest; the pinned compiler of wasm/ for the runner.
-rustup toolchain install stable --profile minimal --no-self-update
-rustup target add --toolchain stable wasm32-wasip3
-(cd "$root/wasm-guests" && cargo +stable build --release --target wasm32-wasip3)
+# The compilers are named in wasm-guests/rust-toolchain.toml and wasm-tools/rust-toolchain.toml (1.101.0, which has wasm32-wasip3),
+# and the crates in their lock files: every build here is --locked. The runner uses the compiler of wasm/.
+(cd "$root/wasm-guests" && rustup toolchain install --no-self-update && cargo build --locked --release --target wasm32-wasip3)
 g=$root/wasm-guests/target/wasm32-wasip3/release
-(cd "$root/wasm-tools" && cargo +stable build --release -p nacre-wasm-compile \
+(cd "$root/wasm-tools" && rustup toolchain install --no-self-update && cargo build --locked --release -p nacre-wasm-compile \
   && ./target/release/nacre-wasm-compile "$g/w1_guest_probe.wasm" "$out/probe.cwasm" >&2)
+(cd "$root/wasm" && rustup toolchain install --no-self-update)
 # `$locked` is empty or one word.
 for bin in w1 w1-smash; do
   (cd "$root/wasm" && W1_PROBE="$out/probe.cwasm" cargo rustc $locked --offline --release --target x86_64-unknown-none -p nacre-wasm-runner --bin "$bin" \

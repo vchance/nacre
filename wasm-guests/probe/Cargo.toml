@@ -8,6 +8,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "0"
+wit-bindgen = "=0.64.1"
 # The WASI 0.3 interfaces, as Rust (clocks and random are the ones used here).
-wasip3 = "0"
+wasip3 = "=0.12.0"
