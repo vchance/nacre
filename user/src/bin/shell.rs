@@ -263,6 +263,9 @@ struct Start<'a> {
     files: &'a [(&'a str, u64)],
     /// What `--lib` names, and the system's that are needed, read and checked.
     libraries: &'a [Joined<'a>],
+    /// The path each of `libraries` was read from, as `--lib` had it typed; of
+    /// one that the system ships and was not given, its name.
+    library_paths: &'a [(&'a str, storage::ProgramFile)],
     /// The program itself, if it needs libraries.
     needing: Option<&'a Library<'a>>,
     /// What `--read` and `--write` name of the pool.
@@ -309,6 +312,9 @@ fn room_for(heap: usize, pages: usize) -> bool {
     let _ = user::delete(ours);
     theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
 }
+
+/// What is said when no address is found for a library.
+const NO_PLACE: &str = "no free place for a library";
 
 /// The libraries the system ships, those that need others first, each with
 /// the SHA-256 of its content where this build was told it
@@ -764,7 +770,7 @@ impl Jobs {
                         None => match wire_at(image, user::spawn::child_slide(), None, libraries) {
                             Ok(wiring) => wiring,
                             Err(Unjoined::NoPlace) => {
-                                let _ = writeln!(console, "{ERROR}no free place for a library{PLAIN}");
+                                let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
                                 return Err(Error::Invalid);
                             }
                             // All of this was done once, and said.
@@ -795,11 +801,16 @@ impl Jobs {
             }
             Ok(argument)
         };
+        // Set by `link`, which cannot write while `ready` holds the console.
+        let no_place = core::cell::Cell::new(false);
         let started = match needing {
             None => spawn_prepared(&program, budget, stack, &mut ready),
             Some(needing) => {
                 let mut link = |slide| {
-                    let mut wiring = wire_at(image, slide, Some(needing), libraries).map_err(|_| Error::Invalid)?;
+                    let mut wiring = wire_at(image, slide, Some(needing), libraries).map_err(|why| {
+                        no_place.set(matches!(why, Unjoined::NoPlace));
+                        Error::Invalid
+                    })?;
                     let table = core::mem::take(&mut wiring.program);
                     *wired.borrow_mut() = Some(wiring);
                     Ok(table)
@@ -814,6 +825,9 @@ impl Jobs {
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
+                if no_place.get() {
+                    let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
+                }
                 // Whatever was made of it goes too.
                 let _ = destroy(budget);
                 let _ = delete(budget);
@@ -873,8 +887,9 @@ impl Jobs {
         let sticks = start.on_stick.iter().flat_map(|s| &s.paths).map(|path| (path.as_str(), false));
         let handed: alloc::vec::Vec<(alloc::string::String, bool)> =
             folders.chain(files).chain(sticks).map(|(path, write)| (path.into(), write)).collect();
+        // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
-            start.libraries.iter().map(|l| alloc::string::String::from_utf8_lossy(l.name).into_owned()).collect();
+            start.library_paths.iter().map(|&(path, _)| path.into()).collect();
         if !handed.is_empty() || !libraries.is_empty() {
             self.handed.push((self.number, Handed { paths: handed, libraries }));
         }
@@ -1130,6 +1145,11 @@ impl Jobs {
         libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let machine = user::spawn::MACHINE;
+        // Before the first file is parsed, here and for the start: what that
+        // collects is small, and a shell that runs out of heap ends.
+        if !room_for(nacre_linker::PARSE_ROOM.div_ceil(4096), 1) {
+            return Err(Refusal::Said(NO_ROOM));
+        }
         for (name, hash) in SHIPPED {
             // What is wrong with a file is said when all are checked.
             let needs = |found: Result<Library<'_>, _>| {
@@ -1367,6 +1387,7 @@ impl Jobs {
             said,
             files,
             libraries: &libraries,
+            library_paths: read,
             needing: needing.as_ref(),
             folders,
             on_stick,
@@ -1657,7 +1678,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], needing: None, folders: None, on_stick: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1745,7 +1766,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = &program else {

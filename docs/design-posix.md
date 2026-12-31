@@ -623,6 +623,11 @@ library, for which program, and how to hand it over. **Default set:** the
 program needs no list written by hand. Anything more is named on the command
 line or in the list.
 
+**As built so far:** only the shipped `libc.so.1` and `libm.so.1` are bound to
+a SHA-256. A `--lib` file is taken as it is at the start, so a program that may
+write its folder can change what the next start loads, until the list
+(`docs/design-shared-libraries.md` 12.2, stage 3).
+
 **Who loads.** `MAP` never maps executable, so a loader inside a program cannot
 bring in code. Code is mapped by somebody else with `MAP_INTO` (`abi/src/lib.rs`,
 call 26) before the program runs: the starter. What is left is who does the

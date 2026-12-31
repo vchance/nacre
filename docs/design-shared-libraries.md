@@ -424,6 +424,12 @@ SHA-256, and is not in this tree. x86-64 only.
   SQLite's was built and counted once, not kept: without its own layer for
   files, which needs headers that are not here.
 - A program with a C library of its own takes none of the system's.
+- **Only `libc.so.1` and `libm.so.1` are bound to a SHA-256 today.** A `--lib`
+  file is taken as it is at the start, so a program that may write its folder
+  can change what the next start loads. This holds until the list of pairs
+  (3, stage 3).
+- Before the first file is parsed the shell asks for a fixed room, 128 KiB
+  (`nacre_linker::PARSE_ROOM`), and says `no room to start it` without it.
 - A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
 - `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of
   zlib's. No patch. libtool is still untried.
