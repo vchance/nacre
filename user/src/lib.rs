@@ -59,6 +59,7 @@ pub mod latency;
 pub mod link;
 pub mod netserve;
 pub mod pager;
+pub mod printwait;
 pub mod priority;
 pub mod reserve;
 pub mod donation;

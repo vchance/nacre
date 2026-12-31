@@ -331,6 +331,10 @@ pub fn kmain() -> ! {
     // The run is over: what waits goes out, and lines go out at once again.
     SCHEDULER.end_deferred();
     crate::klog::set_deferred(false);
+    let (pieces, longest) = SCHEDULER.output_pieces();
+    if pieces != 0 {
+        let _ = writeln!(arch::Console, "output: {pieces} pieces, the longest {} us", longest / 1000);
+    }
     // Saves the report and shows it, and restarts when asked to.
     #[cfg(all(feature = "bench", target_arch = "x86_64"))]
     arch::laptop::finish();

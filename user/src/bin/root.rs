@@ -285,6 +285,34 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Runs `refused`, which ends one domain after another, each with a line of
+/// the kernel's log, while another core measures how long a call waits; then
+/// the flood (`user::printwait`).
+fn printing_waits(boot: &Boot) {
+    let watch = user::printwait::start();
+    if let Err(what) = refused(boot) {
+        println!("root: WRONG, {what}");
+    }
+    match watch {
+        Ok(Some(watch)) => {
+            if let Err(error) = watch.end("programs ended in a row") {
+                println!("printwait: WRONG, {error:?}");
+            }
+        }
+        Ok(None) => println!("printwait: one core, no other to measure from"),
+        Err(error) => println!("printwait: WRONG, {error:?}"),
+    }
+    let badged = |name| derive(abi::PRINT_SLOT as u64, WRITE, u64::from_le_bytes(name));
+    match (badged(*b"flood\0\0\0"), badged(*b"one\0\0\0\0\0")) {
+        (Ok(flood), Ok(one)) => {
+            user::printwait::flood(flood, one);
+            let _ = delete(flood);
+            let _ = delete(one);
+        }
+        _ => println!("printwait: WRONG, no print capability with a badge"),
+    }
+}
+
 /// Starts `intruder` once for each register access the kernel refuses, one at a
 /// time, until it says there is no more: each must end for its fault.
 fn refused(boot: &Boot) -> Result<(), &'static str> {
@@ -2626,9 +2654,7 @@ fn main(argument: usize) {
     if let Err(what) = lazy(&boot) {
         println!("root: WRONG, {what}");
     }
-    if let Err(what) = refused(&boot) {
-        println!("root: WRONG, {what}");
-    }
+    printing_waits(&boot);
     if let Err(what) = code(&boot) {
         println!("root: WRONG, {what}");
     }

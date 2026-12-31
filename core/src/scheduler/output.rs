@@ -41,6 +41,11 @@ impl<H: Host> Scheduler<H> {
         self.deferred.store(true, Release);
     }
 
+    /// Pieces written, and the longest of them in nanoseconds.
+    pub fn output_pieces(&self) -> (u64, u64) {
+        (self.pieces.load(Relaxed), self.longest_piece.load(Relaxed))
+    }
+
     /// Whether anything may wait to be written.
     pub fn output_waits(&self) -> bool {
         self.turn.waits()
@@ -59,6 +64,7 @@ impl<H: Host> Scheduler<H> {
         if !self.turn.take() {
             return false;
         }
+        let from = H::now();
         let log = Kept::<H>(PhantomData);
         {
             let mut console = self.console.lock();
@@ -77,7 +83,11 @@ impl<H: Host> Scheduler<H> {
         if H::screen_piece() {
             self.turn.more();
         }
-        self.written_at.store(H::now(), Relaxed);
+        let now = H::now();
+        self.written_at.store(now, Relaxed);
+        // Only the writer adds to these.
+        self.pieces.fetch_add(1, Relaxed);
+        self.longest_piece.fetch_max(now.saturating_sub(from), Relaxed);
         self.turn.give_up()
     }
 

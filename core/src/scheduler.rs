@@ -1159,6 +1159,8 @@ pub struct Scheduler<H: Host> {
     turn: crate::outbox::Turn,
     /// When a piece was last written.
     written_at: AtomicU64,
+    pieces: AtomicU64,
+    longest_piece: AtomicU64,
 }
 
 impl<H: Host> Default for Scheduler<H> {
@@ -1240,6 +1242,8 @@ macro_rules! scheduler_body {
             deferred: AtomicBool::new(false),
             turn: crate::outbox::Turn::new(),
             written_at: AtomicU64::new(0),
+            pieces: AtomicU64::new(0),
+            longest_piece: AtomicU64::new(0),
         }
     }};
 }

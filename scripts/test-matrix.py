@@ -14752,6 +14752,17 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("root's check of a child it spawned saw something wrong")
     if "priority: WRONG" in text:
         problems.append("the priority program saw something wrong")
+    if "printwait: WRONG" in text:
+        problems.append("the test of printing saw something wrong")
+    if "printwait: one line among a flood" not in text:
+        problems.append("a line printed among a flood did not arrive")
+    if ("printwait: while programs ended in a row" if cores > 1 else "printwait: one core") not in text:
+        problems.append("no figure for the wait while programs ended")
+    # docs/design-log-ring.md 4: 2 ms in QEMU is the aim; a runner that stops
+    # the machine mid-piece is allowed for.
+    longest = re.search(r"output: \d+ pieces, the longest (\d+) us", text)
+    if longest and int(longest[1]) > 20_000:
+        problems.append(f"a piece of output took {longest[1]} us")
     if "donation: WRONG" in text:
         problems.append("the test of donation saw something wrong")
     # With one core there is no other to take a loan back from.
