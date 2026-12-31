@@ -1,0 +1,225 @@
+# A permission file for programs, shared with watoots
+
+Status: **design, for review; nothing is built** (2026-12-31). The owner asked for the design on 2026-12-31. Read for
+it: Nacre with ABI 6.0 (601c6db6) and watoots 0.7.1 (855a432), whose files were only read. No code was compiled or
+run. Line counts are estimates. `docs/design-wasi.md` section 7 plans the same file for WebAssembly components; where
+the two differ, section 9 says so.
+
+## 1. Summary
+
+Today the person who starts a program types what it may reach, each time:
+
+```
+run --mem 8M --read /src --write /out --space 128M /bin/tool a.txt
+```
+
+With this, the same is written down once, in the format watoots already has (its `docs/MANIFEST.md`):
+
+```toml
+[permissions]
+fs.read  = ["/src"]
+fs.write = ["/out"]
+
+[limits]
+memory  = "8MiB"
+
+[determinism]
+enabled = false          # a native program runs on the real clock
+
+[signature]
+required = false         # nobody has signed it
+```
+
+```
+> run --policy /etc/tool.toml /bin/tool a.txt
+tool may
+  read       /src
+  change     /out, 64 MiB at most
+  memory     8 MiB
+  clock      time since the start (every program can read it)
+  not        date and time, random numbers, network
+start it? y/n
+```
+
+- **The file gives nothing that the command line could not.** Each line becomes a capability or a limit that exists
+  or is built for it. No kernel or ABI change is needed as far as this reading shows.
+- **A line that Nacre cannot keep stops the start.** It is never skipped.
+- **A file is a request until the person has said yes.** A yes can be remembered, for exactly that file and exactly
+  that program (section 5).
+- **No code is taken from watoots, and nothing changes there.** What is shared is the format, its meaning, and a set of
+  test files that both must read alike (section 6).
+
+## 2. Who grants
+
+`docs/design-posix.md` 4.3 decided that the person who runs a program names what it reaches, and left room for a file
+"as a *request* that the shell shows and the person accepts". This is that file.
+
+The command line has a property a file lacks: what is typed is what is granted. A file can be changed between two
+starts, by an editor, by a copy from a stick, or **by a program that was given the folder it is in**. Such a program
+could write itself more rights for its next start. Hence three rules:
+
+1. The shell shows what the file gives and asks, every time, unless that very content was accepted for that very
+   program.
+2. A file is refused if it gives `fs.write` over itself or over the program it is for.
+3. What was accepted is kept in `.nacre`, which no program is ever handed (`docs/design-shared-libraries.md` 3.3).
+
+What the shell shows is made from what it **will hand over**, not from the text of the file. Control characters in
+paths are shown escaped, so that a file cannot paint over the question.
+
+## 3. What each line means
+
+**The rule for both systems: less than the file says may be given, if it is said. More, never.**
+
+### 3.1 Permissions
+
+| Key | For a program on Nacre | Kept by | Today |
+|---|---|---|---|
+| `fs.read` | As `--read`: a folder and all in it. Nacre also takes a single file | The file service | Exists, 4 paths together with `fs.write` |
+| `fs.write` | As `--write`. Never the top folder, `.nacre` or a stick | The file service | Exists |
+| `net = "deny"` or absent | No network | Nothing is handed over | Exists |
+| `net = "linked"` | In watoots: the interfaces are there and reach nobody. Here the same as `deny`, and shown as such | Nothing is handed over | Exists |
+| `env` | The named variables, nothing of the shell's. They are data and grant nothing | The start block | The C library has the variable list; the shell fills none. Stage 2 |
+| `clocks = "wall"` | The date and time, to read only | The kernel, by a capability | The shell holds it where `fetch https://` works, and lends it to the TLS helper alone. Stage 2 |
+| `clocks = "monotonic"` or absent | Time since the start | **Cannot be denied**, see below | Exists |
+| `random = true` | The system's generator | The kernel, by a capability | As for the date and time. Stage 2 |
+| `logging` | Refused for a program: it has its console | | |
+
+**One difference that has to be said.** In watoots a missing `clocks` denies every clock. On Nacre each program can read
+the time since the start; the kernel has no permission for it. That is more than the file says, against the rule
+above. So the shell shows the line `clock  time since the start (every program can read it)` at every start. A permission
+for it would be a kernel change and is not proposed here.
+
+**Paths with `*` are refused.** watoots opens each path as one folder, without patterns. Its guide shows
+`"${workspace}/**/*.md"` as its first example; by its code (`plugin.rs:1578`) that looks for a folder of that literal
+name and fails at the load. That is safe, but the example misleads. Worth a correction there.
+
+**Variables.** `${plugin_dir}` is the folder the program is in, on both systems. Others come from `--var name=value`. An
+unknown one is an error, as in watoots. They are what makes one file usable on both, because the paths differ.
+`photos:album`, a path on a named volume, works on Nacre only.
+
+### 3.2 Limits
+
+| Key | For a program on Nacre | Today |
+|---|---|---|
+| `memory` | The program's whole budget, its code included; in watoots, the component's own memory. The kernel keeps it | As `--mem`: 64 KiB to **16 MiB** |
+| `memory` absent | watoots gives 64 MiB. Here the usual 2 MiB, and the shell says it: less, so allowed | Exists |
+| `timeout` | In watoots for each call. A program is one call, so: it is ended after that time | The shell can end a program, but has no timer for it. Stage 2 |
+| `fuel`, `log_bytes`, `log_messages`, `transfer` | Refused if the file has them: nothing here counts them for a native program | |
+
+A program also keeps the limits of ABI 6.0: one domain, 4 threads, no DMA. The file cannot raise them.
+
+### 3.3 The other tables
+
+- **`[determinism]`.** watoots turns it on unless the file turns it off: a fixed clock, and random numbers that repeat.
+  A native program cannot be run that way. The file must therefore say `enabled = false`; without it the start is
+  refused, with that line in the message. Otherwise a file that means "repeatable" would run as something else.
+- **`[signature]`.** As in watoots, a file must say `required = false` or name keys. With keys, the start is refused
+  until Nacre can check them; they are never ignored.
+- **`[nacre]`**, new, for what only Nacre has: `space = "128MiB"` (`--space`) and `libs = ["/lib/libz.so.1"]`
+  (`--lib`). watoots refuses a file with an unknown table, which is right: such a file is for Nacre only. A key that both
+  could keep belongs into the common format, by a change in watoots first.
+- **`[http]`** of `docs/design-wasi.md` stays with the gate described there. Refused until that exists.
+
+## 4. What the shell does
+
+1. Reads the policy file, 64 KiB at most, and then the program's file, once each. What is checked, shown and used is
+   that one copy.
+2. Turns the policy into the `Launch` that the command line gives today (`console/src/shell.rs`), and applies the same
+   checks to it. There is one path to a start, not two.
+3. Refuses `--policy` together with `--read`, `--write`, `--mem`, `--space` or `--lib`. Adding to a file on the line
+   would make it unclear what was accepted.
+4. Shows, asks, starts. `access` then lists what the program was given, as for any other.
+
+`inspect --policy FILE /bin/tool` does the first two steps and shows the result, and starts nothing.
+
+A native program does not declare what it wants, as a component does. So Nacre cannot say "it also wants the network". A
+program that lacks something sees `ENOENT` or `EACCES`, as today.
+
+## 5. Remembering a yes
+
+```
+> policy allow /etc/tool.toml /bin/tool     shows it, asks once, remembers it
+> run /bin/tool a.txt
+tool runs with its policy: read /src, change /out
+> policy list
+> policy remove /bin/tool
+```
+
+The shell keeps a copy of the policy in `.nacre`, bound to the SHA-256 of the program, just as `library allow` binds
+libraries. If the program is rebuilt, it is not the one that was allowed: the shell says so and does not start it with
+the old rights. Changing `/etc/tool.toml` changes nothing until it is allowed again. A damaged list is not used, and
+programs then start with the console alone.
+
+`run --bare /bin/tool` starts it without its policy. Options on the line do the same, and the shell says it.
+
+## 6. What is shared with watoots, and how
+
+| Option | For | Against |
+|---|---|---|
+| A. watoots' own code, split into a crate without `std` | One reader | Brings `toml`, `serde` and what they need into the shell, which holds more rights than any other program. Until now only TLS may use outside code |
+| B. The same, in a program that holds nothing and answers in a fixed form | One reader, kept apart | The outside code stays, and one more program is started for a small file |
+| **C. A small reader of our own for a part of TOML, and shared test files** | No outside code. A few hundred lines | Two readers could understand one file differently |
+
+**Recommended: C.** `toml` can be built without `std`, by its `Cargo.toml` (1.2.3), so A is possible. It is
+not worth its price for a file of twenty lines.
+
+**Two readers must not disagree**, since a difference would be a hole: a file looks harmless in one place and grants more
+in the other. Three things guard against it:
+
+- **Our reader takes less than TOML and refuses the rest.** It takes comments, tables, dotted keys, plain and literal
+  strings, whole numbers with `_`, `true` and `false`, lists, and the one-line table for `env`. It refuses a key given
+  twice, multi-line strings, dates, fractions, and every key it does not know. The keys of `[signature]` are usually
+  multi-line; they are refused at that point, as section 3.3 wants.
+- **A fuzz target compares it with `toml`**: whatever ours accepts, `toml` must accept too, with the same values. The
+  outside code is then in `fuzz/` only and in no kernel image.
+- **A folder of test files**, good and bad, each with what it has to mean. Nacre's copy starts from the 13 policies in
+  watoots' `examples/policies`. If the owner wants it, watoots runs the same folder in its tests.
+
+If the WASI trial succeeds, the runner needs watoots' table from imports to permissions (`imports.rs`). That is a
+separate step, and section 8 of `docs/design-wasi.md` stands for it.
+
+## 7. What can go wrong
+
+| Attack or mistake | Answer |
+|---|---|
+| A program rewrites its own policy | Refused if the policy is in what it may change; otherwise shown and asked, or the accepted copy is used |
+| A program from a stick brings a generous policy | It is shown and asked. The person can still say yes to too much: this file makes that quicker than typing it |
+| A policy names a folder by a link or by `..` | Resolved as `--read` does today, and shown as resolved. There are no links |
+| A very large or deeply nested file | 64 KiB, two levels, lists of 16. Checked before memory is asked for |
+| A misspelt key, such as `fs.raed` | The start is refused and the line is named |
+| Asked so often that people always say yes | `policy allow`. The question stays for what is new or changed |
+| The pool is changed from another system | As for the list of libraries: such a person can change the programs too |
+
+**What it does not give.** It does not make a program honest, and it does not say what a program needs. Each start still
+gets at most what one command line could have given it.
+
+## 8. Stages
+
+| | Stage | Lines, code + tests |
+|---|---|---|
+| 1 | The reader, its test files and the comparison with `toml`. `run --policy` and `inspect` for `fs`, `memory`, `space` and `libs`, with the question at every start. All other keys refused | 700 + 700, one boot |
+| 2 | `env`; date and time; random numbers; `timeout`. The shell lends the two capabilities, to read only, where a policy says so; kernels without a network give them to the shell first. The C library gains the calls | 400 + 350, one boot |
+| 3 | `policy allow`, `list`, `remove` | 350 + 300, one boot |
+
+Stage 1 is useful by itself. Stage 2 changes a rule written down in `user/src/link.rs`: the clock the shell may set is lent
+to nobody but the TLS helper. A program would get a copy that only reads. In a kernel without the network, the shell
+gains both rights.
+
+## 9. Differences from `docs/design-wasi.md`
+
+- Its table in section 8 expects the types and checks of `manifest.rs` as a shared crate. For the shell this note
+  recommends shared test files instead. The runner may still use the crate, since it holds nothing beyond its policy.
+- It lets the policy be shown before the start. Here it is also **asked**, because the file may have changed.
+- `timeout`, `memory` and the rule "never more than the file says" are the same in both.
+
+## 10. Questions for the owner
+
+| | Question | Recommended |
+|---|---|---|
+| 1 | A reader of our own, or watoots' code with its outside packages? | **Our own**, compared with `toml` by the fuzzer |
+| 2 | Ask before each start until the file was allowed? `--lib` is taken without a question | **Ask.** A typed path to a library names one thing; a policy file can hold anything |
+| 3 | After `policy allow`, does plain `run` use the policy? | **Yes**, and it says so in one line |
+| 4 | Build stage 1 now, or after the file system and 6.0 are settled? | **After.** It changes the shell, as several open branches do |
+
+**Not checked:** how much the shell's image grows; whether one line is enough to show long paths on an 80-column
+screen; whether `timeout` needs a thread of the shell; and how watoots' C and C++ users write their policies.
