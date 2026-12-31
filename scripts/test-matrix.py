@@ -12128,11 +12128,9 @@ def run_full_versions(machine, name, log, timeout):
         b.answered("show note", "the-third")
         b.answered(f"restore note {kept[4]}", f"restored", f"note as it was in {kept[4]}, 4 bytes")
         b.answered("show note", "\none")
-        # What it replaced is among the versions, and the mark is carried.
+        # What it replaced is among the versions.
         b.answered("versions note", "now     4 bytes", "10 bytes", "7 bytes")
-        b.answered("files", "note  4 bytes *")
         b.answered(f"copy VOLUME-0000:SMALL.TXT docs/a", f"copied {len(small)} bytes")
-        b.answered("files docs", f"a  {len(small)} bytes *")
         b.answered("versions docs/a", f"now     {len(small)} bytes", "7 bytes")
         b.answered("info note", "  4 bytes", "this version: ", "the oldest kept: ", "earlier versions kept: ")
         b.answered("info docs", "a folder")
@@ -12147,21 +12145,22 @@ def run_full_versions(machine, name, log, timeout):
         b.answered("versions docs", "a  ", "last in ")
         b.answered("remove docs", "removed")
         b.answered("restore docs/a", "no such file or folder")
-        b.answered("versions", "docs/  a folder, last in ")
+        b.answered("versions", "docs/  a folder, last in ", "kept but not listed")
+        b.answered("versions docs", "it is not there now", "a folder", "kept but not listed")
         b.answered("folder docs", "made the folder docs")
         b.answered("restore docs/a", f"docs/a as it was in ", f"{len(small)} bytes")
         for line, answer in (
-                ("versions .nacre", "shell's own"),
-                ("versions .nacre/volumes", "shell's own"),
-                ("show .nacre/volumes 1", "shell's own"),
-                ("restore .nacre/volumes 1", "shell's own"),
-                ("info .nacre/volumes", "shell's own"),
+                ("versions .nacre", "what is in .nacre is the shell's"),
+                ("versions .nacre/volumes", "what is in .nacre is the shell's"),
+                ("show .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("restore .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("info .nacre/volumes", "what is in .nacre is the shell's"),
                 ("versions docs/../.nacre", "not a name"),
                 ("versions never", "no such file, now or in any kept version"),
                 ("restore never", "no kept version of it"),
                 ("show note 999999", "that version is not kept any more"),
                 ("show docs/a 1", "there was no such file in that version"),
-                ("show note x", "not a number"),
+                ("show note x", "not a version number"),
                 ("versions VOLUME-0000:SMALL.TXT", "a stick keeps no versions")):
             b.answered(line, answer)
         # What a running program was given.

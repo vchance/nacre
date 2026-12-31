@@ -148,7 +148,7 @@ fn file_commands() {
     assert_eq!(file("restore a/b"), Ok(FileCommand::Restore(at("a/b"), None)));
     assert_eq!(file("info a/b"), Ok(FileCommand::Info(at("a/b"))));
     for wrong in ["show a 0", "show a x", "show a +1", "restore a -1", "restore a 1.0"] {
-        assert_eq!(file(wrong), Err(ParseError::Number), "{wrong}");
+        assert_eq!(file(wrong), Err(ParseError::Version), "{wrong}");
     }
     assert_eq!(file("restore a 1 2"), Err(ParseError::Extra));
     // What is the shell's own is closed in the past too, by any spelling.

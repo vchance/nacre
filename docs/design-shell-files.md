@@ -176,15 +176,17 @@ is at its old path, as it was.
 is written beside the file and put in its place by one durable transaction
 (`Incoming`, as `copy`), of any size: a power cut leaves the old or the new. What
 it replaces stays among the versions. It makes no folder: one that was removed
-is made again with `folder` first. A removed folder's names are not listed;
-`versions` of a file in it, by its path, works.
+is made again with `folder` first. A removed folder's files are not listed, and
+`versions` says so where it shows one; by path, `versions` and `restore` of each
+work.
 
 **The mark in `files`.** `*` means *changed since it was made*, and no more. It
 costs nothing: `LIST_STAT` already says both times. It stays when the old
-versions have been dropped for room. A file that `copy`, `fetch` or `restore`
-puts in the place of another is committed and then touched, so it has the mark;
-one that a program renames over another has not, and a large file that was
-copied may have it though the name is new. `versions` gives the exact answer.
+versions have been dropped for room. A file that `copy`, `fetch`, `restore` or a
+program's rename puts in the place of another is a new one and has none, though
+`versions` lists what the name held; marking it would take a second durable
+commit for each replacement. A large file that was copied may have the mark
+though the name is new. `versions` gives the exact answer.
 The exact mark would need the differences of all kept commits: 38,699 reads in a
 folder of 10,000 names with 10,102 commits, against 270 for `files`.
 

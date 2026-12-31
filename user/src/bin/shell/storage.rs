@@ -398,8 +398,6 @@ pub struct Incoming<'a> {
     prefix: String,
     /// Bytes of `written` that are in `txn`.
     in_txn: u64,
-    /// The name it takes has held something before.
-    past: bool,
 }
 
 impl<'a> Incoming<'a> {
@@ -414,7 +412,7 @@ impl<'a> Incoming<'a> {
         let prefix = super::volumes::prefix(&mut session);
         match Self::begin(&mut session, parent, name) {
             Ok((dir, temporary, file, txn)) => {
-                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0, past: false })
+                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
             }
             // The service has few sessions, and nothing else closes this one.
             Err(failure) => {
@@ -449,11 +447,6 @@ impl<'a> Incoming<'a> {
         remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
         let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
         Ok((dir, temporary, file, txn))
-    }
-
-    /// What it takes the place of is gone, but the name has versions.
-    pub fn has_a_past(&mut self) {
-        self.past = true;
     }
 
     /// `NAME:` of the volume it goes to.
@@ -504,24 +497,7 @@ impl<'a> Incoming<'a> {
         }
     }
 
-    /// Makes the file one that has changed since it was made, as `files` marks
-    /// one with versions: what is here is written, and then it is touched. A
-    /// file that replaces another is a new one, and would not be marked.
-    fn mark(&mut self) -> Result<(), Failure> {
-        self.session.commit(self.txn, true).map_err(said_of_change)?;
-        self.txn = self.session.begin().map_err(said)?;
-        if self.session.reopened {
-            return Err(Failure::Said(unmade(Unmade::Failed, true)));
-        }
-        self.session.truncate(self.file, self.txn, self.written + 1, false).map_err(said)?;
-        self.session.truncate(self.file, self.txn, self.written, false).map_err(said)?;
-        Ok(())
-    }
-
     fn take_place(&mut self) -> Result<(), Failure> {
-        if self.past || self.session.lookup(self.dir, self.txn, self.name).is_ok() {
-            self.mark()?;
-        }
         let (session, dir, txn) = (&mut self.session, self.dir, self.txn);
         remove_if_there(session, dir, txn, self.name).map_err(said)?;
         session.rename(dir, self.temporary.name(), dir, self.name, txn, false).map_err(said)?;

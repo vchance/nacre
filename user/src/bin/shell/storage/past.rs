@@ -20,6 +20,8 @@ use user::files::{Error, Session};
 use super::{Incoming, PREFIX, SHELLS, said, said_of_change};
 
 const NO_VERSION: &str = "that version is not kept any more";
+/// A folder that was removed has no names to list, and its files are not gone.
+const IN_A_REMOVED_FOLDER: &str = "the files of a removed folder are kept but not listed: `folder` it again, then `restore <folder>/<name>`";
 const NOT_THEN: &str = "there was no such file in that version";
 
 /// Entries of one `PAST`.
@@ -120,7 +122,7 @@ pub fn versions(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> boo
     if let Some(folder) = folder {
         return gone(session, folder, path, stop, out);
     }
-    let (mut any, mut now) = (false, false);
+    let (mut any, mut now, mut folder) = (false, false, false);
     versions_of(session, path, stop, &mut |version| {
         if !any {
             out.write_str("versions of ")?;
@@ -132,10 +134,14 @@ pub fn versions(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> boo
         }
         any = true;
         now |= version.current;
+        folder |= u64::from(version.entry.kind) == kind::DIR;
         line(out, version).map_err(Failure::from)
     })?;
     if !any {
         return Err(Failure::Said("no such file, now or in any kept version"));
+    }
+    if folder && !now {
+        writeln!(out, "{IN_A_REMOVED_FOLDER}")?;
     }
     writeln!(out, "{CLOCK}")?;
     Ok(())
@@ -146,6 +152,7 @@ fn gone(session: &mut Session, folder: u64, path: &str, stop: &mut dyn FnMut() -
     let mut page = vec![0; proto::BUFFER];
     let (mut cursor, mut after) = (0, String::new());
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut folders = false;
     loop {
         if stop() {
             return Err(Failure::Said("interrupted"));
@@ -168,7 +175,10 @@ fn gone(session: &mut Session, folder: u64, path: &str, stop: &mut dyn FnMut() -
             out.write_str("  ")?;
             print_bytes(out, name.as_bytes(), false)?;
             match u64::from(what) {
-                kind::DIR => writeln!(out, "/  a folder, last in {commit}")?,
+                kind::DIR => {
+                    folders = true;
+                    writeln!(out, "/  a folder, last in {commit}")?;
+                }
                 _ => writeln!(out, "  {size} bytes, last in {commit}")?,
             }
         }
@@ -177,6 +187,9 @@ fn gone(session: &mut Session, folder: u64, path: &str, stop: &mut dyn FnMut() -
         }
         after = if next & proto::GONE_CUT == 0 { String::new() } else { last.into() };
         cursor = next;
+    }
+    if folders {
+        writeln!(out, "{IN_A_REMOVED_FOLDER}")?;
     }
     if seen.is_empty() {
         writeln!(out, "no name has gone from there in the kept versions")?;
@@ -246,7 +259,6 @@ pub fn restore(
     let size = session.stat(file, 0).map_err(said)?.size;
     let (parent, name) = split(path);
     let mut incoming = Incoming::start_in(parent, name, grant)?;
-    incoming.has_a_past();
     // Not on the stack, which is small.
     let mut piece = vec![0; super::COPY_PIECE];
     let mut offset = 0;

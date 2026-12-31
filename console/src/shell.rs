@@ -32,7 +32,9 @@ versions <file>      its earlier versions; of a folder, the names gone from it
 restore <file> [n]   bring a version back; without n, a removed file
 info <file>          its size, times, versions and marks
 access               what running programs were given to read
-                     in `files`, * is a file changed since it was made
+                     in `files`, * is a file changed since it was made; one
+                     that `copy`, `fetch` or `restore` replaced has none
+                     files of a removed folder are not listed, but kept
 write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 folder <path>        make a folder
@@ -409,6 +411,8 @@ pub enum ParseError {
     Extra,
     /// Not a program number.
     Number,
+    /// Not the number of a version.
+    Version,
     /// A program name longer than [`NAME`].
     Name,
     /// Not a day and a time in the form `date set` takes.
@@ -444,6 +448,7 @@ impl ParseError {
             ParseError::Missing => "argument missing",
             ParseError::Extra => "too many arguments",
             ParseError::Number => "not a program number",
+            ParseError::Version => "not a version number",
             ParseError::Name => "name too long",
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
@@ -537,7 +542,7 @@ fn version(words: &mut Words<'_>) -> Result<Option<u64>, ParseError> {
     };
     match word.parse() {
         Ok(number) if number != 0 && word.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(number)),
-        _ => Err(ParseError::Number),
+        _ => Err(ParseError::Version),
     }
 }
 
