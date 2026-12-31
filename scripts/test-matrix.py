@@ -7440,7 +7440,12 @@ def posix_stick_case(elf):
     # A grant that is not taken back would be the reader's last by the fifth.
     script = [(said, again)]
     for number in range(3, 8):
-        script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000: /bin/check exit 0\r"))
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000:IN /bin/check nap\r"))
+    # What `access` says of a stick's folder, of a program that still runs.
+    script += [(["startcheck: napping"], "\x1d"),
+               (["console taken back: 8 is still running", "> "], "access\r"),
+               (["  read  /vol/VOLUME-0000/IN", "> "], "end 8\r"),
+               (["> "], "run --read VOLUME-0000: /bin/check exit 0\r")]
     script += [# The shell's parser takes no `NAME:` for --read.
                (["--read and --write take the path of a file or folder", "> "], "run --write VOLUME-0000:IN /bin/check exit 0\r"),
                (["is read-only: Nacre does not write FAT", "> "], None)]
@@ -12504,6 +12509,19 @@ def run_full_versions(machine, name, log, timeout):
                 ("show note x", "not a version number"),
                 ("versions VOLUME-0000:SMALL.TXT", "a stick keeps no versions")):
             b.answered(line, answer)
+        # A kept file is changed in place, and not removed or replaced.
+        b.answered("keep note", "note is kept")
+        b.answered("remove note", "note is kept: `keep off ", "note` first")
+        b.answered("write note in-place", "wrote 9 bytes")
+        b.answered("info note", "kept: not removed or replaced")
+        b.answered(f"copy VOLUME-0000:SMALL.TXT note", "note is kept: `keep off ")
+        b.answered(f"restore note {kept[4]}", "note is kept: `keep off ")
+        b.answered("show note", "in-place")
+        b.answered("keep docs", "only a file can be kept")
+        b.answered("keep .nacre/volumes", "what is in .nacre is the shell's")
+        b.answered("keep off note", "note is no longer kept")
+        b.answered(f"restore note {kept[4]}", f"note as it was in {kept[4]}, 4 bytes")
+        b.answered("keep docs/a", "docs/a is kept")
         # What a running program was given.
         b.answered("access", "no running program was given any file")
         b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
@@ -12531,6 +12549,10 @@ def run_full_versions(machine, name, log, timeout):
         b.answered(f"show note {kept[4]}", "\none")
         b.answered(f"show note {kept[7]}", "second")
         b.answered("versions note", "now     4 bytes")
+        # Still kept after the restart.
+        b.answered("remove docs/a", "docs/a is kept: `keep off ")
+        b.answered("keep off docs/a", "docs/a is no longer kept")
+        b.answered("remove docs/a", "removed")
 
     try:
         with open(disk, "wb") as f:

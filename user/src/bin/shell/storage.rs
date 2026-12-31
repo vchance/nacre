@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use console::shell::{Destination, ERROR, Failure, FileCommand, PLAIN, SHELLS, SHELLS_NAME, in_shells, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
-use user::files::proto::{self, ROOT_HANDLE, kind, status};
+use user::files::proto::{self, ROOT_HANDLE, kind, mark, status};
 use user::files::{Error, Session};
 use user::mapping::Spot;
 use user::wait_until;
@@ -30,7 +30,11 @@ pub(super) const NOT_THERE: &str = "no such file or folder";
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
 pub(super) fn said(error: Error) -> Failure {
+    if error == Error::Status(status::NEVER_PURGE) {
+        return Failure::Kept;
+    }
     Failure::Said(match error {
+        Error::Status(status::NO_HISTORY) => "it is marked to keep no versions",
         Error::Status(status::DENIED) => "not allowed",
         Error::Status(status::NOT_FOUND) => NOT_THERE,
         Error::Status(status::EXISTS) => "there is one of that name",
@@ -139,6 +143,43 @@ pub fn prefix(grant: u64) -> Result<String, Failure> {
     Ok(prefix)
 }
 
+/// Says that the file `name` in `folder` of the volume `v` (`NAME:`) is kept,
+/// and what to type; answers what is then left of the failure.
+pub fn say_kept(out: &mut impl Write, v: &str, folder: &str, name: &str) -> Failure {
+    let said = out
+        .write_str(ERROR)
+        .and_then(|()| full_name(out, v, folder, name))
+        .and_then(|()| out.write_str(" is kept: `keep off "))
+        .and_then(|()| full_name(out, v, folder, name))
+        .and_then(|()| writeln!(out, "` first{PLAIN}"));
+    match said {
+        Ok(()) => Failure::Reported,
+        Err(_) => Failure::Print,
+    }
+}
+
+fn full_name(out: &mut impl Write, v: &str, folder: &str, name: &str) -> core::fmt::Result {
+    out.write_str(v)?;
+    if !folder.is_empty() {
+        print_bytes(out, folder.as_bytes(), false)?;
+        out.write_str("/")?;
+    }
+    print_bytes(out, name.as_bytes(), false)
+}
+
+/// Marks the file at `path` as one to keep, or takes the mark away.
+fn keep(session: &mut Session, v: &str, path: &str, on: bool, out: &mut impl Write) -> Result<(), Failure> {
+    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+    if session.stat(file, 0).map_err(said)?.kind != kind::FILE {
+        return Err(Failure::Said("only a file can be kept"));
+    }
+    session.set_never_purge(file, 0, on, true).map_err(said_of_change)?;
+    write!(out, "{v}")?;
+    print_bytes(out, path.as_bytes(), false)?;
+    writeln!(out, "{}", if on { " is kept" } else { " is no longer kept" })?;
+    Ok(())
+}
+
 /// The words of `said` for a status.
 fn said_why(status: u32) -> &'static str {
     match said(Error::Status(status)) {
@@ -165,6 +206,8 @@ fn said_of_change(error: Error) -> Failure {
             | status::FULL
             | status::LATER
             | status::READ_ONLY
+            | status::NEVER_PURGE
+            | status::NO_HISTORY
             | status::ABORTED,
         ) => said(error),
         _ => Failure::Said("the file system failed: the change may or may not be on the disk"),
@@ -222,6 +265,7 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
         FileCommand::Versions(at) => past::versions(&mut session, at.path, &mut stop, out),
         FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, &mut stop, out),
         FileCommand::Info(at) => past::info(&mut session, at.path, &mut stop, out),
+        FileCommand::Keep(at, on) => keep(&mut session, &v, at.path, on, out),
         FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
         FileCommand::Remove(at, is_folder) => remove(&mut session, &v, at.path, is_folder, out),
         FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
@@ -232,6 +276,12 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     let _ = session.close();
     let called = v.strip_suffix(':').unwrap_or_default();
     match done {
+        Err(Failure::Kept) => {
+            let (FileCommand::Remove(at, _) | FileCommand::Restore(at, _)) = command else {
+                return Err(Failure::Kept);
+            };
+            Err(say_kept(out, &v, "", at.path))
+        }
         Err(Failure::Said(why)) if !called.is_empty() => {
             if why == said_why(status::READ_ONLY) {
                 writeln!(out, "{ERROR}{called} is read-only: {why}{PLAIN}")?;
@@ -412,9 +462,14 @@ impl<'a> Incoming<'a> {
 
     /// The same, as `name` in the folder `parent`.
     pub fn start_in(parent: &'a str, name: &'a str, grant: u64) -> Result<Self, Failure> {
+        Self::start_marked(parent, name, grant, 0)
+    }
+
+    /// The same, for a file that is to have the marks `marks`.
+    pub fn start_marked(parent: &'a str, name: &'a str, grant: u64, marks: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
         let prefix = super::volumes::prefix(&mut session);
-        match Self::begin(&mut session, parent, name) {
+        match Self::begin(&mut session, parent, name, marks) {
             Ok((dir, temporary, file, txn)) => {
                 Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
             }
@@ -429,7 +484,7 @@ impl<'a> Incoming<'a> {
 
     /// The first transaction, with the file under its other name in it. Answers
     /// the folder, the other name, the file and the transaction.
-    fn begin(session: &mut Session, parent: &str, name: &str) -> Result<(u64, Temporary, u64, u64), Failure> {
+    fn begin(session: &mut Session, parent: &str, name: &str, mut marks: u64) -> Result<(u64, Temporary, u64, u64), Failure> {
         if name.starts_with(PREFIX) {
             return Err(RESERVED);
         }
@@ -442,14 +497,18 @@ impl<'a> Incoming<'a> {
         // Said now, and not when all of it has come.
         match session.lookup(dir, 0, name).and_then(|file| session.stat(file, 0)) {
             Ok(stat) if stat.kind != kind::FILE => return Err(said(Error::Status(status::IS_DIR))),
-            Ok(_) | Err(Error::Status(status::NOT_FOUND)) => {}
+            // Said before anything comes, and nothing kept is replaced.
+            Ok(stat) if stat.marks & mark::NEVER_PURGE != 0 => return Err(Failure::Kept),
+            // What replaces a file that keeps no versions keeps none either.
+            Ok(stat) => marks |= stat.marks & mark::NO_HISTORY,
+            Err(Error::Status(status::NOT_FOUND)) => {}
             Err(error) => return Err(said(error)),
         }
         let txn = session.begin().map_err(said)?;
         // Nothing has been committed yet: an opening before this one took nothing.
         session.reopened = false;
         remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
-        let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
+        let file = session.create(dir, txn, temporary.name(), kind::FILE, marks, false).map_err(said)?;
         Ok((dir, temporary, file, txn))
     }
 
@@ -738,7 +797,10 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted"));
         }
-        let mut incoming = Incoming::start_in(folder, name, grant)?;
+        let mut incoming = match Incoming::start_marked(folder, name, grant, stat.marks & mark::NO_HISTORY) {
+            Err(Failure::Kept) => return Err(say_kept(out, &v, folder, name)),
+            started => started?,
+        };
         // Not on the stack, which is small.
         let mut piece = vec![0; COPY_PIECE];
         let mut offset = 0;

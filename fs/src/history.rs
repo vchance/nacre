@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
-    CommitRecord, Hash, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key, object_key_parts,
+    CommitRecord, Hash, Kind, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key, object_key_parts,
     table,
 };
 use crate::fs::{Fs, Src, VOLUME};
@@ -407,11 +407,14 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
-    /// Whether the kept commit `sequence` holds a version of a never-purge
-    /// file that no other kept commit holds: one that came after the kept
-    /// commit before it and is not the one in the kept commit after it.
-    /// Such a commit is not dropped (`docs/review-2026-12-15.md` 12q). The
-    /// cost is that of the difference between it and the commit after it.
+    /// Whether the kept commit `sequence` holds a version of a kept
+    /// (never-purge) file that no other kept commit holds: one that came after
+    /// the kept commit before it and is not the one in the kept commit after
+    /// it. Such a commit is not dropped (`docs/review-2026-12-15.md` 12q).
+    /// Whether the file is kept is asked of the file as it is now, so that the
+    /// versions from before the mark are held too, and none once it is taken
+    /// away. The cost is that of the difference between the commit and the
+    /// commit after it, and of looking up each file that differs.
     pub(crate) fn holds_never_purge(&mut self, sequence: u64) -> Result<bool, Error> {
         // Version 2 keeps the file's version, not the snapshot that named it.
         if self.version == VERSION_2 {
@@ -427,19 +430,29 @@ impl<D: BlockDevice> Fs<D> {
         let mine = self.commit_record(sequence)?.tree;
         let next = self.commit_record(after)?.tree;
         // The records of this commit that the next one lacks or has changed.
-        let mut changed: Vec<Vec<u8>> = Vec::new();
+        let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
         tree::diff(&mut self.st, TREE_VOLUME, mine, next, &mut |k, old, _| {
-            if let (Some(old), Ok((_, item::RECORD, _))) = (old, object_key_parts(k)) {
-                changed.push(old.to_vec());
+            if let (Some(old), Ok((object, item::RECORD, _))) = (old, object_key_parts(k)) {
+                changed.push((object, old.to_vec()));
             }
         })?;
-        for bytes in changed {
+        for (object, bytes) in changed {
             let record = crate::format::ObjectRecord::decode(&bytes)?;
-            if record.never_purge() && record.changed > before {
+            if record.kind == Kind::File && record.changed > before && self.kept_now(object)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether the file `object` is kept, as it is now. A file that is gone
+    /// is not: a kept one is not removed, so its mark was taken away first.
+    fn kept_now(&mut self, object: u64) -> Result<bool, Error> {
+        let key = object_key(object, item::RECORD, &[]);
+        match self.item(&mut Src::Head, &key)? {
+            Some(bytes) => Ok(crate::format::ObjectRecord::decode(&bytes)?.never_purge()),
+            None => Ok(false),
+        }
     }
 
     /// The blocks that dropping the commit `sequence` would free.
