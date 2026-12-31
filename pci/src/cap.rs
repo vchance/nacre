@@ -141,18 +141,37 @@ pub fn disarm_messages(config: &mut impl ConfigWrite, function: &Function) {
     }
 }
 
+/// Which kind of message a driver asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    /// MSI-X if the function has it, else MSI (what `MESSAGE` always did).
+    MsixFirst,
+    /// MSI only. A function without it gets nothing, not MSI-X in its place.
+    Msi,
+}
+
 /// Programs one message. MSI is enabled here. MSI-X, when that is all the
 /// function has, is left disabled until the table entry is written.
+/// `None` leaves the function as it was found when `kind` is `Msi` and it has
+/// no (usable) MSI capability; an unusable capability of the kind that
+/// `MsixFirst` picks still disarms first, as it always did.
 pub fn arm_message(
     config: &mut impl ConfigWrite,
     function: &Function,
     address: u32,
     data: u32,
+    kind: MessageKind,
 ) -> Option<MessagePlace> {
+    if kind == MessageKind::Msi {
+        let cap = find_capability(config, function, MSI)?;
+        msi(config, function, cap)?;
+    }
     disarm_messages(config, function);
     // MSI-X first. A virtio function notifies through it, and falls back to
     // its pin when MSI-X is off, not through MSI.
-    if let Some(cap) = find_capability(config, function, MSIX) {
+    if kind == MessageKind::MsixFirst
+        && let Some(cap) = find_capability(config, function, MSIX)
+    {
         let info = msix(config, function, cap)?;
         return Some(MessagePlace::Table { bar: info.table.0, offset: info.table.1 });
     }
