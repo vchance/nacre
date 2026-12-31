@@ -295,3 +295,66 @@ pages touch every 16-page group. (4) No eviction, one program, one session.
 (5) **One core is not measured**: every call to the file service took about
 10 ms there (a timer tick), so the 1-core boot says nothing about cost; the
 cause is being looked for.
+
+## 12. One core: why a call cost 10 ms, and the one-core figures (2026-12-31)
+
+### 12.1 The cause
+
+On one core the first bench saw 10.0 ms for every call to the file service. The
+cause is neither the kernel's wake-up, nor KVM, nor the service's disk work. The
+root task busy-waited on `domain_info` while the bench ran. A call that is not on
+the IPC fast path wakes the client by the general path and queues it behind
+root, which runs for its whole 10 ms slice (`TIME_SLICE_US`).
+
+The path, from the code:
+- `handoff` (`core/src/scheduler.rs` about 2414) takes the direct switch for a CALL
+  only with no deadline, and for a REPLY_RECEIVE only if its receive has none.
+- The file service replies with `reply` and then calls `receive` with a deadline
+  from `group::step`, which is never NEVER (`Service::next_deadline` is at least
+  now + 10 ms). Its replies are therefore always the general path.
+- A CALL with a deadline is the general path too, on the way in.
+
+### 12.2 The proof (callbench, 68 calls each, one core)
+
+| Call | KVM, root spins | KVM, root waits | TCG x86, spins / waits |
+|---|---|---|---|
+| echo thread, no deadlines (fast path both ways) | 0.16 ms (1 outlier of 9.9 ms) | 18 us | 1.0 ms / 0.5 ms |
+| echo, caller has a deadline | **10.0 ms** | 23 us | 10.6 ms / 0.7 ms |
+| echo, receiver has a deadline | **10.2 ms** | not run | 10.8 ms / not run |
+| file service INFO | **10.0 ms** | 82 us | 10.5 ms / not run |
+| READ 4 KiB after a write, not durable | **10.0 ms** | 85 us | not run |
+| READ 4 KiB after a durable write | **10.0 ms** | 86 us | not run |
+
+Runs 52966938820 (TCG x86 and Arm, KVM 4 cores), 52972465456 (KVM 1 and 4
+cores). Arm TCG shows the same split (10.4 ms against 0.3 to 0.7 ms). On 4 cores
+no call waits a slice (70 to 250 us); spinning or waiting makes no real
+difference there. The file tests of master did not show it because their calls
+have no deadline, or the service had nothing parked: filetest on `x86-usb-q35-1`
+used 444 ms CPU with 119 direct switches.
+
+### 12.3 The one-core figures of the mapped files bench
+
+Run 52977194662, KVM, one core, root waiting. A call to READ 4 KiB is 118 us here
+(4 cores: 184 us). Totals for the 1 MiB file, median of 6 repeats, against the
+plan's limit of 3 times READ of the same bytes in the same size of request:
+
+| Case | Time | READ of the same bytes | Ratio |
+|---|---|---|---|
+| bare fault, nothing read, 1 page | 17.0 ms (66 us each) | | |
+| fault filled by one READ, 1 page, whole file | 45.5 ms | 30.1 ms (4 KiB) | 1.5 |
+| same, 4 pages a fault | 14.1 ms | 9.65 ms (16 KiB) | 1.5 |
+| same, 16 pages a fault | 5.9 ms | 4.55 ms (64 KiB) | 1.3 |
+| fault filled by one READ, 1 page, 64 jumps | 32.9 ms | 27.5 ms | 1.2 |
+| fault filled by MAP_PAGE, 1 page, whole file | 45.7 ms | 30.1 ms | 1.5 |
+| same, 4 pages a fault (4 calls) | 32.4 ms | 9.65 ms | 3.4 |
+| same, 16 pages a fault (16 calls) | 30.3 ms | 4.55 ms | 6.7 |
+| fault filled by MAP_PAGE, 1 page, 64 jumps | 34.0 ms | 27.5 ms | 1.2 |
+| the whole file again, all mapped | 0.12 ms | 4.5 to 30 ms | 0.004 to 0.03 |
+
+What it is worth: one run, one machine type (GitHub's KVM; a 2-vCPU VM), one
+core, with root waiting. The pager in the client's library, with one READ for each
+run, stays inside the limit of 3 for both the whole file and jumping about, and
+on one core it is better than on 4 (1.3 to 1.5 against 1.65 to 1.9). A kernel
+call for one page (MAP_PAGE) per fault stays inside it only for 1 page a fault.
+With several pages it is a loop of calls and breaks the limit; it would need one
+call for a run, which is not measured.
