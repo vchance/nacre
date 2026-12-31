@@ -19,10 +19,10 @@ jobs:
           # A name `target-lexicon` reads: an unknown vendor, no OS. `target_os` still comes from the file.
           cp rust-std/x86_64-unknown-nacre.json rust-std/x86_64-nacre-none.json
           sed -i "s/x86_64-unknown-nacre.json/x86_64-nacre-none.json/" scripts/rust-std.py
-          for variant in "false 2" "false 1" "true s"; do
-            export CARGO_PROFILE_RELEASE_LTO=${variant% *} CARGO_PROFILE_RELEASE_OPT_LEVEL=${variant#* }
-            features=runtime,custom-virtual-memory
-            echo "=== lto=$CARGO_PROFILE_RELEASE_LTO opt=$CARGO_PROFILE_RELEASE_OPT_LEVEL features: [$features]"
+          for variant in "custom-virtual-memory 2" "runtime,custom-virtual-memory 2" "custom-virtual-memory s"; do
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=${variant#* }
+            features=${variant% *}
+            echo "=== opt=$CARGO_PROFILE_RELEASE_OPT_LEVEL features: [$features]"
             d=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release
             if CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going > build.log 2>&1; then
               echo BUILT
