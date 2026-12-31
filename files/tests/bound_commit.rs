@@ -147,6 +147,8 @@ fn main() {
         }
     }
     said("given up");
+    let fs = rig.service.fs().unwrap();
+    println!("held {held}; kept as too large {}; commits {:?}", fs.take_kept_commits(), fs.commits().unwrap().iter().map(|c| c.sequence).rev().take(8).collect::<Vec<_>>());
     assert!(gone(&mut rig), "the commit is kept");
     assert_eq!(rig.service.fs().unwrap().take_kept_commits(), 0);
     rig.now += 61_000_000_000;
