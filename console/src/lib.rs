@@ -26,6 +26,7 @@ pub mod protocol;
 pub mod render;
 mod ring;
 mod server;
+mod settle;
 pub mod shell;
 pub mod stream;
 pub mod terminal;
@@ -41,6 +42,7 @@ pub fn screen_bytes(stride: usize, height: usize, most: usize) -> Option<usize> 
 }
 
 pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};
+pub use settle::Settle;
 pub use transmit::{Sent, Transmit};
 pub use ring::Ring;
 pub use server::{Console, Counters, Gate, Handled, Signal, Typed, gate};

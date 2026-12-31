@@ -356,6 +356,14 @@ pub fn put(byte: u8) {
     flush();
 }
 
+/// Ends the row if something is on it; an empty row is left as it is.
+pub fn end_row() {
+    if COLUMN.load(Relaxed) != 0 {
+        feed(b'\n');
+        flush();
+    }
+}
+
 /// One byte of a message: what is in the strip is drawn by `flush`.
 pub fn feed(byte: u8) {
     if BASE.load(Relaxed).is_null() {

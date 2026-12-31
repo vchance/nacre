@@ -66,6 +66,15 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             writeln!(console, "startcheck: {} KiB: {}", bytes / 1024, if got { "got" } else { "no memory" })?;
             Ok(u32::from(!got))
         }
+        // A program the shell starts has no print capability: the kernel says so
+        // for the call, and the retired call 0 is an unknown number.
+        b"print" => {
+            let text = b"x";
+            let print = user::syscall(abi::call::PRINT, [abi::PRINT_SLOT as u64, text.as_ptr() as u64, 1, 0]);
+            let old = user::syscall(abi::call::WRITE, [text.as_ptr() as u64, 1, 0, 0]);
+            writeln!(console, "startcheck: print {:?}, write {:?}", print.err(), old.err())?;
+            Ok(0)
+        }
         b"reach" => reach(console),
         b"handed" => handed(start, console),
         b"folders" => folders(start, console),
@@ -259,8 +268,11 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     Ok(u32::from(wrong != 0))
 }
 
-/// Domains, then threads, then endpoints, each until the kernel refuses: a
-/// program's budget pays for them, and nothing else limits how many it makes.
+/// Domains, then threads, then DMA spaces, then endpoints, each until the kernel
+/// refuses: what a program may take of the kernel's fixed tables is its budget's
+/// share (`LIMITS`); a program the shell starts has one domain, its own, and
+/// four threads. The endpoints are last: they fill the program's places, and a
+/// call that needs one then answers `Full` and not what its share says.
 fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
     let budget = abi::BUDGET_SLOT as u64;
     // Before the rest is taken.
@@ -281,6 +293,16 @@ fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
         }
     };
     writeln!(console, "startcheck: took {threads} threads, then {why:?}")?;
+    let mut spaces = 0;
+    let why = loop {
+        match user::dma_create(budget) {
+            Ok(_) => spaces += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {spaces} DMA spaces, then {why:?}")?;
+    // Last: the endpoints fill the program's places, and a call that needs one
+    // would then answer `Full` and not what its share says.
     let mut endpoints = 0;
     let why = loop {
         match user::create_endpoint(budget) {
