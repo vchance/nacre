@@ -7869,32 +7869,43 @@ def limits_case(elf, large):
     (docs/filesystem-service.md, "The shell's memory"). `full8` is `check`
     with zeros after it, 8 MiB in all: what the loader does not read."""
     most = elf + bytes((8 << 20) - len(elf))
-    script = [
-        (["nacre shell; type help", "> "], "run /bin/full8 exit 7\r"),
-        (["argument 0: [/bin/full8]", posix_said(1, "full8", 7), "> "], "run /bin/over\r"),
-        (["too large a program: 8 MiB at most", "> "], "run --read /data /bin/full8\r"),
-        # 8 MiB of program, 4 of a handed file and 2 for the program do not
-        # fit 16 MiB beside the shell. Asked nothing, the larger shell says
-        # the same.
-        (["no room to start it", "> "], "run --mem 65M /bin/check\r"),
-        (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
-    ]
-    if large:
-        script += [
-            ([posix_said(2, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
-            (["40000 KiB: got", posix_said(3, "check", 0), "> "], "run --mem 64M /bin/check\r"),
-            # The shell's own use comes out of its 64 MiB.
-            (["no room to start it", "> "], "run /bin/check heap 4096\r"),
-            (["4096 KiB: no memory", posix_said(4, "check", 1), "> "], "run --mem 4M --read /data /bin/full8 exit 5\r"),
-            # Asked for, the same start has the room.
-            ([posix_said(5, "full8", 5), "> "], None),
+
+    def waiting(said):
+        # The whole line: `type_script` also takes it with other text between its letters.
+        return ([], ("wait", lambda: "startcheck: waiting" in said()))
+
+    def script_of(said):
+        script = [
+            (["nacre shell; type help", "> "], "run /bin/full8 exit 7\r"),
+            (["argument 0: [/bin/full8]", posix_said(1, "full8", 7), "> "], "run /bin/over\r"),
+            (["too large a program: 8 MiB at most", "> "], "run /bin/check wait\r"),
+            waiting(said), ([], "\x1d"),
+            # 8 MiB of program, 4 of a handed file, 2 for the program and the
+            # 2 of the one that waits do not fit 16 MiB. Asked nothing, the
+            # larger shell says the same.
+            (["console taken back: 2 is still running", "> "], "run --read /data /bin/full8\r"),
+            (["no room to start it", "> "], "run --mem 65M /bin/check\r"),
+            (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
         ]
-    else:
-        script += [
-            (["no room to start it", "> "], "run --mem 8M /bin/check heap 4096\r"),
-            (["4096 KiB: got", posix_said(2, "check", 0), "> "], None),
-        ]
-    return {"bin/check": elf, "bin/full8": most, "bin/over": most + b"\0", "data": bytes(4 << 20)}, script
+        if large:
+            script += [
+                ([posix_said(3, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+                (["40000 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 64M /bin/check\r"),
+                # The shell's own use comes out of its 64 MiB.
+                (["no room to start it", "> "], "run /bin/check heap 4096\r"),
+                (["4096 KiB: no memory", posix_said(5, "check", 1), "> "],
+                 "run --mem 4M --read /data /bin/full8 exit 5\r"),
+                # Asked for, the start that was refused has the room.
+                ([posix_said(6, "full8", 5), "> "], None),
+            ]
+        else:
+            script += [
+                (["no room to start it", "> "], "run --mem 8M /bin/check heap 4096\r"),
+                (["4096 KiB: got", posix_said(3, "check", 0), "> "], None),
+            ]
+        return script
+
+    return {"bin/check": elf, "bin/full8": most, "bin/over": most + b"\0", "data": bytes(4 << 20)}, script_of
 
 
 POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
@@ -8010,6 +8021,8 @@ def run_posix(machine, name, log, timeout):
         files, on_stick, stick_run, stick_script = posix_stick_case(elf)
     else:
         files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
+        if callable(script):
+            script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
