@@ -187,11 +187,23 @@ fn main() {
     println!("prepared");
     // The first two as the old build does it, the same pool then with nodes
     // written early.
-    let saves = ["first", "second", "third", "fourth"];
+    let saves = ["first", "second"];
     for (n, save) in saves.iter().enumerate() {
         let status = std::process::Command::new(&args[0]).env("NACRE_CP", "1").arg("serve").arg(&path).arg(save).arg(if n < 2 { "old" } else { "new" }).status().unwrap();
         println!("run {}: {status}", n + 1);
         look(&path, &saves[..=n]);
     }
+    // The stuck pool, the new way, with so much heap and no more.
+    let kept = path.with_extension("kept");
+    let cp = |from: &std::path::Path, to: &std::path::Path| {
+        assert!(std::process::Command::new("cp").arg("--sparse=always").arg(from).arg(to).status().unwrap().success());
+    };
+    cp(&path, &kept);
+    for kib in [25, 24, 23, 22, 21, 20].map(|mib| mib * 1024) {
+        cp(&kept, &path);
+        let status = std::process::Command::new(&args[0]).env("NACRE_HEAP_KIB", kib.to_string()).arg("serve").arg(&path).arg("third").arg("new").status().unwrap();
+        println!("EDGE {kib} KiB: {status}");
+    }
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&kept).unwrap();
 }

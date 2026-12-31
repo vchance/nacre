@@ -207,8 +207,9 @@ impl Rig {
 /// From here the heap is what the service has: the pages its budget pays
 /// for, with what the program takes at its start.
 pub fn bound() {
+    let pages = std::env::var("NACRE_HEAP_KIB").map_or(budget_pages() - NOT_HEAP_PAGES, |kib| kib.parse::<usize>().unwrap() / 4);
     BOUND.store(true, Relaxed);
-    LIMIT.store(used() + budget_pages() - NOT_HEAP_PAGES, Relaxed);
+    LIMIT.store(used() + pages, Relaxed);
     HEAP.with(|State { blocks, growth, used, mapped }| assert!(grow(growth, used, mapped, blocks, RESERVED), "reserve"));
 }
 
