@@ -27,7 +27,10 @@ pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
         let Some(end) = start.checked_add(size).and_then(|end| end.checked_next_multiple_of(PAGE)) else {
             return;
         };
-        allowed |= base >= start & !(PAGE - 1) && last <= end && !on_ram(start, size);
+        // The pages given out are whole: RAM in the last page of the device is
+        // given out with it.
+        let first = start & !(PAGE - 1);
+        allowed |= base >= first && last <= end && !on_ram(first, end - first);
     });
     allowed
 }
@@ -36,12 +39,9 @@ pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
 /// shares a byte with a range of RAM the tree lists (its `memory` nodes). A
 /// device's registers are not memory.
 pub fn on_ram(start: usize, size: usize) -> bool {
-    let Some(end) = start.checked_add(size) else {
-        return true;
-    };
-    let mut shared = false;
+    let mut shared = start.checked_add(size).is_none();
     fdt::memory(paging::device_tree(), |ram, bytes| {
-        shared |= ram.checked_add(bytes).is_none_or(|ram_end| start < ram_end && ram < end);
+        shared |= fdt::ranges_meet(start, size, ram, bytes);
     });
     shared
 }

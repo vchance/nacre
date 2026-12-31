@@ -84,8 +84,8 @@ const FOUR_GIB: u64 = 1 << 32;
 static LEVELS: AtomicU8 = AtomicU8::new(3);
 static FLUSH: AtomicBool = AtomicBool::new(false);
 
-/// A unit's registers, at their address in the kernel's map.
-/// and how many bytes of them the unit has.
+/// A unit's registers, at their address in the kernel's map, and how many
+/// bytes of them the unit has.
 struct Mmio(usize, usize);
 
 impl Registers for Mmio {
@@ -726,7 +726,10 @@ enum Left {
 /// and the buses in `buses` get a context table.
 fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) -> Result<Driven, Left> {
     let described = dmar.units()[n];
-    if described.base.checked_add(4096).is_none_or(|end| end > FOUR_GIB) {
+    // The table's size: a page at least, and no more than the 32 KiB that a
+    // unit's registers can lie in, the fault records and the IOTLB included.
+    let size = (described.size as usize).clamp(4096, 0x8000);
+    if described.base.checked_add(size as u64).is_none_or(|end| end > FOUR_GIB) {
         return Err(Left::Address);
     }
     // Registers the firmware's table names must not be memory.
@@ -735,9 +738,6 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
         return Err(Left::Reserved);
     }
     let registers = DIRECT + described.base as usize;
-    // The table's size: a page at least, and no more than the 32 KiB that a
-    // unit's registers can lie in, the fault records and the IOTLB included.
-    let size = (described.size as usize).clamp(4096, 0x8000);
     let caps = Caps::read(&Mmio(registers, size));
     caps.usable(SPACES as u32).map_err(Left::Refused)?;
     caps.within(size).map_err(Left::Refused)?;

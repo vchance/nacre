@@ -169,9 +169,11 @@ pub fn init() {
     let _registers = REGISTERS.lock();
     for i in 0..found {
         let base = BASE[i].load(Relaxed);
-        // The count is the unit's own word: no more lines than have vectors.
+        // The count is the unit's own word: no more lines than have vectors,
+        // and none on the line of the DMA fault (`iommu::FAULT_LINE`).
         let first = FIRST[i].load(Relaxed);
-        let count = ((access(base, 1, None) >> 16 & 0xff) + 1).min(LINES as u32 - first);
+        let real = (access(base, 1, None) >> 16 & 0xff) + 1;
+        let count = real.min((LINES as u32 - 1).saturating_sub(first));
         COUNT[i].store(count, Relaxed);
         for pin in 0..count {
             let line = first + pin;
@@ -190,6 +192,12 @@ pub fn init() {
                 | if low { ACTIVE_LOW } else { 0 }
                 | if level { LEVEL } else { 0 };
             access(base, 0x10 + 2 * pin + 1, Some(0));
+            access(base, 0x10 + 2 * pin, Some(entry));
+        }
+        // The pins the clamp left out keep what firmware put there, which may
+        // be unmasked: only the mask is written to them.
+        for pin in count..real {
+            let entry = access(base, 0x10 + 2 * pin, None) | MASKED;
             access(base, 0x10 + 2 * pin, Some(entry));
         }
     }

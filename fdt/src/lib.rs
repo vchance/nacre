@@ -398,6 +398,15 @@ pub fn gic(data: &[u8]) -> Option<Gic> {
     })
 }
 
+/// Whether `start` for `size` bytes and `other` for `other_size` bytes share a
+/// byte, a range that wraps the address space counting as sharing with all.
+pub fn ranges_meet(start: usize, size: usize, other: usize, other_size: usize) -> bool {
+    match (start.checked_add(size), other.checked_add(other_size)) {
+        (Some(end), Some(other_end)) => start < other_end && other < end,
+        _ => true,
+    }
+}
+
 /// Calls `add` with each region of GICv3 redistributors: a machine with more
 /// cores than one region holds has more than one.
 pub fn redistributors(data: &[u8], mut add: impl FnMut(usize, usize)) {
@@ -405,7 +414,8 @@ pub fn redistributors(data: &[u8], mut add: impl FnMut(usize, usize)) {
         let node = path.last()?;
         node.is_compatible(b"arm,gic-v3").then(|| {
             // The tree's word, bounded by what it can hold: each region is a
-            // pair of `reg` of 16 bytes at least.
+            // pair of `reg` of 8 bytes at least (one cell each), and the bound
+            // allows twice that.
             let count = if node.keyed.len() >= 4 {
                 (word(node.keyed, 0) as usize).min(data.len() / 16)
             } else {

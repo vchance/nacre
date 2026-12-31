@@ -72,6 +72,16 @@ pub fn detect(gic: Gic) {
             "the interrupt controller is on RAM or past the end of the address space"
         );
     }
+    // Every region of redistributors, not only the first: the cores are started
+    // through all of them.
+    if matches!(gic, Gic::V3 { .. }) {
+        fdt::redistributors(paging::device_tree(), |start, size| {
+            assert!(
+                start.checked_add(DIRECT).is_some() && !super::devices::on_ram(start, size.max(1)),
+                "a redistributor region is on RAM or past the end of the address space"
+            );
+        });
+    }
     let gic = match gic {
         Gic::V2 {
             distributor,
