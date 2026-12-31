@@ -66,6 +66,9 @@ pub mod kind {
     /// them: the n-th handle of this kind of one slot is the handle `n` of a
     /// session opened through it. The rights are the file service's.
     pub const PATH: u32 = 4;
+    /// As [`PATH`], handed over to be written too. What may be done with it is
+    /// the grant's to say; this only tells the program what to expect.
+    pub const PATH_WRITE: u32 = 5;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
