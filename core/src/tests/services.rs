@@ -1280,3 +1280,36 @@ fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name(
     }
     rig.check();
 }
+
+/// Two pieces of one badge with the console program's text between them: the
+/// console's write ends the open line, so they are two lines, each with the
+/// name, and neither runs into the prompt.
+#[test]
+fn the_consoles_text_between_two_pieces_of_a_badge_ends_the_first() {
+    let mut rig = Rig::new(2048);
+    let control = rig.control();
+    let print = rig.service(Service::Print);
+    let memory = rig.memory(1);
+    let budget = rig.budget(64);
+    let p = rig.spawn(
+        &[(control, rights::CONTROL), (print, rights::WRITE), (memory, rights::READ | rights::WRITE)],
+        budget,
+    );
+    rig.ok(p, call::MAP, [2, TEXT, abi::access::READ_WRITE, 0]);
+    rig.ok(p, call::DERIVE, [1, rights::WRITE, abi::print::badge("AA"), 3]);
+    let port = rig.ok(p, call::PORTS_CREATE, [0, 0x3f8, 8, 0])[1];
+    rig.world.clear_streams();
+    put(&rig, p, b"ab");
+    assert_eq!(rig.ok(p, call::PRINT, [3, TEXT, 2, 0])[1], 2);
+    let prompt = u64::from_le_bytes(*b"> \0\0\0\0\0\0");
+    assert_eq!(rig.ok(p, call::CONSOLE_WRITE, [port, 2, prompt, 0])[1], 2);
+    put(&rig, p, b"cd\n");
+    assert_eq!(rig.ok(p, call::PRINT, [3, TEXT, 3, 0])[1], 3);
+    let shown = rig.world.trace();
+    let rows: Vec<Vec<u8>> = shown
+        .split(|&byte| byte == b'\n')
+        .map(|row| row.iter().copied().filter(|&byte| byte != b'\r').collect())
+        .filter(|row: &Vec<u8>| !row.is_empty())
+        .collect();
+    assert_eq!(rows, [b"[AA] ab".to_vec(), b"> ".to_vec(), b"[AA] cd".to_vec()], "{:?}", String::from_utf8_lossy(&shown));
+}
