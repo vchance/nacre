@@ -15010,6 +15010,16 @@ def abi_version():
                     for part in ("MAJOR", "MINOR"))
 
 
+def abi_features():
+    """The feature bits `call::VERSION` reports: `feature::ALL` of `abi`."""
+    with open(os.path.join(ROOT, "abi", "src", "lib.rs")) as f:
+        text = f.read()
+    body = re.search(r"^pub mod feature \{$(.*?)^\}$", text, re.MULTILINE | re.DOTALL).group(1)
+    bits = {name: int(bit) for name, bit in re.findall(r"^    pub const (\w+): u64 = (\d+);", body, re.MULTILINE)}
+    names = re.search(r"^    pub const ALL: u64 = ([^;]*);", body, re.MULTILINE).group(1)
+    return sum(bits[name] for name in re.split(r"[\s|]+", names))
+
+
 def check_services(text, machine, window):
     """The random number generator and the wall clock
     (docs/entropy-and-time.md): the generator is seeded from the sources this
@@ -15207,7 +15217,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        f"version: {abi_version()} features 0x3ffff",
+        f"version: {abi_version()} features {abi_features():#x}",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
