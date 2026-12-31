@@ -268,10 +268,11 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     Ok(u32::from(wrong != 0))
 }
 
-/// Domains, then threads, then endpoints and DMA spaces, each until the kernel
+/// Domains, then threads, then DMA spaces, then endpoints, each until the kernel
 /// refuses: what a program may take of the kernel's fixed tables is its budget's
 /// share (`LIMITS`); a program the shell starts has one domain, its own, and
-/// four threads.
+/// four threads. The endpoints are last: they fill the program's places, and a
+/// call that needs one then answers `Full` and not what its share says.
 fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
     let budget = abi::BUDGET_SLOT as u64;
     // Before the rest is taken.
