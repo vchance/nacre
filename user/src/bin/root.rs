@@ -1821,6 +1821,38 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     }
     println!("callbench: done");
 
+    // The mapping bench (`ROLE_MAPBENCH`), with root waiting on a notification:
+    // a root that spins makes every call that is not on the fast path wait a
+    // time slice on one core (`docs/plan-mapped-files-1.md`, section 12).
+    {
+        let mut region = None;
+        let started = start_kept_then(boot, "mapbench", "files", wiring::ROLE_MAPBENCH as u64, &client[..1], PAGES, &mut |child| {
+            region = Some(user::pager::create(child, wiring::BENCH_AT.in_child(user::spawn::child_base(), 256 * 4096), 256,
+                abi::access::READ_ONLY, FILES_PATIENCE).and_then(|region| {
+                domain_give(child, region, wiring::REGION, user::rights::PAGE, 0)?;
+                Ok(region)
+            }));
+        });
+        match started {
+            Ok((bench, bench_budget)) => {
+                if let Ok(done) = create_notification(BUDGET) {
+                    if user::domain_notify(bench, done, 1).is_ok() {
+                        let _ = wait_until(done, 0, clock() + FILES_PATIENCE);
+                    }
+                    let _ = delete(done);
+                }
+                if let Some(Ok(region)) = region {
+                    let _ = delete(region);
+                }
+                let _ = destroy(bench_budget);
+                for slot in [bench, bench_budget] {
+                    let _ = delete(slot);
+                }
+            }
+            Err(error) => println!("mapbench: WRONG, did not start: {error}"),
+        }
+    }
+
     // The first program whose grant has a cap (`docs/design-storage-fairness.md`),
     // with a number of its own, beside a grant without.
     let capped = user::files::proto::capped(FILES_GRANT + 0x1_0000, wiring::GREEDY_MIB);

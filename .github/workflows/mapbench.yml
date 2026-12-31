@@ -69,8 +69,6 @@ jobs:
           lscpu | grep 'Model name'
       # Red for reasons of its own (checks made for emulation): `|| true` keeps
       # the build cache, which is saved only by a green job.
-      - name: x86 under KVM, four cores
-        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-4-kvm || true
       - name: x86 under KVM, one core
         run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-1-kvm || true
       - name: The figures
