@@ -898,6 +898,71 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
     done.map_err(|failure| super::stick::said_on(out, &v, failure))
 }
 
+/// The pool, whose files are saved to a stick, read a piece at a time.
+#[cfg(feature = "stick-save")]
+pub struct Source {
+    session: Session,
+    /// What the pool is called, for messages.
+    pub pool: String,
+}
+
+/// A file as it was found: the same one if its size is, and the commit of the
+/// pool that last changed it. Within one commit only its size tells.
+#[cfg(feature = "stick-save")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    pub size: u64,
+    changed: u64,
+}
+
+#[cfg(feature = "stick-save")]
+impl Source {
+    pub fn open(grant: u64) -> Result<Source, Failure> {
+        let mut session = open(grant)?;
+        let pool = super::volumes::prefix(&mut session);
+        Ok(Source { session, pool })
+    }
+
+    /// The file at `path`, held until [`Source::release`].
+    pub fn hold(&mut self, path: &str) -> Result<(u64, Found), Failure> {
+        let file = self.session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+        let found = self.look(file);
+        if found.is_err() {
+            self.release(file);
+        }
+        found.map(|found| (file, found))
+    }
+
+    /// What the file is now.
+    pub fn look(&mut self, file: u64) -> Result<Found, Failure> {
+        let stat = self.session.stat(file, 0).map_err(said)?;
+        if stat.kind != kind::FILE {
+            return Err(Failure::Said("that is not a file"));
+        }
+        Ok(Found { size: stat.size, changed: stat.changed })
+    }
+
+    pub fn release(&mut self, file: u64) {
+        let _ = self.session.release(file);
+    }
+
+    /// The bytes from `offset`, as many as `into` holds; short only as an error.
+    pub fn read(&mut self, file: u64, offset: u64, into: &mut [u8]) -> Result<(), Failure> {
+        let mut got = 0;
+        while got < into.len() {
+            match self.session.read(file, 0, offset + got as u64, &mut into[got..]).map_err(said)? {
+                0 => return Err(Failure::Said("the file is shorter than it said")),
+                more => got += more,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close(self) {
+        let _ = self.session.close();
+    }
+}
+
 /// Reads the file at `path` of the grant `grant`. Ctrl-C is heard between the
 /// pieces. It only reads.
 pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {

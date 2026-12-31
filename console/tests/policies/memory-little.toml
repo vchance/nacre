@@ -1,0 +1,6 @@
+[limits]
+memory = 65535
+[determinism]
+enabled = false
+[signature]
+required = false

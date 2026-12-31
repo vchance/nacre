@@ -160,6 +160,16 @@ class OldReport(unittest.TestCase):
             with self.assertRaises(stick.Refused):
                 stick.parse_report(report(extra=(line,)))
 
+    def test_a_report_of_a_driver_ended_at_its_limit_is_refused_and_not_compared(self):
+        cut = report(drop=("controller reset", "status:"), extra=(
+            "status: STOPPED: the NVMe driver was ended at its time limit of 360 s",)).replace("report: end", "")
+        first, rest = cut.split("\n", 1)
+        cut = f"{first}\nINCOMPLETE: the NVMe driver was ended at its time limit. No stick is made from this report.\n{rest}"
+        with self.assertRaises(stick.Refused):
+            stick.parse_report(cut)
+        with self.assertRaises(stick.Refused):
+            stick.compare(report(), cut)
+
     def test_fewer_partition_lines_than_were_found_are_refused(self):
         stick.parse_report(report(extra=("found: mbr true, gpt true, 5 partitions",)))
         with self.assertRaises(stick.Refused):

@@ -9,7 +9,7 @@
 
 use crate::spots::{SEED_AT, WRITE_CODE_AT, WRITE_MAILBOX_AT};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, PRINT_SLOT, SEED_SLOT};
 use user::boot::Boot;
@@ -132,12 +132,12 @@ fn gone(budget: u64) {
 /// [`start`] for the file service on a partition, on a deeper stack, with its
 /// budget kept: the child and the budget.
 fn start_files_kept(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<(u64, u64)> {
-    start_on_kept(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    start_on_kept(boot, "files", argument, capabilities, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
 }
 
 /// [`start`] for the file service on a partition, on a deeper stack.
 fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
-    start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    start_on(boot, "files", argument, capabilities, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
 }
 
 /// `start`, calling `ready` with the child before it runs.
@@ -216,6 +216,9 @@ const SHARES: &[(&str, [u8; 3])] = &[
     ("usbdisk", [1, 4, 0]),
     ("usbkbd", [1, 4, 0]),
     ("usbread", [1, 4, 0]),
+    // In `usbread`'s place while a file is saved, never beside it.
+    #[cfg(feature = "stick-save")]
+    ("usbput", [1, 4, 0]),
     // The storage manager of the first start.
     ("store", [1, 4, 0]),
 ];
@@ -493,6 +496,7 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
         if clock() > give_up {
             return Err("the lodger did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     };
     if how != abi::domain::how::ENDED || domain_end(child) != Err(Error::Gone) {
         return Err("the lodger did not end as ended by another");
@@ -531,6 +535,7 @@ fn refused(boot: &Boot) -> Result<(), &'static str> {
             if clock() > give_up {
                 return Err("an intruder did not end");
             }
+            sleep_until(clock().saturating_add(1_000_000));
         };
         destroy(budget).map_err(|_| "could not destroy an intruder's budget")?;
         for slot in [child, budget, ended] {
@@ -744,6 +749,7 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
             let _ = domain_end(child);
             return Err("the serial driver did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     delete(child).map_err(|_| "could not delete")
 }
@@ -793,6 +799,7 @@ fn entropy_and_time(boot: &Boot) -> Result<(), &'static str> {
             let _ = domain_end(child);
             return Err("random did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     delete(child).map_err(|_| "could not delete")?;
 
@@ -994,6 +1001,9 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
             };
             mail[AT].store(at.in_child(windows, 4096).get() as u64, Relaxed);
             mail[GO].store(turn, Release);
+            // Spun on purpose: the child answers through shared memory, with
+            // nothing to wait on, and the point of the round is that it and this
+            // program take turns on one core by time slices.
             let give_up = clock() + PATIENCE;
             let answer = loop {
                 let done = mail[DONE].load(Acquire);
@@ -1250,10 +1260,15 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         argument |= user::link::shell::WITH_STICK;
         count += 1;
     }
+    #[cfg(feature = "stick-save")]
+    if let Some(save) = terminal.save {
+        capabilities[count] = give(save, user::stick::wiring::SHELL_SAVE, SEND | GRANT, 0);
+        count += 1;
+    }
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbnet", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -1263,7 +1278,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     let shell = start_parent(boot, "shell", argument, &capabilities[..count], SHELL_PAGES)
         .ok_or("no shell")?;
     let tls = terminal.tls.into_iter().flat_map(|(entropy, wall)| [entropy, wall]);
-    for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten().chain(tls) {
+    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save].into_iter().flatten().chain(tls) {
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log` and `tls` are the shell's alone from here.
@@ -1285,6 +1300,8 @@ struct Terminal {
     usb: bool,
     /// The capability to call the stick endpoint, if USB was started.
     stick: Option<u64>,
+    /// And the one to call the save endpoint, in a kernel that saves to sticks.
+    save: Option<u64>,
     /// A read-only copy of the generator, and the wall clock with `READ | WRITE`: the shell reads it for `date` and sets it for `date set`
     /// (docs/design-tls.md 7), and lends `tls` a `READ` copy of both for one fetch. Made while this program still holds the originals,
     /// only when there is a network and the image: where `https` is, whose certificates' dates the clock decides.
@@ -1368,13 +1385,14 @@ fn start_adapter_network(boot: &Boot, link: u64, port: u32) -> Result<u64, &'sta
 /// its BAR, the capability that types, the images of its programs and the boot
 /// options, and no device control. The root task keeps nothing of USB. Of the
 /// boot options it reads `usb=off` alone: a controller that is to be left
-/// alone must not be claimed. Returns the shell's capability to call the stick
-/// endpoint, which the supervisor receives on.
+/// alone must not be claimed. Returns the shell's capabilities to call the stick
+/// endpoint and, where files are saved, the save endpoint; the supervisor
+/// receives on both.
 #[cfg(not(feature = "usb-report"))]
-fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>, &'static str> {
+fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64>, Option<u64>), &'static str> {
     use user::link::usb as wire;
     if usb::off(boot) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let (function, memory, pages) = usb::claim(CONTROL_SLOT as u64)?;
     // This program has no place to spare: nothing of a start that does not
@@ -1387,11 +1405,30 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
         }
         return Err("no stick endpoint");
     };
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 11];
+    #[cfg(feature = "stick-save")]
+    let (save_endpoint, save) = {
+        let made = create_endpoint(BUDGET).ok();
+        let save = made.and_then(|made| derive(made, SEND | GRANT, 0).ok());
+        let (Some(made), Some(_)) = (made, save) else {
+            for held in [Some(function), Some(memory), Some(endpoint), Some(stick), made].into_iter().flatten() {
+                delete(held).map_err(|_| "could not delete")?;
+            }
+            return Err("no save endpoint");
+        };
+        (made, save)
+    };
+    #[cfg(not(feature = "stick-save"))]
+    let save = None;
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 13];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
     let mut count = 4;
+    #[cfg(feature = "stick-save")]
+    {
+        gives[count] = give(save_endpoint, wire::SUPERVISOR_SAVE, user::rights::RECEIVE, 0);
+        count += 1;
+    }
     // What types at the shell is given only where a keyboard is named.
     if usb::keyboard_named(boot) {
         gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
@@ -1406,7 +1443,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
     }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
-        if ["xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
+        if ["xhci", "usbkbd", "usbdisk", "usbread", "usbput", "options"].contains(&name) {
             gives[count] = give(slot, slot, READ, 0);
             count += 1;
         }
@@ -1417,20 +1454,26 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
     for held in [function, memory, endpoint] {
         delete(held).map_err(|_| "could not delete")?;
     }
+    #[cfg(feature = "stick-save")]
+    delete(save_endpoint).map_err(|_| "could not delete")?;
     let Some((child, budget)) = started else {
+        if let Some(save) = save {
+            delete(save).map_err(|_| "could not delete")?;
+        }
         delete(stick).map_err(|_| "could not delete")?;
         return Err("the USB supervisor did not start");
     };
     for held in [child, budget] {
         delete(held).map_err(|_| "could not delete")?;
     }
-    Ok(Some(stick))
+    Ok((Some(stick), save))
 }
 
 /// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256),
 /// `usbdisk`'s and `usbread`'s (1,024 each) and 256 to spare.
+/// Where files are saved, `usbput`'s are 2,048 in place of `usbread`'s.
 #[cfg(not(feature = "usb-report"))]
-const USBROOT_PAGES: usize = 6144;
+const USBROOT_PAGES: usize = if cfg!(feature = "stick-save") { 7168 } else { 6144 };
 
 /// This program as the USB supervisor: until USB is given up.
 #[cfg(not(feature = "usb-report"))]
@@ -1619,16 +1662,18 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     // Before the disk, which may take long to be given up.
     let usb = keys.is_some();
     #[cfg_attr(feature = "usb-report", allow(unused_mut))]
-    let mut stick = None;
+    let (mut stick, mut save) = (None, None);
     #[cfg(not(feature = "usb-report"))]
     if let Some(keys) = keys {
         // Without a network there is nobody at the other end.
         match start_usb(boot, keys, link.filter(|_| network.is_some())) {
-            Ok(grant) => stick = grant,
+            Ok(grants) => (stick, save) = grants,
             Err(what) => println!("root: no USB: {what}"),
         }
         delete(keys).map_err(|_| "could not delete")?;
         forget_images(boot, &["xhci", "usbkbd", "usbdisk", "usbread", "options"])?;
+        #[cfg(feature = "stick-save")]
+        forget_images(boot, &["usbput"])?;
     }
     // A USB supervisor that did not start leaves the link gone, which the
     // network's sees.
@@ -1637,7 +1682,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
-    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, tls }));
+    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, save, tls }));
     if !(boot.image("block").is_empty() && boot.image("nvme").is_empty())
         && let Err(what) = virtio(boot, &terminal)
     {
@@ -1650,11 +1695,36 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Pages of the file service (32 MiB): its pool where that is in memory
-/// (4 MiB), eight sessions' buffers, their tables, and a heap for all that it
-/// holds at once (`docs/filesystem-service.md`, "Who holds how much";
-/// `files/tests/memory.rs`).
+/// Pages of the file service, by the memory that is free when the root task
+/// starts (`docs/filesystem-service.md`, "Who holds how much"):
+///
+/// | Free at the start | Budget | Why |
+/// |---|---|---|
+/// | under 384 MiB | 32 MiB | the least it works in: its pool where that is in memory (4 MiB), eight sessions' buffers, their tables, and a heap for all that it holds at once (`files/tests/memory.rs`) |
+/// | 384 MiB or more | 48 MiB | the rest is for the map of the drive's free space, which grows with the number of its pieces |
+/// | 512 MiB or more | 64 MiB | as above |
+///
+/// Above 32 MiB it is never more than an eighth of the free memory, so of the
+/// machine's. A machine with less than 256 MiB free gives it more than that:
+/// the service does not work in less.
 const FILES_PAGES: usize = 8192;
+const FILES_PAGES_MIDDLE: usize = 12288;
+const FILES_PAGES_MOST: usize = 16384;
+/// The step taken, once, before anything is started: a restart of the service
+/// gets what the first start did.
+static FILES_BUDGET: AtomicUsize = AtomicUsize::new(FILES_PAGES);
+
+fn files_pages() -> usize {
+    FILES_BUDGET.load(Relaxed)
+}
+
+/// Sets [`files_pages`] by what is free now, and says it.
+fn choose_files_pages() {
+    let free = left(BUDGET);
+    let pages = [FILES_PAGES_MOST, FILES_PAGES_MIDDLE].into_iter().find(|&pages| free / 8 >= pages).unwrap_or(FILES_PAGES);
+    FILES_BUDGET.store(pages, Relaxed);
+    println!("root: the file service has {} MiB", pages / 256);
+}
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
 /// The grant of the test's clients: every right over the root folder
@@ -1705,7 +1775,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     let service = [give(endpoint, wiring::SERVICE, ALL, 0), give(CLOCK_SLOT as u64, wiring::CLOCK, READ, 0)];
     // On the deep stack, as the service on a partition: opening a pool, which
     // a failed request does, is deeper than 16 KiB.
-    let (served, service_budget) = start_on_kept(boot, "files", wiring::ROLE_SERVICE as u64, &service, FILES_PAGES,
+    let (served, service_budget) = start_on_kept(boot, "files", wiring::ROLE_SERVICE as u64, &service, files_pages(),
         DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("the file service did not start")?;
     // This program has few slots left beside the images': nothing is kept
@@ -1722,6 +1792,8 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     }
     reply(answer, &Message::new(wiring::READY, [0; 4])).map_err(|_| "could not answer")?;
     // It writes without pause now. A few milliseconds on, it is gone.
+    // Spun on purpose: this core stays busy for the few milliseconds, so the
+    // client is ended while it writes, whatever core it is on.
     let until = clock() + 5_000_000;
     while clock() < until {}
     destroy(victim_budget).map_err(|_| "could not destroy the client's budget")?;
@@ -1755,6 +1827,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         if clock() > give_up {
             return Err("the client that should have exited between requests did not");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     destroy(between_budget).map_err(|_| "could not destroy the exited client's budget")?;
     for slot in [between, between_budget, report, answer] {
@@ -1783,6 +1856,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
             let _ = destroy(service_budget);
             return Err("the file service's test did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     delete(region).map_err(|_| "could not release file region")?;
     destroy(test_budget).map_err(|_| "could not destroy the test's budget")?;
@@ -2779,6 +2853,8 @@ fn main(argument: usize) {
         for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_STICK] {
             user::slots::reserve(slot);
         }
+        #[cfg(feature = "stick-save")]
+        user::slots::reserve(wire::SUPERVISOR_SAVE);
         if argument as u64 & wire::SUPERVISOR_NETWORK != 0 {
             user::slots::reserve(wire::SUPERVISOR_NET_LINK);
         }
@@ -2799,6 +2875,10 @@ fn main(argument: usize) {
     // (`Boot::read` reserves the information's and the images').
     for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT, PRINT_SLOT] {
         user::slots::reserve(slot as u64);
+    }
+    // While nothing is started yet: what is free is the machine's.
+    if !boot.image("files").is_empty() {
+        choose_files_pages();
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {

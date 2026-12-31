@@ -29,7 +29,7 @@ pub(crate) const ROOT: u64 = 1;
 /// returned ([`Fs::dirty_held`]): past it the content is written, ahead of the
 /// checkpoint that makes it part of the pool. Writing costs no flush. A commit
 /// holds at most this and what its own transaction brought. The file service
-/// has 32 MiB for all it holds.
+/// has 32 MiB for all it holds on its smallest machines.
 pub const DIRTY_LIMIT: u64 = 2 << 20;
 
 /// The most memory that the trees' changed nodes hold once a commit that is

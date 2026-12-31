@@ -1,0 +1,6 @@
+[limits]
+memory = 1.5
+[determinism]
+enabled = false
+[signature]
+required = false

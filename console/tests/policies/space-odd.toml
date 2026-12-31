@@ -1,0 +1,8 @@
+[nacre]
+space = "1025KiB"
+[permissions]
+fs.write = ["/out"]
+[determinism]
+enabled = false
+[signature]
+required = false

@@ -1,0 +1,8 @@
+[permissions]
+fs.read = []
+fs.write = []
+net = "deny"
+[determinism]
+enabled = false
+[signature]
+required = false

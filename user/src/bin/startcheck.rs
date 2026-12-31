@@ -109,6 +109,15 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             let _ = user::wait_until(asleep, 1, user::clock() + 30_000_000_000);
             Ok(0)
         }
+        // After so many seconds, changes the file named next, in the folder it
+        // may write, and leaves its size; or removes it, if it is `gone`.
+        b"change" => {
+            let name = start.args().nth(3).and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("");
+            let asleep = never()?;
+            writeln!(console, "startcheck: changing {name} later")?;
+            let _ = user::wait_until(asleep, 1, user::clock() + u64::from(number.unwrap_or(0)) * 1_000_000_000);
+            Ok(u32::from(!change(start, name)))
+        }
         // Reads a line, so that it runs until it is given one or ended.
         b"wait" => {
             let asleep = never()?;
@@ -541,6 +550,19 @@ fn written(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Er
     check(console, "and can be removed", session.remove(ROOT_HANDLE, 0, "made", false).is_ok())?;
     let _ = session.close();
     Ok(u32::from(wrong != 0))
+}
+
+fn change(start: &Start<'_>, name: &str) -> bool {
+    let grant = start.handles().find(|h| h.kind == start::kind::PATH_WRITE).map(|h| h.slot);
+    let Some(Ok(mut session)) = grant.map(Session::open) else {
+        return false;
+    };
+    let done = if name == "gone" {
+        session.remove(ROOT_HANDLE, 0, name, true)
+    } else {
+        session.lookup(ROOT_HANDLE, 0, name).and_then(|file| session.write(file, 0, 0, b"changed", true))
+    };
+    done.is_ok() && session.close().is_ok()
 }
 
 /// A notification nothing signals.

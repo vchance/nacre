@@ -4,6 +4,8 @@
 
 use core::fmt::Write;
 
+use crate::policy::{Asked, VARS, is_var};
+
 /// The longest command line, the longest a console line can be.
 pub const LINE: usize = crate::LINE;
 /// The longest program name.
@@ -60,6 +62,10 @@ run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
+run --policy <file> </path> [args]  what it gets is in a policy file, and in no
+                     other option: it is shown, and asked about each time
+    --var name=value goes with it, for ${name} in the file
+inspect --policy <file> </path>  the same, shown only
 a --lib file, like the program's own, is taken as it is at the start; a library
 on the list is Nacre's own checked copy
 ";
@@ -132,6 +138,8 @@ pub enum Command<'a> {
     Run(&'a str),
     /// `run` with a file, arguments or `--mem`.
     Launch(Launch<'a>),
+    /// `run --policy` and `inspect`.
+    Policy(Asked<'a>),
     End(u32),
     Stats,
     /// Finish the files, before the power goes.
@@ -146,6 +154,8 @@ pub enum Command<'a> {
     Stick,
     /// The file to copy, and where it goes.
     Copy(At<'a>, Destination<'a>),
+    /// `copy` with more than one file: to a stick, where that can be done.
+    CopyAll(Sources<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
     Alias(AliasCommand<'a>),
@@ -334,12 +344,47 @@ pub fn space_for(asked: Option<u64>, free_blocks: u64) -> Space {
 /// The most libraries `run` hands over.
 pub const LIBS: usize = 4;
 
+/// Whether `--read` and `--write` take `path`.
+pub(crate) fn handed(path: &str) -> Result<(), ParseError> {
+    // With a volume's name, the path there is what is looked at; the program
+    // is given `/vol/<name>/<path>`.
+    let at = At::typed(path);
+    let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+    if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
+        return Err(ParseError::Read);
+    }
+    if at.volume.is_none() && under_vol(path) {
+        return Err(ParseError::Vol);
+    }
+    Ok(())
+}
+
+/// Whether `--lib` takes `path`.
+pub(crate) fn library_path(path: &str) -> Result<(), ParseError> {
+    // As for `--read`.
+    let at = At::typed(path);
+    let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+    if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
+        return Err(ParseError::Lib);
+    }
+    Ok(())
+}
+
+/// What comes after `inspect`: as after `run`, with a policy.
+fn inspect<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
+    match run(words)? {
+        Command::Policy(asked) => Ok(Command::Policy(Asked { look: true, ..asked })),
+        _ => Err(ParseError::Inspect),
+    }
+}
+
 /// What comes after `run`.
 fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let mut mem = None;
     let mut reads = [None; READS];
     let mut libs = [None; LIBS];
     let (mut writes, mut mebibytes) = (0u8, None);
+    let (mut policy, mut vars) = (None, [None; VARS]);
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
@@ -355,16 +400,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 if path.starts_with("--") {
                     return Err(ParseError::Dashes);
                 }
-                // With a volume's name, the path there is what is looked at;
-                // the program is given `/vol/<name>/<path>`.
-                let at = At::typed(path);
-                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
-                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
-                    return Err(ParseError::Read);
-                }
-                if at.volume.is_none() && under_vol(path) {
-                    return Err(ParseError::Vol);
-                }
+                handed(path)?;
                 reads[n] = Some(path);
                 if program == "--write" {
                     writes |= 1 << n;
@@ -376,20 +412,30 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 if path.starts_with("--") {
                     return Err(ParseError::Dashes);
                 }
-                // As for `--read`: with a volume's name, the path there is
-                // what is looked at.
-                let at = At::typed(path);
-                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
-                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
-                    return Err(ParseError::Lib);
-                }
+                library_path(path)?;
                 *free = Some(path);
+            }
+            "--policy" if policy.is_none() => {
+                let path = words.needed()?;
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
+                }
+                a_file(path)?;
+                policy = Some(path);
+            }
+            "--var" => {
+                let (name, value) = words.needed()?.split_once('=').ok_or(ParseError::Var)?;
+                let free = vars.iter().position(Option::is_none).ok_or(ParseError::Var)?;
+                if !is_var(name) || vars.iter().flatten().any(|(before, _)| *before == name) {
+                    return Err(ParseError::Var);
+                }
+                vars[free] = Some((name, value));
             }
             _ => return Err(ParseError::Option),
         }
         program = words.needed()?;
     }
-    if mebibytes.is_some() && writes == 0 {
+    if mebibytes.is_some() && writes == 0 && policy.is_none() {
         return Err(ParseError::Space);
     }
     if !is_path(program) && program.len() > NAME {
@@ -398,6 +444,12 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let arguments = words.0.trim_start_matches(BLANK);
     // A quote that is not closed is refused here, not met half way.
     while words.name()?.is_some() {}
+    if policy.is_some() || vars[0].is_some() {
+        // What was accepted would not be what is in the file.
+        let alone = mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && is_path(program);
+        let policy = policy.filter(|_| alone).ok_or(ParseError::Policy)?;
+        return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false }));
+    }
     Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
         Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs })
     } else {
@@ -423,6 +475,38 @@ impl<'a> At<'a> {
             None => At { volume: None, path: word.trim_matches('/') },
         }
     }
+}
+
+/// The files of a `copy` with more than one, as they were typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sources<'a>(&'a str);
+
+impl<'a> Sources<'a> {
+    /// Each of them, in order.
+    pub fn each(self) -> impl Iterator<Item = At<'a>> {
+        let mut words = Words(self.0);
+        // `copy_of` has read them all once.
+        core::iter::from_fn(move || a_file(words.path().ok()??).ok())
+    }
+}
+
+/// `copy`: the last path says where to, those before it what.
+fn copy_of<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
+    let all = words.0;
+    let from = a_file(words.needed()?)?;
+    let mut rest = words.0;
+    let mut to = words.needed()?;
+    let mut several = false;
+    loop {
+        let after = words.0;
+        let Some(next) = words.path()? else {
+            break;
+        };
+        a_file(to)?;
+        (to, rest, several) = (next, after, true);
+    }
+    let to = Destination::typed(to)?;
+    Ok(if several { Command::CopyAll(Sources(&all[..all.len() - rest.len()]), to) } else { Command::Copy(from, to) })
 }
 
 /// Where `copy` and `rename` put something. Typed with a `/` at its end, or as
@@ -571,6 +655,13 @@ pub enum ParseError {
     Space,
     /// An option where `--read`, `--write` or `--lib` take a path.
     Dashes,
+    /// `--policy` with another option, `--var` without it, or a program that
+    /// is no file.
+    Policy,
+    /// Not what `--var` takes.
+    Var,
+    /// `inspect` without a policy.
+    Inspect,
 }
 
 impl ParseError {
@@ -592,7 +683,10 @@ impl ParseError {
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
             ParseError::Option => "run has --mem and --space, once, --read and --write, 4 together, and --lib, 4 times",
             ParseError::Space => "--space goes with --write and is 1M to 4G",
-            ParseError::Dashes => "--read, --write and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
+            ParseError::Policy => "--policy says all a program gets: only --var goes with it, and the program is a file, /path",
+            ParseError::Var => "--var takes name=value, 4 times, each name once; ${plugin_dir} is always the program's folder",
+            ParseError::Inspect => "inspect --policy <file> </path> [args]",
+            ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
@@ -765,7 +859,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             let from = if word == SHELLS { file(word)? } else { ours(file(word)?)? };
             Command::File(FileCommand::Rename(from, word.ends_with('/'), Destination::typed(words.needed()?)?))
         }
-        "copy" => Command::Copy(a_file(words.needed()?)?, Destination::typed(words.needed()?)?),
+        "copy" => copy_of(&mut words)?,
         "date" => match words.next() {
             None => Command::Date(DateCommand::Show),
             Some("set") => {
@@ -784,6 +878,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
         "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, ours(made(words.needed()?)?)?)),
         "run" => run(&mut words)?,
+        "inspect" => inspect(&mut words)?,
         "end" => {
             let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -1029,6 +1124,12 @@ pub trait System: Write {
     fn launch(&mut self, _launch: Launch<'_>) -> Result<u32, Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Starts a program with what a policy file gives, if that is wanted when
+    /// it has been shown, and returns its number. One that is not wanted, or
+    /// was only to be shown, is [`Failure::Reported`].
+    fn policy(&mut self, _asked: Asked<'_>) -> Result<u32, Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Reports the start of program `number`, after `run`. A system whose
     /// programs may write as soon as they run reports it itself, before they
     /// do, and does nothing here.
@@ -1073,9 +1174,17 @@ pub trait System: Write {
     fn has_stick(&self) -> bool {
         false
     }
+    /// What `help` says of saving to a stick, where that can be done.
+    fn stick_help(&self) -> &'static str {
+        ""
+    }
     /// Copies the file `from`, which names its volume, to `to`.
     fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
+    }
+    /// Copies the files `from` to `to`, where several can be.
+    fn copy_all(&mut self, _from: Sources<'_>, _to: Destination<'_>) -> Result<(), Failure> {
+        Err(Failure::Said(ParseError::Extra.message()))
     }
     /// Makes the volume called `volume` the one a path with no name is on,
     /// or with none the usual one.
@@ -1138,6 +1247,7 @@ pub fn execute(
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
             }
+            system.write_str(system.stick_help())?;
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
@@ -1178,6 +1288,10 @@ pub fn execute(
             let done = system.copy(from, to);
             outcome(system, done)
         }
+        Ok(Command::CopyAll(from, to)) => {
+            let done = system.copy_all(from, to);
+            outcome(system, done)
+        }
         Ok(Command::Net(command)) => {
             let done = system.net(command);
             outcome(system, done)
@@ -1197,6 +1311,13 @@ pub fn execute(
             Err(RunError::Failed) => complain(system, format_args!("could not start it")),
         },
         Ok(Command::Launch(launch)) => match system.launch(launch) {
+            Ok(number) => {
+                system.announce(number)?;
+                system.foreground(number)
+            }
+            Err(failed) => outcome(system, Err(failed)),
+        },
+        Ok(Command::Policy(asked)) => match system.policy(asked) {
             Ok(number) => {
                 system.announce(number)?;
                 system.foreground(number)

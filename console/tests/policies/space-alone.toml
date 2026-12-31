@@ -1,0 +1,6 @@
+[nacre]
+space = "1MiB"
+[determinism]
+enabled = false
+[signature]
+required = false

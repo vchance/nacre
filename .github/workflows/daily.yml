@@ -265,7 +265,9 @@ jobs:
       # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
       - name: The compiler tls/ is built with
         run: cd tls && rustup toolchain install
+      # A step that failed does not stop the ones that do not depend on it.
       - name: Install cargo-deny (fixed version, checked SHA-256)
+        id: deny
         run: |
           [ "$(uname -m)" = x86_64 ] || { echo "::error::the cargo-deny download below is for x86-64" >&2; exit 1; }
           url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
@@ -276,14 +278,26 @@ jobs:
           tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
           echo "$dir" >> "$GITHUB_PATH"
       - name: Advisories (a fresh database; nothing is ignored but what deny.toml says)
+        if: ${{ !cancelled() && steps.deny.outcome == 'success' }}
         run: |
           cargo-deny --manifest-path tls/Cargo.toml check advisories
           cargo-deny --manifest-path wasm/Cargo.toml check advisories
+      # docs/third-party.md, "std's own crates": builds `hello` with the pinned release and its library, and holds each
+      # crate it took from crates.io to the archive there.
+      - name: The outside crates of std's build
+        id: std
+        if: ${{ !cancelled() }}
+        run: python3 scripts/rust-std.py verify
+      - name: Advisories for the library std is built from
+        if: ${{ !cancelled() && steps.deny.outcome == 'success' && steps.std.outcome == 'success' }}
+        run: RUSTC_BOOTSTRAP=1 cargo-deny --manifest-path target/rust-std/library/Cargo.toml check advisories
       - name: The roots were looked at in the last 90 days
+        if: ${{ !cancelled() }}
         run: |
           version=$(sed -n 's/^version=//p' third_party/ROOTS_DATE)
           python3 -I scripts/update-roots "$version" --check --max-age
       - name: Is there a newer webpki-roots?
+        if: ${{ !cancelled() }}
         run: |
           # A notice, not a failure: somebody reads what changed (docs/third-party.md) and decides.
           msg=$(python3 -I scripts/update-roots --newer)

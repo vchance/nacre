@@ -48,9 +48,13 @@ fn main(argument: usize) {
     for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE, wiring::UNREADABLE] {
         user::slots::reserve(slot);
     }
+    #[cfg(feature = "stick-save")]
+    user::slots::reserve(wiring::SWITCH);
     #[cfg(feature = "usb-crash-test")]
     user::slots::reserve(wiring::TEST);
-    // The argument is the USB port of the stick, as `usb-net=` writes one.
+    // The argument is the USB port of the stick, as `usb-net=` writes one; in
+    // a kernel that saves to sticks, above its 32 bits, the second since the
+    // start of the clock before which no save may be asked for.
     if let Err(what) = run(argument as u64) {
         println!("usbread: WRONG, {what}");
     }
@@ -225,7 +229,12 @@ fn run(port: u64) -> Result<(), &'static str> {
     let number = clock();
     let limit = Limit::new(&clock);
     let mut server = Server::new(&disk, &limit, number);
-    server.set_port(port);
+    server.set_port(port & 0xffff_ffff);
+    #[cfg(feature = "stick-save")]
+    {
+        server.set_saves(nacre_stick::MARKER);
+        server.no_saves_before((port >> 32).saturating_mul(1_000_000_000));
+    }
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");
     // Before anybody asks: a stick that cannot be read makes way for another.
@@ -269,6 +278,11 @@ fn run(port: u64) -> Result<(), &'static str> {
         let (status, words) = server.handle(badge, message.label, message.words, brought);
         // A caller that has ended is not there to hear it.
         let _ = reply(answer_slot, &Message::new(status as u32, words));
+        // Once the shell knows: the root task ends this program then.
+        #[cfg(feature = "stick-save")]
+        if server.leaving() {
+            let _ = signal(wiring::SWITCH);
+        }
         if disk.borrow().changed() {
             return Err("the disk is not the one the session began on");
         }

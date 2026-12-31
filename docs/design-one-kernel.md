@@ -802,7 +802,8 @@ asks the drive to make durable what is in its cache and changes no data.
 
 **The builds' environment.** `kernel/build.rs` asks which features are on with
 `cfg!` alone, and fails unless `nvme` holds exactly the build line they call
-for and `usbdisk` can write a stick only under `usb-write`
+for and `usbdisk` can write a stick only under `usb-write` or `full-save`
+(`docs/design-stick-write.md`)
 (`scripts/test-build-env.py`). `scripts/laptop-stick.py --full REVISION` makes
 a stick image of plain `full` and refuses one that could write.
 

@@ -17,6 +17,9 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
+use console::policy::Asked;
+#[cfg(feature = "stick-save")]
+use console::shell::Sources;
 use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
@@ -49,6 +52,8 @@ mod stick;
 mod alias;
 #[path = "shell/volumes.rs"]
 mod volumes;
+#[path = "shell/policy.rs"]
+mod policy;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -429,6 +434,9 @@ struct Jobs {
     library_pending: Option<nacre_linker::list::Hash>,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
+    /// What a policy gives the program that `launch` is to start: with it, that
+    /// is shown and asked about first.
+    showing: Option<policy::Showing>,
 }
 
 impl Write for Jobs {
@@ -977,6 +985,9 @@ impl Jobs {
                 // As typed: the program reads it from the top.
                 None => path.into(),
             };
+            if let Some(showing) = &mut self.showing {
+                showing.path(&place, resolved, write, &opened);
+            }
             match place {
                 Place::Pool => {
                     self.files_there()?;
@@ -989,7 +1000,7 @@ impl Jobs {
                     there.push((alloc::string::String::from(resolved), write));
                     opened_as.push((opened, write));
                 }
-                Place::Stick { called, .. } if write => return Err(self.stick_read_only(&called)),
+                Place::Stick { called, .. } if write => return Err(self.stick_not_for_programs(&called)),
                 Place::Stick { called, mut session } => {
                     let folder = stick::is_folder(&mut session, at.path);
                     let folder = folder.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
@@ -1030,6 +1041,9 @@ impl Jobs {
                 0 => 0,
                 _ => self.space(launch.space)?,
             };
+            if let Some(showing) = &mut self.showing {
+                showing.store = (launch.writes != 0).then_some(space);
+            }
             let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
             *folders = Some(Folders { capability, number, paths: opened_as });
         }
@@ -1127,6 +1141,9 @@ impl Jobs {
             Some(name) => self.place(name, at.path)?,
             None => self.unnamed()?,
         };
+        if let Some(showing) = &mut self.showing {
+            showing.library(n, &place, at.path);
+        }
         self.read_in(place, path, n, most, words)
     }
 
@@ -1396,6 +1413,10 @@ impl Jobs {
         if theirs >= pages as u64 {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
+        // Everything is read and checked, and what is handed over is there.
+        if let Some(showing) = self.showing.take() {
+            self.wanted(showing, read, pages)?;
+        }
         let start = Start {
             name: Name::new(name),
             image,
@@ -1494,10 +1515,102 @@ impl Jobs {
     }
 
     fn stick_read_only(&mut self, called: &str) -> Refusal {
-        match writeln!(self, "{ERROR}{called} is read-only: Nacre does not write FAT{PLAIN}") {
+        #[cfg(not(feature = "stick-save"))]
+        let why = "is read-only: Nacre does not write FAT";
+        #[cfg(feature = "stick-save")]
+        let why = "takes new files alone, and only with copy";
+        match writeln!(self, "{ERROR}{called} {why}{PLAIN}") {
             Ok(()) => Refusal::Reported,
             Err(_) => Refusal::Print,
         }
+    }
+
+    /// No program is handed a stick to write, in any kernel.
+    fn stick_not_for_programs(&mut self, called: &str) -> Refusal {
+        #[cfg(not(feature = "stick-save"))]
+        return self.stick_read_only(called);
+        #[cfg(feature = "stick-save")]
+        match writeln!(self, "{ERROR}{called} is read-only for programs{PLAIN}") {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        }
+    }
+
+    /// `copy` to the stick called `called`, which `volume` names: new files in
+    /// its top folder, from the pool (`docs/design-stick-write.md` 2).
+    #[cfg(feature = "stick-save")]
+    fn save_to_stick(&mut self, froms: &[At<'_>], volume: &str, to: Destination<'_>, called: alloc::string::String, session: user::stick::Session) -> Result<(), Refusal> {
+        const FROM_STICK: Refusal = Refusal::Said("a file of a stick is not copied to a stick: copy it to Nacre first");
+        if self.names.refuse_once() {
+            return Err(Refusal::Said("nothing was copied: type it again if this is the stick you mean"));
+        }
+        if froms.len() > 1 && !to.into {
+            return Err(Refusal::Said("several files keep their names: copy <file> <file> NAME:"));
+        }
+        if froms.len() > user::stick::MAX_SAVES {
+            return Err(Refusal::Said("at most 16 files are copied to a stick at once"));
+        }
+        let mut files: alloc::vec::Vec<(&str, alloc::string::String)> = alloc::vec::Vec::new();
+        for from in froms {
+            let (folder, name) = to.place(from.path);
+            if !folder.is_empty() {
+                return Err(Refusal::Said("a file is saved to the top folder of a stick alone: copy <file> NAME:<FILE.TXT>"));
+            }
+            let Some(name) = user::stick::save_name(name) else {
+                if froms.len() > 1 {
+                    self.write_str(ERROR)?;
+                    print_bytes(self, from.path.as_bytes(), false)?;
+                    writeln!(self, ": copy it by itself, under another name{PLAIN}")?;
+                }
+                return Err(Refusal::Said(
+                    "a new file on a stick is called by at most 8 letters and digits, a dot and 3 more: copy <file> NAME:<FILE.TXT>",
+                ));
+            };
+            if let Some((other, _)) = files.iter().find(|(_, had)| *had == name) {
+                self.write_str(ERROR)?;
+                print_bytes(self, other.as_bytes(), false)?;
+                self.write_str(" and ")?;
+                print_bytes(self, from.path.as_bytes(), false)?;
+                writeln!(self, " would both be {name} on the stick: copy one by itself, under another name{PLAIN}")?;
+                return Err(Refusal::Reported);
+            }
+            files.push((from.path, name));
+        }
+        // The default volume, where it is not the pool, is a stick.
+        if self.default.is_some() && froms.iter().any(|from| from.volume.is_none()) {
+            return Err(FROM_STICK);
+        }
+        let mut session = session;
+        let mut asked = None;
+        for from in froms.iter().filter(|from| from.volume.is_some()) {
+            // To ask what this is called takes the stick's session: another is
+            // opened then, on the same stick as it was put in.
+            let Some(name) = from.volume.filter(|_| from.volume != asked) else {
+                continue;
+            };
+            asked = from.volume;
+            let number = session.number();
+            drop(session);
+            let Place::Pool = self.place(name, from.path)? else {
+                return Err(FROM_STICK);
+            };
+            session = match self.place(volume, to.path)? {
+                Place::Stick { session, .. } if session.number() == number => session,
+                _ => return Err(Refusal::Said("the stick was changed: try again")),
+            };
+        }
+        self.files_there()?;
+        self.read_names()?;
+        self.unstopped()?;
+        let (sources, interrupt) = (self.sources(), self.interrupt);
+        let was = volumes::known_by(&session);
+        self.attended(|shell| {
+            let (done, switched) = stick::save(session, &called, &files, FILES, interrupt, shell);
+            if switched {
+                volumes::back(sources, &mut shell.names, shell.default.as_mut(), was, interrupt);
+            }
+            done
+        })
     }
 }
 
@@ -1562,8 +1675,13 @@ impl Jobs {
     fn copy_watched(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
         match to.volume {
             Some(name) => {
+                #[cfg(not(feature = "stick-save"))]
                 if let Place::Stick { called, .. } = self.place(name, to.path)? {
                     return Err(self.stick_read_only(&called));
+                }
+                #[cfg(feature = "stick-save")]
+                if let Place::Stick { called, session } = self.place(name, to.path)? {
+                    return self.save_to_stick(&[from], name, to, called, session);
                 }
             }
             // What changes files needs a name while the default is another.
@@ -1585,6 +1703,18 @@ impl Jobs {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }
         }
+    }
+
+    /// `copy` with several files.
+    #[cfg(feature = "stick-save")]
+    fn copy_all_watched(&mut self, from: Sources<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        if let Some(name) = to.volume
+            && let Place::Stick { called, session } = self.place(name, to.path)?
+        {
+            let froms: alloc::vec::Vec<At<'_>> = from.each().collect();
+            return self.save_to_stick(&froms, name, to, called, session);
+        }
+        Err(Refusal::Said("several files at once go to a USB stick alone: copy <file> <file> NAME:"))
     }
 
     fn net_watched(&mut self, command: NetCommand<'_>) -> Result<(), Refusal> {
@@ -1707,6 +1837,10 @@ impl System for Jobs {
         } else {
             Some(self.embedded(launch.program).ok_or(Refusal::Said("no such program"))?)
         };
+        // What asks about a policy is on the way of a file.
+        if embedded.is_some() && self.showing.is_some() {
+            return Err(Refusal::Said("--policy takes a program that is a file"));
+        }
         let Some(place) = self.free_place() else {
             self.failed += 1;
             return Err(run_said(RunError::NoRoom));
@@ -1739,6 +1873,9 @@ impl System for Jobs {
                         Some(name) => shell.place(name, at.path)?,
                         None => shell.unnamed()?,
                     };
+                    if let Some(showing) = &mut shell.showing {
+                        showing.program(&from, at.path);
+                    }
                     let interrupt = shell.interrupt;
                     let file = match from {
                         Place::Stick { called, session } => {
@@ -1782,7 +1919,8 @@ impl System for Jobs {
             let handed = folders.iter().flat_map(|f: &Folders| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
             let of_stick = on_stick.iter().flat_map(|s: &OnStick| s.paths.iter().map(|path| (path.as_str(), false)));
             for (opened, write) in held.iter().map(|(name, _)| (*name, false)).chain(handed).chain(of_stick) {
-                if opened.starts_with("/vol/") {
+                // With a policy it is in what is shown.
+                if opened.starts_with("/vol/") && self.showing.is_none() {
                     let option = if write { "--write" } else { "--read" };
                     writeln!(self, "{option}: it opens that as {opened}").map_err(|_| Refusal::Print)?;
                 }
@@ -1833,6 +1971,10 @@ impl System for Jobs {
             }
         }
         started
+    }
+
+    fn policy(&mut self, asked: Asked<'_>) -> Result<u32, Refusal> {
+        self.run_policy(asked)
     }
 
     /// `start` has said it, before the program could write.
@@ -1928,8 +2070,26 @@ impl System for Jobs {
         self.stick
     }
 
+    #[cfg(feature = "stick-save")]
+    fn stick_help(&self) -> &'static str {
+        if !self.stick {
+            return "";
+        }
+        "copy <file> NAME:<FILE.TXT>  save a file to the USB stick NAME, as a new one
+                     in its top folder, up to 4 MiB; nothing there is replaced
+copy <file> <file> NAME:     the same with up to 16, which keep their names
+                     the stick needs a mark: on another computer, make an empty
+                     file NACRE.RPT in its top folder
+"
+    }
+
     fn copy(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
         self.attended(|shell| shell.copy_watched(from, to))
+    }
+
+    #[cfg(feature = "stick-save")]
+    fn copy_all(&mut self, from: Sources<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.copy_all_watched(from, to))
     }
 
     fn choose(&mut self, volume: Option<&str>) -> Result<(), Refusal> {
@@ -2038,7 +2198,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -2081,6 +2241,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,
+        showing: None,
         library_pending: None,
     })
 }
