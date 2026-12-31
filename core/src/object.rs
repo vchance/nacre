@@ -628,6 +628,8 @@ struct Peak {
     name: Option<crate::name::Name>,
     total: u32,
     most: u32,
+    /// What `most` was when the row was last said.
+    said: u32,
 }
 
 /// `default_share` that copies the parent's counts and takes none.
@@ -1683,7 +1685,7 @@ impl<A: Arch> Objects<A> {
             .position(|r| r.is_some_and(|r| r.id == budget))
             .or_else(|| rows.iter().position(Option::is_none));
         let Some(at) = at else { return };
-        let mut row = rows[at].unwrap_or(Peak { id: budget, name: None, total: 0, most: 0 });
+        let mut row = rows[at].unwrap_or(Peak { id: budget, name: None, total: 0, most: 0, said: u32::MAX });
         row.total = account.slots_total & slots::MASK;
         row.name = row.name.or(name);
         for lane in 0..3 {
@@ -1693,30 +1695,17 @@ impl<A: Arch> Objects<A> {
         rows[at] = Some(row);
     }
 
-    /// Says what each budget that took a slot took of each fixed table at most, of what it had.
+    /// Calls `say` for each budget whose use of the fixed tables at most has
+    /// changed since it was last said: its name, and `most` and `total` as
+    /// words of counts (`slots`).
     #[cfg(feature = "slots-report")]
-    pub fn report_slots(&self, out: &mut impl core::fmt::Write) {
-        let rows = self.peaks.lock_rank(rank::BUDGET | 1);
-        for row in rows.iter().flatten() {
-            let _ = write!(out, "slots: ");
-            match row.name {
-                Some(name) => {
-                    let _ = write!(out, "{name}");
-                }
-                None => {
-                    let _ = write!(out, "(budget {})", row.id.index());
-                }
+    pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, u32, u32)) {
+        let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
+        for row in rows.iter_mut().flatten() {
+            if row.said != row.most {
+                row.said = row.most;
+                say(row.name, row.id.index(), row.most, row.total);
             }
-            let _ = writeln!(
-                out,
-                ": at most domains {}/{}, threads {}/{}, dma {}/{}",
-                slots::of(row.most, Table::Domains),
-                slots::of(row.total, Table::Domains),
-                slots::of(row.most, Table::Threads),
-                slots::of(row.total, Table::Threads),
-                slots::of(row.most, Table::Dma),
-                slots::of(row.total, Table::Dma),
-            );
         }
     }
 
