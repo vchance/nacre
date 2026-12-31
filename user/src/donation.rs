@@ -49,10 +49,12 @@ const BOUND_NS: u64 = 15 * MS;
 const CLOSE_NS: u64 = 3 * MS;
 /// How long the server is watched: past what the caller's budget lets it run,
 /// and well before its own next period.
-const WATCH_NS: u64 = 100 * MS;
+const WATCH_NS: u64 = 80 * MS;
 /// The watching thread's budget: past all it does in a round, so that it is not
-/// off its core for want of it.
-const WATCHER_NS: u64 = 150 * MS;
+/// off its core for want of it. Over a long period, as much is admitted as a
+/// small part of the core.
+const WATCHER_NS: u64 = 100 * MS;
+const WATCHER_PERIOD_NS: u64 = 1000 * MS;
 /// A pause of the watcher that ends sooner than this after the loan is taken
 /// back hides nothing: the server may run then.
 const SETTLE_NS: u64 = 5 * MS;
@@ -255,7 +257,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     thread_start(threads[0], caller, top(1), 0)?;
     let mut ending = 2;
     if elsewhere {
-        context_set_reservation(contexts[2], 1, WATCHER_NS, PERIOD_NS)?;
+        context_set_reservation(contexts[2], 1, WATCHER_NS, WATCHER_PERIOD_NS)?;
         let third = thread_create(BUDGET)?;
         context_bind(contexts[2], third)?;
         thread_start(third, taker, top(3), 0)?;
@@ -275,7 +277,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     if !elsewhere {
         delete(slots[1])?;
     }
-    crate::let_contexts_go(PERIOD_NS)?;
+    crate::let_contexts_go(if elsewhere { WATCHER_PERIOD_NS } else { PERIOD_NS })?;
     delete(stacks)?;
     Ok(seen)
 }
