@@ -16,6 +16,10 @@ const DRIVE: &[u8] = b"nvr: ";
 /// (`LINE_MOST` of its `nvmesave.rs`). A longer one counts as bytes missing.
 const LINE: usize = 1024;
 
+/// What the root task says, as the driver's status, when it has ended the
+/// driver at its time limit; the limit follows.
+pub const AT_LIMIT: &str = "status: STOPPED: the NVMe driver was ended at its time limit";
+
 /// The kernel's line for a byte it dropped or a line it cut (`nvmesave.rs`).
 const LOST: &[u8] = b"nvr-lost";
 /// The partition types whose partitions the report hashes whole, as their
@@ -199,6 +203,8 @@ pub fn nvme_report(lines: &Lines<'_>, revision: &str, into: &mut [u8]) -> (usize
     let mut used = 0;
     let mut add = |into: &mut [u8], line: core::fmt::Arguments<'_>| used = keep(into, used, line);
     add(into, format_args!("nacre NVMe read-only report, revision {revision}"));
+    let top = used;
+    let mut add = |into: &mut [u8], line: core::fmt::Arguments<'_>| used = keep(into, used, line);
     add(into, format_args!(
         "read-only: Identify, queue creation and Read (LBA 0 to 33, the backup GPT, the blocks on each side of a Nacre \
          partition and its first and last 64 KiB, the recovery, EFI system and reserved partitions, and the first \
@@ -214,12 +220,14 @@ pub fn nvme_report(lines: &Lines<'_>, revision: &str, into: &mut [u8]) -> (usize
     add(into, format_args!("\n== the drive =="));
     let (mut complete, mut untouched, mut ended, mut dropped) = (false, false, false, false);
     let mut seen = Seen::default();
+    let mut at_limit = false;
     lines.each(|line| {
         dropped |= line == LOST;
         if let Some(line) = line.strip_prefix(DRIVE) {
             complete |= line == b"status: complete";
             untouched |= line.starts_with(b"status: nothing written:");
             ended |= line == b"end";
+            at_limit |= line.starts_with(AT_LIMIT.as_bytes());
             seen.take(line);
             add(into, format_args!("{}", text(line)));
         }
@@ -231,6 +239,8 @@ pub fn nvme_report(lines: &Lines<'_>, revision: &str, into: &mut [u8]) -> (usize
         Look::Incomplete("the kernel dropped a byte or cut a line")
     } else if cut {
         Look::Incomplete("lines were more than the report holds")
+    } else if at_limit {
+        Look::Incomplete("the NVMe driver was ended at its time limit, before it had finished")
     } else if !ended {
         Look::Incomplete("the driver did not get to its last line")
     } else if complete && seen.wrong() != Wrong::default() {
@@ -246,6 +256,13 @@ pub fn nvme_report(lines: &Lines<'_>, revision: &str, into: &mut [u8]) -> (usize
     match look {
         Look::Incomplete(why) => add(into, format_args!("\nINCOMPLETE: {why}; no stick is made from this report")),
         _ => add(into, format_args!("\n{}", crate::END.trim_end())),
+    }
+    // A person reads the beginning first: said there too, under the first line.
+    // Left out, as any line is, if the report is full.
+    if let Look::Incomplete(why) = look {
+        let end = used;
+        used = keep(into, used, format_args!("INCOMPLETE: {why}. No stick is made from this report."));
+        into[top..used].rotate_right(used - end);
     }
     (used, look)
 }

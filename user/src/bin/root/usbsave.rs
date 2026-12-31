@@ -356,6 +356,8 @@ fn drive(boot: &Boot) -> Result<(), &'static str> {
     if crate::wait_ended_for(driver, "the NVMe report did not end", patience).is_err() {
         let _ = domain_end(driver);
         crate::wait_ended(driver, "the NVMe driver could not be ended")?;
+        // The driver's status line, in its place: the report says why it is cut.
+        println!("nvr: {} of {} s", nacre_report::AT_LIMIT, patience / 1_000_000_000);
     }
     let _ = (delete(driver), delete(unused));
     Ok(())
