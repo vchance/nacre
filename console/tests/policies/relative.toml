@@ -1,0 +1,6 @@
+[permissions]
+fs.read = ["src"]
+[determinism]
+enabled = false
+[signature]
+required = false

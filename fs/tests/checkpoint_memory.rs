@@ -304,7 +304,7 @@ fn measure() {
     // The root records of ring A after each: a root names its trees by their
     // sums, so equal records are equal pools.
     let mut roots = Vec::new();
-    for spill in [usize::MAX, 256, usize::MAX, 256] {
+    for spill in [usize::MAX, 32, 256, usize::MAX, 32, 256] {
         std::fs::copy(&path, &copy).unwrap();
         let mut fs = Fs::open(FileDevice::open(&copy, false).unwrap(), OpenOptions::default()).unwrap();
         fs.set_spill_nodes(spill);

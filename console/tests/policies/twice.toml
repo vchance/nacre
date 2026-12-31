@@ -1,0 +1,7 @@
+[permissions]
+fs.write = []
+fs.write = ["/out"]
+[determinism]
+enabled = false
+[signature]
+required = false

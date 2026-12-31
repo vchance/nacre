@@ -1,0 +1,6 @@
+[limits]
+memory = "64MiB"
+[determinism]
+enabled = false
+[signature]
+required = false

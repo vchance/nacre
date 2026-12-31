@@ -1,0 +1,8 @@
+[permissions]
+fs.read = ["/a", "/b", "/c"]
+fs.write = ["/d",
+"/e"]
+[determinism]
+enabled = false
+[signature]
+required = false

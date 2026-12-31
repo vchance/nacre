@@ -1,0 +1,6 @@
+[limits]
+fuel = 1
+[determinism]
+enabled = false
+[signature]
+required = false
