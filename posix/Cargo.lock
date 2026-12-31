@@ -184,6 +184,7 @@ name = "nacre-posix"
 version = "0.1.0"
 dependencies = [
  "nacre-files",
+ "nacre-stick",
 ]
 
 [[package]]
@@ -397,6 +398,7 @@ dependencies = [
  "nacre-posix",
  "nacre-ring",
  "nacre-rt",
+ "nacre-sha256",
  "nacre-start",
  "nacre-stick",
  "nacre-store",

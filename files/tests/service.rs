@@ -336,10 +336,11 @@ fn marked_files() {
     let (words, _) = rig.ok(s, op::RETAIN, [ROOT_HANDLE, 100, 0, 0], &[]);
     assert_eq!((words[0], words[2]), (0, 1));
     assert!(rig.service.fs().unwrap().commit_info(more).is_ok());
-    // The mark is set with WRITE and cleared with ADMIN only.
+    // The mark is set with WRITE and cleared with WRITE and HISTORY.
+    let plain = rig.open(Rights::ALL.without(Rights::HISTORY)).unwrap();
+    let theirs = rig.lookup(plain, ROOT_HANDLE, "deed").unwrap();
+    assert_eq!(rig.call(plain, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
     let writer = rig.open(Rights::ALL.without(Rights::ADMIN)).unwrap();
-    let theirs = rig.lookup(writer, ROOT_HANDLE, "deed").unwrap();
-    assert_eq!(rig.call(writer, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
     rig.ok(s, op::SET_NEVER_PURGE, [deed, 0, 0, 0], &[]);
     // Volume-wide requests need the root folder with ADMIN (F-12).
     assert_eq!(rig.call(writer, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::DENIED);
@@ -1219,6 +1220,20 @@ fn a_session_is_told_the_pool_and_the_volumes_name() {
     assert_eq!(nacre_files::attach::class(op::VOLUME), nacre_files::attach::Class::Read);
 }
 
+/// The third word of `VOLUME`: how much of the history a full pool gave up.
+#[test]
+fn a_session_is_told_how_much_history_was_given_up_for_room() {
+    let mut rig = Rig::new(MemDevice::new(512));
+    let slot = rig.open(Rights::ALL).unwrap();
+    assert_eq!(rig.ok(slot, op::VOLUME, [0; 4], &[]).0[2], 0);
+    let file = rig.create(slot, ROOT_HANDLE, "f", kind::FILE);
+    for n in 0..100u8 {
+        rig.write(slot, file, 0, &vec![n; BUFFER]);
+    }
+    let given_up = rig.ok(slot, op::VOLUME, [0; 4], &[]).0[2];
+    assert!(given_up > 0 && given_up <= 101, "{given_up}");
+}
+
 /// A change in a transaction that meets damage part of the way has given the
 /// transaction up: none of it can be committed.
 #[test]
@@ -1353,6 +1368,25 @@ fn what_derive_refuses() {
         derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
     }
     assert_eq!(derive(&mut rig, shell, &[(inside, READING)], 0), Err(status::FULL));
+}
+
+/// A kept file is not renamed by a program, so one that cannot be asked
+/// whether it is kept renames nothing.
+#[test]
+fn a_derived_grant_that_cannot_look_up_renames_nothing() {
+    let (mut rig, shell, _, out) = granting();
+    let file = rig.create(shell, out, "f", kind::FILE);
+    rig.ok(shell, op::SET_NEVER_PURGE, [file, 0, 1, 0], &[]);
+    let badge = derive(&mut rig, shell, &[(out, WRITING & !Rights::LOOKUP.0)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::DENIED);
+    let badge = derive(&mut rig, shell, &[(out, WRITING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::NEVER_PURGE);
+    // Nor does a program take the mark away, whatever it may write.
+    let kept = rig.lookup(program, 1, "f").unwrap();
+    assert_eq!(rig.call(program, op::SET_NEVER_PURGE, [kept, 0, 0, 0], &[]).0, status::DENIED);
+    assert_eq!(rig.ok(program, op::STAT, [kept, 0, 0, 0], &[]).0[1] >> 8 & 0xff, mark::NEVER_PURGE);
 }
 
 #[test]
@@ -1520,7 +1554,7 @@ fn a_list_with_what_stat_says() {
     rig.write(s, note, 0, b"hello");
     let large = rig.create(s, docs, "large", kind::FILE);
     rig.write(s, large, 0, &vec![7; BUFFER]);
-    rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
+    let kept = rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
     rig.create(s, docs, "inner", kind::DIR);
     assert_eq!(as_one_by_one(&mut rig, s, docs, 0), 4);
     let names: Vec<String> = all(&mut rig, s, docs, 0).into_iter().map(|(name, _)| name).collect();
@@ -1530,6 +1564,9 @@ fn a_list_with_what_stat_says() {
     let txn = rig.ok(s, op::BEGIN, [0; 4], &[]).0[0];
     rig.ok(s, op::WRITE, [note, txn, 0, 9], b"rewritten");
     rig.ok(s, op::CREATE, [docs, txn, 3, kind::FILE], b"new");
+    // A kept file is not removed, and the transaction goes on.
+    assert_eq!(rig.call(s, op::REMOVE, [docs, txn, 4, 0], b"kept").0, status::NEVER_PURGE);
+    rig.ok(s, op::SET_NEVER_PURGE, [kept, txn, 0, 0], &[]);
     rig.ok(s, op::REMOVE, [docs, txn, 4, 0], b"kept");
     assert_eq!(as_one_by_one(&mut rig, s, docs, txn), 4);
     let inside: Vec<(String, u64)> = all(&mut rig, s, docs, txn).into_iter().map(|(name, e)| (name, e.size)).collect();

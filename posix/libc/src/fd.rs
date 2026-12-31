@@ -8,10 +8,12 @@
 
 use core::ffi::{CStr, c_char, c_int};
 
+use nacre_posix::notes;
 use nacre_posix::files::{Files, Refused, Wire};
 use user::files::proto::status;
 use user::files::{Error, Session};
 use user::link::shell::LENT_CONSOLE;
+use user::stick;
 use user::mapping::Spot;
 use user::start::{self, Start};
 use user::stream::{self, Out};
@@ -25,13 +27,17 @@ const FILE_MOST: usize = 16 << 20;
 
 /// Where the handed files are mapped, each in a place of its own.
 const HANDED: Spot = user::spot!(0x7_4000_0000, FILES * FILE_MOST);
-const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS, stream::SPOTS, user::files::SPOTS]));
+/// Where the page for hidden files is mapped.
+const NOTES: Spot = user::spot!(0x7_5000_0000, notes::BYTES);
+const _: () = assert!(user::mapping::apart(&[&[HANDED, NOTES], start::SPOTS, stream::SPOTS, user::files::SPOTS, stick::SPOTS]));
 
 /// The session of the grant of folders.
 struct Link {
     /// The capability a session is opened through.
     grant: u64,
     session: Option<Session>,
+    /// The capability for folders of a stick; 0: none.
+    stick: u64,
 }
 
 fn refused(error: Error) -> Refused {
@@ -43,6 +49,28 @@ fn refused(error: Error) -> Refused {
 }
 
 impl Wire for Link {
+    type Stick = stick::Shared;
+
+    fn stick(&mut self) -> Result<stick::Shared, Refused> {
+        stick::link(self.stick).map_err(|_| Refused::Status(status::FAILED))
+    }
+
+    fn clock(&mut self) -> u64 {
+        user::clock()
+    }
+
+    fn wait(&mut self, ns: u64) {
+        let then = user::clock().saturating_add(ns);
+        // Asleep on a notification nobody signals.
+        if let Ok(never) = user::create_notification(abi::BUDGET_SLOT as u64) {
+            let _ = user::wait_until(never, u64::MAX, then);
+            let _ = user::delete(never);
+        }
+        while user::clock() < then {
+            core::hint::spin_loop();
+        }
+    }
+
     fn connect(&mut self) -> Result<(), Refused> {
         self.session = None;
         self.session = Some(Session::open(self.grant).map_err(refused)?);
@@ -68,7 +96,7 @@ struct State {
 
 /// One thread: there are no threads in a C program yet.
 static mut STATE: State = State {
-    files: Files::new(Link { grant: 0, session: None }),
+    files: Files::new(Link { grant: 0, session: None, stick: 0 }),
     line: [0; 256],
     line_from: 0,
     line_to: 0,
@@ -116,6 +144,17 @@ pub fn adopt(start: &Start<'static>) -> Result<(), user::Error> {
         if write || handle.kind == start::kind::PATH {
             state().files.wire().grant = handle.slot;
             state().files.add_root(handle.name.as_bytes(), write);
+        }
+        if handle.kind == start::kind::NOTES {
+            user::map(handle.slot, NOTES.part(0, notes::BYTES))?;
+            // SAFETY: a page is mapped there, to be written, for as long as
+            // the program runs, and nothing else here refers to it.
+            let page = unsafe { core::slice::from_raw_parts_mut(NOTES.here() as *mut u8, notes::BYTES) };
+            state().files.set_notes(page);
+        }
+        if handle.kind == start::kind::STICK_PATH {
+            state().files.wire().stick = handle.slot;
+            state().files.add_stick_root(handle.name.as_bytes());
         }
     }
     Ok(())

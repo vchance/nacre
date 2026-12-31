@@ -38,6 +38,12 @@ pub fn give_back(revoke: impl FnOnce(), delete: impl FnOnce()) {
     delete();
 }
 
+/// Takes a grant back, with no session and no buffer: the reader that knows
+/// it gives it up, with the program's buffer.
+pub fn ungrant(link: &mut impl Link, number: u64) -> Result<(), Error> {
+    answered(link, op::UNGRANT, [number, 0, 0, 0], false).map(drop)
+}
+
 /// Why something was not done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -81,6 +87,8 @@ pub struct Client<L> {
     size: Option<u32>,
     /// The call that brought no answer.
     finished: Option<Failed>,
+    /// Which folder of a grant the paths are below.
+    root: u64,
 }
 
 fn answered<L: Link>(link: &mut L, label: u32, words: [u64; 4], give: bool) -> Result<[u64; 4], Error> {
@@ -120,7 +128,48 @@ impl<L: Link> Client<L> {
         let held = &mut held[..length as usize];
         link.take(held);
         let facts = Facts::decode(held).ok_or((Error::Answer, port))?;
-        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, facts, port, size: None, finished: None })
+        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, facts, port, size: None, finished: None, root: 0 })
+    }
+
+    /// A program's session, on the capability the shell made for it: it
+    /// brings the buffer. Nothing is said of the volume.
+    pub fn attach(mut link: L) -> Result<Self, Error> {
+        let [number, ..] = answered(&mut link, op::ATTACH, [VERSION, 0, 0, 0], true)?;
+        if number == 0 {
+            return Err(Error::Answer);
+        }
+        Ok(Client { link, number, clean: true, facts: Facts::default(), port: 0, size: None, finished: None, root: 0 })
+    }
+
+    /// Which folder of a program's grant the paths of the next requests are
+    /// below. The shell's session has one, the volume's root.
+    pub fn below(&mut self, root: u64) {
+        self.root = root;
+    }
+
+    /// Hands the folders at `paths` to a program, under `number`, which is
+    /// the badge to put on its capability: above every number used before,
+    /// as the time is. What is not answered may still have been made: take
+    /// `number` back.
+    pub fn grant(&mut self, paths: &[&[u8]], number: u64) -> Result<(), Error> {
+        self.going()?;
+        let mut bytes = Vec::new();
+        for path in paths {
+            if path.len() > MAX_PATH {
+                return Err(Error::Path);
+            }
+            bytes.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(path);
+        }
+        if bytes.len() > BUFFER {
+            return Err(Error::Path);
+        }
+        self.link.put(&bytes);
+        let [made, ..] = self.ask(op::GRANT, [bytes.len() as u64, paths.len() as u64, number])?;
+        if made != number {
+            return Err(Error::Answer);
+        }
+        Ok(())
     }
 
     /// What tells this volume from others, as it was found when it was opened.
@@ -179,7 +228,7 @@ impl<L: Link> Client<L> {
     /// pieces ends, and gathers no more than a folder holds.
     pub fn list(&mut self, path: &[u8], from: u32) -> Result<(Vec<Entry>, Option<u32>), Error> {
         let length = self.put_path(path)?;
-        let [count, bytes, next, _] = self.ask(op::LIST, [length, u64::from(from), 0])?;
+        let [count, bytes, next, _] = self.ask(op::LIST, [length, u64::from(from), self.root])?;
         if bytes > BUFFER as u64 {
             return Err(Error::Answer);
         }
@@ -201,7 +250,7 @@ impl<L: Link> Client<L> {
     pub fn file(&mut self, path: &[u8]) -> Result<u32, Error> {
         self.size = None;
         let length = self.put_path(path)?;
-        let [size, ..] = self.ask(op::FILE, [length, 0, 0])?;
+        let [size, ..] = self.ask(op::FILE, [length, self.root, 0])?;
         let size = u32::try_from(size).ok().filter(|&size| size <= MAX_FILE).ok_or(Error::Answer)?;
         self.size = Some(size);
         Ok(size)

@@ -1003,7 +1003,7 @@ impl<'s> Bus<'s> {
         state.failures.rotate_left(1);
         state.failures[FAILURES - 1] = now.max(1);
         let oldest = state.failures[0];
-        if oldest != 0 && now - oldest < FAILURE_NS {
+        if oldest != 0 && now.saturating_sub(oldest) < FAILURE_NS {
             self.off_by_itself(hw, place, sink);
         }
     }

@@ -1579,3 +1579,35 @@ fn message_takes_only_the_two_kinds_and_checks_before_it_asks_the_machine() {
     );
     assert_eq!(fake_dma::take_events(), []);
 }
+
+/// A window that cannot be finished is taken back as an unmap is: with a
+/// device attached, the unit is told, so that nothing it read of the entries
+/// written before the failure outlives the frames (the module's one rule).
+#[test]
+fn a_window_that_fails_half_way_is_invalidated_when_a_device_is_attached() {
+    use crate::dma::{MapError, Space, Window};
+    use crate::fake::Fake;
+    let mut w = world();
+    let budget = w.budget;
+    for attached in [true, false] {
+        fake_dma::take_events();
+        let mut space = Space::<Fake>::new(1, budget).expect("a space");
+        if attached {
+            space.attach(EDU);
+        }
+        // Room for the first page's two tables, and not for a second leaf.
+        space.set_limit(space.table_count() + 2);
+        let window = Window { address: 0x20_0000 - P, object: budget, via: 0, pages: 2, write: true };
+        assert_eq!(space.map(window, |page| 0x10_0000 + page * PAGE), Err(MapError::NoMemory));
+        assert_eq!(space.window_count(), 0);
+        let events = fake_dma::take_events();
+        let told: Vec<_> = events.iter().filter(|e| matches!(e, Event::Unmapped(..))).collect();
+        if attached {
+            assert!(matches!(told[..], [Event::Unmapped(1, at, 1, _)] if *at == 0x20_0000 - P), "{events:?}");
+            space.detach();
+        } else {
+            assert!(told.is_empty(), "{events:?}");
+        }
+        drop(space);
+    }
+}
