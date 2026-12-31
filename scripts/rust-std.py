@@ -76,6 +76,10 @@ EDITS = [
              ("FAMILY", ""), ("OS", "nacre"), ("DLL_PREFIX", "lib"), ("DLL_SUFFIX", ".so"), ("DLL_EXTENSION", "so"),
              ("EXE_SUFFIX", ""), ("EXE_EXTENSION", "")))
      + '}\n\n#[cfg(target_os = "zkvm")]\npub mod os {'),
+    # One thread, though the target has atomics: `std`'s single-threaded
+    # pieces refuse that unless excused, as VEXos is. Threads are S1.
+    *((f"src/sys/{name}/no_threads.rs", 'not(target_os = "vexos"),', f'not(any(target_os = "vexos", {NACRE})),')
+      for name in ("sync/condvar", "sync/mutex", "sync/once", "sync/rwlock", "thread_local")),
 ]
 _PAL = "    _ => {\n        mod unsupported;\n        pub use self::unsupported::*;"
 EDITS[1] = ("src/sys/pal/mod.rs", _PAL,
