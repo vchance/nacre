@@ -335,6 +335,9 @@ pub enum Unread {
     NoBar,
     /// The BAR lies past what the processor can address.
     TooHigh,
+    /// The BAR lies on RAM, on registers the kernel uses, or on another
+    /// function's BAR (`pci::judge`).
+    OnMemory,
     AllOnes,
     AllZeros,
     /// No list of capabilities, though every xHCI has one.
@@ -365,6 +368,7 @@ impl fmt::Display for Usb {
                 Unread::NotDecoding => "not decoding memory",
                 Unread::NoBar => "no usable BAR",
                 Unread::TooHigh => "its BAR is past the processor's addresses",
+                Unread::OnMemory => "its BAR lies on memory or on another's registers",
                 Unread::AllOnes => "its registers read all ones",
                 Unread::AllZeros => "its registers read all zeros",
                 Unread::EmptyList => "its capability list is empty",

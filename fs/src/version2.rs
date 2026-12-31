@@ -430,7 +430,7 @@ impl<D: BlockDevice> Fs<D> {
         going.sort();
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
         let keys = dead.iter().map(|d| &d.0[..]).chain(plan.held_keys.iter().map(|k| &k[..])).chain([&commit[..]]);
-        self.room_to_drop(keys, &going)?;
+        self.room_to_drop(keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect(), &going)?;
         self.mutate(|fs| {
             let birth = fs.next();
             let mut freed = 0;

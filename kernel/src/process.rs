@@ -30,7 +30,7 @@
 //! for them.
 #![forbid(unsafe_code)]
 
-use core::fmt::{self, Write};
+use core::fmt;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -908,8 +908,7 @@ impl Host for Hw {
     }
 
     fn log(message: fmt::Arguments) {
-        // A failed console write has nowhere to be reported.
-        let _ = writeln!(arch::Console, "[kernel] {message}");
+        arch::log(message);
     }
 
     fn deactivate_paging() {

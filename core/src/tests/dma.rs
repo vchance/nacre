@@ -1550,3 +1550,32 @@ fn a_group_that_changed_before_the_claim_is_given_to_nobody() {
     assert_eq!(w.state_of(SIBLING), reason::GROUP_CHANGED << quality::REASON_SHIFT);
     assert!(!fake_dma::take_events().iter().any(|e| matches!(e, Event::Claimed(_))));
 }
+
+#[test]
+fn message_takes_only_the_two_kinds_and_checks_before_it_asks_the_machine() {
+    let mut w = world();
+    let (function, _) = w.claim(EDU);
+    let slot = w.free_slot();
+    fake_dma::take_events();
+    // Anything but 0 and 1 is refused first: before the function is looked
+    // up (a bad slot gives the same answer) and before the machine is asked.
+    for how in [2, 3, u64::MAX] {
+        w.refused(call::MESSAGE, [function, slot, how, 0], status::INVALID);
+        w.refused(call::MESSAGE, [7, slot, how, 0], status::INVALID);
+    }
+    assert_eq!(fake_dma::take_events(), []);
+    // Both kinds reach the machine with the choice, and a machine that
+    // cannot answers NOT_PERMITTED; the destination slot stays free.
+    w.refused(call::MESSAGE, [function, slot, 0, 0], status::NOT_PERMITTED);
+    w.refused(call::MESSAGE, [function, slot, 1, 0], status::NOT_PERMITTED);
+    assert_eq!(fake_dma::take_events(), [Event::Message(EDU, false), Event::Message(EDU, true)]);
+    let d = w.rig.domain(w.p);
+    assert!(w.rig.scheduler.capability_of(d, slot).is_none());
+    // A destination that is taken is refused before the machine is asked
+    // (nothing is programmed for a call that cannot be completed).
+    assert_eq!(
+        w.rig.call_exact(w.p, call::MESSAGE, [function, function, 1, 0]),
+        failed(status::OCCUPIED)
+    );
+    assert_eq!(fake_dma::take_events(), []);
+}

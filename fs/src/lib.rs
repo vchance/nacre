@@ -30,6 +30,7 @@ mod history;
 pub mod model;
 mod ops;
 mod paged;
+mod runs;
 mod store;
 mod tree;
 
@@ -103,6 +104,9 @@ pub enum Error {
     Pinned,
     /// The commit alone holds a version of a file marked never-purge.
     NeverPurge,
+    /// Giving the commit up would free more separate runs of blocks than
+    /// the opener allows ([`Fs::set_give_up_runs`]): it is kept.
+    TooManyPieces,
     /// The file keeps no history: only its current content can be read.
     NoHistory,
     /// There are changes not yet in a checkpoint.

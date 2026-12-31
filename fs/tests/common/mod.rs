@@ -113,6 +113,13 @@ pub fn sound<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
     Ok(())
 }
 
+/// A pull request runs the long tests in a short form (`NACRE_SHORT`, set by
+/// ci.yml): fewer of their cases, chosen to still find the faults each was
+/// written for. Everywhere else, the daily run too, they run whole.
+pub fn short() -> bool {
+    std::env::var_os("NACRE_SHORT").is_some_and(|v| !v.is_empty())
+}
+
 /// A new pool on a device of `blocks` blocks in memory.
 pub fn fresh(blocks: u64) -> Fs<MemDevice> {
     Fs::format(MemDevice::new(blocks), options()).unwrap()

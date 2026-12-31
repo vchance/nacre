@@ -28,6 +28,8 @@ pub enum Event {
     Mapped(u16, u64, usize),
     /// Domain, device address, pages, and the frames free at the time.
     Unmapped(u16, u64, usize, usize),
+    /// A message was asked for the function: true for MSI only (`MESSAGE`'s third word).
+    Message(u32, bool),
     /// What is in its path was set up for it (`pci_prepare`).
     Prepared(u32),
     Claimed(u32),
@@ -386,6 +388,12 @@ impl DmaHost for Fake {
                     })
                 })
         })
+    }
+
+    /// No machine here remaps interrupts: every ask is refused, and recorded.
+    fn pci_message(address: u32, msi: bool) -> Option<u32> {
+        with(|iommu| iommu.events.push(Event::Message(address, msi)));
+        None
     }
 
     fn pci_quiesce(address: u32) {
