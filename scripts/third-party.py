@@ -238,10 +238,17 @@ def needed(from_tree):
                 tmp = Path(tempfile.mkdtemp(prefix=label + "-"))
                 shutil.copytree(folder, tmp / label, ignore=shutil.ignore_patterns(".cargo", "target", "vectors", "kat"))
                 cwd = tmp / label
+                # What a workspace names by path (`../rt`, `../user`) is the repository's own, linked in.
+                for other in ROOT.iterdir():
+                    if other.is_dir() and not other.name.startswith(".") and other.name not in (label, "target", "third_party"):
+                        (tmp / other.name).symlink_to(other)
             for target in targets:
                 cmd = ["cargo", "tree", "--workspace", "--locked", "--target", target, "-e", "normal,build",
                        "--prefix", "none", "--format", "{p}"]
-                out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, env=clean_env()).stdout
+                done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=clean_env())
+                if done.returncode != 0:
+                    sys.exit(f"cargo tree in {label}/ for {target} failed:\n{done.stderr[-1500:]}")
+                out = done.stdout
                 for line in out.splitlines():
                     m = re.match(r"(\S+) v(\S+)", line)
                     if m and "(/" not in line:  # a package of the workspace has its path in the line
