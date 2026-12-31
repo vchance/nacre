@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
+use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -540,8 +540,12 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
         while let Some(then) = then.as_ref() {
             // The comparing has `reads` of its own, so that what it answers is
             // looked at before the request ends for it.
-            let (names, reached) = fs.names_changed(older, newer, folder, &after, GONE_NAMES, reads)?;
-            let more = names.len() == GONE_NAMES || reached.is_some();
+            let (names, listed) = fs.names_changed(older, newer, folder, &after, GONE_NAMES, reads)?;
+            let more = listed != Listed::All;
+            let reached = match listed {
+                Listed::Reached(name) => Some(name),
+                Listed::All | Listed::Full => None,
+            };
             let ends = reached.is_some();
             for (name, was) in names {
                 let mut had = None;
@@ -1567,7 +1571,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 out[..16].copy_from_slice(&fs.info().pool);
                 out[16..].copy_from_slice(name);
                 // A pool holds one volume today, and it is number 0.
-                Ok(([end as u64, 0, 0, generation], end))
+                Ok(([end as u64, 0, fs.given_up_for_room(), generation], end))
             }
             op::LOOKUP => {
                 if input > PATH_MAX {

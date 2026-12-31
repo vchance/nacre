@@ -39,7 +39,7 @@ pub use conflict::{LOG_BYTES, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince};
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
 pub use fs::{CHANGED_LIMIT, DIRTY_LIMIT, Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};
-pub use history::{Change, CommitInfo, RetentionPass, Usage, Version, WallClock, retention_drops};
+pub use history::{Change, CommitInfo, Listed, RetentionPass, Usage, Version, WallClock, retention_drops};
 pub use ops::{DirEntry, FileFlags, Handle, READ_MAX, Rights, Stat};
 pub use store::{CACHE_BYTES, STREAM_BYTES_MOST, Written};
 
