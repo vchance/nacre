@@ -13421,7 +13421,7 @@ def full_save_machines():
     notes = {
         "x86-full-save": ("fullsave", "files saved to a marked stick, listed, shown and copied back; a name taken, too large, "
                           "a program that holds a folder; Ctrl-C; keys typed meanwhile; nothing else on the stick changes"),
-        "x86-full-save-refused": ("fullsave", "no mark, only an EFI system partition, write protected, not put away cleanly, "
+        "x86-full-save-refused": ("fullsave", "no mark, only an EFI system partition, one beside the data, write protected, not put away cleanly, "
                                   "full: refused, and no byte changes"),
         "x86-full-save-pull": ("fullsave", "the stick pulled before and while it is written; another of the same identity "
                                "put in its place as the reader makes way, which is never written"),
@@ -13433,10 +13433,10 @@ def full_save_machines():
 
 
 def save_stick(label, serial, taken=None, **more):
-    """A disk of an EFI system partition that is marked, and a data partition with `usb_files`; and what Nacre calls
-    that one. `taken`: files in place of the usual ones."""
+    """A disk of one data partition with `usb_files`, and what Nacre calls that. `taken`: files in place of the usual
+    ones."""
     volume = usb_volume(usb_files() if taken is None else taken, label=label.encode(), serial=serial, **more)
-    return usb_disk(volume), volume_name(label.upper(), volume)
+    return stick_disk(volume), volume_name(label.upper(), volume)
 
 
 def save_held(before, after, saved, label, broken=None):
@@ -13555,6 +13555,9 @@ def run_full_save(machine, name, log, timeout):
         sticks["plain"] = (*save_stick("Plain", 0x600D0002, taken=unmarked_files), "")
         esp = usb_volume(usb_files(), label=b"Boot", serial=0x600D0003)
         sticks["efi"] = (stick_disk(esp, kind=0xEF), volume_name("BOOT", esp), "")
+        # The same beside a data partition, both marked: two FAT32 volumes, and neither is served.
+        beside = usb_volume(usb_files(), label=b"Beside", serial=0x600D000A)
+        sticks["two"] = (usb_disk(beside), volume_name("BESIDE", beside), "")
         sticks["locked"] = (*save_stick("Locked", 0x600D0004), ",read-only=on")
         sticks["dirty"] = (*save_stick("Dirty", 0x600D0005, dirty=True), "")
         sticks["full"] = (*save_stick("Full", 0x600D0006, leave=100), "")
@@ -13691,18 +13694,18 @@ def save_works(s, wanted):
 
 
 def save_refused(s, wanted):
-    for one, why in (("plain", "make an empty file of that name in its top folder"), ("efi", None),
+    for one, why in (("plain", "make an empty file of that name in its top folder"), ("efi", None), ("two", None),
                      ("locked", "the stick takes no writes"), ("dirty", "needs a check on another computer"),
                      ("full", "the stick is full")):
         called = s.sticks[one][1]
-        s.plug(one, called if one != "efi" else None)
+        s.plug(one, called if why else None)
         if one == "plain":
             s.refused(f"copy odd {called}:NEW.BIN", "it has no NACRE.RPT", why)
-        elif one == "efi":
+        elif not why:
             s.refused(f"copy odd {called}:NEW.BIN", f"there is no volume {called}")
         else:
             s.refused(f"copy {'four' if one == 'full' else 'odd'} {called}:NEW.BIN", why, wait=180)
-        if one != "efi":
+        if why:
             s.listed(called)
         s.keyboard(one)
         s.unplug()
