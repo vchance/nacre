@@ -17,7 +17,7 @@ use nacre_fs::{Durability, FormatOptions, Fs, Retention, Stamp, WallClock};
 /// Free runs of one block and of two made at the start, mixed all through the
 /// map. Half of the second are filled again through the service, which leaves
 /// [`MOST_PIECES`] for everybody, and the map's slices partly empty.
-const ONES: u64 = MOST_PIECES[1] * 3 / 4;
+const ONES: u64 = MOST_PIECES[1] * 5 / 8;
 const TWOS: u64 = MOST_PIECES[1] / 2;
 /// Data one transaction is given at most, under `proto::TXN_BYTES`.
 const PER_TXN: u64 = (2 << 20) - (128 << 10);
@@ -170,7 +170,9 @@ fn main() {
     assert!(rig.service.fs().unwrap().free_pieces() >= MOST_PIECES[1] * 98 / 100);
     for _ in 0..200 {
         rig.now += 61_000_000_000;
-        let clock = Clock { monotonic: rig.now, wall: WallClock::Confirmed(NOW), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(NOW) } };
+        // Not earlier than any commit's stamp, or nothing is dropped by age.
+        let wall = NOW + (rig.now / 1_000_000_000) as i64;
+        let clock = Clock { monotonic: rig.now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(wall) } };
         rig.service.tick(&clock);
         if gone(&mut rig) {
             break;
