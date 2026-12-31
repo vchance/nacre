@@ -1,0 +1,8 @@
+# The test components of W0 (docs/plan-wasi-w0.md section 5), built for wasm32-wasip3 on GitHub only.
+[workspace]
+members = ["calc", "wait"]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = true

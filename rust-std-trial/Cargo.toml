@@ -1,0 +1,21 @@
+# Trial only (not merged): Wasmtime's compiler for the `nacre` target, and the
+# same source on Linux for its memory. What W0's `w0-compile` is.
+[package]
+name = "w0-compile"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "component-model", "component-model-async", "pulley", "anyhow"] }
+
+[features]
+runtime = ["wasmtime/runtime"]
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = 2
+strip = true
+
+[workspace]

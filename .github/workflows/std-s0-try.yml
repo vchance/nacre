@@ -1,0 +1,55 @@
+# Temporary, on the try branch only: not merged.
+name: std S0 try
+on:
+  push:
+    branches: [std-s0-try]
+permissions:
+  contents: read
+jobs:
+  std:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Digest and target specification
+        run: |
+          echo "digest $(python3 scripts/rust-std.py digest | tail -1)"
+          python3 scripts/rust-std.py digest | tail -1 > rust-std/library.sha256
+          (cd rust-std && RUSTC_BOOTSTRAP=1 rustc -Zunstable-options --print target-spec-json --target x86_64-unknown-none)
+          ls "$(cd rust-std && rustc --print sysroot)/lib/rustlib/src/rust/library/vendor" | head -50
+      - name: Build hello
+        run: |
+          python3 scripts/rust-std.py build || true
+          f=rust-std/hello
+          ls -l target/rust-std/build/hello/x86_64-unknown-nacre/release/hello
+          readelf -hl target/rust-std/build/hello/x86_64-unknown-nacre/release/hello
+          readelf -d target/rust-std/build/hello/x86_64-unknown-nacre/release/hello | head -20
+      - name: Outside crates
+        run: python3 scripts/rust-std.py verify || true
+  trial-nacre:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the compiler for nacre
+        run: |
+          python3 scripts/rust-std.py digest | tail -1 > rust-std/library.sha256
+          (cd rust-std-trial && cargo +stable generate-lockfile -q) || (rustup toolchain install stable --profile minimal && cd rust-std-trial && cargo +stable generate-lockfile)
+          for features in "" runtime; do
+            echo "=== features: [$features]"
+            if python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going; then
+              b=target/rust-std/build/rust-std-trial/x86_64-unknown-nacre/release/w0-compile
+              ls -l $b; size $b
+              CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features"
+              echo "--- std functions in it"
+              nm -C --defined-only $b | grep -E ' [tTwW] .*(std::(sys|fs|net|thread|process|time|sync|env|path|io)::)' | cut -d' ' -f3- | sort | tee "std-$features.txt" | wc -l
+              grep -E 'std::(sys::)?(fs|net|thread|process|time|sync|env|random|pipe)' "std-$features.txt" | head -200
+            fi
+          done
+  trial-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Peak memory on Linux
+        run: rust-std-trial/measure.sh

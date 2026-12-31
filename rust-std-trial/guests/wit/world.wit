@@ -1,0 +1,15 @@
+package w0:test@0.1.0;
+
+world calc {
+  export add: func(a: u32, b: u32) -> u32;
+  export fib: func(n: u32) -> u64;
+  export sieve: func(n: u32) -> u32;
+  export checksum: func(len: u32) -> u32;
+  export leave: func();
+  export deep: func(n: u32) -> u32;
+}
+
+world wait {
+  import pause: async func(ms: u32);
+  export run: async func() -> u32;
+}
