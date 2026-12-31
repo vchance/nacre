@@ -188,10 +188,6 @@ fn errno(fail: Fail) -> Errno {
     }
 }
 
-fn words(r: Result<[u64; 4], Fail>) -> Result<[u64; 4], Errno> {
-    r.map_err(errno)
-}
-
 /// The volume of the engine: one session, opened again when the service has closed it (it does so for one that has been idle). A
 /// handle of an earlier session is given up by it: the number the engine holds is the service's with the session's count above it,
 /// and one of another count is `io`, as the C library has it. The folders' own handles (1, 2, ...) are the grant's, and are the same
