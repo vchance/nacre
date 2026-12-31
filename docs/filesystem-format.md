@@ -358,9 +358,8 @@ current content exists.
   has.
 - **The file as it is now says whether it is kept**, not the version: the
   versions from before the mark are held too, and clearing the mark releases
-  all of them. A file that is gone is kept if the last kept commit that has it
-  says so. That can only be a file removed before removing was refused, or one
-  whose mark was cleared and which was removed in the same transaction.
+  all of them. A file that is gone holds nothing: a kept one is not removed,
+  so its mark was cleared first.
 - **Removing** the last name of a kept file is refused (`NEVER_PURGE`), inside
   a transaction too; `RENAME` replaces nothing, so nothing takes its name. It
   can be written, truncated, renamed and given another name. `NO_HISTORY` is

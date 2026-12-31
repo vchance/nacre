@@ -383,10 +383,10 @@ impl<D: BlockDevice> Fs<D> {
         self.create(txn, dir, name, Kind::File, chunk_shift, flags)
     }
 
-    /// Sets or clears a file's [`FileFlags::NEVER_PURGE`] mark. Setting
-    /// needs `WRITE`; clearing gives up the protection of every version and
-    /// needs `ADMIN`. It is a change to the file: the versions from here on
-    /// carry the new mark, the ones before keep the one they had.
+    /// Sets or clears a file's [`FileFlags::NEVER_PURGE`] mark: the file is
+    /// then kept, or no longer. Setting needs `WRITE`, clearing `WRITE` and
+    /// `HISTORY`. A kept file is not removed, and no version of it is given
+    /// up, from before the mark or after (`docs/filesystem-format.md` 6.1).
     pub fn set_never_purge(&mut self, txn: &mut Txn, file: &Handle, on: bool) -> Result<(), Error> {
         let out = self.set_never_purge_in(txn, file, on);
         self.overtaken(Some(txn), out)

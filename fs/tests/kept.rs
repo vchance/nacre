@@ -2,8 +2,8 @@
 //! up, from before the mark or after, until the mark is taken away.
 
 mod common;
-use common::{fresh, sound, with};
-use nacre_fs::device::MemDevice;
+use common::{fresh, sound, stamp, with};
+use nacre_fs::device::{Fate, FaultDevice, MemDevice, crash_image};
 use nacre_fs::*;
 
 type Pool = Fs<MemDevice>;
@@ -106,6 +106,107 @@ fn what_was_kept_is_given_up_after_the_mark_goes_and_then_the_file() {
     remove(&mut fs, "deed").unwrap();
     fs.drop_commit(marked).unwrap();
     saved_and_sound(&mut fs);
+}
+
+/// Every commit but the newest can be given up.
+fn nothing_is_held(fs: &mut Pool) {
+    let newest = head(fs);
+    for commit in fs.commits().unwrap() {
+        if commit.sequence != newest {
+            fs.drop_commit(commit.sequence).unwrap();
+        }
+    }
+    saved_and_sound(fs);
+}
+
+/// The commit that says the mark was taken away may itself be given up: a
+/// file that is gone holds nothing by the marks of its older versions.
+#[test]
+fn a_removed_file_holds_nothing() {
+    let mut fs = fresh(2048);
+    let file = put(&mut fs, "deed", 1, 9000).unwrap();
+    mark(&mut fs, &file, true).unwrap();
+    put(&mut fs, "deed", 2, 9000).unwrap();
+    mark(&mut fs, &file, false).unwrap();
+    let off = head(&mut fs);
+    remove(&mut fs, "deed").unwrap();
+    fs.drop_commit(off).unwrap();
+    nothing_is_held(&mut fs);
+}
+
+/// The same with the mark taken away and the file removed between two
+/// checkpoints, so that no kept commit has it without the mark.
+#[test]
+fn a_file_unmarked_and_removed_at_once_holds_nothing() {
+    let mut fs = fresh(2048);
+    let root = fs.root();
+    let file = put(&mut fs, "deed", 1, 9000).unwrap();
+    mark(&mut fs, &file, true).unwrap();
+    put(&mut fs, "deed", 2, 9000).unwrap();
+    with(&mut fs, Durability::Atomic, |fs, t| {
+        fs.set_never_purge(t, &file, false)?;
+        fs.remove(t, &root, "deed")
+    })
+    .unwrap();
+    put(&mut fs, "other", 3, 100).unwrap();
+    nothing_is_held(&mut fs);
+}
+
+/// Retention keeps the newest commit of an interval: the marked version of
+/// an earlier one stays, and the commit between the mark's going and the
+/// removal does not.
+#[test]
+fn retention_leaves_nothing_held_of_a_removed_file() {
+    let mut fs = fresh(2048);
+    fs.set_time(stamp(100));
+    let file = put(&mut fs, "deed", 1, 9000).unwrap();
+    mark(&mut fs, &file, true).unwrap();
+    fs.set_time(stamp(150));
+    put(&mut fs, "deed", 2, 9000).unwrap();
+    fs.set_time(stamp(210));
+    mark(&mut fs, &file, false).unwrap();
+    let off = head(&mut fs);
+    fs.set_time(stamp(220));
+    remove(&mut fs, "deed").unwrap();
+    fs.set_time(stamp(400));
+    put(&mut fs, "other", 3, 100).unwrap();
+    let none = Tier { age: 0, interval: 0 };
+    fs.set_retention(Retention([Tier { age: 1_000_000, interval: 100 }, none, none, none])).unwrap();
+    let pass = fs.apply_retention(WallClock::Confirmed(500), 100).unwrap();
+    assert!(pass.dropped.contains(&off), "{:?}", pass.dropped);
+    nothing_is_held(&mut fs);
+}
+
+/// The mark is taken away and a version given up, and the power goes at any
+/// write of it: the mark is there and so is the version, or the mark is gone.
+#[test]
+fn a_power_cut_keeps_the_version_while_the_mark_is_there() {
+    for durability in [Durability::Atomic, Durability::Durable] {
+        let mut fs = fresh(512);
+        let file = put(&mut fs, "deed", 1, 9000).unwrap();
+        mark(&mut fs, &file, true).unwrap();
+        let first = head(&mut fs);
+        put(&mut fs, "deed", 2, 9000).unwrap();
+        fs.checkpoint().unwrap();
+        let base = fs.into_device().image().to_vec();
+
+        let mut fs = Fs::open(FaultDevice::from_image(base.clone()), OpenOptions::default()).unwrap();
+        with(&mut fs, durability, |fs, t| fs.set_never_purge(t, &file, false)).unwrap();
+        fs.drop_commit(first).unwrap();
+        fs.checkpoint().unwrap();
+        let log = fs.device().log().to_vec();
+        for cut in 0..=log.len() {
+            for how in [Fate::Lost, Fate::Kept, Fate::Prefix(1)] {
+                let image = crash_image(&base, &log, cut, &mut |_| how);
+                let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap();
+                if fs.stat(None, &file).unwrap().flags.has(FileFlags::NEVER_PURGE) {
+                    let then = fs.open_at(&file, first).unwrap_or_else(|e| panic!("cut {cut}, {how:?}: {e:?}"));
+                    assert_eq!(fs.read(None, &then, 0, 9000).unwrap(), vec![1; 9000], "cut {cut}, {how:?}");
+                }
+                sound(&mut fs).unwrap_or_else(|e| panic!("cut {cut}, {how:?}: {e}"));
+            }
+        }
+    }
 }
 
 /// A kept file rewritten until the drive is full: every write says so, the

@@ -438,42 +438,21 @@ impl<D: BlockDevice> Fs<D> {
         })?;
         for (object, bytes) in changed {
             let record = crate::format::ObjectRecord::decode(&bytes)?;
-            if record.kind == Kind::File && record.changed > before && self.kept_since(sequence, object, record.never_purge())? {
+            if record.kind == Kind::File && record.changed > before && self.kept_now(object)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Whether the file `object`, which the kept commit `sequence` holds with
-    /// the mark `marked`, is kept: as it is now, or, if it is gone, as the
-    /// last kept commit that has it says. A kept file cannot be removed, so
-    /// that second case is one that was removed while marked before removing
-    /// was refused, or one whose mark was taken away first.
-    fn kept_since(&mut self, sequence: u64, object: u64, marked: bool) -> Result<bool, Error> {
+    /// Whether the file `object` is kept, as it is now. A file that is gone
+    /// is not: a kept one is not removed, so its mark was taken away first.
+    fn kept_now(&mut self, object: u64) -> Result<bool, Error> {
         let key = object_key(object, item::RECORD, &[]);
-        if let Some(bytes) = self.item(&mut Src::Head, &key)? {
-            return Ok(crate::format::ObjectRecord::decode(&bytes)?.never_purge());
+        match self.item(&mut Src::Head, &key)? {
+            Some(bytes) => Ok(crate::format::ObjectRecord::decode(&bytes)?.never_purge()),
+            None => Ok(false),
         }
-        if !marked {
-            return Ok(false);
-        }
-        // An object number is not used again, so the commits that have it are
-        // the first of the later ones.
-        let later: Vec<u64> = self.commits.range(sequence + 1..).copied().collect();
-        let (mut low, mut high, mut last) = (0, later.len(), marked);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let root = self.commit_record(later[middle])?.tree;
-            match self.item(&mut Src::At(root), &key)? {
-                Some(bytes) => {
-                    last = crate::format::ObjectRecord::decode(&bytes)?.never_purge();
-                    low = middle + 1;
-                }
-                None => high = middle,
-            }
-        }
-        Ok(last)
     }
 
     /// The blocks that dropping the commit `sequence` would free.
