@@ -917,7 +917,7 @@ def check_memory(text, ram):
 def check_files_budget(text, ram):
     """The file service has the step of memory for this machine's (`FILES_PAGES`
     in the root task): 32 MiB up to 384 MiB of RAM, 48 at 512, 64 above."""
-    said = re.findall(r"root: the file service has (\d+) MiB", text)
+    said = re.findall(r"root: the file service (?:\(instance \d+\) )?has (\d+) MiB", text)
     wanted = "32" if ram <= 384 else "48" if ram <= 512 else "64"
     if "root: starting the file service" in text and not said:
         return ["root did not say what the file service has"]
@@ -10513,7 +10513,21 @@ def full_faults_machine(usbnet=False):
                                    "rounds of ends of the file service, the storage driver, `net`, `vnet` and the USB "
                                    "programs while files come in; every file is read back on the host")
     # Three rounds of copies at the stick's pace: longer than the job gives.
-    return dict(machine, runner=run_full_faults, usbnet=False, timeout=900)
+    # With 1 GiB, so that the service's budget is the largest step's: the
+    # start and the restarts of a real machine. `x86-full-faults-usbnet` runs
+    # the same rounds on the small one.
+    command = list(machine["command"])
+    command[command.index("-m") + 1] = "1G"
+    return dict(machine, command=command, ram=mib("1G"), runner=run_full_faults, usbnet=False, timeout=900)
+
+
+def check_files_starts(text, ram):
+    """Every start of the supervised file service, the first and each after an
+    end of it, had the budget for this machine's memory."""
+    starts = len(re.findall(r"root: the file service \(instance \d+\) has \d+ MiB", text))
+    if starts < 2:
+        return [f"root said what the file service has for {starts} starts, wanted the first and a restart"]
+    return check_files_budget(text, ram)
 
 
 def run_full_faults(machine, name, log, timeout):
@@ -10621,6 +10635,7 @@ def run_full_faults(machine, name, log, timeout):
             if len(seen) != FAULT_ROUNDS or len(found) < FAULT_ROUNDS - (who == "netroot") or len(set(found)) != 1:
                 problems.append(f"{who}'s free slots after the rounds: {seen}")
         problems += check_places(text, FULL_USB_PLACES)
+    problems += check_files_starts(text, machine["ram"])
     problems += check_memory(text, machine["ram"]) + host_parts(disk) + host_check(disk)
     for file, body in wanted.items():
         problems += [f"on the host, {file}: {p[:200]}" for p in host_reads(disk, file, body)]

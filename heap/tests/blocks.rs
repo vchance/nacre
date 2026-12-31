@@ -3,7 +3,7 @@
 use std::alloc::Layout;
 use std::collections::BTreeMap;
 
-use nacre_heap::{Blocks, PAGE, RUN};
+use nacre_heap::{Blocks, PAGE, RUN, largest_object};
 
 /// A heap in a block of host memory that stands for the program's addresses.
 struct Heap {
@@ -226,4 +226,64 @@ fn free_neighbours_become_one_and_no_page_is_lost() {
         assert_eq!(heap.allocate(3 * PAGE, 8, 5), Some(blocks[0]), "{order:?}");
         assert_eq!(heap.blocks.used_to(), end);
     }
+}
+
+/// A heap grown as `rt/src/heap.rs` grows one, filled a page at a time until
+/// its budget of `limit` pages gives no more: the objects it took after the
+/// `reserve` pages of the start, and the pages left unmapped.
+fn filled_to_the_end(limit: usize, reserve: usize) -> (usize, usize) {
+    let (mut left, mut growth, mut objects) = (limit, 16, 0);
+    let cost = |pages: usize| pages + pages.div_ceil(512);
+    let mut grow = |needed: usize, objects: &mut usize| {
+        let taken = largest_object(growth, needed, usize::MAX, |pages| cost(pages) <= left);
+        if let Some(pages) = taken {
+            left -= cost(pages);
+            growth *= 2;
+            *objects += 1;
+        }
+        taken
+    };
+    let mut mapped = grow(reserve, &mut objects).expect("the start");
+    objects = 0;
+    let mut used = 0;
+    loop {
+        if used == mapped {
+            match grow(1, &mut objects) {
+                Some(pages) => mapped += pages,
+                None => return (objects, left),
+            }
+        }
+        used += 1;
+    }
+}
+
+/// The file service's three budgets, less what is not heap: to the last page or
+/// two, in few objects. Mapping only what a request needs, once the doubled
+/// size did not fit, took one object and one capability slot a page.
+#[test]
+fn the_end_of_a_budget_takes_few_objects() {
+    for budget in [8192, 12288, 16384] {
+        let (objects, left) = filled_to_the_end(budget - 640, 3072);
+        assert!(objects <= 24 && left <= 2, "{budget} pages: {objects} objects, {left} pages left");
+    }
+}
+
+#[test]
+fn the_largest_object_that_fits() {
+    let mut tried = Vec::new();
+    let taken = largest_object(64, 5, 1000, |pages| {
+        tried.push(pages);
+        pages <= 10
+    });
+    assert_eq!((taken, tried), (Some(8), vec![64, 32, 16, 8]));
+    // Down to what is needed, and no further.
+    let mut tried = Vec::new();
+    let taken = largest_object(64, 24, 1000, |pages| {
+        tried.push(pages);
+        false
+    });
+    assert_eq!((taken, tried), (None, vec![64, 32, 24]));
+    // Nothing over the room, and nothing where the need is over it.
+    assert_eq!(largest_object(64, 5, 20, |_| true), Some(16));
+    assert_eq!(largest_object(64, 21, 20, |_| true), None);
 }

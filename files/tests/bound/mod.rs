@@ -193,6 +193,9 @@ pub fn run(full: bool) {
             rig.ok(0, op::WRITE, [file, 0, n * BUFFER as u64, BUFFER as u64], &data);
         }
         said("unwritten content");
+        // Not a part has gone empty unseen: transactions, log, mappings and
+        // this content together. Without the mappings it is under this.
+        assert!(budget::live() >= 26 << 20, "{} KiB live", budget::live() >> 10);
     }
     let gone = |rig: &mut budget::Rig| !rig.service.fs().unwrap().commits().unwrap().iter().any(|c| c.sequence == held);
     assert!(!gone(&mut rig), "the commit was given up early");

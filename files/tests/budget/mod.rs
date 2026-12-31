@@ -8,10 +8,10 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 use nacre_files::proto::{self, BUFFER, SESSIONS, status};
-use nacre_files::service::{Clock, Config, Service};
+use nacre_files::service::{Clock, Config, Service, group};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention, Rights, Stamp, WallClock};
-use nacre_heap::{Blocks, PAGE};
+use nacre_heap::{Blocks, PAGE, largest_object};
 use nacre_files::proto::op;
 
 /// A budget the test chose, or none.
@@ -34,10 +34,11 @@ pub fn budget_pages() -> usize {
     }
 }
 
-/// From here the budget is that of the first step above the small machines'.
-/// Before [`bound`], which every start calls.
-pub fn on_a_larger_machine() {
-    CHOSEN.store(of_root("FILES_PAGES_MIDDLE"), Relaxed);
+/// From here the budget is that of a step above the small machines':
+/// `FILES_PAGES_MIDDLE` or `FILES_PAGES_MOST`. Before [`bound`], which every
+/// start calls.
+pub fn on_a_larger_machine(step: &str) {
+    CHOSEN.store(of_root(step), Relaxed);
 }
 
 /// What of it is not heap: the image, the stack, the sessions' buffers and the
@@ -57,6 +58,8 @@ struct State {
     used: usize,
     /// Bytes mapped.
     mapped: usize,
+    /// Objects mapped after the one the program takes at its start.
+    objects: usize,
 }
 
 struct Heap {
@@ -69,7 +72,7 @@ unsafe impl Sync for Heap {}
 
 #[global_allocator]
 static HEAP: Heap =
-    Heap { locked: AtomicBool::new(false), state: UnsafeCell::new(State { blocks: Blocks::new(0), growth: 16, used: 0, mapped: 0 }) };
+    Heap { locked: AtomicBool::new(false), state: UnsafeCell::new(State { blocks: Blocks::new(0), growth: 16, used: 0, mapped: 0, objects: 0 }) };
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Where the heap's room is, once taken. Until [`bound`], and for what a test
 /// does to set itself up, memory comes from the host.
@@ -91,20 +94,25 @@ fn outside(bytes: usize) -> usize {
     at
 }
 
-fn grow(growth: &mut usize, used: &mut usize, mapped: &mut usize, blocks: &mut Blocks, bytes: usize) -> bool {
+/// Objects the heap may be mapped as after the start: the capability slots
+/// the service has left for it at the worst. A boot of the service on a
+/// partition says "45 slots are free for sessions and the reply objects of
+/// calls kept", one less where its build takes one more; of those each session
+/// takes a token, an `OPEN` three, and the calls kept a reply object each.
+const MOST_OBJECTS: usize = 44 - SESSIONS - group::OPEN_SLOTS - (group::REPLY_OBJECTS - 1);
+
+fn grow(growth: &mut usize, used: &mut usize, mapped: &mut usize, objects: &mut usize, blocks: &mut Blocks, bytes: usize) -> bool {
     let needed = bytes.div_ceil(PAGE);
-    let fits = |pages: usize| pages.saturating_add(pages.div_ceil(512)) <= LIMIT.load(Relaxed).saturating_sub(*used);
-    let mut pages = (*growth).max(needed);
-    if !fits(pages) {
-        pages = needed;
-    }
-    if !fits(pages) {
-        return false;
-    }
-    *used += pages + pages.div_ceil(512);
+    let cost = |pages: usize| pages.saturating_add(pages.div_ceil(512));
+    let left = LIMIT.load(Relaxed).saturating_sub(*used);
+    let may = *objects < MOST_OBJECTS;
+    let taken = largest_object(*growth, needed, usize::MAX, |pages| may && cost(pages) <= left);
+    let Some(pages) = taken else { return false };
+    *used += cost(pages);
     // SAFETY: the next part of the room taken for the heap.
     unsafe { blocks.mapped(pages * PAGE) };
     *mapped += pages * PAGE;
+    *objects += 1;
     *growth = growth.saturating_mul(2);
     true
 }
@@ -135,8 +143,8 @@ unsafe impl GlobalAlloc for Heap {
             return unsafe { System.alloc(layout) };
         }
         LIVE.fetch_add(rounded(layout), Relaxed);
-        self.with(|State { blocks, growth, used, mapped }| {
-            blocks.allocate(layout, &mut |blocks, bytes| grow(growth, used, mapped, blocks, bytes))
+        self.with(|State { blocks, growth, used, mapped, objects }| {
+            blocks.allocate(layout, &mut |blocks, bytes| grow(growth, used, mapped, objects, blocks, bytes))
         })
     }
 
@@ -230,7 +238,11 @@ impl Rig {
 pub fn bound() {
     BOUND.store(true, Relaxed);
     LIMIT.store(used() + budget_pages() - NOT_HEAP_PAGES, Relaxed);
-    HEAP.with(|State { blocks, growth, used, mapped }| assert!(grow(growth, used, mapped, blocks, RESERVED), "reserve"));
+    HEAP.with(|State { blocks, growth, used, mapped, objects }| {
+        assert!(grow(growth, used, mapped, objects, blocks, RESERVED), "reserve");
+        // Taken before the service counts its free slots.
+        *objects = 0;
+    });
 }
 
 /// For what is the host tool's and not the service's.
@@ -242,6 +254,11 @@ pub fn unbound() {
 pub fn ever() -> (usize, usize) {
     let ever = HEAP.with(|state| state.blocks.used_to() - (state.blocks.end() - state.mapped));
     (ever, (budget_pages() - NOT_HEAP_PAGES) * PAGE)
+}
+
+/// Bytes allocated and not freed.
+pub fn live() -> usize {
+    LIVE.load(Relaxed)
 }
 
 /// Kept free of the budget.
@@ -272,7 +289,8 @@ impl Drive {
 }
 
 pub fn said(what: &str) {
-    println!("{what}: {} KiB live, {} KiB of heap ever used, {} KiB of {} KiB mapped", LIVE.load(Relaxed) >> 10, ever().0 >> 10, used() * 4, ever().1 >> 10);
+    let objects = HEAP.with(|state| state.objects);
+    println!("{what}: {} KiB live, {} KiB of heap ever used, {} KiB of {} KiB mapped, in {objects} objects since the start", live() >> 10, ever().0 >> 10, used() * 4, ever().1 >> 10);
 }
 
 /// The service on `drive`, with every session open.

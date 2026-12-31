@@ -524,6 +524,15 @@ an object at a time, so the service maps its heap as one object of 12 MiB
 at start (`user::heap::reserve`, new with this stage). Its budget pays for
 the pool, the buffers, the heap and their tables.
 
+The heap grows past that object by others, and near the end of the budget each
+is the largest half that fits (`docs/limits.md`, "user::heap"). The test's copy
+of the heap counts them against the slots the service has left at the worst
+(`MOST_OBJECTS` in `files/tests/budget/mod.rs`). Their pages need not lie
+together in memory, so a large one does not fail for that. None is made at the
+start beyond the 12 MiB, which is the same in every budget; the kernel clears
+one of 32 MiB when the heap first needs it (8,192 pages; how long that takes
+was not measured).
+
 ### The budget, by the machine's memory
 
 The root task looks once, before it starts anything, at what memory is free,
@@ -617,18 +626,21 @@ whose number nothing limits. A larger machine gives it more room and no bound.
 conflict log, every session's mappings and transactions, content not yet
 written) and gives up a commit of nearly 16,384 runs on a drive of 591,000:
 in the 48 MiB budget the heap used at most 30,840 KiB of the 46,592 it
-may map (measured; `bound_commit.rs`, transactions only, 22,940 of 30,208 in
+may map (measured; `bound_full_most.rs` is the same in 64; `bound_commit.rs`, transactions only, 22,940 of 30,208 in
 32 MiB). From about where it no longer fits with 4 MiB to spare:
 
-| Budget | Runs, about |
+| Budget | Runs, about (calculated) |
 | --- | --- |
-| 32 MiB | 210,000 (calculated) |
-| 48 MiB | 1,500,000 (calculated) |
-| 64 MiB | 2,800,000 (calculated) |
+| 32 MiB | 130,000 to 210,000 |
+| 48 MiB | 930,000 to 1,500,000 |
+| 64 MiB | 1,700,000 to 2,800,000 |
 
-These are calculated from two measurements of that load in a larger budget
-(27,376 KiB at 315,000 runs, 30,840 at 591,000: about 23,400 KiB and 12.7
-bytes a run); nothing has been run near them. In a simulated year about 200
+The larger figure takes 12.7 bytes a run, the smaller 21, the worst the map
+comes to where it has thinned out; both take 23,400 KiB for the rest. 12.7 and
+23,400 are from two measurements of this load in a larger budget: 27,376 KiB
+at 315,000 runs (run 52959206758, the test's `RUNS` at 320,000 on a branch
+since deleted) and 30,840 at 591,000 (run 52959203809). Nothing has been run
+near the figures of the table. In a simulated year about 200
 runs came of each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,

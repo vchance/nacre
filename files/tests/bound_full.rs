@@ -1,6 +1,7 @@
 //! `bound/` with everything held at once, in the budget of the first machines
-//! that get more than 32 MiB (`FILES_PAGES_MIDDLE` in the root task): the
-//! conflict log, the mappings, the transactions and content not yet written.
+//! that get more than 32 MiB
+//! (`FILES_PAGES_MIDDLE` in the root task): the conflict log, the mappings, the
+//! transactions and content not yet written.
 //!
 //! No test harness.
 
@@ -13,6 +14,6 @@ fn main() {
         println!("bound_full: left to the daily run");
         return;
     }
-    budget::on_a_larger_machine();
+    budget::on_a_larger_machine("FILES_PAGES_MIDDLE");
     bound::run(true);
 }

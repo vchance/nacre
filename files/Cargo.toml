@@ -48,3 +48,7 @@ harness = false
 [[test]]
 name = "bound_full"
 harness = false
+
+[[test]]
+name = "bound_full_most"
+harness = false
