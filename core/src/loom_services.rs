@@ -10,6 +10,7 @@ use loom::sync::Arc;
 use loom::thread;
 
 use crate::entropy::{Entropy, quality};
+use crate::outbox::{Log, Turn};
 use crate::serial::Console;
 use crate::wallclock::{EARLIEST, STEPS_SHIFT, WallClock, source};
 
@@ -227,5 +228,53 @@ fn loom_a_refused_console_call_between_two_holders() {
             .fold(false, |any, t| t.join().expect("holder") || any);
         let mine = console.take_owed();
         assert!(!refused || theirs || mine, "a signal was lost");
+    });
+}
+
+/// A line appended while a core writes, or gives up writing, is written: by
+/// that core, or by the one that appended it when it goes idle.
+#[test]
+fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
+    struct Nothing;
+    impl Log for Nothing {
+        fn head(&self) -> u64 {
+            0
+        }
+        fn oldest(&self) -> u64 {
+            0
+        }
+        fn byte(&self, _: u64) -> Option<u8> {
+            None
+        }
+    }
+    fn write(console: &Console, turn: &Turn) {
+        while turn.take() {
+            {
+                let mut line = console.lock();
+                while let Some(piece) = line.next_piece(&Nothing) {
+                    let taken = piece.len();
+                    line.wrote(taken);
+                }
+                turn.drained();
+            }
+            if !turn.give_up() {
+                break;
+            }
+        }
+    }
+    loom::model(|| {
+        let shared = Arc::new((Console::new(), Turn::new()));
+        shared.0.lock().out.push(0, 0, b"a\n");
+        shared.1.appended();
+        let other = {
+            let shared = shared.clone();
+            thread::spawn(move || write(&shared.0, &shared.1))
+        };
+        shared.0.lock().out.push(0, 0, b"b\n");
+        shared.1.appended();
+        write(&shared.0, &shared.1);
+        other.join().expect("writer");
+        assert!(!shared.0.lock().pending(&Nothing));
+        assert!(!shared.1.waits());
     });
 }

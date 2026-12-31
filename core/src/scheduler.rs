@@ -1155,12 +1155,8 @@ pub struct Scheduler<H: Host> {
     fast_enabled: AtomicBool,
     /// Lines are written later (`scheduler::output`).
     deferred: AtomicBool,
-    /// Something may wait to be written.
-    unwritten: AtomicBool,
-    /// A core was woken to write and has not looked yet.
-    woken: AtomicBool,
-    /// A core is writing.
-    writing: AtomicBool,
+    /// Whose turn it is to write.
+    turn: crate::outbox::Turn,
     /// When a piece was last written.
     written_at: AtomicU64,
 }
@@ -1242,9 +1238,7 @@ macro_rules! scheduler_body {
             wall_clock: crate::wallclock::WallClock::new(),
             fast_enabled: AtomicBool::new(true),
             deferred: AtomicBool::new(false),
-            unwritten: AtomicBool::new(false),
-            woken: AtomicBool::new(false),
-            writing: AtomicBool::new(false),
+            turn: crate::outbox::Turn::new(),
             written_at: AtomicU64::new(0),
         }
     }};

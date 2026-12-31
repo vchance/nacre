@@ -457,7 +457,7 @@ impl Cpu {
             // Nothing runs, so no slice; but wake for a deadline, or for a
             // thread set aside whose next period begins.
             self.slice_end = None;
-            let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core)];
+            let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core), scheduler.write_due()];
             match due.into_iter().flatten().min() {
                 Some(due) => arch::arm_timer(due),
                 None => arch::disarm_timer(),

@@ -43,14 +43,12 @@ impl<H: Host> Scheduler<H> {
 
     /// Whether anything may wait to be written.
     pub fn output_waits(&self) -> bool {
-        self.unwritten.load(Acquire)
+        self.turn.waits()
     }
 
-    /// Something was appended, the console lock let go. One core is woken for
-    /// however many lines come before it looks.
+    /// Something was appended, the console lock let go.
     pub(super) fn output_queued(&self) {
-        self.unwritten.store(true, Release);
-        if !self.woken.swap(true, AcqRel) {
+        if self.turn.appended() {
             H::wake_writer();
         }
     }
@@ -58,13 +56,11 @@ impl<H: Host> Scheduler<H> {
     /// Writes one piece to the port and one to the screen, unless another
     /// core is writing; whether this core should go on.
     pub fn write_piece(&self) -> bool {
-        if !self.unwritten.load(Acquire) || self.writing.swap(true, AcqRel) {
+        if !self.turn.take() {
             return false;
         }
-        // From here an append wakes again.
-        self.woken.store(false, Release);
         let log = Kept::<H>(PhantomData);
-        let port = {
+        {
             let mut console = self.console.lock();
             let mut piece = [0; PIECE];
             let length = console.next_piece(&log).map_or(0, |next| {
@@ -74,20 +70,15 @@ impl<H: Host> Scheduler<H> {
             let taken = H::serial_try_write(&piece[..length]).min(length);
             console.wrote(taken);
             H::port_wrote(&piece[..taken]);
-            let more = console.pending(&log);
-            // Under the lock every append holds, so that none is missed.
-            if !more {
-                self.unwritten.store(false, Release);
+            if !console.pending(&log) {
+                self.turn.drained();
             }
-            more
-        };
-        let screen = H::screen_piece();
-        if screen {
-            self.unwritten.store(true, Release);
+        }
+        if H::screen_piece() {
+            self.turn.more();
         }
         self.written_at.store(H::now(), Relaxed);
-        self.writing.store(false, Release);
-        port || screen
+        self.turn.give_up()
     }
 
     /// For a core that did not go idle: a piece if none was written for

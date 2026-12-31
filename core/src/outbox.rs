@@ -9,6 +9,8 @@
 use core::fmt::{self, Write};
 
 use crate::serial::{Break, SerialLine};
+use crate::sync::atomic::AtomicBool;
+use crate::sync::atomic::Ordering::SeqCst;
 
 /// Bytes of the queue of what programs print, headers included.
 pub const QUEUE: usize = 4096;
@@ -47,6 +49,75 @@ pub enum Pushed {
     Dropped,
     /// No room, and nothing is lost: the call is to be made again.
     Full,
+}
+
+/// Whose turn it is to write, and whether there is anything to.
+///
+/// Nothing appended is left with nobody to look: an append says so after it
+/// has let the console lock go, the writer says there is nothing more under
+/// that lock, and looks once more after it has given up its turn.
+pub struct Turn {
+    /// Something may wait to be written.
+    unwritten: AtomicBool,
+    /// A core was woken to write and has not looked yet.
+    woken: AtomicBool,
+    /// A core is writing.
+    writing: AtomicBool,
+}
+
+impl Turn {
+    #[cfg(not(loom))]
+    pub const fn new() -> Self {
+        Turn { unwritten: AtomicBool::new(false), woken: AtomicBool::new(false), writing: AtomicBool::new(false) }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        Turn { unwritten: AtomicBool::new(false), woken: AtomicBool::new(false), writing: AtomicBool::new(false) }
+    }
+
+    pub fn waits(&self) -> bool {
+        self.unwritten.load(SeqCst)
+    }
+
+    /// After an append, the console lock let go: whether to wake a core. One
+    /// is woken for however many lines come before it looks.
+    pub fn appended(&self) -> bool {
+        self.unwritten.store(true, SeqCst);
+        !self.woken.swap(true, SeqCst)
+    }
+
+    /// Takes the turn, if there is something to write and nobody is at it.
+    pub fn take(&self) -> bool {
+        if !self.waits() || self.writing.swap(true, SeqCst) {
+            return false;
+        }
+        // From here an append wakes again.
+        self.woken.store(false, SeqCst);
+        true
+    }
+
+    /// Nothing is left. Only under the console lock, which every append holds.
+    pub fn drained(&self) {
+        self.unwritten.store(false, SeqCst);
+    }
+
+    /// Something is left that is not under the lock: the screen's.
+    pub fn more(&self) {
+        self.unwritten.store(true, SeqCst);
+    }
+
+    /// Gives the turn up; whether something waits.
+    pub fn give_up(&self) -> bool {
+        self.writing.store(false, SeqCst);
+        self.waits()
+    }
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub struct Outbox {
