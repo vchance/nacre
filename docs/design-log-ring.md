@@ -1,7 +1,8 @@
 # Printing without holding up the kernel
 
-Status: **accepted**, 2026-12-31. The owner asked for the delay to be fixed.
-No change of the ABI.
+Status: **parked**, 2026-12-31: built on the branch `log-ring`, measured, and
+not merged, as it showed no gain (section 13). No change of the ABI. Nothing
+below describes master.
 
 ## 1. What is wrong
 
@@ -160,3 +161,34 @@ it is queued, not when it began. The console program's write no longer ends
 it. A badge's share of the queue counts its held text. The flush at a panic,
 power-off or reset must queue the held lines first; a hang or a hardware
 reset loses them.
+
+## 13. Measured, and parked
+
+The longest `PRINT` call that the test `printwait` saw "while programs ended in
+a row", in microseconds, one figure a boot, in QEMU (TCG) on GitHub's hosted
+runners. "Without" is the same branch with every line written as it was before
+(`DEFERRABLE` false). No figure for real hardware.
+
+| Machine | Without the ring | With the ring |
+|---|---|---|
+| x86-usb-q35-4 | 46374, 26637, 20089, 20049 | 22193, 68619, 45857, 35133 |
+| arm-virt-4 | 27465, 9983, 18318, 14805 | 14959, 27220, 25006, 19440 |
+
+Runs: x86 without 53002890346 (1 boot), 53008252613 (3); with 52997372004 (1),
+53008259400 (3). arm without 53002886806 (1), 53008249285 (3); with 52997368287
+(1), 53008256015 (3).
+
+There is no gain, and x86 looks worse: with the ring fewer calls also fit in the
+same test, 64 to 70 against 101 to 134. The first boot of each said "about
+half", which the repeats did not bear out.
+
+**The long piece.** One x86 boot with each part of a piece timed (run
+53009228269): the longest piece took 11389 us. Of that, drawing what
+`port_wrote` feeds to the screen (`screen::feed`) took up to 11103 us, the
+serial port up to 3039, the strip's flush 138, and the wait for the console lock
+236 (each the longest of its own, not one piece's parts). 1184 of 1553 pieces
+took over 2 ms. So while the screen is the kernel's alone, every byte is drawn
+into the framebuffer as it is fed, with the console lock held, and writers wait
+for it. Section 2's "drawing it is later" holds only for the strip. This does
+not explain arm, whose pieces took at most 2.4 to 2.8 ms and which shows no gain
+either.
