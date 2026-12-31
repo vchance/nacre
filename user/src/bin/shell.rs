@@ -93,6 +93,14 @@ const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
 const NOTED: Spot = user::spot!(0x2300_0000, nacre_posix::notes::BYTES);
 // A handed file is read here too, after its length: a page more.
 const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
+/// Where the WebAssembly runner is while it is loaded (part 3 of `docs/design-wasm-programs.md`): a compiled component is in `IMAGE`, and
+/// is handed to the runner as a file.
+const RUNNER: Spot = user::spot!(0x4c00_0000, storage::PROGRAM_MOST as usize + 4096);
+/// The one place the runner is found: a fixed path of the pool, never one that a person types or a file names.
+const RUNNER_PATH: &str = "/bin/wasm-run";
+/// The name a compiled component is handed to the runner under (`start::kind::FILE`): the first of the files, and not a path, so that
+/// no file given with `--read` can be taken for it.
+const COMPONENT: &str = "component";
 /// Where the libraries of a program are while it is loaded, one after another.
 const LIBRARY_1: Spot = user::spot!(0x4800_0000, PART);
 const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
@@ -206,6 +214,9 @@ struct Job {
     on_stick: Option<u64>,
     /// What is kept to remove the hidden files it may leave.
     notes: Option<Notes>,
+    /// A compiled WebAssembly component, run by the runner: its name is the component's, and the runner's own code for a file it
+    /// refused is said in words.
+    component: bool,
 }
 
 /// The page a program that may write notes its hidden files in, and what
@@ -437,6 +448,9 @@ struct Jobs {
     /// What a policy gives the program that `launch` is to start: with it, that
     /// is shown and asked about first.
     showing: Option<policy::Showing>,
+    /// The runner of compiled components as it was when it was last started in this boot: its size and its SHA-256, and how long
+    /// the hash took (`user::clock`, nanoseconds). A runner that is not that one when it is started again is said.
+    runner: Option<(usize, nacre_linker::list::Hash, u64)>,
 }
 
 impl Write for Jobs {
@@ -485,6 +499,11 @@ impl Jobs {
                 Some(start::VERSION_MISMATCH) => writeln!(
                     self,
                     "{number} {name} ended at its start; it may be built for another kernel version"
+                ),
+                Some(nacre_start::wasm::REFUSED) if job.component => writeln!(
+                    self,
+                    "{number} {name} was refused by the WebAssembly runner: the line above says why (exit code {})",
+                    nacre_start::wasm::REFUSED
                 ),
                 Some(code) => writeln!(self, "{number} {name} exited with code {code}"),
                 None => writeln!(self, "{number} {name} ended without an exit code"),
@@ -916,6 +935,7 @@ impl Jobs {
             folders: start.folders.map(|f| f.number),
             on_stick: start.on_stick.map(|s| s.number),
             notes,
+            component: start.files.first().is_some_and(|(path, _)| *path == COMPONENT),
         });
         Ok(self.number)
     }
@@ -1347,6 +1367,50 @@ impl Jobs {
             Ok(()) => Refusal::Reported,
             Err(_) => Refusal::Print,
         }
+    }
+
+    /// Whether the runner takes this compiled file, and says, in words, what to do if it does not.
+    fn component_fits(&mut self, launch: &Launch<'_>, made: &nacre_start::wasm::Compiled<'_>) -> Result<(), Refusal> {
+        if launch.libs[0].is_some() {
+            return Err(self.cannot(format_args!("a compiled WebAssembly component has no shared libraries: leave out --lib")));
+        }
+        match made.fits() {
+            Ok(()) => Ok(()),
+            Err(why) => Err(self.cannot(format_args!("{why}"))),
+        }
+    }
+
+    /// Reads the runner of compiled components, from the one place it is (`RUNNER_PATH`), whole, once: what is hashed is what is
+    /// started. A runner that is not the one that was started before in this boot is said, once; that is all the check is (a runner
+    /// replaced before the boot is not found, and a program given `--write` over `/bin` can replace it as it can any program there).
+    fn read_runner(&mut self) -> Result<storage::ProgramFile, Refusal> {
+        self.files_there()?;
+        let interrupt = self.interrupt;
+        let file = match storage::read_program(RUNNER_PATH, FILES, interrupt, RUNNER) {
+            Ok(file) => file,
+            Err(Refusal::Said("interrupted")) => return Err(Refusal::Said("interrupted")),
+            Err(_) => {
+                return Err(self.cannot(format_args!(
+                    "a compiled WebAssembly component is run by {RUNNER_PATH}, which is not on this machine (or cannot be read): put it in the pool's /bin"
+                )));
+            }
+        };
+        // SAFETY: `read_program` left `bytes` bytes mapped there after the length, which nothing writes until the capability is deleted.
+        let bytes = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, file.bytes) };
+        let before = user::clock();
+        let hash = nacre_linker::list::hash(bytes);
+        let took = user::clock().saturating_sub(before);
+        if let Some((size, earlier, _)) = self.runner
+            && (size != bytes.len() || earlier != hash)
+        {
+            let _ = writeln!(
+                self,
+                "{ERROR}{RUNNER_PATH} is not the runner that was started before in this boot (SHA-256 now {}){PLAIN}",
+                nacre_linker::list::hex(&hash)
+            );
+        }
+        self.runner = Some((bytes.len(), hash, took));
+        Ok(file)
     }
 
     /// `launch` of a file that has been read.
@@ -1862,6 +1926,8 @@ impl System for Jobs {
         let mut elsewhere = None;
         // The program's file, once it is read.
         let mut program = None;
+        // The WebAssembly runner, read as a program is, if the file is a compiled component.
+        let mut runner: Option<storage::ProgramFile> = None;
         let reading = |shell: &mut Self| {
             shell.hand_over(&launch, &mut files, &mut folders, &mut on_stick)?;
             shell.read_libraries(&launch, &mut libraries)?;
@@ -1897,12 +1963,26 @@ impl System for Jobs {
             program = file;
             if let Some(file) = &program {
                 // SAFETY: the program's file was just read there, `bytes`
-                // bytes of it, which nothing writes until it has started.
-                let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
-                // Those of the owner's list first: they may need the system's.
-                let from = elsewhere.as_ref().map(|(called, _)| called.as_str());
-                shell.read_listed(&launch, from, image, pages, &mut libraries)?;
-                shell.read_shipped(&launch, image, &mut libraries)?;
+                // bytes of it after the length that goes before them, which
+                // nothing writes until it has started.
+                let image = unsafe { core::slice::from_raw_parts((IMAGE.here() + storage::HEADER) as *const u8, file.bytes) };
+                // What it is is told by its bytes, once: the same that are handed over or started.
+                match nacre_start::wasm::classify(image) {
+                    nacre_start::wasm::File::Compiled(made) => {
+                        shell.component_fits(&launch, &made)?;
+                        runner = Some(shell.read_runner()?);
+                    }
+                    nacre_start::wasm::File::Plain { component } => {
+                        let said = if component { nacre_start::wasm::PLAIN } else { nacre_start::wasm::PLAIN_MODULE };
+                        return Err(shell.cannot(format_args!("{said}")));
+                    }
+                    nacre_start::wasm::File::Native | nacre_start::wasm::File::Other => {
+                        // Those of the owner's list first: they may need the system's.
+                        let from = elsewhere.as_ref().map(|(called, _)| called.as_str());
+                        shell.read_listed(&launch, from, image, pages, &mut libraries)?;
+                        shell.read_shipped(&launch, image, &mut libraries)?;
+                    }
+                }
             }
             shell.unstopped()
         };
@@ -1932,13 +2012,22 @@ impl System for Jobs {
             let Some(file) = &program else {
                 return Err(Refusal::Said("no such program"));
             };
-            // SAFETY: `read_program` left `bytes` bytes mapped there, which
-            // nothing writes until the capability is deleted below.
-            let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+            // SAFETY: `read_program` left `bytes` bytes mapped there after the
+            // length, which nothing writes until the capability is deleted below.
+            let image = unsafe { core::slice::from_raw_parts((IMAGE.here() + storage::HEADER) as *const u8, file.bytes) };
             let said = elsewhere.map(|(called, path): (alloc::string::String, &str)| {
                 let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
+            // A compiled component is a file handed to the runner, the first of the files: the runner is what starts, with the arguments
+            // as typed (the first is the component's path), the folders, the console and the budget of this run, and nothing else.
+            if let Some(runner) = &runner {
+                // SAFETY: as for the program's file, at `RUNNER`.
+                let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
+                let mut with = alloc::vec![(COMPONENT, file.memory)];
+                with.extend_from_slice(&held);
+                return self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref());
+            }
             self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref())
         });
         // The program, if there is one, has its own copy of its file and of
@@ -1946,6 +2035,9 @@ impl System for Jobs {
         // back whether or not it was started: a library left mapped would
         // leave no room for the next one.
         if let Some(file) = program {
+            let _ = delete(file.memory);
+        }
+        if let Some(file) = runner {
             let _ = delete(file.memory);
         }
         for (_, library) in libraries {
@@ -2158,6 +2250,14 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
         writeln!(self, "console take-backs: {taken_back}")?;
+        if let Some((bytes, hash, nanoseconds)) = self.runner {
+            writeln!(
+                self,
+                "wasm runner: {RUNNER_PATH}, {bytes} bytes, SHA-256 {}, hashed in {} ms",
+                nacre_linker::list::hex(&hash),
+                nanoseconds / 1_000_000
+            )?;
+        }
         match self.console.stats() {
             Ok([bytes_in, bytes_out, dropped, resets]) => {
                 writeln!(self, "console: {bytes_in} bytes in, {bytes_out} out")?;
@@ -2241,6 +2341,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,
+        runner: None,
         showing: None,
         library_pending: None,
     })
@@ -2313,7 +2414,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE, NOTED],
+    &[STACK, STATUSES, IMAGE, RUNNER, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,

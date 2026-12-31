@@ -11,7 +11,7 @@ use alloc::string::String;
 use nacre_rt::mapping::Spot;
 use nacre_start::wasm::{File, classify};
 use nacre_wasm_runner::command::{arguments, command, refuse};
-use nacre_wasm_runner::files::{self, folders};
+use nacre_wasm_runner::files::{self, folders_but};
 use nacre_wasm_runner::{early, pool, setup, start};
 
 nacre_rt::program!(main, early);
@@ -44,7 +44,7 @@ fn main(argument: usize) {
     // SAFETY: the shell starts this program with a start block or with 0.
     let start = unsafe { start::adopt(argument) };
     let name = named(start.as_ref());
-    let code = match (setup(), arguments(start.as_ref(), &name), folders(start.as_ref()), component(start.as_ref())) {
+    let code = match (setup(), arguments(start.as_ref(), &name), folders_but(start.as_ref(), &["component"]), component(start.as_ref())) {
         (Ok(engine), Ok(args), Ok(fs), Ok(bytes)) => match classify(bytes) {
             // The shell has said it in words; the engine below checks the version and the processor itself.
             File::Compiled(made) if made.fits().is_ok() => {

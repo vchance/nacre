@@ -809,17 +809,32 @@ pub struct ProgramFile {
 /// A memory object for a program file of `bytes` bytes, mapped at `at`: the
 /// capability and its bytes.
 pub fn held(bytes: usize, at: Spot) -> Result<(u64, &'static mut [u8]), Failure> {
+    held_with(bytes, at, 0)
+}
+
+/// What a program file has before its bytes, so that the same object can be handed over as a file (`start::kind::FILE`): its length, 8
+/// bytes. A file read as a program has it; a library does not.
+pub const HEADER: usize = 8;
+
+/// As [`held`], with `header` bytes before the file's (0, or [`HEADER`], in which the length is written): the object's first bytes are
+/// those, and what is given back is the file's part.
+pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static mut [u8]), Failure> {
     let no_room = |_| Failure::Said("no room to read it");
-    let memory = user::allocate(bytes.div_ceil(4096)).map_err(no_room)?;
-    if let Err(error) = user::map(memory, at.at(bytes)) {
+    let memory = user::allocate((header + bytes).div_ceil(4096)).map_err(no_room)?;
+    if let Err(error) = user::map(memory, at.at(header + bytes)) {
         let _ = user::delete(memory);
         return Err(no_room(error));
     }
-    // SAFETY: the object, of at least `bytes` bytes, was just mapped writable
+    // SAFETY: the object, of at least `header + bytes` bytes, was just mapped writable
     // at `at`, where nothing else of this program's is, and nothing but what
     // fills it touches it until it is given out; the shell reads one program
     // at a time, and deletes the capability before the next.
-    let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, bytes) };
+    let into = unsafe {
+        if header == HEADER {
+            (at.here() as *mut u64).write((bytes as u64).to_le());
+        }
+        core::slice::from_raw_parts_mut((at.here() + header) as *mut u8, bytes)
+    };
     Ok((memory, into))
 }
 
@@ -967,7 +982,8 @@ impl Source {
 /// pieces. It only reads.
 pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
     let mut session = open(grant)?;
-    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &PROGRAM, PROGRAM_MOST);
+    // A program has the length before it, which makes the object a file to hand over: the program is `HEADER` bytes into the spot.
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &PROGRAM, PROGRAM_MOST, HEADER);
     let _ = session.close();
     read
 }
@@ -983,7 +999,7 @@ pub fn read_library(
     words: &Words,
 ) -> Result<ProgramFile, Failure> {
     let mut session = open(grant)?;
-    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, words, most);
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, words, most, 0);
     let _ = session.close();
     read
 }
@@ -1167,6 +1183,7 @@ fn take_program(
     at: Spot,
     words: &Words,
     most: u64,
+    header: usize,
 ) -> Result<ProgramFile, Failure> {
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
@@ -1180,7 +1197,7 @@ fn take_program(
         return Err(Failure::Said(words.large));
     }
     let bytes = stat.size as usize;
-    let (memory, into) = held(bytes, at)?;
+    let (memory, into) = held_with(bytes, at, header)?;
     if let Err(failure) = fill(session, file, interrupt, into) {
         let _ = user::delete(memory);
         return Err(failure);

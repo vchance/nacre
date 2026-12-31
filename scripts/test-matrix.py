@@ -8197,6 +8197,94 @@ def run_wasm3(machine, name, log, timeout):
     return text, problems
 
 
+def wasm4_machine():
+    """The WebAssembly runner, part 3 (docs/design-wasm-programs.md): `run /bin/cli.cwasm` starts `/bin/wasm-run` with the component as a
+    file handed over: told by content, the same words as for a native program (`--mem`, `--read`, `--write`), the component's name in
+    the lists and the lines, and plain sentences for what is not a compiled component for this runner."""
+    return dict(shell_files_machine(), name="x86-full-wasm4", runner=run_wasm4, timeout=900, what="cli", wasm=True,
+                note="`run FILE` of a compiled WebAssembly component: told by content, the runner started with the file handed over")
+
+
+def run_wasm4(machine, name, log, timeout):
+    """One boot of `full` with `/bin/wasm-run`, a component and files that are not one, on the pool."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            runner = f.read()
+        with open(os.path.join(folder, "cli.cwasm"), "rb") as f:
+            component = f.read()
+        with open(os.path.join(folder, "w2"), "rb") as f:
+            other = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    # A component made by another Wasmtime: the version string of the engine section, the same length, with another number.
+    assert component.count(b"48.0.12") >= 1
+    old = component.replace(b"48.0.12", b"47.0.12", 1)
+    files = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "bin/tool": component, "bin/old.cwasm": old, "bin/other": other,
+             "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
+             "bin/fake.cwasm": b"this is text, whatever its name says\n"}
+    files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
+                  "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n", "out/old": b"old\n", "out/sub/keep": b"kept\n"})
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    run = "run --mem 11M"
+    script = [
+        (["nacre shell; type help", "> "], f"{run} /bin/cli.cwasm hello world\r"),
+        # The component's name is the one in the lines; the first argument is the path as typed.
+        (["cli: 3 arguments", "cli: argument 0: [/bin/cli.cwasm]", "cli: argument 1: [hello]", "cli: done", "cli.cwasm exited with code 0", "> "],
+         f"{run} /bin/tool exit 3\r"),
+        # Told by its content, not its name.
+        (["cli: argument 1: [exit]", "tool exited with code 3", "> "], f"{run} /bin/cli.cwasm wall\r"),
+        (["cli.cwasm: refused: the component asked for `", "cli.cwasm was refused by the WebAssembly runner", "> "], f"{run} /bin/plain.wasm\r"),
+        (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
+        (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
+        (["compiled by Wasmtime 47.0.12", "this machine runs Wasmtime 48.0.12", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
+        (["not a program", "> "], f"{run} --read /in --write /out /bin/cli.cwasm fs\r"),
+        (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
+        # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
+        (["cli: pausing"], "\x1d"),
+        (["console taken back", "is still running", "> "], "list\r"),
+        (["cli.cwasm", "> "], "stats\r"),
+        (["wasm runner: /bin/wasm-run, ", " bytes, SHA-256 ", "> "], "end 5\r"),
+        (["ended 5", "> "], f"{run} /bin/cli.cwasm pause\r"),
+        (["cli: pausing"], "\x03"),
+        (["cli.cwasm exited with code 130", "> "], "remove /bin/wasm-run\r"),
+        (["> "], "rename /bin/other /bin/wasm-run\r"),
+        # Another runner than the one started before in this boot is said, once, and then it starts.
+        (["> "], f"{run} /bin/cli.cwasm exit 4\r"),
+        (["is not the runner that was started before in this boot", "cli: argument 1: [exit]", "cli.cwasm exited with code 4", "> "], "remove /bin/wasm-run\r"),
+        (["> "], f"{run} /bin/cli.cwasm\r"),
+        (["which is not on this machine", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"wasm-run: {len(runner)} bytes, the component {len(component)}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "cli" in line or "wasm" in line or "runner" in line), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    # A compiled file is a native program as far as rights go: it is never called sandboxed by WebAssembly.
+    if re.search(r"(?i)sandbox", text):
+        problems.append("the shell calls a component sandboxed")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def posix_arm_machine():
     machine = log_machine("arm-posix-start", "shell",
                           "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
@@ -17210,7 +17298,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
