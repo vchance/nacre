@@ -374,6 +374,10 @@ impl Held<'_> {
         // Its connections are counted anew.
         #[cfg(feature = "stick-save")]
         self.no_save();
+        #[cfg(feature = "stick-save")]
+        if let Some(reports) = &mut self.reports {
+            reports.listings.new_instance();
+        }
         self.choice = Choice::default();
         self.drove = None;
         if let Some(keyboard) = &mut self.keyboard {
@@ -637,6 +641,10 @@ impl Held<'_> {
                 }
             }
             let stick = self.chosen(records, !matches!(disk, Disk::None)).filter(|_| disks);
+            #[cfg(feature = "stick-save")]
+            if let (Some(stick), Some(reports)) = (&stick, &mut self.reports) {
+                reports.listings.listed(stick.place(), stick.generation, clock());
+            }
             if let Some(stick) = stick {
                 // Another port's stick: its record starts anew.
                 if stick.place() != self.place {

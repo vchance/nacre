@@ -52,7 +52,9 @@ fn main(argument: usize) {
     user::slots::reserve(wiring::SWITCH);
     #[cfg(feature = "usb-crash-test")]
     user::slots::reserve(wiring::TEST);
-    // The argument is the USB port of the stick, as `usb-net=` writes one.
+    // The argument is the USB port of the stick, as `usb-net=` writes one; in
+    // a kernel that saves to sticks, above its 32 bits, the second since the
+    // start of the clock before which no save may be asked for.
     if let Err(what) = run(argument as u64) {
         println!("usbread: WRONG, {what}");
     }
@@ -227,9 +229,12 @@ fn run(port: u64) -> Result<(), &'static str> {
     let number = clock();
     let limit = Limit::new(&clock);
     let mut server = Server::new(&disk, &limit, number);
-    server.set_port(port);
+    server.set_port(port & 0xffff_ffff);
     #[cfg(feature = "stick-save")]
-    server.set_saves(nacre_stick::MARKER);
+    {
+        server.set_saves(nacre_stick::MARKER);
+        server.no_saves_before((port >> 32).saturating_mul(1_000_000_000));
+    }
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");
     // Before anybody asks: a stick that cannot be read makes way for another.

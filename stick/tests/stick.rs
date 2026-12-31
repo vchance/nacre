@@ -1290,7 +1290,7 @@ fn a_save_that_is_refused_changes_nothing_for_the_reader() {
         assert_eq!(open(server, &shell).0, Status::Ok);
         let badge = grant(server, &shell, &["IN"]).1;
         assert_eq!(attach(server, badge, &program), Status::Ok);
-        assert_eq!(client.save().err(), Some(Error::Status(Status::InUse)));
+        assert_eq!(client.save().err(), Some((Error::Status(Status::InUse), 0)));
         assert!(!server.borrow().leaving());
         assert_eq!(later(server, drive, badge, &program, 0, b"A.TXT").unwrap(), b"inside a");
         // A program cannot ask for one, nor another session.
@@ -1308,7 +1308,7 @@ fn a_save_that_is_refused_changes_nothing_for_the_reader() {
         serve(image, |server, _| {
             let client = to_save(server);
             assert!(!client.marked());
-            assert_eq!(client.save().err(), Some(Error::Status(Status::NotMarked)));
+            assert_eq!(client.save().err(), Some((Error::Status(Status::NotMarked), 0)));
             assert!(!server.borrow().leaving());
         });
     }
@@ -1319,10 +1319,28 @@ fn a_save_that_is_refused_changes_nothing_for_the_reader() {
         dirty[shape.entry_at(copy, 1) + 3] &= !0x08;
     }
     serve(dirty, |server, _| {
-        assert_eq!(to_save(server).save().err(), Some(Error::Status(Status::NeedsCheck)));
+        assert_eq!(to_save(server).save().err(), Some((Error::Status(Status::NeedsCheck), 0)));
     });
     serve(gpt_named(&marked().finish(), 1 << 60, "X"), |server, _| {
-        assert_eq!(to_save(server).save().err(), Some(Error::Status(Status::WriteProtected)));
+        assert_eq!(to_save(server).save().err(), Some((Error::Status(Status::WriteProtected), 0)));
+    });
+}
+
+#[test]
+fn a_save_that_comes_too_soon_is_told_when() {
+    const MINUTE: u64 = 60_000_000_000;
+    serve(marked().finish(), |server, drive| {
+        let now = drive.borrow().now.clone();
+        server.borrow_mut().no_saves_before(3 * MINUTE);
+        for (at, minutes) in [(0, 3), (1, 3), (MINUTE, 2), (2 * MINUTE + 1, 1), (3 * MINUTE - 1, 1)] {
+            let client = to_save(server);
+            now.set(at);
+            assert_eq!(client.save().err(), Some((Error::Status(Status::TooOften), minutes)), "{at}");
+            assert!(!server.borrow().leaving());
+        }
+        let client = to_save(server);
+        now.set(3 * MINUTE);
+        assert!(client.save().is_ok() && server.borrow().leaving());
     });
 }
 

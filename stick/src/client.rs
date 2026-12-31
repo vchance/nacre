@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
+use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, LATER_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
 
 /// Why a call brought no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,9 +206,16 @@ impl<L: Link> Client<L> {
     /// what tells the volume from others, for [`crate::save::Saving::begin`].
     /// The session is over either way, and its link with it: the file goes to
     /// `usbput` over a link, and in a buffer, that `usbread` never had.
-    pub fn save(mut self) -> Result<Facts, Error> {
-        self.ask(op::SAVE, [0; 3])?;
-        Ok(self.facts)
+    /// With [`Status::TooOften`] comes in how many minutes to try again, else 0.
+    pub fn save(mut self) -> Result<Facts, (Error, u64)> {
+        self.going().map_err(|error| (error, 0))?;
+        let (label, words) = self.link.call(op::SAVE, [self.number, 0, 0, 0], false).map_err(|failed| (Error::Call(failed), 0))?;
+        match Status::of(label) {
+            Some(Status::Ok) => Ok(self.facts),
+            Some(Status::TooOften) => Err((Error::Status(Status::TooOften), words[0].clamp(1, LATER_MAX))),
+            Some(status) => Err((Error::Status(status), 0)),
+            None => Err((Error::Answer, 0)),
+        }
     }
 
     /// Before the buffer is touched or anything asked.

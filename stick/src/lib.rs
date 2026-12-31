@@ -338,7 +338,13 @@ statuses! {
     Broken = 34, "the stick failed while it was written";
     /// What was read back differs.
     Mismatch = 35, "what the stick gave back is not what was written: do not trust this stick";
+    /// Another save now could turn the stick's port off. The answer's first
+    /// word is the minutes until one may be asked for.
+    TooOften = 36, "too many saves in a short time: try again later";
 }
+
+/// The most minutes [`Status::TooOften`] speaks of.
+pub const LATER_MAX: u64 = 11;
 
 /// The most bytes of the label a volume has of its own.
 pub const LABEL_MAX: usize = 11;

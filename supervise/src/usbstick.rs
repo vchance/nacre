@@ -307,6 +307,70 @@ impl Choice {
     }
 }
 
+/// How often a stick may be listed anew, by the controller's driver: at a port
+/// that lists more often than `most` times in `within` it turns the port off.
+#[derive(Clone, Copy)]
+pub struct Often {
+    pub most: usize,
+    pub within: u64,
+}
+
+/// A save lists its stick anew twice: for `usbput`, and for `usbread` again.
+const PER_SAVE: usize = 2;
+/// What is kept free after a save: a stick put in anew, and drivers that fail.
+const SPARE: usize = 4;
+/// Of all ports together. With more ports in turn the oldest are forgotten,
+/// and only the driver's own rule is left.
+const KEPT: usize = 64;
+
+/// When sticks were listed, so that no save is begun that could turn its port
+/// off (`docs/design-stick-write.md` 3).
+pub struct Listings {
+    /// Place and time, the oldest at `next`; place 0 for none.
+    kept: [(u32, u64); KEPT],
+    next: usize,
+    /// The device listed last: place and generation.
+    last: (u32, u32),
+}
+
+impl Default for Listings {
+    fn default() -> Self {
+        Listings { kept: [(0, 0); KEPT], next: 0, last: (0, 0) }
+    }
+}
+
+impl Listings {
+    /// The stick at `place` is the device `generation`.
+    pub fn listed(&mut self, place: u32, generation: u32, now: u64) {
+        if self.last != (place, generation) {
+            self.last = (place, generation);
+            self.kept[self.next] = (place, now);
+            self.next = (self.next + 1) % KEPT;
+        }
+    }
+
+    /// A new controller's driver may use a generation again.
+    pub fn new_instance(&mut self) {
+        self.last = (0, 0);
+    }
+
+    /// Until when no save may be begun at `place`; 0 if one may. The driver
+    /// counts from a first listing on, this from now back, which is never less.
+    pub fn no_saves_before(&self, place: u32, often: Often, now: u64) -> u64 {
+        let (newer, older) = self.kept.split_at(self.next);
+        let counts = |&&(at, time): &&(u32, u64)| at == place && now.saturating_sub(time) < often.within;
+        let count = older.iter().chain(newer).filter(counts).count();
+        match (count + PER_SAVE + SPARE).checked_sub(often.most) {
+            None | Some(0) => 0,
+            // Once so many of the oldest count no more.
+            Some(over) => {
+                let last = older.iter().chain(newer).filter(counts).nth(over - 1);
+                last.map_or(0, |&(_, time)| time.saturating_add(often.within))
+            }
+        }
+    }
+}
+
 /// `usbread` makes way for `usbput`, which writes one file to its stick, and
 /// takes its place again (`docs/design-stick-write.md`). A save is of one
 /// stick **as it was put in**: another one, or the same one put in again, is
@@ -442,6 +506,76 @@ mod tests {
         stick.new_instance();
         assert!(!stick.listed(1));
         assert!(stick.listed(2));
+    }
+
+    const OFTEN: Often = Often { most: 30, within: 600_000 * MS };
+
+    /// The rule of `xhci/src/bus/mod.rs`, `listing`: whether the port is off.
+    #[derive(Default)]
+    struct Port(usize, u64);
+
+    impl Port {
+        fn listing(&mut self, now: u64) -> bool {
+            if self.0 == 0 || now - self.1 >= OFTEN.within {
+                *self = Port(0, now);
+            }
+            self.0 += 1;
+            self.0 > OFTEN.most
+        }
+    }
+
+    #[test]
+    fn no_save_turns_the_port_off_and_one_more_stick_may_come() {
+        for pause in [0, 1, 7_000, 24_000, 40_000, 49_999, 60_000, 299_000] {
+            let (mut listings, mut port, mut now, mut generation) = (Listings::default(), Port::default(), 5, 0);
+            let mut list = |listings: &mut Listings, now| {
+                generation += 1;
+                listings.listed(2, generation, now);
+                // Seen again and again, it counts once.
+                listings.listed(2, generation, now + 1);
+                port.listing(now)
+            };
+            assert!(!list(&mut listings, now));
+            let (mut saves, mut first) = (0, 0);
+            for _ in 0..100 {
+                let closed = listings.no_saves_before(2, OFTEN, now);
+                if closed > 0 {
+                    // To the nanosecond, and then it may.
+                    assert!(closed > now && closed <= now + OFTEN.within);
+                    assert!(listings.no_saves_before(2, OFTEN, closed - 1) > 0);
+                    assert_eq!(listings.no_saves_before(2, OFTEN, closed), 0);
+                    first = if first == 0 { saves } else { first };
+                    now = closed;
+                }
+                for _ in 0..PER_SAVE {
+                    assert!(!list(&mut listings, now), "pause {pause}: off after {saves} saves");
+                }
+                saves += 1;
+                now += pause * MS;
+            }
+            // Without a pause: 1 + 2 * 12 = 25 listings, and 2 + 4 more are over 30.
+            assert!(pause > 0 || first == 12, "{first}");
+            // Whenever a save was begun, so many more would have been taken.
+            let end = now;
+            assert!((0..SPARE).all(|_| !list(&mut listings, end)), "pause {pause}");
+        }
+    }
+
+    #[test]
+    fn listings_of_another_port_or_long_ago_do_not_count() {
+        let mut listings = Listings::default();
+        for n in 1..=24 {
+            listings.listed(2, n, u64::from(n));
+        }
+        assert_eq!(listings.no_saves_before(2, OFTEN, 100), 0);
+        listings.listed(2, 25, 25);
+        assert_eq!(listings.no_saves_before(2, OFTEN, 100), 1 + OFTEN.within);
+        assert_eq!(listings.no_saves_before(3, OFTEN, 100), 0);
+        // The same number from a new instance is another listing.
+        listings.new_instance();
+        listings.listed(2, 25, 26);
+        assert_eq!(listings.no_saves_before(2, OFTEN, 100), 2 + OFTEN.within);
+        assert_eq!(listings.no_saves_before(2, OFTEN, 26 + OFTEN.within), 0);
     }
 
     const ALL: Bound = Bound { stick: Some(2), adapter: true, keyboard: true };

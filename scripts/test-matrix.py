@@ -13696,6 +13696,24 @@ def save_works(s, wanted):
     save("odd", "LAST.BIN")
     s.once(f"copy {called}:FOUR.BIN four-back", f"copied {4 << 20} bytes", wait=120)
     s.once(f"show {called}:KEEP.TXT", "somebody's file")
+    # More of them than the port may list the stick for: refused in time, and the stick is still there and read.
+    for n in range(9):
+        away, line = len(b.lines(SAVE_AWAY)), f"copy none {called}:N{n}.BIN"
+        mark = len(b.output())
+        b.serial(line + "\r")
+        b.wait(lambda: said_in("copied 0 bytes", b.output()[mark:]) or said_in("too many saves in a short time: try again in ", b.output()[mark:]),
+               f"the end of '{line}'")
+        prompt_after(b.output, b.wait, b.serial, mark, line)
+        if not said_in("copied 0 bytes", b.output()[mark:]):
+            break
+        saved[f"N{n}.BIN"] = b""
+    else:
+        raise OSError("no save was refused as one too many")
+    if len(b.lines(SAVE_AWAY)) != away or not re.search(r"try again in \d+ minutes?", b.output()[mark:]):
+        raise OSError(f"a save too many: {b.output()[mark:][-600:]!r}")
+    s.listed(called, "LAST.BIN")
+    s.unplug()
+    s.plug("good", called)
     if not b.lines(SAVE_BACK):
         raise OSError("the root task does not say that the stick is read again")
 

@@ -124,8 +124,8 @@ mod fake;
 mod tests;
 
 pub use bus::{
-    BEHIND_HUBS, BUS_MEMORY_BYTES, Bus, BusEvent, DeviceId, DeviceInfo, EMPTY_NS, Failure, HubFault, HubNote, MAX_DEVICES,
-    MAX_SESSIONS, Refused, Region, Request, SESSION_REQUESTS, SessionId, Status, Stopped, Store,
+    BEHIND_HUBS, BUS_MEMORY_BYTES, Bus, BusEvent, DeviceId, DeviceInfo, EMPTY_NS, Failure, HubFault, HubNote, LISTINGS,
+    LISTINGS_NS, MAX_DEVICES, MAX_SESSIONS, Refused, Region, Request, SESSION_REQUESTS, SessionId, Status, Stopped, Store,
 };
 pub use caps::{Caps, Protocol, Refuse, Usb, probe};
 pub use controller::{

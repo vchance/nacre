@@ -150,6 +150,8 @@ pub struct Server<'a, D: Stepped, B> {
     bytes: Vec<u8>,
     /// The file that marks a volume for saves, in a kernel that saves.
     marker: Option<&'static str>,
+    /// `SAVE` is refused until this time.
+    closed: u64,
     /// `SAVE` was answered `Ok`: this `usbread` makes way.
     leaving: bool,
 }
@@ -189,7 +191,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
         let number = number.max(1);
         let bytes = vec![0; BUFFER];
-        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes, marker: None, leaving: false }
+        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes, marker: None, closed: 0, leaving: false }
     }
 
     /// The USB port the stick is on, which `OPEN` says.
@@ -201,6 +203,12 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     /// root. Without this `SAVE` is no message of this interface.
     pub fn set_saves(&mut self, marker: &'static str) {
         self.marker = Some(marker);
+    }
+
+    /// Lets none be asked for before `until`, in nanoseconds: whoever starts
+    /// the drivers knows how often the port may still list the stick.
+    pub fn no_saves_before(&mut self, until: u64) {
+        self.closed = until;
     }
 
     /// Whether `usbput` is to take this one's place: it answers nothing more.
@@ -254,6 +262,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         let port = if badge == SHELL && label == op::OPEN { self.port } else { 0 };
         match done {
             Ok(words) => (Status::Ok, words),
+            Err(Status::TooOften) => (Status::TooOften, [self.closed_for().div_ceil(60_000_000_000), 0, 0, 0]),
             Err(status) => (status, [0, 0, 0, port]),
         }
     }
@@ -334,6 +343,11 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         done
     }
 
+    /// How long no save may be asked for yet.
+    fn closed_for(&self) -> u64 {
+        self.closed.saturating_sub((self.limit.clock)())
+    }
+
     /// Makes way for a save, unless what can be seen from here speaks against
     /// it. `usbput` looks at all of it again before it writes.
     fn save(&mut self) -> Result<[u64; 4], Status> {
@@ -354,6 +368,10 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         }
         if session.volume.dirty().map_err(|error| status_of(error, self.limit))? {
             return Err(Status::NeedsCheck);
+        }
+        // Last: where the stick itself is the reason, no waiting helps.
+        if self.closed_for() > 0 {
+            return Err(Status::TooOften);
         }
         (self.session, self.volume, self.file) = (None, None, None);
         self.leaving = true;

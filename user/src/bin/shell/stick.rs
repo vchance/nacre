@@ -413,21 +413,29 @@ fn send(
     if wait_until(interrupt, 0, 0).is_ok() {
         return Err(Failure::Said("interrupted"));
     }
-    let facts = for_answer(What::Stick, || session.save()).map_err(|error| {
-        let failure = if error == Error::Status(Status::NotMarked) { Failure::Said(UNMARKED) } else { said(error) };
-        said_on(out, stick, failure)
-    })?;
+    let facts = match for_answer(What::Stick, || session.save()) {
+        Ok(facts) => facts,
+        Err((Error::Status(Status::TooOften), minutes)) => {
+            let s = if minutes == 1 { "" } else { "s" };
+            writeln!(out, "{ERROR}{stick} too many saves in a short time: try again in {minutes} minute{s}{PLAIN}")?;
+            return Err(Failure::Reported);
+        }
+        Err((Error::Status(Status::NotMarked), _)) => return Err(said_on(out, stick, Failure::Said(UNMARKED))),
+        Err((error, _)) => return Err(said_on(out, stick, said(error))),
+    };
     *switched = true;
     // Its own endpoint and memory: the reader has neither.
     let link = user::stick::link(user::stick::wiring::SHELL_SAVE)
         .map_err(|_| Failure::Said("no memory to send the file with; nothing was written to the stick"))?;
     let began = clock();
     let until = began.saturating_add(SWITCH_NS);
-    let mut stopped = false;
+    let (mut stopped, mut heard) = (false, false);
     let begun = for_answer(What::Stick, || {
         Saving::begin(link, name, size, &facts, &mut |why| {
-            // `usbread` answers first and tells the root task then.
-            if why == Error::Status(Status::NoStick) && clock().saturating_sub(began) > HEARD_NS {
+            // `usbread` answers first and tells the root task then. Once that
+            // has heard, "no stick" is said of a stick that is gone.
+            heard |= why == Error::Status(Status::Switching) || clock().saturating_sub(began) > HEARD_NS;
+            if heard && why == Error::Status(Status::NoStick) {
                 return false;
             }
             let on = pause(interrupt, until);

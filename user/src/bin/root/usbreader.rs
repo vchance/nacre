@@ -62,6 +62,10 @@ const PUT_NS: u64 = 300_000_000_000;
 /// one look.
 const LOOK_NS: u64 = 500_000_000;
 const LOOKS: usize = 8;
+/// The rule by which `xhci` turns off a port that lists its stick too often.
+#[cfg(feature = "stick-save")]
+const OFTEN: nacre_supervise::usbstick::Often =
+    nacre_supervise::usbstick::Often { most: nacre_xhci::LISTINGS as usize, within: nacre_xhci::LISTINGS_NS };
 /// How long after a save the shell's calls to a `usbput` that is not there are
 /// answered: longer than it goes on asking for one (`shell/stick.rs`).
 #[cfg(feature = "stick-save")]
@@ -133,6 +137,9 @@ pub(super) struct Reports {
     /// The save there is.
     #[cfg(feature = "stick-save")]
     pub switch: nacre_supervise::usbstick::Switch,
+    /// How often each port listed a stick.
+    #[cfg(feature = "stick-save")]
+    pub listings: nacre_supervise::usbstick::Listings,
     /// Until when the save endpoint is looked at while no `usbput` runs.
     #[cfg(feature = "stick-save")]
     hear: u64,
@@ -148,6 +155,8 @@ impl Reports {
             answer,
             #[cfg(feature = "stick-save")]
             switch: Default::default(),
+            #[cfg(feature = "stick-save")]
+            listings: Default::default(),
             #[cfg(feature = "stick-save")]
             hear: 0,
         }))
@@ -186,7 +195,11 @@ impl Reports {
             #[cfg(feature = "usb-crash-test")]
             give(note, user::stick::wiring::TEST_CONTROLLER, SIGNAL, user::link::usb::BIT_TEST_XHCI),
         ];
-        let started = start_on_kept(boot, "usbread", u64::from(running.place), gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+        let argument = u64::from(running.place);
+        // In seconds, above the port. Between two drivers nothing is listed.
+        #[cfg(feature = "stick-save")]
+        let argument = argument | self.listings.no_saves_before(running.place, OFTEN, clock()).div_ceil(1_000_000_000) << 32;
+        let started = start_on_kept(boot, "usbread", argument, gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // `usbread` has the only one now.
         delete(disk).map_err(|_| "could not delete")?;
         let Some((domain, budget)) = started else {

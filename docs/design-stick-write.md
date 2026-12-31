@@ -140,10 +140,19 @@ In every case the other files are as they were. A dirty stick is refused from th
 checked it. Two things `fat` cannot promise: that a sector is written whole, and that the stick's flush means it. A
 torn directory sector can damage other files' entries.
 
-**Some 15 saves in 10 minutes, and no more.** `xhci` lists a stick anew when its driver changes, so twice for a save,
-and turns off a port that lists 30 in 10 minutes (`xhci/src/bus/mod.rs`, `LISTINGS`), as it would for one that comes
-and goes by itself. What was saved stays; the stick must be taken out and put in again. An exchange is not hidden by
-it: a stick that left has another connection, however soon it, or another, is back.
+**Some 12 saves in 10 minutes, and no more.** `xhci` lists a stick anew when its driver changes, so twice for a save,
+and turns off a port that lists more than 30 in 10 minutes (`xhci/src/bus/mod.rs`, `LISTINGS`). So that nobody loses
+the port by saving, `usbroot` counts too, and tells each `usbread` as it starts until when `SAVE` is to be refused:
+"too many saves in a short time: try again in N minutes", before anything is switched. Four listings are left for a
+stick put in anew. An exchange is not hidden by the new listing: a stick that left has another connection.
+
+**For the owner, before this is folded into `full`: do planned changes of driver count?**
+
+- **They count, as now.** One rule in `xhci`, which believes nobody: whatever makes a port list again and again, a
+  stick, a cable or a fault in `usbroot`, is stopped. The price is 12 saves in 10 minutes.
+- **They do not.** `usbroot` says "planned" as it ends a driver, and any number may be saved. The rule still stops a
+  stick that comes and goes by itself, but no longer a `usbroot` that switches without end, or one that a captured
+  `usbread` makes switch: that one needs a limit of its own then.
 
 `usbput` that says nothing for 150 s is ended, as `usbfat` is, and the shell waits a little longer than that for
 `COMMIT`. A stick so slow that 4 MiB take longer ends as "may be saved".
