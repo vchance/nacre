@@ -31,7 +31,7 @@ show <file> [n]      what is in a file, or was in its version n
 versions <file>      its earlier versions; of a folder, the names gone from it
 restore <file> [n]   bring a version back; without n, a removed file
 info <file>          its size, times, versions and marks
-access               what running programs were given to read
+access               what running programs were given, and how
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none
                      files of a removed folder are not listed, but kept
