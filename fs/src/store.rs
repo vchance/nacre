@@ -32,8 +32,8 @@ pub(crate) struct Space {
     touched_free: Runs,
     touched_waiting: BTreeMap<u64, Runs>,
     touched_waiting_runs: usize,
-    /// Calls of [`Self::defer`] that added a run, since the tables were last
-    /// written.
+    /// The entries [`Self::defer`] has added to those to be written, since
+    /// the tables were last written.
     deferred: usize,
 }
 
@@ -122,6 +122,9 @@ impl Space {
     /// file given up takes few entries here and on the disk.
     pub fn defer(&mut self, sequence: u64, start: u64, count: u64) -> Result<(), Error> {
         let end = self.in_range(start, count)?;
+        // A run that joins one already waiting is one entry more to write all
+        // the same, the one that is gone.
+        let touched = self.touched_waiting_runs;
         let runs = self.waiting.get(&sequence);
         let before = runs.and_then(|runs| runs.at_or_before(start));
         let after = runs.and_then(|runs| runs.from(start).next());
@@ -142,7 +145,7 @@ impl Space {
         }
         self.waiting.entry(sequence).or_default().insert(first, length);
         self.touch_waiting(sequence, first);
-        self.deferred += usize::from(length == count);
+        self.deferred += self.touched_waiting_runs - touched;
         self.waiting_blocks += count;
         Ok(())
     }
@@ -214,15 +217,20 @@ impl Space {
     pub fn take_touched(&mut self) -> (Vec<(u64, Option<u64>)>, Vec<((u64, u64), Option<u64>)>) {
         let free = core::mem::take(&mut self.touched_free);
         let waiting = core::mem::take(&mut self.touched_waiting);
-        self.touched_waiting_runs = 0;
+        let entries = core::mem::take(&mut self.touched_waiting_runs);
         self.deferred = 0;
-        let free = free.iter().map(|(at, _)| (at, self.free.get(at))).collect();
-        let waiting = waiting
-            .iter()
-            .flat_map(|(&sequence, runs)| runs.iter().map(move |(at, _)| (sequence, at)))
-            .map(|(sequence, at)| ((sequence, at), self.waiting.get(&sequence).and_then(|runs| runs.get(at))))
-            .collect();
-        (free, waiting)
+        // Sized first: a list grown by doubling is half as large again while
+        // it is made.
+        let mut now_free = Vec::with_capacity(free.len());
+        now_free.extend(free.iter().map(|(at, _)| (at, self.free.get(at))));
+        let mut now_waiting = Vec::with_capacity(entries);
+        now_waiting.extend(
+            waiting
+                .iter()
+                .flat_map(|(&sequence, runs)| runs.iter().map(move |(at, _)| (sequence, at)))
+                .map(|(sequence, at)| ((sequence, at), self.waiting.get(&sequence).and_then(|runs| runs.get(at)))),
+        );
+        (now_free, now_waiting)
     }
 
     /// The runs given up and not written yet, those matured aside.

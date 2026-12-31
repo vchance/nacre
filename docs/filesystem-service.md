@@ -563,10 +563,11 @@ real one. Cutting such a change into
 several requests of the service's own loop, with others served between them, is
 work for later.
 
-Not bounded by any of this: the pool's map of its free space, about 8 bytes
-a free or waiting run. By measurement and extrapolation the service opens up to
-about 2.5 million runs and has room to work up to about 2 million; a drive can
-have that many only with more than 16 GiB in pieces of one block. Nor the
+Not bounded by any of this: the pool's map of its free space, 8 bytes a free
+or waiting run just after opening and, as the drive is used, 12 to 16 (21 where
+it has thinned out badly; calculated). The service opens some 2 million runs
+and has room to work with about 1 million; a drive can have that many only with
+more than 8 GiB in pieces of one block. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
