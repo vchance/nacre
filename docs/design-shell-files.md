@@ -203,7 +203,9 @@ folder of 10,000 names with 10,102 commits, against 270 for `files`.
 the shell says `NAME is kept: keep off NAME first`, before anything is fetched
 or copied. Changing it in place works (`write`, a program that writes into it).
 A program that saves by writing a new file and renaming it over the old one
-removes the old one first, so it gets the error and the file is as it was
+removes the old one first, so it gets the error (`EPERM`) and the file is as it
+was; nor does a program move a kept file, so none can set it aside and put its
+own there
 (owner, 2026-12-31: the simple way). Every version is held, so a kept file that
 is written often fills the drive; then writes say the disk is full, and `keep
 off` and `remove` still work. A copy of a kept file is not kept. `keep` needs

@@ -1639,6 +1639,16 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &from)?;
                     alive(fs, Some(&mut *txn), &to)?;
+                    // A program does not move a kept file: what it could not
+                    // remove would go to another name, and one of its own take
+                    // its place (the POSIX layer does so for a file that is
+                    // removed or replaced while open).
+                    if session.grant & DERIVED_BADGE != 0
+                        && let Ok(moved) = fs.lookup(Some(&mut *txn), &from, &name)
+                        && fs.stat(Some(&mut *txn), &moved)?.flags.has(FileFlags::NEVER_PURGE)
+                    {
+                        return Err(nacre_fs::Error::NeverPurge.into());
+                    }
                     Ok(fs.rename(txn, &from, &name, &to, &new_name)?)
                 });
                 done(0, sequence)

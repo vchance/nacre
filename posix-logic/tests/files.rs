@@ -374,6 +374,32 @@ fn a_file_removed_or_replaced_while_open_is_read_until_closed() {
     assert_eq!(pool.borrow_mut().read("out/x").unwrap(), b"new");
 }
 
+/// A kept file is written in place, and neither removed, replaced nor moved,
+/// open or not.
+#[test]
+fn a_kept_file_stays_under_its_name() {
+    let (mut files, pool) = start();
+    put(&mut files, "/out/deed", b"one").unwrap();
+    put(&mut files, "/out/new", b"new").unwrap();
+    {
+        let mut pool = pool.borrow_mut();
+        let handle = pool.ok(op::LOOKUP, [ROOT_HANDLE, 0, 8, 0], b"out/deed").0[0];
+        pool.ok(op::SET_NEVER_PURGE, [handle, 0, 1, 0], &[]);
+    }
+    put(&mut files, "/out/deed", b"two").unwrap();
+    for held in [false, true] {
+        let fd = held.then(|| files.open(b"/out/deed", 0).unwrap());
+        assert_eq!(files.remove(b"/out/deed", None), Err(EPERM), "held {held}");
+        assert_eq!(files.rename(b"/out/new", b"/out/deed"), Err(EPERM), "held {held}");
+        assert_eq!(files.rename(b"/out/deed", b"/out/aside"), Err(EPERM), "held {held}");
+        if let Some(fd) = fd {
+            files.close(fd).unwrap();
+        }
+    }
+    assert_eq!(list(&mut files, "/out").unwrap(), ["deed", "new"]);
+    assert_eq!(all(&mut files, "/out/deed").unwrap(), "two");
+}
+
 #[test]
 fn the_descriptors_run_out_and_the_handles_go_back() {
     let (mut files, _) = start();

@@ -312,7 +312,8 @@ Rules, each of which the engine's tests hold it to:
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
   later: setting needs `WRITE`, clearing `WRITE` and `HISTORY`, and a derived
   grant does neither. Such a file is **kept**: `REMOVE` of its last name
-  answers `NEVER_PURGE`, and no commit that alone holds a version of it, from
+  answers `NEVER_PURGE`, a derived grant cannot `RENAME` it either, and no
+  commit that alone holds a version of it, from
   before the mark or after, is dropped, to make room or by retention;
   `RETAIN` counts it among "left". The owner (12v.3) does not want that
   pinning: a kept version should hold that file's data only. The change is
