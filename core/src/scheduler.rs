@@ -2359,7 +2359,7 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// A line of the kernel's log, kept whole.
-    fn log(&self, message: fmt::Arguments) {
+    pub(crate) fn log(&self, message: fmt::Arguments) {
         self.console_write();
         let mut console = self.console.lock();
         let deferred = self.deferred.load(Acquire);

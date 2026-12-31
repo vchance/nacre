@@ -29,6 +29,12 @@ pub struct Transmit {
     /// Where in it the writing again has got to.
     again: Option<usize>,
     cuts: u8,
+    /// Whether a line cut by the kernel is to wait (`hold`) rather than be
+    /// written again at once, and whether one waits now.
+    holding: bool,
+    held: bool,
+    /// How many cuts were noticed in all.
+    noticed: u32,
 }
 
 impl Default for Transmit {
@@ -72,7 +78,29 @@ fn ends_at<const N: usize>(pending: &Ring<u8, N>) -> Option<usize> {
 
 impl Transmit {
     pub const fn new() -> Self {
-        Transmit { line: [0; KEPT], length: 0, again: None, cuts: 0 }
+        Transmit { line: [0; KEPT], length: 0, again: None, cuts: 0, holding: false, held: false, noticed: 0 }
+    }
+
+    /// Makes a line cut by the kernel wait to be written again until
+    /// `release` (`Settle` says when), so that it does not come in the middle
+    /// of a driver's next piece. Off by default.
+    pub fn hold(&mut self) {
+        self.holding = true;
+    }
+
+    /// Whether a line waits to be written again.
+    pub fn is_held(&self) -> bool {
+        self.held && self.again.is_some()
+    }
+
+    /// How many cuts were noticed in all (wrapping).
+    pub fn noticed(&self) -> u32 {
+        self.noticed
+    }
+
+    /// Lets a line that waits be written.
+    pub fn release(&mut self) {
+        self.held = false;
     }
 
     /// Asks `send`, with nothing, whether the open line was cut, and if so
@@ -93,6 +121,11 @@ impl Transmit {
     /// and the port's transmit interrupt is to be asked for.
     pub fn run<const N: usize>(&mut self, pending: &mut Ring<u8, N>, send: &mut dyn FnMut(&[u8]) -> Sent) -> bool {
         loop {
+            // A line cut by the kernel waits for its time; what is behind it
+            // waits too, as it did when the line went first.
+            if self.held && self.again.is_some() {
+                return false;
+            }
             let mut piece = [0; WRITE_MAX];
             let length = match self.again {
                 Some(at) => {
@@ -143,6 +176,15 @@ impl Transmit {
     }
 
     fn cut<const N: usize>(&mut self, pending: &mut Ring<u8, N>) {
+        self.noticed = self.noticed.wrapping_add(1);
+        self.cut_line(pending);
+        // Only a line alone is held: with output waiting behind it, it goes
+        // at once, as the prompt always did, and a busy driver cannot slow a
+        // long listing.
+        self.held = self.holding && self.again.is_some() && pending.is_empty();
+    }
+
+    fn cut_line<const N: usize>(&mut self, pending: &mut Ring<u8, N>) {
         // The kernel's line's end does for one that was about to end. What
         // sequences are before it are still to be sent: showing the cursor, say.
         if let Some(end) = ends_at(pending) {
@@ -237,6 +279,37 @@ mod tests {
         let (_, more) = run(&mut t, &mut pending, 0, &[]);
         assert!(more);
         assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn a_held_line_is_written_again_only_when_released() {
+        let mut t = Transmit::new();
+        t.hold();
+        let mut pending: Ring<u8, 256> = Ring::new_with(0);
+        let mut sent = Vec::new();
+        // "> ls" goes, then the kernel cuts it.
+        for byte in b"> ls" {
+            pending.push(*byte);
+        }
+        let cut_next = core::cell::Cell::new(false);
+        let mut send = |piece: &[u8]| {
+            if cut_next.replace(false) {
+                return Sent::Cut;
+            }
+            sent.push(piece.to_vec());
+            Sent::Took(piece.len())
+        };
+        assert!(!t.run(&mut pending, &mut send));
+        cut_next.set(true);
+        t.ask(&mut pending, &mut send);
+        assert!(t.is_held());
+        // Nothing goes while it is held, and no interrupt is wanted for it.
+        assert!(!t.run(&mut pending, &mut send));
+        assert_eq!(t.noticed(), 1);
+        t.release();
+        assert!(!t.is_held());
+        assert!(!t.run(&mut pending, &mut send));
+        assert_eq!(sent, [b"> ls".to_vec(), b"> ls".to_vec()]);
     }
 
     #[test]

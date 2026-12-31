@@ -137,6 +137,21 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   (so the reply says less than was offered), the line is then ended, and the next call begins a line with the
   name. Empty text takes 0. A line of 256 bytes is one line for the kernel; a terminal of 80 columns wraps it. When the console program writes (`CONSOLE_WRITE`) it
   ends a driver's open line first, and the driver's next piece begins a line with its name again.
+  The end of that line goes to the port a byte at a time if the port takes that (only the rest is sent the next
+  time), and while it has not all gone the console's text waits. A driver that opens half lines and never ends
+  them can therefore hold back the console's text on the serial port for as long as the port refuses the end;
+  it holds nothing back once the port takes a byte a call. The screen's row is ended by what the screen shows
+  (`Host::screen_break`: its own column), and only once the line is ended.
+  **The console's own line is written again late.** The console program learns that the kernel cut its line (a
+  prompt) and used to write it again at once, which ended a driver's open line between two of its pieces and tore
+  the line (`[usbroot] served, ...` after a prompt). It now waits 50 ms from the cut, or until a key is pressed
+  (`console::Settle`, host-tested; the wait is the interrupt thread's own wait for devices, with a deadline).
+  The kernel tells it of a cut once, when its own line was open, and a line that waits is not open, so the wait
+  is 50 ms from the *first* cut and cannot be made longer: a driver that talks for longer than that still gets
+  the prompt written into its lines. Only a line alone is held: with output waiting behind it, it goes at once
+  as before, so a busy driver does not slow a long listing. Known limit until the log ring (`log-ring`) keeps
+  a line whole in the kernel: a line is torn by the prompt after 50 ms, or by the shell printing a command's
+  output at that very moment, each piece with its name. The matrix is not loosened for it.
 - **Children of a supervisor print under its name.** A copy of the root task (`usbroot`, `netroot`) hands on the
   capability it holds, badge and all, so what the programs it starts print is tagged with the copy's name.
   They get no capability of their own for it. The matrix reads a `[usbroot] root: ` line as the root's, and a

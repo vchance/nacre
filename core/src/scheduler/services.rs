@@ -84,11 +84,14 @@ impl<H: Host> Scheduler<H> {
                 (0, false)
             }
             Some(mut console) => {
-                // A half line of a driver's is ended on the screen too.
-                if console.driver_line_open() {
+                let open = console.driver_line_open();
+                let done = console.program(bytes, H::serial_try_write);
+                // A half line of a driver's that this ended is ended on the
+                // screen too, and only then: while it stays open, the same
+                // badge goes on in it, on the row it has.
+                if open && !console.driver_line_open() {
                     H::screen_break();
                 }
-                let done = console.program(bytes, H::serial_try_write);
                 // Counted for admission only now that it has written, and
                 // with the console let go, whose rank is above the count's.
                 drop(console);

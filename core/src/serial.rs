@@ -172,6 +172,10 @@ pub struct SerialLine {
     /// How many bytes that open line has: one of 256 is ended, and the next
     /// call begins a line with its name.
     program_bytes: usize,
+    /// How many bytes of the `\r\n` that ends a driver's open line have gone to
+    /// the port (the console program's write ends it, a byte at a time if the
+    /// port takes that). Once one has, the line is ended for the badge as well.
+    ending: u8,
     /// What waits to be written (`docs/design-log-ring.md`).
     pub(crate) out: Outbox,
 }
@@ -193,7 +197,7 @@ impl Break {
 
 impl SerialLine {
     pub const fn new() -> Self {
-        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None, program_bytes: 0, out: Outbox::new() }
+        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None, program_bytes: 0, ending: 0, out: Outbox::new() }
     }
 
     /// The program's `bytes`, given to `write`, which takes what the port does
@@ -203,16 +207,23 @@ impl SerialLine {
         if core::mem::take(&mut self.cut) {
             return (0, true);
         }
+        // Asking whether the line was cut writes nothing, and ends nothing.
+        if bytes.is_empty() {
+            return (0, false);
+        }
         // A line of a driver's, through a print capability, is open: it is
         // ended first, and does not go on after this text without its name.
-        // Only once both bytes of the line's end went: otherwise the line
-        // stays open, nothing of this text is taken, and the caller asks again.
+        // Only once both bytes of the line's end went does the text go: the
+        // bytes that did are remembered, and only the rest is sent the next
+        // time. Until then nothing of the text is taken.
         if self.program.is_some() {
-            if write(b"\r\n") < 2 {
+            let rest = &b"\r\n"[usize::from(self.ending)..];
+            let sent = write(rest).min(rest.len());
+            self.ending += sent as u8;
+            if self.ending < 2 {
                 return (0, false);
             }
-            self.program = None;
-            self.program_bytes = 0;
+            (self.program, self.program_bytes, self.ending) = (None, 0, 0);
         }
         let taken = write(bytes).min(bytes.len());
         for &byte in &bytes[..taken] {
@@ -245,7 +256,7 @@ impl SerialLine {
     /// Otherwise what `kernel` writes, which ends any other line, and the tag
     /// is due.
     pub fn tagged_start(&mut self, badge: u64) -> (Break, bool) {
-        if self.program == Some(badge) && self.program_bytes < MAX_OPEN {
+        if self.program == Some(badge) && self.ending == 0 && self.program_bytes < MAX_OPEN {
             return (Break { bytes: [0; 8], length: 0 }, false);
         }
         (self.kernel(), true)
@@ -260,7 +271,7 @@ impl SerialLine {
     /// may have: what is left of the open line of that badge up to 256, or 256
     /// for a line that starts. So a line is never longer than 256 bytes of text.
     pub fn room(&self, badge: u64) -> usize {
-        if self.program == Some(badge) && self.program_bytes < MAX_OPEN {
+        if self.program == Some(badge) && self.ending == 0 && self.program_bytes < MAX_OPEN {
             MAX_OPEN - self.program_bytes
         } else {
             MAX_OPEN
@@ -276,6 +287,7 @@ impl SerialLine {
     /// After the piece: whether it left the line open.
     pub fn tagged_wrote(&mut self, badge: u64, open: bool, written: usize) {
         self.program = open.then_some(badge);
+        self.ending = 0;
         self.program_bytes = if open { self.program_bytes + written } else { 0 };
     }
 
@@ -295,11 +307,13 @@ impl SerialLine {
         if self.coloured {
             add(b"\x1b[0m");
         }
-        if self.open || self.program.is_some() {
+        if self.open {
             add(b"\r\n");
+        } else if self.program.is_some() {
+            // What of the end of a driver's line has not gone.
+            add(&b"\r\n"[usize::from(self.ending)..]);
         }
-        self.program = None;
-        self.program_bytes = 0;
+        (self.program, self.program_bytes, self.ending) = (None, 0, 0);
         // A colour alone too: writing the line again brings it back.
         self.cut |= self.open || self.painted || escaped;
         (self.within, self.open) = (Within::Nothing, false);

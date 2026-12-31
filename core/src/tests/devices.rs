@@ -899,30 +899,44 @@ fn a_drivers_open_line_is_ended_before_the_console_programs_text_and_does_not_go
 }
 
 #[test]
-fn a_drivers_open_line_stays_open_until_both_bytes_of_its_end_went() {
-    let mut line = crate::serial::SerialLine::new();
-    line.tagged_start(7);
-    line.tagged_wrote(7, true, 5);
-    // A port that takes none, or one byte: nothing of the text is taken, the
-    // line stays open, and the caller asks again.
-    for room in [0usize, 1] {
+fn a_drivers_open_line_is_ended_a_byte_at_a_time_and_only_the_rest_is_sent() {
+    let take = |line: &mut crate::serial::SerialLine, text: &[u8], room: usize| {
         let mut out = Vec::new();
-        let (taken, cut) = line.program(b"hi\n", |bytes| {
+        let done = line.program(text, |bytes| {
             let n = bytes.len().min(room);
             out.extend_from_slice(&bytes[..n]);
             n
         });
-        assert_eq!((taken, cut), (0, false), "port takes {room}");
-        assert_eq!(out.len(), room);
-        // Still the driver's: the next piece of it goes on with no new tag.
-        assert!(!line.tagged_start(7).1, "port takes {room}");
-    }
-    // Both bytes taken: ended, and the text goes.
-    let mut out = Vec::new();
-    let (taken, cut) = line.program(b"hi\n", |bytes| {
-        out.extend_from_slice(bytes);
-        bytes.len()
-    });
-    assert_eq!((taken, cut), (3, false));
-    assert_eq!(out, b"\r\nhi\n");
+        (done, out)
+    };
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    // A port that takes none: nothing of the text, nothing of the end; the line
+    // is still the driver's, and its next piece goes on with no new tag.
+    assert_eq!(take(&mut line, b"hi\n", 0), ((0, false), vec![]));
+    assert!(!line.tagged_start(7).1);
+    assert_eq!(line.room(7), 256 - 5);
+    // A port that takes one byte a call: the `\r` goes, the text waits...
+    assert_eq!(take(&mut line, b"hi\n", 1), ((0, false), b"\r".to_vec()));
+    // ... and the line counts as ended for its badge from then on: no more
+    // is added to it, and what of its end is left goes before the next tag.
+    assert_eq!(line.room(7), 256);
+    // The next call sends only the `\n`, and then the text goes, a byte a write.
+    assert_eq!(take(&mut line, b"hi\n", 1), ((1, false), b"\nh".to_vec()));
+    assert_eq!(take(&mut line, b"i\n", 1), ((1, false), b"i".to_vec()));
+    // Another driver's tag, or the kernel's line, after one byte of the end
+    // went, sends the other.
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    take(&mut line, b"x", 1);
+    let (before, tagged) = line.tagged_start(7);
+    assert!(tagged);
+    assert_eq!(before.bytes(), b"\n");
+    // All at once: ended and the text goes.
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    assert_eq!(take(&mut line, b"hi\n", usize::MAX), ((3, false), b"\r\nhi\n".to_vec()));
 }
