@@ -70,7 +70,41 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
         if crash && gone > 0 { windows.push((at, fs.device().log().len(), before, after)); }
     }
     let ended = fs.checkpoint();
-    if ended.is_ok() { sound(&mut fs, "at the end")?; }
+    println!("seed {seed}: ended {ended:?}");
+    if ended.is_ok() && sound(&mut fs, "at the end").is_err() {
+        // What a person sees of it: every kept commit and every version listed.
+        let all = kept(&mut fs);
+        println!("seed {seed}: WRONG {:?}; {} commits kept", sound(&mut fs, "at the end"), all.len());
+        let root = fs.root();
+        let (mut same, mut changed, mut unread, mut listed, mut files) = (0, 0, 0, 0, 0);
+        for &c in &all {
+            let dir = fs.open_at(&root, c).unwrap();
+            match hash_at(&mut fs, &dir) {
+                Ok(h) => match hashes.get(&c) { Some(w) if *w == h => same += 1, _ => { println!("commit {c} reads differently"); changed += 1 } },
+                Err(e) => { println!("commit {c}: {e}"); unread += 1 }
+            }
+        }
+        for n in 0..12 {
+            let name = format!("f{n}");
+            if let Ok(file) = fs.lookup(None, &root, &name) {
+                files += 1;
+                match fs.read(None, &file, 0, 1 << 20) { Ok(_) => {} Err(e) => println!("head {name}: {e:?}") }
+                match fs.versions(&file) {
+                    Ok(v) => { listed += v.len(); for one in v { println!("{name} id {} version changed {} commit {:?} size {}", file.id(), one.changed, one.commit, one.size); if let Some(c) = one.commit { let dir = fs.open_at(&root, c).unwrap(); match fs.lookup(None, &dir, &name).and_then(|f| fs.read(None, &f, 0, 1 << 20)) { Ok(b) => { if b.len() as u64 != one.size.min(1 << 20) { println!("  WRONG length {} of {}", b.len(), one.size) } } Err(e) => println!("  read {e:?}") } } } }
+                    Err(e) => println!("versions of {name}: {e:?}"),
+                }
+            }
+        }
+        println!("seed {seed}: commits same {same}, differ {changed}, unreadable {unread}; {files} files, {listed} versions listed");
+        // Whether it goes on, and whether giving up the history clears it.
+        let mut t = fs.begin();
+        let new = fs.create_file_with(&mut t, &root, "after", 12).and_then(|f| fs.write(&mut t, &f, 0, &[7; 9000]));
+        println!("write after: {new:?} {:?}; failed {}", fs.commit(t, Durability::Durable), fs.info().failed);
+        for c in kept(&mut fs) { if c != fs.head() { let _ = fs.unpin("p0"); let _ = fs.unpin("p1"); let _ = fs.unpin("p2"); if let Err(e) = fs.drop_commit(c) { println!("drop {c}: {e:?}") } } }
+        fs.checkpoint().unwrap();
+        println!("after giving up the history: {:?}, {} commits", sound(&mut fs, "then"), kept(&mut fs).len());
+        return Err("seen".into());
+    }
     if crash {
         let events: Vec<Event> = fs.device().log().to_vec();
         let mut picks: Vec<(usize, usize)> = vec![];
