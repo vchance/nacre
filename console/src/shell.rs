@@ -34,7 +34,10 @@ info <file>          its size, times, versions and marks
 keep <file>          it cannot be removed or replaced, and no version of it
                      is given up, until `keep off <file>`. Changing it in
                      place works; a program that saves by writing a new file
-                     and renaming it over the old one gets an error
+                     and renaming it over the old one gets an error. One that
+                     may write above its folder can still rename the folder
+                     and put another file at the old path; the kept one stays
+                     whole under the new
 access               what running programs were given to read
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none

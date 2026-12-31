@@ -1637,6 +1637,11 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let new_name = String::from(text(&buffer[first..input])?);
                 let (from, to) = (session.handle(a)?, session.handle(c)?);
                 let derived = session.grant & DERIVED_BADGE != 0;
+                // Whether what it moves is kept cannot be looked at without
+                // the right to look up.
+                if derived && !from.rights().has(Rights::LOOKUP) {
+                    return refuse(status::DENIED);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &from)?;
                     alive(fs, Some(&mut *txn), &to)?;

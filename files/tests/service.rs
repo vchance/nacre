@@ -1356,6 +1356,21 @@ fn what_derive_refuses() {
     assert_eq!(derive(&mut rig, shell, &[(inside, READING)], 0), Err(status::FULL));
 }
 
+/// A kept file is not renamed by a program, so one that cannot be asked
+/// whether it is kept renames nothing.
+#[test]
+fn a_derived_grant_that_cannot_look_up_renames_nothing() {
+    let (mut rig, shell, _, out) = granting();
+    let file = rig.create(shell, out, "f", kind::FILE);
+    rig.ok(shell, op::SET_NEVER_PURGE, [file, 0, 1, 0], &[]);
+    let badge = derive(&mut rig, shell, &[(out, WRITING & !Rights::LOOKUP.0)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::DENIED);
+    let badge = derive(&mut rig, shell, &[(out, WRITING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::NEVER_PURGE);
+}
+
 #[test]
 fn a_derived_grant_has_one_session_and_ends_with_underive() {
     let (mut rig, shell, inside, _) = granting();
