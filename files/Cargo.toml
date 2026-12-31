@@ -28,3 +28,7 @@ harness = false
 [[test]]
 name = "large_commit"
 harness = false
+
+[[test]]
+name = "open_pieces"
+harness = false
