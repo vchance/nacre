@@ -14,8 +14,16 @@
 //! that took the loan back watches, on its own clock, how long the server
 //! still runs.
 //!
-//! The bounds are wide, several times what is owed: a host that runs the
-//! machine late passes, and a timer left as it was does not.
+//! **This boot does not prove that the core is told.** The loan puts the server
+//! on its caller's core, and waking the caller there interrupts that core
+//! anyway: boots pass with the kick to it removed. The kick is proved by the
+//! Loom model `loom_a_loan_taken_back_reaches_the_servers_timer` alone. What
+//! the boot shows is that the server is then held to its own budget.
+//!
+//! The bounds are wide, several times what is owed, so that a host that runs
+//! the machine late passes. A server that runs on for less than `BOUND_NS`
+//! after the loan is taken back is not caught, nor one that does so within a
+//! `DELETE` of up to `DELETE_NS`.
 //!
 //! **What this does not show.** `REPLY_INFO`, and every other call that needs
 //! the capability tables or the world lock, can wait while another core holds
@@ -47,22 +55,20 @@ const BOUND_NS: u64 = 15 * MS;
 /// says when the server ran. Over a longer one the watching thread was not
 /// running all the time, and a count that moved says nothing of when.
 const CLOSE_NS: u64 = 3 * MS;
-/// How long the server is watched: past what the caller's budget lets it run,
-/// and well before its own next period.
-const WATCH_NS: u64 = 80 * MS;
-/// The watching thread's budget: past all it does in a round, so that it is not
-/// off its core for want of it. Over a long period, as much is admitted as a
-/// small part of the core.
-const WATCHER_NS: u64 = 100 * MS;
-const WATCHER_PERIOD_NS: u64 = 1000 * MS;
+/// How long the server is watched after `DELETE`: past `BOUND_NS`, by which a
+/// server still on the loan is told from one on its own budget.
+const WATCH_NS: u64 = 25 * MS;
 /// A pause of the watcher that ends sooner than this after the loan is taken
 /// back hides nothing: the server may run then.
 const SETTLE_NS: u64 = 5 * MS;
 /// A `DELETE` that takes longer leaves too little seen of what the server did
 /// right after the loan was taken back.
 const DELETE_NS: u64 = 10 * MS;
+/// A take-back that ends later than this after the server began leaves too
+/// little of the loan to tell a server that stays on it from one sent home.
+const LATE_NS: u64 = 20 * MS;
 /// The rounds of a kind that must be judged, and how many are tried for them.
-const JUDGED: u32 = 3;
+const JUDGED: u32 = 2;
 const TRIES: u32 = 10;
 /// The first round's caller, and what it may use: less than the 10 ms time
 /// slice, whose end sets a core's timer anew, so that a timer the call left
@@ -99,6 +105,10 @@ static RAN: AtomicU64 = AtomicU64::new(0);
 /// took.
 static HOLES: AtomicU64 = AtomicU64::new(0);
 static TOOK: AtomicU64 = AtomicU64::new(0);
+/// When the server began on its caller's context, and how long after that the
+/// `DELETE` ended.
+static BEGAN: AtomicU64 = AtomicU64::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
 static CALLERS: AtomicU64 = AtomicU64::new(0);
 static SERVERS: AtomicU64 = AtomicU64::new(0);
 /// Signalled to the server once its call waits, and by the server once it holds
@@ -144,6 +154,7 @@ extern "C" fn server(_: usize) -> ! {
         SEEN[0].store(u64::from(taken.message.flags & flags::LENT), SeqCst);
         match TURNS.load(SeqCst) {
             0 => {
+                BEGAN.store(clock(), SeqCst);
                 let _ = signal(HELD.load(SeqCst));
                 while STOP.load(SeqCst) == 0 {
                     COUNT.fetch_add(1, SeqCst);
@@ -203,7 +214,9 @@ extern "C" fn taker(_: usize) -> ! {
     let began = clock();
     let _ = delete(REPLY.load(SeqCst));
     if TURNS.load(SeqCst) == 0 {
-        TOOK.store(clock() - began, SeqCst);
+        let ended = clock();
+        TOOK.store(ended - began, SeqCst);
+        LATE.store(ended - BEGAN.load(SeqCst), SeqCst);
         let (ran, holes) = watch();
         RAN.store(ran, SeqCst);
         HOLES.store(holes, SeqCst);
@@ -220,7 +233,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     for seen in &SEEN {
         seen.store(0, SeqCst);
     }
-    for word in [&COUNT, &STOP, &RAN, &HOLES, &TOOK] {
+    for word in [&COUNT, &STOP, &RAN, &HOLES, &TOOK, &BEGAN, &LATE] {
         word.store(0, SeqCst);
     }
     TURNS.store(if elsewhere { 0 } else { turns() }, SeqCst);
@@ -257,7 +270,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     thread_start(threads[0], caller, top(1), 0)?;
     let mut ending = 2;
     if elsewhere {
-        context_set_reservation(contexts[2], 1, WATCHER_NS, WATCHER_PERIOD_NS)?;
+        context_set_reservation(contexts[2], 1, LARGE_NS, PERIOD_NS)?;
         let third = thread_create(BUDGET)?;
         context_bind(contexts[2], third)?;
         thread_start(third, taker, top(3), 0)?;
@@ -277,7 +290,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     if !elsewhere {
         delete(slots[1])?;
     }
-    crate::let_contexts_go(if elsewhere { WATCHER_PERIOD_NS } else { PERIOD_NS })?;
+    crate::let_contexts_go(PERIOD_NS)?;
     delete(stacks)?;
     Ok(seen)
 }
@@ -301,20 +314,23 @@ fn second_core() -> Result<bool, Error> {
 /// each says what `runs_on` does, that the server ran on for longer than
 /// `BOUND_NS` or did not. A round that saw it do so is
 /// judged whatever else; one that did not is judged only if the watcher had no
-/// pause that could have hidden it. False, and said why, if not.
+/// pause that could have hidden it and the take-back was soon enough. False, and said why, if not.
 fn taken_back(servers: u64, runs_on: bool, wanted: u32) -> Result<bool, Error> {
     let mut judged = 0;
     for _ in 0..TRIES {
         let [lent, after, _, used] = round(LARGE_NS, servers, true)?;
         let ran = RAN.load(SeqCst);
         let (holes, took) = (HOLES.load(SeqCst), TOOK.load(SeqCst));
+        let late = LATE.load(SeqCst);
         let long = ran > BOUND_NS;
-        let seen = long || holes == 0 && took <= DELETE_NS;
-        let sound = lent != 0 && after == 0 && used >= LEAST_NS;
+        let seen = long || holes == 0 && took <= DELETE_NS && late <= LATE_NS;
+        // `u64::MAX`: the server could not read what it had used.
+        let sound = lent != 0 && after == 0 && used >= LEAST_NS && used != u64::MAX;
         println!(
-            "donation: the server was seen to run {} us after its loan was taken back; the watcher paused {holes} times, DELETE took {} us{}",
+            "donation: the server was seen to run {} us after its loan was taken back; the watcher paused {holes} times, DELETE took {} us and ended {} us after the server began{}",
             ran / 1000,
             took / 1000,
+            late / 1000,
             if seen { "" } else { ": not judged" }
         );
         if !sound || seen && long != runs_on {
@@ -368,6 +384,8 @@ fn test() -> Result<(), Error> {
 /// Runs the test and prints what it saw.
 pub fn run() {
     if let Err(error) = test() {
+        // The server of the round that failed may still be spinning.
+        STOP.store(1, SeqCst);
         println!("donation: WRONG, {error:?}");
     }
 }
