@@ -80,6 +80,12 @@ jobs:
         with:
           cache-bin: false
           workspaces: ". -> target"
+      # The WebAssembly runner (docs/design-wasm-programs.md, part 2a): built only when its machines are asked for.
+      - name: The wasm runner's test programs
+        if: ${{ contains(inputs.only, 'wasm1') }}
+        run: |
+          out=$(scripts/wasm-build.sh "$RUNNER_TEMP/w1" | tail -1)
+          echo "W1_DIR=$out" >> "$GITHUB_ENV"
       - name: QEMU, firmware and device tree compiler
         run: |
           need="qemu-system-x86_64 qemu-system-aarch64 dtc"

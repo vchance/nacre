@@ -7752,6 +7752,60 @@ def run_posix(machine, name, log, timeout):
     return text, problems
 
 
+def wasm1_machine(smash=False):
+    """The WebAssembly runner, part 2a (docs/design-wasm-programs.md): `w1` is read from the pool and run once, and says what the
+    clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
+    host frame on purpose and the domain must end with the shell at its prompt again. Built by scripts/wasm-build.sh (W1_DIR)."""
+    return dict(shell_files_machine(), name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
+                what="smash" if smash else "w1",
+                note="the runner: a host frame that overflows its fiber stack ends the domain, not the heap beside it" if smash
+                else "the runner: a component is given the monotonic clock and insecure random numbers, and refused the date; the depth of host frames")
+
+
+def run_wasm1(machine, name, log, timeout):
+    """One boot of `full` with `w1` and `w1-smash` (the folder W1_DIR, from scripts/wasm-build.sh) on its disk: `run --mem 12M /bin/w1`."""
+    folder = os.environ.get("W1_DIR")
+    if not folder:
+        raise SystemExit("W1_DIR names the folder of scripts/wasm-build.sh")
+    files = {}
+    for program in ("w1", "w1-smash"):
+        with open(os.path.join(folder, program), "rb") as f:
+            files["bin/" + program] = f.read()
+    smash = machine["what"] == "smash"
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    if smash:
+        script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1-smash\r"),
+                  (["w1-smash: about to overflow a host frame", "> "], None)]
+    else:
+        script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1\r"),
+                  (["w1 start", "w1 clocks ok", "w1 random ok", "w1 depth ok", "w1 refusal ok", "w1 all done in", "> "], None)]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"w1 programs: {', '.join(f'{k} {len(v)} bytes' for k, v in files.items())}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "w1" in line or "fault" in line.lower()), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if smash and ("survived" in text or "the call came back" in text or "exited with code" in text):
+        problems.append("the program lived through the overflow of a host frame")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def posix_arm_machine():
     machine = log_machine("arm-posix-start", "shell",
                           "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
@@ -16170,7 +16224,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
