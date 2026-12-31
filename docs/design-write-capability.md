@@ -157,8 +157,9 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   the prompt written into its lines. Output that comes while the line waits waits with it: that
   is the rule (otherwise the shell's "made the folder " is cut by a driver's line and painted again at once, four
   times, and neither line is whole). So that a driver which prints often cannot make a long listing crawl, after
-  a line that was held with output behind it was let go the next 500 ms hold no such line again (a prompt with
-  nothing behind it is always held): at most a tenth more time. Known limit until the log ring (`log-ring`) keeps
+  a line that was held with output behind it, or with output that came while it was held, was let go, the next
+  500 ms hold no such line again (a prompt with nothing behind it is always held): at most a tenth more time
+  (50 of every 550 ms). Known limit until the log ring (`log-ring`) keeps
   a line whole in the kernel: a line is torn by the prompt after 50 ms, or by the shell printing a command's
   output at that very moment, each piece with its name. The matrix is not loosened for it.
 - **Children of a supervisor print under its name.** A copy of the root task (`usbroot`, `netroot`) hands on the
