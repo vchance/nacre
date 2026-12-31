@@ -99,12 +99,22 @@ pub fn window_published() {
     unsafe { asm!("dsb nsh", "isb", options(nostack)) };
 }
 
+/// The operand of a TLB invalidation by address, for the page at `at`: bits
+/// 55:12 of the address in bits 43:0, and nothing above. Bits 47:44 are a hint
+/// at the table level where the core has FEAT_TTL, and with a wrong hint it
+/// need not forget anything; the ones at the top of a kernel address, left
+/// there by a plain shift, are such a hint. Zero says "no hint".
+const fn tlbi_page(at: usize) -> usize {
+    (at >> 12) & ((1 << 44) - 1)
+}
+const _: () = assert!(tlbi_page(0xffff_8000_0000_1000) == 0xff8_0000_0001);
+
 /// After clearing a window entry: forgets, on this core only, any translation
 /// of the page at `at`, for every ASID.
 pub fn window_flush(at: usize) {
     // SAFETY: a TLB invalidation by address, local to this core (no `is`).
     unsafe {
-        asm!("dsb nsh", "tlbi vaae1, {}", "dsb nsh", "isb", in(reg) at >> 12, options(nostack));
+        asm!("dsb nsh", "tlbi vaae1, {}", "dsb nsh", "isb", in(reg) tlbi_page(at), options(nostack));
     }
 }
 
@@ -123,7 +133,7 @@ pub fn kernel_unmapped(at: usize) {
     // SAFETY: a TLB invalidation by address, broadcast (`is`), with the
     // barriers that order it after the entry's clearing and complete it.
     unsafe {
-        asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) at >> 12, options(nostack));
+        asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) tlbi_page(at), options(nostack));
     }
 }
 
