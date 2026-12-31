@@ -150,8 +150,8 @@ gave back. **Checked in the code:** `supervise_storage` (`reap_driver`, `reap_fi
 - **A capability to a domain given away** (`DOMAIN_GIVE`). The payer stays the creator, as for pages. The
   receiver's threads in it are charged to the receiver's own budget, not the giver's.
 - **Endpoints without a place.** Yes: a thread's fault handler (1) and a region's pager binding (128 a
-  domain) hold one with no table place. (A queued message names the sender's capability, `ipc::Transfer`;
-  I read that as holding no reference of its own, **not traced**.) All per domain and thread, so at most
+  domain) hold one with no table place. A queued message holds none (`ipc::Transfer` is a slot and an id in
+  the sender's table). A blocked caller's reply object is one per thread. All per domain and thread, so at most
   (64 + 128 + 1) a domain + 1 a thread: about 200 with the default share, 400 for both `run` programs, of
   1,024. **Not counted in step 1**; count them if the default domains exceed 1 or a boot shows the OS
   using over 500.
@@ -197,4 +197,4 @@ So: this first, then L4.
 
 Checked: chunk assert (step 1); 68 is `PRINT` in `write-capability` (ABI 6.0), so `LIMITS` is 69; only root holds `DeviceControl`, and gives it
 to drivers (`root.rs` 485, 2275, 2288, `supervise_storage` 236, `usbsave` 346), never to `run`.
-Not verified: real thread counts (no boot was run); whether a queued message holds an endpoint.
+Not verified: real thread counts (the boot is running).
