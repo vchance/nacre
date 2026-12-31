@@ -12171,6 +12171,8 @@ def run_full_versions(machine, name, log, timeout):
         b.until(r"demo: at code .*$")
         time.sleep(1)
         b.serial("\x1d")
+        # What is typed before the shell has the console again is demo's.
+        b.until(r"console taken back: \d+ is still running$")
         number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
         b.answered("access", f"{number} demo", "read  docs", "read  note")
         b.ended(b.start(f"end {number}"))
