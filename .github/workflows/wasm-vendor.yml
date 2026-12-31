@@ -50,4 +50,5 @@ jobs:
             third_party
             THIRD-PARTY-NOTICES
             wasm/Cargo.lock
+          include-hidden-files: true
           retention-days: 7
