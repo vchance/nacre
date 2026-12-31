@@ -1073,6 +1073,9 @@ mod machine {
         MAPPED.lock().unwrap().len()
     }
 
+    /// Kicks asked for by `reschedule`.
+    pub static KICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     pub fn advance(ns: u64) {
         NOW.fetch_add(ns, SeqCst);
     }
@@ -1232,7 +1235,9 @@ impl Host for LoomHost {
         fn dequeue(_: ThreadId) -> bool {
             false
         }
-        fn reschedule(_: usize) {}
+        fn reschedule(_: usize) {
+            super::machine::KICKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         fn device_memory_allowed(_: usize, _: usize) -> bool {
             false
         }
@@ -1261,7 +1266,8 @@ use machine::{CORE, DEADLINES, FRESH_FROM, LoomHost, RUNS, SERIAL, UNMASKED, fre
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::object::Object;
-use crate::scheduler::{After, Event, NONE, Scheduler, State, WORDS, call, kind, status};
+use crate::scheduler::{After, BUDGET_SLOT, Event, NO_SLOT, NONE, Scheduler, State, WORDS, call, kind, status};
+use crate::space::USER_BASE;
 use crate::timer::NEVER;
 
 type Sched = Scheduler<LoomHost>;
@@ -5012,6 +5018,88 @@ fn loom_a_budget_running_out_racing_a_middle_callers_deadline() {
         assert_eq!(ranks, [crate::queue::Rank::band(level)]);
         assert_eq!(queued(d.v)[0][0], status::TIMED_OUT);
         s.check_waits();
+    });
+}
+
+/// What the core of a thread does when an interrupt takes it from its program
+/// (`kernel/src/process.rs`, `run` and `interrupted`): charges it, and once
+/// more if it was moved meanwhile. Answers what the timer is then set for.
+fn interrupt_of(s: &Sched, id: crate::scheduler::ThreadId, since: &mut u64) -> u64 {
+    CORE.with(|c| c.set(0));
+    let now = machine::now();
+    let mut budget = s.charge(id, now, now - *since);
+    *since = now;
+    if s.retimed(id.slot) {
+        budget = s.charge(id, machine::now(), 0);
+    }
+    assert!(s.interrupted(id));
+    budget
+}
+
+/// A loan is taken back on core 1 while the server runs on it on core 0, with
+/// an interrupt of core 0's own at the same time. When core 0 has taken every
+/// kick sent to it, its timer is set no later than the end of what the server
+/// may still use.
+#[test]
+fn loom_a_loan_taken_back_reaches_the_servers_timer() {
+    const MS: u64 = 1_000_000;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        s.set_cores(2);
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let b = BUDGET_SLOT as u64;
+        let made = |number: u64, args4: [u64; 4]| match syscall(&s, m, 1, number, args(args4)) {
+            Done::Ran([status::OK, value, ..]) => value,
+            other => panic!("call {number}: {other:?}"),
+        };
+        let reply = made(call::CREATE, [b, kind::REPLY, 0, 0]);
+        let endpoint = made(call::CREATE, [b, kind::ENDPOINT, 0, abi::endpoint::DONATING]);
+        let worker = |ns: u64| {
+            let context = made(call::CREATE, [b, kind::CONTEXT, 0, 0]);
+            let set = syscall(&s, m, 1, call::CONTEXT_SET, [context, 0, 0, ns, 400 * MS, 0, 0, 0]);
+            assert!(matches!(set, Done::Ran([status::OK, ..])), "{set:?}");
+            RUNS.lock().unwrap().clear();
+            let thread = made(call::THREAD_CREATE, [b, NO_SLOT, 0, 0]);
+            let started = syscall(&s, m, 1, call::THREAD_START, [thread, USER_BASE as u64, USER_BASE as u64 + 0x1000, 0, 0, 0, 0, 0]);
+            assert!(matches!(started, Done::Ran([status::OK, ..])), "{started:?}");
+            let t = RUNS.lock().unwrap().last().expect("queued").1;
+            let bound = syscall(&s, m, 1, call::CONTEXT_BIND, args([context, thread, 0, 0]));
+            assert!(matches!(bound, Done::Ran([status::OK, ..])), "{bound:?}");
+            t
+        };
+        let server = worker(5 * MS);
+        let client = worker(40 * MS);
+        s.admit(s.id(server), 0).expect("the server");
+        assert_eq!(syscall(&s, server, 0, call::RECEIVE, receive(endpoint, reply, NEVER)), Done::Blocked);
+        s.admit(s.id(client), 0).expect("the client");
+        let called = [endpoint, 7, NONE, NEVER, 1, 0, 0, 0];
+        assert_eq!(syscall(&s, client, 0, call::CALL, called), Done::Blocked);
+        let id = s.id(server);
+        CORE.with(|c| c.set(0));
+        s.admit(id, 0).expect("woken by the call");
+        let mut since = machine::now();
+        s.retimed(id.slot);
+        let armed = s.charge(id, since, 0);
+        assert_eq!(armed, since + 40 * MS, "on the client's budget");
+        machine::advance(10 * MS);
+        machine::KICKS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let core = {
+            let s = s.clone();
+            spawn_big(move || {
+                let armed = interrupt_of(&s, id, &mut since);
+                (armed, since)
+            })
+        };
+        let deleted = syscall(&s, m, 1, call::DELETE, args([reply, 0, 0, 0]));
+        assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+        let (mut armed, mut since) = core.join().unwrap();
+        if machine::KICKS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            armed = interrupt_of(&s, id, &mut since);
+        }
+        let now = machine::now();
+        assert!(armed <= now + 5 * MS, "the timer is set {} us ahead", (armed.wrapping_sub(now)) / 1000);
     });
 }
 

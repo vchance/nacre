@@ -16449,6 +16449,8 @@ def check(text, cores, arm=False, machine=None, window=None):
     if "donation: WRONG" in text:
         problems.append("the test of donation saw something wrong")
     # With one core there is no other to take a loan back from.
+    if cores > 1 and "donation: a server that runs on after its loan is taken back is seen to" not in text:
+        problems.append("no sign that the test of donation can see a server run on")
     if ("donation: a loan taken back from another core left the server on its own budget" if cores > 1
             else "donation: one core, no other to take a loan back from") not in text:
         problems.append("no line for the loan taken back from another core")
