@@ -186,7 +186,8 @@ pub const fn answer_wait_ns(label: u32) -> u64 {
 /// `name` as a new file on a stick has it, in capitals; `None` if it is not
 /// 8.3 of letters and digits, or one Windows keeps for a device.
 pub fn save_name(name: &str) -> Option<String> {
-    (name.len() <= NAME_MAX && nacre_fat::new_name_ok(name)).then(|| name.to_ascii_uppercase())
+    // `A.` would be stored as `A`, which is not what the shell then says.
+    (name.len() <= NAME_MAX && !name.ends_with('.') && nacre_fat::new_name_ok(name)).then(|| name.to_ascii_uppercase())
 }
 
 /// The labels of the calls.
