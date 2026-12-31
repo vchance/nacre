@@ -62,7 +62,12 @@ impl StackSource for Source {
                 Ok(memory) => memory,
                 Err(why) => {
                     // Said, because the engine's own words (no stack to give) do not say which.
-                    nacre_rt::println!("runner: a fiber stack of {} KiB could not be allocated: {why:?}", bytes / 1024);
+                    nacre_rt::println!(
+                        "runner: a fiber stack of {} KiB could not be allocated: {why:?} (heap mapped {} KiB, stacks in use {:#x})",
+                        bytes / 1024,
+                        nacre_rt::heap::mapped() / 1024,
+                        USED.load(Relaxed)
+                    );
                     free();
                     return None;
                 }
