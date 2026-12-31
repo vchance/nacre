@@ -43,18 +43,19 @@ usb-report = ["usb"]
 # where there is none, an NVMe drive, which this build's driver cannot write
 # (section 11).
 full = ["shell"]
-# Test kernels only: prints what each budget used of the fixed tables, at most, at the end of a run.
+# Test kernels only (never one a stick is made from): says what each budget used of the fixed tables, at most,
+# when a domain starts or ends.
 slots-report = ["nacre-core/slots-report"]
 # `full` whose `nvme` driver can write (docs/design-nvme.md section 16): the
 # same gate as `nvme-write`, fixed at build time from NACRE_NVME_SERIAL, _NSID,
 # _BLOCK, _FIRST and _COUNT. Not with anything `nvme-write` may not be beside,
 # nor with a test that faults. A stick of it is made from a report of the drive
 # (scripts/laptop-stick.py --full-write, docs/laptop-write-setup.md section 8).
-full-nvme-write = ["full", "slots-report"]
+full-nvme-write = ["full"]
 # Test only: `full-nvme-write` whose programs end the disk's driver at marked
 # blocks and have the other hooks of the USB crash test. Its build refuses a
 # serial that is not QEMU's test drive's: never a stick for a real drive.
-full-nvme-crash = ["full-nvme-write"]
+full-nvme-crash = ["full-nvme-write", "slots-report"]
 # Test only: `full-nvme-write` whose disk driver answers the root task's first
 # `INFO` with `INVALID` (`x86-full-nvme-mute`); a time-out is not tested. For
 # QEMU's test drive alone.

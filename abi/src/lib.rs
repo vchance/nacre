@@ -740,10 +740,13 @@ pub mod call {
     /// a count above 255, or words past the fifth that are not 0; `GONE` if the
     /// budget is being destroyed.
     ///
-    /// A budget split off is given `limits::DEFAULT` of them, taken from its
-    /// parent's, or what its parent has if that is less. A domain, thread or
-    /// DMA space past what its budget has left is refused with `NO_MEMORY`,
-    /// the status a full table gave before.
+    /// In a kernel with the shell a budget split off is given `limits::DEFAULT`
+    /// of them, taken from its parent's, or what its parent has if that is
+    /// less; other kernels give it a copy of its parent's total and take none
+    /// (`set` then answers `NOT_PERMITTED`). A domain, thread or DMA space past
+    /// what its budget has left is refused with `NO_MEMORY`: the status a full
+    /// table of domains or threads gave before; a full table of DMA spaces still
+    /// answers `FULL`.
     pub const LIMITS: u64 = 69;
 }
 
@@ -1222,6 +1225,10 @@ pub mod limits {
     /// What a budget split off has before it is set: its own domain, four
     /// threads, no DMA space.
     pub const DEFAULT: u64 = pack(1, 4, 0);
+    /// How many domains and threads the kernel's tables hold (and `dma::SPACES`
+    /// DMA spaces): what the budget the kernel makes has.
+    pub const DOMAINS: u64 = 16;
+    pub const THREADS: u64 = 64;
     /// The most one count holds.
     pub const MOST: u64 = 255;
     /// The count of `lane` (0 domains, 1 threads, 2 DMA spaces) in `word`.

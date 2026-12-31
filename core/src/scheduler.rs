@@ -4616,8 +4616,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// of domain `d` names (`NO_SLOT`: of `d`), stopped, paid for by the budget
     /// in `slot`, as an endpoint is: it costs only its share of a chunk. The
     /// thread slot is the kernel's, from the same fixed table as every domain's
-    /// threads, and no budget limits how many a program takes (a bound per
-    /// budget comes with budget teardown, as for endpoints).
+    /// threads. The budget's share of them (`LIMITS`) is what limits how many
+    /// a program takes: `NO_MEMORY` past it.
     fn thread_create(&mut self, d: usize, slot: u64, target: u64, destination: u64) -> Reply {
         let budget = self
             .capability(d, slot, rights::SPEND, is_budget::<H>)?

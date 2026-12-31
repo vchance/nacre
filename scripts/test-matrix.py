@@ -7384,6 +7384,12 @@ def run_posix_arm(machine, name, log, timeout):
         (["there is no file system", "> "], "run --mem 8M startcheck greedy\r"),
         (["startcheck: took 0 domains, then OutOfMemory", "startcheck: took 3 threads, then OutOfMemory",
           "startcheck: took 0 DMA spaces, then OutOfMemory", "startcheck: holding"], "\x1d"),
+        # Without USB the shell has always run eight programs at once: three of them
+        # holding all they may, and a fourth beside them.
+        (["is still running", "> "], "run --mem 8M startcheck greedy\r"),
+        (["startcheck: holding"], "\x1d"),
+        (["is still running", "> "], "run --mem 8M startcheck greedy\r"),
+        (["startcheck: holding"], "\x1d"),
         (["is still running", "> "], "run startcheck exit 2\r"),
         (["exited with code 2", "> "], None),
     ]

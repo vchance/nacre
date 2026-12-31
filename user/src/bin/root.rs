@@ -186,13 +186,13 @@ fn start_parent(boot: &Boot, name: &str, argument: u64, capabilities: &[Give], p
 /// before it starts the new one.
 const SHARES: &[(&str, [u8; 3])] = &[
     ("console", [1, 3, 0]),
-    // Itself and two programs of its own, each with the default share.
-    ("shell", [3, 12, 0]),
+    // Itself, two programs of its own and the TLS helper, each with the default share.
+    ("shell", SHELL_USB),
     ("block", [1, 3, 1]),
     ("nvme", [1, 3, 1]),
-    ("files", [1, 5, 0]),
+    ("files", [1, 4, 0]),
     // Itself, a card driver and `net`.
-    ("netroot", [3, 12, 1]),
+    ("netroot", [3, 10, 1]),
     ("vnet", [1, 3, 1]),
     ("usbnet", [1, 3, 1]),
     ("igb", [1, 3, 1]),
@@ -203,10 +203,26 @@ const SHARES: &[(&str, [u8; 3])] = &[
     ("usbdisk", [1, 4, 0]),
 ];
 
+/// The shell's share when `usbroot` runs: the shell runs two programs then
+/// (`RUNNING_WITH_USB` in shell.rs), and the TLS helper.
+const SHELL_USB: [u8; 3] = [4, 16, 0];
+/// Without USB the shell runs eight programs (`RUNNING`): its own domain and
+/// theirs, four threads each and three of its own.
+const SHELL_ALONE: [u8; 3] = [9, 35, 0];
+
+/// Whether the shell has the USB share: set before it is started.
+static SHELL_WITH_USB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether this is the root task itself and not a supervisor made of the same
+/// program, and whether it has started everything of its first boot: before that
+/// a share that cannot be set stops it, after it, it fails one start.
+static ROOT_PROPER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static BOOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// What root keeps for itself: its own domain and three threads.
 const ROOT_OWN: [u8; 3] = [1, 3, 0];
-/// What root gives out at the top, once each: the programs it starts itself.
-const TOP: &[&str] = &["console", "shell", "files", "netroot", "usbroot"];
+/// What root gives out at the top, once each: the programs it starts itself
+/// (and the shell, whose share is by case).
+const TOP: &[&str] = &["console", "files", "netroot"];
 /// The disk drivers root starts and restarts, of which one runs at a time.
 const DISK_DRIVERS: &[&str] = &["block", "nvme"];
 
@@ -236,39 +252,53 @@ const fn share_const(name: &str) -> [u8; 3] {
     panic!("a program with no share")
 }
 
-/// The sum of root's own and the top-level shares, one disk driver, and a
-/// reserve for one restart of the largest program root restarts (`files` or
-/// a disk driver, the larger in each count), by table.
-const fn top_total() -> [u32; 3] {
+/// The sum of root's own, the top-level shares, the shell's (`shell`), `usbroot`'s
+/// if `usb`, and one disk driver, plus a reserve for one restart of the largest
+/// thing root restarts (`files` or a disk driver) in threads and DMA spaces. None
+/// in domains: a supervisor destroys the old budget, and its domain's count goes
+/// back to root, before it starts the new one.
+const fn top_total(shell: [u8; 3], usb: bool) -> [u32; 3] {
     let mut sum = [ROOT_OWN[0] as u32, ROOT_OWN[1] as u32, ROOT_OWN[2] as u32];
     let mut reserve = [0u32; 3];
-    let mut at = 0;
-    while at < TOP.len() + DISK_DRIVERS.len() {
-        let (share, top) = if at < TOP.len() { (share_const(TOP[at]), true) } else { (share_const(DISK_DRIVERS[at - TOP.len()]), false) };
-        let mut lane = 0;
-        while lane < 3 {
-            // The first disk driver counts; the second only as a candidate for the reserve.
-            if top || at == TOP.len() {
-                sum[lane] += share[lane] as u32;
-            }
-            // The programs root restarts: `files` and a disk driver.
-            if same(if at < TOP.len() { TOP[at] } else { DISK_DRIVERS[at - TOP.len()] }, "files") || !top {
-                if share[lane] as u32 > reserve[lane] {
-                    reserve[lane] = share[lane] as u32;
-                }
-            }
-            lane += 1;
+    let mut lane = 0;
+    while lane < 3 {
+        sum[lane] += shell[lane] as u32;
+        if usb {
+            sum[lane] += share_const("usbroot")[lane] as u32;
         }
-        at += 1;
+        let mut at = 0;
+        while at < TOP.len() {
+            sum[lane] += share_const(TOP[at])[lane] as u32;
+            at += 1;
+        }
+        // One disk driver runs at a time.
+        sum[lane] += share_const(DISK_DRIVERS[0])[lane] as u32;
+        let candidates = [share_const("files"), share_const(DISK_DRIVERS[0]), share_const(DISK_DRIVERS[1])];
+        let mut k = 0;
+        while k < candidates.len() {
+            if candidates[k][lane] as u32 > reserve[lane] {
+                reserve[lane] = candidates[k][lane] as u32;
+            }
+            k += 1;
+        }
+        lane += 1;
     }
-    [sum[0] + reserve[0], sum[1] + reserve[1], sum[2] + reserve[2]]
+    // No reserve of domains.
+    [sum[0], sum[1] + reserve[1], sum[2] + reserve[2]]
 }
 
-/// The machine's tables: `abi::dma::SPACES`, 16 domains and 64 threads.
-const MACHINE: [u32; 3] = [16, 64, abi::dma::SPACES as u32];
+/// The machine's tables: `abi::limits`, and `abi::dma::SPACES`.
+const MACHINE: [u32; 3] = [abi::limits::DOMAINS as u32, abi::limits::THREADS as u32, abi::dma::SPACES as u32];
 const _: () = {
-    let total = top_total();
-    assert!(total[0] <= MACHINE[0] && total[1] <= MACHINE[1] && total[2] <= MACHINE[2], "root gives out more than the tables hold");
+    let mut with = 0;
+    while with < 2 {
+        let total = if with == 0 { top_total(SHELL_ALONE, false) } else { top_total(SHELL_USB, true) };
+        assert!(
+            total[0] <= MACHINE[0] && total[1] <= MACHINE[1] && total[2] <= MACHINE[2],
+            "root gives out more than the tables hold"
+        );
+        with += 1;
+    }
     // A supervisor's children fit in its share: netroot has itself, a card
     // driver and `net`; usbroot itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
     let net = share_const("netroot");
@@ -284,11 +314,26 @@ const _: () = {
     assert!(1 + xhci[0] + disk[0] + 2 <= usb[0]);
     assert!(3 + xhci[1] + disk[1] + 8 <= usb[1]);
     assert!(xhci[2] <= usb[2]);
+    // The shell: itself, its programs, and with USB the TLS helper.
+    assert!(SHELL_ALONE[0] >= 1 + 8 && SHELL_ALONE[1] >= 3 + 8 * 4);
+    assert!(SHELL_USB[0] >= 1 + 2 + 1 && SHELL_USB[1] >= 3 + 3 * 4);
 };
 
 /// The share of the program `name`, if it is not the default.
 fn share_of(name: &str) -> Option<[u8; 3]> {
+    if name == "shell" && !SHELL_WITH_USB.load(Relaxed) {
+        return Some(SHELL_ALONE);
+    }
     SHARES.iter().find(|(known, _)| *known == name).map(|(_, counts)| *counts)
+}
+
+/// Whether the tables are the size this root was built for: said once.
+fn tables_are_known() -> bool {
+    static CHECKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if CHECKED.swap(true, Relaxed) {
+        return true;
+    }
+    user::limits(BUDGET).is_ok_and(|now| now.total.map(u32::from) == MACHINE.map(|n| n.min(255)))
 }
 
 /// As [`start_on_kept`], for a program whose image has another name.
@@ -312,15 +357,21 @@ fn start_image_kept(
     // What it may take of the kernel's fixed tables: the default (a domain, four
     // threads, no DMA space) unless it needs more (`docs/design-program-limits.md` 4).
     // A kernel without the shell copies its parent's counts to a budget split
-    // off: there is no share to set (`docs/design-program-limits.md` 3).
-    let cut = user::limits(budget).is_ok_and(|now| now.total == [1, 4, 0]);
-    if let (true, Some(counts)) = (cut, share_of(name)) {
-        if let Err(error) = user::set_limits(budget, counts) {
-            println!("root: {name} has the default share of the fixed tables, not {counts:?}: {error:?}");
-            // A share that cannot be set is a fault of the kernel's configuration
-            // (the tables, or the sum of the shares): root does not carry on with
-            // it.
-            panic!("root: {name} has no share of the fixed tables");
+    // off: `NOT_PERMITTED`, and there is no share to set (section 3).
+    if let Some(counts) = share_of(name) {
+        match user::set_limits(budget, counts) {
+            Ok(_) | Err(Error::NotPermitted) => {}
+            Err(error) => {
+                // A share that cannot be set is a fault of the kernel's configuration
+                // (the tables, or the sum of the shares): the boot does not go on
+                // with it; a restart later is one start that failed.
+                println!("root: WRONG, {name} has no share {counts:?} of the fixed tables: {error:?}");
+                if ROOT_PROPER.load(Relaxed) && !BOOTED.load(Relaxed) {
+                    panic!("root: {name} has no share of the fixed tables");
+                }
+                let _ = delete(budget);
+                return None;
+            }
         }
     }
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); abi::SLOTS];
@@ -1116,6 +1167,10 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     capabilities[1] = give(terminal.console, user::link::shell::CONSOLE, SEND | GRANT, 0);
     let mut count = 2;
     let mut argument = SHELL_SAYS.load(Relaxed);
+    SHELL_WITH_USB.store(terminal.usb, Relaxed);
+    if !tables_are_known() {
+        panic!("root: the kernel's tables are not the size root's shares were made for");
+    }
     if let Some(grants) = files {
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
         argument |= user::link::shell::WITH_FILES;
@@ -1166,6 +1221,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
+    // The shell is the last of the boot.
+    BOOTED.store(true, Relaxed);
     Ok(shell)
 }
 
@@ -2657,6 +2714,7 @@ fn main(argument: usize) {
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
         TAGGED.store(true, Relaxed);
+        ROOT_PROPER.store(true, Relaxed);
         if let Err(what) = interactive(&boot) {
             println!("root: could not start the shell: {what}");
         }
