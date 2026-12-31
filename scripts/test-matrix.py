@@ -8008,9 +8008,9 @@ def run_wasm3(machine, name, log, timeout):
         # Nothing given: no preopens at all.
         (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
         # The heap stays flat: the same call 1,000 and 10,000 times (wasm-guests/cli/src/files.rs `leak`), the runner's mapped heap said after each.
-        (["cli: heap sleep 10000", "cli: leak test done", "exited with code 0", "> "], f"{run} --read /in /bin/w2 leak\r"),
+        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in /bin/w2 leak\r"),
         # A single file is not a folder: said, and refused with the runner's code.
-        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
+        (["cli: heap sleep 10000", "cli: leak test done", "exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
         (["w2: refused: /in/a is a file, not a folder", f"exited with code {REFUSED}", "> "], f"{run} /bin/w2 bench\r"),
         # Computing only, to see the speed of Pulley's interpreter in this build (reported, not judged: TCG varies).
         (["cli: bench: fib ", "exited with code 0", "> "], None),
