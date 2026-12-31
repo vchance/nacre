@@ -37,7 +37,8 @@ the same place**. Nothing points at that place but this checkpoint's own tree,
 which no root names yet. So early writing takes no place that the checkpoint
 would not take anyway, and frees none: the allocations, the entries touched
 and the rounds are those of a checkpoint that holds everything, and **the pool
-is byte for byte the same in the end** (tested).
+is byte for byte the same in the end** (argued here, and tested on a change of
+some ten nodes and, by hand, on a pool of 561,000 runs).
 
 One condition: a node written early must never go through `Space::release`,
 which would make its place free at once. The tree is frozen for the whole of
@@ -100,7 +101,9 @@ up of a commit (30,208 KiB to map):
 | 249,000 | 24.0 MiB | 17.0 MiB | 19.9 MiB |
 | 561,000 | 33.2 MiB (over) | 20.8 MiB | 27.9 MiB of 29.5 |
 
-The changed nodes stay under 250 at all three. What still grows with the runs
+No more than 258 changed nodes are held (256 and what one entry adds). At
+123,000 runs the peak is reached during thinning and did not move: the changed
+nodes were not what made it. What still grows with the runs
 is the free map itself (2.6 to 7.4 MiB live).
 
 A pool made of 1.1 million 4 KiB chunks, six checkpoints of scattered changes,
@@ -111,19 +114,19 @@ and not 994. (The first run of each pair reads a cold copy and is left out.)
 ## The other trees
 
 The volume's tree and the object tree change only by a transaction's items,
-which are bounded; their numbers are measured with the tests and written here.
-So are the nodes of the pool's tree that giving up a commit changes before the
+which are bounded. So are the nodes of the pool's tree that giving up a commit changes before the
 checkpoint (the dead list, whose keys lie together).
 
 ## Tests
 
 `fs/tests/checkpoint_memory.rs`:
 
-- The same change with 1, 4, 16, 256 and no bound leaves the same bytes; the
+- The same change with 1, 4, 8, 256 and no bound leaves the same bytes; the
   nodes held stay under the bound; under it there is no extra flush.
 - A failing write, flush and read at points through the checkpoint: the pool
   opens at the last root, checks clean, and takes the change again.
 - A power cut at points through it, with what was not flushed lost, kept, cut
   short and mixed.
-- The crash and model suites with 4 in place of 256 (cargo feature
+- A node read back damaged fails the checkpoint, and the last root opens.
+- The crash and model suites writing early after every entry (cargo feature
   `small-spill`), in the pull request's `fs` job.
