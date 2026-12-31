@@ -643,6 +643,11 @@ impl<D: BlockDevice> Fs<D> {
             src.txn()?.put(object_key(object, item::INLINE, &[]), content);
             record.flags |= OBJECT_INLINE;
         } else {
+            // No chunk is stored yet, or all of them go: the size is chosen
+            // from what the free space can give now.
+            if record.size == 0 || record.inline() {
+                record.chunk_shift = self.chunk_shift_for(src.txn()?, record.chunk_shift, data.len() as u64);
+            }
             if record.inline() {
                 self.spill(src, object, record)?;
             }
