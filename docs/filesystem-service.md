@@ -545,9 +545,38 @@ commit that alone would free more than 16,384 runs**: it counts them before
 anything changes, gives up what else it can, and says once that it keeps the
 commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
 deleting files nor time brings that space back; a host that opens the pool
-without the bound can give the commit up. It happens to a file of very many
+without the bound can give the commit up, and should then
+make checkpoints until nothing waits: the runs it frees are otherwise the
+service's to take up, 8,192 a checkpoint. It happens to a file of very many
 pieces that was removed, once retention has thinned the commits of the
 removal's pieces. Format 2, which no program makes, is not bounded so.
+
+Blocks on their way to reuse are held in memory until a checkpoint writes
+them down. Every road by which they get there, on format 1, and what bounds
+each:
+
+| Road | Bound |
+| --- | --- |
+| Chunks no kept commit holds (of a file without history, or written since the last kept commit), removed, cut off or written over by a change | A change brings at most 4,096 items (a transaction) or 2,048 chunks (a piece of a removal or truncation); a checkpoint is made first when more than 8,192 runs wait to be written |
+| Chunks written over, found as a checkpoint writes the new data | The data not yet written: 2 MiB, and one transaction's 2 MiB |
+| Nodes of the trees replaced | The changed nodes held: 2 MiB, then a checkpoint |
+| History given up, for space or by retention | A checkpoint between commits when more than 8,192 runs wait |
+| One commit given up | 16,384 runs, or it is kept |
+| Runs whose wait is over, made free | 8,192 a checkpoint; the rest wait for the next |
+
+Nothing else frees blocks: a rename replaces nothing, the end of a grant or
+session drops transactions that have written nothing to the pool, a name of a
+file that has others frees nothing, and nothing removes a volume. Format 2 has
+roads of its own (the mark set on a file later drops its older content) that
+are not bounded.
+
+**Others wait while one request is worked on.** The service takes one request
+at a time, so a removal or truncation made in pieces, with the checkpoints
+between them, holds every client for all of it: 0.7 s for 75,000 single-block
+pieces on a development machine, with the drive in memory, and longer on a
+real one. Cutting such a change into
+several requests of the service's own loop, with others served between them, is
+work for later.
 
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and

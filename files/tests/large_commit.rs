@@ -72,8 +72,8 @@ fn serve(rig: &mut Rig, held: u64, name: &str) {
     assert_eq!(rig.ok(0, op::READ, [file, 0, 0, 4096], &[])[0], 4096);
     let fs = rig.service.fs().unwrap();
     assert!(fs.commits().unwrap().iter().any(|c| c.sequence == held), "the commit is gone");
-    assert_eq!(fs.take_kept_commit(), Some(held));
-    assert_eq!(fs.take_kept_commit(), None);
+    assert_eq!(fs.take_kept_commits(), 1);
+    assert_eq!(fs.take_kept_commits(), 0);
 }
 
 fn main() {

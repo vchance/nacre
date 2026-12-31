@@ -423,7 +423,7 @@ pub struct Fs<D: BlockDevice> {
     /// [`Fs::set_give_up_runs`], and the commits found to hold more.
     pub(crate) give_up_runs: u64,
     pub(crate) too_many: BTreeSet<u64>,
-    pub(crate) left_unsaid: Option<u64>,
+    pub(crate) left_unsaid: usize,
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
@@ -577,7 +577,7 @@ impl<D: BlockDevice> Fs<D> {
             failed: false,
             give_up_runs: u64::MAX,
             too_many: BTreeSet::new(),
-            left_unsaid: None,
+            left_unsaid: 0,
             target: None,
             doubt: None,
             #[cfg(test)]
@@ -753,7 +753,7 @@ impl<D: BlockDevice> Fs<D> {
                         failed: false,
                         give_up_runs: u64::MAX,
                         too_many: BTreeSet::new(),
-                        left_unsaid: None,
+                        left_unsaid: 0,
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
@@ -826,6 +826,9 @@ impl<D: BlockDevice> Fs<D> {
         // beside the maps they go into is several MiB.
         let mut from = alloc::vec![table::FREE];
         let mut runs: Vec<(u8, [u64; 2], u64)> = Vec::new();
+        // Every key must be above the one before it: a tree that says
+        // otherwise would have an entry counted twice, or read for ever.
+        let mut last: Vec<u8> = Vec::new();
         loop {
             let mut next = None;
             pool.scan(st, &from, Some(&[table::WAITING + 1]), &mut |k, v| {
@@ -835,11 +838,14 @@ impl<D: BlockDevice> Fs<D> {
                 } else {
                     key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
                 };
-                match (numbers, length) {
+                let ordered = k > &last[..];
+                last.clear();
+                last.extend_from_slice(k);
+                match (numbers.filter(|_| ordered), length) {
                     (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
                     _ => bad = true,
                 }
-                let more = runs.len() < LOAD_SLICE;
+                let more = !bad && runs.len() < LOAD_SLICE;
                 if !more {
                     next = Some([k, &[0]].concat());
                 }
@@ -898,7 +904,6 @@ impl<D: BlockDevice> Fs<D> {
         &self.vol.name
     }
 
-    /// What the pool is.
     /// The most runs of adjoining blocks that giving up one commit may free
     /// from now on: a commit that alone holds more is kept
     /// ([`Error::TooManyPieces`]), because freeing it takes memory for every
@@ -909,12 +914,13 @@ impl<D: BlockDevice> Fs<D> {
         self.too_many.clear();
     }
 
-    /// A commit found, since the last call, to be too large to give up
-    /// ([`Error::TooManyPieces`]), for a log. Each is told of once.
-    pub fn take_kept_commit(&mut self) -> Option<u64> {
-        self.left_unsaid.take()
+    /// How many commits were found, since the last call, to be too large to
+    /// give up ([`Error::TooManyPieces`]), for a log. Each is counted once.
+    pub fn take_kept_commits(&mut self) -> usize {
+        core::mem::take(&mut self.left_unsaid)
     }
 
+    /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
         // first change, and has these then: they are counted as free.
@@ -1840,6 +1846,12 @@ impl<D: BlockDevice> Fs<D> {
             }
             Durability::Atomic => {
                 let at = self.next();
+                // Blocks no older commit holds go straight to the waiting
+                // runs, and a change that removes them shrinks the tree: the
+                // look at what changed nodes hold does not see them.
+                if self.st.space.unwritten_runs() > UNWRITTEN_RUNS {
+                    self.checkpoint()?;
+                }
                 if self.changed_keys >= CHANGED_LOOK {
                     self.changed_keys = 0;
                     if self.changed_held() > CHANGED_LIMIT {
@@ -2282,8 +2294,14 @@ impl<D: BlockDevice> Fs<D> {
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
     fn mature(&mut self) -> Result<bool, Error> {
-        for _ in 0..=REUSE_DELAY + 1 {
+        for round in 0.. {
             if self.st.space.waiting_blocks == 0 {
+                break;
+            }
+            // A checkpoint frees only so many runs: what the last one could
+            // free and did not takes more of them.
+            let due = self.seq.checked_sub(REUSE_DELAY);
+            if round > REUSE_DELAY + 1 && !due.is_some_and(|upto| self.st.space.has_due(upto)) {
                 break;
             }
             let runs = self.pool_runs()?;

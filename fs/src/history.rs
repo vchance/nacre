@@ -467,7 +467,7 @@ impl<D: BlockDevice> Fs<D> {
         let Dead { runs, ranges: mut going, .. } = self.dead_ranges(sequence)?;
         if runs > self.give_up_runs {
             self.too_many.insert(sequence);
-            self.left_unsaid = Some(sequence);
+            self.left_unsaid += 1;
             return Err(Error::TooManyPieces);
         }
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
