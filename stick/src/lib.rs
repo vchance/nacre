@@ -1,8 +1,8 @@
 //! The calls on the stick endpoint (`docs/design-one-kernel.md` 3.2): their
 //! labels, their encoding and limits, what `usbread` does with one
-//! ([`server`]), what the shell does ([`client`]), and `usbread`'s session on
-//! its disk ([`disk`]). Everything is pure: the programs bring the system
-//! calls.
+//! ([`server`]), what the shell does ([`client`], and [`save`] for a file it
+//! puts on the stick), and `usbread`'s session on its disk ([`disk`]).
+//! Everything is pure: the programs bring the system calls.
 //!
 //! Both sides are hostile to each other's eyes: `usbread` parses a hostile
 //! stick, so the shell checks every answer.
@@ -24,6 +24,23 @@
 //! | [`op::GRANT`] | session, bytes of the paths, how many, the grant's number | the folders | the grant's number | |
 //! | [`op::UNGRANT`] | the grant's number | | | |
 //! | [`op::ATTACH`] | [`VERSION`]; with the buffer's capability | | session | |
+//! | [`op::SAVE`] | session | | | |
+//! | [`op::BEGIN`] | [`VERSION`], bytes of the file, of its name, of the facts; with the buffer's capability | the name, the [`Facts`] | the save's number | |
+//! | [`op::PUT`] | number, offset, bytes | the bytes | where to go on | |
+//! | [`op::COMMIT`] | number, bytes of the file | | the same bytes | |
+//! | [`op::QUIT`] | | | | |
+//!
+//! # Saving a file (`docs/design-stick-write.md`)
+//!
+//! In the one kernel that saves to a stick. `usbread` writes nothing: `SAVE`
+//! asks it to make way for `usbput`, which alone answers `BEGIN`, `PUT`,
+//! `COMMIT` and `QUIT` (its side is in `nacre-report`, so that nothing
+//! `usbread` is built from can write). While the two change places every call
+//! of the shell's is answered [`Status::Switching`]. All five are badge 0's.
+//! The shell sends the whole file before `COMMIT`, and nothing on the stick
+//! is changed before that. One `usbput` takes one save: after an answer that is
+//! not `Ok`, and after `COMMIT` or `QUIT`, it makes way for a new `usbread`.
+//! A kernel that does not save answers all of it [`Status::Invalid`].
 //!
 //! # A program's folders
 //!
@@ -88,6 +105,7 @@ extern crate alloc;
 
 pub mod client;
 pub mod disk;
+pub mod save;
 pub mod server;
 
 use alloc::string::String;
@@ -144,6 +162,34 @@ pub const REQUEST_NS: u64 = 45_000_000_000;
 pub const ANSWER_WAIT_NS: u64 = 100_000_000_000;
 const _: () = assert!(ANSWER_WAIT_NS > REQUEST_NS + nacre_blk::DRIVER_CALL_WAIT_NS);
 
+/// The file in a volume's root that says Nacre may add files there. Nacre
+/// never makes it.
+pub const MARKER: &str = "NACRE.RPT";
+/// The largest file that is saved to a stick: `usbput` holds it whole.
+pub const MAX_SAVE: usize = 4 << 20;
+/// `usbput` ends when the shell has not gone on with a save for this long.
+pub const SAVE_IDLE_NS: u64 = 30_000_000_000;
+/// The longest `usbput` may be at one request before it is ended.
+pub const SAVE_SILENT_NS: u64 = 150_000_000_000;
+/// The longest the shell waits for the answer to `BEGIN` or `COMMIT`: until a
+/// `usbput` that does not finish has been ended.
+pub const SAVE_WAIT_NS: u64 = SAVE_SILENT_NS + 20_000_000_000;
+
+/// How long the shell waits for the answer to a call.
+pub const fn answer_wait_ns(label: u32) -> u64 {
+    match label {
+        op::BEGIN | op::COMMIT => SAVE_WAIT_NS,
+        _ => ANSWER_WAIT_NS,
+    }
+}
+
+/// `name` as a new file on a stick has it, in capitals; `None` if it is not
+/// 8.3 of letters and digits, or one Windows keeps for a device.
+pub fn save_name(name: &str) -> Option<String> {
+    // `A.` would be stored as `A`, which is not what the shell then says.
+    (name.len() <= NAME_MAX && !name.ends_with('.') && nacre_fat::new_name_ok(name)).then(|| name.to_ascii_uppercase())
+}
+
 /// The labels of the calls.
 pub mod op {
     /// Brings the buffer and opens the volume.
@@ -162,12 +208,25 @@ pub mod op {
     pub const UNGRANT: u32 = 7;
     /// A program brings its buffer.
     pub const ATTACH: u32 = 8;
+    /// The shell has a file for the stick: `usbread` is to make way.
+    pub const SAVE: u32 = 9;
+    /// Brings the buffer and says what is to be saved, and where.
+    pub const BEGIN: u32 = 10;
+    /// Bytes of the file.
+    pub const PUT: u32 = 11;
+    /// Writes the file: the one call that changes the stick.
+    pub const COMMIT: u32 = 12;
+    /// Gives the save up.
+    pub const QUIT: u32 = 13;
 }
 
 /// Bits of `OPEN`'s second word.
 pub mod flag {
     /// The volume was put away cleanly, and says it had no errors.
     pub const CLEAN: u64 = 1;
+    /// The volume has the mark that lets a file be saved to it. Said only by a
+    /// kernel that saves.
+    pub const MARKED: u64 = 2;
 }
 
 /// Bits of a listed entry's first byte.
@@ -254,6 +313,31 @@ statuses! {
     NoGrant = 22, "that folder is not handed over any more";
     /// There are [`GRANTS`] already.
     NoRoom = 23, "too many programs hold folders of the stick";
+    /// `usbread` and `usbput` are changing places.
+    Switching = 24, "the stick is being switched between reading and writing";
+    /// No [`MARKER`]. The file is not named here: these words are in kernels
+    /// that must not hold its name.
+    NotMarked = 25, "the stick is not marked for files to be saved to it";
+    /// A program holds folders of the stick, which a save would take away.
+    InUse = 26, "a program holds folders of this stick: end it first";
+    /// The volume or the drive takes no writes.
+    WriteProtected = 27, "the stick takes no writes: is it write-protected?";
+    /// It was not put away cleanly, or its FAT copies differ.
+    NeedsCheck = 28, "the stick needs a check on another computer before it is written";
+    /// No room for the file.
+    Full = 29, "the stick is full";
+    /// Something has the name, as its short or its long one.
+    Exists = 30, "that name is taken on the stick, and nothing there is replaced";
+    /// The drive has no flush.
+    NoFlush = 31, "this stick cannot confirm that data is stored: use another";
+    /// Over [`MAX_SAVE`].
+    TooLong = 32, "the file is larger than 4 MiB, the most that is saved to a stick";
+    /// The volume is not the one the shell named.
+    Changed = 33, "the stick is not the one that was named";
+    /// The stick failed after a write was asked for.
+    Broken = 34, "the stick failed while it was written";
+    /// What was read back differs.
+    Mismatch = 35, "what the stick gave back is not what was written: do not trust this stick";
 }
 
 /// The most bytes of the label a volume has of its own.

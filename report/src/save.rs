@@ -4,8 +4,8 @@ use nacre_fat::{find_capped, Device, Error, Fault, Place, Volume};
 
 use crate::{Name, Status, MAX_REPORT};
 
-/// The file in a volume's root that says reports may be written to it.
-pub const MARKER: &str = "NACRE.RPT";
+pub use nacre_stick::MARKER;
+
 /// The most names tried for one report.
 pub const MAX_NAMES: u32 = 1000;
 /// The most names tried that only `create` finds taken (another file's long
@@ -112,6 +112,16 @@ pub fn choose(disk: &mut impl Disk) -> Result<Place, Why> {
 /// and reads it back. The name it has, once it is on the medium and the same.
 pub fn save(disk: &mut impl Disk, name: Name, text: &[u8]) -> Result<Name, Why> {
     let place = choose(disk)?;
+    inside(disk, place, |disk| write(disk, place, name, text))
+}
+
+/// Does `write` with the session narrowed to `place`, and says of a failure
+/// after a write was asked for that the stick may have changed.
+pub(crate) fn inside<D: Disk, T>(
+    disk: &mut D,
+    place: Place,
+    write: impl FnOnce(&mut Watched<'_, D>) -> Result<T, Why>,
+) -> Result<T, Why> {
     // The driver then refuses a write outside the partition, whatever a
     // fault here or in the FAT code asked for.
     if disk.narrow(place.start, place.blocks).is_err() {
@@ -120,19 +130,20 @@ pub fn save(disk: &mut impl Disk, name: Name, text: &[u8]) -> Result<Name, Why> 
         return Err(Error::Device.into());
     }
     let mut watched = Watched { disk: &mut *disk, wrote: false };
-    let saved = write(&mut watched, place, name, text);
+    let saved = write(&mut watched);
     let wrote = watched.wrote;
     // The file is on the medium whether or not the session opens again.
     let _ = disk.widen();
     saved.map_err(|why| match why.status {
-        Status::Failed if wrote => Why { status: Status::Broken, ..why },
+        Status::Mismatch => why,
+        _ if wrote => Why { status: Status::Broken, ..why },
         _ => why,
     })
 }
 
 /// A disk that notes whether a write to it was asked for: one whose answer is
 /// lost, or that failed, may have changed the stick.
-struct Watched<'a, D> {
+pub(crate) struct Watched<'a, D> {
     disk: &'a mut D,
     wrote: bool,
 }
