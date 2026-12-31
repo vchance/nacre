@@ -1,5 +1,5 @@
 //! The file service on the programs' own heap (`heap/`) given no more than
-//! it has of its 32 MiB: an allocation that fails ends the test, as it ends
+//! it has of its budget (32 MiB, unless the test says more): an allocation that fails ends the test, as it ends
 //! the service. No test harness for who uses this: the heap is the whole
 //! process's.
 
@@ -14,11 +14,30 @@ use nacre_fs::{FormatOptions, Fs, Retention, Rights, Stamp, WallClock};
 use nacre_heap::{Blocks, PAGE};
 use nacre_files::proto::op;
 
-/// The budget the root task gives the service.
-pub fn budget_pages() -> usize {
+/// A budget the test chose, or none.
+static CHOSEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A number of the root task's source.
+fn of_root(name: &str) -> usize {
     let root = include_str!("../../../user/src/bin/root.rs");
-    let line = root.lines().find_map(|l| l.strip_prefix("const FILES_PAGES: usize = ")).expect("FILES_PAGES");
+    let start = format!("const {name}: usize = ");
+    let line = root.lines().find_map(|l| l.strip_prefix(start.as_str())).expect("the root task's budget");
     line.trim_end_matches(';').parse().expect("a number")
+}
+
+/// The budget the root task gives the service: on a small machine, unless the
+/// test chose a larger one's.
+pub fn budget_pages() -> usize {
+    match CHOSEN.load(Relaxed) {
+        0 => of_root("FILES_PAGES"),
+        chosen => chosen,
+    }
+}
+
+/// From here the budget is that of the first step above the small machines'.
+/// Before [`bound`], which every start calls.
+pub fn on_a_larger_machine() {
+    CHOSEN.store(of_root("FILES_PAGES_MIDDLE"), Relaxed);
 }
 
 /// What of it is not heap: the image, the stack, the sessions' buffers and the

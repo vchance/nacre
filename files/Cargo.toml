@@ -44,3 +44,7 @@ harness = false
 [[test]]
 name = "bound_commit"
 harness = false
+
+[[test]]
+name = "bound_full"
+harness = false

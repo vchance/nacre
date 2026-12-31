@@ -9,7 +9,7 @@
 
 use crate::spots::{SEED_AT, WRITE_CODE_AT, WRITE_MAILBOX_AT};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, PRINT_SLOT, SEED_SLOT};
 use user::boot::Boot;
@@ -132,12 +132,12 @@ fn gone(budget: u64) {
 /// [`start`] for the file service on a partition, on a deeper stack, with its
 /// budget kept: the child and the budget.
 fn start_files_kept(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<(u64, u64)> {
-    start_on_kept(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    start_on_kept(boot, "files", argument, capabilities, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
 }
 
 /// [`start`] for the file service on a partition, on a deeper stack.
 fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
-    start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    start_on(boot, "files", argument, capabilities, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
 }
 
 /// `start`, calling `ready` with the child before it runs.
@@ -1650,11 +1650,36 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Pages of the file service (32 MiB): its pool where that is in memory
-/// (4 MiB), eight sessions' buffers, their tables, and a heap for all that it
-/// holds at once (`docs/filesystem-service.md`, "Who holds how much";
-/// `files/tests/memory.rs`).
+/// Pages of the file service, by the memory that is free when the root task
+/// starts (`docs/filesystem-service.md`, "Who holds how much"):
+///
+/// | Free at the start | Budget | Why |
+/// |---|---|---|
+/// | under 384 MiB | 32 MiB | the least it works in: its pool where that is in memory (4 MiB), eight sessions' buffers, their tables, and a heap for all that it holds at once (`files/tests/memory.rs`) |
+/// | 384 MiB or more | 48 MiB | the rest is for the map of the drive's free space, which grows with the number of its pieces |
+/// | 512 MiB or more | 64 MiB | as above |
+///
+/// Above 32 MiB it is never more than an eighth of the free memory, so of the
+/// machine's. A machine with less than 256 MiB free gives it more than that:
+/// the service does not work in less.
 const FILES_PAGES: usize = 8192;
+const FILES_PAGES_MIDDLE: usize = 12288;
+const FILES_PAGES_MOST: usize = 16384;
+/// The step taken, once, before anything is started: a restart of the service
+/// gets what the first start did.
+static FILES_BUDGET: AtomicUsize = AtomicUsize::new(FILES_PAGES);
+
+fn files_pages() -> usize {
+    FILES_BUDGET.load(Relaxed)
+}
+
+/// Sets [`files_pages`] by what is free now, and says it.
+fn choose_files_pages() {
+    let free = left(BUDGET);
+    let pages = [FILES_PAGES_MOST, FILES_PAGES_MIDDLE].into_iter().find(|&pages| free / 8 >= pages).unwrap_or(FILES_PAGES);
+    FILES_BUDGET.store(pages, Relaxed);
+    println!("root: the file service has {} MiB", pages / 256);
+}
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
 /// The grant of the test's clients: every right over the root folder
@@ -1705,7 +1730,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     let service = [give(endpoint, wiring::SERVICE, ALL, 0), give(CLOCK_SLOT as u64, wiring::CLOCK, READ, 0)];
     // On the deep stack, as the service on a partition: opening a pool, which
     // a failed request does, is deeper than 16 KiB.
-    let (served, service_budget) = start_on_kept(boot, "files", wiring::ROLE_SERVICE as u64, &service, FILES_PAGES,
+    let (served, service_budget) = start_on_kept(boot, "files", wiring::ROLE_SERVICE as u64, &service, files_pages(),
         DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("the file service did not start")?;
     // This program has few slots left beside the images': nothing is kept
@@ -2799,6 +2824,10 @@ fn main(argument: usize) {
     // (`Boot::read` reserves the information's and the images').
     for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT, PRINT_SLOT] {
         user::slots::reserve(slot as u64);
+    }
+    // While nothing is started yet: what is free is the machine's.
+    if !boot.image("files").is_empty() {
+        choose_files_pages();
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {

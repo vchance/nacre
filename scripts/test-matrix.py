@@ -914,6 +914,18 @@ def check_memory(text, ram):
     return problems
 
 
+def check_files_budget(text, ram):
+    """The file service has the step of memory for this machine's (`FILES_PAGES`
+    in the root task): 32 MiB up to 384 MiB of RAM, 48 at 512, 64 above."""
+    said = re.findall(r"root: the file service has (\d+) MiB", text)
+    wanted = "32" if ram <= 384 else "48" if ram <= 512 else "64"
+    if "root: starting the file service" in text and not said:
+        return ["root did not say what the file service has"]
+    if any(had != wanted for had in said):
+        return [f"the file service has {said} MiB on {ram} MiB of RAM, wanted {wanted}"]
+    return []
+
+
 def check_places(text, least, free=None):
     """What root says of its table's places beside the shell
     (docs/design-one-kernel.md 4.1): at its fullest so far at least `least` of
@@ -15169,6 +15181,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems += check_dma(text, machine.get("dma"), machine.get("edu", EDU_ADDRESS))
         problems += check_services(text, machine, window)
         problems += check_large(text, cores, machine["ram"])
+        problems += check_files_budget(text, machine["ram"])
     if PANIC.search(text):
         line = PANIC.search(text).group(0)
         problems.append(f"saw '{line}'")

@@ -29,7 +29,7 @@ use user::{
     revoke, wait_until,
 };
 
-use super::{FILES_GRANT, FILES_PAGES, PAGES, SHELL_GRANT, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept, start_shell, Terminal};
+use super::{FILES_GRANT, PAGES, SHELL_GRANT, VIRTIO_PATIENCE, files_pages, give, sleep_until, start, start_on_kept, start_shell, Terminal};
 
 /// What wakes the supervisor: bits of one notification.
 mod ev {
@@ -360,7 +360,7 @@ fn start_files_instance(
     let ungrouped = !kills::parse_files_group(test_options(boot)).unwrap_or(true);
     let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance) | if ungrouped { wiring::UNGROUPED } else { 0 };
     let Some((domain, budget)) =
-        start_on_kept(boot, "files", argument, &gives, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        start_on_kept(boot, "files", argument, &gives, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
     else {
         let _ = delete(node);
         let _ = delete(driver_node);
