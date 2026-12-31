@@ -2589,12 +2589,14 @@ class TlsServer:
 TLS_FIGURES = {"hostile": 9, "crash": 2}
 
 
-def tls_stack_problems(text, least=1):
+def tls_stack_problems(text, least=1, self_test=False):
     """The test image of `tls` says what it used of its stack, and of its heap, when it ends. A guard that
     reads no figure passes nothing: the figures must be there (a program of the shell has no right to the
     log; the test image is lent the console for this, `docs/design-tls.md`)."""
     problems = []
-    figures = re.findall(r"tls: stack used (\d+) of (\d+) bytes, heap mapped (\d+) bytes", text)
+    # `noseed` has no helper to fetch: only `run tls` says it, in the words of the self-test.
+    figures = re.findall(r"tls: self-test used (\d+) of (\d+) bytes of stack, heap mapped (\d+) bytes" if self_test
+                         else r"tls: stack used (\d+) of (\d+) bytes, heap mapped (\d+) bytes", text)
     # `least` is the number of the helper's lines a green boot of the variant had (the self-test's own line has other words).
     if len(figures) < least:
         problems.append(f"`tls` said what it used of its stack and heap {len(figures)} times, not {least}: the guards have too few figures")
@@ -2951,7 +2953,7 @@ def run_tls(machine, name, log, timeout):
         problems.append("the test image does not say that it is one")
     # The stack `tls` is given must hold what it used with room to spare (a quarter of it at least): the figures are the program's own, from its
     # last words before it ends (test image only).
-    problems += tls_stack_problems(text, TLS_FIGURES.get(variant, 1))
+    problems += tls_stack_problems(text, TLS_FIGURES.get(variant, 1), variant == "noseed")
     if variant == "tls" and text.count("the list of authorities in this image is from") != 1:
         problems.append("the line about an old list of authorities was not printed exactly once")
     if variant in ("tls", "crash", "hostile", "redirect") and ".incoming-" in text:
