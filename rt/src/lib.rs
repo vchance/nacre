@@ -1089,18 +1089,19 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 /// Ends the program with a fault the kernel reports: an undefined instruction.
+#[cfg(target_arch = "x86_64")]
 fn fault_on_purpose() -> ! {
     // SAFETY: an instruction that is undefined on purpose, which raises the
     // fault and does not return; it reads and writes nothing.
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("ud2", options(noreturn, nomem, nostack))
-    }
-    // SAFETY: as above, with the breakpoint instruction.
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("brk #0", options(noreturn, nomem, nostack))
-    }
+    unsafe { core::arch::asm!("ud2", options(noreturn, nomem, nostack)) }
+}
+
+/// As the x86 one, with the breakpoint instruction.
+#[cfg(target_arch = "aarch64")]
+fn fault_on_purpose() -> ! {
+    // SAFETY: an instruction that raises a fault and does not return; it reads
+    // and writes nothing.
+    unsafe { core::arch::asm!("brk #0", options(noreturn, nomem, nostack)) }
 }
 
 /// The registers of a device: `pages` pages at physical `base`, asked for with

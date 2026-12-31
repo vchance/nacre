@@ -27,7 +27,7 @@ change; each change writes its own lines.
   that starts `[badge] `, with every byte that is not printable ASCII (or tab
   and newline) written as `?`. One without a badge prints up to 256 bytes as
   `WRITE` did, and only the root task holds one, to hand on.
-- `abi::PRINT_SLOT` (30): where `rt` looks for the program's print capability,
+- `abi::PRINT_SLOT` (29): where `rt` looks for the program's print capability,
   beside `BUDGET_SLOT`. `rt::write` and `println!` use it; a program without
   one cannot print, and `rt`'s panic handler then faults on purpose, so the
   kernel's own fault line says where.

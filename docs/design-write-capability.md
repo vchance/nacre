@@ -50,7 +50,7 @@ caller's memory lock), then:
   screen and the serial port as the console program's. It gets no print capability. Drivers and
   services (net, files, block, usb ...) get a badged one from the root's spawn helper, for their `println!`
   of faults and restarts; it is one derive in the table of programs and grants.
-- **`println!` in `rt`**: uses slot 30 (`rt::PRINT`, beside `BUDGET`) when it holds a print capability;
+- **`println!` in `rt`**: uses slot 29 (`abi::PRINT_SLOT`, below `BUDGET_SLOT`) when it holds a print capability;
   otherwise the program's `out` if `user` set one up; otherwise the line is dropped. It never calls 0.
 - **`check_version`**: a mismatch message cannot be printed by a program that has no capability (a 5.x
   program has none: its call 0 answers `INVALID`). It exits as now, silently from the program's side.
@@ -66,7 +66,7 @@ caller's memory lock), then:
 
 ## 4. Test programs and the boot matrix
 
-The default test kernel's root derives a **badge 0** print capability into slot 30 of every program it
+The default test kernel's root derives a **badge 0** print capability into slot 29 of every program it
 starts (one place: its spawn helper). Output stays byte for byte what it is: the matrix
 (`scripts/test-matrix.py`) anchors many lines with `^` (`^root: `, `^net: `), which a tag would break.
 Only `full` and the shell kernels tag.
@@ -108,7 +108,7 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
 
 ## 8. As built, and what changed from the design above
 
-- **Who holds what.** The root task derives one capability into `abi::PRINT_SLOT` (30) of itself. Every
+- **Who holds what.** The root task derives one capability into `abi::PRINT_SLOT` (29) of itself. Every
   program started through `user::spawn` gets a copy of its parent's there, unless the caller named another
   (the root's own start helper may badge it). A program a program starts holds the print capability its
   parent held, with the badge it had. So in `full` the shell's programs print through the shell's capability
