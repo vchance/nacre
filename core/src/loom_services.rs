@@ -248,7 +248,11 @@ fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
         }
     }
     fn write(console: &Console, turn: &Turn) {
-        while turn.take() {
+        // Bounded: two lines cannot call for more turns than these.
+        for _ in 0..3 {
+            if !turn.take() {
+                break;
+            }
             {
                 let mut line = console.lock();
                 while let Some(piece) = line.next_piece(&Nothing) {
