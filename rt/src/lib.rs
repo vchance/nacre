@@ -1082,7 +1082,13 @@ pub fn interrupt_create(control: u64, line: u64) -> Result<u64, Error> {
 /// The kernel programs the message. `NOT_PERMITTED` when the machine does
 /// not remap interrupts.
 pub fn message(function: u64) -> Result<u64, Error> {
-    slots::placed(|slot| syscall(call::MESSAGE, [function, slot, 0, 0]).map(drop))
+    slots::placed(|slot| syscall(call::MESSAGE, [function, slot, abi::message::DEFAULT, 0]).map(drop))
+}
+
+/// The same, as an MSI and nothing else (version 5.2): `NOT_PERMITTED` for a
+/// function that has no MSI capability, whatever else it has.
+pub fn message_msi(function: u64) -> Result<u64, Error> {
+    slots::placed(|slot| syscall(call::MESSAGE, [function, slot, abi::message::MSI, 0]).map(drop))
 }
 
 /// The `count` I/O ports from `first` (x86-64): returns the slot of the

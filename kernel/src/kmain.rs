@@ -131,6 +131,10 @@ mod programs {
     /// root task to run it in its zero mode and nothing else.
     #[cfg(all(feature = "nvme-zero", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "net", feature = "net-service"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("zero", b"1")];
+    /// The message-interrupt test: one small program that takes an interrupt
+    /// from a card by MSI-X (the default) and by MSI (`abi::message::MSI`).
+    #[cfg(all(feature = "message-test", not(any(feature = "shell", feature = "scale", feature = "net", feature = "net-service"))))]
+    pub const IMAGES: [(&str, &[u8]); 1] = [("msitest", program!("msitest"))];
     /// The virtio-net driver alone (docs/design-network.md stage N2): the
     /// root task claims the function and hands it over (decision 5).
     #[cfg(all(feature = "net", not(any(feature = "shell", feature = "scale", feature = "net-service"))))]
@@ -195,7 +199,7 @@ mod programs {
         ("sender", program!("root")),
     ];
     /// The tests' programs.
-    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb", feature = "usb-write")))]
+    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb", feature = "usb-write", feature = "message-test")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),

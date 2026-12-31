@@ -1,0 +1,34 @@
+# The message-interrupt change (ABI 5.2): host tests of `pci`, the new boot, and
+# three boots that take their interrupt by message the way they did before.
+# Started by hand: boots cost minutes.
+name: message-test
+on:
+  workflow_dispatch:
+  push:
+    branches: [message-msi]
+permissions:
+  contents: read
+jobs:
+  message:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: message-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 ovmf qemu-system-data
+      - name: Host tests
+        run: cargo test -q -p pci && cargo test -q -p nacre-core --lib version_tells
+      - name: The new boot
+        run: python3 scripts/message-test.py --timeout 150
+      - name: The same, by full name, for what used a message before
+        run: |
+          python3 scripts/test-matrix.py --only x86-virtio-blk-q35 --timeout 300
+          python3 scripts/test-matrix.py --only x86-nvme-q35 --timeout 300
+          python3 scripts/test-matrix.py --only x86-igb-rootport --timeout 600

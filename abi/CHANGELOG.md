@@ -7,6 +7,21 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 5.2 (2026-12-31): a driver may ask for MSI
+
+**Approved by the owner 2026-12-31.** A minor version: a program that passed
+0 in the third word of `MESSAGE` (all of them: the `rt` wrapper always did)
+sees no change.
+
+- `MESSAGE (function, destination, how)`: the third word is `message::DEFAULT`
+  (0: MSI-X when the function has it, else MSI, as before) or `message::MSI`
+  (1: MSI only). A function without an MSI capability asked for MSI is
+  `NOT_PERMITTED`: nothing is programmed, and MSI-X is not used in its place.
+  Any other value is `INVALID`. Why: a function with both capabilities may
+  route its causes to MSI-X vectors only through registers a driver written
+  for one MSI never sets.
+- `rt::message_msi`.
+
 ## 5.1 (2026-12-30): donation, step 6a
 
 **Approved by the owner 2026-12-30**, with the change to decision 1 of

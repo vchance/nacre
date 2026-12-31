@@ -243,9 +243,13 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// `MESSAGE`: one interrupt the function in `function` raises by a message.
-    pub(super) fn message(&mut self, d: usize, function: u64, destination: u64) -> Reply {
+    /// `how` is `abi::message::DEFAULT` or `abi::message::MSI`; others are `INVALID`.
+    pub(super) fn message(&mut self, d: usize, function: u64, destination: u64, how: u64) -> Reply {
+        if how != abi::message::DEFAULT && how != abi::message::MSI {
+            return Err(status::INVALID);
+        }
         let (_, held) = self.function_named(d, function)?;
-        let line = H::pci_message(held.address).ok_or(status::NOT_PERMITTED)?;
+        let line = H::pci_message(held.address, how == abi::message::MSI).ok_or(status::NOT_PERMITTED)?;
         match self.claim(d, Claim::Line(line), rights::CONTROL, destination, |slot| {
             Object::Interrupt { line, slot }
         }) {
