@@ -577,12 +577,14 @@ dependencies = [
  "nacre-fat",
  "nacre-files",
  "nacre-fs",
+ "nacre-gpt",
  "nacre-igb",
  "nacre-linker",
  "nacre-net",
  "nacre-posix",
  "nacre-ring",
  "nacre-start",
+ "nacre-stick",
  "nacre-tls",
  "nacre-tls-provider",
  "nacre-tlswire",
@@ -622,6 +624,7 @@ name = "nacre-posix"
 version = "0.1.0"
 dependencies = [
  "nacre-files",
+ "nacre-stick",
 ]
 
 [[package]]
@@ -635,6 +638,14 @@ version = "0.1.0"
 [[package]]
 name = "nacre-start"
 version = "0.1.0"
+
+[[package]]
+name = "nacre-stick"
+version = "0.1.0"
+dependencies = [
+ "nacre-blk",
+ "nacre-fat",
+]
 
 [[package]]
 name = "nacre-tls"

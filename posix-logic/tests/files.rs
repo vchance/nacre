@@ -87,6 +87,18 @@ struct Link {
 }
 
 impl Wire for Link {
+    type Stick = NoStick;
+
+    fn stick(&mut self) -> Result<NoStick, Refused> {
+        Err(Refused::Lost)
+    }
+
+    fn clock(&mut self) -> u64 {
+        0
+    }
+
+    fn wait(&mut self, _: u64) {}
+
     fn connect(&mut self) -> Result<(), Refused> {
         let mut pool = self.pool.borrow_mut();
         let now = pool.now;
@@ -122,6 +134,19 @@ impl Wire for Link {
         into.copy_from_slice(&self.out[..into.len()]);
         Ok(())
     }
+}
+
+/// These programs have no folder of a stick (`tests/stick.rs`).
+struct NoStick;
+
+impl nacre_stick::client::Link for NoStick {
+    fn call(&mut self, _: u32, _: [u64; 4], _: bool) -> Result<(u32, [u64; 4]), nacre_stick::client::Failed> {
+        Err(nacre_stick::client::Failed::Gone)
+    }
+
+    fn put(&mut self, _: &[u8]) {}
+
+    fn take(&mut self, _: &mut [u8]) {}
 }
 
 type Program = Files<'static, Link>;
@@ -619,4 +644,40 @@ fn a_write_cut_by_a_lost_session_is_told_when_the_file_is_opened_again() {
     let again = files.open(b"/out/big", 0).unwrap();
     assert_eq!(files.sync(again), Err(EIO));
     assert_eq!(files.sync(again), Ok(()));
+}
+
+/// What the shell would remove if the program ended now.
+fn noted(files: &Program) -> Vec<String> {
+    nacre_posix::notes::read(files.notes(), &[true; 8]).iter().map(|note| note.path.to_string()).collect()
+}
+
+#[test]
+fn a_hidden_file_is_noted_while_it_is_there() {
+    let (mut files, _pool) = start();
+    files.set_notes(Box::leak(Box::new([0; nacre_posix::notes::BYTES])));
+    files.make_folder(b"/out/d").unwrap();
+    // A user's file of such a name is never noted.
+    put(&mut files, "/out/d/.unlinked-0", b"mine").unwrap();
+    put(&mut files, "/out/d/a", b"a").unwrap();
+    let a = files.open(b"/out/d/a", 0).unwrap();
+    assert!(noted(&files).is_empty());
+    files.remove(b"/out/d/a", Some(false)).unwrap();
+    assert_eq!(noted(&files), ["d/.unlinked-1"]);
+    // The note goes with a folder that is renamed, and stays when it is not.
+    assert!(files.rename(b"/out/d", b"/out/d/e").is_err());
+    assert_eq!(noted(&files), ["d/.unlinked-1"]);
+    files.rename(b"/out/d", b"/out/e").unwrap();
+    assert_eq!(noted(&files), ["e/.unlinked-1"]);
+    files.close(a).unwrap();
+    assert!(noted(&files).is_empty());
+    assert_eq!(all(&mut files, "/out/e/.unlinked-0").unwrap(), "mine");
+    // Replaced while open, and then removed by its hidden name.
+    put(&mut files, "/out/b", b"old").unwrap();
+    put(&mut files, "/out/c", b"new").unwrap();
+    let b = files.open(b"/out/b", 0).unwrap();
+    files.rename(b"/out/c", b"/out/b").unwrap();
+    assert_eq!(noted(&files), [".unlinked-0"]);
+    files.remove(b"/out/.unlinked-0", Some(false)).unwrap();
+    assert!(noted(&files).is_empty());
+    let _ = files.close(b);
 }

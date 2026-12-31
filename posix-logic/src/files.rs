@@ -15,8 +15,11 @@ use alloc::vec::Vec;
 use core::ffi::c_int;
 
 use nacre_files::proto::{BUFFER, ROOTS, kind, listed, op, status};
+use nacre_stick::client::{Client, Error as StickError, Link};
+use nacre_stick::{Entry, Status};
 
 use crate::errno::*;
+use crate::notes;
 use crate::path::{Bad, Full, below, same, towards, within};
 
 /// The most descriptors open on files and folders at once.
@@ -48,8 +51,20 @@ pub enum Refused {
     Lost,
 }
 
-/// One session of the program's grant of folders.
+/// The longest between two askings of a stick's reader that says `Later`.
+const LATER_STEP_NS: u64 = 20_000_000;
+
+/// One session of the program's grant of folders, and what carries the calls
+/// about a stick's.
 pub trait Wire {
+    /// The link to the stick's reader, with its buffer.
+    type Stick: Link;
+    /// A new one, for a session.
+    fn stick(&mut self) -> Result<Self::Stick, Refused>;
+    /// The time, in nanoseconds.
+    fn clock(&mut self) -> u64;
+    /// Lets `ns` pass, off the processor.
+    fn wait(&mut self, ns: u64);
     /// Opens a session; whatever one there was is over. Its handles 1, 2 and
     /// so on are what was handed over.
     fn connect(&mut self) -> Result<(), Refused>;
@@ -153,6 +168,8 @@ struct Found {
 
 enum Target {
     Real(Found),
+    /// In a folder of a stick: which, and the path below it.
+    Stick { root: usize, rest: String, folder: bool, bytes: u64 },
     /// A folder that is only on the way to what was handed over.
     Above,
 }
@@ -258,6 +275,8 @@ struct Listing {
     /// The folder, if it is one of the service's: its session, its handle and
     /// whether that is to be released.
     real: Option<(u32, u64, bool)>,
+    /// Or a stick's.
+    stick: Option<StickList>,
     /// The next handed path to look at for a name on the way to it.
     above: usize,
     /// The entries last read of the service, and where the next one is.
@@ -270,8 +289,54 @@ struct Listing {
 
 impl Listing {
     fn new(real: Option<(u32, u64, bool)>) -> Self {
-        Listing { real, above: 0, batch: Vec::new(), at: 0, after: Vec::new(), more: real.is_some() }
+        Listing { real, stick: None, above: 0, batch: Vec::new(), at: 0, after: Vec::new(), more: real.is_some() }
     }
+
+    fn of_stick(root: usize, path: String) -> Self {
+        Listing { stick: Some(StickList { root, path, entries: Vec::new(), at: 0, next: Some(0) }), ..Listing::new(None) }
+    }
+}
+
+/// A folder of a stick that is listed: the piece last read, and where the
+/// next one begins.
+struct StickList {
+    root: usize,
+    path: String,
+    entries: Vec<Entry>,
+    at: usize,
+    next: Option<u32>,
+}
+
+/// The folders of a stick, and the session they are read through.
+struct Stick<L> {
+    /// Their paths, resolved, in the order of the grant.
+    roots: Vec<Vec<u8>>,
+    client: Option<Client<L>>,
+    /// The file the session has open: the folder and the path below it, and
+    /// its size.
+    open: Option<(usize, String, u64)>,
+}
+
+/// The `errno` for what the stick's reader says.
+fn stick_errno(error: StickError) -> c_int {
+    match error {
+        StickError::Status(Status::NotFound | Status::BadName) => ENOENT,
+        StickError::Status(Status::TooLarge) => EFBIG,
+        StickError::Path => ENAMETOOLONG,
+        _ => EIO,
+    }
+}
+
+/// The name a listed entry of a stick is opened by, if C can have it: the
+/// long one where there is one. A stick is not believed about names.
+fn stick_name(entry: &Entry) -> Option<&[u8]> {
+    let name = match entry.long_name() {
+        Some(long) => long.as_bytes(),
+        None if entry.findable => entry.name(),
+        None => return None,
+    };
+    let usable = !matches!(name, b"" | b"." | b"..") && name.len() <= 255 && !name.iter().any(|&b| b == b'/' || b == 0);
+    usable.then_some(name)
 }
 
 /// What a descriptor is open on.
@@ -282,6 +347,8 @@ enum What<'m> {
     /// handle is released at the end. `read`, `write` and `append` are what
     /// `open` was asked.
     File { epoch: u32, handle: u64, release: bool, at: u64, read: bool, write: bool, append: bool },
+    /// A file of a stick's folder.
+    StickFile { root: usize, path: String, size: u64, at: u64 },
     Folder(Listing),
 }
 
@@ -304,8 +371,9 @@ const REMEMBERED: usize = 64;
 
 /// The files of one program. A descriptor here counts from 0: C's first three
 /// are the console's and are not these.
-pub struct Files<'m, W> {
+pub struct Files<'m, W: Wire> {
     tree: Tree<W>,
+    stick: Stick<W::Stick>,
     singles: Vec<Single<'m>>,
     open: [Option<Open<'m>>; OPEN],
     /// What was changed and not yet synced: its path, and the losses counted
@@ -314,6 +382,8 @@ pub struct Files<'m, W> {
     unsynced: Vec<(Vec<u8>, u64)>,
     /// The earliest of those no longer remembered.
     forgotten: Option<u64>,
+    /// The page the shell gave for the hidden names ([`notes`]).
+    notes: Option<&'m mut [u8]>,
 }
 
 /// What `path` names from the top.
@@ -332,7 +402,117 @@ impl<'m, W: Wire> Files<'m, W> {
     /// Nothing handed over yet; `wire` is not used before something is.
     pub const fn new(wire: W) -> Self {
         let tree = Tree { wire, roots: Vec::new(), connected: false, epoch: 0, last: None, losses: 0 };
-        Files { tree, singles: Vec::new(), open: [const { None }; OPEN], unsynced: Vec::new(), forgotten: None }
+        let stick = Stick { roots: Vec::new(), client: None, open: None };
+        Files { tree, stick, singles: Vec::new(), open: [const { None }; OPEN], unsynced: Vec::new(), forgotten: None, notes: None }
+    }
+
+    /// The page in which hidden files are noted.
+    pub fn set_notes(&mut self, page: &'m mut [u8]) {
+        self.notes = Some(page);
+    }
+
+    /// The page as it is, for the tests.
+    pub fn notes(&self) -> &[u8] {
+        self.notes.as_deref().unwrap_or_default()
+    }
+
+    /// Notes the hidden file at `path`, resolved, or takes its note away.
+    fn set_note(&mut self, path: &[u8], there: bool) {
+        let Some((root, rest)) = within(path, self.tree.roots.iter().map(|r| r.path.as_slice())) else { return };
+        let Some(page) = self.notes.as_deref_mut() else { return };
+        match there {
+            true => notes::note(page, root, rest),
+            false => notes::unnote(page, root, rest),
+        }
+    }
+
+    /// Takes away the notes of the hidden files at `from`, below it or at
+    /// `to`, before a change to those names: which they were.
+    fn unnote_below(&mut self, from: &[u8], to: &[u8]) -> Vec<Vec<u8>> {
+        let touched = |h: &&Vec<u8>| below(h, from).is_some() || h.as_slice() == to;
+        let hidden: Vec<Vec<u8>> = self.open.iter().flatten().filter_map(|o| o.hidden.as_ref()).filter(touched).cloned().collect();
+        for path in &hidden {
+            self.set_note(path, false);
+        }
+        hidden
+    }
+
+    /// The next folder of the grant of a stick's, in the order of the start
+    /// block, which is the order the reader has them in.
+    pub fn add_stick_root(&mut self, path: &[u8]) {
+        if self.stick.roots.len() < nacre_stick::ROOTS {
+            let path = Full::of(path).map_or_else(|_| alloc::vec![0], |full| full.bytes().to_vec());
+            self.stick.roots.push(path);
+        }
+    }
+
+    /// One thing asked of the stick's reader: again while it is busy, on a
+    /// new session if the last is over.
+    fn on_stick<T>(&mut self, what: impl Fn(&mut Client<W::Stick>) -> Result<T, StickError>) -> Result<T, c_int> {
+        if self.stick.client.is_none() {
+            let link = self.tree.wire.stick().map_err(errno)?;
+            self.stick.client = Some(Client::attach(link).map_err(stick_errno)?);
+            self.stick.open = None;
+        }
+        // By time: the reader's pause is as long as the request before took.
+        let until = self.tree.wire.clock().saturating_add(nacre_stick::LATER_WAIT_NS);
+        let mut pause = nacre_stick::PAUSE_NS;
+        while self.tree.wire.clock() < until {
+            let client = self.stick.client.as_mut().ok_or(EIO)?;
+            match what(client) {
+                Ok(value) => return Ok(value),
+                Err(StickError::Status(Status::Later)) => {
+                    self.tree.wire.wait(pause);
+                    pause = (pause * 2).min(LATER_STEP_NS);
+                }
+                Err(error) => {
+                    // The session is over, or the reader is another one.
+                    if matches!(error, StickError::Call(_) | StickError::Status(Status::NoSession | Status::BadBuffer)) {
+                        self.stick.client = None;
+                    }
+                    return Err(stick_errno(error));
+                }
+            }
+        }
+        Err(EIO)
+    }
+
+    /// Makes the file at `path` below the folder `root` the session's open
+    /// one: its size.
+    fn stick_file(&mut self, root: usize, path: &str) -> Result<u64, c_int> {
+        if let Some((at, open, size)) = &self.stick.open
+            && self.stick.client.is_some()
+            && (*at, open.as_str()) == (root, path)
+        {
+            return Ok(*size);
+        }
+        self.stick.open = None;
+        let size = u64::from(self.on_stick(|client| {
+            client.below(root as u64);
+            client.file(path.as_bytes())
+        })?);
+        self.stick.open = Some((root, path.to_string(), size));
+        Ok(size)
+    }
+
+    /// What `rest` below the stick's folder `root` is.
+    fn find_on_stick(&mut self, root: usize, rest: &[u8]) -> Result<Target, c_int> {
+        let rest = core::str::from_utf8(rest).map_err(|_| ENOENT)?.to_string();
+        let found = |folder, bytes, rest| Target::Stick { root, rest, folder, bytes };
+        if rest.is_empty() {
+            return Ok(found(true, 0, rest));
+        }
+        match self.stick_file(root, &rest) {
+            Ok(bytes) => Ok(found(false, bytes, rest)),
+            Err(ENOENT) => {
+                self.on_stick(|client| {
+                    client.below(root as u64);
+                    client.list(rest.as_bytes(), 0).map(drop)
+                })?;
+                Ok(found(true, 0, rest))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The count a descriptor opened on `path` starts at.
@@ -397,7 +577,8 @@ impl<'m, W: Wire> Files<'m, W> {
 
     /// The paths of all that was handed over.
     fn handed(&self) -> impl Iterator<Item = &[u8]> {
-        self.tree.roots.iter().map(|r| r.path.as_slice()).chain(self.singles.iter().map(|s| s.path.as_slice()))
+        let folders = self.tree.roots.iter().map(|r| r.path.as_slice()).chain(self.stick.roots.iter().map(Vec::as_slice));
+        folders.chain(self.singles.iter().map(|s| s.path.as_slice()))
     }
 
     /// What `path`, resolved, is: in what was handed over, above it, or
@@ -408,6 +589,13 @@ impl<'m, W: Wire> Files<'m, W> {
             ENOENT if above => Ok(Target::Above),
             error => Err(error),
         };
+        if let Some((root, rest)) = within(path, self.stick.roots.iter().map(Vec::as_slice)) {
+            let rest = rest.to_vec();
+            return match self.find_on_stick(root, &rest) {
+                Err(error) => missing(error),
+                found => found,
+            };
+        }
         let Some((i, rest)) = within(path, self.tree.roots.iter().map(|r| r.path.as_slice())) else {
             return if above { Ok(Target::Above) } else { Err(ENOENT) };
         };
@@ -467,6 +655,7 @@ impl<'m, W: Wire> Files<'m, W> {
                 }
                 Ok(Place { epoch: self.tree.epoch, handle: found.handle, release: found.release, name: name.to_string() })
             }
+            Target::Stick { folder, .. } => Err(if folder { EROFS } else { ENOTDIR }),
             // `full` is on the way to what was handed over, or is it: it is
             // there, and its folder was not handed over.
             Target::Above if self.handed().any(|h| h == bytes || towards(bytes, h).is_some()) => Err(EROFS),
@@ -612,6 +801,16 @@ impl<'m, W: Wire> Files<'m, W> {
             Err(error) => return Err(error),
         };
         let (folder, found) = match target {
+            Target::Stick { root, rest, folder, bytes } => {
+                return match () {
+                    _ if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(EEXIST),
+                    _ if folder && (writes || flags & O_CREAT != 0) => Err(EISDIR),
+                    _ if !folder && (full.folder || flags & O_DIRECTORY != 0) => Err(ENOTDIR),
+                    _ if writes => Err(EROFS),
+                    _ if folder => Ok((What::Folder(Listing::of_stick(root, rest)), false)),
+                    _ => Ok((What::StickFile { root, path: rest, size: bytes, at: 0 }, false)),
+                };
+            }
             Target::Above => (true, None),
             Target::Real(found) => (found.folder, Some(found)),
         };
@@ -681,6 +880,8 @@ impl<'m, W: Wire> Files<'m, W> {
         }
         let Ok(full) = Full::of(&hidden) else { return Ok(()) };
         if let Ok(place) = self.place(&full) {
+            // The note goes first: once the name is free another may take it.
+            self.set_note(&hidden, false);
             let _ = self.remove_at(&place);
             self.leave(place);
         }
@@ -705,6 +906,10 @@ impl<'m, W: Wire> Files<'m, W> {
 
     /// `read`.
     pub fn read(&mut self, fd: usize, into: &mut [u8]) -> Result<usize, c_int> {
+        if let Some(Some(Open { what: What::StickFile { root, path, at, .. }, .. })) = self.open.get(fd) {
+            let (root, path, at) = (*root, path.clone(), *at);
+            return self.read_stick(fd, root, &path, at, into);
+        }
         let open = self.open.get_mut(fd).and_then(Option::as_mut).ok_or(EBADF)?;
         match &mut open.what {
             What::Memory { bytes, at } => {
@@ -722,8 +927,28 @@ impl<'m, W: Wire> Files<'m, W> {
                 *at += got as u64;
                 Ok(got)
             }
+            What::StickFile { .. } => Err(EIO),
             What::Folder(_) => Err(EISDIR),
         }
+    }
+
+    fn read_stick(&mut self, fd: usize, root: usize, path: &str, at: u64, into: &mut [u8]) -> Result<usize, c_int> {
+        let size = self.stick_file(root, path)?;
+        let mut got = 0;
+        if let Ok(offset) = u32::try_from(at)
+            && at < size
+            && !into.is_empty()
+        {
+            // The client holds the reader to the size it said.
+            let piece = core::cell::RefCell::new(alloc::vec![0; into.len().min(BUFFER)]);
+            let count = self.on_stick(|client| client.read(offset, &mut piece.borrow_mut()))?;
+            into[..count].copy_from_slice(&piece.borrow()[..count]);
+            got = count;
+        }
+        if let Some(Some(Open { what: What::StickFile { at: position, .. }, .. })) = self.open.get_mut(fd) {
+            *position = at + got as u64;
+        }
+        Ok(got)
     }
 
     /// `write`: as much as one request carries at a time, each of them whole
@@ -768,6 +993,7 @@ impl<'m, W: Wire> Files<'m, W> {
         let (position, size) = match &open.what {
             What::Memory { bytes, at } => (*at as u64, bytes.len() as u64),
             &What::File { epoch, handle, at, .. } => (at, if whence == 2 { self.tree.stat(epoch, handle)?.1 } else { 0 }),
+            &What::StickFile { size, at, .. } => (at, size),
             What::Folder(_) => return Err(EISDIR),
         };
         let from = match whence {
@@ -779,7 +1005,7 @@ impl<'m, W: Wire> Files<'m, W> {
         let to = from.checked_add_signed(offset).filter(|&to| to <= i64::MAX as u64).ok_or(EINVAL)?;
         match &mut open.what {
             What::Memory { at, .. } => *at = to as usize,
-            What::File { at, .. } => *at = to,
+            What::File { at, .. } | What::StickFile { at, .. } => *at = to,
             What::Folder(_) => {}
         }
         Ok(to)
@@ -793,6 +1019,12 @@ impl<'m, W: Wire> Files<'m, W> {
         }
         match self.find(full.bytes())? {
             Target::Above => Ok(info(full.bytes(), true, 0, 1, false)),
+            Target::Stick { folder, bytes, .. } => {
+                if full.folder && !folder {
+                    return Err(ENOTDIR);
+                }
+                Ok(info(full.bytes(), folder, bytes, 1, false))
+            }
             Target::Real(found) => {
                 self.drop_found(&found);
                 if full.folder && !found.folder {
@@ -809,6 +1041,7 @@ impl<'m, W: Wire> Files<'m, W> {
         Ok(match &open.what {
             What::Memory { bytes, .. } => info(&open.path, false, bytes.len() as u64, 1, false),
             What::Folder(_) => info(&open.path, true, 0, 1, open.writable),
+            &What::StickFile { size, .. } => info(&open.path, false, size, 1, false),
             &What::File { epoch, handle, .. } => {
                 let (_, size, links) = self.tree.stat(epoch, handle)?;
                 info(&open.path, false, size, links, open.writable)
@@ -833,14 +1066,15 @@ impl<'m, W: Wire> Files<'m, W> {
             return Err(EBADF);
         };
         // The names on the way to what was handed over, each once.
-        let handed = |roots: &[Root], singles: &[Single<'_>], i: usize| {
-            roots.iter().map(|r| &r.path).chain(singles.iter().map(|s| &s.path)).nth(i).cloned()
+        let handed = |roots: &[Root], sticks: &[Vec<u8>], singles: &[Single<'_>], i: usize| {
+            roots.iter().map(|r| &r.path).chain(sticks).chain(singles.iter().map(|s| &s.path)).nth(i).cloned()
         };
-        while let Some(root) = handed(&self.tree.roots, &self.singles, listing.above) {
+        while let Some(root) = handed(&self.tree.roots, &self.stick.roots, &self.singles, listing.above) {
             let i = listing.above;
             listing.above += 1;
             let Some(next) = towards(path, &root) else { continue };
-            if (0..i).any(|before| handed(&self.tree.roots, &self.singles, before).is_some_and(|b| towards(path, &b) == Some(next))) {
+            let said = |before| handed(&self.tree.roots, &self.stick.roots, &self.singles, before);
+            if (0..i).any(|before| said(before).is_some_and(|b| towards(path, &b) == Some(next))) {
                 continue;
             }
             let n = next.len().min(name.len());
@@ -857,6 +1091,9 @@ impl<'m, W: Wire> Files<'m, W> {
                 true
             };
             return Ok(Some((n, folder)));
+        }
+        if listing.stick.is_some() {
+            return self.read_stick_folder(fd, name);
         }
         let Some((epoch, handle, _)) = listing.real else {
             return Ok(None);
@@ -889,11 +1126,44 @@ impl<'m, W: Wire> Files<'m, W> {
         }
     }
 
+    /// The next name of the stick's folder open on `fd`.
+    fn read_stick_folder(&mut self, fd: usize, name: &mut [u8; 255]) -> Result<Option<(usize, bool)>, c_int> {
+        // Out of the descriptor while the reader is asked.
+        let Some(Some(Open { what: What::Folder(listing), .. })) = self.open.get_mut(fd) else {
+            return Err(EBADF);
+        };
+        let mut list = listing.stick.take().ok_or(EBADF)?;
+        let found = loop {
+            if let Some(entry) = list.entries.get(list.at) {
+                list.at += 1;
+                let Some(found) = stick_name(entry) else { continue };
+                name[..found.len()].copy_from_slice(found);
+                break Ok(Some((found.len(), entry.folder)));
+            }
+            let Some(from) = list.next else { break Ok(None) };
+            let (root, path) = (list.root, list.path.clone());
+            match self.on_stick(|client| {
+                client.below(root as u64);
+                client.list(path.as_bytes(), from)
+            }) {
+                Ok((entries, next)) => (list.entries, list.at, list.next) = (entries, 0, next),
+                Err(error) => break Err(error),
+            }
+        };
+        if let Some(Some(Open { what: What::Folder(listing), .. })) = self.open.get_mut(fd) {
+            listing.stick = Some(list);
+        }
+        found
+    }
+
     /// `rewinddir`.
     pub fn rewind(&mut self, fd: usize) -> Result<(), c_int> {
         match &mut self.opened(fd)?.what {
             What::Folder(listing) => {
-                *listing = Listing::new(listing.real);
+                *listing = match &listing.stick {
+                    Some(list) => Listing::of_stick(list.root, list.path.clone()),
+                    None => Listing::new(listing.real),
+                };
                 Ok(())
             }
             _ => Err(EBADF),
@@ -944,10 +1214,16 @@ impl<'m, W: Wire> Files<'m, W> {
     fn hidden_now(&mut self, path: &[u8], name: &str) {
         let folder = &path[..path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1)];
         let hidden = [folder, name.as_bytes()].concat();
+        let mut held = false;
         for open in self.open.iter_mut().flatten() {
             if open.hidden.is_none() && open.path == path {
                 open.hidden = Some(hidden.clone());
+                held = true;
             }
+        }
+        // Noted only now that the name is this program's.
+        if held {
+            self.set_note(&hidden, true);
         }
     }
 
@@ -979,6 +1255,9 @@ impl<'m, W: Wire> Files<'m, W> {
                 self.hidden_now(full.bytes(), &name);
                 return Ok(());
             }
+            // The program may remove a hidden file by its name: the note goes
+            // first, so that it is not of what takes the name next.
+            self.set_note(full.bytes(), false);
             self.remove_at(&place)
         })();
         self.leave(place);
@@ -997,7 +1276,7 @@ impl<'m, W: Wire> Files<'m, W> {
                 self.drop_found(&found);
                 return Err(EEXIST);
             }
-            Ok(Target::Above) => return Err(EEXIST),
+            Ok(Target::Above | Target::Stick { .. }) => return Err(EEXIST),
             Err(ENOENT) => {}
             Err(error) => return Err(error),
         }
@@ -1042,7 +1321,14 @@ impl<'m, W: Wire> Files<'m, W> {
                 _ => {}
             }
             let keep = there == Some(kind::FILE) && self.held(to.bytes());
-            if let Some(name) = self.move_over(source, &target, there.is_some(), keep)? {
+            let noted = self.unnote_below(from.bytes(), to.bytes());
+            let done = self.move_over(source, &target, there.is_some(), keep);
+            if done.is_err() {
+                for path in &noted {
+                    self.set_note(path, true);
+                }
+            }
+            if let Some(name) = done? {
                 self.hidden_now(to.bytes(), &name);
             }
             // What was open below the old name is below the new one, and what
@@ -1059,6 +1345,14 @@ impl<'m, W: Wire> Files<'m, W> {
             for open in self.open.iter_mut().flatten() {
                 let paths = [open.hidden.is_none().then_some(&mut open.path), open.hidden.as_mut()];
                 paths.into_iter().flatten().for_each(renamed);
+            }
+            // Those that went with a folder, under where they are now.
+            let carried: Vec<Vec<u8>> = noted
+                .iter()
+                .filter_map(|path| below(path, from.bytes()).filter(|rest| !rest.is_empty()).map(|rest| [to.bytes(), b"/", rest].concat()))
+                .collect();
+            for path in carried {
+                self.set_note(&path, true);
             }
             // A rename can itself be lost: both names keep what was noted.
             let moved: Vec<Vec<u8>> = self.unsynced.iter().filter(|u| below(&u.0, from.bytes()).is_some()).map(|u| u.0.clone()).collect();

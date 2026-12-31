@@ -439,12 +439,19 @@ impl Session {
 
     /// Opens a session through the capability in `grant`.
     pub fn open(grant: u64) -> Result<Session, Error> {
+        Self::open_by(grant, NEVER)
+    }
+
+    /// As [`Self::open`], giving up at `deadline`, which is then that of every
+    /// call of the session: for one that must not wait for a service that
+    /// does not answer.
+    pub fn open_by(grant: u64, deadline: u64) -> Result<Session, Error> {
         if !ARMED.swap(true, Relaxed) {
             guarded::arm().map_err(Error::Call)?;
         }
         let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
         let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
-        let answer = match call(grant, &asked, 2, NEVER) {
+        let answer = match call(grant, &asked, 2, deadline) {
             Ok(answer) => answer,
             Err(error) => {
                 // It was not sent, and is still here.
@@ -473,7 +480,7 @@ impl Session {
             open: true,
             flags: answer.words[1],
             generation: answer.words[2],
-            deadline: NEVER,
+            deadline,
             restarted: false,
             reopened: false,
         })
