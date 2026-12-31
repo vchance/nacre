@@ -620,6 +620,16 @@ struct Entry<A: Arch> {
     lock: SpinLock<()>,
 }
 
+/// A budget's use of the fixed tables, at most: lane by lane, of its `total`.
+#[cfg(feature = "slots-report")]
+#[derive(Clone, Copy)]
+struct Peak {
+    id: ObjectId,
+    name: Option<crate::name::Name>,
+    total: u32,
+    most: u32,
+}
+
 /// `default_share` that copies the parent's counts and takes none.
 const NOT_CUT: u32 = u32::MAX;
 
@@ -777,6 +787,9 @@ pub struct Objects<A: Arch> {
     /// parent has *without taking it* (a copy: nothing is limited more than
     /// by the tables), else counts cut from the parent's, as pages are.
     default_share: AtomicU32,
+    /// What budgets took of the fixed tables, at most (`slots-report`).
+    #[cfg(feature = "slots-report")]
+    peaks: SpinLock<[Option<Peak>; 32]>,
     machine: PhantomData<A>,
 }
 
@@ -809,6 +822,8 @@ impl<A: Arch> Objects<A> {
             kernel_freeing: Count::new(0),
             next_ticket: core::sync::atomic::AtomicU64::new(1),
             default_share: AtomicU32::new(NOT_CUT),
+            #[cfg(feature = "slots-report")]
+            peaks: SpinLock::new([None; 32]),
             machine: PhantomData,
         }
     }
@@ -822,6 +837,8 @@ impl<A: Arch> Objects<A> {
             kernel_freeing: Count::new(0),
             next_ticket: core::sync::atomic::AtomicU64::new(1),
             default_share: AtomicU32::new(NOT_CUT),
+            #[cfg(feature = "slots-report")]
+            peaks: SpinLock::new([None; 32]),
             machine: PhantomData,
         }
     }
@@ -1640,10 +1657,67 @@ impl<A: Arch> Objects<A> {
     /// thread or DMA space it makes. False if it has none left or is being
     /// destroyed.
     pub fn charge_slot(&self, budget: ObjectId, pool: Table) -> bool {
-        let Some(_held) = self.lock_budget(budget, None) else {
-            return false;
+        let taken = {
+            let Some(_held) = self.lock_budget(budget, None) else {
+                return false;
+            };
+            self.take_slot(budget, pool)
         };
-        self.take_slot(budget, pool)
+        #[cfg(feature = "slots-report")]
+        if taken {
+            self.note_peak(budget, None);
+        }
+        taken
+    }
+
+    /// Notes `budget`'s use of the fixed tables, and a name for it if it has none.
+    #[cfg(feature = "slots-report")]
+    pub fn note_peak(&self, budget: ObjectId, name: Option<crate::name::Name>) {
+        let Some(account) = self.get(budget).and_then(Object::account) else {
+            return;
+        };
+        let used = (account.slots_total & slots::MASK) - (account.slots_left & slots::MASK);
+        let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
+        let at = rows
+            .iter()
+            .position(|r| r.is_some_and(|r| r.id == budget))
+            .or_else(|| rows.iter().position(Option::is_none));
+        let Some(at) = at else { return };
+        let mut row = rows[at].unwrap_or(Peak { id: budget, name: None, total: 0, most: 0 });
+        row.total = account.slots_total & slots::MASK;
+        row.name = row.name.or(name);
+        for lane in 0..3 {
+            let (a, b) = (row.most >> (8 * lane) & 0xff, used >> (8 * lane) & 0xff);
+            row.most = row.most & !(0xff << (8 * lane)) | a.max(b) << (8 * lane);
+        }
+        rows[at] = Some(row);
+    }
+
+    /// Says what each budget that took a slot took of each fixed table at most, of what it had.
+    #[cfg(feature = "slots-report")]
+    pub fn report_slots(&self, out: &mut impl core::fmt::Write) {
+        let rows = self.peaks.lock_rank(rank::BUDGET | 1);
+        for row in rows.iter().flatten() {
+            let _ = write!(out, "slots: ");
+            match row.name {
+                Some(name) => {
+                    let _ = write!(out, "{name}");
+                }
+                None => {
+                    let _ = write!(out, "(budget {})", row.id.index());
+                }
+            }
+            let _ = writeln!(
+                out,
+                ": at most domains {}/{}, threads {}/{}, dma {}/{}",
+                slots::of(row.most, Table::Domains),
+                slots::of(row.total, Table::Domains),
+                slots::of(row.most, Table::Threads),
+                slots::of(row.total, Table::Threads),
+                slots::of(row.most, Table::Dma),
+                slots::of(row.total, Table::Dma),
+            );
+        }
     }
 
     /// Gives back what `charge_slot` took, when the slot is free.
