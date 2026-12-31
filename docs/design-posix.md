@@ -327,6 +327,111 @@ SQLite uses its own VFS on our handles, with exclusive locking. History is kept
 for each version of a file, so journals and temporary files must be created with
 `NO_HISTORY`.
 
+### 8.1 Stage 3, the files, as it is being built (2026-12-30)
+
+Together with stage 5 of `docs/design-volumes.md`, in three steps: **reading**,
+then writing, then `/vol` for a stick's folders. No kernel ABI and no disk
+format changes. What the sections above left open, and what was chosen:
+
+| Point | Chosen |
+|---|---|
+| The grant | `DERIVE` (`docs/filesystem-service.md` 3.1). One grant holds all of a program's folders on a volume, so it takes one of the 8 sessions and can rename between them |
+| Who enforces | The service, by handles. The library only picks the handle. A program that skips the library reaches the same objects |
+| `..` and absolute paths | Resolved by the library as text, from the top; `..` above the top is `ENOENT`. The service takes no `..` at all |
+| Two permissions, one inside another | The inner may add rights to the outer and never take away: the outer handle reaches the inner folder anyway. `run` refuses the other way round (step 2) |
+| Two names for one folder | Only a volume's alias and made name give two. The rule above is applied to the folder, not to the words |
+| Renamed or removed while held | Moved: still reached. Removed: `ENOENT`, **also for a file that is open**, which POSIX would let be read on; a new folder of the name is not reached |
+| The top folder, `.nacre` | Neither is handed over for writing, nor anything in `.nacre` (step 2): it holds what the shell goes by, its aliases and, with shared libraries, the list of who may use which and their copies. In step 1 the top cannot be named at all |
+| What writing will allow | `--write` reads too. Create, write, truncate, remove, make folders, rename within and between written folders. Not history, not the never-purge mark, not the folder handed over itself. A folder that is not there is not made by `run` |
+| Space and history | A program's grant has a limit of 64 MiB each run, `--space` to change it (step 2; how exact it is, below), and twice the limit must be free, so that no program fills the drive and pushes the history out |
+| Open files | 16 in a program (`EMFILE`), of 32 handles in its session |
+| Durability (step 2) | A `write` is all or nothing for each 64 KiB, and on the drive within 5 s; `fsync` is `SYNC`, `EIO` if it was lost; `close` promises nothing; `rename` over a file is one transaction. A full drive gives `ENOSPC` and keeps what was written before |
+| Writing unbuffered (step 2) | Each `write` is its own commit, so what a program pays for a stream it made unbuffered (`setvbuf` with `_IONBF`, Lua's `f:setvbuf("no")`), or for small `write`s of its own, is one commit for each call. A large `fwrite` goes in one `write`, of a commit for each 64 KiB (`__FAST_BUFIO`); a buffered stream gathers small ones, 512 bytes by default (`BUFSIZ`) |
+| `unlink` of an open file (step 2) | As the table above: renamed to a hidden name, removed at the last `close`. One left by a program that was killed stays to be seen and removed; nothing sweeps |
+| A stick | A single file is copied before the program starts, so that pulling the stick changes nothing. A folder is read where it is, through the stick's reader (step 3) |
+| Times, numbers | `st_mtime` is 0: the service gives commit numbers. `st_ino` is made from the path |
+
+**Step 1, reading, is built:**
+
+- `run --read <path>` hands over a folder or a file of the pool; at most 4. A
+  program opens it by the path that was typed, resolved, and what is below it.
+  A file is read where it is, as large as it is, and not copied first.
+- `open`, `read`, `lseek`, `close`, `stat`, `fstat`, `access`, `opendir`,
+  `readdir`, `closedir`; `io.open` in Lua. What would change anything is
+  `EROFS`; what was not handed over is `ENOENT`.
+- Above what was handed over there are folders that list only the way to it:
+  with `--read /src/a`, `/` lists `src` and `/src` lists `a`.
+- There is no working folder but the top: `chdir` is not there.
+- SQLite, zlib and xz of section 12 are not part of these steps.
+
+**Step 2, writing, is built:**
+
+- `run --write <path>` hands over a folder or a file of the pool to be read and
+  changed; `--read` and `--write` are 4 together. `--space 128M` (1M to 4G)
+  changes the 64 MiB a program may store.
+- Refused, with the reason said: a `--read` inside what `--write` names; the top
+  folder; `.nacre` and what is in it; a stick's path; a name that is not there.
+- `open` with any of `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`; `write`,
+  `ftruncate`, `truncate`, `fsync`, `fdatasync`, `mkdir`, `rmdir`, `unlink`,
+  `remove`, `rename`. A change under `--read` is `EROFS`.
+- A `write` is a commit of the service's for each 64 KiB: **no large
+  transaction**. Only `rename` over a name that is there uses one, of two
+  changes.
+- `fsync` asks about everything the program has changed, not one file. A
+  change may be lost if the pool was opened again after it, or a request ended
+  with no answer: then each descriptor open at that time gets `EIO` once, and
+  so does the first `fsync` of a path that was changed before and not synced
+  since, though it was closed meanwhile. 64 such paths are remembered; past
+  them a descriptor is told rather than not, unless its `open` made the file.
+  So after more than 64 paths changed and not synced, and a loss, a file that
+  was there already gets `EIO` on the first `fsync` after each time it is
+  opened again, until the program ends.
+- A file removed or replaced while the program holds it open is renamed to
+  `.unlinked-<n>` beside itself, which the program's own listing shows, and is
+  removed at the last `close` or at `exit`.
+- A never-purge file is not handed over to be written when `--write` names it.
+  One **inside** a folder that is written is written like any other, and what
+  is written to it is kept for good, up to the limit in each run. The program
+  cannot set or clear the mark, nor make a file with it.
+- **The limit is of one run**: the next starts from nothing. It is what may
+  grow, not a count of bytes: growth stops at about 1.1 times the limit, and
+  with removals and rewriting at up to about twice. So `run` asks that twice
+  the limit is free: past that it refuses, naming what is free and the
+  `--space` that fits, and the default of 64 MiB lowers itself and says so.
+  Otherwise a program could push the owner's history out.
+- One file or folder is not named twice, by an alias and the volume's name or
+  otherwise. A path that begins with `--` is taken for a left-out path and
+  refused; `./--name` names such a file.
+
+### 8.2 Folders of a stick (step 3)
+
+- `run --read <name>:<folder>` (or `/vol/<name>/<folder>`) hands over a folder
+  of the stick, 4 at most. The program opens it as `/vol/<name>/<folder>`. A
+  whole stick is not handed over. `--write` on a stick stays refused: Nacre
+  does not write FAT.
+- The shell asks `usbread` for a grant of those folders (`GRANT`, stick
+  protocol 4) and gives the program the stick endpoint badged with the grant's
+  number. That badge may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`, below the
+  granted folders only; only the shell's badge, 0, has `OPEN`, `GRANT` and
+  `UNGRANT`. A badge `usbread` does not know gets one plain refusal.
+- The grant is of the volume in the port then. A stick pulled out, or another in
+  its place also of the same label, is `EIO` from then on. It is taken back when
+  the program ends.
+- One request of a program reads a bounded amount, and after it that
+  program's next waits as long as it took (`Later`, which the C library asks
+  again through). No program's request begins for 1 ms after another's, nor
+  for 100 ms after one of the shell's: the shell waits for one program's
+  request at most, and a copy of its is not broken into. **The price:** the C
+  library asks again for 65 s past the longest request, then gives `EIO`: a
+  program that waits while the shell keeps the stick busy that long fails.
+- `open`, `read`, `lseek`, `stat`, `opendir` and `readdir` work; what would
+  change anything is `EROFS`. Names are the long ones where there is one;
+  either name opens a file. A path through a file is `ENOENT`, not `ENOTDIR`.
+- **The limit of it:** on a damaged or crafted stick, a file or folder below a
+  granted one may point at clusters of another part of the same stick, and the
+  program then reads them. Every cluster number is checked against the volume,
+  so nothing outside the stick is reached.
+
 ## 9. Security
 
 **The layer must never**
@@ -380,8 +485,20 @@ Lua, `run --read` and `startcheck`'s greedy run have not run there.
   image; it checks nothing that `run /path` reads. Whoever can write a file on
   the drive or the stick a file is copied from chooses that code, once someone
   types its name.
-- **What such a program gets:** the console, a budget of its own, and nothing
-  else. No file, no network, no disk, no device.
+- **What such a program gets:** the console, a budget of its own, and what
+  `run` names with `--read` and `--write`. Nothing else: no network, no disk,
+  no device.
+- **It may write to the Nacre partition there, below what is named at each
+  start.** The owner decided this on 2026-12-30, and it replaces "a program
+  changes no file in the laptop's writing build". A program's limit is 64 MiB
+  in each run unless `--space` says otherwise (growth stops at about 1.1 times
+  it, and up to about twice with removals: 8.1); `.nacre` and the top folder are not
+  handed over to be written, a stick is not written, and nothing else on the
+  drive is within reach: the gates that hold the build to one drive and one
+  area are as they were. A single file may be named too: it is narrower than
+  a folder. The answer is one constant in the shell,
+  `WRITE_IN_THE_WRITING_BUILD`. `x86-full-nvme-serve` has a program write
+  there and try what it may not. **It has not run on a PC.**
 - **What it can still do:** the budget does not limit how many threads, domains,
   endpoints and notifications a program makes, and those tables are the whole
   machine's (section 10). A program can take the domains and threads that are
@@ -681,7 +798,9 @@ loader, and the Linux build of clang was not tried.**
   functions whose files were not taken, `signal`, the link script, picolibc's
   configuration) and `third_party/` (picolibc 1.8.12 and Lua 5.4.8, only the
   files a Lua build reads). `posix-logic/` holds what decides and needs no
-  `unsafe`: handed paths and the calendar.
+  `unsafe`: handed paths, the calendar, and since 8.1 step 2 the descriptors
+  and what they ask of the file service, which `posix-logic/tests` runs
+  against the service's engine.
 - `scripts/posix-third-party.py` compares the tree with the two releases, by
   their SHA-256, and accepts a notice only if it is one of `posix/licences.txt`.
 - The compiler on a runner is Ubuntu 26.04's clang 22.1.2, five packages by
@@ -691,9 +810,10 @@ loader, and the Linux build of clang was not tried.**
   calling convention: the C is one archive of the program's own, and
   `scripts/posix-float.py` refuses a C object that takes anything from outside
   but the named integer and pointer functions.
-- `run --read <file>` hands over that file, read-only, 4 times at most and
-  4 MiB together; the program opens it by the path that was typed. Nothing else
-  can be opened, and nothing can be written, removed or renamed.
+- `run --read <file>` hands over that file, read-only, 4 times at most; the
+  program opens it by the path that was typed. Nothing else can be opened, and
+  nothing can be written, removed or renamed. (Since 8.1 a file of the pool is
+  not copied first; a stick's still is, 4 MiB together.)
 - No kernel image may hold a C program: `kernel/build.rs` and the matrix refuse
   the mark every one carries.
 - A program from a file has a first stack of 512 KiB: Lua's limit on its own

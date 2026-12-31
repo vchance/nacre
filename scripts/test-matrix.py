@@ -7043,19 +7043,24 @@ def lib_needed_build():
 
 
 def lib_needed_case(_):
-    """zlib's own `example`, linked by zlib's unchanged `configure` and `make` against `libz.so` and the system's
-    `libc.so.1`: it compresses and expands in memory, and then asks to write a file, which no program can yet.
+    """zlib's own `example` and `minigzip`, linked by zlib's unchanged `configure` and `make` against `libz.so`
+    and the system's `libc.so.1`: `example` compresses and expands in memory and in the file it is told to, and
+    `minigzip` compresses a file in place and expands it again, both below a folder that `--write` hands them.
     A library that was not handed is missed, another `libc.so.1` is refused, and so is the system's own place
     holding another's content, or nothing."""
     built = runpy.run_path(os.path.join(ROOT, "scripts", "lib-needed.py"))["FILES"]
     files = {}
-    for path in ("bin/example", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1"):
+    for path in ("bin/example", "bin/minigzip", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1"):
         with open(os.path.join(LIB_NEEDED, built[path]), "rb") as f:
             files[path] = f.read()
     files["lib/fake/libc.so.1"] = plugin_so("vector")
     files["lib/spare/libc.so.1"] = files["lib/libc.so.1"]
-    good = "run --lib /lib/libz.so.1.4 /bin/example\r"
-    ran = lambda number: ["uncompress(): hello, hello!", "gzopen error", posix_said(number, "example", 1), "> "]
+    files["out/first"] = b""
+    with_zlib = "run --write /out --space 1M --lib /lib/libz.so.1.4"
+    good = f"{with_zlib} /bin/example /out/foo.gz\r"
+    ran = lambda number: ["uncompress(): hello, hello!", "gzread(): hello, hello!", "gzgets() after gzseek:  hello!",
+                          "inflate(): hello, hello!", "large_inflate(): OK", "after inflateSync(): hello, hello!",
+                          "inflate with dictionary: hello, hello!", posix_said(number, "example", 0), "> "]
     script = [
         (["nacre shell; type help", "> "], good),
         (ran(1), "run /bin/example\r"),
@@ -7069,7 +7074,12 @@ def lib_needed_case(_):
          "remove /lib/libc.so.1\r"),
         (["removed", "> "], good),
         (["libc.so.1 is needed: it belongs at /lib/libc.so.1", "> "], "copy /lib/spare/libc.so.1 /lib/libc.so.1\r"),
-        (["copied", "> "], None),
+        (["copied", "> "], "write /out/words alpha beta gamma\r"),
+        (["wrote 17 bytes", "> "], f"{with_zlib} /bin/minigzip /out/words\r"),
+        ([posix_said(3, "minigzip", 0), "> "], "show /out/words\r"),
+        (["no such file", "> "], f"{with_zlib} /bin/minigzip -d /out/words.gz\r"),
+        ([posix_said(4, "minigzip", 0), "> "], "show /out/words\r"),
+        (["alpha beta gamma", "> "], None),
     ]
     return files, script
 
@@ -7256,7 +7266,265 @@ def lib_machine(what, note):
     return dict(base, name=name, runner=runner, what=what, note=note, c=True, libs=what in ("needed", "list"))
 
 
-POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+# What x86-full-posix-files runs: Lua below the folders it was handed, and a
+# module in C that lists them and asks what is at a path.
+FILES_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local function first(path)
+  local f, why = io.open(path)
+  if not f then return why end
+  local line = f:read("l")
+  f:close()
+  return line
+end
+for _, path in ipairs { "/in/a", "in/sub/b", "/in/sub/../a", "/words", "/in/../secret/s", "/secret/s", "/in/../../in/a",
+                        "/in/a/", "/in/none", "/in/a/b" } do
+  print(path .. " = " .. first(path))
+end
+local f = io.open("/in/a")
+print("seek: " .. f:seek("end") .. " " .. f:seek("set", 2) .. " " .. f:read(3))
+f:close()
+print("write: " .. tostring(select(2, io.open("/in/a", "w"))))
+print("make: " .. tostring(select(2, io.open("/in/new", "w"))))
+print("elsewhere: " .. tostring(select(2, io.open("/new", "w"))))
+print("remove: " .. tostring(select(2, os.remove("/in/a"))))
+local whole = io.open("/in/big")
+local big = whole:read("a")
+whole:close()
+print("big: " .. #big .. " " .. tostring(big == string.rep("0123456789abcdef", 16384)))
+local function list(path)
+  local names, why = dir.list(path)
+  return names and table.concat(names, " ") or why
+end
+for _, path in ipairs { "/", "/in", "/in/sub", "/in/a", "/secret" } do
+  print("list " .. path .. ": " .. list(path))
+end
+local many = dir.list("/in/many")
+print("many: " .. #many .. " " .. many[1] .. " " .. many[#many])
+for _, path in ipairs { "/", "/in", "/in/a", "/in/a/", "/words", "/secret" } do
+  local what, size = dir.stat(path)
+  print("stat " .. path .. ": " .. tostring(what) .. " " .. tostring(size))
+end
+-- Handles go back: more opens than a session has of them.
+for _ = 1, 100 do assert(first("/in/sub/b") == "deeper") end
+-- And the descriptors run out as C says. The C library's buffers come from the
+-- same heap as Lua's strings, which only Lua gives back.
+big = nil
+collectgarbage()
+local held = {}
+repeat local g, why = io.open("/in/a") held[#held + 1] = g until not g or #held > 40
+print("held: " .. #held .. " " .. select(2, io.open("/in/a")))
+"""
+FILES_MANY = 300
+
+# And what it then runs to change what it may: two folders to write, one to
+# read. Every answer is a line, so that a wrong one is seen beside its name.
+WRITE_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local function why(ok, said) if ok then return "done" end return said end
+local function all(path)
+  local f, w = io.open(path)
+  if not f then return w end
+  local text = f:read("a")
+  f:close()
+  return text
+end
+local function put(path, text, mode)
+  local f, w = io.open(path, mode or "w")
+  if not f then return w end
+  local wrote, w2 = f:write(text)
+  local closed, w3 = f:close()
+  if wrote and closed then return "done" end
+  return w2 or w3
+end
+local function list(path)
+  local names, w = dir.list(path)
+  if not names then return w end
+  table.sort(names)
+  return table.concat(names, " ")
+end
+print("new: " .. put("/out/a", "one") .. " " .. all("/out/a"))
+print("append: " .. put("/out/a", " two", "a") .. " " .. all("/out/a"))
+print("over: " .. put("/out/a", "3") .. " " .. all("/out/a"))
+local f = assert(io.open("/out/a", "r+"))
+f:seek("set", 5)
+f:write("end")
+f:seek("set", 0)
+print("gap: " .. #f:read("a"))
+f:flush()
+print("synced: " .. why(dir.sync("/out/a")))
+f:close()
+local big = string.rep("0123456789abcdef", 16384)
+print("big: " .. put("/out/big", big) .. " " .. tostring(all("/out/big") == big))
+big = nil
+collectgarbage()
+print("mkdir: " .. why(dir.mkdir("/out/d")) .. " " .. why(dir.mkdir("/out/d")))
+print("moved: " .. why(os.rename("/out/a", "/out/d/a")) .. " " .. list("/out/d"))
+print("across: " .. why(os.rename("/out/d", "/also/d")) .. " " .. list("/also"))
+put("/also/b", "bee")
+print("over a file: " .. why(os.rename("/also/b", "/also/d/a")) .. " " .. all("/also/d/a"))
+print("not empty: " .. why(dir.rmdir("/also/d")))
+f = assert(io.open("/also/d/a"))
+print("removed open: " .. why(os.remove("/also/d/a")) .. " " .. f:read("a") .. " " .. all("/also/d/a"))
+f:close()
+print("after: [" .. list("/also/d") .. "]")
+put("/also/d/x", "old")
+put("/also/d/y", "new")
+f = assert(io.open("/also/d/x"))
+print("replaced open: " .. why(os.rename("/also/d/y", "/also/d/x")) .. " " .. f:read("a") .. " " .. all("/also/d/x"))
+f:close()
+print("tidy: " .. list("/also/d"))
+print("truncate: " .. why(dir.truncate("/out/big", 4)) .. " " .. all("/out/big"))
+print("emptied: " .. why(os.remove("/also/d/x")) .. " " .. why(os.remove("/also/d")))
+print("kept: " .. put("/in/a", "x"))
+print("out: " .. why(os.rename("/out/big", "/in/big")))
+print("in: " .. why(os.rename("/in/a", "/out/a")))
+print("itself: " .. why(dir.rmdir("/out")))
+print("beyond: " .. put("/out/../secret/s", "x"))
+dir.mkdir("/out/e")
+print("under itself: " .. why(os.rename("/out/e", "/out/e/f")))
+-- Not closed: the end of the program writes it.
+io.open("/out/left", "w"):write("left")
+"""
+
+
+# And then: more written, without a sync, than the pool holds of committed
+# content that is not yet on the drive (4 MiB).
+BULK_SCRIPT = b"""local f = assert(io.open("/out/bulk", "w"))
+f:setvbuf("no")
+local piece = string.rep("0123456789abcdef", 4096)
+for _ = 1, 96 do assert(f:write(piece)) end
+f:close()
+f = assert(io.open("/out/bulk"))
+local bytes, same = 0, true
+for got in f:lines(#piece) do bytes, same = bytes + #got, same and got == piece end
+f:close()
+print("bulk: " .. bytes .. " " .. tostring(same))
+assert(os.remove("/out/bulk"))
+"""
+
+
+def write_steps():
+    """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
+    grants = "--write /out --write /also --read /in"
+    said = ["new: done one", "append: done one two", "over: done 3", "gap: 8", "synced: done",
+            "big: done true", "mkdir: done File exists", "moved: done a",
+            "across: done d/ first", "over a file: done bee", "not empty: Directory not empty",
+            "removed open: done bee /also/d/a: No such file or directory", "after: []",
+            "replaced open: done old new", "tidy: x", "truncate: done 0123", "emptied: done done",
+            "kept: /in/a: Read-only file system", "out: Read-only file system", "in: Read-only file system",
+            "itself: Read-only file system", "beyond: /out/../secret/s: No such file or directory",
+            "under itself: Invalid argument"]
+    checks = ["a file is made: ok", "no move out: ok", "no move in: ok", "none made never-purge: ok",
+              "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
+              "and can be removed: ok"]
+    refused = [("run --read /out/d --write /out /bin/check\r", "is inside what --write names"),
+               ("run --write /.nacre /bin/check\r", "what is in .nacre is the shell's"),
+               ("run --write /none /bin/check\r", "no such file or folder"),
+               ("run --write /out --space 9G /bin/check\r", "--space goes with --write"),
+               ("run --write --space 1M /bin/check\r", "what begins with -- is an option"),
+               ("run --write /out --space 4G /bin/check\r", "and twice what a program may store must be"),
+               ("run --write /out --write /out/../out /bin/check\r", "is named twice")]
+    steps = [(said, "run --write /out --read /in --space 1M /bin/check written\r"),
+             (checks, "run --read /out/left /bin/check handed\r"),
+             (["handed /out/left: 4 bytes [left]", "> "], "run --mem 8M --write /out --space 8M --read /bulk.lua /bin/lua /bulk.lua\r"),
+             (["bulk: 6291456 true", "> "], refused[0][0])]
+    for (_, answer), (command, _) in zip(refused, refused[1:]):
+        steps.append(([answer, "> "], command))
+    steps.append(([refused[-1][1], "> "], None))
+    return f"run --mem 8M {grants} --lib /lib/dir.so --read /write.lua /bin/lua /write.lua\r", steps
+
+
+def posix_files_case(elf):
+    """Folders handed to a program: Lua and a module in C read below them, and a program that skips the C library
+    tries what it was not given. More runs than the service keeps grants for: each is taken away again."""
+    # A quarter of a MiB is read into a string: more than the 2 MiB a program gets when nothing is said.
+    run = "run --mem 8M --read /in --read /words --lib /lib/dir.so --read /files.lua /bin/lua /files.lua\r"
+    said = ["/in/a = first line", "in/sub/b = deeper", "/in/sub/../a = first line", "/words = alpha",
+            "/in/../secret/s = /in/../secret/s: No such file or directory", "/secret/s = /secret/s: No such file or directory",
+            "/in/../../in/a = /in/../../in/a: No such file or directory", "/in/a/ = /in/a/: Not a directory",
+            "/in/none = /in/none: No such file or directory", "/in/a/b = /in/a/b: Not a directory",
+            "seek: 11 2 rst", "write: /in/a: Read-only file system", "make: /in/new: Read-only file system",
+            "elsewhere: /new: No such file or directory", "remove: /in/a: Read-only file system",
+            "big: 262144 true",
+            "list /: in/ words files.lua", "list /in: a big many/ sub/", "list /in/sub: b",
+            "list /in/a: Not a directory", "list /secret: No such file or directory",
+            f"many: {FILES_MANY} a-file-with-a-name-of-some-length-000 a-file-with-a-name-of-some-length-{FILES_MANY - 1:03}",
+            "stat /: dir 0", "stat /in: dir 0", "stat /in/a: file 11", "stat /in/a/: nil Not a directory",
+            "stat /words: file 11", "stat /secret: nil No such file or directory",
+            "held: 16 /in/a: File descriptor value too large", posix_said(1, "lua", 0), "> "]
+    script = [(["nacre shell; type help", "> "], run), (said, "run --read /in /bin/check folders\r")]
+    checks = ["a file in the folder is found: ok", "no other handle names anything: ok", "no grant of its own: ok",
+              "opened again sixteen times: ok", "the last one answers: ok", posix_said(2, "check", 0), "> "]
+    again = "run --read /words /bin/check exit 0\r"
+    script.append((checks, again))
+    first, writing = write_steps()
+    for number in range(3, 22):
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else first))
+    script += writing
+    files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
+             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
+             **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
+    return files, script
+
+
+# What x86-full-posix-stick then runs: Lua below a folder of the stick it is
+# handed, to be read where it is.
+STICK_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local top = "/vol/VOLUME-0000/IN"
+local function read(path)
+  local f, w = io.open(path)
+  if not f then return w end
+  local text = f:read("a")
+  f:close()
+  return text
+end
+local function list(path)
+  local names, w = dir.list(path)
+  if not names then return w end
+  table.sort(names)
+  return table.concat(names, " ")
+end
+print("small: " .. read(top .. "/A.TXT") .. " " .. read(top .. "/a.txt"))
+print("below: " .. read(top .. "/SUB/B.TXT"))
+local f = assert(io.open(top .. "/BIG.BIN"))
+print("seek: " .. f:seek("end") .. " " .. f:seek("set", 65530) .. " " .. f:read(12))
+f:close()
+print("big: " .. tostring(read(top .. "/BIG.BIN") == string.rep("0123456789abcdef", 8192)))
+print("listed: " .. list(top))
+print("above: " .. list("/vol/VOLUME-0000"))
+print("outside: " .. read("/vol/VOLUME-0000/OUT.TXT"))
+print("back: " .. read(top .. "/../OUT.TXT"))
+local w, why = io.open(top .. "/A.TXT", "w")
+print("written: " .. tostring(why))
+local ok, why = os.remove(top .. "/A.TXT")
+print("removed: " .. tostring(why))
+"""
+
+
+def posix_stick_case(elf):
+    """A folder of the stick handed to a program, more times than the reader keeps grants for, and what is refused.
+    After the steps that copy a program from the stick."""
+    run = "run --mem 8M --read VOLUME-0000:IN --lib /lib/dir.so --read /stick.lua /bin/lua /stick.lua\r"
+    said = ["--read: it opens that as /vol/VOLUME-0000/IN", "small: inside inside", "below: deeper",
+            "seek: 131072 65530 abcdef012345", "big: true", "listed: A.TXT BIG.BIN SUB/", "above: IN/",
+            "outside: /vol/VOLUME-0000/OUT.TXT: No such file or directory",
+            "back: /vol/VOLUME-0000/IN/../OUT.TXT: No such file or directory",
+            "written: /vol/VOLUME-0000/IN/A.TXT: Read-only file system",
+            "removed: /vol/VOLUME-0000/IN/A.TXT: Read-only file system", "> "]
+    again = "run --read VOLUME-0000:IN /bin/check exit 0\r"
+    # A grant that is not taken back would be the reader's last by the fifth.
+    script = [(said, again)]
+    for number in range(3, 8):
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000: /bin/check exit 0\r"))
+    script += [# The shell's parser takes no `NAME:` for --read.
+               (["--read and --write take the path of a file or folder", "> "], "run --write VOLUME-0000:IN /bin/check exit 0\r"),
+               (["is read-only: Nacre does not write FAT", "> "], None)]
+    files = {"bin/lua": lua_elf(), "bin/check": elf, "lib/dir.so": plugin_so("dir"), "stick.lua": STICK_SCRIPT}
+    folder = {"A.TXT": b"inside", "BIG.BIN": b"0123456789abcdef" * 8192, "SUB": {"B.TXT": b"deeper"}}
+    return files, {"STARTCHK": elf, "IN": folder, "OUT.TXT": b"not handed over"}, run, script
+
+
+POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
 def posix_machine(what, note):
@@ -7271,15 +7539,14 @@ def run_posix(machine, name, log, timeout):
     a USB stick instead, and is copied from it first, as a person would.
     `plugin`: a stick holds the library too."""
     what = machine["what"]
-    elf = lua_elf() if what == "lua" or what in LIB_CASES else startcheck_elf()
+    elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     command = on_disk(machine, disk)
     stick = None
     if what == "stick":
-        files = {}
-        on_stick = {"STARTCHK": elf}
+        files, on_stick, stick_run, stick_script = posix_stick_case(elf)
     else:
         files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what == "plugin" else None
@@ -7299,8 +7566,8 @@ def run_posix(machine, name, log, timeout):
             (["nacre shell; type help", "> "], ("the stick is served", served)),
             ([], "copy VOLUME-0000:STARTCHK check\r"),
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
-            (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
-        ]
+            (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
+        ] + stick_script
     elif what == "plugin":
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
@@ -10651,6 +10918,18 @@ def programs_from_files(b, program_bytes):
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
+    # A program writes below what it was handed, and nowhere else: the owner
+    # allowed it on 2026-12-30 (docs/design-posix.md 9.1).
+    b.answered("folder out", "made the folder out")
+    b.answered("folder in", "made the folder in")
+    b.answered("write in/a x", "wrote 2 bytes to in/a")
+    said("run --write /out --read /in --space 1M /check written", "a file is made: ok", "no move out: ok", "no move in: ok",
+         "no history: ok", "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
+         "and can be removed: ok", "exited with code 0")
+    # The top folder has no name that the parser takes.
+    said("run --write / /check", "--read and --write take the path of a file or folder")
+    said("run --write /.nacre /check", "what is in .nacre is the shell's")
+    b.answered("show in/a", "x")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
@@ -15417,10 +15696,11 @@ def main():
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
-        posix_machine("stick", "a program copied from a USB stick and started"),
+        dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
         lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),

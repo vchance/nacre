@@ -1,5 +1,6 @@
-//! Descriptors: the console as 0, 1 and 2, and the files that were handed
-//! over, which are memory mapped read-only and are all there is to open.
+//! C's descriptors and calls on files: 0, 1 and 2 are the console, and the
+//! rest is `nacre_posix::files`, which is told here what was handed over and
+//! asks the file service through this program's session.
 
 // A `static mut` is reached through a raw pointer, never by a reference to
 // itself; the lint would have the reference.
@@ -7,7 +8,11 @@
 
 use core::ffi::{CStr, c_char, c_int};
 
+use nacre_posix::files::{Files, Refused, Wire};
+use user::files::proto::status;
+use user::files::{Error, Session};
 use user::link::shell::LENT_CONSOLE;
+use user::stick;
 use user::mapping::Spot;
 use user::start::{self, Start};
 use user::stream::{self, Out};
@@ -18,28 +23,68 @@ use crate::{error, fail};
 /// The most files that are handed over, and the largest.
 const FILES: usize = 8;
 const FILE_MOST: usize = 16 << 20;
-/// The most descriptors open on files at once.
-const OPEN: usize = 16;
 
 /// Where the handed files are mapped, each in a place of its own.
 const HANDED: Spot = user::spot!(0x7_4000_0000, FILES * FILE_MOST);
-const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS, stream::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS, stream::SPOTS, user::files::SPOTS, stick::SPOTS]));
 
-#[derive(Clone, Copy)]
-struct File {
-    path: &'static [u8],
-    bytes: &'static [u8],
+/// The session of the grant of folders.
+struct Link {
+    /// The capability a session is opened through.
+    grant: u64,
+    session: Option<Session>,
+    /// The capability for folders of a stick; 0: none.
+    stick: u64,
 }
 
-#[derive(Clone, Copy)]
-struct Open {
-    file: File,
-    at: usize,
+fn refused(error: Error) -> Refused {
+    match error {
+        _ if error.session_lost() => Refused::Lost,
+        Error::Status(said) => Refused::Status(said),
+        _ => Refused::Status(status::FAILED),
+    }
+}
+
+impl Wire for Link {
+    type Stick = stick::Shared;
+
+    fn stick(&mut self) -> Result<stick::Shared, Refused> {
+        stick::link(self.stick).map_err(|_| Refused::Status(status::FAILED))
+    }
+
+    fn clock(&mut self) -> u64 {
+        user::clock()
+    }
+
+    fn wait(&mut self, ns: u64) {
+        let then = user::clock().saturating_add(ns);
+        // Asleep on a notification nobody signals.
+        if let Ok(never) = user::create_notification(abi::BUDGET_SLOT as u64) {
+            let _ = user::wait_until(never, u64::MAX, then);
+            let _ = user::delete(never);
+        }
+        while user::clock() < then {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn connect(&mut self) -> Result<(), Refused> {
+        self.session = None;
+        self.session = Some(Session::open(self.grant).map_err(refused)?);
+        Ok(())
+    }
+
+    fn request(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Refused> {
+        self.session.as_mut().ok_or(Refused::Lost)?.request(label, words, input).map_err(refused)
+    }
+
+    fn fetch(&mut self, into: &mut [u8]) -> Result<(), Refused> {
+        self.session.as_mut().ok_or(Refused::Lost)?.fetch(into).map_err(refused)
+    }
 }
 
 struct State {
-    handed: [Option<File>; FILES],
-    open: [Option<Open>; OPEN],
+    files: Files<'static, Link>,
     /// What was read of the console and not yet taken.
     line: [u8; 256],
     line_from: usize,
@@ -48,8 +93,7 @@ struct State {
 
 /// One thread: there are no threads in a C program yet.
 static mut STATE: State = State {
-    handed: [None; FILES],
-    open: [None; OPEN],
+    files: Files::new(Link { grant: 0, session: None, stick: 0 }),
     line: [0; 256],
     line_from: 0,
     line_to: 0,
@@ -63,8 +107,10 @@ fn out() -> &'static mut Out {
     unsafe { &mut *(&raw mut OUT) }
 }
 
-/// Before the program ends: the console has all it wrote.
+/// Before the program ends: the console has all it wrote, and what was removed
+/// while open is gone.
 pub fn flush() {
+    state().files.close_all();
     let _ = out().flush();
 }
 
@@ -74,7 +120,7 @@ fn state() -> &'static mut State {
     unsafe { &mut *(&raw mut STATE) }
 }
 
-/// Maps the files of the start block.
+/// Maps the files of the start block and notes its paths.
 pub fn adopt(start: &Start<'static>) -> Result<(), user::Error> {
     let files = start.handles().filter(|h| h.kind == start::kind::FILE);
     for (i, handle) in files.take(FILES).enumerate() {
@@ -88,38 +134,55 @@ pub fn adopt(start: &Start<'static>) -> Result<(), user::Error> {
             let length = base.cast::<u64>().read() as usize;
             core::slice::from_raw_parts(base.add(8), length.min(FILE_MOST - 8))
         };
-        state().handed[i] = Some(File { path: handle.name.as_bytes(), bytes });
+        state().files.add_file(handle.name.as_bytes(), bytes);
+    }
+    for handle in start.handles() {
+        let write = handle.kind == start::kind::PATH_WRITE;
+        if write || handle.kind == start::kind::PATH {
+            state().files.wire().grant = handle.slot;
+            state().files.add_root(handle.name.as_bytes(), write);
+        }
+        if handle.kind == start::kind::STICK_PATH {
+            state().files.wire().stick = handle.slot;
+            state().files.add_stick_root(handle.name.as_bytes());
+        }
     }
     Ok(())
 }
 
-const O_ACCMODE: c_int = 3;
-const O_CREAT: c_int = 0x40;
-const O_TRUNC: c_int = 0x200;
+/// C's string.
+///
+/// # Safety
+///
+/// C's promise for a path.
+unsafe fn text<'a>(path: *const c_char) -> &'a [u8] {
+    // SAFETY: the caller's.
+    unsafe { CStr::from_ptr(path) }.to_bytes()
+}
 
-/// Opens a file that was handed over, to be read. C passes a mode after the
-/// flags when it creates, which nothing here does.
+/// The descriptor of `nacre_posix::files` that C's `fd` is; none for the
+/// console's and for what is no number of one.
+fn own(fd: c_int) -> usize {
+    usize::try_from(fd).ok().and_then(|fd| fd.checked_sub(3)).unwrap_or(usize::MAX)
+}
+
+/// C's answer: 0, or -1 with `errno`.
+fn done(result: Result<(), c_int>) -> c_int {
+    match result {
+        Ok(()) => 0,
+        Err(error) => fail(error),
+    }
+}
+
+/// Opens what was handed over. C passes a mode after the flags when it
+/// creates, which the service has no use for.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: C's promise for a path.
-    let path = unsafe { CStr::from_ptr(path) }.to_bytes();
-    if flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC) != 0 {
-        return fail(error::EROFS);
+    match state().files.open(unsafe { text(path) }, flags) {
+        Ok(fd) => fd as c_int + 3,
+        Err(error) => fail(error),
     }
-    let state = state();
-    let Some(file) = state.handed.iter().flatten().find(|f| nacre_posix::path::same(path, f.path)).copied() else {
-        return fail(error::ENOENT);
-    };
-    let Some((i, slot)) = state.open.iter_mut().enumerate().find(|(_, s)| s.is_none()) else {
-        return fail(error::EMFILE);
-    };
-    *slot = Some(Open { file, at: 0 });
-    i as c_int + 3
-}
-
-fn opened(fd: c_int) -> Option<&'static mut Option<Open>> {
-    let at = usize::try_from(fd).ok()?.checked_sub(3)?;
-    state().open.get_mut(at).filter(|s| s.is_some())
 }
 
 #[unsafe(no_mangle)]
@@ -127,13 +190,75 @@ pub extern "C" fn close(fd: c_int) -> c_int {
     if (0..3).contains(&fd) {
         return 0;
     }
-    match opened(fd) {
-        Some(slot) => {
-            *slot = None;
+    done(state().files.close(own(fd)))
+}
+
+/// What `stat` answers, as `posix/c/files.c` has it.
+#[repr(C)]
+pub struct Info {
+    folder: u64,
+    bytes: u64,
+    links: u64,
+    number: u64,
+    write: u64,
+}
+
+/// # Safety
+///
+/// `out` is a structure of the caller's.
+unsafe fn give(found: Result<nacre_posix::files::Info, c_int>, out: *mut Info) -> c_int {
+    match found {
+        Ok(found) => {
+            let found = Info { folder: found.folder.into(), bytes: found.bytes, links: found.links, number: found.number, write: found.write.into() };
+            // SAFETY: the caller's.
+            unsafe { out.write(found) };
             0
         }
-        None => fail(error::EBADF),
+        Err(error) => fail(error),
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nacre_stat(path: *const c_char, out: *mut Info) -> c_int {
+    // SAFETY: C's promise for a path, and `files.c` gives a structure of its
+    // own.
+    unsafe { give(state().files.stat(text(path)), out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nacre_fstat(fd: c_int, out: *mut Info) -> c_int {
+    // SAFETY: `files.c` gives a structure of its own.
+    unsafe { give(state().files.fstat(own(fd)), out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nacre_readdir(fd: c_int, into: *mut [u8; 256], folder: *mut u64) -> c_int {
+    let mut name = [0; 255];
+    match state().files.read_folder(own(fd), &mut name) {
+        Ok(None) => 0,
+        Ok(Some((length, is_folder))) => {
+            let mut entry = [0; 256];
+            entry[..length].copy_from_slice(&name[..length]);
+            // SAFETY: `files.c` gives 256 bytes and a word.
+            unsafe {
+                into.write(entry);
+                folder.write(is_folder.into());
+            }
+            1
+        }
+        Err(error) => fail(error),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __nacre_rewinddir(fd: c_int) -> c_int {
+    done(state().files.rewind(own(fd)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    // SAFETY: C's promise for a path.
+    done(state().files.access(unsafe { text(path) }, mode))
 }
 
 /// A line of the console's, or what is left of one.
@@ -168,30 +293,51 @@ pub unsafe extern "C" fn read(fd: c_int, into: *mut u8, bytes: usize) -> isize {
     if fd == 0 {
         return read_console(into);
     }
-    let Some(Some(open)) = opened(fd) else {
-        return fail(error::EBADF);
-    };
-    let rest = open.file.bytes.get(open.at..).unwrap_or_default();
-    let n = into.len().min(rest.len());
-    into[..n].copy_from_slice(&rest[..n]);
-    open.at += n;
-    n as isize
+    match state().files.read(own(fd), into) {
+        Ok(n) => n as isize,
+        Err(error) => fail(error),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, from: *const u8, bytes: usize) -> isize {
-    if fd != 1 && fd != 2 {
+    if fd == 0 {
         return fail(error::EBADF);
     }
-    if bytes == 0 {
-        return 0;
-    }
     // SAFETY: C's promise for a buffer of `bytes`.
-    let from = unsafe { core::slice::from_raw_parts(from, bytes.min(isize::MAX as usize)) };
-    match out().write(from) {
-        Ok(()) => from.len() as isize,
-        Err(_) => fail(error::EIO),
+    let from = match bytes {
+        0 => &[],
+        _ => unsafe { core::slice::from_raw_parts(from, bytes.min(isize::MAX as usize)) },
+    };
+    if fd == 1 || fd == 2 {
+        return match out().write(from) {
+            Ok(()) => from.len() as isize,
+            Err(_) => fail(error::EIO),
+        };
     }
+    match state().files.write(own(fd), from) {
+        Ok(n) => n as isize,
+        Err(error) => fail(error),
+    }
+}
+
+/// Returns once what the program changed is on the drive.
+#[unsafe(no_mangle)]
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    if (0..3).contains(&fd) {
+        return fail(error::EINVAL);
+    }
+    done(state().files.sync(own(fd)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    fsync(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ftruncate(fd: c_int, size: i64) -> c_int {
+    done(state().files.truncate(own(fd), size))
 }
 
 #[unsafe(no_mangle)]
@@ -199,20 +345,10 @@ pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     if (0..3).contains(&fd) {
         return fail(error::ESPIPE);
     }
-    let Some(Some(open)) = opened(fd) else {
-        return fail(error::EBADF);
-    };
-    let from = match whence {
-        0 => 0,
-        1 => open.at as i64,
-        2 => open.file.bytes.len() as i64,
-        _ => return fail(error::EINVAL),
-    };
-    let Some(to) = from.checked_add(offset).and_then(|to| usize::try_from(to).ok()) else {
-        return fail(error::EINVAL);
-    };
-    open.at = to;
-    to as i64
+    match state().files.seek(own(fd), offset, whence) {
+        Ok(to) => to as i64,
+        Err(error) => fail(error),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -220,18 +356,34 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     (0..3).contains(&fd).into()
 }
 
-/// What would change a file: there is none that may be.
 #[unsafe(no_mangle)]
-pub extern "C" fn unlink(_path: *const c_char) -> c_int {
-    fail(error::EROFS)
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    // SAFETY: C's promise for a path.
+    done(state().files.remove(unsafe { text(path) }, Some(false)))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rename(_from: *const c_char, _to: *const c_char) -> c_int {
-    fail(error::EROFS)
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    // SAFETY: C's promise for a path.
+    done(state().files.remove(unsafe { text(path) }, Some(true)))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn remove(_path: *const c_char) -> c_int {
-    fail(error::EROFS)
+pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
+    // SAFETY: C's promise for a path.
+    done(state().files.remove(unsafe { text(path) }, None))
+}
+
+/// The mode is not kept: the service has no permissions of a file's own.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: u32) -> c_int {
+    // SAFETY: C's promise for a path.
+    done(state().files.make_folder(unsafe { text(path) }))
+}
+
+/// Whole or not at all, also over what has the new name already.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    // SAFETY: C's promise for both paths.
+    done(state().files.rename(unsafe { text(from) }, unsafe { text(to) }))
 }

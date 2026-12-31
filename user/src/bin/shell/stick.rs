@@ -187,6 +187,34 @@ pub fn read_handed(mut session: Session, path: &str, interrupt: u64, at: Spot, m
     Ok(file)
 }
 
+/// Whether `path` of the stick is a folder; `false` also for nothing there,
+/// which reading it as a file says.
+pub fn is_folder(session: &mut Session, path: &str) -> Result<bool, Failure> {
+    match session.list(named(path)?.as_bytes(), 0) {
+        Ok(_) => Ok(true),
+        Err(Error::Status(Status::NotFound)) => Ok(false),
+        Err(error) => Err(said(error)),
+    }
+}
+
+/// The most folders of one grant.
+pub const FOLDERS: usize = user::stick::ROOTS;
+
+/// Whether `path` is the whole stick.
+pub fn is_root(path: &str) -> bool {
+    named(path).is_ok_and(|path| path.trim_matches('/').is_empty())
+}
+
+/// Grants the folders at `paths` of the stick the session is on, under
+/// `number`. On a failure the grant may be there all the same.
+pub fn grant(mut session: Session, paths: &[&str], number: u64) -> Result<(), Failure> {
+    let paths = paths.iter().map(|path| named(path)).collect::<Result<alloc::vec::Vec<_>, _>>()?;
+    let paths = paths.iter().map(|path| path.as_bytes()).collect::<alloc::vec::Vec<_>>();
+    session.grant(&paths, number).map_err(said)?;
+    let _ = session.close();
+    Ok(())
+}
+
 /// Prints the file at `path` of the stick.
 pub fn show(mut session: Session, path: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     say_unclean(&session, out)?;

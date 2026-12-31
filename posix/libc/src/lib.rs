@@ -1,5 +1,5 @@
 //! The C boundary: what the C library needs of a system, over the console,
-//! the budget and the handed files of the start block, and nothing else. All
+//! the budget and the handed files and folders of the start block, and nothing else. All
 //! the `unsafe` of a C program's Rust is here; what is decided is in
 //! `nacre-posix`, which has none.
 //!
@@ -50,21 +50,7 @@ fn fail<T: From<i8>>(error: c_int) -> T {
     T::from(-1)
 }
 
-/// The values `sys/errno.h` of picolibc gives.
-mod error {
-    use core::ffi::c_int;
-    pub const ENOENT: c_int = 2;
-    pub const EINTR: c_int = 4;
-    pub const EIO: c_int = 5;
-    pub const EBADF: c_int = 9;
-    pub const ENOMEM: c_int = 12;
-    pub const EINVAL: c_int = 22;
-    pub const EMFILE: c_int = 24;
-    pub const ESPIPE: c_int = 29;
-    pub const EROFS: c_int = 30;
-    pub const ENOSYS: c_int = 88;
-    pub const EOVERFLOW: c_int = 139;
-}
+use nacre_posix::errno as error;
 
 /// Copies of `strings`, each with its NUL, and the array of pointers to them
 /// with a null at its end, as C has them. Kept for as long as the program.
