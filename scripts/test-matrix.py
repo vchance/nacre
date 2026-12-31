@@ -7770,6 +7770,7 @@ def wasm0_kvm_machine():
             skip = True
         else:
             command.append(a)
+    command = [a + ",kernel-irqchip=split" if a.startswith("q35") else a for a in command]
     machine["command"] = command[:1] + ["-accel", "kvm", "-cpu", "host"] + command[1:]
     return machine
 
