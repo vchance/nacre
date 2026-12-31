@@ -831,6 +831,19 @@ pub fn init() {
             }
         })
         .map(Space);
+    if let Some(Space(window)) = ecam {
+        // The firmware's word for how many buses there are: a BAR that lies in
+        // it is refused as on registers the kernel uses, whether or not the
+        // chipset decodes that many.
+        let _ = writeln!(
+            Console,
+            "pci: configuration window at {:#x} for {:#x}, buses {}..={} (BARs on it are refused)",
+            window.base(),
+            window.size(),
+            window.first_bus(),
+            window.last_bus()
+        );
+    }
     if ecam.is_some() {
         // What a BAR may lie in is not told apart by kind alone: the ranges
         // firmware lists as reserved or as I/O are in the log, so that a
@@ -1767,6 +1780,18 @@ fn programmed(space: &Space, function: &pci::Function) -> [pci::Span; 6] {
     spans
 }
 
+/// " (on {base}..{end})" for the log, or nothing.
+struct MetRange(Option<pci::Span>);
+
+impl core::fmt::Display for MetRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some((base, bytes)) => write!(f, " (on {base:#x} for {bytes:#x})"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl State {
     /// Registers the kernel itself uses, which no BAR may lie on: the interrupt
     /// window, the I/O APICs, the remapping units, the configuration window
@@ -1809,14 +1834,21 @@ impl State {
     /// not RAM of any kind, not the kernel's own registers, not another
     /// function's BAR. `own` are the other BARs of the same function. The one
     /// place that decides (`pci::judge`).
-    fn judge_span(&self, at: Address, span: pci::Span, own: &[pci::Span]) -> Result<(), pci::Refusal> {
+    fn judge_span(
+        &self,
+        at: Address,
+        span: pci::Span,
+        own: &[pci::Span],
+    ) -> Result<(), (pci::Refusal, Option<pci::Span>)> {
         let machine = self.machine_spans();
         let others = self.functions.iter().flatten().filter(|found| found.function.address != at);
         let others = others.flat_map(|found| {
             if found.shadow.iter().any(|&(_, bytes)| bytes != 0) {
                 found.shadow
             } else if let Some(space) = &self.ecam {
-                programmed(space, &found.function)
+                // Read and not measured: beside a BAR of less than a page it
+                // counts by where it begins (`pci::unmeasured_beside`).
+                programmed(space, &found.function).map(|other| pci::unmeasured_beside(span, other))
             } else {
                 [(0, 0); 6]
             }
@@ -1825,9 +1857,9 @@ impl State {
         // reserved bits.
         let width = __cpuid(0x8000_0008).eax & 0xff;
         if u128::from(span.0) + u128::from(span.1) > 1u128 << width.clamp(32, 52) {
-            return Err(pci::Refusal::Wraps);
+            return Err((pci::Refusal::Wraps, None));
         }
-        pci::judge(span, super::efi::ram_spans(true), machine, others.chain(own.iter().copied()))
+        pci::judge_met(span, super::efi::ram_spans(true), machine, others.chain(own.iter().copied()))
     }
 
     /// Decides, once, which of the function `index`'s measured BARs are given
@@ -1841,7 +1873,7 @@ impl State {
         bars: &mut [(u64, u64); 6],
         all: &[(u64, u64); 6],
         unknown: u8,
-    ) -> Option<(usize, pci::Refusal, pci::Span)> {
+    ) -> Option<(usize, pci::Refusal, pci::Span, Option<pci::Span>)> {
         let at = self.functions[index]?.function.address;
         if let Some(found) = self.functions[index].as_mut() {
             found.barred = false;
@@ -1853,11 +1885,11 @@ impl State {
             }
             let own: [pci::Span; 6] = core::array::from_fn(|m| if m == n { (0, 0) } else { all[m] });
             let span = if unknown & 1 << n != 0 { (all[n].0, 0) } else { all[n] };
-            let Err(why) = self.judge_span(at, span, &own) else {
+            let Err((why, met)) = self.judge_span(at, span, &own) else {
                 continue;
             };
             bars[n] = (0, 0);
-            first.get_or_insert((n, why, all[n]));
+            first.get_or_insert((n, why, all[n], met));
             if why == pci::Refusal::Neighbour {
                 // The other one is not given out either.
                 let clashing = |found: &Found| {
@@ -2168,11 +2200,14 @@ impl DmaHost for Hw {
             found.shadow = all;
         }
         drop(state);
-        if let Some((n, why, (base, bytes))) = refused {
+        if let Some((n, why, (base, bytes), met)) = refused {
+            // The range it met, so that a refusal that was wrong is plain to
+            // read beside the lines that list the firmware's ranges.
             log(format_args!(
-                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}; the function is {} and not attached this boot",
+                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}{}; the function is {} and not attached this boot",
                 Bdf(address),
                 why.why(),
+                MetRange(met),
                 if screen { "left decoding, as it holds the screen" } else { "switched off" }
             ));
         }
