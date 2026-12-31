@@ -1129,20 +1129,28 @@ stay.
 - Every past version a kept snapshot names. The snapshot's sequence lies in
   `[changed-at, death)`, death being the sequence of the checkpoint that
   replaced or removed the file.
-- Every past version whose **own** record has `NEVER_PURGE`. Clearing the
-  mark still does not release a version written while the mark was set, and
-  setting it still does not reach back to a version already dropped (6.1).
-  The current record's mark is not the older record's mark.
+- Every past version of a file that is kept **now** (its current record has
+  `NEVER_PURGE`), as in 6.1: versions from before the mark too, and none once
+  the mark is cleared. Setting it does not bring back a version already
+  dropped. Until 2026-12-31 this line asked each past record's own mark, so
+  that clearing released nothing. Format 1's rule (6.1) is the owner's
+  decision; format 2 follows it so that `keep` means one thing.
 - The content owner of any version already in the set, repeating. A content
   sequence that names the version itself adds nothing. The chain runs only
   backward, so it ends.
 
-A past version in the set is present under `06`. One that is not is absent,
+A past version in the set is present under `06`. One that is not goes at the next drop of a commit,
+and until then may still be there; after it it is absent,
 except the record and the attributes 14.6 keeps when it sets `NO_HISTORY`.
-The checkpoint that stops holding it removes it, and removes a content
+That drop's checkpoint removes it, and removes a content
 owner that the set no longer reaches. The chunk runs that owner stored, and
 that no remaining version stores, go to table 6 under that checkpoint's
-sequence. Section 8's delay is unchanged. Inline bytes of a dropped version
+sequence. Record, attributes and content go in the same checkpoint. A
+version held only by the mark, or only as another's content, has no row
+left in the held table once the commit that named it is gone, so a drop
+also removes every past version that nothing holds. The past records and
+attributes of a removed file that was converted with `NO_HISTORY` (14.6) stay,
+also once no commit names them. Section 8's delay is unchanged. Inline bytes of a dropped version
 sit in an object-tree leaf; the leaf is rewritten without them and the old
 leaf goes to table 6. Snapshot nodes follow section 9, and only snapshot
 nodes do. A dead-list item is a record of a snapshot node an older snapshot

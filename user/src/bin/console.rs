@@ -495,7 +495,7 @@ impl State {
         // piece, which it would tear.
         if self.transmit.is_held() && self.settle.ready(clock()) {
             self.transmit.release();
-            self.settle.done(clock());
+            self.settle.done(clock(), !self.output.is_empty());
         }
         if signalled {
             self.transmit.ask(&mut self.output, &mut send);
@@ -512,7 +512,7 @@ impl State {
         }
         uart.enable_interrupts(true, more);
         if !self.transmit.is_held() {
-            self.settle.done(clock());
+            self.settle.done(clock(), !self.output.is_empty());
         }
     }
 
