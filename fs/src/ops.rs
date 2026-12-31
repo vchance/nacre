@@ -395,8 +395,13 @@ impl<D: BlockDevice> Fs<D> {
     fn set_never_purge_in(&mut self, txn: &mut Txn, file: &Handle, on: bool) -> Result<(), Error> {
         self.writable()?;
         file.file()?;
-        file.need(if on { Rights::WRITE } else { Rights::ADMIN })?;
-        // `ADMIN` is left on a handle fixed at a commit, which changes nothing.
+        // Taking the mark away lets the history be given up, so it takes
+        // the right to the history too.
+        file.need(Rights::WRITE)?;
+        if !on {
+            file.need(Rights::HISTORY)?;
+        }
+        // A handle fixed at a commit changes nothing.
         if file.at.is_some() {
             return Err(Error::Denied);
         }
@@ -430,6 +435,9 @@ impl<D: BlockDevice> Fs<D> {
         let mut record = self.held(&mut src, file)?;
         if record.no_history() {
             return Ok(());
+        }
+        if record.never_purge() {
+            return Err(Error::NeverPurge);
         }
         if record.inline() {
             self.spill(&mut src, file.object, &mut record)?;
@@ -495,6 +503,10 @@ impl<D: BlockDevice> Fs<D> {
             if !self.entries_first(&mut src, &low, &high, 1)?.is_empty() {
                 return Err(Error::NotEmpty);
             }
+        }
+        // A kept file keeps at least one of its names.
+        if kind == Kind::File && record.links <= 1 && record.never_purge() {
+            return Err(Error::NeverPurge);
         }
         if kind == Kind::File && record.links > 1 {
             record.links -= 1;
@@ -821,7 +833,8 @@ impl<D: BlockDevice> Fs<D> {
         let mut src = self.src(txn, dir)?;
         let (object, kind) = self.entry(&mut src, dir.object, name)?.ok_or(Error::NotFound)?;
         let record = self.record(&mut src, object).map_err(|_| Error::Corrupt("an entry names no object"))?;
-        if kind != Kind::File || record.links > 1 {
+        // A kept file is not shortened ahead of a removal that is refused.
+        if kind != Kind::File || record.links > 1 || record.never_purge() {
             return Ok(None);
         }
         let cuts = self.cuts(&mut src, object, &record, 0, most)?;

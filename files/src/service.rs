@@ -263,6 +263,7 @@ fn harmless(error: Error) -> bool {
             | Error::TooLarge
             | Error::Denied
             | Error::NoHistory
+            | Error::NeverPurge
             | Error::ReadOnly
     )
 }

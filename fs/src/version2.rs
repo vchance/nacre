@@ -863,8 +863,12 @@ impl<D: BlockDevice> Fs<D> {
             if let Some(record) = &info.current {
                 held.insert((*id, record.changed));
             }
+            // Of a file kept now, every version; of one that is gone, the
+            // marked ones if it was marked when it went.
+            let now = info.current.as_ref().map(|r| r.never_purge());
+            let gone_marked = now.is_none() && info.past.iter().max_by_key(|(seq, _)| **seq).is_some_and(|(_, r)| r.never_purge());
             for (seq, record) in &info.past {
-                if record.never_purge() {
+                if now == Some(true) || gone_marked && record.never_purge() {
                     held.insert((*id, *seq));
                 }
             }
@@ -1525,6 +1529,26 @@ mod tests {
         assert!(record.never_purge());
         assert_eq!(record.size, 4096);
         assert!(fs.obj_get(&past_key(id, first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_some());
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_version_from_before_the_mark_remains_too() {
+        let mut fs = pool();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NONE).unwrap();
+        fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let first = fs.head();
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+        fs.set_never_purge(&mut txn, &file, true).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(first).unwrap();
+        fs.checkpoint().unwrap();
+        assert!(fs.obj_get(&past_key(file.id(), first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_some());
         let report = fs.check().unwrap();
         assert!(report.ok(), "{:?}", report.errors);
     }
