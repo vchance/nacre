@@ -238,9 +238,14 @@ struct Start<'a> {
     files: &'a [(&'a str, u64)],
     /// What `--lib` names, read and checked.
     libraries: &'a [Joined<'a>],
-    /// What `--read` names of the pool.
+    /// What `--read` and `--write` name of the pool.
     folders: Option<&'a Folders>,
 }
+
+/// Whether `--write` works in the laptop's writing build. The owner decided
+/// that it does, on 2026-12-30 (docs/design-posix.md 9.1). Nowhere else is
+/// this said.
+const WRITE_IN_THE_WRITING_BUILD: bool = true;
 
 /// The folders and files of the pool that a program is handed: one derived
 /// grant of them all.
@@ -248,8 +253,9 @@ struct Folders {
     /// The capability the program opens its session with.
     capability: u64,
     number: u64,
-    /// What the program opens each as, in the order of the grant's handles.
-    paths: alloc::vec::Vec<alloc::string::String>,
+    /// What the program opens each as, and whether `--write` gave it, in the
+    /// order of the grant's handles.
+    paths: alloc::vec::Vec<(alloc::string::String, bool)>,
 }
 
 /// What a running program was handed: the paths it may read, as it opens
@@ -655,8 +661,12 @@ impl Jobs {
                     let slot = FIRST_FILE + i as u64;
                     handles.push(start::Handle { name: path, kind: start::kind::FILE, slot, rights: rights::READ as u32 });
                 }
-                for path in start.folders.iter().flat_map(|f| &f.paths) {
-                    handles.push(start::Handle { name: path, kind: start::kind::PATH, slot: granted, rights: storage::READING as u32 });
+                for (path, write) in start.folders.iter().flat_map(|f| &f.paths) {
+                    let (kind, rights) = match write {
+                        true => (start::kind::PATH_WRITE, storage::WRITING),
+                        false => (start::kind::PATH, storage::READING),
+                    };
+                    handles.push(start::Handle { name: path, kind, slot: granted, rights: rights as u32 });
                 }
                 let page = STATUSES.part(place * 4096, 4096);
                 let (exports, starts) = if libraries.is_empty() {
@@ -723,7 +733,7 @@ impl Jobs {
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
-        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|path| path.as_str()));
+        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, _)| path.as_str()));
         let read = read.chain(start.files.iter().map(|(path, _)| *path));
         let handed: alloc::vec::Vec<alloc::string::String> = read.map(Into::into).collect();
         let libraries: alloc::vec::Vec<alloc::string::String> =
@@ -757,8 +767,8 @@ impl Jobs {
         }
     }
 
-    /// Gathers what `--read` names: a stick's files are read, one object
-    /// each, into `files`; the pool's folders and files become one derived
+    /// Gathers what `--read` and `--write` name: a stick's files are read, one
+    /// object each, into `files`; the pool's folders and files become one derived
     /// grant in `folders`. Both with what the program opens them as. The IMAGE
     /// spot is free again when this returns.
     fn hand_over(
@@ -769,9 +779,16 @@ impl Jobs {
     ) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
         let mut left = storage::PROGRAM_MOST;
+        // Said before anything is looked at.
+        if launch.writes != 0
+            && let Some(why) = console::shell::write_refusal(cfg!(feature = "never-format"), WRITE_IN_THE_WRITING_BUILD)
+        {
+            return Err(Refusal::Said(why));
+        }
         // The pool's: their paths there, and what the program opens them as.
         let (mut there, mut opened_as) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-        for path in launch.reads.iter().copied().flatten() {
+        for (n, path) in launch.reads.iter().copied().flatten().enumerate() {
+            let write = launch.writes & (1 << n) != 0;
             let at = At::typed(path);
             let place = match at.volume {
                 Some(name) => self.place(name, at.path)?,
@@ -799,9 +816,16 @@ impl Jobs {
             match place {
                 Place::Pool => {
                     self.files_there()?;
-                    there.push(alloc::string::String::from(resolved));
-                    opened_as.push(opened);
+                    if write && resolved.is_empty() {
+                        return Err(Refusal::Said("the top folder is not handed over to be written: name a folder in it"));
+                    }
+                    if write && console::shell::in_shells(resolved, "") {
+                        return Err(Refusal::Said(console::shell::SHELLS_NAME));
+                    }
+                    there.push((alloc::string::String::from(resolved), write));
+                    opened_as.push((opened, write));
                 }
+                Place::Stick { called, .. } if write => return Err(self.stick_read_only(&called)),
                 Place::Stick { called, session } => {
                     let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
                     let file = file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
@@ -810,13 +834,50 @@ impl Jobs {
                 }
             }
         }
+        // By what each path is there, not by how it was typed: an alias and
+        // the volume's own name are one folder.
+        let pairs = there.iter().map(|(path, write)| (path.as_bytes(), *write));
+        if nacre_posix::path::twice(there.iter().map(|(path, _)| path.as_bytes())) {
+            return Err(Refusal::Said("one file or folder is named twice: name it once"));
+        }
+        if nacre_posix::path::kept_inside(pairs).is_some() {
+            return Err(Refusal::Said("what --read names is inside what --write names, where it could not be kept from being changed: leave one out"));
+        }
         if !there.is_empty() {
             // Those that wait to be taken away may be what has no room.
             self.ungrant();
-            let (capability, number) = self.attended(|_| storage::grant(&there, FILES))?;
+            let space = match launch.writes {
+                0 => 0,
+                _ => self.space(launch.space)?,
+            };
+            let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
             *folders = Some(Folders { capability, number, paths: opened_as });
         }
         Ok(())
+    }
+
+    /// What a program may store this run: what `--space` asked or the
+    /// default, as far as it fits in what is free.
+    fn space(&mut self, asked: Option<u64>) -> Result<u64, Refusal> {
+        use console::shell::{SPACE, Space, space_for};
+        let free = self.attended(|_| storage::free_blocks(FILES))?;
+        let mebibytes = free / 256;
+        let said = match space_for(asked, free) {
+            Space::Give(space) => return Ok(space),
+            Space::Lowered(space) => {
+                writeln!(self, "{mebibytes} MiB are free: the program may store {space} MiB this run, not {SPACE}").map_err(|_| Refusal::Print)?;
+                return Ok(space);
+            }
+            Space::Refused(0) => writeln!(self, "{ERROR}{mebibytes} MiB are free: too little to let a program write{PLAIN}"),
+            Space::Refused(fits) => {
+                writeln!(self, "{ERROR}{mebibytes} MiB are free, and twice what a program may store must be: --space {fits}M or less fits{PLAIN}")
+            }
+        };
+        self.failed += 1;
+        Err(match said {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        })
     }
 
     /// Reads what `--lib` names into its part of `LIBRARIES`, where each
@@ -1335,9 +1396,11 @@ impl System for Jobs {
         let started = read.and_then(|()| {
             // Said before the program can write: what it opens a volume's
             // file as.
-            for opened in held.iter().map(|(name, _)| *name).chain(folders.iter().flat_map(|f: &Folders| f.paths.iter().map(alloc::string::String::as_str))) {
+            let handed = folders.iter().flat_map(|f: &Folders| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
+            for (opened, write) in held.iter().map(|(name, _)| (*name, false)).chain(handed) {
                 if opened.starts_with("/vol/") {
-                    writeln!(self, "--read: it opens that as {opened}").map_err(|_| Refusal::Print)?;
+                    let option = if write { "--write" } else { "--read" };
+                    writeln!(self, "{option}: it opens that as {opened}").map_err(|_| Refusal::Print)?;
                 }
             }
             if let Some((image, index)) = embedded {
