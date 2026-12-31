@@ -9,10 +9,22 @@
 //! the call itself set it. It must be sent home when that budget is used up,
 //! which what the caller's context has used says. The same is then done with
 //! the loan taken back from another core, where there is one: the server must
-//! then be held to its own budget, the smaller of the two.
+//! then be held to its own budget, the smaller of the two. Its core must be
+//! told so, as the server makes no system call that would tell it: the thread
+//! that took the loan back watches, on its own clock, how long the server
+//! still runs.
 //!
 //! The bounds are wide, several times what is owed: a host that runs the
 //! machine late passes, and a timer left as it was does not.
+//!
+//! **What this does not show.** `REPLY_INFO`, and every other call that needs
+//! the capability tables or the world lock, can wait while another core holds
+//! them to print a kernel line, and the wait is charged to the caller of that
+//! call, with a budget or without. It is open, not bounded by this test. In
+//! QEMU (TCG) a domain's end held them for typically 13 to 17 ms, once for
+//! 27 ms, and `REPLY_INFO` was seen to wait 11 to 16 ms. For that reason the
+//! second round does not judge by what the server's context has used after
+//! its calls, only by when the server stopped running.
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -28,8 +40,21 @@ const PERIOD_NS: u64 = 400 * MS;
 /// The budget that must end the server's run, and the one that must not.
 const SMALL_NS: u64 = 5 * MS;
 const LARGE_NS: u64 = 40 * MS;
-/// What may have been used by whoever the small budget is: three times it.
+/// How long the server may still run once its loan is taken back: three times
+/// its own budget.
 const BOUND_NS: u64 = 15 * MS;
+/// The second round's caller and the thread that takes the loan back: far more
+/// than `BOUND_NS`, so that a core that is not told runs the server far past
+/// it, and that the watching thread is not stopped by its own budget.
+const HELD_NS: u64 = 100 * MS;
+/// Two looks at the server's count this close say when it ran. After a longer
+/// pause of the watching thread itself, a count that moved says nothing of when.
+const CLOSE_NS: u64 = 3 * MS;
+/// A count that has not moved for this long: the server is stopped. Its next
+/// period is far later.
+const STILL_NS: u64 = 30 * MS;
+/// The longest that the server is watched: past what `HELD_NS` lets it run.
+const WATCH_NS: u64 = 200 * MS;
 /// The first round's caller, and what it may use: less than the 10 ms time
 /// slice, whose end sets a core's timer anew, so that a timer the call left
 /// as it was is not put right in time by that.
@@ -54,8 +79,13 @@ const PAGE: usize = 4096;
 static ENDPOINT: AtomicU64 = AtomicU64::new(0);
 static REPLY: AtomicU64 = AtomicU64::new(0);
 /// The turns of `spin` the server makes with no system call, or zero for it to
-/// watch the clock.
+/// count until told to stop, with no system call either.
 static TURNS: AtomicU64 = AtomicU64::new(0);
+/// What the server counts, what tells it to stop, and for how long it was seen
+/// to count after its loan was taken back.
+static COUNT: AtomicU64 = AtomicU64::new(0);
+static STOP: AtomicU64 = AtomicU64::new(0);
+static RAN: AtomicU64 = AtomicU64::new(0);
 static CALLERS: AtomicU64 = AtomicU64::new(0);
 static SERVERS: AtomicU64 = AtomicU64::new(0);
 /// Signalled to the server once its call waits, and by the server once it holds
@@ -102,9 +132,8 @@ extern "C" fn server(_: usize) -> ! {
         match TURNS.load(SeqCst) {
             0 => {
                 let _ = signal(HELD.load(SeqCst));
-                let until = clock() + SPIN_NS;
-                while clock() < until {
-                    core::hint::spin_loop();
+                while STOP.load(SeqCst) == 0 {
+                    COUNT.fetch_add(1, SeqCst);
                 }
             }
             turns => spin(turns),
@@ -127,12 +156,37 @@ extern "C" fn caller(_: usize) -> ! {
     thread_exit()
 }
 
+/// Watches the server's count until it stands still: how long after now the
+/// server was seen to run. Only `clock` is called, which waits for no lock
+/// that a printing core holds.
+fn watch() -> u64 {
+    let from = clock();
+    let (mut at, mut count, mut moved, mut ran) = (from, COUNT.load(SeqCst), from, 0);
+    loop {
+        let (now, new) = (clock(), COUNT.load(SeqCst));
+        if new != count {
+            if now - at <= CLOSE_NS {
+                ran = now - from;
+            }
+            moved = now;
+        }
+        (at, count) = (now, new);
+        if now - moved >= STILL_NS || now - from >= WATCH_NS {
+            return ran;
+        }
+    }
+}
+
 /// On another core: deletes the reply object while the server spins.
 extern "C" fn taker(_: usize) -> ! {
     let held = HELD.load(SeqCst);
     let _ = wait(held);
     let _ = wait_until(held, u64::MAX, clock() + 2 * SMALL_NS);
     let _ = delete(REPLY.load(SeqCst));
+    if TURNS.load(SeqCst) == 0 {
+        RAN.store(watch(), SeqCst);
+        STOP.store(1, SeqCst);
+    }
     let _ = signal(DONE[TAKER].load(SeqCst));
     thread_exit()
 }
@@ -143,6 +197,9 @@ extern "C" fn taker(_: usize) -> ! {
 fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error> {
     for seen in &SEEN {
         seen.store(0, SeqCst);
+    }
+    for word in [&COUNT, &STOP, &RAN] {
+        word.store(0, SeqCst);
     }
     TURNS.store(if elsewhere { 0 } else { turns() }, SeqCst);
     let stacks = allocate(3 * STACK_PAGES)?;
@@ -178,7 +235,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     thread_start(threads[0], caller, top(1), 0)?;
     let mut ending = 2;
     if elsewhere {
-        context_set_reservation(contexts[2], 1, LARGE_NS, PERIOD_NS)?;
+        context_set_reservation(contexts[2], 1, HELD_NS, PERIOD_NS)?;
         let third = thread_create(BUDGET)?;
         context_bind(contexts[2], third)?;
         thread_start(third, taker, top(3), 0)?;
@@ -233,13 +290,16 @@ fn test() -> Result<(), Error> {
         return Ok(());
     }
     // The reply object is deleted by then, so it says nothing of itself; what
-    // the server's home used says it went on there.
-    let [lent, after, _, used] = round(LARGE_NS, SMALL_NS, true)?;
-    if lent != 0 && after == 0 && (LEAST_NS..=BOUND_NS).contains(&used) {
+    // the server's home used says it went on there, and how long it still ran
+    // that it was held to it.
+    let [lent, after, _, used] = round(HELD_NS, SMALL_NS, true)?;
+    let ran = RAN.load(SeqCst);
+    if lent != 0 && after == 0 && used >= LEAST_NS && ran <= BOUND_NS {
         println!("donation: a loan taken back from another core left the server on its own budget");
     } else {
         println!(
-            "donation: WRONG, lent {lent}, the reply object then said {after}, the server used {} us",
+            "donation: WRONG, lent {lent}, the reply object then said {after}, the server ran {} us more and used {} us",
+            ran / 1000,
             used / 1000
         );
     }
