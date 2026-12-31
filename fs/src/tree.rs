@@ -295,8 +295,16 @@ impl Tree {
     ) -> Result<&'a mut Node, Error> {
         if let Link::Disk(pointer) = link {
             let node = st.load(pointer, kind)?;
-            let address = st.alloc_node()?;
-            freed.push(*pointer);
+            // Written early by this checkpoint: no root names its place, so it
+            // is written there again, and nothing is freed.
+            let address = if st.writing == Some(pointer.birth) {
+                pointer.address
+            } else {
+                let address = st.alloc_node()?;
+                freed.push(*pointer);
+                address
+            };
+            st.held += 1;
             let mut node = (*node).clone();
             node.address = address;
             *link = Link::Mem(Box::new(node));
@@ -309,6 +317,7 @@ impl Tree {
 
     fn split<D: BlockDevice>(node: &mut Node, st: &mut Store<D>) -> Result<(Vec<u8>, Box<Node>), Error> {
         let address = st.alloc_node()?;
+        st.held += 1;
         let half = (node.size - NODE_HEADER) / 2;
         let mut left = 0;
         let (body, moved) = match &mut node.body {
@@ -391,6 +400,7 @@ impl Tree {
                 return Err(Error::TooLarge);
             }
             let address = st.alloc_node()?;
+            st.held += 1;
             let first = root.first_key().ok_or(Error::Corrupt("tree"))?.to_vec();
             let size = NODE_HEADER + inner_item_size(&first) + inner_item_size(&separator);
             let above = Link::Mem(Box::new(Node {
@@ -572,7 +582,6 @@ impl Tree {
     }
 
     /// Nodes in memory: what a flush would write.
-    #[cfg(test)]
     pub fn dirty_nodes(&self) -> u64 {
         fn count(link: &Link) -> u64 {
             match link {

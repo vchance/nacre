@@ -434,6 +434,8 @@ pub struct Fs<D: BlockDevice> {
     /// How many commits making room has tried to give up.
     #[cfg(test)]
     drop_tries: u64,
+    /// [`SPILL_NODES`], or what a test set.
+    spill_nodes: usize,
     /// See [`Fs::checkpointed`].
     made: u64,
     stamp: Stamp,
@@ -470,6 +472,11 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+
+/// The most changed nodes of the pool's tree a checkpoint holds before it
+/// writes them (`docs/design-checkpoint-memory.md`); 4 for the suites that
+/// try it.
+const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 4 } else { 256 };
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;
@@ -582,6 +589,7 @@ impl<D: BlockDevice> Fs<D> {
             doubt: None,
             #[cfg(test)]
             drop_tries: 0,
+            spill_nodes: SPILL_NODES,
             made: 0,
             stamp: options.stamp,
             note: String::new(),
@@ -757,6 +765,7 @@ impl<D: BlockDevice> Fs<D> {
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
+                        spill_nodes: SPILL_NODES,
                         doubt: Some(Box::new(*record)),
                         made: 0,
                         stamp: Stamp::default(),
@@ -2129,6 +2138,38 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// Writes the pool tree's changed nodes where there are more than may be
+    /// held, and flushes: they are written again, in the same places, if they
+    /// change again, and no block is written twice between flushes.
+    fn write_early(&mut self, k: u64) -> Result<(), Error> {
+        // A node written early keeps its place and must never be released,
+        // which would make the place free at once: only a frozen tree does
+        // not merge, remove or give up its root.
+        debug_assert!(self.pool.frozen, "nodes written early from a tree that may release them");
+        self.st.held_peak = self.st.held_peak.max(self.st.held);
+        if self.st.held <= self.spill_nodes {
+            return Ok(());
+        }
+        let (_, nodes) = self.pool.flush(&mut self.st, k)?;
+        self.st.written.pool_node_bytes += nodes * NODE as u64;
+        self.st.sync()?;
+        self.st.written.flushes += 1;
+        self.st.held = 0;
+        Ok(())
+    }
+
+    /// For a test: the bound of [`SPILL_NODES`].
+    #[doc(hidden)]
+    pub fn set_spill_nodes(&mut self, most: usize) {
+        self.spill_nodes = most;
+    }
+
+    /// For a test: the most changed nodes a checkpoint held after an entry.
+    #[doc(hidden)]
+    pub fn held_peak(&self) -> usize {
+        self.st.held_peak
+    }
+
     fn checkpoint_now(&mut self) -> Result<u64, Error> {
         let k = self.next();
         // An instance's first writes may go over blocks the last one wrote and
@@ -2175,6 +2216,8 @@ impl<D: BlockDevice> Fs<D> {
         // The free and waiting tables describe the pool tree's own nodes
         // too, so writing them is repeated until nothing changes.
         self.pool.frozen = true;
+        self.st.writing = Some(k);
+        self.st.held = self.pool.dirty_nodes() as usize;
         let mut rounds = 0;
         loop {
             for pointer in core::mem::take(&mut self.pool.freed) {
@@ -2190,6 +2233,7 @@ impl<D: BlockDevice> Fs<D> {
                     Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
                     None => self.pool.delete(&mut self.st, &at)?,
                 };
+                self.write_early(k)?;
             }
             for ((sequence, start), now) in waiting {
                 let at = key(table::WAITING, &[sequence, start], &[]);
@@ -2197,6 +2241,7 @@ impl<D: BlockDevice> Fs<D> {
                     Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
                     None => self.pool.delete(&mut self.st, &at)?,
                 };
+                self.write_early(k)?;
             }
             rounds += 1;
             if rounds > 100_000 {
@@ -2205,6 +2250,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.pool.frozen = false;
         let (root, nodes) = self.pool.flush(&mut self.st, k)?;
+        self.st.writing = None;
         self.st.written.pool_node_bytes += nodes * NODE as u64;
 
         self.st.sync()?;

@@ -1,0 +1,110 @@
+# The memory of a checkpoint
+
+2026-12-31. Status: design accepted by the session that leads the
+work, 2026-12-31; no format or ABI change.
+
+## The fault
+
+The pool's own tree is copy-on-write, and every node a checkpoint changes is
+held in memory until the flush at its end. The free table has an entry for
+every run of free space. Once a checkpoint's changes are a few thousand and
+spread over it, they change every node of it. Measured in the file service's
+heap (29.5 MiB):
+
+| runs | changed nodes held | heap peak | at the opening |
+|---|---|---|---|
+| 123,000 | 413 | 15.9 MiB | 4.5 MiB |
+| 249,000 | 876 | 24.0 MiB | 5.5 MiB |
+| 561,000 | 2,003 | 33.2 MiB | 8.5 MiB |
+
+Past some 300,000 runs the service ends. The bounds there are do not reach
+this: #187 bounds file content not yet written, #194 how much of a dead list
+is read at once and how many freed runs gather between commits.
+
+The changes are applied in address order already, so each node is changed once;
+it is that all are held. Checkpoints between pieces do not help unless a piece
+has fewer changes than the table has leaves, a few hundred.
+
+## The change
+
+While the free and waiting entries are applied, when the pool's tree holds more
+than 256 changed nodes, **the changed nodes are written to the places they
+have**, and only their pointers are kept. It goes on as before, and it is one
+checkpoint: the root is written after the last flush.
+
+A node written early and changed again is read back, changed, and **written to
+the same place**. Nothing points at that place but this checkpoint's own tree,
+which no root names yet. So early writing takes no place that the checkpoint
+would not take anyway, and frees none: the allocations, the entries touched
+and the rounds are those of a checkpoint that holds everything, and **the pool
+is byte for byte the same in the end** (tested).
+
+One condition: a node written early must never go through `Space::release`,
+which would make its place free at once. The tree is frozen for the whole of
+the loop (no merging, no removing of a node, no collapse of the root), and
+`spill` asserts it.
+
+No change of the disk format or of the kernel ABI.
+
+## The questions
+
+1. **Which places.** Every node, early or not, gets its place from
+   `Space::alloc` (`Store::alloc_node`, called by `Tree::thaw` and
+   `Tree::split`), which hands out only runs of the free map. A block is freed
+   in a checkpoint by `Space::defer`, into the waiting map; it enters the free
+   map in `Space::mature`, which `Fs::durable` calls after a root is on the
+   medium, for roots `REUSE_DELAY` back. So nothing the last root, or one a
+   fallback may still use, refers to can be handed out. The one place reused
+   inside a checkpoint is a node's own, when its birth is this checkpoint's
+   number (`Tree::thaw`): no root written has that number.
+2. **A nearly full pool.** No place beyond today's is taken, so what is kept
+   back for a checkpoint is enough as it is. What is added is writing and
+   flushing. A node written early is written again if a later entry changes
+   it; where the places the checkpoint takes lie all over the free table, the
+   second round changes most leaves again, so **up to about twice the node
+   writes**, and a flush for each 256. Measured below.
+3. **A failed write or flush.** `Fs::run_change` fails the pool and discards
+   what is queued, as now. What had gone out is in blocks no root refers to.
+   The next opening reads the last root, and the root-in-doubt rule is as it
+   was. No pointer in memory outlives the failure: the pool is opened anew.
+4. **Order and the true bound.** The whole tree is written, children before
+   their parents, so no node goes out while a child of it is changed in memory,
+   and a parent's sums are of what was written. From the first early writing
+   on, at most 256 nodes are held plus what one entry can change before it is
+   looked at, a path and its splits: **256 + 2 x the tree's height**. What was
+   changed before the loop (the dead list, dropped commits) is on top of the
+   first 256. The check runs after each entry, in every round of the loop.
+5. **Reading back.** A node is read by `Store::load`, which checks its sum, its
+   level, its birth and its tree against the pointer, as for any node.
+6. **The loop still ends.** A round applies the entries touched; changing a
+   node for the first time allocates its place, which touches entries for the
+   next round. Writing early does not add to that: the node keeps its place, so
+   each node allocates once in a checkpoint, as now.
+7. **Time.** The same places, written in several batches and up to twice.
+   Measured below on a badly fragmented pool, longest and total checkpoint.
+   A checkpoint that stays under the bound writes and flushes as before.
+
+**The device is flushed after each early writing**, so no block is written
+twice between two flushes (the format's rule, and what `FaultDevice` counts).
+That is a flush for each 4 MiB of changed nodes, and none in a checkpoint that
+stays under the bound.
+
+## The other trees
+
+The volume's tree and the object tree change only by a transaction's items,
+which are bounded; their numbers are measured with the tests and written here.
+So are the nodes of the pool's tree that giving up a commit changes before the
+checkpoint (the dead list, whose keys lie together).
+
+## Tests
+
+`fs/tests/checkpoint_memory.rs`:
+
+- The same change with 1, 4, 16, 256 and no bound leaves the same bytes; the
+  nodes held stay under the bound; under it there is no extra flush.
+- A failing write, flush and read at points through the checkpoint: the pool
+  opens at the last root, checks clean, and takes the change again.
+- A power cut at points through it, with what was not flushed lost, kept, cut
+  short and mixed.
+- The crash and model suites with 4 in place of 256 (cargo feature
+  `small-spill`), in the pull request's `fs` job.
