@@ -136,7 +136,16 @@ pub unsafe fn load_with(
     extra(&mut linker)?;
     linker.define_unknown_imports_as_traps(&component)?;
     let mut store = Store::new(engine, ());
-    let instance = block_on(linker.instantiate_async(&mut store, &component))??;
+    // TEMPORARY (to see which names a component that cannot be linked imports): the list is added to what is said.
+    let made = block_on(linker.instantiate_async(&mut store, &component))?;
+    let instance = match made {
+        Ok(instance) => instance,
+        Err(e) if e.root_cause().downcast_ref::<Exit>().is_some() => return Err(e),
+        Err(e) => {
+            let list: Vec<&str> = imports.iter().filter(|n| n.starts_with("wasi:filesystem")).map(String::as_str).collect();
+            return Err(Error::msg(alloc::format!("{} [imports {}]", e.root_cause(), list.join(" "))));
+        }
+    };
     Ok(Loaded { store, instance, load_ns: now() - start, imports, run_name })
 }
 
