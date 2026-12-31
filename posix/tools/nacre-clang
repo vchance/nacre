@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""The C compiler for Nacre's programs and shared libraries: the pinned clang
+to compile, and the linker with the sysroot's start code and libraries to
+link (docs/design-shared-libraries.md 4). Made by scripts/posix-sysroot.py."""
+
+import os
+import subprocess
+import sys
+import tempfile
+
+CLANG = "@CLANG@"
+LLD = "@LLD@"
+SYSROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+COMPILE = ["--target=x86_64-unknown-none-elf", "-nostdlibinc", "-fPIC", "-fno-stack-protector",
+           "-fno-asynchronous-unwind-tables", "-fno-direct-access-external-data", "-femulated-tls",
+           "-isystem", os.path.join(SYSROOT, "include")]
+SOURCES = (".c", ".s", ".S", ".i")
+
+
+def main(args):
+    asks = ("-c", "-S", "-E", "-M", "-MM", "-v", "-V", "--version", "-dumpversion", "-dumpmachine", "-###")
+    if any(a in asks or a.startswith("-print") for a in args) or not args:
+        os.execv(CLANG, [CLANG, *COMPILE, *args])
+    shared, output, compile_args, link_args, inputs = False, "a.out", [], [], []
+    words = iter(args)
+    for word in words:
+        if word == "-shared":
+            shared = True
+        elif word == "-o":
+            output = next(words)
+        elif word.startswith("-Wl,"):
+            link_args += word[4:].split(",")
+        elif word == "-Xlinker":
+            link_args.append(next(words))
+        elif word in ("-L", "-l", "-u", "-T", "-z"):
+            link_args += [word, next(words)]
+        elif word.startswith(("-L", "-l")):
+            link_args.append(word)
+        elif word in ("-I", "-D", "-U", "-isystem", "-include", "-MF", "-MT", "-MQ", "-x", "-arch", "-target"):
+            compile_args += [word, next(words)]
+        elif word in ("-pie", "-rdynamic", "-pthread", "-static", "-nostartfiles", "-nostdlib", "-fPIE", "-fpie"):
+            if word == "-static":
+                sys.exit("nacre-clang: programs that need no library are not built here yet")
+        elif word.startswith("-"):
+            compile_args.append(word)
+        elif word.endswith(SOURCES):
+            inputs.append((word, True))
+        else:
+            # An object, an archive or a library, in its place among `-l`s.
+            inputs.append((word, False))
+            link_args.append(("input", len(inputs) - 1))
+            continue
+        if inputs and inputs[-1] == (word, True):
+            link_args.append(("input", len(inputs) - 1))
+    with tempfile.TemporaryDirectory() as temporary:
+        linked = []
+        for item in link_args:
+            if not isinstance(item, tuple):
+                linked.append(item)
+                continue
+            name, source = inputs[item[1]]
+            if source:
+                made = os.path.join(temporary, f"{item[1]}.o")
+                subprocess.run([CLANG, *COMPILE, *compile_args, "-c", name, "-o", made], check=True)
+                name = made
+            linked.append(name)
+        lib = os.path.join(SYSROOT, "lib")
+        command = [LLD, "-z", "now", "-z", "relro", "-z", "text", "-z", "noexecstack", "-z", "separate-code",
+                   "--hash-style=sysv", "--build-id=none"]
+        if shared:
+            command += ["-shared", *linked]
+        else:
+            command += ["-pie", "--no-dynamic-linker", "--export-dynamic", "-T", os.path.join(lib, "program.ld"),
+                        os.path.join(lib, "crt1.o"), *linked]
+        command += ["-L", lib, "-lc", "-o", output]
+        return subprocess.run(command).returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

@@ -14,6 +14,8 @@ font = { path = "../font" }
 loader = { path = "../loader" }
 # What `run --lib` joins a program and its libraries with.
 nacre-linker = { path = "../linker" }
+# The content of the libraries the system ships is in the shell by its hash.
+nacre-sha256 = { path = "../sha256" }
 nacre-posix = { path = "../posix-logic" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }

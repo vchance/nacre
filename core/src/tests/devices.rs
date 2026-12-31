@@ -36,6 +36,8 @@ fn world() -> World {
     let notification = rig.notification();
     let endpoint = rig.endpoint();
     let reply = rig.reply();
+    // The last slot, 4: a print capability.
+    let print = rig.service(crate::object::Service::Print);
     let budget = rig.budget(BUDGET);
     let p = rig.spawn(
         &[
@@ -43,6 +45,7 @@ fn world() -> World {
             (notification, rights::SIGNAL | rights::WAIT),
             (endpoint, rights::SEND | rights::RECEIVE | rights::GRANT),
             (reply, 0),
+            (print, rights::WRITE),
         ],
         budget,
     );
@@ -145,7 +148,7 @@ fn device_memory_is_mapped_uncached_never_executable_and_never_charged_as_ram() 
     let entry = w.entry(w.p, AT + 0x1_0000).expect("mapped");
     assert!(entry.device && !entry.writable && !entry.executable);
     // The kernel does not read device registers for a program.
-    w.refused(call::WRITE, [AT, 8, 0, 0], status::BAD_ADDRESS);
+    w.refused(call::PRINT, [4, AT, 8, 0], status::BAD_ADDRESS);
     // Not executable: the capability has no such right.
     let child = w.ok(call::DOMAIN_CREATE, [B, 0, 0, 0]);
     w.refused(
@@ -252,8 +255,8 @@ fn a_full_table_and_a_full_kernel_refuse_and_take_nothing() {
         w.rig.ok(q, call::PORTS_CREATE, [given[0], 0x3f8 + k, 1, 0]);
     }
     w.refused(call::INTERRUPT_CREATE, [CONTROL, 52, 0, 0], status::NO_MEMORY);
-    // One given up makes room.
-    w.ok(call::DELETE, [4, 0, 0, 0]);
+    // One given up makes room (slot 4 is the print capability: the first of the rest is 5).
+    w.ok(call::DELETE, [5, 0, 0, 0]);
     w.line(52);
 }
 
@@ -616,12 +619,12 @@ fn a_line_of_the_log_ends_the_programs_open_one_and_says_so_once() {
     assert_eq!(w.serial(port, b"> ls"), (3, false));
     w.rig.world.serial_takes(16);
     assert_eq!(w.serial(port, b"s"), (1, false));
-    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    w.rig.ok(w.p, call::PRINT, [4, 0, 0, 0]);
     assert_eq!(w.rig.world.output(), b"> ls\r\n");
     assert_eq!(w.serial(port, b"-l"), (0, true));
     assert_eq!(w.serial(port, b"> ls\r\n"), (6, false));
     // A line that ended needs nothing before the kernel's, and nothing is cut.
-    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    w.rig.ok(w.p, call::PRINT, [4, 0, 0, 0]);
     assert_eq!(w.serial(port, b"x\r\n"), (3, false));
     assert_eq!(w.rig.world.output(), b"> ls\r\n> ls\r\nx\r\n");
 }
@@ -750,9 +753,9 @@ impl World {
         }
     }
 
-    /// A line of the log, from the program's `WRITE`.
+    /// A line of the log, from the program's `PRINT`.
     fn log_line(&mut self) {
-        self.rig.ok(self.p, call::WRITE, [0, 0, 0, 0]);
+        self.rig.ok(self.p, call::PRINT, [4, 0, 0, 0]);
     }
 
     /// The kernel ends a line the console has open on `port`.
@@ -870,4 +873,70 @@ fn a_refused_console_write_is_not_counted_for_admission() {
     drop(held);
     assert_eq!(w.serial(port, b"a"), (1, false));
     assert_eq!(scheduler.metrics().admission_totals().1, 1);
+}
+
+#[test]
+fn a_drivers_open_line_is_ended_before_the_console_programs_text_and_does_not_go_on_unnamed() {
+    let mut line = crate::serial::SerialLine::new();
+    let mut out = Vec::new();
+    let (before, tagged) = line.tagged_start(7);
+    assert!(tagged && before.bytes().is_empty());
+    out.extend_from_slice(b"[x] net: a");
+    line.tagged_wrote(7, true, 10);
+    // The console program writes: the driver's line is ended first.
+    let (taken, cut) = line.program(b"hi\n", |bytes| {
+        out.extend_from_slice(bytes);
+        bytes.len()
+    });
+    assert_eq!((taken, cut), (3, false));
+    assert_eq!(out, b"[x] net: a\r\nhi\n");
+    // The driver's next piece starts a line with its name.
+    let (before, tagged) = line.tagged_start(7);
+    assert!(tagged && before.bytes().is_empty());
+    // A console line left open is ended by the kernel, not by the driver.
+    line.program(b"> ", |bytes| bytes.len());
+    assert_eq!(line.tagged_start(7).0.bytes(), b"\r\n");
+}
+
+#[test]
+fn a_drivers_open_line_is_ended_a_byte_at_a_time_and_only_the_rest_is_sent() {
+    let take = |line: &mut crate::serial::SerialLine, text: &[u8], room: usize| {
+        let mut out = Vec::new();
+        let done = line.program(text, |bytes| {
+            let n = bytes.len().min(room);
+            out.extend_from_slice(&bytes[..n]);
+            n
+        });
+        (done, out)
+    };
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    // A port that takes none: nothing of the text, nothing of the end; the line
+    // is still the driver's, and its next piece goes on with no new tag.
+    assert_eq!(take(&mut line, b"hi\n", 0), ((0, false), vec![]));
+    assert!(!line.tagged_start(7).1);
+    assert_eq!(line.room(7), 256 - 5);
+    // A port that takes one byte a call: the `\r` goes, the text waits...
+    assert_eq!(take(&mut line, b"hi\n", 1), ((0, false), b"\r".to_vec()));
+    // ... and the line counts as ended for its badge from then on: no more
+    // is added to it, and what of its end is left goes before the next tag.
+    assert_eq!(line.room(7), 256);
+    // The next call sends only the `\n`, and then the text goes, a byte a write.
+    assert_eq!(take(&mut line, b"hi\n", 1), ((1, false), b"\nh".to_vec()));
+    assert_eq!(take(&mut line, b"i\n", 1), ((1, false), b"i".to_vec()));
+    // Another driver's tag, or the kernel's line, after one byte of the end
+    // went, sends the other.
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    take(&mut line, b"x", 1);
+    let (before, tagged) = line.tagged_start(7);
+    assert!(tagged);
+    assert_eq!(before.bytes(), b"\n");
+    // All at once: ended and the text goes.
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    assert_eq!(take(&mut line, b"hi\n", usize::MAX), ((3, false), b"\r\nhi\n".to_vec()));
 }

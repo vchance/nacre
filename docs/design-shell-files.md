@@ -197,6 +197,23 @@ though the name is new. `versions` gives the exact answer.
 The exact mark would need the differences of all kept commits: 38,699 reads in a
 folder of 10,000 names with 10,102 commits, against 270 for `files`.
 
+**`keep <file>` and `keep off <file>`** set and clear the never-purge mark
+(`docs/filesystem-format.md` 6.1). A kept file is not removed or replaced:
+`remove`, `copy`, `fetch`, `restore` and a program's `REMOVE` are refused, and
+the shell says `NAME is kept: keep off NAME first`, before anything is fetched
+or copied. Changing it in place works (`write`, a program that writes into it).
+A program that saves by writing a new file and renaming it over the old one
+removes the old one first, so it gets the error (`EPERM`) and the file is as it
+was; nor does a program rename a kept file. A folder that holds one can still be
+renamed, and the kept file goes with it: a program that may write above it can
+put a folder and a file of its own at the old path, with the kept file and its
+versions whole under the new one
+(owner, 2026-12-31: the simple way; and that `keep off` needs `WRITE` and
+`HISTORY` where clearing the mark needed `ADMIN`, which the shell is not given). Every version is held, so a kept file that
+is written often fills the drive; then writes say the disk is full, and `keep
+off` and `remove` still work. A copy of a kept file is not kept. `keep` needs
+`WRITE`; `keep off` needs `HISTORY` too, which no program is given.
+
 **What it costs** with those 10,000 names and 10,102 commits (measured on a
 simulated drive, `files/tests/service.rs`, `long_history_costs`): `versions` or
 `info` of one file 11,435 reads; `versions` of the folder 34,839. Both grow with

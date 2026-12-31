@@ -51,6 +51,7 @@ import json
 import os
 import random
 import re
+import runpy
 import shutil
 import socket
 import struct
@@ -2727,8 +2728,7 @@ def run_tls(machine, name, log, timeout):
         return f"https://10.0.2.2:{servers[-1].port}"
 
     def files_ready():
-        with open(log, "rb") as f:
-            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
 
     start = [(["nacre shell; type help", "> "], ("wait", files_ready))]
     wait_address = [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
@@ -6666,7 +6666,7 @@ NO_FILES_SCRIPT = [
 
 # Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 43
+SHELL_FREE = 41
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
@@ -6877,9 +6877,10 @@ def posix_run_case(elf):
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
         ([posix_said(8, "check", 3), "> "], "end 7\r"),
-        (["ended 7", "> "], "run /bin/old\r"),
+        (["ended 7", "> "], "run /bin/check print\r"),
+        (["startcheck: print Some(NoCapability), write Some(Invalid)", posix_said(9, "check", 0), "> "], "run /bin/old\r"),
         # One left from before ABI 5.0 says why it does not start.
-        (["abi mismatch: kernel 5.0, program needs 4.5+", "9 old ended without an exit code", "> "], "off\r"),
+        (["abi mismatch: kernel 6.0, program needs 4.5+", "10 old ended at its start; it may be built for another kernel version", "> "], "off\r"),
         ([OFF_SAFE, "> "], "run /bin/check\r"),
         ([OFF_FILES, "> "], None),
     ]
@@ -6966,8 +6967,7 @@ def console_bench(process, log, timeout):
     """Times the long outputs and takes the console's counts before and after
     each; returns (the lines to report, the problem or None)."""
     def text():
-        with open(log, "rb") as f:
-            return f.read().decode("utf-8", "replace").replace("\r", "")
+        return log_text(log).replace("\0", "")
 
     def run(typed, end):
         """Types `typed` and waits for `end` and a prompt; the seconds it took
@@ -7064,14 +7064,325 @@ def lib_refused_case(elf):
             "lib/missing.so": plugin_so("missing"), "plugin.lua": PLUGIN_SCRIPT}, script
 
 
-LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case}
+# Where `scripts/lib-needed.py` leaves the shipped libraries, and zlib and its programs.
+LIB_NEEDED = os.path.join(ROOT, "target", "lib-needed")
+
+
+def lib_needed_build():
+    """Stage 2: what the `needed` line boots, built before the kernel, whose shell holds the hashes of the
+    shipped libraries."""
+    said = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "lib-needed.py"), LIB_NEEDED], check=True,
+                          stdout=subprocess.PIPE, text=True).stdout
+    os.environ.update(line.split("=", 1) for line in said.split())
+
+
+def lib_needed_case(_):
+    """zlib's own `example` and `minigzip`, linked by zlib's unchanged `configure` and `make` against `libz.so`
+    and the system's `libc.so.1`: `example` compresses and expands in memory and in the file it is told to, and
+    `minigzip` compresses a file in place and expands it again, both below a folder that `--write` hands them.
+    A library that was not handed is missed, another `libc.so.1` is refused, and so is the system's own place
+    holding another's content, or nothing."""
+    built = runpy.run_path(os.path.join(ROOT, "scripts", "lib-needed.py"))["FILES"]
+    files = {}
+    for path in ("bin/example", "bin/minigzip", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1"):
+        with open(os.path.join(LIB_NEEDED, built[path]), "rb") as f:
+            files[path] = f.read()
+    files["lib/fake/libc.so.1"] = plugin_so("vector")
+    files["lib/spare/libc.so.1"] = files["lib/libc.so.1"]
+    files["out/first"] = b""
+    with_zlib = "run --write /out --space 1M --lib /lib/libz.so.1.4"
+    good = f"{with_zlib} /bin/example /out/foo.gz\r"
+    ran = lambda number: ["uncompress(): hello, hello!", "gzread(): hello, hello!", "gzgets() after gzseek:  hello!",
+                          "inflate(): hello, hello!", "large_inflate(): OK", "after inflateSync(): hello, hello!",
+                          "inflate with dictionary: hello, hello!", posix_said(number, "example", 0), "> "]
+    script = [
+        (["nacre shell; type help", "> "], good),
+        (ran(1), "run /bin/example\r"),
+        (["example needs libz.so.1.4, and no library of that name is here", "> "],
+         "run --lib /lib/libz.so.1.4 --lib /lib/fake/libc.so.1 /bin/example\r"),
+        (["a library has the name of one the system ships, and is not it", "> "], good),
+        # What a kernel newer than the libraries on the drive finds there.
+        (ran(2), "write /lib/libc.so.1 old\r"),
+        (["wrote 4 bytes", "> "], good),
+        (["/lib/libc.so.1 is not from the version of Nacre that is running: copy this version's libc.so.1 there", "> "],
+         "remove /lib/libc.so.1\r"),
+        (["removed", "> "], good),
+        (["libc.so.1 is needed: it belongs at /lib/libc.so.1", "> "], "copy /lib/spare/libc.so.1 /lib/libc.so.1\r"),
+        (["copied", "> "], "write /out/words alpha beta gamma\r"),
+        (["wrote 17 bytes", "> "], f"{with_zlib} /bin/minigzip /out/words\r"),
+        ([posix_said(3, "minigzip", 0), "> "], "show /out/words\r"),
+        (["no such file", "> "], f"{with_zlib} /bin/minigzip -d /out/words.gz\r"),
+        ([posix_said(4, "minigzip", 0), "> "], "show /out/words\r"),
+        (["alpha beta gamma", "> "], None),
+    ]
+    return files, script
+
+
+# A copy of a library that no list names.
+LIB_ORPHAN = ".nacre/lib-" + "0" * 64
+
+
+def lib_list_said(number, name="example", code=1):
+    """zlib's `example` ran, as the job `number`."""
+    return ["uncompress(): hello, hello!", posix_said(number, name, code), "> "]
+
+
+# A program with a folder handed to it for writing goes for the list: by every
+# spelling, to read it, to put a file beside it and to move one there. The first
+# line shows that it can write at all.
+REACH = ".nacre/lib-" + "0" * 64
+REACH_SCRIPT = f"""local first = assert(io.open("/out/mine", "w"))
+assert(first:write("mine"))
+assert(first:close())
+print("control: written")
+local reached = 0
+local function try(what, ok, why)
+  if ok then
+    reached = reached + 1
+    print("WRONG reached: " .. what)
+  else
+    print("kept: " .. what .. ": " .. tostring(why))
+  end
+end
+for _, path in ipairs {{ "/.nacre/libraries", ".nacre/libraries", "/{REACH}", "{REACH}",
+                        "/out/../.nacre/libraries", "/out/../{REACH}", "../{REACH}",
+                        "/out/./../.nacre/libraries", "//.nacre//libraries",
+                        "/vol/pool/.nacre/libraries", "/vol/pool/{REACH}", "pool:{REACH}" }} do
+  for _, mode in ipairs {{ "r", "w", "a", "r+" }} do
+    local file, why = io.open(path, mode)
+    try(mode .. " " .. path, file, why)
+    if file then file:close() end
+  end
+  try("move to " .. path, os.rename("/out/mine", path))
+  try("remove " .. path, os.remove(path))
+end
+print("reached: " .. reached)
+""".encode()
+# What no command line may hand over for writing: the list's folder, however it
+# is spelled, and the top folder, which holds it. A spelling that says "a
+# folder" by its end (`/`, `..`, a volume alone) is no name `--write` takes, and
+# every spelling of the top folder is one of those.
+# In another letter case it is another name, of which there is nothing.
+REACH_REFUSED = [(f"run --write {path} /bin/lua\r", answer) for answer, paths in (
+    ("what is in .nacre is the shell's", ("/.nacre", ".nacre", "//.nacre", "/./.nacre", "/out/../.nacre",
+                                          "/.nacre/.", "/.nacre/libraries", "/.nacre/libraries/..")),
+    ("no / at its end", ("/.nacre/", ".nacre/", "/", ".", "..", "/.", "/..", "/out/..", "/.nacre/..")),
+    ("no such file", ("/.NACRE", "/.Nacre/libraries")),
+) for path in paths]
+
+
+# A program changes the file a library was added from.
+CHANGE_SCRIPT = b"""local file = assert(io.open("/lib/libz.so.1.4", "w"))
+assert(file:write("changed by a program"))
+assert(file:close())
+print("library changed")
+"""
+
+
+def reach_by_name(path):
+    """The command for `path` of the pool by its volume name, which `volumes` said."""
+    def typed(log):
+        pool = re.findall(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", log)[-1]
+        return f"run --write {pool}:{path} /bin/lua\r"
+    return typed
+
+
+# The same with the pool named.
+REACH_NAMED = [(reach_by_name(path), answer) for path, answer in (
+    (".nacre", "what is in .nacre is the shell's"), ("x/../.nacre", "what is in .nacre is the shell's"),
+    ("/.nacre/", "no / at its end"), ("", "no / at its end"))]
+
+
+def lib_list_boots(built):
+    """Stage 3: the owner's list. The first boot adds and allows, and a program starts with no `--lib`; a
+    program changes the library's file, which changes nothing, and a program replaced there is refused; the second finds the
+    list after a restart, hands Lua a plugin and takes both away; the third has a copy on the list that is
+    damaged; the fourth a list that is."""
+    files = {path: built[path] for path in ("bin/example", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1")}
+    files["bin/spare"] = built["bin/example"]
+    files["bin/other"] = built["bin/minigzip"]
+    files["lib/spare/libz.so.1.4"] = built["lib/libz.so.1.4"]
+    files["lib/vector.so"] = plugin_so("vector")
+    files["bin/lua"] = lua_elf()
+    files["plugin.lua"] = PLUGIN_SCRIPT
+    files["reach.lua"] = REACH_SCRIPT
+    files["change.lua"] = CHANGE_SCRIPT
+    files["out/kept"] = b"kept"
+    start = ["nacre shell; type help", "> "]
+    run, allow = "run /bin/example\r", "library allow libz.so.1.4 /bin/example\r"
+    lua = "run --read /plugin.lua /bin/lua /plugin.lua\r"
+    refused = ["example needs libz.so.1.4, which it may not use", "library allow libz.so.1.4 /bin/example", "> "]
+    first = [
+        (start, run),
+        (["example needs libz.so.1.4, and no library of that name is here",
+          "library add FILE, or run --lib FILE /bin/example", "> "], "library add /lib/libz.so.1.4\r"),
+        (["libz.so.1.4 is added (sha256 ", "no program may use it yet", "> "], run),
+        (refused, allow),
+        (["may use libz.so.1.4", "> "], run),
+        (lib_list_said(1), "library needs /bin/example\r"),
+        (["it may use it", "shipped", "> "], "run --write /lib --space 1M --read /change.lua /bin/lua /change.lua\r"),
+        (["library changed", posix_said(2, "lua", 0), "> "], "show /lib/libz.so.1.4\r"),
+        # The list holds a copy of its own.
+        (["changed by a program", "> "], run),
+        (lib_list_said(3), "copy /bin/other /bin/example\r"),
+        (["copied", "> "], run),
+        (["/bin/example is not the file that was allowed libz.so.1.4: it has changed since", "> "],
+         "copy /bin/spare /bin/example\r"),
+        (["copied", "> "], run),
+        (lib_list_said(4), "write .nacre/libraries x\r"),
+        (["what is in .nacre is the shell's", "> "], "library remove libz.so.1.4\r"),
+        (["will no longer start", "nothing is removed yet; type it again if you mean it", "> "], run),
+        (lib_list_said(5), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    second = [
+        (start, run),
+        (lib_list_said(1), "library add /lib/vector.so\r"),
+        (["vector.so is added (sha256 ", "> "], "library allow vector.so /bin/lua\r"),
+        (["may use vector.so", "> "], lua),
+        (["norm: 5.0 longer", posix_said(2, "lua", 0), "> "], "library deny vector.so /bin/lua\r"),
+        (["will start without vector.so", "> "], lua),
+        (["vector.so was not handed to this program", posix_said(3, "lua", 2), "> "],
+         "library deny libz.so.1.4 /bin/example\r"),
+        (["will no longer start", "> "], run),
+        (refused, "library allow libz.so.1.4 any\r"),
+        (["any program that needs libz.so.1.4 may use it", "> "], run),
+        (lib_list_said(4), REACH_REFUSED[0][0]),
+    ]
+    for (_, answer), (command, _) in zip(REACH_REFUSED, REACH_REFUSED[1:]):
+        second.append(([answer, "> "], command))
+    second.append(([REACH_REFUSED[-1][1], "> "], "volumes\r"))
+    answered = ["Nacre pool", "> "]
+    for command, answer in REACH_NAMED:
+        second.append((answered, command))
+        answered = [answer, "> "]
+    second += [
+        (answered, "run --write /out --read /reach.lua /bin/lua /reach.lua\r"),
+        # The list is as it was: what it allows still starts.
+        (["control: written", "reached: 0", posix_said(5, "lua", 0), "> "], run),
+        (lib_list_said(6), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # A list as the shell writes it, made here, with a copy that is not what it names.
+    z, example = (hashlib.sha256(built[path]).hexdigest() for path in ("lib/libz.so.1.4", "bin/example"))
+    body = f"nacre libraries 1\nlib {z} libz.so.1.4 libc.so.1\nuse {z} {example} needs /bin/example\n".encode()
+    listed = body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode()
+    damaged_copy = dict(files, **{".nacre/libraries": listed, f".nacre/lib-{z}": b"not what was added"})
+    third = [
+        (start, run),
+        (["libz.so.1.4 in .nacre is damaged: its content is not what was added", "library add FILE", "> "],
+         "library add /lib/spare/libz.so.1.4\r"),
+        (["is here already; its copy was written again", "> "], run),
+        (lib_list_said(1), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # Cut short, as no write of the shell's leaves it.
+    # And a copy that no list names, as a power cut can leave.
+    damaged_list = dict(files, **{".nacre/libraries": listed[:-9], f".nacre/lib-{z}": built["lib/libz.so.1.4"],
+                                  LIB_ORPHAN: b"nobody names this"})
+    fourth = [
+        (start, run),
+        (["the library list cannot be read, so nothing on it is allowed", "library remove all", "> "],
+         "library remove all\r"),
+        (["the one that could not be read is .nacre/libraries.damaged", "> "], "library add /lib/libz.so.1.4\r"),
+        (["libz.so.1.4 is added", "> "], allow),
+        (["may use libz.so.1.4", "> "], run),
+        (lib_list_said(1), "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # What each boot's disk holds; `None`: what the boot before left.
+    return [(files, first), (None, second), (damaged_copy, third), (damaged_list, fourth)]
+
+
+def run_lib_list(machine, name, log, timeout):
+    """The boots of `x86-full-lib-list`, on a scratch disk."""
+    names = runpy.run_path(os.path.join(ROOT, "scripts", "lib-needed.py"))["FILES"]
+    built = {}
+    for path, made in names.items():
+        with open(os.path.join(LIB_NEEDED, made), "rb") as f:
+            built[path] = f.read()
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    for number, (files, script) in enumerate(lib_list_boots(built), 1):
+        if files is not None:
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            posix_pool(disk, files)
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+        found += host_check(disk)
+        if number == 2 and not problem and not host_reads_nothing(disk, REACH):
+            found.append(f"a program put {REACH} there")
+        # `library remove all` took every copy, the one nothing named too.
+        if number == 4 and not problem and not host_reads_nothing(disk, LIB_ORPHAN):
+            found.append(f"{LIB_ORPHAN} is still there")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case, "needed": lib_needed_case}
+
+
+def lib_little_left(process, log, timeout):
+    """`run` with libraries while the shell has little left: `--mem` comes out of what the shell pays its own
+    heap with, so the most that is taken is where joining has the least. Every try ends with the program run or
+    with a refusal, and the shell lives."""
+    def tried(kib):
+        with open(log, "rb") as f:
+            before = len(f.read())
+        process.stdin.write(f"run --mem {kib}K --lib /lib/libz.so.1.4 /bin/example\r".encode())
+        process.stdin.flush()
+        end = time.monotonic() + timeout / 4
+        while time.monotonic() < end:
+            with open(log, "rb") as f:
+                said = f.read()[before:].decode("utf-8", "replace")
+            found = re.search(r"example exited with code \d+|no room to start it", said)
+            if found:
+                time.sleep(0.5)
+                return found.group(0).startswith("example")
+            if PANIC.search(said):
+                break
+            time.sleep(0.1)
+        raise RuntimeError(f"run --mem {kib}K: neither run nor refused")
+
+    try:
+        low, high = 2048, 16384
+        if not tried(low) or tried(high):
+            return "the sizes tried are on one side of what the shell has"
+        while high - low > 16:
+            middle = (low + high) // 32 * 16
+            low, high = (middle, high) if tried(middle) else (low, middle)
+        # A page at a time across the edge, and once well inside after it.
+        for kib in [*range(high + 32, low - 64, -4), 2048]:
+            ran = tried(kib)
+        return None if ran else "a run with the default memory no longer starts"
+    except RuntimeError as problem:
+        return str(problem)
 
 
 def lib_machine(what, note):
     name = f"x86-full-lib-{what}"
     # `plugin` has a stick too, and so the USB controllers of the `copy` lines.
     base = usb_keyboard_machine(name, "full", note) if what == "plugin" else shell_files_machine()
-    return dict(base, name=name, runner=run_posix, what=what, note=note, c=True)
+    runner = run_lib_list if what == "list" else run_posix
+    return dict(base, name=name, runner=runner, what=what, note=note, c=True, libs=what in ("needed", "list"))
 
 
 # What x86-full-posix-files runs: Lua below the folders it was handed, and a
@@ -7210,6 +7521,17 @@ assert(os.remove("/out/bulk"))
 """
 
 
+# A program that removes a file it holds open and is then ended: the shell
+# removes what it left, and not the user's file of such a name.
+GONE_SCRIPT = b"""local f = assert(io.open("/out/held", "w"))
+f:write("held by a program\\n")
+f:flush()
+assert(os.remove("/out/held"))
+print("held: gone")
+while true do end
+"""
+
+
 def write_steps():
     """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
     grants = "--write /out --write /also --read /in"
@@ -7237,7 +7559,19 @@ def write_steps():
              (["bulk: 6291456 true", "> "], refused[0][0])]
     for (_, answer), (command, _) in zip(refused, refused[1:]):
         steps.append(([answer, "> "], command))
-    steps.append(([refused[-1][1], "> "], None))
+    # What is noted in the page of hidden files is not believed.
+    steps.append(([refused[-1][1], "> "], "run --write /out --read /ro /bin/check notes\r"))
+    steps.append((["startcheck: noted", posix_said(26, "check", 0), "> "], "show /out/.unlinked-5\r"))
+    steps.append((["no such file", "> "], "show /out/keep\r"))
+    steps.append((["kept by the shell", "> "], "show /ro/.unlinked-8\r"))
+    steps.append((["handed to be read", "> "], "show /secret/.unlinked-9\r"))
+    steps.append((["not handed over", "> "], "run --write /out --mem 4M --read /gone.lua /bin/lua /gone.lua\r"))
+    steps.append((["held: gone"], "\x1d"))
+    steps.append((["console taken back: 27 is still running", "> "], "show /out/.unlinked-0\r"))
+    steps.append((["held by a program", "> "], "end 27\r"))
+    steps.append((["> "], "show /out/.unlinked-0\r"))
+    steps.append((["no such file", "> "], "show /out/.unlinked-7\r"))
+    steps.append((["the user's own", "> "], None))
     return f"run --mem 8M {grants} --lib /lib/dir.so --read /write.lua /bin/lua /write.lua\r", steps
 
 
@@ -7269,10 +7603,74 @@ def posix_files_case(elf):
         script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else first))
     script += writing
     files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
-             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "gone.lua": GONE_SCRIPT,
+             "out/.unlinked-7": b"the user's own\n", "out/.unlinked-5": b"noted\n", "out/keep": b"kept by the shell\n",
+             "ro/.unlinked-8": b"handed to be read\n", "secret/.unlinked-9": b"not handed over\n", "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
              "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
              **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
     return files, script
+
+
+# What x86-full-posix-stick then runs: Lua below a folder of the stick it is
+# handed, to be read where it is.
+STICK_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local top = "/vol/VOLUME-0000/IN"
+local function read(path)
+  local f, w = io.open(path)
+  if not f then return w end
+  local text = f:read("a")
+  f:close()
+  return text
+end
+local function list(path)
+  local names, w = dir.list(path)
+  if not names then return w end
+  table.sort(names)
+  return table.concat(names, " ")
+end
+print("small: " .. read(top .. "/A.TXT") .. " " .. read(top .. "/a.txt"))
+print("below: " .. read(top .. "/SUB/B.TXT"))
+local f = assert(io.open(top .. "/BIG.BIN"))
+print("seek: " .. f:seek("end") .. " " .. f:seek("set", 65530) .. " " .. f:read(12))
+f:close()
+print("big: " .. tostring(read(top .. "/BIG.BIN") == string.rep("0123456789abcdef", 8192)))
+print("listed: " .. list(top))
+print("above: " .. list("/vol/VOLUME-0000"))
+print("outside: " .. read("/vol/VOLUME-0000/OUT.TXT"))
+print("back: " .. read(top .. "/../OUT.TXT"))
+local w, why = io.open(top .. "/A.TXT", "w")
+print("written: " .. tostring(why))
+local ok, why = os.remove(top .. "/A.TXT")
+print("removed: " .. tostring(why))
+"""
+
+
+def posix_stick_case(elf):
+    """A folder of the stick handed to a program, more times than the reader keeps grants for, and what is refused.
+    After the steps that copy a program from the stick."""
+    run = "run --mem 8M --read VOLUME-0000:IN --lib /lib/dir.so --read /stick.lua /bin/lua /stick.lua\r"
+    said = ["--read: it opens that as /vol/VOLUME-0000/IN", "small: inside inside", "below: deeper",
+            "seek: 131072 65530 abcdef012345", "big: true", "listed: A.TXT BIG.BIN SUB/", "above: IN/",
+            "outside: /vol/VOLUME-0000/OUT.TXT: No such file or directory",
+            "back: /vol/VOLUME-0000/IN/../OUT.TXT: No such file or directory",
+            "written: /vol/VOLUME-0000/IN/A.TXT: Read-only file system",
+            "removed: /vol/VOLUME-0000/IN/A.TXT: Read-only file system", "> "]
+    again = "run --read VOLUME-0000:IN /bin/check exit 0\r"
+    # A grant that is not taken back would be the reader's last by the fifth.
+    script = [(said, again)]
+    for number in range(3, 8):
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000:IN /bin/check nap\r"))
+    # What `access` says of a stick's folder, of a program that still runs.
+    script += [(["startcheck: napping"], "\x1d"),
+               (["console taken back: 8 is still running", "> "], "access\r"),
+               (["  read  /vol/VOLUME-0000/IN", "> "], "end 8\r"),
+               (["> "], "run --read VOLUME-0000: /bin/check exit 0\r")]
+    script += [# The shell's parser takes no `NAME:` for --read.
+               (["--read and --write take the path of a file or folder", "> "], "run --write VOLUME-0000:IN /bin/check exit 0\r"),
+               (["is read-only: Nacre does not write FAT", "> "], None)]
+    files = {"bin/lua": lua_elf(), "bin/check": elf, "lib/dir.so": plugin_so("dir"), "stick.lua": STICK_SCRIPT}
+    folder = {"A.TXT": b"inside", "BIG.BIN": b"0123456789abcdef" * 8192, "SUB": {"B.TXT": b"deeper"}}
+    return files, {"STARTCHK": elf, "IN": folder, "OUT.TXT": b"not handed over"}, run, script
 
 
 POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
@@ -7297,8 +7695,7 @@ def run_posix(machine, name, log, timeout):
     command = on_disk(machine, disk)
     stick = None
     if what == "stick":
-        files = {}
-        on_stick = {"STARTCHK": elf}
+        files, on_stick, stick_run, stick_script = posix_stick_case(elf)
     else:
         files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what == "plugin" else None
@@ -7318,8 +7715,8 @@ def run_posix(machine, name, log, timeout):
             (["nacre shell; type help", "> "], ("the stick is served", served)),
             ([], "copy VOLUME-0000:STARTCHK check\r"),
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
-            (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
-        ]
+            (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
+        ] + stick_script
     elif what == "plugin":
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
@@ -7330,6 +7727,8 @@ def run_posix(machine, name, log, timeout):
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
             problem = type_script(process, log, timeout, script=script)
+            if what == "needed" and not problem:
+                problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
                 measured, problem = console_bench(process, log, timeout)
                 print("\n".join(measured), flush=True)
@@ -7379,7 +7778,20 @@ def run_posix_arm(machine, name, log, timeout):
         (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
         (["4096 KiB: got", posix_said(5, "startcheck", 0), "> "], "run startcheck\r"),
         (["started with nothing", "> "], "run /bin/check\r"),
-        (["there is no file system", "> "], None),
+        # A program that takes all it may of the machine's domains, threads and DMA
+        # spaces gets its own share and no more (docs/design-program-limits.md), and
+        # another program starts beside it.
+        (["there is no file system", "> "], "run startcheck greedy\r"),
+        (["startcheck: took 0 domains, then OutOfMemory", "startcheck: took 3 threads, then OutOfMemory",
+          "startcheck: took 0 DMA spaces, then OutOfMemory", "startcheck: holding"], "\x1d"),
+        # Without USB the shell has always run eight programs at once: three of them
+        # holding all they may, and a fourth beside them.
+        (["is still running", "> "], "run startcheck greedy\r"),
+        (["startcheck: holding"], "\x1d"),
+        (["is still running", "> "], "run startcheck greedy\r"),
+        (["startcheck: holding"], "\x1d"),
+        (["is still running", "> "], "run startcheck exit 2\r"),
+        (["exited with code 2", "> "], None),
     ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -10654,11 +11066,23 @@ def shell_said(boot, text):
     raise OSError(f"'help' did not say {text!r}: {said[-600:]!r}")
 
 
+def start_greedy(b):
+    """Starts the program that takes all it may of the machine's domains, threads
+    and DMA spaces, and takes the console back: returns its number."""
+    b.start("run --mem 8M /check greedy")
+    b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
+    taken = len(b.lines(r"console taken back: \d+ is still running$"))
+    b.serial("\x1d")
+    number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
+    time.sleep(0.5)
+    return number if isinstance(number, str) else number[0]
+
+
 def programs_from_files(b, program_bytes):
     """In the writing build (docs/design-posix.md 9.1): `startcheck` copied from
     the stick into the pool and started with arguments; one that reaches for
-    what it was not given; and one that takes the machine's threads and domains,
-    beside which the shell, the files and `off` are to work: `off` is the last
+    what it was not given; and one that takes all it may of the machine's threads, domains
+    and DMA spaces (a share of its own), beside which the shell, the files and `off` are to work: `off` is the last
     thing typed, with that one still running."""
     def said(line, *expected):
         """Enters `line` once: running a program again would not be the same."""
@@ -10668,14 +11092,7 @@ def programs_from_files(b, program_bytes):
         return text
 
     def greedy():
-        """Starts the program that takes what it can, and takes the console back."""
-        b.start("run --mem 8M /check greedy")
-        b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
-        taken = len(b.lines(r"console taken back: \d+ is still running$"))
-        b.serial("\x1d")
-        number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
-        time.sleep(0.5)
-        return number if isinstance(number, str) else number[0]
+        return start_greedy(b)
 
     b.answered("copy VOLUME-0000:STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
@@ -10694,12 +11111,19 @@ def programs_from_files(b, program_bytes):
     said("run --write /.nacre /check", "what is in .nacre is the shell's")
     b.answered("show in/a", "x")
     number = greedy()
+    # It got its own share and no more (docs/design-program-limits.md): no domain
+    # past its own, three threads beside the first, no DMA space.
+    for taken in (r"startcheck: took 0 domains, then OutOfMemory", r"startcheck: took 3 threads, then OutOfMemory",
+                  r"startcheck: took 0 DMA spaces, then OutOfMemory"):
+        if not b.lines(taken):
+            raise OSError(f"the greedy program did not say '{taken}'")
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
     b.answered("files", "during", "check")
     b.answered("copy VOLUME-0000:STARTCHK check2", f"copied {program_bytes} bytes")
-    # No thread is left: nothing starts, and the shell says why.
-    said("run /check exit 2", "no room to start it")
+    # It took what is its own and no more: the machine's domains and threads
+    # are not used up, and another program starts beside it.
+    said("run /check exit 2", "exited with code 2")
     b.answered(f"end {number}", f"ended {number}")
     said("run /check exit 2", "exited with code 2")
     greedy()
@@ -10999,8 +11423,19 @@ def run_full_nvme(machine, name, log, timeout):
             before = outside(disk)
             wanted = {"keep.bin": b"keep me\n"}
 
+            program = startcheck_elf()
+
             def script(b):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                # A program that takes all it may of the machine's tables, running
+                # while the driver is ended again and again: the driver must still
+                # find its domain and threads (docs/design-program-limits.md).
+                b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+                start_greedy(b)
+                for taken in (r"startcheck: took 0 domains, then OutOfMemory", r"startcheck: took 3 threads, then OutOfMemory",
+                              r"startcheck: took 0 DMA spaces, then OutOfMemory"):
+                    if not b.lines(taken):
+                        raise OSError(f"the greedy program did not say '{taken}'")
                 for instance, (file, *_) in enumerate(COPY_DISK_ENDS, 1):
                     started = b.start(f"copy VOLUME-0000:{file} keep.bin")
                     b.until(rf"root: driver restarted \(instance {instance}\)")
@@ -11012,7 +11447,7 @@ def run_full_nvme(machine, name, log, timeout):
                     wanted[f"after-{instance}"] = COPY_SMALL
                 full_nvme_works(b)
 
-            boot(case, kind, [nvme], script)
+            boot(case, kind, [nvme], script, more_files={"STARTCHK": program})
             for file, data in wanted.items():
                 problems += host_copy(disk, file, data)
             problems += host_parts(disk) + host_check(disk)
@@ -12329,6 +12764,19 @@ def run_full_versions(machine, name, log, timeout):
                 ("show note x", "not a version number"),
                 ("versions VOLUME-0000:SMALL.TXT", "a stick keeps no versions")):
             b.answered(line, answer)
+        # A kept file is changed in place, and not removed or replaced.
+        b.answered("keep note", "note is kept")
+        b.answered("remove note", "note is kept: `keep off ", "note` first")
+        b.answered("write note in-place", "wrote 9 bytes")
+        b.answered("info note", "kept: not removed or replaced")
+        b.answered(f"copy VOLUME-0000:SMALL.TXT note", "note is kept: `keep off ")
+        b.answered(f"restore note {kept[4]}", "note is kept: `keep off ")
+        b.answered("show note", "in-place")
+        b.answered("keep docs", "only a file can be kept")
+        b.answered("keep .nacre/volumes", "what is in .nacre is the shell's")
+        b.answered("keep off note", "note is no longer kept")
+        b.answered(f"restore note {kept[4]}", f"note as it was in {kept[4]}, 4 bytes")
+        b.answered("keep docs/a", "docs/a is kept")
         # What a running program was given.
         b.answered("access", "no running program was given any file")
         b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
@@ -12356,6 +12804,10 @@ def run_full_versions(machine, name, log, timeout):
         b.answered(f"show note {kept[4]}", "\none")
         b.answered(f"show note {kept[7]}", "second")
         b.answered("versions note", "now     4 bytes")
+        # Still kept after the restart.
+        b.answered("remove docs/a", "docs/a is kept: `keep off ")
+        b.answered("keep off docs/a", "docs/a is no longer kept")
+        b.answered("remove docs/a", "removed")
 
     try:
         with open(disk, "wb") as f:
@@ -13322,8 +13774,7 @@ def run_shell_net(machine, name, log, timeout):
     def files_ready():
         """The shell's prompt does not wait for its file service, whose last
         line at the start would land in the middle of the help text."""
-        with open(log, "rb") as f:
-            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
 
     script = [
         (["nacre shell; type help", "> "], ("wait", files_ready)),
@@ -14167,9 +14618,10 @@ SCREEN_SCRIPT = [
     ("help\r", ["stats       counters"]),
     # Backspace, on the screen too.
     ("lisx\x08t\r", ["> list\nprograms:"]),
-    ("run demo\r", ["started 1\ndemo: type a line:"]),
+    # Since 6.0 what a program says goes to its own terminal, not to the log.
+    ("run demo\r", ["started 1\ndemo: at code ", "demo: type a line:"]),
     ("Hello There\r", ["demo: you typed: Hello There"]),
-    ("run demo\r", ["started 2\ndemo: type a line:"]),
+    ("run demo\r", ["started 2\ndemo: at code ", "demo: type a line:"]),
     (["caps_lock"], []),
     ("ab-1", []),
     (["caps_lock"], []),
@@ -14200,19 +14652,48 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
-def strips_shown(monitor, seconds):
-    """Pictures of the screen taken one after another for `seconds`, without
-    reading them: (the last one, the kernel's strip of each that differs)."""
-    end, strips = time.monotonic() + seconds, {}
-    while True:
-        picture = monitor.picture()
-        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
-        width = int(header.group(1))
-        # The strip is the last lines of the picture: `read_screen`.
-        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
-        strips.setdefault(picture[-high * width * 3:], picture)
-        if time.monotonic() >= end:
-            return picture, list(strips.values())
+class StripWatch(threading.Thread):
+    """Takes pictures of the screen without a pause while others are read, for
+    as long as the `with` lasts: a line is in the kernel's strip for as long as
+    four more take to be written, which is less than reading a picture does.
+    Nobody else may use the monitor meanwhile."""
+
+    def __init__(self, monitor):
+        super().__init__(daemon=True)
+        self.monitor, self.ended, self.taken = monitor, threading.Event(), threading.Event()
+        # The newest picture, one for each strip that differs, and what went wrong.
+        self.newest, self.strips, self.error = None, {}, None
+
+    def run(self):
+        try:
+            while not self.ended.is_set():
+                picture = self.monitor.picture()
+                header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+                width = int(header.group(1))
+                # The strip is the last lines of the picture: `read_screen`.
+                high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+                self.strips.setdefault(picture[-high * width * 3:], picture)
+                self.newest = picture
+                self.taken.set()
+        except Exception as error:
+            self.error = error
+            self.taken.set()
+
+    def picture(self):
+        """The first picture taken after this call."""
+        self.taken.clear()
+        self.taken.wait(30)
+        if self.error is not None or self.newest is None:
+            raise self.error or RuntimeError("no picture of the screen in 30 s")
+        return self.newest
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.ended.set()
+        self.join(30)
 
 
 def screen_script(monitor, process, log, timeout):
@@ -14224,29 +14705,33 @@ def screen_script(monitor, process, log, timeout):
             monitor.type(typed)
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
-        # The kernel's part of the screen holds a few lines, and what programs
-        # say while the shell starts can push one off it before the prompt is
-        # there: a line counts if it was on any of the screens looked at.
-        no_serial = False
-        while True:
-            if typed is None:
-                # A line is in the strip for as long as four more take to be
-                # written, which is less than reading a picture does.
-                picture, shown = strips_shown(monitor, 0.5)
-                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
-                console, kernel, inks, kernel_inks = read_screen(picture)
-            else:
-                console, kernel, inks, kernel_inks = monitor.screen()
-            with open(log, "a") as f:
-                f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
-            if all(want in console + "\n" for want in expected):
-                break
-            if process.poll() is not None or time.monotonic() - start > timeout:
-                return f"no '{expected}' on the screen after {typed!r}"
-            if typed is not None:
-                time.sleep(0.2)
-        if typed is None and not no_serial:
-            return "the console did not say there is no serial port"
+        def look(screen):
+            """Reads the screen until it shows what is expected; returns the
+            problem, or None."""
+            while True:
+                console, kernel, *_ = screen()
+                with open(log, "a") as f:
+                    f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
+                if all(want in console + "\n" for want in expected):
+                    return None
+                if process.poll() is not None or time.monotonic() - start > timeout:
+                    return f"no '{expected}' on the screen after {typed!r}"
+                if typed is not None:
+                    time.sleep(0.2)
+
+        if typed is not None:
+            problem = look(monitor.screen)
+        else:
+            # What programs say while the shell starts can push a line off the
+            # kernel's strip before the prompt is there: it counts if it was on
+            # any of the pictures, which are taken all the while.
+            with StripWatch(monitor) as watch:
+                problem = look(lambda: read_screen(watch.picture()))
+            if problem is None and not any("console: no serial port" in read_screen(one, False)[1]
+                                           for one in watch.strips.values()):
+                problem = f"the console did not say there is no serial port ({len(watch.strips)} strips seen)"
+        if problem is not None:
+            return problem
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
     for _ in range(50):
@@ -14414,8 +14899,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
     for expected, typed in script or SCRIPT:
         for want in expected:
             while True:
-                with open(log, "rb") as f:
-                    text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+                text = log_text(log)
                 if len(text) != said:
                     said, since = len(text), time.monotonic()
                 end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
@@ -14441,6 +14925,9 @@ def type_script(process, log, timeout, type_text=None, script=None):
                     return "the host waited in vain"
                 time.sleep(0.05)
         elif typed is not None:
+            # Or made from what was said so far.
+            if callable(typed):
+                typed = typed(text)
             line = typed.rstrip("\r\x03")
             send(typed)
     return None
@@ -14982,9 +15469,52 @@ def wait_for_end(process, log, timeout):
             break
 
 
+# A line of a program in a kernel with the shell starts with the tag the kernel puts
+# there, `[name] ` (docs/design-write-capability.md): `untag` takes it off so that the
+# patterns of every machine, which say `^net: ...`, read the same lines in both. Only a
+# line whose text has the shape of a program's (`word: `) loses its tag, and not one
+# whose word is one the kernel's or the root task's own lines begin with: a program
+# cannot make a line of the kernel's or the root's by tagging it. The two copies of the
+# root task (`usbroot`, `netroot`) do print `root: ` lines, under their own names.
+KERNEL_WORDS = frozenset(("root", "kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
+ROOT_COPIES = frozenset(("usbroot", "netroot"))
+TAGGED_LINE = re.compile(r"^\[([A-Za-z0-9_.-]{1,11})\] (?=([a-z0-9]+): )", re.MULTILINE)
+
+
+def untag(text):
+    def strip(m):
+        tag, word = m.group(1), m.group(2)
+        if word in KERNEL_WORDS and not (word == "root" and tag in ROOT_COPIES):
+            return m.group(0)
+        return ""
+    return TAGGED_LINE.sub(strip, text)
+
+
+def check_untag():
+    assert untag("[net] net: up\n") == "net: up\n"
+    assert untag("root: up\n[files] files: ready\n") == "root: up\nfiles: ready\n"
+    # Not a program's line: the kernel's, or a spoof of it, keeps its tag and so does not match.
+    assert untag("[net] kernel: fault\n") == "[net] kernel: fault\n"
+    assert untag("[net] timer 1\n") == "[net] timer 1\n"
+    assert not re.search(r"^kernel: ", untag("[net] kernel: fault\n"), re.MULTILINE)
+    # The root task prints with no tag, and its two copies under their names: a driver that
+    # says it is the root keeps its tag, and its line does not match `^root: `.
+    assert untag("[nvme] root: up\n") == "[nvme] root: up\n"
+    assert not re.search(r"^root: ", untag("[nvme] root: up\n[files] root: up\n"), re.MULTILINE)
+    assert untag("[usbroot] root: usb: up\n") == "root: usb: up\n"
+    assert untag("[netroot] root: net: up\n") == "root: net: up\n"
+    assert re.search(r"^root: usb: up$", untag("[usbroot] root: usb: up\n"), re.MULTILINE)
+    # A tag in the middle of a line, or too long, is left alone.
+    assert untag("x [net] net: up\n") == "x [net] net: up\n"
+    assert untag("[twelve-chars] net: up\n") == "[twelve-chars] net: up\n"
+
+
+check_untag()
+
+
 def log_text(log):
     with open(log, "rb") as f:
-        return f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+        return untag(f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", ""))
 
 
 def boot_once(command, log, timeout):
@@ -15645,9 +16175,9 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
-        posix_machine("stick", "a program copied from a USB stick and started"),
+        dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
-        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -15788,6 +16318,9 @@ def main():
     kernels = sorted({m.get("kernel", "write") for m in chosen if (m.get("nvme") or m.get("kernel")) and m.get("kernel") != "readonly"}
                      | {k for m in chosen for k in m.get("also", ())})
     if not args.list and not args.no_build:
+        # First: the shell of every kernel built after it holds these hashes.
+        if any(m.get("libs") for m in chosen):
+            lib_needed_build()
         if usb:
             build_usbfat()
         if any(m.get("usbwrite") for m in chosen):

@@ -82,7 +82,10 @@ pub fn copy(
     if wait_until(interrupt, 0, 0).is_ok() {
         return Err(Failure::Said("interrupted"));
     }
-    let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_on(out, &pool, failure))?;
+    let mut incoming = match Incoming::start_in(folder, name, files) {
+        Err(Failure::Kept) => return Err(super::storage::say_kept(out, &pool, folder, name)),
+        started => started.map_err(|failure| said_on(out, &pool, failure))?,
+    };
     if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
         return Err(said_on(out, if on_stick { &stick } else { &pool }, failure));
@@ -110,8 +113,16 @@ pub fn read_program(session: Session, path: &str, interrupt: u64, at: Spot, out:
 
 /// As [`read_program`] reads a program: a shared library of at most `most`
 /// bytes.
-pub fn read_library(session: Session, path: &str, interrupt: u64, at: Spot, most: u64, out: &mut impl Write) -> Result<ProgramFile, Failure> {
-    read_whole(session, path, interrupt, at, &super::storage::LIBRARY, most, out)
+pub fn read_library(
+    session: Session,
+    path: &str,
+    interrupt: u64,
+    at: Spot,
+    most: u64,
+    words: &super::storage::Words,
+    out: &mut impl Write,
+) -> Result<ProgramFile, Failure> {
+    read_whole(session, path, interrupt, at, words, most, out)
 }
 
 fn read_whole(
@@ -151,7 +162,7 @@ fn read_whole(
         return Err(failure);
     }
     let _ = session.close();
-    Ok(ProgramFile { memory, bytes })
+    Ok(ProgramFile { memory, bytes, digest: Default::default() })
 }
 
 /// The file at `path` of the stick as `--read` hands it over
@@ -177,6 +188,34 @@ pub fn read_handed(mut session: Session, path: &str, interrupt: u64, at: Spot, m
     })?;
     let _ = session.close();
     Ok(file)
+}
+
+/// Whether `path` of the stick is a folder; `false` also for nothing there,
+/// which reading it as a file says.
+pub fn is_folder(session: &mut Session, path: &str) -> Result<bool, Failure> {
+    match session.list(named(path)?.as_bytes(), 0) {
+        Ok(_) => Ok(true),
+        Err(Error::Status(Status::NotFound)) => Ok(false),
+        Err(error) => Err(said(error)),
+    }
+}
+
+/// The most folders of one grant.
+pub const FOLDERS: usize = user::stick::ROOTS;
+
+/// Whether `path` is the whole stick.
+pub fn is_root(path: &str) -> bool {
+    named(path).is_ok_and(|path| path.trim_matches('/').is_empty())
+}
+
+/// Grants the folders at `paths` of the stick the session is on, under
+/// `number`. On a failure the grant may be there all the same.
+pub fn grant(mut session: Session, paths: &[&str], number: u64) -> Result<(), Failure> {
+    let paths = paths.iter().map(|path| named(path)).collect::<Result<alloc::vec::Vec<_>, _>>()?;
+    let paths = paths.iter().map(|path| path.as_bytes()).collect::<alloc::vec::Vec<_>>();
+    session.grant(&paths, number).map_err(said)?;
+    let _ = session.close();
+    Ok(())
 }
 
 /// Prints the file at `path` of the stick.

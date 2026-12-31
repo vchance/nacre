@@ -84,29 +84,30 @@ const FOUR_GIB: u64 = 1 << 32;
 static LEVELS: AtomicU8 = AtomicU8::new(3);
 static FLUSH: AtomicBool = AtomicBool::new(false);
 
-/// A unit's registers, at their address in the kernel's map.
-struct Mmio(usize);
+/// A unit's registers, at their address in the kernel's map, and how many
+/// bytes of them the unit has.
+struct Mmio(usize, usize);
 
 impl Registers for Mmio {
     fn read32(&self, offset: usize) -> u32 {
-        assert!(offset < 4096 && offset % 4 == 0);
+        assert!(offset + 4 <= self.1 && offset % 4 == 0);
         // SAFETY: a register of a remapping unit: its page is below 4 GiB
         // and is not RAM, so the kernel maps it (`paging::init`); the
         // offset is in the page and aligned.
         unsafe { ((self.0 + offset) as *const u32).read_volatile() }
     }
     fn write32(&self, offset: usize, value: u32) {
-        assert!(offset < 4096 && offset % 4 == 0);
+        assert!(offset + 4 <= self.1 && offset % 4 == 0);
         // SAFETY: as in `read32`; `STATE` keeps a unit's sequences apart.
         unsafe { ((self.0 + offset) as *mut u32).write_volatile(value) }
     }
     fn read64(&self, offset: usize) -> u64 {
-        assert!(offset < 4096 && offset % 8 == 0);
+        assert!(offset + 8 <= self.1 && offset % 8 == 0);
         // SAFETY: as in `read32`.
         unsafe { ((self.0 + offset) as *const u64).read_volatile() }
     }
     fn write64(&self, offset: usize, value: u64) {
-        assert!(offset < 4096 && offset % 8 == 0);
+        assert!(offset + 8 <= self.1 && offset % 8 == 0);
         // SAFETY: as in `write32`.
         unsafe { ((self.0 + offset) as *mut u64).write_volatile(value) }
     }
@@ -241,6 +242,8 @@ struct Grouped {
 /// A unit the kernel drives.
 struct Driven {
     registers: usize,
+    /// The bytes of registers it has (at least a page).
+    size: usize,
     unit: vtd::Unit,
     segment: u16,
     /// The context tables: bus 0's, and those of the buses behind root
@@ -676,7 +679,7 @@ impl State {
     fn collect(&mut self) {
         let State { units, functions, unattributed, flooded, .. } = self;
         for driven in units.iter_mut().flatten() {
-            let registers = Mmio(driven.registers);
+            let registers = Mmio(driven.registers, driven.size);
             let segment = driven.segment;
             let mut storming = [None; 4];
             driven.unit.faults(&registers, |fault| {
@@ -710,7 +713,7 @@ impl State {
             *flooded = true;
             for driven in units.iter().flatten() {
                 // The interrupt mask bit of the fault event control register.
-                Mmio(driven.registers).write32(0x38, 1 << 31);
+                Mmio(driven.registers, driven.size).write32(0x38, 1 << 31);
             }
         }
     }
@@ -740,7 +743,10 @@ enum Left {
 /// and the buses in `buses` get a context table.
 fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) -> Result<Driven, Left> {
     let described = dmar.units()[n];
-    if described.base.checked_add(4096).is_none_or(|end| end > FOUR_GIB) {
+    // The table's size: a page at least, and no more than the 32 KiB that a
+    // unit's registers can lie in, the fault records and the IOTLB included.
+    let size = (described.size as usize).clamp(4096, 0x8000);
+    if described.base.checked_add(size as u64).is_none_or(|end| end > FOUR_GIB) {
         return Err(Left::Address);
     }
     // Registers the firmware's table names must not be memory.
@@ -749,8 +755,9 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
         return Err(Left::Reserved);
     }
     let registers = DIRECT + described.base as usize;
-    let caps = Caps::read(&Mmio(registers));
+    let caps = Caps::read(&Mmio(registers, size));
     caps.usable(SPACES as u32).map_err(Left::Refused)?;
+    caps.within(size).map_err(Left::Refused)?;
     let levels = caps.levels().ok_or(Left::Levels)?;
     // One depth of tables for every space, whichever unit its device is
     // under: the first driven unit's.
@@ -787,7 +794,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
     if !caps.coherent() {
         FLUSH.store(true, Relaxed);
     }
-    unit.start(&Mmio(registers), &Frames, root, queue).map_err(Left::Failed)?;
+    unit.start(&Mmio(registers, size), &Frames, root, queue).map_err(Left::Failed)?;
     // Faults interrupt core 0, as a message in the compatibility format,
     // which a unit's own messages keep whatever is remapped (5.1.6).
     // An ID past 8 bits, which only x2APIC mode has, takes its bits 31:8 in
@@ -796,13 +803,14 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
     // 11.4.7.5. Below 256 the upper register is written 0.
     let core = timer::apic_id_of(0);
     unit.fault_interrupt(
-        &Mmio(registers),
+        &Mmio(registers, size),
         0xfee0_0000 | (core & 0xff) << 12,
         core & !0xff,
         ioapic::VECTOR as u32 + FAULT_LINE,
     );
     Ok(Driven {
         registers,
+        size,
         unit,
         segment: described.segment,
         contexts,
@@ -1053,7 +1061,7 @@ pub fn init() {
                 let Some(driven) = unit else { continue };
                 let on = can(driven)
                     && frame().is_some_and(|table| {
-                        let registers = Mmio(driven.registers);
+                        let registers = Mmio(driven.registers, driven.size);
                         let on = driven.unit.remap_interrupts(&registers, &Frames, table, wide).is_ok();
                         if on {
                             driven.table = table;
@@ -1075,7 +1083,7 @@ pub fn init() {
                 let Some(driven) = units[unit].as_mut().filter(|driven| driven.table != 0) else {
                     continue;
                 };
-                let registers = Mmio(driven.registers);
+                let registers = Mmio(driven.registers, driven.size);
                 let core = timer::apic_id_of(0);
                 let mut levels = 0u64;
                 ioapic::remap(i, |line, vector, level| {
@@ -1466,7 +1474,7 @@ pub fn route_message(line: u32, apic: u32) {
         return;
     };
     let _ = driven.unit.interrupt(
-        &Mmio(driven.registers),
+        &Mmio(driven.registers, driven.size),
         &Frames,
         driven.table,
         line as usize,
@@ -1507,9 +1515,12 @@ impl State {
         if table == 0 {
             return None;
         }
-        let registers = self.units[unit].as_ref()?.registers;
+        let (registers, size) = {
+            let driven = self.units[unit].as_ref()?;
+            (driven.registers, driven.size)
+        };
         if self.units[unit].as_mut()?.unit.interrupt(
-            &Mmio(registers),
+            &Mmio(registers, size),
             &Frames,
             table,
             line as usize,
@@ -1519,7 +1530,7 @@ impl State {
         }
         if !program_message(self, index, line, msi) {
             let _ = self.units[unit].as_mut()?.unit.interrupt(
-                &Mmio(registers),
+                &Mmio(registers, size),
                 &Frames,
                 table,
                 line as usize,
@@ -1563,7 +1574,7 @@ impl State {
         }
         if let Some(driven) = self.units[armed.unit].as_mut() {
             let _ = driven.unit.interrupt(
-                &Mmio(driven.registers),
+                &Mmio(driven.registers, driven.size),
                 &Frames,
                 driven.table,
                 armed.line as usize,
@@ -1650,7 +1661,7 @@ pub fn route(line: u32, apic: u32) {
     // arrives, at the core it went to before.
     let _ = driven
         .unit
-        .interrupt(&Mmio(driven.registers), &Frames, driven.table, line as usize, Some(entry));
+        .interrupt(&Mmio(driven.registers, driven.size), &Frames, driven.table, line as usize, Some(entry));
 }
 
 /// The fault interrupt was taken: reads what the units recorded. Called by
@@ -2371,7 +2382,7 @@ impl DmaHost for Hw {
         let function = at.requester_id() as u8;
         let attached = driven
             .unit
-            .attach(&Mmio(driven.registers), &Frames, context, function, domain, tables as u64, levels)
+            .attach(&Mmio(driven.registers, driven.size), &Frames, context, function, domain, tables as u64, levels)
             .is_ok();
         if attached {
             state.domains[usize::from(domain)] = Some(unit as u8);
@@ -2401,7 +2412,7 @@ impl DmaHost for Hw {
         let function = at.requester_id() as u8;
         let detached = driven
             .unit
-            .detach(&Mmio(driven.registers), &Frames, context, function, domain)
+            .detach(&Mmio(driven.registers, driven.size), &Frames, context, function, domain)
             .is_ok();
         if detached {
             state.domains[usize::from(domain)] = None;
@@ -2417,7 +2428,7 @@ impl DmaHost for Hw {
         state.units[usize::from(unit)].as_mut().is_some_and(|driven| {
             driven
                 .unit
-                .mapped(&Mmio(driven.registers), &Frames, domain, at, pages as u64)
+                .mapped(&Mmio(driven.registers, driven.size), &Frames, domain, at, pages as u64)
                 .is_ok()
         })
     }
@@ -2430,7 +2441,7 @@ impl DmaHost for Hw {
         state.units[usize::from(unit)].as_mut().is_some_and(|driven| {
             driven
                 .unit
-                .unmapped(&Mmio(driven.registers), &Frames, domain, at, pages as u64)
+                .unmapped(&Mmio(driven.registers, driven.size), &Frames, domain, at, pages as u64)
                 .is_ok()
         })
     }

@@ -91,6 +91,10 @@ pub struct OpenOptions {
     /// bound, which suits a host: opening reads the whole map of free space,
     /// and in a bounded heap that must not stay cached.
     pub cache_limit: Option<usize>,
+    /// Refuses a pool of format version 2 ([`Error::Version`]), before any of
+    /// its trees is read. The file service sets it: nothing makes such a pool
+    /// there, and the code for it is not finished.
+    pub refuse_version_2: bool,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -132,6 +136,11 @@ pub struct PoolInfo {
     pub failed: bool,
     /// The format may still change and may lose data.
     pub experimental: bool,
+    /// Commits given up since the pool was opened because a change needed
+    /// their room.
+    pub given_up_for_room: u64,
+    /// The sequence number of the oldest commit that is kept.
+    pub oldest_commit: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +433,8 @@ pub struct Fs<D: BlockDevice> {
     pub(crate) give_up_runs: u64,
     pub(crate) too_many: BTreeSet<u64>,
     pub(crate) left_unsaid: usize,
+    /// [`PoolInfo::given_up_for_room`].
+    pub(crate) given_up_for_room: u64,
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
@@ -578,6 +589,7 @@ impl<D: BlockDevice> Fs<D> {
             give_up_runs: u64::MAX,
             too_many: BTreeSet::new(),
             left_unsaid: 0,
+            given_up_for_room: 0,
             target: None,
             doubt: None,
             #[cfg(test)]
@@ -634,6 +646,7 @@ impl<D: BlockDevice> Fs<D> {
         if info.blocks == 0 {
             return Err(Error::NotFormatted);
         }
+        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
         let mut block = alloc::vec![0u8; BLOCK];
         let mut label = Err(Error::NotFormatted);
         for at in [0, info.blocks - 1] {
@@ -654,7 +667,6 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Corrupt("the device is smaller than its label says"));
         }
         let geo = Geometry::new(label.blocks).ok_or(Error::Corrupt("label"))?;
-        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
 
         // Every slot of both rings; the newest first.
         let mut candidates: Vec<RootRecord> = Vec::new();
@@ -683,6 +695,10 @@ impl<D: BlockDevice> Fs<D> {
         let Some(newest) = candidates.first() else {
             return Err(unread.unwrap_or(Error::NotFormatted));
         };
+        // All of them: an older one is what is read when the newest does not.
+        if options.refuse_version_2 && candidates.iter().any(|record| record.version == VERSION_2) {
+            return Err(Error::Version(VERSION_2));
+        }
         // Features are judged on the newest root, whether or not its tree
         // reads: an older root does not say what the pool uses now.
         let unknown = newest.features[2] & !KNOWN_INCOMPAT;
@@ -754,6 +770,7 @@ impl<D: BlockDevice> Fs<D> {
                         give_up_runs: u64::MAX,
                         too_many: BTreeSet::new(),
                         left_unsaid: 0,
+                        given_up_for_room: 0,
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
@@ -920,6 +937,11 @@ impl<D: BlockDevice> Fs<D> {
         core::mem::take(&mut self.left_unsaid)
     }
 
+    /// [`PoolInfo::given_up_for_room`] alone, which costs nothing.
+    pub fn given_up_for_room(&self) -> u64 {
+        self.given_up_for_room
+    }
+
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
@@ -942,6 +964,8 @@ impl<D: BlockDevice> Fs<D> {
             rolled_back_from: self.rolled_back_from,
             failed: self.failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
+            given_up_for_room: self.given_up_for_room,
+            oldest_commit: self.commits.first().copied().unwrap_or(self.vol.head),
         }
     }
 
@@ -2392,7 +2416,10 @@ impl<D: BlockDevice> Fs<D> {
                     self.drop_tries += 1;
                 }
                 match self.drop_commit(oldest) {
-                    Ok(_) => dropped += 1,
+                    Ok(_) => {
+                        dropped += 1;
+                        self.given_up_for_room += 1;
+                    }
                     // Not until what waits is free.
                     Err(Error::NoSpace) => {
                         refused.insert(oldest);

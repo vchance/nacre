@@ -11,6 +11,11 @@ abi = { path = "../../abi" }
 nacre-posix = { path = "../../posix-logic" }
 user = { path = "../../user" }
 
+[features]
+# The C library as a shared library of its own (scripts/posix-sysroot.py):
+# the start is what a program's `crt1.o` calls.
+shared = []
+
 [lib]
 test = false
 bench = false

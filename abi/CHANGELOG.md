@@ -7,6 +7,70 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 6.0 (2026-12-31): printing needs a capability
+
+**Approved by the owner 2026-12-31:** "Printing through the kernel needs a
+permission. That becomes kernel version 6.0, and all programs are adapted to
+it." A major version: a 5.x program is refused at its start by `rt`'s version
+check, and cannot say so (it has no way to print). Design:
+`docs/design-write-capability.md`. This entry has two parts, one for each
+change; each change writes its own lines.
+
+**Printing** (this part is written by the print change):
+
+- `WRITE` (call 0) is retired: it is in `call::RETIRED` and returns `INVALID`,
+  as an unknown number does. The number is never reused.
+- New `PRINT (service, address, length)`, call 68. The service is a print
+  capability (`Service::Print`, right `WRITE`), which the kernel gives the root
+  task in `boot::PRINT_SLOT` (5; the images move up to slots 6 and on). A
+  capability with a badge prints one line a call, at most 256 bytes; a line
+  starts with `[badge] ` where it starts, whatever the calls it comes in. Every byte that is not printable ASCII (or
+  tab and newline) is written as `?`. One without a badge prints all of up to 256 bytes as
+  `WRITE` did, and only the root task holds one, to hand on. A call may take
+  fewer bytes than it was given (the reply says how many; call again with the
+  rest), so a kernel with a log ring can change the size without a new ABI. The reply's first
+  word after the status is how many bytes it took: through a badge, the text up
+  to and including the first line break, or all of it; the caller sends the
+  rest with the next call. Empty text takes 0. A line that does not end in a
+  newline stays open: the next call with the same badge goes on in it with no
+  tag, until anyone else writes (another badge, an unbadged print, the console
+  program, the kernel) or the line has 256 bytes of text; the call that reaches
+  256 takes only what is left, and the next begins a line with the name. A
+  program started by a supervisor prints under the supervisor's name, and a
+  line of one of the two can go on the other's open line.
+- `abi::PRINT_SLOT` (63, the last slot): where `rt` looks for the program's print capability. `rt::write` and `println!` use it; a program without
+  one cannot print, and `rt`'s panic handler then faults on purpose, so the
+  kernel's own fault line says where.
+- The metrics bucket and name of number 0, `write`, are `print`'s.
+
+**Limits** (this part is written by the limits change; design:
+`docs/design-program-limits.md`). Approved by the owner 2026-12-31 ("Each
+program gets its own limits"; "build the limits into 6.0"):
+
+- New `LIMITS (budget, set, domains, threads, dma)`, call 69, feature bit
+  `feature::LIMITS` (262144). It returns two words of three counts, a byte
+  each (domains, threads, DMA spaces; `abi::limits`): what the budget may still
+  take of the kernel's fixed tables, and what it was given. `set` 0 reads
+  (right `SPEND`). `set` 1 sets the totals (right `DESTROY`, which the one that
+  split the budget off has): the difference moves between the budget and its
+  parent, so a program cannot give itself more than it has, nor a budget it
+  splits off more than its own left. `NO_MEMORY` if the parent has too little
+  or the budget has used more than the new total; `NOT_PERMITTED` for a budget
+  with no share of its own; `GONE`; `INVALID` for `set` above 1, a count above
+  255, or a nonzero word past the fifth. `SPLIT` is unchanged.
+- A domain, thread or DMA space is charged to the budget that pays for it and
+  given back when it ends. Past the budget's share the call answers `NO_MEMORY`,
+  the status a full table of domains or threads gave (`DMA_CREATE` past its share
+  answers `NO_MEMORY` too, where a full table of DMA spaces answers `FULL`).
+- **A change of behaviour:** in a kernel with the shell (`full` and the like),
+  a budget that is split off has, until `LIMITS` sets it, 1 domain, 4 threads and
+  no DMA space, taken from its parent's (less if the parent has less). A program
+  that made a fifth thread, a second domain or a DMA space on a budget it was
+  given by `run` now gets `NO_MEMORY`. Other kernels copy the parent's counts
+  and so change nothing for their programs. The root task sets the shares of
+  our own drivers and services (`share_of` in root.rs).
+- The metrics bucket of number 69 is `SPLIT`'s.
+
 ## 5.2 (2026-12-31): a driver may ask for MSI
 
 **Approved by the owner 2026-12-31.** A minor version: a program that passed
