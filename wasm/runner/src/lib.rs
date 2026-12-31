@@ -4,8 +4,10 @@
 
 extern crate alloc;
 
+pub mod command;
 pub mod console;
 pub mod pool;
+pub mod start;
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};

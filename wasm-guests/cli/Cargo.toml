@@ -1,0 +1,10 @@
+[package]
+name = "w2-guest-cli"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A command: `fn main` of a wasm32-wasip3 program is the component's `wasi:cli/run`.
+[[bin]]
+name = "w2-guest-cli"
+path = "src/main.rs"

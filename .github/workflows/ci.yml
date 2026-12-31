@@ -364,7 +364,7 @@ jobs:
           yes=0
           for part in 1/6 2/6 3/6 4/6 5/6 6/6; do
             answer=$(python3 scripts/test-matrix.py --ci --max-cores 4 --needs-wasm --shard "$part" | grep '^wasm=')
-            listed=$(python3 scripts/test-matrix.py --ci --max-cores 4 --list --shard "$part" | grep -c '^x86-full-wasm1' || true)
+            listed=$(python3 scripts/test-matrix.py --ci --max-cores 4 --list --shard "$part" | grep -c '^x86-full-wasm' || true)
             echo "part $part: $answer, machines of the runner: $listed"
             case "$answer:$listed" in
               wasm=true:0|wasm=false:[1-9]*) echo "::error::part $part: the answer does not match its machines" >&2; exit 1 ;;

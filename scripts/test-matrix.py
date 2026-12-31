@@ -7828,6 +7828,66 @@ def run_wasm1(machine, name, log, timeout):
     return text, problems
 
 
+def wasm2_machine():
+    """The WebAssembly runner, part 2b (docs/design-wasm-programs.md): a component that is a command, run by `w2` with the
+    arguments it was started with and the shell's console: standard output and error, a line of standard input, its exit status, and
+    a plain one-line refusal for what it asks and is not given. Built by scripts/wasm-build.sh (W1_DIR)."""
+    return dict(shell_files_machine(), name="x86-full-wasm2", runner=run_wasm2, timeout=900, what="cli", wasm=True,
+                note="the runner: a command component gets its arguments, stdout, stderr, stdin and exit status; a refusal is one plain line")
+
+
+def run_wasm2(machine, name, log, timeout):
+    """One boot of `full` with `w2` (the folder W1_DIR) on its disk, run five times at the shell."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "w2"), "rb") as f:
+            files = {"bin/w2": f.read()}
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    run = "run --mem 12M /bin/w2"
+    script = [
+        (["nacre shell; type help", "> "], f"{run} hello world\r"),
+        (["cli: 3 arguments", "cli: argument 1: [hello]", "cli: argument 2: [world]", "cli: this line is on standard error", "cli: done",
+          "exited with code 0", "> "], f"{run} exit 7\r"),
+        (["cli: argument 1: [exit]", "exited with code 7", "> "], f"{run} stdin\r"),
+        (["cli: waiting for a line"], "typed line\r"),
+        (["cli: read 11 bytes [typed line]", "cli: done", "exited with code 0", "> "], f"{run} wall\r"),
+        (["w2: refused: the component asked for `", "exited with code 126", "> "], f"{run} trap\r"),
+        (["w2: refused: ", "exited with code 126", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"w2 program: {len(files['bin/w2'])} bytes", flush=True)
+    print("\n".join(line for line in text.splitlines() if "cli:" in line or "w2" in line), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    refused = [line for line in text.splitlines() if "w2: refused: " in line]
+    if len(refused) < 2 or "system-clock" not in refused[0]:
+        problems.append(f"the refusal of `wall` does not name system-clock: {refused[:1]}")
+    if any("\x1b" in line or "\t" in line for line in refused):
+        problems.append("a refusal line holds a control character")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def posix_arm_machine():
     machine = log_machine("arm-posix-start", "shell",
                           "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
@@ -16248,7 +16308,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),

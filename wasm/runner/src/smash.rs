@@ -52,7 +52,7 @@ fn main(_: usize) {
         Err(e) => return println!("w1-smash WRONG: engine: {e:#}"),
     };
     // SAFETY: PROBE is the component this build was made with, compiled by our own tool (scripts/wasm-build.sh).
-    let mut loaded = match unsafe { load(&engine, PROBE, &give_smash) } {
+    let mut loaded = match unsafe { load(&engine, PROBE, None, &give_smash) } {
         Ok(l) => l,
         Err(e) => return println!("w1-smash WRONG: load: {e:#}"),
     };

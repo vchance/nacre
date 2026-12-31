@@ -196,6 +196,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "w2-guest-cli"
+version = "0.0.0"
+
+[[package]]
 name = "wasip3"
 version = "0.12.0+wasi-0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

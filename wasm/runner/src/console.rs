@@ -10,7 +10,10 @@ const LENT_CONSOLE: u64 = 0;
 const WRITE: u32 = 0x434f_0001;
 /// The same, as a reply that is no error.
 const WRITTEN: u32 = 0x434f_0081;
-/// Bytes in one Write.
+/// `PROTOCOL << 16 | operation` for a Read, and its reply.
+const READ: u32 = 0x434f_0002;
+const READ_REPLY: u32 = 0x434f_0082;
+/// Bytes in one Write or Read.
 const DATA: usize = 24;
 
 /// Says `bytes`. False if the console is gone or answered what it should not.
@@ -32,4 +35,39 @@ pub fn sink(bytes: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Reads up to `buf.len()` bytes (at most 24 a time) of what the person types: in line mode the console gives a line, or part
+/// of one, when the person presses Enter. Waits for it, and so does everything else of this program. `Some(0)` is the end of the
+/// input (the person's Ctrl-D), `None` is a failure, or the interrupt key, which ends a program anyway.
+pub fn read(buf: &mut [u8]) -> Option<usize> {
+    let max = buf.len().min(DATA);
+    if max == 0 {
+        return Some(0);
+    }
+    loop {
+        let reply = call(LENT_CONSOLE, &Message::new(READ, [max as u64, 0, 0, 0]), 0, NEVER).ok()?;
+        if reply.label != READ_REPLY {
+            return None;
+        }
+        let len = (reply.words[0] & 0xffff_ffff) as usize;
+        match reply.words[0] >> 32 {
+            0 => {}
+            // The end of the input.
+            1 => return Some(0),
+            _ => return None,
+        }
+        if len > max {
+            return None;
+        }
+        if len == 0 {
+            continue;
+        }
+        let mut bytes = [0u8; DATA];
+        for (part, word) in bytes.chunks_exact_mut(8).zip(&reply.words[1..]) {
+            part.copy_from_slice(&word.to_le_bytes());
+        }
+        buf[..len].copy_from_slice(&bytes[..len]);
+        return Some(len);
+    }
 }
