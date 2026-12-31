@@ -104,7 +104,9 @@ no name never means a stick. From there on the save is tied to that stick in thr
 **Before a change** the rules of `docs/design-volumes.md` 5.4 hold: a stick put in again since the last command, or
 an alias whose volume has another label, is refused once. The change of reader that a save makes is not that: when
 the same volume is there again after a save, the shell takes its new session number without a word, and the default
-volume stays.
+volume stays. So **an exact clone put in during the switch** is taken for the stick that was there, without "was taken
+out and put in again": that save does not write it, but the next one may. Nothing that is read tells the two apart; the
+connection does, which `usbroot` has and the shell is not told.
 
 **On the stick** the rules are `usbfat`'s, in code that exists (`nacre_report::choose`, `report/src/save.rs`):
 
@@ -122,7 +124,10 @@ replaces; `help` says the difference. `install` stays behind `own-volume`, which
 program but `esp`.
 
 The whole file is in `usbput`'s memory before it writes a block, so a file that cannot be read, a Ctrl-C or a dead
-shell leaves the stick as it was. After `COMMIT` there is no interrupting. The answer is "saved" only after the flush
+shell leaves the stick as it was. A Ctrl-C between `SAVE` and `BEGIN` may come when `usbput` is about to run, which then
+holds the stick until it has waited 30 s for a `BEGIN`. The prompt waits for the reader, and says so; a second Ctrl-C
+brings it back, and until the reader is there a command on the stick is told that it is being switched.
+After `COMMIT` there is no interrupting. The answer is "saved" only after the flush
 and a read-back that matches. A read-back may come from the stick's cache (7.5).
 
 ## 3. A pulled stick, or power cut
@@ -157,6 +162,23 @@ left has another connection.
 - **They do not.** `usbroot` says "planned" as it ends a driver, and any number may be saved. The rules still stop a
   stick that comes and goes by itself, but no longer a `usbroot` that switches without end, or one that a captured
   `usbread` makes switch: that one needs a limit of its own then.
+
+**A third way, not built: several files in one change of programs**, `copy /a /b NAME:`. The limits stay as they are
+and hardly matter, as it is the change that costs resets and not the file.
+
+- **How.** One `usbput` takes `BEGIN`, `PUT` and `COMMIT` for one file after another; a word of `COMMIT` says whether
+  more follow, else it ends as now. Each file is held in memory, flushed, read back and said to be copied by itself, so
+  4 MiB stays the most for one. The first that fails ends the command: those before it are on the stick, those after it
+  are not, and the shell names both. Names keep to 8.3 and are checked, against each other too, before the switch.
+- **Cost, estimated:** 170 lines of code (parser 40, shell 70, `stick/` and `report/` 45, `usbput` and `usbroot` 15) and
+  200 of test: hosts, the fuzz target, one boot with a pull between two files. No new program, image, place or call of
+  the kernel's.
+- **What it weakens.** The right to write lasts for one command instead of one file: the 5 minutes that `usbput` may run
+  stay as the limit of all, so some 16 files at the most. A captured `usbput` sees, and can lie about, all files of the
+  command and not one. A pull in the middle leaves the earlier files whole. Which stick, the mark, new names only and the
+  root folder alone stay as they are.
+- **Recommended** together with "they count, as now": it takes away most of that answer's price, and `xhci` goes on
+  believing nobody.
 
 **The stick that was saved to is the one read afterwards**, while it is there: `usbroot` waits for it also when another
 one is in. It may be out of the list for 10 s after a reset, as long as one try of `xhci`. After that a save that has

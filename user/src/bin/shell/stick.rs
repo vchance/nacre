@@ -432,7 +432,8 @@ fn send(
                 if minutes == 1 && pause(interrupt, until) {
                     continue;
                 }
-                if wait_until(interrupt, 0, 0).is_ok() {
+                // `pause` has taken the Ctrl-C: before its time it ends for nothing else.
+                if minutes == 1 && clock() < until {
                     return Err(Failure::Said("interrupted; nothing was written to the stick"));
                 }
                 let s = if minutes == 1 { "" } else { "s" };
