@@ -1,0 +1,47 @@
+//! An ordinary program: nothing in it is Nacre's. `x86-full-std-hello`
+//! (scripts/test-matrix.py) runs it from a disk and reads what it says.
+
+use std::collections::HashMap;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    println!("hello from std: {} arguments", args.len());
+    for (i, argument) in args.iter().enumerate() {
+        println!("argument {i}: [{argument}]");
+    }
+    match args.get(1).map(String::as_str) {
+        Some("panic") => panic!("asked to panic"),
+        // Eight blocks of a MiB, each written: more than a program gets when
+        // nothing is said, and less than `--mem 16M` gives.
+        Some("grow") => {
+            let blocks: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 1 << 20]).collect();
+            println!("grown: {}", blocks.iter().map(|b| b.iter().map(|&x| usize::from(x)).sum::<usize>()).sum::<usize>());
+        }
+        Some(code) => {
+            println!("exiting with {code}");
+            std::process::exit(code.parse().unwrap_or(2));
+        }
+        None => {}
+    }
+    // The heap, freed and used again, and a map, whose keys are not secret
+    // here: there is no random source yet.
+    let mut words = HashMap::new();
+    for word in "one two two three three three".split(' ') {
+        *words.entry(word.to_string()).or_insert(0) += 1;
+    }
+    let mut counted: Vec<(String, u32)> = words.into_iter().collect();
+    counted.sort();
+    println!("counted: {counted:?}");
+    eprintln!("on the error stream: {}", std::env::consts::OS);
+    // What is not there says so.
+    let file = std::fs::File::open("/x").map(drop).map_err(|e| e.kind());
+    println!("a file: {file:?}");
+    let thread = std::thread::Builder::new().spawn(|| {}).map(drop).map_err(|e| e.kind());
+    println!("a thread: {thread:?}");
+    let net = std::net::TcpStream::connect("10.0.0.1:80").map(drop).map_err(|e| e.kind());
+    println!("a connection: {net:?}");
+    let mut line = String::new();
+    let input = std::io::stdin().read_line(&mut line).map_err(|e| e.kind());
+    println!("input: {input:?}");
+    print!("the last line has no end of its own");
+}
