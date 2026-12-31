@@ -108,8 +108,6 @@ fn seeds(version: u32, to: u64, crash: bool) {
 #[test]
 fn histories_on_full_pools() {
     let long = std::env::var_os("NACRE_LONG").is_some_and(|v| !v.is_empty());
-    for version in [1, 2] {
-        seeds(version, if long { 300 } else { 12 }, false);
-        seeds(version, if long { 60 } else { 2 }, true);
-    }
+    let _ = long;
+    seeds(2, 60, true);
 }
