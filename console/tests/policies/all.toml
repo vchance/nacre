@@ -1,0 +1,23 @@
+# Every key there is, and every way a value is written.
+[nacre]
+space = "1GiB"
+libs = [ "/lib/libz.so.1" ]
+
+[ signature ]
+required = false
+
+[permissions]
+net = 'linked'
+fs.read = [
+    "${plugin_dir}/luts",   # the program's own
+    # a line of its own, and a comma at the end
+    '${workspace}/docs/./a/../b',
+    "photos:album",
+]
+fs.write = ["${workspace}/a folder"]
+
+[limits]
+memory = 1_000_000
+
+[determinism]
+enabled = false

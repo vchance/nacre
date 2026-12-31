@@ -40,6 +40,8 @@ nacre-report = { path = "../report" }
 nacre-tls = { path = "../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../tls/nacre-tls-provider" }
 rustls = { version = "=0.23.49", default-features = false }
+# What our reader of policy files is compared with (docs/design-policy-file.md 6). Here and nowhere else.
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [[bin]]
 name = "stick_server"
@@ -315,6 +317,13 @@ bench = false
 [[bin]]
 name = "posix_path"
 path = "fuzz_targets/posix_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
 test = false
 doc = false
 bench = false

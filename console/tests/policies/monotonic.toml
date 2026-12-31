@@ -1,0 +1,6 @@
+[permissions]
+clocks = "monotonic"
+[determinism]
+enabled = false
+[signature]
+required = false

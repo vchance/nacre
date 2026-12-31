@@ -1,0 +1,6 @@
+[permissions]
+fs.read = ["${oops"]
+[determinism]
+enabled = false
+[signature]
+required = false

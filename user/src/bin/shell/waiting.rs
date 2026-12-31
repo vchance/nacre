@@ -22,13 +22,16 @@ pub const SPOTS: &[Spot] = &[STACK];
 static NOTE: AtomicU64 = AtomicU64::new(0);
 /// Odd while something is waited for, and another number for each wait.
 static SEQ: AtomicU32 = AtomicU32::new(0);
-static STICK: AtomicU32 = AtomicU32::new(0);
+static FOR: AtomicU32 = AtomicU32::new(0);
 
 /// What is waited for.
 #[derive(Clone, Copy)]
 pub enum What {
-    Stick,
     Files,
+    Stick,
+    /// A stick between its reader and the program that saves.
+    #[cfg(feature = "stick-save")]
+    Switch,
 }
 
 extern "C" fn teller(note: usize) -> ! {
@@ -42,7 +45,11 @@ extern "C" fn teller(note: usize) -> ! {
         let mut seq = SEQ.load(SeqCst);
         while seq & 1 != 0 {
             if wait_until(note, 0, clock().saturating_add(PATIENCE_NS)) == Err(Error::TimedOut) && still(seq) {
-                let what = if STICK.load(SeqCst) != 0 { "the stick" } else { "the file system" };
+                let what = match FOR.load(SeqCst) {
+                    0 => "the file system",
+                    1 => "the stick",
+                    _ => "the stick: it is started anew around a save",
+                };
                 let _ = writeln!(console, "waiting for {what}");
                 while still(seq) && wait_until(note, 0, NEVER).is_ok() {}
             }
@@ -73,7 +80,7 @@ pub fn for_answer<T>(what: What, ask: impl FnOnce() -> T) -> T {
             let _ = signal(note);
         }
     };
-    STICK.store(u32::from(matches!(what, What::Stick)), SeqCst);
+    FOR.store(what as u32, SeqCst);
     tell();
     let answer = ask();
     tell();

@@ -12,6 +12,7 @@ mod disk;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use common::{sound, strict, Build, SMALL};
 use disk::{disk, part, Stick};
@@ -23,6 +24,10 @@ use nacre_stick::{op, Status, BUFFER, VERSION};
 
 /// The room `usbput` has for the file here.
 const ROOM: usize = 3000;
+
+/// Saves that finished, whole and on a volume with no patch: a run that has
+/// none has tested only refusals.
+static SAVED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct Memory(Rc<RefCell<Vec<u8>>>, Rc<Cell<bool>>);
@@ -120,6 +125,10 @@ fuzz_target!(|data: &[u8]| {
                     assert!(sound(&after).files.values().any(|file| *file == sent));
                     // No file of the name was there, whichever it is.
                     strict(&plain, &after, &["NEW.BIN"], "a save");
+                    let saved = SAVED.fetch_add(1, Relaxed) + 1;
+                    if saved.is_power_of_two() {
+                        eprintln!("stick_put: {saved} saves finished, this one of {size} bytes");
+                    }
                 }
             }
             (Status::Broken | Status::Mismatch, op::COMMIT) => {}

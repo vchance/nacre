@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
+use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, LATER_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
 
 /// Why a call brought no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,11 +203,23 @@ impl<L: Link> Client<L> {
     }
 
     /// Asks `usbread` to make way for a save to this volume, and gives back
-    /// the link and what tells the volume from others, for
-    /// [`crate::save::Saving::begin`]. The session is over either way.
-    pub fn save(mut self) -> Result<(L, Facts), Error> {
-        self.ask(op::SAVE, [0; 3])?;
-        Ok((self.link, self.facts))
+    /// what tells the volume from others, for [`crate::save::Saving::begin`].
+    /// After `Ok` the session is over, and is to be dropped: the file goes to
+    /// `usbput` over a link, and in a buffer, that `usbread` never had.
+    /// With [`Status::TooOften`] comes in how many minutes to try again, else 0;
+    /// the session goes on.
+    pub fn save(&mut self) -> Result<Facts, (Error, u64)> {
+        self.going().map_err(|error| (error, 0))?;
+        let (label, words) = self.link.call(op::SAVE, [self.number, 0, 0, 0], false).map_err(|failed| (Error::Call(failed), 0))?;
+        match Status::of(label) {
+            Some(Status::Ok) => {
+                self.finished = Some(Failed::Gone);
+                Ok(self.facts.clone())
+            }
+            Some(Status::TooOften) => Err((Error::Status(Status::TooOften), words[0].clamp(1, LATER_MAX))),
+            Some(status) => Err((Error::Status(status), 0)),
+            None => Err((Error::Answer, 0)),
+        }
     }
 
     /// Before the buffer is touched or anything asked.
