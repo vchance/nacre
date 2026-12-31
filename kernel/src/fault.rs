@@ -46,6 +46,7 @@ pub enum Action {
 pub fn handle(fault: Fault, registers: &dyn fmt::Display) -> Action {
     if !matches!(fault, Fault::Breakpoint) {
         arch::crash();
+        crate::kmain::crash_output();
         // As in the panic handler.
         arch::serial_break(b"\x18\x1b[0m\r\n");
     }

@@ -70,6 +70,12 @@ impl Context {
         self.frame.x[1] = cause;
     }
 
+    /// The system call is made again: `svc` is four bytes, and the frame
+    /// still holds the number and the arguments.
+    pub fn restart_call(&mut self) {
+        self.frame.elr -= 4;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.frame.elr
     }

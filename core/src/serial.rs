@@ -8,6 +8,7 @@ use abi::serial::Within;
 
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use crate::sync::atomic::{AtomicBool, fence};
+use crate::outbox::Outbox;
 use crate::sync::{Guard, SpinLock, rank};
 
 /// The console lock, and what is owed to the console program: a signal on its
@@ -51,6 +52,12 @@ impl Console {
     /// Waits for the lock: the kernel's own lines.
     pub fn lock(&self) -> Held<'_> {
         self.held(self.line.lock_rank(rank::CONSOLE))
+    }
+
+    /// The lock for a core that is stopping, if it is free: unranked, since it
+    /// may hold any other.
+    pub fn seize(&self) -> Option<Held<'_>> {
+        self.line.try_lock_rank(0).map(|line| self.held(line))
     }
 
     /// The lock if it is free, never waiting. If not, a signal is owed once
@@ -108,6 +115,14 @@ pub struct Held<'a> {
     cut: bool,
 }
 
+impl Held<'_> {
+    /// Takes nothing from the caller now: it is signalled once the line that
+    /// is part way out has ended.
+    pub fn refuse(&self) {
+        self.console.wanted.store(true, SeqCst);
+    }
+}
+
 impl Deref for Held<'_> {
     type Target = SerialLine;
 
@@ -126,10 +141,11 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         // One signal for the first line that cuts, not one for each after it.
         let newly_cut = !self.cut && self.line.as_ref().is_some_and(|line| line.cut);
+        let busy = self.line.as_ref().is_some_and(|line| line.busy());
         self.line = None;
         fence(SeqCst);
         let console = self.console;
-        let refused = console.wanted.load(Relaxed) && console.wanted.swap(false, SeqCst);
+        let refused = !busy && console.wanted.load(Relaxed) && console.wanted.swap(false, SeqCst);
         if newly_cut || refused {
             console.owed.0.store(true, Release);
         }
@@ -153,6 +169,8 @@ pub struct SerialLine {
     /// The badge of the print capability whose line is open: its piece did not
     /// end in a newline, and the next from the same badge goes on from there.
     program: Option<u64>,
+    /// What waits to be written (`docs/design-log-ring.md`).
+    pub(crate) out: Outbox,
 }
 
 /// What goes before the kernel's own line.
@@ -169,7 +187,7 @@ impl Break {
 
 impl SerialLine {
     pub const fn new() -> Self {
-        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None }
+        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None, out: Outbox::new() }
     }
 
     /// The program's `bytes`, given to `write`, which takes what the port does

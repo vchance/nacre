@@ -17,6 +17,7 @@ pub mod memory;
 pub mod metrics;
 pub mod mm;
 pub mod name;
+pub mod outbox;
 pub mod object;
 pub mod pager;
 pub mod queue;

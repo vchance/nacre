@@ -98,8 +98,25 @@ pub struct Console;
 
 /// One line of the kernel's log. The caller holds the console lock.
 pub fn log(message: fmt::Arguments) {
+    struct Pieces;
+    impl fmt::Write for Pieces {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            crate::klog::keep(s);
+            if !crate::klog::deferred() {
+                put_out(s);
+            }
+            Ok(())
+        }
+    }
     // A failed console write has nowhere to be reported.
-    let _ = fmt::Write::write_fmt(&mut Console, format_args!("[kernel] {message}\n"));
+    let _ = fmt::Write::write_fmt(&mut Pieces, format_args!("[kernel] {message}\n"));
+}
+
+/// The port took `bytes` of what was kept: there is no screen.
+pub fn port_wrote(_bytes: &[u8]) {}
+
+pub fn screen_piece() -> bool {
+    false
 }
 
 impl fmt::Write for Console {

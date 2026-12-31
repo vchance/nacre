@@ -317,11 +317,20 @@ pub fn kmain() -> ! {
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();
     start_root(&SCHEDULER);
+    // From here the cores are in their run loops, and lines are written
+    // later (docs/design-log-ring.md).
+    if crate::klog::DEFERRABLE {
+        SCHEDULER.defer_output();
+        crate::klog::set_deferred(true);
+    }
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
     }
+    // The run is over: what waits goes out, and lines go out at once again.
+    SCHEDULER.end_deferred();
+    crate::klog::set_deferred(false);
     // Saves the report and shows it, and restarts when asked to.
     #[cfg(all(feature = "bench", target_arch = "x86_64"))]
     arch::laptop::finish();
@@ -454,6 +463,27 @@ fn report_lock(metrics: &Metrics) {
                 arch::Console,
                 "region faults sent the exclusive way, {why:?}: {faults}"
             );
+        }
+    }
+}
+
+/// For a panic or a fatal fault: what waits is written now, and what follows
+/// goes out at once.
+pub fn crash_output() {
+    if !crate::klog::deferred() {
+        return;
+    }
+    crate::klog::set_deferred(false);
+    if !SCHEDULER.flush_blind() {
+        // A core holds the console's lock: the end of the log, some of which
+        // may be out already.
+        let head = crate::klog::head();
+        for place in head.saturating_sub(2048).max(crate::klog::oldest())..head {
+            let byte = crate::klog::byte(place).unwrap_or(b'?');
+            if byte == b'\n' {
+                arch::serial_break(b"\r");
+            }
+            arch::serial_break(&[byte]);
         }
     }
 }

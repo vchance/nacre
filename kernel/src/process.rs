@@ -300,6 +300,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         // holds nothing.
         #[cfg(feature = "rt-report")]
         crate::rtholds::print_if_asked();
+        // A core that does not go idle writes a piece of what waits now and
+        // then, in no thread's context.
+        scheduler.write_if_due(arch::now_ns());
         // The console program's signal, owed by whoever let the console's lock
         // go: here nothing is held, and whatever this core logged since it
         // was last here comes before it runs a program or sleeps.
@@ -441,6 +444,15 @@ impl Cpu {
             // in ending a stuck program: what it woke may be run here.
             per_core().queues.idle_leave(core);
             Idle::Slept
+        } else if scheduler.write_piece() {
+            // More waits. The timer, due at once, lets what interrupts are
+            // pending be taken before the next piece.
+            arch::arm_timer(arch::now_ns());
+            self.armed = None;
+            arch::idle();
+            arch::paging::forget_kernel_unmaps(&mut self.unmaps);
+            per_core().queues.idle_leave(core);
+            Idle::Slept
         } else {
             // Nothing runs, so no slice; but wake for a deadline, or for a
             // thread set aside whose next period begins.
@@ -558,7 +570,7 @@ impl Cpu {
             self.slice_end = None;
             NEVER
         };
-        let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core)];
+        let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core), scheduler.write_due()];
         let target = due.into_iter().flatten().fold(slice.min(self.budget), u64::min);
         if self.armed != Some(target) {
             if target == NEVER {
@@ -909,6 +921,37 @@ impl Host for Hw {
 
     fn log(message: fmt::Arguments) {
         arch::log(message);
+    }
+
+    const PORT_CRLF: bool = cfg!(target_arch = "x86_64");
+
+    fn log_head() -> u64 {
+        crate::klog::head()
+    }
+
+    fn log_oldest() -> u64 {
+        crate::klog::oldest()
+    }
+
+    fn log_byte(place: u64) -> Option<u8> {
+        crate::klog::byte(place)
+    }
+
+    fn port_wrote(bytes: &[u8]) {
+        arch::port_wrote(bytes);
+    }
+
+    fn screen_piece() -> bool {
+        arch::screen_piece()
+    }
+
+    // With none idle, this core's timer is armed (`run`).
+    fn wake_writer() {
+        per_core().queues.wake_one(arch::core_id());
+    }
+
+    fn restart_call(context: &mut Context) {
+        context.restart_call();
     }
 
     fn deactivate_paging() {

@@ -14,6 +14,7 @@
 use super::*;
 use crate::entropy::Entropy;
 use crate::object::Service;
+use crate::outbox::Pushed;
 use crate::wallclock::WallClock;
 
 impl<H: Host> Scheduler<H> {
@@ -77,6 +78,11 @@ impl<H: Host> Scheduler<H> {
         // Nothing is waited for with the table held: a busy console takes
         // nothing now and signals its interrupt once it is free.
         let (taken, cut) = match self.console.try_lock() {
+            // A line of the kernel's or of a printer's is part way out.
+            Some(console) if console.busy() => {
+                console.refuse();
+                (0, false)
+            }
             Some(mut console) => {
                 let done = console.program(bytes, H::serial_try_write);
                 // Counted for admission only now that it has written, and
@@ -97,7 +103,16 @@ impl<H: Host> Scheduler<H> {
     /// a line of its own: the tag the badge makes before it, anything but
     /// printable ASCII as `?` (so that it cannot clear the screen, overwrite
     /// the tag or pass for the kernel's), and a line's end if it lacks one.
-    pub(super) fn print(&self, i: usize, slot: u64, address: u64, length: u64) -> Reply {
+    pub(super) fn print(&self, i: usize, slot: u64, address: u64, length: u64) -> Option<Reply> {
+        match self.print_text(i, slot, address, length) {
+            Ok(true) => Some(DONE),
+            Ok(false) => None,
+            Err(status) => Some(Err(status)),
+        }
+    }
+
+    /// `false` if there is no room for it and none of it may be lost.
+    fn print_text(&self, i: usize, slot: u64, address: u64, length: u64) -> Result<bool, u64> {
         let capability = self.service(i, slot, rights::WRITE, Service::Print)?;
         let badge = capability.badge;
         let most = if badge == 0 { abi::print::MAX_UNBADGED } else { abi::print::MAX };
@@ -122,14 +137,19 @@ impl<H: Host> Scheduler<H> {
             }
         }
         if badge != 0 && text.is_empty() {
-            return DONE;
+            return Ok(true);
         }
         self.console_write();
+        if self.deferred.load(Acquire) {
+            let pushed = self.console.lock().out.push(badge, H::log_head(), text);
+            self.output_queued();
+            return Ok(pushed != Pushed::Full);
+        }
         let mut console = self.console.lock();
         if badge == 0 {
             H::serial_break(console.kernel().bytes());
             H::output(text);
-            return DONE;
+            return Ok(true);
         }
         // A line is tagged where it starts, whatever the pieces it comes in:
         // a line that goes on in the next call is not tagged again, and one
@@ -154,7 +174,7 @@ impl<H: Host> Scheduler<H> {
         }
         H::output(&line[..n]);
         console.tagged_wrote(badge, line[n - 1] != b'\n');
-        DONE
+        Ok(true)
     }
 
     /// `ENTROPY_READ`.

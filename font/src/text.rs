@@ -130,6 +130,33 @@ impl<const R: usize, const C: usize> Strip<R, C> {
         }
     }
 
+    /// As [`Strip::changes`], for at most `most` cells; whether more may
+    /// differ.
+    pub fn some_changes(&self, columns: usize, most: usize, draw: &mut dyn FnMut(usize, usize, &[u8])) -> bool {
+        let columns = columns.min(C);
+        let mut left = most;
+        for (row, (line, shown)) in self.lines.iter().zip(&self.shown).enumerate() {
+            let mut run = [b' '; C];
+            let mut long = 0;
+            for column in 0..=columns {
+                let new = (column < columns && left > 0).then(|| line[column].load(Relaxed).max(b' '));
+                let differs = new.filter(|&new| shown[column].swap(new, Relaxed).max(b' ') != new);
+                if let Some(byte) = differs {
+                    run[long] = byte;
+                    long += 1;
+                    left -= 1;
+                } else if long != 0 {
+                    draw(row, column - long, &run[..long]);
+                    long = 0;
+                }
+            }
+            if left == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Gives `draw` every line's first `columns` cells, whatever is shown.
     pub fn all(&self, columns: usize, draw: &mut dyn FnMut(usize, usize, &[u8])) {
         self.blank();

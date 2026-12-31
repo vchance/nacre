@@ -21,6 +21,10 @@ shell = []
 # only. Not combined with `shell`, `scale`, `block`, `net`, `net-service`,
 # `nvme-report` or `nvme-zero`.
 usb = []
+# Every line of the kernel's and of a program's is out before the kernel goes
+# on, as it was before docs/design-log-ring.md: for finding hangs, and never in
+# a kernel that is used.
+log-sync = []
 # Test only: a log ring of 512 bytes, so that boot alone writes over it
 # (`x86-full-log-lost`, `arm-shell-log-lost`).
 log-wrap-test = ["shell"]

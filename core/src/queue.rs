@@ -439,6 +439,13 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         self.idle.contains(core)
     }
 
+    /// Wakes one idle core other than `but`, if there is one.
+    pub fn wake_one(&self, but: usize) {
+        if let Some(core) = (0..self.cores.len()).find(|&core| core != but && self.is_idle(core)) {
+            (self.kick)(core);
+        }
+    }
+
     /// Wakes every idle core, as when the last work is gone and they must see it.
     pub fn wake_all(&self) {
         for core in self.idle.drain() {

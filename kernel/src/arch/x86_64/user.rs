@@ -90,6 +90,12 @@ impl Context {
         self.frame.registers[Frame::RSI] = cause;
     }
 
+    /// The system call is made again: `syscall` is two bytes, and the frame
+    /// still holds the number and the arguments.
+    pub fn restart_call(&mut self) {
+        self.frame.rip -= 2;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.frame.rip
     }

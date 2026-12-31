@@ -302,6 +302,25 @@ fn timestamp() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+/// Cells drawn in one piece (`docs/design-log-ring.md`).
+const PIECE_CELLS: usize = 16;
+
+/// As `flush`, for at most `PIECE_CELLS` cells; whether more is to draw.
+pub fn flush_some() -> bool {
+    if BASE.load(Relaxed).is_null() {
+        return false;
+    }
+    let mut more = false;
+    if CONFINED.load(Relaxed) {
+        let top = strip_top() + RULE;
+        more = LINES.some_changes(columns(), PIECE_CELLS, &mut |row, column, text| {
+            draw(column * cell_width(), top + row * cell_height(), text);
+        });
+    }
+    fence();
+    more
+}
+
 /// Keeps in the log how long a picture of the strip took: each new longest, by
 /// a quarter or more, and the last at every power of two of them. In the log
 /// alone, which `log` shows: written to the screen, it would be a picture.

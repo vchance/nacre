@@ -153,13 +153,27 @@ pub fn log(message: fmt::Arguments) {
     impl fmt::Write for Pieces {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             crate::klog::keep(s);
-            put_out(s);
+            if !crate::klog::deferred() {
+                put_out(s);
+            }
             Ok(())
         }
     }
     // A failed console write has nowhere to be reported.
     let _ = fmt::Write::write_fmt(&mut Pieces, format_args!("[kernel] {message}\n"));
-    screen::flush();
+    if !crate::klog::deferred() {
+        screen::flush();
+    }
+}
+
+/// The port took `bytes` of what was kept: the screen's lines follow.
+pub fn port_wrote(bytes: &[u8]) {
+    bytes.iter().for_each(|&byte| screen::feed(byte));
+}
+
+/// Draws a piece of what changed on the screen; whether more is to draw.
+pub fn screen_piece() -> bool {
+    screen::flush_some()
 }
 
 impl fmt::Write for Console {

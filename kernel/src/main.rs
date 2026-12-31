@@ -28,6 +28,7 @@ mod window;
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
     arch::crash();
+    kmain::crash_output();
     // No lock is waited for, whoever holds the console's: what a program left
     // open on the serial port is ended blind.
     arch::serial_break(b"\x18\x1b[0m\r\n");

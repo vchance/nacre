@@ -66,6 +66,8 @@ pub const DEFAULT_HOLD_NS: u64 = 100_000;
 mod budget;
 pub use budget::{CoreTime, Yielded};
 
+mod output;
+pub use output::BUSY_NS;
 mod services;
 pub use priority::Placement;
 
@@ -252,6 +254,33 @@ pub trait Host: Arch + crate::dma::DmaHost {
     }
     /// Writes `bytes` to it, and nowhere else, before a line of the log.
     fn serial_break(_bytes: &[u8]) {}
+
+    // The log and the screen, as the writer of `scheduler::output` uses them.
+
+    /// Whether the port wants a CR before each LF.
+    const PORT_CRLF: bool = false;
+    /// Bytes ever logged.
+    fn log_head() -> u64 {
+        0
+    }
+    /// The place of the oldest byte of the log still kept.
+    fn log_oldest() -> u64 {
+        0
+    }
+    /// The byte of the log at `_place`, if it is kept.
+    fn log_byte(_place: u64) -> Option<u8> {
+        None
+    }
+    /// The port took `_bytes`: what follows the port follows them.
+    fn port_wrote(_bytes: &[u8]) {}
+    /// Draws a piece of what changed on the screen; whether more is to draw.
+    fn screen_piece() -> bool {
+        false
+    }
+    /// Wakes an idle core to write, or sees that this one looks in time.
+    fn wake_writer() {}
+    /// Makes a thread that is in a system call make it again when it runs on.
+    fn restart_call(_context: &mut Self::Context) {}
 
     /// Mixes into `entropy` what the machine can give at this moment, with
     /// the credit it deserves: called by the core that does a reseed, with no
@@ -1124,6 +1153,16 @@ pub struct Scheduler<H: Host> {
     /// Whether the same-core fast path is used at all: tests turn it off to
     /// compare it with the general path.
     fast_enabled: AtomicBool,
+    /// Lines are written later (`scheduler::output`).
+    deferred: AtomicBool,
+    /// Something may wait to be written.
+    unwritten: AtomicBool,
+    /// A core was woken to write and has not looked yet.
+    woken: AtomicBool,
+    /// A core is writing.
+    writing: AtomicBool,
+    /// When a piece was last written.
+    written_at: AtomicU64,
 }
 
 impl<H: Host> Default for Scheduler<H> {
@@ -1202,6 +1241,11 @@ macro_rules! scheduler_body {
             entropy: crate::entropy::Entropy::new(),
             wall_clock: crate::wallclock::WallClock::new(),
             fast_enabled: AtomicBool::new(true),
+            deferred: AtomicBool::new(false),
+            unwritten: AtomicBool::new(false),
+            woken: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            written_at: AtomicU64::new(0),
         }
     }};
 }
@@ -2296,10 +2340,15 @@ impl<H: Host> Scheduler<H> {
             call::RANGE_INFO => self.range_info_call(i, args),
             call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
             call::REGION_MAP | call::REGION_UNMAP => self.region_change_call(i, number, args),
-            call::PRINT => {
-                let reply = self.print(i, args[0], args[1], args[2]);
-                self.complete(i, reply)
-            }
+            call::PRINT => match self.print(i, args[0], args[1], args[2]) {
+                Some(reply) => self.complete(i, reply),
+                // No room to lose nothing in: the program makes the call again.
+                None => {
+                    let mut thread = self.thread(i);
+                    H::restart_call(thread.context.as_mut().expect("thread is running"));
+                    Flow::Ran
+                }
+            },
             _ => {
                 let mut slow = self.lock_slow_for(Some(i), metrics::bucket(number));
                 slow.view().syscall(i, number, args)
@@ -2311,8 +2360,16 @@ impl<H: Host> Scheduler<H> {
     fn log(&self, message: fmt::Arguments) {
         self.console_write();
         let mut console = self.console.lock();
-        H::serial_break(console.kernel().bytes());
+        let deferred = self.deferred.load(Acquire);
+        // Deferred, the break is decided by the writer, in the order of the port.
+        if !deferred {
+            H::serial_break(console.kernel().bytes());
+        }
         H::log(message);
+        drop(console);
+        if deferred {
+            self.output_queued();
+        }
     }
 
     /// Gives thread `i` the results of a call that has them, or notes that it
