@@ -8,6 +8,12 @@ use nacre_fs::*;
 
 type Pool = Fs<MemDevice>;
 
+/// The checker takes a pool with nothing unsaved.
+fn saved_and_sound(fs: &mut Pool) {
+    fs.checkpoint().unwrap();
+    sound(fs).unwrap();
+}
+
 fn put(fs: &mut Pool, name: &str, byte: u8, len: usize) -> Result<Handle, Error> {
     let root = fs.root();
     with(fs, Durability::Durable, |fs, t| {
@@ -55,7 +61,7 @@ fn versions_from_before_the_mark_are_held_until_it_is_taken_away() {
     mark(&mut fs, &file.derive(Rights::WRITE.with(Rights::HISTORY)), false).unwrap();
     fs.drop_commit(first).unwrap();
     fs.drop_commit(second).unwrap();
-    sound(&mut fs).unwrap();
+    saved_and_sound(&mut fs);
 }
 
 #[test]
@@ -85,7 +91,7 @@ fn a_kept_file_is_not_removed_and_not_shortened_for_it() {
     with(&mut fs, Durability::Durable, |fs, t| fs.rename(t, &root, "again", &root, "moved")).unwrap();
     mark(&mut fs, &file, false).unwrap();
     remove(&mut fs, "moved").unwrap();
-    sound(&mut fs).unwrap();
+    saved_and_sound(&mut fs);
 }
 
 #[test]
@@ -99,7 +105,7 @@ fn what_was_kept_is_given_up_after_the_mark_goes_and_then_the_file() {
     mark(&mut fs, &file, false).unwrap();
     remove(&mut fs, "deed").unwrap();
     fs.drop_commit(marked).unwrap();
-    sound(&mut fs).unwrap();
+    saved_and_sound(&mut fs);
 }
 
 /// A kept file rewritten until the drive is full: every write says so, the
@@ -136,7 +142,7 @@ fn a_drive_full_of_kept_history_can_be_undone() {
         remove(&mut fs, "deed").unwrap_or_else(|e| panic!("{blocks}: remove the kept: {e:?}"));
         put(&mut fs, "big", 1, len).unwrap_or_else(|e| panic!("{blocks}: after: {e:?}"));
         assert!(!fs.info().failed);
-        sound(&mut fs).unwrap();
+        saved_and_sound(&mut fs);
     }
 }
 

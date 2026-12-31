@@ -336,10 +336,11 @@ fn marked_files() {
     let (words, _) = rig.ok(s, op::RETAIN, [ROOT_HANDLE, 100, 0, 0], &[]);
     assert_eq!((words[0], words[2]), (0, 1));
     assert!(rig.service.fs().unwrap().commit_info(more).is_ok());
-    // The mark is set with WRITE and cleared with ADMIN only.
+    // The mark is set with WRITE and cleared with WRITE and HISTORY.
+    let plain = rig.open(Rights::ALL.without(Rights::HISTORY)).unwrap();
+    let theirs = rig.lookup(plain, ROOT_HANDLE, "deed").unwrap();
+    assert_eq!(rig.call(plain, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
     let writer = rig.open(Rights::ALL.without(Rights::ADMIN)).unwrap();
-    let theirs = rig.lookup(writer, ROOT_HANDLE, "deed").unwrap();
-    assert_eq!(rig.call(writer, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
     rig.ok(s, op::SET_NEVER_PURGE, [deed, 0, 0, 0], &[]);
     // Volume-wide requests need the root folder with ADMIN (F-12).
     assert_eq!(rig.call(writer, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::DENIED);
@@ -1520,7 +1521,7 @@ fn a_list_with_what_stat_says() {
     rig.write(s, note, 0, b"hello");
     let large = rig.create(s, docs, "large", kind::FILE);
     rig.write(s, large, 0, &vec![7; BUFFER]);
-    rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
+    let kept = rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
     rig.create(s, docs, "inner", kind::DIR);
     assert_eq!(as_one_by_one(&mut rig, s, docs, 0), 4);
     let names: Vec<String> = all(&mut rig, s, docs, 0).into_iter().map(|(name, _)| name).collect();
@@ -1530,6 +1531,9 @@ fn a_list_with_what_stat_says() {
     let txn = rig.ok(s, op::BEGIN, [0; 4], &[]).0[0];
     rig.ok(s, op::WRITE, [note, txn, 0, 9], b"rewritten");
     rig.ok(s, op::CREATE, [docs, txn, 3, kind::FILE], b"new");
+    // A kept file is not removed, and the transaction goes on.
+    assert_eq!(rig.call(s, op::REMOVE, [docs, txn, 4, 0], b"kept").0, status::NEVER_PURGE);
+    rig.ok(s, op::SET_NEVER_PURGE, [kept, txn, 0, 0], &[]);
     rig.ok(s, op::REMOVE, [docs, txn, 4, 0], b"kept");
     assert_eq!(as_one_by_one(&mut rig, s, docs, txn), 4);
     let inside: Vec<(String, u64)> = all(&mut rig, s, docs, txn).into_iter().map(|(name, e)| (name, e.size)).collect();
