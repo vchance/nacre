@@ -4544,7 +4544,9 @@ def run_usb_save(machine, name, log, timeout):
             stick.check_nvme_save(built, sys.modules[__name__], kernel)
         except SystemExit as why:
             problems.append(f"the image check refuses the kernel: {why}")
-        laptop_disk(drive)
+        # The report hashes the recovery partition whole: 128 MiB of it, not the
+        # laptop's 1.3 GiB, which brought a slow runner to the driver's limit.
+        laptop_disk(drive, recovery=128 * 2048)
         make_old_pool(drive, {"old.txt": b"written before\n"})
         drive_was = sparse_digest(drive)
 
@@ -4675,7 +4677,10 @@ def run_usb_save(machine, name, log, timeout):
         if sparse_digest(drive) != drive_was:
             problems.append("THE NVMe DRIVE CHANGED")
         started, claimed = text.find("nvr: end"), text.find("usbr: controller ")
-        if what != "no-iommu" and not 0 <= started < text.find(": claimed, its registers"):
+        if what != "no-iommu" and started < 0:
+            problems.append("the drive's part has no 'nvr: end': its driver did not get to its last line "
+                            "(ended at its time limit, or it failed)")
+        elif what != "no-iommu" and not started < text.find(": claimed, its registers"):
             problems.append("a USB controller was claimed before the drive's driver had ended")
     after = disks()
     if after["vars"] != before["vars"]:
@@ -12186,15 +12191,16 @@ def pattern_blocks(first, count):
     return b"".join((b"outside Nacre %012x\n" % lba * 19)[:512] for lba in range(first, first + count))
 
 
-def laptop_disk(path):
-    """The drive, with no pool yet."""
+def laptop_disk(path, recovery=2000408576 - 1997682688):
+    """The drive, with no pool yet. `recovery`: the blocks of its recovery partition."""
     nacre = LAPTOP_WRITE_WINDOW[0]
     parts = (
         (ESP_TYPE, 2048, 534527, "EFI system partition", 1 << 63),
         (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 534528, 567295, "Microsoft reserved", 1 << 63),
         (BASIC_DATA_TYPE, 567296, nacre - 1, "Basic data", 0),
         (NACRE_TYPE, nacre, nacre + LAPTOP_WRITE_WINDOW[1] - 1, "nacre", 0),
-        (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 1997682688, 2000408575, "Windows RE", 1 << 63 | 1),
+        (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 1997682688, 1997682688 + recovery - 1, "Windows RE",
+         1 << 63 | 1),
     )
     with open(path, "wb") as f:
         f.truncate(LAPTOP_SECTORS * 512)
