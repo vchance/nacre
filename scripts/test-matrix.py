@@ -8219,9 +8219,10 @@ def run_wasm4(machine, name, log, timeout):
             other = f.read()
     except OSError as why:
         return "", [f"the test programs are not there: {why}"]
-    # A component made by another Wasmtime: the version string of the engine section, the same length, with another number.
-    assert component.count(b"48.0.12") >= 1
-    old = component.replace(b"48.0.12", b"47.0.12", 1)
+    # A component made by another Wasmtime: the engine section holds a zero, the length of the version (2) and the version, `48` (the major
+    # version only), and then the engine's flags; the same length, with another number.
+    assert component.count(b"\x00\x0248") >= 1, "the engine section is not where it was"
+    old = component.replace(b"\x00\x0248", b"\x00\x0247", 1)
     files = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "bin/tool": component, "bin/old.cwasm": old, "bin/other": other,
              "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
              "bin/fake.cwasm": b"this is text, whatever its name says\n"}
@@ -8243,7 +8244,7 @@ def run_wasm4(machine, name, log, timeout):
         (["cli.cwasm: refused: the component asked for `", "cli.cwasm was refused by the WebAssembly runner", "> "], f"{run} /bin/plain.wasm\r"),
         (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
         (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
-        (["compiled by Wasmtime 47.0.12", "this machine runs Wasmtime 48.0.12", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
+        (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
         (["not a program", "> "], f"{run} --read /in --write /out /bin/cli.cwasm fs\r"),
         (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.

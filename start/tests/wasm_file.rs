@@ -59,9 +59,9 @@ fn a_component_for_this_runner_fits() {
 
 #[test]
 fn another_version_processor_or_kind_is_said() {
-    let other = elf(200, COMPONENT | PULLEY64, RISCV, "47.0.1");
-    assert_eq!(compiled(&other).fits(), Err(Misfit::Version("47.0.1")));
-    assert!(compiled(&other).fits().unwrap_err().to_string().contains("Wasmtime 47.0.1"));
+    let other = elf(200, COMPONENT | PULLEY64, RISCV, "47");
+    assert_eq!(compiled(&other).fits(), Err(Misfit::Version("47")));
+    assert!(compiled(&other).fits().unwrap_err().to_string().contains("Wasmtime 47"));
     let small = elf(200, COMPONENT | PULLEY32, RISCV, WASMTIME);
     assert!(matches!(compiled(&small).fits(), Err(Misfit::Processor(_))));
     assert!(compiled(&small).fits().unwrap_err().to_string().contains("32-bit Pulley"));
@@ -149,5 +149,5 @@ fn a_version_longer_than_its_section_is_damage() {
 #[test]
 fn the_runner_is_pinned_to_the_version_this_file_names() {
     let manifest = include_str!("../../wasm/Cargo.toml");
-    assert!(manifest.contains(&format!("version = \"={WASMTIME}\"")), "wasm/Cargo.toml pins another Wasmtime");
+    assert!(manifest.contains(&format!("version = \"={WASMTIME}.")), "wasm/Cargo.toml pins another Wasmtime");
 }

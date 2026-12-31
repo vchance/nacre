@@ -9,9 +9,10 @@
 
 use core::fmt;
 
-/// The Wasmtime of the runner (`wasm/Cargo.toml`, pinned with `=`; `tests/wasm_file.rs` checks they agree). A compiled file
-/// carries the version it was made by and is refused by any other.
-pub const WASMTIME: &str = "48.0.12";
+/// The Wasmtime of the runner as a compiled file says it: **the major version only** (`ModuleVersionStrategy::WasmtimeVersion` is
+/// `CARGO_PKG_VERSION_MAJOR`), so `48` for 48.0.12. The runner's Wasmtime is pinned in `wasm/Cargo.toml` with `=`, and
+/// `tests/wasm_file.rs` checks that they agree. A compiled file carries the version it was made by and is refused by any other.
+pub const WASMTIME: &str = "48";
 
 /// What the runner runs: Pulley, the interpreter, for a 64-bit machine.
 pub const PROCESSOR: &str = "pulley64";
