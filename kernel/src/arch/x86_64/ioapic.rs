@@ -13,7 +13,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 use nacre_core::sync::SpinLock;
 
-use super::{DIRECT, acpi, timer};
+use core::fmt::Write;
+
+use super::{Console, DIRECT, acpi, timer};
 
 pub const VECTOR: u64 = 0x30;
 /// Lines that have a vector.
@@ -84,6 +86,11 @@ pub fn controller(i: usize) -> Option<(u8, u32, u32)> {
     })
 }
 
+/// The physical address of I/O APIC `i`'s registers.
+pub fn registers(i: usize) -> Option<u64> {
+    (i < APICS && BASE[i].load(Relaxed) != 0).then(|| (BASE[i].load(Relaxed) - DIRECT) as u64)
+}
+
 /// Core 0, once, with interrupts off and every line masked (`init`): puts
 /// the entries of I/O APIC `i` in the remappable format (the VT-d
 /// specification, 5.1.5.1), each pointing at the interrupt table entry whose
@@ -134,6 +141,11 @@ pub fn init() {
     acpi::interrupt_controllers(
         |apic| {
             if found < APICS && apic.address != 0 && apic.address < 1 << 32 {
+                if let Err(why) = super::efi::firmware_window(apic.address as u64, 4096) {
+                    // Its lines are not there: nothing is routed to it.
+                    let _ = writeln!(Console, "ioapic: at {:#x} left alone: {}", apic.address, why.why());
+                    return;
+                }
                 BASE[found].store(DIRECT + apic.address, Relaxed);
                 ID[found].store(u32::from(apic.id), Relaxed);
                 FIRST[found].store(apic.base, Relaxed);

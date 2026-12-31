@@ -1383,6 +1383,7 @@ fn a_controllers_lines_say_what_is_set_or_why_nothing_was_read() {
         (share::Unread::NotDecoding, "not decoding memory"),
         (share::Unread::NoBar, "no usable BAR"),
         (share::Unread::TooHigh, "its BAR is past the processor's addresses"),
+        (share::Unread::OnMemory, "its BAR lies on memory or on another's registers"),
     ] {
         let read = share::Usb::unread(why);
         assert!(!read.let_go);

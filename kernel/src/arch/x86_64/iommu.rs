@@ -204,6 +204,9 @@ struct Found {
     /// bytes of each of its memory BARs, on which no window may lie.
     shared: bool,
     shadow: [(u64, u64); 6],
+    /// A BAR of it was refused (`State::vet_bars`): it keeps no BAR, does not
+    /// decode, and is not attached, for the boot.
+    barred: bool,
     /// Claimed behind a root port that shares its device (`iommu::ports`).
     ported: bool,
     /// Said to be cut off, its port device having changed (`pci_cut`).
@@ -565,6 +568,9 @@ impl State {
             Some(Unread::NoBar)
         } else if past {
             Some(Unread::TooHigh)
+        } else if self.judge_span(at, (base, share::USB_REGISTERS as u64), &[]).is_err() {
+            // The value just read is the one judged and the one used.
+            Some(Unread::OnMemory)
         } else {
             None
         };
@@ -704,6 +710,8 @@ fn frame() -> Option<u64> {
 /// Why a unit is not driven.
 enum Left {
     Address,
+    /// Its registers lie on RAM or on the interrupt window.
+    Window(&'static str),
     Refused(vtd::Refusal),
     Levels,
     Reserved,
@@ -718,6 +726,8 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
     if described.base.checked_add(4096).is_none_or(|end| end > FOUR_GIB) {
         return Err(Left::Address);
     }
+    // Registers the firmware's table names must not be memory.
+    super::efi::firmware_window(described.base, described.size.max(4096)).map_err(|why| Left::Window(why.why()))?;
     if reserved {
         return Err(Left::Reserved);
     }
@@ -812,7 +822,35 @@ pub fn init() {
             pci::mcfg(&table[..length])?
                 .find(|ecam| ecam.segment() == 0 && ecam.base() + ecam.size() <= FOUR_GIB)
         })
+        .filter(|ecam| match super::efi::firmware_window(ecam.base(), ecam.size()) {
+            Ok(()) => true,
+            Err(why) => {
+                // No configuration space, no functions: nothing is handed out.
+                let _ = writeln!(Console, "pci: configuration window at {:#x} left alone: {}", ecam.base(), why.why());
+                false
+            }
+        })
         .map(Space);
+    if ecam.is_some() {
+        // What a BAR may lie in is not told apart by kind alone: the ranges
+        // firmware lists as reserved or as I/O are in the log, so that a
+        // refusal that was wrong is plain to read beside them.
+        let mut said = 0;
+        super::efi::windows(|kind, base, bytes, attributes| {
+            said += 1;
+            if said <= 24 {
+                let name = match kind {
+                    0 => "reserved",
+                    11 => "memory-mapped I/O",
+                    _ => "I/O port space",
+                };
+                let _ = writeln!(Console, "pci: firmware lists {name} at {base:#x} for {bytes:#x} (attributes {attributes:#x})");
+            }
+        });
+        if said > 24 {
+            let _ = writeln!(Console, "pci: ... and {} more such ranges", said - 24);
+        }
+    }
     let (mut count, mut more) = (0, 0);
     let mut bridges = [None; BRIDGES];
     {
@@ -836,6 +874,7 @@ pub fn init() {
                         group: None,
                         shared: false,
                         shadow: [(0, 0); 6],
+                        barred: false,
                         faults: 0,
                         quiet: false,
                     });
@@ -948,6 +987,7 @@ pub fn init() {
                 Err(left) => {
                     let why: &dyn core::fmt::Debug = match &left {
                         Left::Address => &"its registers are above 4 GiB",
+                        Left::Window(why) => why,
                         Left::Refused(refusal) => refusal,
                         Left::Levels => &"its tables have another depth than the first unit's",
                         Left::Reserved => &"firmware reserved memory for a device under it (RMRR)",
@@ -1595,6 +1635,7 @@ pub fn bar_allowed(base: usize, bytes: usize) -> bool {
     let state = STATE.lock();
     state.functions.iter().flatten().any(|found| {
         found.claimed
+            && !found.barred
             && found
                 .bars
                 .iter()
@@ -1660,36 +1701,188 @@ pub fn report(counts: Counts) {
 /// Memory BARs as `(base, pages)`, those that whole pages make, and as
 /// `(base, bytes)`, all of them. The screen's are left unmeasured: sizing
 /// writes the BAR registers (`pci::size_bars`).
+///
+/// The third is a bit for each memory BAR whose size is not known (the
+/// screen's): `all` has a page for it, and `State::vet_bars` refuses it.
 #[allow(clippy::type_complexity)]
-fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u64); 6]) {
+fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u64); 6], u8) {
     let mut bars = [(0, 0); 6];
     let mut all = [(0, 0); 6];
+    let mut unknown = 0u8;
     let Some(mut space) = state.ecam else {
-        return (bars, all);
+        return (bars, all, unknown);
     };
-    let shown = screen::extent().map(|(start, _)| start as u64);
     let unmeasured = pci::read_bars(&space, &found.function);
-    let screen = unmeasured.iter().flatten().any(|bar| {
-        shown.is_some_and(|shown| shown >= bar.address && shown - bar.address < 1 << 28)
-    });
+    let screen = state.screen == Some(found.function.address);
     let measured = if screen {
         unmeasured
     } else {
         pci::size_bars(&mut space, &found.function)
     };
-    for ((slot, whole), bar) in bars.iter_mut().zip(&mut all).zip(measured) {
-        let Some(bar) = bar else { continue };
+    for (n, ((slot, whole), bar)) in bars.iter_mut().zip(&mut all).zip(measured).enumerate() {
+        let Some(bar) = bar else {
+            // A memory BAR that is set and was not sized (a mask with holes,
+            // or none) is not given out: it counts as of no known size.
+            if let Some(set) = unmeasured[n]
+                .filter(|set| !matches!(set.kind, pci::BarKind::Io) && set.address != 0)
+            {
+                *whole = (set.address, pci::at_most(set.address));
+                unknown |= 1 << n;
+            }
+            continue;
+        };
         let memory = !matches!(bar.kind, pci::BarKind::Io);
         let size = bar.size.unwrap_or(0);
         if memory && bar.address != 0 {
             // A size not known is taken as a page at least.
-            *whole = (bar.address, size.max(4096));
+            // Its true size: `pci::judge` rounds to pages, and a BAR of 128
+            // bytes does not reach into the next page.
+            *whole = (bar.address, if size == 0 { pci::at_most(bar.address) } else { size });
+            if size == 0 {
+                unknown |= 1 << n;
+            }
         }
         if memory && bar.address != 0 && bar.address % 4096 == 0 && size % 4096 == 0 {
             *slot = (bar.address, size / 4096);
         }
     }
-    (bars, all)
+    (bars, all, unknown)
+}
+
+/// The memory BARs `function` has as they stand in its registers now, as base
+/// and bytes (a page at least, its size being unmeasured): what other
+/// functions' ranges are taken to be when they have not been measured.
+fn programmed(space: &Space, function: &pci::Function) -> [pci::Span; 6] {
+    let mut spans = [(0, 0); 6];
+    // A function that does not decode memory holds nothing: each is judged at
+    // its own claim.
+    if space.read(function.address, 4) & 2 == 0 {
+        return spans;
+    }
+    for (span, bar) in spans.iter_mut().zip(pci::read_bars(space, function)) {
+        if let Some(bar) = bar.filter(|bar| !matches!(bar.kind, pci::BarKind::Io) && bar.address != 0) {
+            *span = (bar.address, bar.size.unwrap_or_else(|| pci::at_most(bar.address)));
+        }
+    }
+    spans
+}
+
+impl State {
+    /// Registers the kernel itself uses, which no BAR may lie on: the interrupt
+    /// window, the I/O APICs, the remapping units, the configuration window
+    /// and the HPET. Unused places are empty.
+    fn machine_spans(&self) -> [pci::Span; 24] {
+        let mut spans = [(0, 0); 24];
+        let mut used = 0;
+        let mut add = |span: pci::Span| {
+            if let Some(slot) = spans.get_mut(used) {
+                *slot = span;
+                used += 1;
+            }
+        };
+        add((0xfee0_0000, 0x10_0000));
+        // The screen's frame buffer, whose strip the kernel draws in.
+        if let Some((base, bytes)) = screen::extent() {
+            add((base as u64, bytes as u64));
+        }
+        for i in 0..4 {
+            if let Some(base) = ioapic::registers(i) {
+                add((base, 4096));
+            }
+        }
+        for unit in self.dmar.iter().flat_map(|dmar| dmar.units()) {
+            add((unit.base, unit.size.max(4096)));
+        }
+        if let Some(space) = self.ecam {
+            add((space.0.base(), space.0.size()));
+        }
+        // The HPET's address is in its table's address structure.
+        let mut hpet = [0u8; 56];
+        if acpi::copy_table(b"HPET", &mut hpet).is_ok() && hpet[44] == 0 {
+            let base = u64::from_le_bytes(hpet[48..56].try_into().expect("eight bytes"));
+            add((base, 4096));
+        }
+        spans
+    }
+
+    /// Whether the range `span`, as the function at `at` has it, may be used:
+    /// not RAM of any kind, not the kernel's own registers, not another
+    /// function's BAR. `own` are the other BARs of the same function. The one
+    /// place that decides (`pci::judge`).
+    fn judge_span(&self, at: Address, span: pci::Span, own: &[pci::Span]) -> Result<(), pci::Refusal> {
+        let machine = self.machine_spans();
+        let others = self.functions.iter().flatten().filter(|found| found.function.address != at);
+        let others = others.flat_map(|found| {
+            if found.shadow.iter().any(|&(_, bytes)| bytes != 0) {
+                found.shadow
+            } else if let Some(space) = &self.ecam {
+                programmed(space, &found.function)
+            } else {
+                [(0, 0); 6]
+            }
+        });
+        // Nor past what the processor can address: an entry for it would set
+        // reserved bits.
+        let width = __cpuid(0x8000_0008).eax & 0xff;
+        if u128::from(span.0) + u128::from(span.1) > 1u128 << width.clamp(32, 52) {
+            return Err(pci::Refusal::Wraps);
+        }
+        pci::judge(span, super::efi::ram_spans(true), machine, others.chain(own.iter().copied()))
+    }
+
+    /// Decides, once, which of the function `index`'s measured BARs are given
+    /// out (`pci::judge`): a refused one is taken off `bars`, as if the function
+    /// had none there. The first refusal, as the BAR's number and why; the
+    /// function is then `barred`, and so is any other claimed function whose
+    /// BAR the refused one lies on, and neither is given out.
+    fn vet_bars(
+        &mut self,
+        index: usize,
+        bars: &mut [(u64, u64); 6],
+        all: &[(u64, u64); 6],
+        unknown: u8,
+    ) -> Option<(usize, pci::Refusal, pci::Span)> {
+        let at = self.functions[index]?.function.address;
+        if let Some(found) = self.functions[index].as_mut() {
+            found.barred = false;
+        }
+        let mut first = None;
+        for n in 0..6 {
+            if all[n].1 == 0 {
+                continue;
+            }
+            let own: [pci::Span; 6] = core::array::from_fn(|m| if m == n { (0, 0) } else { all[m] });
+            let span = if unknown & 1 << n != 0 { (all[n].0, 0) } else { all[n] };
+            let Err(why) = self.judge_span(at, span, &own) else {
+                continue;
+            };
+            bars[n] = (0, 0);
+            first.get_or_insert((n, why, all[n]));
+            if why == pci::Refusal::Neighbour {
+                // The other one is not given out either.
+                let clashing = |found: &Found| {
+                    let theirs = if found.shadow.iter().any(|&(_, bytes)| bytes != 0) {
+                        found.shadow
+                    } else {
+                        [(0, 0); 6]
+                    };
+                    pci::judge(all[n], [], [], theirs).is_err()
+                };
+                for found in self.functions.iter_mut().flatten() {
+                    if found.function.address != at && found.claimed && clashing(found) {
+                        found.barred = true;
+                        found.bars = [(0, 0); 6];
+                    }
+                }
+            }
+        }
+        if first.is_some() {
+            if let Some(found) = self.functions[index].as_mut() {
+                found.barred = true;
+            }
+        }
+        first
+    }
 }
 
 impl DmaHost for Hw {
@@ -1742,7 +1935,7 @@ impl DmaHost for Hw {
             if taken || found.group.is_some() && !matches!(state.answer(&found), Decision::Group(Answer::Alone(_))) {
                 return None;
             }
-            let (bars, _) = measure_bars(&mut state, &found);
+            let (bars, ..) = measure_bars(&mut state, &found);
             if let Some(slot) = state.functions[index].as_mut() {
                 slot.probed = true;
                 slot.probe = bars;
@@ -1919,6 +2112,10 @@ impl DmaHost for Hw {
         let Some(found) = state.index(address).and_then(|index| state.functions[index]) else {
             return true;
         };
+        // A BAR of it was refused at the claim: it is not attached.
+        if found.barred {
+            return false;
+        }
         // Behind a port that shares its device: every port of it.
         if found.ported {
             return state.port_attach(&found.function);
@@ -1952,16 +2149,32 @@ impl DmaHost for Hw {
         let trusted = answer == Decision::Group(Answer::Alone(Verdict::Trusted));
         // A confined function masters the bus only once it is attached.
         state.set_command(at, 0, 4);
-        let (bars, all) = measure_bars(&mut state, &found);
+        let (mut bars, all, unknown) = measure_bars(&mut state, &found);
+        // Which of them are given out is decided here, once.
+        let refused = state.vet_bars(index, &mut bars, &all, unknown);
         // Its registers answer from here on; a trusted function may master
-        // the bus at once, since nothing would stop it anyway.
-        state.set_command(at, if trusted { 2 | 4 } else { 2 }, 0);
+        // the bus at once, since nothing would stop it anyway. A function with
+        // a BAR refused decodes nothing and masters nothing.
+        // A function with a BAR refused is switched off (`pci::command_after`),
+        // whatever firmware left on, the screen's function apart.
+        let screen = state.screen == Some(at);
+        let (set, clear) = pci::command_after(refused.is_some(), screen, trusted);
+        state.set_command(at, set, clear);
         if let Some(found) = state.functions[index].as_mut() {
             found.claimed = true;
             found.bars = bars;
             found.shared = matches!(answer, Decision::Group(Answer::Shared { .. }));
             found.ported = matches!(answer, Decision::Port(_));
             found.shadow = all;
+        }
+        drop(state);
+        if let Some((n, why, (base, bytes))) = refused {
+            log(format_args!(
+                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}; the function is {} and not attached this boot",
+                Bdf(address),
+                why.why(),
+                if screen { "left decoding, as it holds the screen" } else { "switched off" }
+            ));
         }
     }
 

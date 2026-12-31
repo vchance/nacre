@@ -111,6 +111,12 @@ pub fn start() {
     X2APIC.store(apic & 1 << 10 != 0, Relaxed);
     let base = (apic & 0x000f_ffff_ffff_f000) as usize;
     assert!(X2APIC.load(Relaxed) || base < 1 << 32, "APIC above 4 GiB");
+    // The registers of a local APIC are not memory: the base is the processor's
+    // own word, and the kernel writes there (a stop, as for the address above).
+    assert!(
+        X2APIC.load(Relaxed) || super::efi::not_ram(base as u64, 4096),
+        "APIC on RAM"
+    );
     BASE.store(super::DIRECT + base, Relaxed);
     write(0x0f0, 0x100 | SPURIOUS as u32);
     calibrate();
