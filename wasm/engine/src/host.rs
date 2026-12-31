@@ -99,7 +99,7 @@ pub fn load(engine: &Engine, bytes: &[u8], extra: &dyn Fn(&mut Linker<()>) -> Re
     // SAFETY: the file is the compiler tool's own, which this runner trusts as Wasmtime asks of a compiled file: it is run with
     // exactly the rights of the run, no more (docs/design-wasm-programs.md 1; it is never called sandboxed by WebAssembly).
     let component = unsafe { Component::deserialize(engine, bytes)? };
-    let imports = component.component_type().imports(engine).map(|(name, _)| name.to_string()).collect();
+    let imports: Vec<String> = component.component_type().imports(engine).map(|(name, _)| name.to_string()).collect();
     let mut linker = Linker::<()>::new(engine);
     add_clocks_and_random(&mut linker, &imports)?;
     extra(&mut linker)?;

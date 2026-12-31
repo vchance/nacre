@@ -35,7 +35,7 @@ jobs:
         run: |
           cd wasm
           for t in x86_64-unknown-none aarch64-unknown-none; do
-            W1_PROBE=/dev/null cargo clippy --offline --target "$t" -p nacre-wasm-engine -p nacre-wasm-runner -- -D clippy::undocumented_unsafe_blocks -D warnings 2>&1 | tail -60
+            W1_PROBE=/dev/null cargo clippy --offline --message-format short --target "$t" -p nacre-wasm-engine -p nacre-wasm-runner -- -D clippy::undocumented_unsafe_blocks -D warnings 2>&1 | tail -100
             test "${PIPESTATUS[0]}" = 0
           done
       - name: The test programs (scripts/wasm-build.sh)
