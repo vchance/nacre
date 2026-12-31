@@ -13674,8 +13674,8 @@ def run_full_save(machine, name, log, timeout):
         # Room for one file of 4 MiB, not for two.
         sticks["full"] = (*save_stick("Full", 0x600D0021, leave=12000), "")
         sticks["late"] = (*save_stick("Late", 0x600D0022), 512)
-        # A minute and more for 4 MiB: three of them are over the time for the fourth.
-        sticks["slow"] = (*save_stick("Slow", 0x600D0023), 64)
+        # Some 55 s for 4 MiB: two leave time to begin a third, and three none for a fourth.
+        sticks["slow"] = (*save_stick("Slow", 0x600D0023), 80)
     elif what == "pull":
         sticks["early"] = (*save_stick("Early", 0x600D0007), "")
         sticks["late"] = (*save_stick("Late", 0x600D0008), 512)
@@ -13966,7 +13966,7 @@ def save_many(s, wanted):
         if first == "long":
             # A name that is new on the stick; the pool has no room for more files as large.
             b.answered("rename last long", "")
-        b.start(f"run --write /out /check change 40 {second[4:]}")
+        b.start(f"run --write /out /check change 30 {second[4:]}")
         b.until(rf"startcheck: changing {second[4:]} later$")
         taken = len(b.lines(r"console taken back: \d+ is still running$"))
         b.serial("\x1d")
