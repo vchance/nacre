@@ -10653,6 +10653,18 @@ def shell_said(boot, text):
     raise OSError(f"'help' did not say {text!r}: {said[-600:]!r}")
 
 
+def start_greedy(b):
+    """Starts the program that takes all it may of the machine's domains, threads
+    and DMA spaces, and takes the console back: returns its number."""
+    b.start("run --mem 8M /check greedy")
+    b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
+    taken = len(b.lines(r"console taken back: \d+ is still running$"))
+    b.serial("\x1d")
+    number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
+    time.sleep(0.5)
+    return number if isinstance(number, str) else number[0]
+
+
 def programs_from_files(b, program_bytes):
     """In the writing build (docs/design-posix.md 9.1): `startcheck` copied from
     the stick into the pool and started with arguments; one that reaches for
@@ -10667,14 +10679,7 @@ def programs_from_files(b, program_bytes):
         return text
 
     def greedy():
-        """Starts the program that takes what it can, and takes the console back."""
-        b.start("run --mem 8M /check greedy")
-        b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
-        taken = len(b.lines(r"console taken back: \d+ is still running$"))
-        b.serial("\x1d")
-        number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
-        time.sleep(0.5)
-        return number if isinstance(number, str) else number[0]
+        return start_greedy(b)
 
     b.answered("copy VOLUME-0000:STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
@@ -11005,8 +11010,19 @@ def run_full_nvme(machine, name, log, timeout):
             before = outside(disk)
             wanted = {"keep.bin": b"keep me\n"}
 
+            program = startcheck_elf()
+
             def script(b):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                # A program that takes all it may of the machine's tables, running
+                # while the driver is ended again and again: the driver must still
+                # find its domain and threads (docs/design-program-limits.md).
+                b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+                start_greedy(b)
+                for taken in (r"startcheck: took 0 domains, then OutOfMemory", r"startcheck: took 3 threads, then OutOfMemory",
+                              r"startcheck: took 0 DMA spaces, then OutOfMemory"):
+                    if not b.lines(taken):
+                        raise OSError(f"the greedy program did not say '{taken}'")
                 for instance, (file, *_) in enumerate(COPY_DISK_ENDS, 1):
                     started = b.start(f"copy VOLUME-0000:{file} keep.bin")
                     b.until(rf"root: driver restarted \(instance {instance}\)")
@@ -11018,7 +11034,7 @@ def run_full_nvme(machine, name, log, timeout):
                     wanted[f"after-{instance}"] = COPY_SMALL
                 full_nvme_works(b)
 
-            boot(case, kind, [nvme], script)
+            boot(case, kind, [nvme], script, more_files={"STARTCHK": program})
             for file, data in wanted.items():
                 problems += host_copy(disk, file, data)
             problems += host_parts(disk) + host_check(disk)
