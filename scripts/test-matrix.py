@@ -12166,15 +12166,15 @@ def run_full_versions(machine, name, log, timeout):
         # What a running program was given.
         b.answered("access", "no running program was given any file")
         mark = len(b.output())
-        b.serial("run --read docs --read note demo\r")
-        # Its prompt ends no line.
-        b.until(r"demo: at code .*$")
+        # One that stays when the console is taken from it.
+        b.serial("run --read docs --read note hog\r")
+        b.until(r"hog: I will not let go.*$")
         time.sleep(1)
         b.serial("\x1d")
-        # What is typed before the shell has the console again is demo's.
+        # What is typed before the shell has the console again is its.
         b.until(r"console taken back: \d+ is still running$")
         number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
-        b.answered("access", f"{number} demo", "read  docs", "read  note")
+        b.answered("access", f"{number} hog", "read  docs", "read  note")
         b.ended(b.start(f"end {number}"))
         b.answered("access", "no running program was given any file")
 
