@@ -315,7 +315,8 @@ libs  = ["/lib/libz.so.1"]
 
 `net = "deny"` and `net = "linked"` are taken, and both give no network. Any other key stops the start, with its line.
 A path begins with `/` or with a volume's name, and has no `*`, `\` or `"`. A policy that lets the program change the
-policy file or the program itself is refused.
+policy file, the program or one of its libraries is refused, and so is a `--var` that the policy does not use. On a stick
+a path may be a file's short name, and is shown as such. A list longer than the screen comes a screenful at a time.
 
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 

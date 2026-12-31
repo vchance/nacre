@@ -1,5 +1,5 @@
 # What each file here has to mean, for any reader of policies (docs/design-policy-file.md 6), as
-# `file: meaning`. The program is /opt/p/tool, and --var workspace=/w is given.
+# `file: meaning`. The program is /opt/p/tool, and --var workspace=/w is given to a file that uses it.
 # Those in watoots/ are the 13 of `examples/policies` of github.com/vchance/watoots at 855a432 (0.7.1), as they are
 # there (Apache-2.0). Each is for a component, and asks for what stage 1 has not: a program is refused all of them.
 above.toml: refused line 2: [permissions] fs.write: --read and --write take the path of a file or folder: no / at its end, 32 names at most

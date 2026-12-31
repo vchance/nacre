@@ -76,7 +76,9 @@ fn mean(data: &[u8]) {
         Ok(policy) => policy,
         Err(why) => return refused(why),
     };
-    let given = [Some(("workspace", "/w")), Some(("stick", "V-0:"))];
+    // One that is not used is refused: only those that may be are given.
+    let used = |name: &str| data.windows(name.len()).any(|part| part == name.as_bytes());
+    let given = [used("${workspace}").then_some(("workspace", "/w")), used("${stick}").then_some(("stick", "V-0:"))];
     let mut paths = Vec::new();
     let vars = Vars { plugin_dir: "/opt/p", given: &given };
     if let Err(why) = policy.paths(&vars, &mut |which, path| paths.push((which, path.to_string()))) {

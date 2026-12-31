@@ -152,7 +152,18 @@ impl<'a> Policy<'a> {
 
     /// Gives `each` the paths, those to read first, with the variables' values
     /// in them and resolved ([`resolve`]).
-    pub fn paths(&self, vars: &Vars<'_>, each: &mut dyn FnMut(Which, &str)) -> Result<(), Refused<'a>> {
+    pub fn paths<'e>(&self, vars: &Vars<'e>, each: &mut dyn FnMut(Which, &str)) -> Result<(), Refused<'e>>
+    where
+        'a: 'e,
+    {
+        // A misspelt one would leave the policy with another path than meant.
+        for (name, _) in vars.given.iter().flatten() {
+            let mut texts = self.lists.iter().flatten().flat_map(|(_, list)| *list);
+            if !texts.any(|(_, value)| matches!(value, Value::Text(text) if names(text, name))) {
+                let why = "--var gives a variable that the policy does not use";
+                return Err(Refused { word: name, ..Refused::at(0, "", "", why) });
+            }
+        }
         let (mut folders, mut libraries) = (0, 0);
         for which in [Which::Read, Which::Write, Which::Lib] {
             let Some((entry, list)) = self.lists[which as usize] else { continue };
@@ -273,6 +284,11 @@ pub struct Vars<'v> {
     pub given: &'v [Option<(&'v str, &'v str)>],
 }
 
+/// Whether `text` has `${name}` in it.
+fn names(text: &str, name: &str) -> bool {
+    text.split("${").skip(1).any(|after| after.split_once('}').is_some_and(|(named, _)| named == name))
+}
+
 impl Vars<'_> {
     fn value(&self, name: &str) -> Option<&str> {
         if name == PLUGIN_DIR {
@@ -353,8 +369,11 @@ pub fn say_refused(out: &mut (impl Write + ?Sized), refused: &Refused<'_>) -> fm
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
     Read,
+    /// To read and to change.
     Change,
     Library,
+    /// A library of the owner's list, by its name: it is Nacre's own copy.
+    Listed,
 }
 
 /// One thing the program is handed.
@@ -381,79 +400,119 @@ pub struct Start<'s> {
     pub linked: bool,
 }
 
+/// What begins a row that goes on with the one before it. **No path can print
+/// it**: of a path no two blanks are printed together, and every row of the
+/// list but the first begins with two.
+pub const GOES_ON: &str = "                 | ";
+/// The fewest columns a row is broken at.
+const NARROWEST: usize = 40;
+
 impl Start<'_> {
-    pub fn say(&self, out: &mut (impl Write + ?Sized)) -> fmt::Result {
+    /// Prints rows `from` to `from + count` of the list, each of `columns` at
+    /// most, and answers how many rows the whole has.
+    pub fn say(&self, out: &mut impl Write, columns: usize, from: usize, count: usize) -> Result<usize, fmt::Error> {
+        let mut rows = Rows { out, columns: columns.max(NARROWEST), column: 0, row: 0, from, to: from.saturating_add(count) };
+        self.list(&mut rows)?;
+        Ok(rows.row)
+    }
+
+    fn list(&self, out: &mut impl Write) -> fmt::Result {
         path(out, self.program)?;
         out.write_str(" may\n")?;
         for given in self.given {
-            out.write_str(match given.how {
-                How::Read => "  read       ",
-                How::Change => "  change     ",
-                How::Library => "  library    ",
-            })?;
+            let how = match given.how {
+                How::Read => "read",
+                How::Change => "read and change",
+                How::Library | How::Listed => "library",
+            };
+            write!(out, "  {how:<17}")?;
             path(out, given.path)?;
+            if given.how == How::Listed {
+                out.write_str(", Nacre's copy, from the library list")?;
+            }
             if let Some(opened) = given.opened {
                 out.write_str(", which it opens as ")?;
                 path(out, opened)?;
             }
             out.write_str("\n")?;
         }
-        if !self.given.iter().any(|given| given.how != How::Library) {
-            out.write_str("  files      none\n")?;
+        if !self.given.iter().any(|given| matches!(given.how, How::Read | How::Change)) {
+            writeln!(out, "  {:<17}none", "files")?;
         }
         if let Some(store) = self.store {
-            writeln!(out, "  store      {store} MiB at most, in what it may change")?;
+            writeln!(out, "  {:<17}{store} MiB at most, in what it may change", "store")?;
         }
         let (size, unit) = match self.memory {
             bytes if bytes.is_multiple_of(1 << 20) => (bytes >> 20, "MiB"),
             bytes => (bytes >> 10, "KiB"),
         };
         let usual = if self.said_memory { "" } else { ", as the policy names none" };
-        writeln!(out, "  memory     {size} {unit}{usual}")?;
-        out.write_str("  clock      time since the start (every program can read it)\n")?;
-        out.write_str("  not        date and time, random numbers, network\n")?;
+        writeln!(out, "  {:<17}{size} {unit}{usual}", "memory")?;
+        writeln!(out, "  {:<17}this one, to print and to read what is typed", "console")?;
+        writeln!(out, "  {:<17}time since the start (every program can read it)", "clock")?;
+        writeln!(out, "  {:<17}date and time, random numbers, network", "not")?;
         if self.linked {
-            out.write_str("             (net = \"linked\" reaches nobody here)\n")?;
+            writeln!(out, "  {:<17}(net = \"linked\" reaches nobody here)", "")?;
         }
         Ok(())
-    }
-
-    /// The lines that [`Self::say`] takes on a screen of `columns`.
-    pub fn rows(&self, columns: usize) -> usize {
-        let mut rows = Rows { columns: columns.max(1), column: 0, rows: 0 };
-        let _ = self.say(&mut rows);
-        rows.rows
     }
 }
 
 /// A path as it is shown: whole, what is not printable ASCII as `\xNN`, and
-/// in quotes if it has blanks, which could be taken for the text around it.
-fn path(out: &mut (impl Write + ?Sized), path: &str) -> fmt::Result {
+/// so a blank at either end or beside another, which could be taken for the
+/// list's own. With other blanks it is in quotes.
+fn path(out: &mut impl Write, path: &str) -> fmt::Result {
     let quote = if path.contains(' ') { "\"" } else { "" };
     out.write_str(quote)?;
-    print_bytes(out, path.as_bytes(), false)?;
+    let bytes = path.as_bytes();
+    for (at, b) in bytes.iter().enumerate() {
+        let beside = |at: Option<usize>| at.and_then(|at| bytes.get(at)).is_none_or(|&b| b == b' ');
+        if *b == b' ' && (beside(at.checked_sub(1)) || beside(Some(at + 1))) {
+            out.write_str("\\x20")?;
+        } else {
+            print_bytes(out, core::slice::from_ref(b), false)?;
+        }
+    }
     out.write_str(quote)
 }
 
-struct Rows {
+/// Breaks what is written, all of it ASCII, into rows, and lets some through.
+struct Rows<'o, W: Write> {
+    out: &'o mut W,
     columns: usize,
     column: usize,
-    rows: usize,
+    row: usize,
+    from: usize,
+    to: usize,
 }
 
-impl Write for Rows {
-    // All of it is ASCII.
+impl<W: Write> Rows<'_, W> {
+    fn put(&mut self, text: &str) -> fmt::Result {
+        if (self.from..self.to).contains(&self.row) { self.out.write_str(text) } else { Ok(()) }
+    }
+
+    fn end(&mut self) -> fmt::Result {
+        self.put("\n")?;
+        self.row += 1;
+        self.column = 0;
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for Rows<'_, W> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for b in text.bytes() {
-            if b == b'\n' {
-                self.rows += 1;
-                self.column = 0;
-            } else if self.column == self.columns {
-                self.rows += 1;
-                self.column = 1;
-            } else {
-                self.column += 1;
+        for c in text.chars() {
+            if c == '\n' {
+                self.end()?;
+                continue;
             }
+            if self.column == self.columns {
+                self.end()?;
+                self.put(GOES_ON)?;
+                self.column = GOES_ON.len();
+            }
+            self.put(c.encode_utf8(&mut [0; 4]))?;
+            self.column += 1;
         }
         Ok(())
     }
@@ -461,19 +520,26 @@ impl Write for Rows {
 
 /// The question before a start.
 pub const QUESTION: &str = "start it? y/n ";
+/// The one line that is yes to it.
+pub const YES: &[u8] = b"y\n";
 
-/// The line typed at the question, which comes in parts.
-#[derive(Clone, Copy, Debug, Default)]
+/// The line typed at a question, which comes in parts.
+#[derive(Clone, Copy, Debug)]
 pub struct Answer {
+    yes: &'static [u8],
     parts: bool,
 }
 
 impl Answer {
+    /// **Yes is the line `yes`**, with its end, and nothing else.
+    pub fn new(yes: &'static [u8]) -> Self {
+        Answer { yes, parts: false }
+    }
+
     /// Takes a part. `None`: the line goes on, and its rest must be read, or
-    /// it would be taken for a command. **Yes is a line of `y` and nothing
-    /// else.**
+    /// it would be taken for a command.
     pub fn part(&mut self, part: &[u8]) -> Option<bool> {
         let first = !core::mem::replace(&mut self.parts, true);
-        part.ends_with(b"\n").then_some(first && part == b"y\n")
+        part.ends_with(b"\n").then_some(first && part == self.yes)
     }
 }

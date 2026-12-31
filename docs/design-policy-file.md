@@ -2,7 +2,7 @@
 
 Status: **stage 1 approved by the owner on 2026-12-31, with a reader of our own and a question before each start
 (section 10, 1 and 2); stages 2 and 3 are not decided.** Read for it: Nacre with ABI 6.0 (601c6db6) and watoots 0.7.1 (855a432), whose files were only read. No code was compiled or
-run. Line counts are estimates. `docs/design-wasi.md` section 7 plans the same file for WebAssembly components; where
+run. Line counts are estimates. `docs/design-wasi.md`, a draft in pull request #215 and not in this repository yet, plans in its section 7 the same file for WebAssembly components; where
 the two differ, section 9 says so.
 
 ## 1. Summary
@@ -33,12 +33,13 @@ required = false         # nobody has signed it
 ```
 > run --policy /etc/tool.toml /bin/tool a.txt
 /bin/tool may
-  read       /src
-  change     /out
-  store      64 MiB at most, in what it may change
-  memory     8 MiB
-  clock      time since the start (every program can read it)
-  not        date and time, random numbers, network
+  read             /src
+  read and change  /out
+  store            64 MiB at most, in what it may change
+  memory           8 MiB
+  console          this one, to print and to read what is typed
+  clock            time since the start (every program can read it)
+  not              date and time, random numbers, network
 start it? y/n
 ```
 
@@ -61,7 +62,7 @@ could write itself more rights for its next start. Hence three rules:
 
 1. The shell shows what the file gives and asks, every time, unless that very content was accepted for that very
    program.
-2. A file is refused if it gives `fs.write` over itself or over the program it is for.
+2. A file is refused if it gives `fs.write` over itself, over the program it is for, or over a library of that program.
 3. What was accepted is kept in `.nacre`, which no program is ever handed (`docs/design-shared-libraries.md` 3.3).
 
 What the shell shows is made from what it **will hand over**, not from the text of the file. Control characters in
@@ -119,7 +120,7 @@ A program also keeps the limits of ABI 6.0: one domain, 4 threads, no DMA. The f
 - **`[nacre]`**, new, for what only Nacre has: `space = "128MiB"` (`--space`) and `libs = ["/lib/libz.so.1"]`
   (`--lib`). watoots refuses a file with an unknown table, which is right: such a file is for Nacre only. A key that both
   could keep belongs into the common format, by a change in watoots first.
-- **`[http]`** of `docs/design-wasi.md` stays with the gate described there. Refused until that exists.
+- **`[http]`** of `docs/design-wasi.md` (draft, #215) stays with the gate described there. Refused until that exists.
 
 ## 4. What the shell does
 
@@ -131,7 +132,8 @@ A program also keeps the limits of ABI 6.0: one domain, 4 threads, no DMA. The f
    would make it unclear what was accepted.
 4. Shows, asks, starts. `access` then lists what the program was given, as for any other.
 
-`inspect --policy FILE /bin/tool` does the first two steps and shows the result, and starts nothing.
+`inspect --policy FILE /bin/tool` does all of this but the question and the start. It reads the program and its
+libraries, makes every check, and has the grants made that it shows; they are taken back at once.
 
 A native program does not declare what it wants, as a component does. So Nacre cannot say "it also wants the network". A
 program that lacks something sees `ENOENT` or `EACCES`, as today.
@@ -177,7 +179,7 @@ in the other. Three things guard against it:
   watoots' `examples/policies`. If the owner wants it, watoots runs the same folder in its tests.
 
 If the WASI trial succeeds, the runner needs watoots' table from imports to permissions (`imports.rs`). That is a
-separate step, and section 8 of `docs/design-wasi.md` stands for it.
+separate step, and section 8 of `docs/design-wasi.md` (draft, #215) stands for it.
 
 ## 7. What can go wrong
 
@@ -206,7 +208,7 @@ Stage 1 is useful by itself. Stage 2 changes a rule written down in `user/src/li
 to nobody but the TLS helper. A program would get a copy that only reads. In a kernel without the network, the shell
 gains both rights.
 
-## 9. Differences from `docs/design-wasi.md`
+## 9. Differences from `docs/design-wasi.md` (draft, #215)
 
 - Its table in section 8 expects the types and checks of `manifest.rs` as a shared crate. For the shell this note
   recommends shared test files instead. The runner may still use the crate, since it holds nothing beyond its policy.
@@ -237,7 +239,15 @@ stricter reading was taken:
 - **`[permissions.fs]` is refused**, and `"text"` with a `\` in it: a file for both systems writes `fs.read =` and `'text'`.
 - **More limits of the reader:** 32 keys, 8 tables, names of 64 letters, and 4 `--var`.
 - **The question** is asked when nothing has come from the keyboard for 0.2 s. What came before is thrown away, also a
-  line that was begun. Paths are never cut; where the list is longer than the screen, a line says so.
+  line that was begun. Ctrl-C at any time since the command began is no.
+- **The list cannot be imitated by a path.** Blanks at either end of a path or beside each other are printed as `\x20`, and
+  a row that goes on begins with 17 blanks and `|`, which no path can print. A list longer than the screen is shown
+  a screenful at a time, and the question comes after the last. The screen counts as 24 rows of 80 at most, since a
+  terminal at the serial port does not say its size.
+- **Where a library is read from is shown**, as for the folders. One of the owner's library list is shown by its name.
+- **A `--var` that the policy does not use** is refused.
+- **On a stick, a path may hold the short name of a file** (`MYNOTE~1.TXT`). It is shown as the policy has it, not as the
+  long name.
 - **`env = {}` and `clocks = "monotonic"`** would give nothing more, but are refused with the other keys of stage 2. So
   each of watoots' 13 policies is refused as it is.
 

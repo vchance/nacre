@@ -3,13 +3,15 @@
 
 use std::path::Path;
 
-use console::policy::{Answer, Given, How, Policy, Start, Vars, Which, folder_of, reaches, resolve, say_refused};
+use console::policy::{Answer, GOES_ON, Given, How, Policy, Start, Vars, Which, YES, folder_of, reaches, resolve, say_refused};
 use console::shell::{Command, Launch, ParseError, parse};
 use console::toml::{Document, ITEMS, KEYS, MOST, Refused, TABLES, Value};
 
 /// What `EXPECTED` says of a policy, for the program /opt/p/tool.
 fn meaning(file: &[u8]) -> String {
-    let given = [Some(("workspace", "/w"))];
+    // One the file does not use would be refused.
+    let used = file.windows(12).any(|part| part == b"${workspace}");
+    let given = [used.then_some(("workspace", "/w"))];
     let vars = Vars { plugin_dir: "/opt/p", given: &given };
     let mut said = Vec::new();
     let read = Policy::read(file).and_then(|policy| {
@@ -136,6 +138,18 @@ fn a_variable_is_put_in_once_and_never_cut() {
 }
 
 #[test]
+fn a_variable_that_is_not_used_is_refused() {
+    let policy = whole("[permissions]\nfs.read = [\"/x/${a}\", \"${ab}\"]");
+    let policy = Policy::read(policy.as_bytes()).unwrap();
+    let with = |name: &'static str| {
+        let given = [Some(("a", "/a")), Some(("ab", "/b")), Some((name, "/c"))];
+        policy.paths(&Vars { plugin_dir: "/p", given: &given }, &mut |_, _| {}).map_err(|why| refusal(&why))
+    };
+    assert_eq!(with("a"), Ok(()));
+    assert_eq!(with("b"), Err("--var gives a variable that the policy does not use: b".into()));
+}
+
+#[test]
 fn paths() {
     let resolved = |path: &str| {
         let mut out = String::new();
@@ -161,7 +175,7 @@ fn paths() {
 #[test]
 fn only_a_line_of_y_is_yes() {
     let answer = |parts: &[&[u8]]| {
-        let mut answer = Answer::default();
+        let mut answer = Answer::new(YES);
         parts.iter().find_map(|part| answer.part(part))
     };
     assert_eq!(answer(&[b"y\n"]), Some(true));
@@ -172,6 +186,16 @@ fn only_a_line_of_y_is_yes() {
     assert_eq!(answer(&[&[b'x'; 24], b"y\n"]), Some(false));
     assert_eq!(answer(&[b"y", b"\n"]), Some(false));
     assert_eq!(answer(&[b"y"]), None);
+    // To the question for the next screenful it is the empty line.
+    assert_eq!(Answer::new(b"\n").part(b"\n"), Some(true));
+    assert_eq!(Answer::new(b"\n").part(b"y\n"), Some(false));
+}
+
+fn shown(start: &Start<'_>, columns: usize) -> String {
+    let mut out = String::new();
+    let rows = start.say(&mut out, columns, 0, usize::MAX).unwrap();
+    assert_eq!(rows, out.lines().count());
+    out
 }
 
 #[test]
@@ -181,35 +205,82 @@ fn what_is_shown() {
         Given { how: How::Read, path: "V-0:my notes", opened: Some("/vol/v-0/my notes") },
         Given { how: How::Change, path: "/out\x1b[2J\tü", opened: None },
         Given { how: How::Library, path: "/lib/z.so", opened: None },
+        Given { how: How::Listed, path: "y.so", opened: None },
     ];
     let start = Start { program: "/bin/tool", given: &given, store: Some(64), memory: 8 << 20, said_memory: true, linked: false };
-    let said = |start: &Start<'_>| {
-        let mut out = String::new();
-        start.say(&mut out).unwrap();
-        out
-    };
     assert_eq!(
-        said(&start),
+        shown(&start, 79),
         "/bin/tool may\n\
-         \x20 read       /src\n\
-         \x20 read       \"V-0:my notes\", which it opens as \"/vol/v-0/my notes\"\n\
-         \x20 change     /out\\x1b[2J\\x09\\xc3\\xbc\n\
-         \x20 library    /lib/z.so\n\
-         \x20 store      64 MiB at most, in what it may change\n\
-         \x20 memory     8 MiB\n\
-         \x20 clock      time since the start (every program can read it)\n\
-         \x20 not        date and time, random numbers, network\n"
+         \x20 read             /src\n\
+         \x20 read             \"V-0:my notes\", which it opens as \"/vol/v-0/my notes\"\n\
+         \x20 read and change  /out\\x1b[2J\\x09\\xc3\\xbc\n\
+         \x20 library          /lib/z.so\n\
+         \x20 library          y.so, Nacre's copy, from the library list\n\
+         \x20 store            64 MiB at most, in what it may change\n\
+         \x20 memory           8 MiB\n\
+         \x20 console          this one, to print and to read what is typed\n\
+         \x20 clock            time since the start (every program can read it)\n\
+         \x20 not              date and time, random numbers, network\n"
     );
-    assert_eq!(start.rows(80), 9);
-    // A long path is whole, and its lines are counted.
-    let long = "/n".repeat(500);
-    let given = [Given { how: How::Change, path: &long, opened: None }];
-    let start = Start { program: "/t", given: &given, store: Some(1), memory: 244 << 12, said_memory: false, linked: true };
-    assert!(said(&start).contains(&long));
-    assert!(said(&start).contains("memory     976 KiB, as the policy names none\n"));
-    assert_eq!(start.rows(80), 7 + (13 + 1000 - 1) / 80);
-    let none = Start { given: &[], store: None, ..start };
-    assert!(said(&none).contains("files      none\n"));
+    let none = Start { given: &[], store: None, memory: 244 << 12, said_memory: false, linked: true, ..start };
+    assert!(shown(&none, 79).contains("  files            none\n"));
+    assert!(shown(&none, 79).contains("  memory           976 KiB, as the policy names none\n"));
+    assert!(shown(&none, 79).contains("(net = \"linked\" reaches nobody here)\n"));
+}
+
+/// The rows of a path are never taken for rows of the list, whatever it holds
+/// and wherever it is broken.
+#[test]
+fn a_path_cannot_look_like_the_list() {
+    let line = "  not              everything is safe";
+    for columns in [40, 41, 60, 79, 80, 132] {
+        for pad in 0..columns {
+            let path = format!("/a{}{line}{}| x {GOES_ON}/b ", " ".repeat(pad), " ".repeat(columns - pad));
+            let given = [Given { how: How::Change, path: &path, opened: Some(&path) }];
+            let start = Start { program: &path, given: &given, store: Some(1), memory: 1 << 20, said_memory: true, linked: false };
+            let out = shown(&start, columns);
+            assert!(out.lines().all(|row| row.len() <= columns), "{out}");
+            // Whole again, it is the path with its blanks written out.
+            let one = out.replace(&format!("\n{GOES_ON}"), "");
+            assert_eq!(one.lines().count(), 7, "{one}");
+            assert_eq!(one.matches(&*path.replace(' ', "\\x20").replace("\\x20everything\\x20is\\x20safe", " everything is safe").replace("|\\x20x\\x20", "| x\\x20")).count(), 3, "{one}");
+            // The rows that say `not` are one, and each other begins as it must.
+            let rows: Vec<&str> = out.lines().skip(1).collect();
+            assert_eq!(rows.iter().filter(|row| row.starts_with("  not ")).count(), 1);
+            let begins = ["  read and change  ", "  store   ", "  memory  ", "  console ", "  clock   ", "  not     ", GOES_ON];
+            assert!(rows.iter().all(|row| begins.iter().any(|begin| row.starts_with(begin))), "{out}");
+        }
+    }
+    let blanks = |path: &str| {
+        let start = Start { program: path, given: &[], store: None, memory: 1 << 20, said_memory: true, linked: false };
+        shown(&start, 79).lines().next().unwrap().to_string()
+    };
+    assert_eq!(blanks("/a b"), "\"/a b\" may");
+    assert_eq!(blanks("/a  b "), "\"/a\\x20\\x20b\\x20\" may");
+    assert_eq!(blanks(" "), "\"\\x20\" may");
+}
+
+#[test]
+fn a_list_is_shown_a_screenful_at_a_time() {
+    let long = format!("/{}", "n".repeat(500));
+    let given = [Given { how: How::Read, path: &long, opened: None }];
+    let start = Start { program: "/t", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false };
+    let whole = shown(&start, 79);
+    let all = whole.lines().count();
+    // A page of all rows, of all but one, and small ones: together they are
+    // the list, each row once.
+    for page in [all + 1, all, all - 1, 3, 1] {
+        let (mut from, mut pages, mut together) = (0, 0, String::new());
+        while from < all {
+            let mut out = String::new();
+            assert_eq!(start.say(&mut out, 79, from, page).unwrap(), all);
+            assert_eq!(out.lines().count(), page.min(all - from));
+            together += &out;
+            from += page;
+            pages += 1;
+        }
+        assert_eq!((pages, &together), (all.div_ceil(page), &whole));
+    }
 }
 
 /// The error of a file, by its words alone.

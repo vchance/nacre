@@ -1139,6 +1139,9 @@ impl Jobs {
             Some(name) => self.place(name, at.path)?,
             None => self.unnamed()?,
         };
+        if let Some(showing) = &mut self.showing {
+            showing.library(n, &place, at.path);
+        }
         self.read_in(place, path, n, most, words)
     }
 
@@ -1723,6 +1726,10 @@ impl System for Jobs {
         } else {
             Some(self.embedded(launch.program).ok_or(Refusal::Said("no such program"))?)
         };
+        // What asks about a policy is on the way of a file.
+        if embedded.is_some() && self.showing.is_some() {
+            return Err(Refusal::Said("--policy takes a program that is a file"));
+        }
         let Some(place) = self.free_place() else {
             self.failed += 1;
             return Err(run_said(RunError::NoRoom));

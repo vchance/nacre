@@ -12,12 +12,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use console::policy::{Answer, Asked, Given, How, Policy, QUESTION, Start, Vars, folder_of, reaches, resolve, say_refused};
+use console::policy::{Answer, Asked, Given, How, Policy, QUESTION, Start, Vars, YES, folder_of, reaches, resolve, say_refused};
 use console::protocol::Mode;
-use console::shell::{At, ERROR, Failure as Refusal, PLAIN, print_bytes};
+use console::shell::{At, ERROR, Failure as Refusal, MORE, PLAIN, print_bytes};
 use console::toml::MOST;
 use user::terminal::{Failed, Input};
-use user::{Error, clock, delete, wait_until};
+use user::{Error, clock, delete};
 
 use super::storage::{ProgramFile, Words};
 use super::volumes::Place;
@@ -47,6 +47,11 @@ pub struct Showing {
     from: String,
     program: Option<String>,
     paths: Vec<Shown>,
+    /// The libraries read from where a path says, each with its place among
+    /// those of the start. One that is not here is from the owner's list.
+    libraries: Vec<(usize, Shown)>,
+    /// How often Ctrl-C had been pressed when the command began.
+    interrupts: u64,
     /// The most it may store, in MiB, where it may write.
     pub store: Option<u64>,
 }
@@ -75,6 +80,12 @@ impl Showing {
         self.paths.push(Shown { pool: matches!(place, Place::Pool), write, path, opened });
     }
 
+    /// Notes where the `n`th library is read from.
+    pub fn library(&mut self, n: usize, place: &Place, path: &str) {
+        let shown = Shown { pool: matches!(place, Place::Pool), write: false, path: shown(place, path), opened: None };
+        self.libraries.push((n, shown));
+    }
+
     /// Notes where the program is read from.
     pub fn program(&mut self, place: &Place, path: &str) {
         self.from = shown(place, path);
@@ -84,6 +95,7 @@ impl Showing {
 
 impl Jobs {
     pub fn run_policy(&mut self, asked: Asked<'_>) -> Result<u32, Refusal> {
+        let interrupts = self.interrupts()?;
         let (mut file, mut program) = (String::new(), String::new());
         resolve(asked.policy, &mut file).map_err(Refusal::Said)?;
         resolve(asked.program, &mut program).map_err(Refusal::Said)?;
@@ -108,6 +120,8 @@ impl Jobs {
             from: String::new(),
             program: None,
             paths: Vec::new(),
+            libraries: Vec::new(),
+            interrupts,
             store: None,
         });
         let started = console::shell::System::launch(self, launch);
@@ -159,12 +173,14 @@ impl Jobs {
     /// Shows what the program is about to be started with, and asks. An error
     /// is every answer but yes. `read` are its libraries, `pages` its memory.
     pub fn wanted(&mut self, showing: Showing, read: &[(Cow<'_, str>, ProgramFile)], pages: usize) -> Result<(), Refusal> {
-        // A program that can write its own policy gives itself more the next
-        // time. By where each is, not by how it was typed.
-        for (what, file) in [("policy file", &showing.policy), ("program", &showing.program)] {
-            let Some(file) = file else { continue };
+        // A program that can write its own policy, or what it is made of,
+        // gives itself more the next time. By where each is, not by how it was
+        // typed.
+        let libraries = showing.libraries.iter().filter(|(_, shown)| shown.pool).map(|(_, shown)| ("one of its libraries", &shown.path));
+        let own = [("the policy file itself", &showing.policy), ("the program itself", &showing.program)];
+        for (what, file) in own.into_iter().filter_map(|(what, file)| Some((what, file.as_ref()?))).chain(libraries) {
             if showing.paths.iter().any(|shown| shown.write && shown.pool && reaches(&shown.path, file)) {
-                return Err(self.cannot(format_args!("refused: with this policy the program could change the {what} itself")));
+                return Err(self.cannot(format_args!("refused: with this policy the program could change {what}")));
             }
         }
         let paths = showing.paths.iter().map(|shown| Given {
@@ -172,7 +188,10 @@ impl Jobs {
             path: &shown.path,
             opened: shown.opened.as_deref(),
         });
-        let libraries = read.iter().map(|(path, _)| Given { how: How::Library, path, opened: None });
+        let libraries = read.iter().enumerate().map(|(n, (name, _))| match showing.libraries.iter().find(|(at, _)| *at == n) {
+            Some((_, shown)) => Given { how: How::Library, path: &shown.path, opened: None },
+            None => Given { how: How::Listed, path: name, opened: None },
+        });
         let given = paths.chain(libraries).collect::<Vec<_>>();
         let start = Start {
             program: &showing.from,
@@ -182,37 +201,52 @@ impl Jobs {
             said_memory: showing.said_memory,
             linked: showing.linked,
         };
-        start.say(self).map_err(|_| Refusal::Print)?;
+        // A screen may say its size, but a terminal at the serial port shows
+        // the same and does not: no more than the smallest of those has.
+        let (rows, columns) = match self.console.size() {
+            Ok((rows, columns)) if rows > 2 && columns > 0 => (usize::from(rows).min(24), usize::from(columns).min(80)),
+            _ => (24, 80),
+        };
+        // The last column stays free, where some terminals begin a new row,
+        // and the last row is the question's.
+        let (page, mut from) = (rows - 1, 0);
+        let wanted = loop {
+            let all = start.say(self, columns - 1, from, page).map_err(|_| Refusal::Print)?;
+            from += page;
+            if from >= all {
+                break showing.look || self.ask(QUESTION, YES, showing.interrupts)?;
+            }
+            if !self.ask(MORE, b"\n", showing.interrupts)? {
+                break false;
+            }
+        };
         if showing.look {
             return Err(Refusal::Reported);
         }
-        // As `log` has it.
-        let (rows, columns) = match self.console.size() {
-            Ok((rows, columns)) if rows > 2 && columns > 0 => (usize::from(rows), usize::from(columns)),
-            _ => (24, 80),
-        };
-        let lines = start.rows(columns);
-        if lines + 2 > rows {
-            writeln!(self, "these were {lines} lines: look at the first of them too").map_err(|_| Refusal::Print)?;
-        }
-        if self.ask()? {
+        if wanted {
             return Ok(());
         }
         writeln!(self, "not started").map_err(|_| Refusal::Print)?;
         Err(Refusal::Reported)
     }
 
-    /// Asks whether to start it. Nothing typed before the question is an
-    /// answer, and neither is Ctrl-C, Ctrl-D or Ctrl-].
-    fn ask(&mut self) -> Result<bool, Refusal> {
+    /// How often Ctrl-C was pressed so far, whoever heard it.
+    fn interrupts(&mut self) -> Result<u64, Refusal> {
+        let counts = self.console.interrupts().map_err(|_| Refusal::Print)?;
+        Ok(counts.iter().sum())
+    }
+
+    /// Asks `question`, to which only the line `yes` is yes. Nothing typed
+    /// before it is an answer, and Ctrl-C since there were `interrupts` of it,
+    /// Ctrl-D and Ctrl-] are no.
+    fn ask(&mut self, question: &str, yes: &'static [u8], interrupts: u64) -> Result<bool, Refusal> {
         let _ = self.out.flush();
-        if self.forget_typed()? {
+        if self.forget_typed()? || self.interrupts()? != interrupts || self.unstopped().is_err() {
             return Ok(false);
         }
-        let _ = wait_until(self.interrupt, 0, 0);
-        self.write_str(QUESTION).map_err(|_| Refusal::Print)?;
+        self.write_str(question).map_err(|_| Refusal::Print)?;
         self.out.flush().map_err(|_| Refusal::Print)?;
-        let mut answer = Answer::default();
+        let mut answer = Answer::new(yes);
         loop {
             match self.console.read() {
                 Ok(Input::Data(data)) => {
@@ -232,20 +266,23 @@ impl Jobs {
     }
 
     /// Takes all that was typed and not read, a line begun too, until nothing
-    /// more comes. Whether Ctrl-C was in it.
+    /// more comes. Whether Ctrl-C was in it, or may have been.
     fn forget_typed(&mut self) -> Result<bool, Refusal> {
         self.console.mode(Mode { raw: true, echo: false }).map_err(|_| Refusal::Print)?;
         let mut stopped = false;
         let done = loop {
+            let before = self.console.stats().map_err(|_| Refusal::Print)?[0];
             match self.console.read_until(clock().saturating_add(QUIET_NS)) {
                 Ok(Input::Data(data)) => stopped |= data.as_bytes().contains(&CTRL_C),
                 Ok(_) => {}
-                Err(Failed::Call(Error::TimedOut)) => break Ok(stopped),
+                Err(Failed::Call(Error::TimedOut)) => break Ok(before),
                 Err(_) => break Err(Refusal::Print),
             }
         };
-        // Lines again; and it ends the read that was given up.
+        // Lines again; and it ends the read that was given up. What came for
+        // that one is lost, and could have been Ctrl-C.
         self.console.reset().map_err(|_| Refusal::Print)?;
-        done
+        let after = self.console.stats().map_err(|_| Refusal::Print)?[0];
+        Ok(stopped || after != done?)
     }
 }
