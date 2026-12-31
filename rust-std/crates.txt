@@ -1,0 +1,9 @@
+# The outside crates that `-Zbuild-std=std,panic_abort` compiles from
+# crates.io for this target: name, version, licence. Their checksums are in
+# the pinned library's Cargo.lock (library.sha256 covers it).
+# scripts/rust-std.py refuses a build whose crates are not these.
+cfg-if 1.0.4 MIT OR Apache-2.0
+hashbrown 0.17.1 MIT OR Apache-2.0
+libc 0.2.191 MIT OR Apache-2.0
+rustc-demangle 0.1.28 MIT/Apache-2.0
+rustc-literal-escaper 0.0.8 Apache-2.0 OR MIT
