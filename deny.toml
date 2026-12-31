@@ -1,10 +1,11 @@
-# cargo-deny for the crates of the `tls` program (docs/third-party.md, design-tls.md 11).
-# Run from the repository root:
+# cargo-deny for the crates of the `tls` program (docs/third-party.md, design-tls.md 11) and of the `wasm` workspace
+# (docs/design-wasm-programs.md). Run from the repository root, once for each:
 #   cargo deny --manifest-path tls/Cargo.toml check
+#   cargo deny --manifest-path wasm/Cargo.toml check
 # CI does so on every change to outside code (ci.yml) and every day against the latest advisories
 # (daily.yml). The version of cargo-deny and its checksum are in those files.
 #
-# The lock file is that of `tls/`, which is what is built.
+# The lock file is that of the workspace named, which is what is built.
 
 [graph]
 # What is built: the three bare targets of the `tls` program and the CI's Linux, which
@@ -37,6 +38,8 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
+    # Wasmtime's own crates (and Cranelift's): Apache-2.0 with the LLVM exception, which only adds permissions.
+    "Apache-2.0 WITH LLVM-exception",
 ]
 confidence-threshold = 0.93
 
@@ -54,13 +57,16 @@ deny = [
     { crate = "openssl", reason = "C library" },
     { crate = "openssl-sys", reason = "C library" },
     { crate = "native-tls", reason = "an operating system's TLS" },
-    { crate = "cc", reason = "no crate compiles C: nothing may need a C compiler", wrappers = [] },
+    # Wasmtime's runtime names `cc` as a build dependency, for the assembly of its fibers on Windows. It is in the tree and
+    # does not run here: the build of `wasm/` is done with CC and CXX set to /bin/false, which would fail it if any build script
+    # compiled C, and CI does so (docs/third-party.md, "Wasmtime"). No other crate may ask for it.
+    { crate = "cc", reason = "no crate compiles C: nothing may need a C compiler", wrappers = ["wasmtime", "wasmtime-internal-fiber"] },
     { crate = "getrandom", reason = "entropy comes from the kernel through the provider's hook, not from the OS API", wrappers = [] },
 ]
 
 [sources]
 # Only crates.io; cargo's source replacement then takes them from third_party/crates/
-# (tls/.cargo/config.toml), which scripts/third-party.py verify proves is crates.io's.
+# (tls/.cargo/config.toml, wasm/.cargo/config.toml), which scripts/third-party.py verify proves is crates.io's.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

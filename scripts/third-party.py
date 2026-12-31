@@ -50,6 +50,12 @@ TP = ROOT / "third_party"
 CRATES = TP / "crates"
 TLS = ROOT / "tls"
 LOCK = TLS / "Cargo.lock"
+# The second workspace of outside code: the WebAssembly runner (docs/design-wasm-programs.md). It shares third_party/crates/ with
+# `tls`; a crate both need is vendored once, in full if either needs it.
+WASM = ROOT / "wasm"
+WASM_LOCK = WASM / "Cargo.lock"
+WASM_TOOLCHAIN = WASM / "rust-toolchain.toml"
+# (name, folder, lock file, the targets its crates are built for)
 CONFIG = TLS / ".cargo" / "config.toml"
 TOOLCHAIN = TLS / "rust-toolchain.toml"
 HOST_TOOLCHAIN = ROOT / "tls-host" / "rust-toolchain.toml"
@@ -64,6 +70,8 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # needs (`libc`, only for Apple's) is a stub.
 BARE = ["x86_64-unknown-none", "aarch64-unknown-none", "aarch64-unknown-none-softfloat"]
 TARGETS = BARE + ["x86_64-unknown-linux-gnu"]
+WASM_TARGETS = ["x86_64-unknown-none", "aarch64-unknown-none"]
+WORKSPACES = (("tls", TLS, LOCK, TARGETS), ("wasm", WASM, WASM_LOCK, WASM_TARGETS))
 
 # Everything that may be in third_party/ besides crates/ and what the script writes
 # into it. Anything else is refused.
@@ -105,18 +113,20 @@ def tree_hash(files):
 
 
 def read_lock():
-    """{(name, version): checksum} of the registry packages in the lock file."""
-    text = LOCK.read_text()
+    """{(name, version): checksum} of the registry packages in the lock files of the workspaces (WORKSPACES)."""
     out = {}
-    for block in text.split("[[package]]")[1:]:
-        name = re.search(r'^name = "([^"]+)"', block, re.M).group(1)
-        version = re.search(r'^version = "([^"]+)"', block, re.M).group(1)
-        source = re.search(r'^source = "([^"]+)"', block, re.M)
-        checksum = re.search(r'^checksum = "([0-9a-f]{64})"', block, re.M)
-        if source and source.group(1) == REGISTRY and checksum:
-            out[(name, version)] = checksum.group(1)
-        elif source:
-            sys.exit(f"{name} {version}: a source that is not crates.io or has no checksum: {source.group(1)}")
+    for _, _, lock, _ in WORKSPACES:
+        for block in lock.read_text().split("[[package]]")[1:]:
+            name = re.search(r'^name = "([^"]+)"', block, re.M).group(1)
+            version = re.search(r'^version = "([^"]+)"', block, re.M).group(1)
+            source = re.search(r'^source = "([^"]+)"', block, re.M)
+            checksum = re.search(r'^checksum = "([0-9a-f]{64})"', block, re.M)
+            if source and source.group(1) == REGISTRY and checksum:
+                if out.get((name, version), checksum.group(1)) != checksum.group(1):
+                    sys.exit(f"{name} {version}: the lock files name two different archives")
+                out[(name, version)] = checksum.group(1)
+            elif source:
+                sys.exit(f"{name} {version}: a source that is not crates.io or has no checksum: {source.group(1)}")
     return out
 
 
@@ -213,31 +223,32 @@ def check_compiler(env):
 
 
 def needed(from_tree):
-    """The (name, version) a build of the `tls` workspace needs on some TARGET.
+    """The (name, version) a build of a workspace of WORKSPACES needs on some of its targets.
 
-    from_tree: resolve with the vendored tree (tls/.cargo/config.toml, no network). Otherwise
+    from_tree: resolve with the vendored tree (the workspace's .cargo/config.toml, no network). Otherwise
     resolve against crates.io from a copy of the workspace (without its config and its
     lock file's sources) in a folder of its own, which is how the tree is first made."""
     seen = set()
-    tmp = None
-    try:
-        if from_tree:
-            cwd = TLS
-        else:
-            tmp = Path(tempfile.mkdtemp(prefix="tls-"))
-            shutil.copytree(TLS, tmp / "tls", ignore=shutil.ignore_patterns(".cargo", "target", "vectors", "kat"))
-            cwd = tmp / "tls"
-        for target in TARGETS:
-            cmd = ["cargo", "tree", "--workspace", "--locked", "--target", target, "-e", "normal,build",
-                   "--prefix", "none", "--format", "{p}"]
-            out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, env=clean_env()).stdout
-            for line in out.splitlines():
-                m = re.match(r"(\S+) v(\S+)", line)
-                if m and "(/" not in line:  # a package of the workspace has its path in the line
-                    seen.add((m.group(1), m.group(2)))
-    finally:
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
+    for label, folder, _, targets in WORKSPACES:
+        tmp = None
+        try:
+            if from_tree:
+                cwd = folder
+            else:
+                tmp = Path(tempfile.mkdtemp(prefix=label + "-"))
+                shutil.copytree(folder, tmp / label, ignore=shutil.ignore_patterns(".cargo", "target", "vectors", "kat"))
+                cwd = tmp / label
+            for target in targets:
+                cmd = ["cargo", "tree", "--workspace", "--locked", "--target", target, "-e", "normal,build",
+                       "--prefix", "none", "--format", "{p}"]
+                out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, env=clean_env()).stdout
+                for line in out.splitlines():
+                    m = re.match(r"(\S+) v(\S+)", line)
+                    if m and "(/" not in line:  # a package of the workspace has its path in the line
+                        seen.add((m.group(1), m.group(2)))
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
     return seen
 
 
@@ -371,62 +382,88 @@ MEMBER_TARGET_KEYS = {"name", "path", "test", "bench", "doctest", "required-feat
 
 
 def workspace_problems():
-    """What the tls/ workspace may be: nothing but crates.io crates pinned with `=`, in one place
+    """The problems of every workspace of outside code."""
+    problems = one_workspace_problems("tls", TLS, tls=True) + path_crate_problems()
+    problems += one_workspace_problems("wasm", WASM, tls=False) + wasm_own_problems()
+    try:
+        want = tomllib.loads(WASM_TOOLCHAIN.read_text())["toolchain"]["channel"]
+        if want != pinned_compiler():
+            problems.append(f"wasm/rust-toolchain.toml says {want}, tls/rust-toolchain.toml says {pinned_compiler()}: one compiler for all outside code")
+    except (OSError, KeyError, ValueError):
+        problems.append("wasm/rust-toolchain.toml is missing or has no channel")
+    return problems
+
+
+def one_workspace_problems(label, folder, tls):
+    """What a workspace of outside code (tls/, wasm/) may be: nothing but crates.io crates pinned with `=`, in one place
     (the root's [workspace.dependencies]), no build script, no patch, no dev-dependencies (the host
     tests are a workspace of their own, tls-host/), no feature that names another source."""
     problems = []
-    try:
-        host = tomllib.loads(HOST_TOOLCHAIN.read_text())["toolchain"]["channel"]
-        if host != pinned_compiler():
-            problems.append(f"tls-host/rust-toolchain.toml says {host}, tls/rust-toolchain.toml says {pinned_compiler()}: the same compiler for both")
-    except (OSError, KeyError, ValueError):
-        problems.append("tls-host/rust-toolchain.toml is missing or has no channel")
-    root = tomllib.loads((TLS / "Cargo.toml").read_text())
+    if tls:
+        try:
+            host = tomllib.loads(HOST_TOOLCHAIN.read_text())["toolchain"]["channel"]
+            if host != pinned_compiler():
+                problems.append(f"tls-host/rust-toolchain.toml says {host}, tls/rust-toolchain.toml says {pinned_compiler()}: the same compiler for both")
+        except (OSError, KeyError, ValueError):
+            problems.append("tls-host/rust-toolchain.toml is missing or has no channel")
+    root = tomllib.loads((folder / "Cargo.toml").read_text())
     for key in ("patch", "replace", "dependencies", "build-dependencies", "dev-dependencies", "target"):
         if key in root:
-            problems.append(f"tls/Cargo.toml has [{key}]")
+            problems.append(f"{label}/Cargo.toml has [{key}]")
     for name, spec in root.get("workspace", {}).get("dependencies", {}).items():
         spec = {"version": spec} if isinstance(spec, str) else spec
         if "path" in spec:
-            if not (TLS / spec["path"] / "Cargo.toml").is_file():
-                problems.append(f"tls/Cargo.toml: {name}: no package at {spec['path']}")
+            if not (folder / spec["path"] / "Cargo.toml").is_file():
+                problems.append(f"{label}/Cargo.toml: {name}: no package at {spec['path']}")
             continue
         if {"git", "registry"} & set(spec):
-            problems.append(f"tls/Cargo.toml: {name} is not from crates.io")
+            problems.append(f"{label}/Cargo.toml: {name} is not from crates.io")
         if not spec.get("version", "").startswith("="):
-            problems.append(f"tls/Cargo.toml: {name} = {spec.get('version')!r} is not pinned with =")
+            problems.append(f"{label}/Cargo.toml: {name} = {spec.get('version')!r} is not pinned with =")
     members = root.get("workspace", {}).get("members", [])
     if not members:
-        problems.append("tls/Cargo.toml: no members")
+        problems.append(f"{label}/Cargo.toml: no members")
     for m in members:
-        d = TLS / m
+        d = folder / m
         mt = tomllib.loads((d / "Cargo.toml").read_text())
         for key in ("build-dependencies", "dev-dependencies", "patch", "replace", "target"):
             if key in mt:
-                problems.append(f"tls/{m}/Cargo.toml has [{key}]")
+                problems.append(f"{label}/{m}/Cargo.toml has [{key}]")
         # Lists of what may be there, not of what may not: `crate-type = ["proc-macro"]`, `proc_macro`, a `harness` or a path out of the
         # crate are all keys or values that are not in them.
         for key in set(mt) - MEMBER_TABLES:
-            problems.append(f"tls/{m}/Cargo.toml has [{key}]")
+            problems.append(f"{label}/{m}/Cargo.toml has [{key}]")
         for key in set(mt.get("package", {})) - OWN_PACKAGE_KEYS - {"workspace"}:
-            problems.append(f"tls/{m}/Cargo.toml: package.{key}")
+            problems.append(f"{label}/{m}/Cargo.toml: package.{key}")
         if mt.get("package", {}).get("workspace", "..") != "..":
-            problems.append(f"tls/{m}/Cargo.toml: package.workspace is not `..`")
+            problems.append(f"{label}/{m}/Cargo.toml: package.workspace is not `..`")
         for kind, entries in (("lib", [mt.get("lib", {})]), ("bin", mt.get("bin", []))):
             for entry in entries:
                 for key in set(entry) - MEMBER_TARGET_KEYS:
-                    problems.append(f"tls/{m}/Cargo.toml: [{kind}] {key}")
+                    problems.append(f"{label}/{m}/Cargo.toml: [{kind}] {key}")
                 path = entry.get("path", "")
                 if path.startswith("/") or ".." in path.split("/"):
-                    problems.append(f"tls/{m}/Cargo.toml: [{kind}] path {path} leaves the crate")
+                    problems.append(f"{label}/{m}/Cargo.toml: [{kind}] path {path} leaves the crate")
         if "build" in mt.get("package", {}) or (d / "build.rs").exists():
-            problems.append(f"tls/{m}: a build script")
+            problems.append(f"{label}/{m}: a build script")
         for name, spec in mt.get("dependencies", {}).items():
             if not (isinstance(spec, dict) and spec.get("workspace") is True):
-                problems.append(f"tls/{m}/Cargo.toml: {name} is not `workspace = true` (versions are pinned in tls/Cargo.toml)")
+                problems.append(f"{label}/{m}/Cargo.toml: {name} is not `workspace = true` (versions are pinned in {label}/Cargo.toml)")
             elif {"path", "git", "registry", "version"} & set(spec):
-                problems.append(f"tls/{m}/Cargo.toml: {name} says more than `workspace = true`")
-    return problems + path_crate_problems()
+                problems.append(f"{label}/{m}/Cargo.toml: {name} says more than `workspace = true`")
+    return problems
+
+
+def wasm_own_problems():
+    """The `wasm` workspace has no crate of ours but its own members (a later change may name some, here, by path, as `tls` does)."""
+    lock = tomllib.loads(WASM_LOCK.read_text())
+    own = {p["name"] for p in lock["package"] if "source" not in p}
+    members = set()
+    for member in tomllib.loads((WASM / "Cargo.toml").read_text()).get("workspace", {}).get("members", []):
+        members.add(tomllib.loads((WASM / member / "Cargo.toml").read_text())["package"]["name"])
+    if own != members:
+        return [f"wasm/Cargo.lock has crates of ours {sorted(own - members)} that are not members, or lacks {sorted(members - own)}"]
+    return []
 
 
 # The crates of the repository that the `tls` program is made with, at their folders, and no others: a fixed list, so that a
