@@ -357,17 +357,46 @@ pub fn pause(interrupt: u64, until: u64) -> bool {
 const UNMARKED: &str = "no file is saved to this stick: it has no NACRE.RPT. On another computer make an empty file \
     of that name in its top folder, then try again";
 
-/// Saves the pool's file `from` to the top folder of the stick called `called`
-/// as the new file `name` (`docs/design-stick-write.md`). **"copied" is said
-/// only of a file that was flushed and read back.** Returns also whether the
-/// stick's reader has made way, so that it comes back with another number.
+/// The files of one save: each its path in the pool, and its name on the stick.
+#[cfg(feature = "stick-save")]
+pub type Files<'a> = [(&'a str, alloc::string::String)];
+
+/// How far a save came.
+#[cfg(feature = "stick-save")]
+#[derive(Default)]
+struct Progress {
+    /// The stick's reader has made way.
+    switched: bool,
+    /// So many of the files are on the stick, flushed and read back.
+    copied: usize,
+    /// The next one may be there or not, which was said.
+    unsure: bool,
+}
+
+/// Says why the pool's file `path` is not copied.
+#[cfg(feature = "stick-save")]
+fn said_of(out: &mut impl Write, pool: &str, path: &str, failure: Failure) -> Failure {
+    let Failure::Said(why) = failure else {
+        return failure;
+    };
+    let said = write!(out, "{ERROR}{pool}")
+        .and_then(|()| print_bytes(out, path.as_bytes(), false))
+        .and_then(|()| writeln!(out, ": {why}{PLAIN}"));
+    if said.is_ok() { Failure::Reported } else { Failure::Print }
+}
+
+/// Saves the pool's `files` to the top folder of the stick called `called`, each
+/// as a new file, one after another (`docs/design-stick-write.md`). **"copied"
+/// is said only of a file that was flushed and read back.** The first failure
+/// ends it; of several files it is then said which are on the stick and which
+/// are not. Returns also whether the stick's reader has made way, so that it
+/// comes back with another number.
 #[cfg(feature = "stick-save")]
 pub fn save(
     session: Session,
     called: &str,
-    from: &str,
-    name: &str,
-    files: u64,
+    files: &Files<'_>,
+    grant: u64,
     interrupt: u64,
     out: &mut impl Write,
 ) -> (Result<(), Failure>, bool) {
@@ -379,23 +408,38 @@ pub fn save(
     if !session.clean() {
         return (Err(said_on(out, &stick, said(Error::Status(Status::NeedsCheck)))), false);
     }
-    let mut source = match super::storage::Source::open(from, files) {
+    let mut source = match super::storage::Source::open(grant) {
         Ok(source) => source,
-        Err(failure) => {
-            let failure = super::storage::prefix(files).map_or(Failure::Reported, |pool| said_on(out, &pool, failure));
-            return (Err(failure), false);
-        }
+        Err(failure) => return (Err(failure), false),
     };
-    let mut switched = false;
-    let done = send(session, &stick, &mut source, name, &mut switched, interrupt, out);
-    let done = done.and_then(|()| {
-        write!(out, "copied {} bytes from {}", source.size, source.pool)?;
-        print_bytes(out, from.as_bytes(), false)?;
-        writeln!(out, " to {stick}{name}")?;
-        Ok(())
-    });
+    let mut progress = Progress::default();
+    let mut done = send(session, &stick, &mut source, files, &mut progress, interrupt, out);
     source.close();
-    (done, switched)
+    if files.len() > 1
+        && let Err(failure) = done
+    {
+        let failure = said_on(out, &stick, failure);
+        let left = progress.copied + usize::from(progress.unsure);
+        let named = names(out, "copied to", &stick, &files[..progress.copied]);
+        done = Err(match named.and_then(|()| names(out, "not copied to", &stick, &files[left..])) {
+            Ok(()) => failure,
+            Err(_) => Failure::Print,
+        });
+    }
+    (done, progress.switched)
+}
+
+/// `what` was done with these files, by their names on the stick.
+#[cfg(feature = "stick-save")]
+fn names(out: &mut impl Write, what: &str, stick: &str, files: &Files<'_>) -> core::fmt::Result {
+    if files.is_empty() {
+        return Ok(());
+    }
+    write!(out, "{what} {stick}")?;
+    for (_, name) in files {
+        write!(out, " {name}")?;
+    }
+    writeln!(out)
 }
 
 #[cfg(feature = "stick-save")]
@@ -403,20 +447,30 @@ fn send(
     mut session: Session,
     stick: &str,
     source: &mut super::storage::Source,
-    name: &str,
-    switched: &mut bool,
+    files: &Files<'_>,
+    progress: &mut Progress,
     interrupt: u64,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
     use super::waiting::{What, for_answer};
     use user::stick::{MAX_SAVE, NotSaved, Saving};
 
-    let size = u32::try_from(source.size).ok().filter(|&size| size as usize <= MAX_SAVE);
-    let Some(size) = size else {
-        return Err(said_on(out, stick, said(Error::Status(Status::TooLong))));
-    };
+    const NOTHING: Failure = Failure::Said("interrupted; nothing was written to the stick");
+    let pool = source.pool.clone();
+    // All of them are looked at before the stick is switched.
+    let mut founds = vec![];
+    let mut list = vec![];
+    for (path, name) in files {
+        let (file, found) = source.hold(path).map_err(|failure| said_of(out, &pool, path, failure))?;
+        source.release(file);
+        let Some(size) = u32::try_from(found.size).ok().filter(|&size| size as usize <= MAX_SAVE) else {
+            return Err(said_of(out, &pool, path, said(Error::Status(Status::TooLong))));
+        };
+        founds.push(found);
+        list.push((name.as_str(), size));
+    }
     if wait_until(interrupt, 0, 0).is_ok() {
-        return Err(Failure::Said("interrupted"));
+        return Err(NOTHING);
     }
     // A stick can be saved to twice in a minute. The next save waits here, with
     // the reader where it is.
@@ -434,7 +488,7 @@ fn send(
                 }
                 // `pause` has taken the Ctrl-C: before its time it ends for nothing else.
                 if minutes == 1 && clock() < until {
-                    return Err(Failure::Said("interrupted; nothing was written to the stick"));
+                    return Err(NOTHING);
                 }
                 let s = if minutes == 1 { "" } else { "s" };
                 writeln!(out, "{ERROR}{stick} too many saves in a short time: try again in {minutes} minute{s}{PLAIN}")?;
@@ -444,7 +498,7 @@ fn send(
             Err((error, _)) => return Err(said_on(out, stick, said(error))),
         }
     };
-    *switched = true;
+    progress.switched = true;
     // `usbread` loses its copy of the buffer before there is another.
     drop(session);
     // Its own endpoint and memory: the reader has neither.
@@ -454,7 +508,7 @@ fn send(
     let until = began.saturating_add(SWITCH_NS);
     let (mut stopped, mut heard) = (false, false);
     let begun = for_answer(What::Switch, || {
-        Saving::begin(link, name, size, &facts, &mut |why| {
+        Saving::begin(link, &list, &facts, &mut |why| {
             // `usbread` answers first and tells the root task then. Once that
             // has heard, "no stick" is said of a stick that is gone.
             heard |= why == Error::Status(Status::Switching) || clock().saturating_sub(began) > HEARD_NS;
@@ -468,36 +522,92 @@ fn send(
     });
     let mut saving = match begun {
         Ok(saving) => saving,
-        Err(_) if stopped => return Err(Failure::Said("interrupted; nothing was written to the stick")),
-        Err(error) => return Err(said_on(out, stick, said(error))),
+        Err(_) if stopped => return Err(NOTHING),
+        Err((error, which)) => {
+            let of = which.map_or(alloc::string::String::from(stick), |at| alloc::format!("{stick}{}:", list[at].0));
+            return Err(said_on(out, &of, said(error)));
+        }
     };
+    for (at, ((path, name), found)) in files.iter().zip(&founds).enumerate() {
+        let sent = send_one(&mut saving, stick, source, path, found, interrupt, out);
+        match sent {
+            Ok(()) => {}
+            // `usbput` ended the save itself, or it is ended here.
+            Err((failure, over)) => {
+                if !over {
+                    saving.quit();
+                }
+                return Err(match failure {
+                    Failure::Said(_) if at == 0 => NOTHING,
+                    Failure::Said(why) => said_on(out, stick, Failure::Said(why)),
+                    failure => failure,
+                });
+            }
+        }
+        if at == 0 {
+            writeln!(out, "writing to {stick} leave the stick in")?;
+        }
+        match for_answer(What::Stick, || saving.commit()) {
+            Ok(()) => {}
+            Err(NotSaved::No(error)) => return Err(said_on(out, stick, said(error))),
+            Err(NotSaved::Unsure(error)) => {
+                progress.unsure = true;
+                writeln!(out, "{ERROR}{stick} NOT CONFIRMED: {name} may be there or not: {}", error.say())?;
+                writeln!(out, "look at the stick on another computer before it is used again{PLAIN}")?;
+                return Err(Failure::Reported);
+            }
+        }
+        progress.copied += 1;
+        write!(out, "copied {} bytes from {pool}", found.size)?;
+        print_bytes(out, path.as_bytes(), false)?;
+        writeln!(out, " to {stick}{name}")?;
+    }
+    Ok(())
+}
+
+/// Sends the pool's file at `path`, which was `found` before the save began and
+/// is to be the same still. Nothing of it is written yet. An error is said,
+/// but for a Ctrl-C, and comes with whether `usbput` has ended the save.
+#[cfg(feature = "stick-save")]
+fn send_one(
+    saving: &mut user::stick::Saving<user::stick::Shared>,
+    stick: &str,
+    source: &mut super::storage::Source,
+    path: &str,
+    found: &super::storage::Found,
+    interrupt: u64,
+    out: &mut impl Write,
+) -> Result<(), (Failure, bool)> {
+    const CHANGED: Failure = Failure::Said("it was changed after the copy had begun");
+    let pool = source.pool.clone();
+    let (file, now) = source.hold(path).map_err(|failure| (said_of(out, &pool, path, failure), false))?;
     // Not on the stack, which is small.
     let mut piece = vec![0; PIECE];
     let mut offset = 0;
-    while offset < size {
-        let bytes = PIECE.min((size - offset) as usize);
-        let sent = if wait_until(interrupt, 0, 0).is_ok() {
-            Err(Failure::Said("interrupted; nothing was written to the stick"))
+    let mut sent = if now == *found { Ok(()) } else { Err((said_of(out, &pool, path, CHANGED), false)) };
+    while sent.is_ok() && offset < found.size {
+        let bytes = piece.len().min((found.size - offset) as usize);
+        let piece = &mut piece[..bytes];
+        sent = if wait_until(interrupt, 0, 0).is_ok() {
+            Err((Failure::Said("interrupted"), false))
+        } else if let Err(failure) = source.read(file, offset, piece) {
+            Err((said_of(out, &pool, path, failure), false))
         } else {
-            source.read(u64::from(offset), &mut piece[..bytes]).map_err(|failure| said_on(out, &source.pool, failure))
+            saving.put(piece).map_err(|error| (said_on(out, stick, said(error)), true))
         };
-        if let Err(failure) = sent {
-            saving.quit();
-            return Err(failure);
-        }
-        if let Err(error) = saving.put(&piece[..bytes]) {
-            return Err(said_on(out, stick, said(error)));
-        }
-        offset += bytes as u32;
+        offset += bytes as u64;
     }
-    writeln!(out, "writing to {stick} leave the stick in")?;
-    match for_answer(What::Stick, || saving.commit()) {
-        Ok(()) => Ok(()),
-        Err(NotSaved::No(error)) => Err(said_on(out, stick, said(error))),
-        Err(NotSaved::Unsure(error)) => {
-            writeln!(out, "{ERROR}{stick} NOT CONFIRMED: {name} may be there or not: {}", error.say())?;
-            writeln!(out, "look at the stick on another computer before it is used again{PLAIN}")?;
-            Err(Failure::Reported)
-        }
+    // What was read is of one state of the file, or nothing is written.
+    if sent.is_ok() {
+        sent = match source.look(file) {
+            Ok(now) if now == *found => Ok(()),
+            Ok(_) => Err((said_of(out, &pool, path, CHANGED), false)),
+            Err(failure) => Err((said_of(out, &pool, path, failure), false)),
+        };
     }
+    if sent.is_ok() && wait_until(interrupt, 0, 0).is_ok() {
+        sent = Err((Failure::Said("interrupted"), false));
+    }
+    source.release(file);
+    sent
 }

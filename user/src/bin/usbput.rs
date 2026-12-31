@@ -200,12 +200,13 @@ mod harm {
     pub fn at_call(label: u32, words: [u64; 4]) {
         match label {
             nacre_stick::op::BEGIN => {
-                let mut name = [0; nacre_stick::NAME_MAX];
-                let length = (words[2] as usize).min(name.len());
+                // The first file of the list: its size, its name's length, its name.
+                let mut entry = [0; 5 + nacre_stick::NAME_MAX];
+                let length = (words[2] as usize).min(entry.len());
                 // SAFETY: the shell's buffer at `CALLER`, or nothing, which
                 // the copy answers.
-                let _ = unsafe { guarded::copy_in(super::CALLER.here() as *const u8, &mut name[..length]) };
-                let which = match &name[..length] {
+                let _ = unsafe { guarded::copy_in(super::CALLER.here() as *const u8, &mut entry[..length]) };
+                let which = match entry[5..].get(..usize::from(entry[4])).unwrap_or_default() {
                     b"ENDPUT.T" => 1,
                     b"ENDWR.T" => 2,
                     b"HANGWR.T" => 3,

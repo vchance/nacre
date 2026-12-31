@@ -1,17 +1,19 @@
-//! What `usbput` does with a file the shell saves to a stick
+//! What `usbput` does with the files the shell saves to a stick
 //! (`docs/design-stick-write.md`): its side of `SAVE`'s messages in
-//! `nacre-stick`. It takes **one** save, for the shell alone, holds the whole
-//! file before anything on the stick changes, and only ever adds a file.
+//! `nacre-stick`. It takes **one** save, for the shell alone, of one file or
+//! several, one after another. It holds the whole of a file before anything on
+//! the stick changes for it, and only ever adds files.
 //!
 //! The stick is hostile, and so is what the shell sends as far as its lengths
 //! go. The buffer is the shell's memory: what is in it is copied once.
 
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use nacre_fat::{Device, Error, Place, Volume, MAX_TRANSFER};
 use nacre_stick::server::{facts, volume_status, Buffer};
-use nacre_stick::{op, save_name, Facts, Status, BUFFER, FACTS_MAX, MAX_SAVE, NAME_MAX, SAVE_IDLE_NS, VERSION};
+use nacre_stick::{decode_files, op, save_name, Facts, Status, BUFFER, FACTS_MAX, FILES_MAX, MAX_SAVE, SAVE_IDLE_NS, SAVE_LAST_NS, VERSION};
 
 use crate::save::{choose, inside, Disk, Why};
 
@@ -21,32 +23,45 @@ const SHELL: u64 = 0;
 /// The save that was begun.
 struct Save<B> {
     buffer: B,
-    /// As [`save_name`] gives it.
-    name: String,
-    size: usize,
-    /// Bytes that have come.
+    /// Each file's name, as [`save_name`] gives it, and its bytes.
+    files: Vec<(String, usize)>,
+    /// The one whose turn it is: those before it are on the stick.
+    at: usize,
+    /// Its bytes that have come.
     got: usize,
     /// What the volume was when the shell named it.
     facts: Facts,
 }
 
+/// Why something was not done, and of which file it is said, from 1; 0: of
+/// none.
+struct No(Status, u64);
+
+impl From<Status> for No {
+    fn from(status: Status) -> Self {
+        No(status, 0)
+    }
+}
+
 /// One `usbput`.
 pub struct Put<'m, B> {
-    /// Holds the file.
+    /// Holds the file whose turn it is.
     memory: &'m mut [u8],
     /// The save's number, never 0.
     number: u64,
     save: Option<Save<B>>,
-    /// When the shell last went on with it, in nanoseconds.
+    /// When it started, in nanoseconds.
+    began: u64,
+    /// When the shell last went on with it.
     heard: u64,
     over: bool,
 }
 
 impl<'m, B: Buffer> Put<'m, B> {
-    /// `memory` holds the file: one that does not fit, or is over
+    /// `memory` holds one file: one that does not fit, or is over
     /// [`MAX_SAVE`], is refused. `now` is the time, and the number of the save.
     pub fn new(memory: &'m mut [u8], now: u64) -> Self {
-        Put { memory, number: now.max(1), save: None, heard: now, over: false }
+        Put { memory, number: now.max(1), save: None, began: now, heard: now, over: false }
     }
 
     /// Whether this call's capability is a buffer to be mapped: the first
@@ -63,8 +78,8 @@ impl<'m, B: Buffer> Put<'m, B> {
 
     /// Answers one call: the status, and the words. `brought` is the buffer
     /// that came with it, if [`Put::takes`] said so and it could be mapped. `clock` tells
-    /// the time, and is asked when the work is done: a stick may take longer
-    /// over a `BEGIN` than the shell may be silent.
+    /// the time, and is asked again when the work is done: a stick may take
+    /// longer over a `BEGIN` than the shell may be silent.
     pub fn handle(
         &mut self,
         disk: &mut impl Disk,
@@ -72,7 +87,7 @@ impl<'m, B: Buffer> Put<'m, B> {
         label: u32,
         words: [u64; 4],
         brought: Option<B>,
-        clock: impl FnOnce() -> u64,
+        clock: impl Fn() -> u64,
     ) -> (Status, [u64; 4]) {
         // A program's grant was of a `usbread`, and none is left.
         if badge != SHELL {
@@ -81,14 +96,13 @@ impl<'m, B: Buffer> Put<'m, B> {
         if self.over {
             return (Status::Switching, [0; 4]);
         }
+        let late = clock().saturating_sub(self.began) > SAVE_LAST_NS;
         let done = match label {
             op::BEGIN => self.begin(disk, words, brought),
-            op::PUT => self.put(words),
-            op::COMMIT => {
-                let done = self.commit(disk, words);
-                self.over = true;
-                done
-            }
+            // Those before it are on the stick; this one is not touched.
+            op::PUT | op::COMMIT if late => Err(Status::OutOfTime.into()),
+            op::PUT => self.put(words).map_err(No::from),
+            op::COMMIT => self.commit(disk, words).map_err(No::from),
             op::QUIT => {
                 self.over = true;
                 Ok([0; 4])
@@ -97,45 +111,58 @@ impl<'m, B: Buffer> Put<'m, B> {
             _ => return (Status::Switching, [0; 4]),
         };
         self.heard = clock();
-        match done {
+        let answer = match done {
             Ok(words) => (Status::Ok, words),
-            Err(status) => {
+            Err(No(status, which)) => {
                 self.over = true;
-                (status, [0; 4])
+                (status, [which, 0, 0, 0])
             }
+        };
+        if self.over {
+            self.save = None;
         }
+        answer
     }
 
-    fn begin(&mut self, disk: &mut impl Disk, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], Status> {
-        let [version, size, name, told] = words;
-        if version != VERSION || self.save.is_some() || name > NAME_MAX as u64 || told > FACTS_MAX as u64 {
-            return Err(Status::Invalid);
-        }
-        if size > MAX_SAVE.min(self.memory.len()) as u64 {
-            return Err(Status::TooLong);
+    fn begin(&mut self, disk: &mut impl Disk, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], No> {
+        let [version, count, list, told] = words;
+        if version != VERSION || self.save.is_some() || list > FILES_MAX as u64 || told > FACTS_MAX as u64 {
+            return Err(Status::Invalid.into());
         }
         let mut buffer = brought.ok_or(Status::BadBuffer)?;
-        let mut held = [0; NAME_MAX + FACTS_MAX];
-        let held = &mut held[..(name + told) as usize];
-        buffer.copy_in(held).map_err(|()| Status::BadBuffer)?;
-        let (name, told) = held.split_at(name as usize);
-        let name = core::str::from_utf8(name).ok().and_then(save_name).ok_or(Status::BadName)?;
+        let mut held = vec![0; (list + told) as usize];
+        buffer.copy_in(&mut held).map_err(|()| Status::BadBuffer)?;
+        let (list, told) = held.split_at(list as usize);
+        let mut files: Vec<(String, usize)> = Vec::new();
+        for (name, size) in decode_files(list, count).ok_or(Status::Invalid)? {
+            let no = |status| No(status, files.len() as u64 + 1);
+            let name = core::str::from_utf8(name).ok().and_then(save_name).ok_or(no(Status::BadName))?;
+            if size as usize > MAX_SAVE.min(self.memory.len()) {
+                return Err(no(Status::TooLong));
+            }
+            if files.iter().any(|(other, _)| *other == name) {
+                return Err(no(Status::Twice));
+            }
+            files.push((name, size as usize));
+        }
         let facts = Facts::decode(told).ok_or(Status::Invalid)?;
         let place = look(disk, &facts)?;
-        // Said before the file is sent. `create` looks again, at long names too.
-        match Volume::open_at(&mut *disk, place).and_then(|mut volume| volume.size(&[name.as_str()])) {
-            Ok(_) => return Err(Status::Exists),
-            Err(Error::NotFound) => {}
-            Err(error) => return Err(status(error.into())),
+        // Said of all before anything is sent or written. `create` looks again.
+        let mut volume = Volume::open_at(&mut *disk, place).map_err(|error| status(error.into()))?;
+        for (at, (name, _)) in files.iter().enumerate() {
+            volume.can_create(&[name.as_str()]).map_err(|error| No(status(error.into()), at as u64 + 1))?;
         }
-        self.save = Some(Save { buffer, name, size: size as usize, got: 0, facts });
+        let sizes: Vec<u32> = files.iter().map(|&(_, size)| size as u32).collect();
+        volume.room_for(&sizes).map_err(|error| status(error.into()))?;
+        self.save = Some(Save { buffer, files, at: 0, got: 0, facts });
         Ok([self.number, 0, 0, 0])
     }
 
     fn put(&mut self, words: [u64; 4]) -> Result<[u64; 4], Status> {
-        let [number, offset, bytes, _] = words;
+        let [number, offset, bytes, which] = words;
         let save = self.save.as_mut().filter(|_| number == self.number).ok_or(Status::NoSession)?;
-        if offset != save.got as u64 || bytes == 0 || bytes > BUFFER.min(save.size - save.got) as u64 {
+        let size = save.files[save.at].1;
+        if which != save.at as u64 || offset != save.got as u64 || bytes == 0 || bytes > BUFFER.min(size - save.got) as u64 {
             return Err(Status::Invalid);
         }
         let end = save.got + bytes as usize;
@@ -145,14 +172,19 @@ impl<'m, B: Buffer> Put<'m, B> {
     }
 
     fn commit(&mut self, disk: &mut impl Disk, words: [u64; 4]) -> Result<[u64; 4], Status> {
-        let save = self.save.take().filter(|_| words[0] == self.number).ok_or(Status::NoSession)?;
-        if save.got != save.size || words[1] != save.size as u64 {
+        let [number, bytes, which, _] = words;
+        let save = self.save.as_mut().filter(|_| number == self.number).ok_or(Status::NoSession)?;
+        let (name, size) = &save.files[save.at];
+        let size = *size;
+        if which != save.at as u64 || save.got != size || bytes != size as u64 {
             return Err(Status::Invalid);
         }
-        let data = &self.memory[..save.size];
+        let data = &self.memory[..size];
         let place = look(disk, &save.facts)?;
-        inside(disk, place, |disk| write(disk, place, &save.name, data)).map_err(status)?;
-        Ok([save.size as u64, 0, 0, 0])
+        inside(disk, place, |disk| write(disk, place, name, data)).map_err(status)?;
+        (save.at, save.got) = (save.at + 1, 0);
+        self.over = save.at == save.files.len();
+        Ok([size as u64, 0, 0, 0])
     }
 }
 

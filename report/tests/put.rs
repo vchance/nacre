@@ -15,7 +15,7 @@ use nacre_report::put::Put;
 use nacre_stick::client::{Error, Failed, Link};
 use nacre_stick::save::{NotSaved, Saving};
 use nacre_stick::server::{facts, Buffer};
-use nacre_stick::{answer_wait_ns, op, save_name, Facts, Status, ANSWER_WAIT_NS, BUFFER, MARKER, MAX_SAVE, SAVE_IDLE_NS, SAVE_SILENT_NS, VERSION};
+use nacre_stick::{answer_wait_ns, op, save_name, Facts, Status, ANSWER_WAIT_NS, BUFFER, MARKER, MAX_SAVE, SAVE_IDLE_NS, SAVE_LAST_NS, SAVE_SILENT_NS, SAVE_TOTAL_NS, VERSION};
 
 /// The shell's memory, as both sides see it; taken back when the flag is set.
 #[derive(Clone)]
@@ -24,6 +24,21 @@ struct Memory(Rc<RefCell<Vec<u8>>>, Rc<Cell<bool>>);
 impl Memory {
     fn new() -> Memory {
         Memory(Rc::new(RefCell::new(vec![0; BUFFER])), Rc::default())
+    }
+
+    /// Puts the list of `files`, whatever their names, and `facts` in it:
+    /// `BEGIN`'s words.
+    fn names(&self, files: &[(&[u8], u32)], facts: &[u8]) -> [u64; 4] {
+        let mut list = Vec::new();
+        for (name, size) in files {
+            list.extend(size.to_le_bytes());
+            list.push(name.len() as u8);
+            list.extend(*name);
+        }
+        let words = [VERSION, files.len() as u64, list.len() as u64, facts.len() as u64];
+        list.extend(facts);
+        self.0.borrow_mut()[..list.len()].copy_from_slice(&list);
+        words
     }
 }
 
@@ -78,7 +93,7 @@ fn save_with(stick: Stick, told: &Facts, name: &str, data: &[u8], harm: impl FnO
     let put = RefCell::new(Put::new(&mut held, 1));
     let stick = RefCell::new(stick);
     let line = Line { put: &put, stick: &stick, memory: Memory::new() };
-    let done = Saving::begin(line, name, data.len() as u32, told, &mut |_| false).map_err(NotSaved::No).and_then(|mut saving| {
+    let done = Saving::begin(line, &[(name, data.len() as u32)], told, &mut |_| false).map_err(|(error, _)| NotSaved::No(error)).and_then(|mut saving| {
         saving.put(data).map_err(NotSaved::No)?;
         assert_eq!(stick.borrow().writes(), 0, "written before `COMMIT`");
         harm(&mut stick.borrow_mut());
@@ -149,12 +164,13 @@ fn the_largest_file_and_one_byte_more() {
     refused(&before, "BIG.BIN", &pattern(3, MAX_SAVE + 1), Status::TooLong);
     // And by `usbput`, should the shell not have looked; also over the room
     // it was given.
-    for (room, size) in [(MAX_SAVE + 4096, MAX_SAVE as u64 + 1), (100, 101), (100, u64::MAX)] {
+    for (room, size) in [(MAX_SAVE + 4096, MAX_SAVE as u32 + 1), (100, 101), (100, u32::MAX)] {
         let mut held = vec![0; room];
         let mut put = Put::new(&mut held, 1);
-        let words = [VERSION, size, 1, 0];
-        let answer = put.handle(&mut Stick::new(before.clone()), 0, op::BEGIN, words, Some(Memory::new()), || 1);
-        assert_eq!(answer, (Status::TooLong, [0; 4]));
+        let memory = Memory::new();
+        let words = memory.names(&[(b"A", size)], &[]);
+        let answer = put.handle(&mut Stick::new(before.clone()), 0, op::BEGIN, words, Some(memory), || 1);
+        assert_eq!(answer, (Status::TooLong, [1, 0, 0, 0]));
     }
 }
 
@@ -219,13 +235,11 @@ fn no_name_that_is_taken_and_none_but_8_3() {
     for name in [&b"A/B.TXT"[..], b"EFI/BOOT/X", b"\xff\xfe", b"A\0.TXT", b""] {
         let memory = Memory::new();
         let facts = told(&image).encode().unwrap();
-        memory.0.borrow_mut()[..name.len()].copy_from_slice(name);
-        memory.0.borrow_mut()[name.len()..name.len() + facts.len()].copy_from_slice(&facts);
+        let words = memory.names(&[(name, 8)], &facts);
         let mut held = [0; 8];
         let mut put = Put::new(&mut held, 1);
-        let words = [VERSION, 8, name.len() as u64, facts.len() as u64];
         let mut stick = Stick::new(image.clone());
-        assert_eq!(put.handle(&mut stick, 0, op::BEGIN, words, Some(memory), || 1), (Status::BadName, [0; 4]));
+        assert_eq!(put.handle(&mut stick, 0, op::BEGIN, words, Some(memory), || 1), (Status::BadName, [1, 0, 0, 0]));
     }
 }
 
@@ -330,10 +344,9 @@ fn a_stick_that_fails_a_read_at_every_place_or_lies() {
 /// A `usbput` whose save of `size` bytes has begun.
 fn begun<'m>(held: &'m mut [u8], stick: &mut Stick, memory: &Memory, size: u64) -> (Put<'m, Memory>, u64) {
     let facts = told(&stick.mem.bytes).encode().unwrap();
-    memory.0.borrow_mut()[..5].copy_from_slice(b"N.TXT");
-    memory.0.borrow_mut()[5..5 + facts.len()].copy_from_slice(&facts);
+    let words = memory.names(&[(b"N.TXT", size as u32)], &facts);
     let mut put = Put::new(held, 7);
-    let (status, words) = put.handle(stick, 0, op::BEGIN, [VERSION, size, 5, facts.len() as u64], Some(memory.clone()), || 7);
+    let (status, words) = put.handle(stick, 0, op::BEGIN, words, Some(memory.clone()), || 7);
     assert_eq!(status, Status::Ok);
     (put, words[0])
 }
@@ -348,12 +361,15 @@ fn requests_that_do_not_fit() {
         (op::PUT, [7, 0, 101, 0], Status::Invalid),
         (op::PUT, [7, 0, BUFFER as u64 + 1, 0], Status::Invalid),
         (op::PUT, [7, u64::MAX, u64::MAX, 0], Status::Invalid),
+        // Of a file whose turn it is not.
+        (op::PUT, [7, 0, 10, 1], Status::Invalid),
+        (op::COMMIT, [7, 100, 1, 0], Status::Invalid),
         // Before all of it has come.
         (op::COMMIT, [7, 100, 0, 0], Status::Invalid),
         (op::COMMIT, [7, 0, 0, 0], Status::Invalid),
         (op::COMMIT, [8, 100, 0, 0], Status::NoSession),
         // Another file, while one is on its way.
-        (op::BEGIN, [VERSION, 100, 5, 0], Status::Invalid),
+        (op::BEGIN, [VERSION, 1, 10, 0], Status::Invalid),
     ] {
         let mut stick = Stick::new(image.clone());
         let mut held = [0; 100];
@@ -371,16 +387,22 @@ fn requests_that_do_not_fit() {
         assert_eq!(stick.writes(), 0);
     }
     for (words, brought, status) in [
-        ([VERSION + 1, 1, 5, 0], true, Status::Invalid),
-        ([VERSION, 1, 13, 0], true, Status::Invalid),
-        ([VERSION, 1, 5, u64::MAX], true, Status::Invalid),
-        ([VERSION, 1, 5, 0], false, Status::BadBuffer),
+        ([VERSION + 1, 1, 10, 0], true, Status::Invalid),
+        // Not the length of the list, nor how many are in it.
+        ([VERSION, 1, 9, 0], true, Status::Invalid),
+        ([VERSION, 1, 11, 0], true, Status::Invalid),
+        ([VERSION, 0, 0, 0], true, Status::Invalid),
+        ([VERSION, 2, 10, 0], true, Status::Invalid),
+        ([VERSION, 17, 10, 0], true, Status::Invalid),
+        ([VERSION, u64::MAX, u64::MAX, 0], true, Status::Invalid),
+        ([VERSION, 1, 10, u64::MAX], true, Status::Invalid),
+        ([VERSION, 1, 10, 0], false, Status::BadBuffer),
         // Facts that are none.
-        ([VERSION, 1, 5, 3], true, Status::Invalid),
+        ([VERSION, 1, 10, 3], true, Status::Invalid),
     ] {
         let mut held = [0; 1];
         let memory = Memory::new();
-        memory.0.borrow_mut()[..5].copy_from_slice(b"N.TXT");
+        memory.names(&[(b"N.TXT", 1)], &[]);
         let mut put = Put::new(&mut held, 7);
         let answer = put.handle(&mut Stick::new(image.clone()), 0, op::BEGIN, words, brought.then_some(memory), || 7);
         assert_eq!(answer, (status, [0; 4]), "{words:?}");
@@ -441,11 +463,10 @@ fn slow_work_is_not_the_shells_silence() {
     let mut stick = Stick::new(volume(true));
     let facts = told(&stick.mem.bytes).encode().unwrap();
     let (memory, time) = (Memory::new(), Rc::new(Cell::new(7)));
-    memory.0.borrow_mut()[..5].copy_from_slice(b"N.TXT");
-    memory.0.borrow_mut()[5..5 + facts.len()].copy_from_slice(&facts);
+    let begin = memory.names(&[(b"N.TXT", 1)], &facts);
     let mut held = [0; 1];
     let mut put = Put::new(&mut held, 7);
-    for (label, words) in [(op::BEGIN, [VERSION, 1, 5, facts.len() as u64]), (op::PUT, [7, 0, 1, 0])] {
+    for (label, words) in [(op::BEGIN, begin), (op::PUT, [7, 0, 1, 0])] {
         let brought = put.takes(0, label).then(|| Slow(memory.clone(), time.clone()));
         let began = time.get();
         assert_eq!(put.handle(&mut stick, 0, label, words, brought, || time.get()).0, Status::Ok);
@@ -462,7 +483,7 @@ fn a_save_given_up_leaves_the_stick() {
     let put = RefCell::new(Put::new(&mut held, 1));
     let stick = RefCell::new(Stick::new(image.clone()));
     let line = || Line { put: &put, stick: &stick, memory: Memory::new() };
-    let mut saving = Saving::begin(line(), "A.TXT", 100, &told(&image), &mut |_| false).unwrap();
+    let mut saving = Saving::begin(line(), &[("A.TXT", 100)], &told(&image), &mut |_| false).unwrap();
     saving.put(&[1; 50]).unwrap();
     // More than was said is not even sent.
     assert_eq!(saving.put(&[1; 51]), Err(Error::Status(Status::Invalid)));
@@ -473,11 +494,187 @@ fn a_save_given_up_leaves_the_stick() {
     let mut held = [0; 100];
     let put = RefCell::new(Put::new(&mut held, 1));
     let line = Line { put: &put, stick: &stick, memory: Memory::new() };
-    let mut saving = Saving::begin(line, "A.TXT", 100, &told(&image), &mut |_| false).unwrap();
+    let mut saving = Saving::begin(line, &[("A.TXT", 100)], &told(&image), &mut |_| false).unwrap();
     saving.put(&[1; 99]).unwrap();
     assert_eq!(saving.commit(), Err(no(Status::Invalid)));
     assert!(put.borrow().over(1));
     assert_eq!(stick.borrow().writes(), 0);
+}
+
+/// What came of each of `files`, up to the first that failed, and the stick.
+/// `harm` is done before the file of its number is committed.
+fn save_all(stick: Stick, files: &[(&str, Vec<u8>)], harm: impl Fn(usize, &mut Stick)) -> (Vec<Result<(), NotSaved>>, Stick) {
+    let facts = told(&stick.mem.bytes);
+    let mut held = vec![0; files.iter().map(|(_, data)| data.len()).max().unwrap().max(1)];
+    let put = RefCell::new(Put::new(&mut held, 1));
+    let stick = RefCell::new(stick);
+    let line = Line { put: &put, stick: &stick, memory: Memory::new() };
+    let list: Vec<(&str, u32)> = files.iter().map(|(name, data)| (*name, data.len() as u32)).collect();
+    let mut saving = Saving::begin(line, &list, &facts, &mut |_| false).ok().unwrap();
+    let mut done = vec![];
+    for (at, (_, data)) in files.iter().enumerate() {
+        assert!(!put.borrow().over(1));
+        let writes = stick.borrow().writes();
+        saving.put(data).unwrap();
+        assert_eq!(stick.borrow().writes(), writes, "written before `COMMIT`");
+        harm(at, &mut stick.borrow_mut());
+        done.push(saving.commit());
+        if done[at].is_err() {
+            break;
+        }
+    }
+    assert!(put.borrow().over(1));
+    drop(saving);
+    drop(put);
+    (done, stick.into_inner())
+}
+
+fn three() -> Vec<(&'static str, Vec<u8>)> {
+    vec![("one.bin", pattern(1, 3000)), ("NONE", vec![]), ("three.x", pattern(3, 700))]
+}
+
+#[test]
+fn several_files_come_one_after_another() {
+    let before = volume(true);
+    let files = three();
+    let seen = RefCell::new(vec![]);
+    let (done, stick) = save_all(Stick::new(before.clone()), &files, |_, stick| seen.borrow_mut().push(stick.mem.bytes.clone()));
+    assert_eq!(done, [Ok(()); 3]);
+    let mut states = seen.into_inner();
+    states.push(stick.mem.bytes);
+    assert!(states[0] == before);
+    let mut expected = check(&before).unwrap().files;
+    for (n, (path, name)) in [("/ONE     BIN", "ONE.BIN"), ("/NONE       ", "NONE"), ("/THREE   X  ", "THREE.X")].into_iter().enumerate() {
+        // Each is whole, and the volume put away, before the next is begun.
+        let after = sound(&states[n + 1]);
+        expected.insert(path.into(), files[n].1.clone());
+        assert!(after.clean && after.files == expected, "{:?}", after.files.keys());
+        strict(&states[n], &states[n + 1], &[name], "one of several");
+    }
+}
+
+#[test]
+fn the_first_failure_ends_a_save_of_several_and_keeps_those_before() {
+    let before = volume(true);
+    let mut seen = [false; 3];
+    for n in 0.. {
+        let first = RefCell::new(vec![]);
+        let (done, stick) = save_all(Stick::new(before.clone()), &three()[..], |at, stick| {
+            if at == 1 {
+                first.borrow_mut().clone_from(&stick.mem.bytes);
+                stick.mem.fail_after = Some(n);
+            }
+        });
+        assert_eq!(done[0], Ok(()));
+        let after = check(&stick.mem.bytes).unwrap();
+        assert_eq!(after.files["/ONE     BIN"], three()[0].1, "{n}");
+        assert_eq!(after.files["/OTHER   TXT"], b"somebody's");
+        match done[1] {
+            Ok(()) => {
+                seen[0] = true;
+                break;
+            }
+            Err(NotSaved::No(_)) => {
+                assert!(stick.mem.bytes == *first.borrow(), "{n}");
+                seen[1] = true;
+            }
+            Err(NotSaved::Unsure(_)) => seen[2] = true,
+        }
+        assert_eq!(done.len(), 2);
+        assert!(!after.files.contains_key("/THREE   X  "));
+    }
+    assert_eq!(seen, [true; 3]);
+}
+
+#[test]
+fn what_is_wrong_with_any_of_several_is_said_before_the_first() {
+    let mut b = Build::new(SMALL);
+    b.file(2, b"NACRE   RPT", b"");
+    b.dir(2, b"DIR        ");
+    b.named(2, "Long.txt", b"LONG~1  TXT");
+    b.file(2, b"LONG~1  TXT", b"long");
+    let image = b.finish();
+    let facts = told(&image);
+    let begin = |files: &[(&str, u32)]| {
+        let mut held = vec![0; 120 * 512];
+        let put = RefCell::new(Put::new(&mut held, 1));
+        let stick = RefCell::new(Stick::new(image.clone()));
+        let line = Line { put: &put, stick: &stick, memory: Memory::new() };
+        let begun = Saving::begin(line, files, &facts, &mut |_| false).err();
+        assert_eq!(stick.borrow().writes(), 0);
+        begun
+    };
+    for name in ["dir", "NACRE.RPT", "LONG.TXT"] {
+        assert_eq!(begin(&[("A", 1), ("B", 1), (name, 1)]), Some((Error::Status(Status::Exists), Some(2))), "{name}");
+    }
+    // Each has room, and not both: 200 clusters of 512 bytes.
+    let large = 120 * 512;
+    assert_eq!(begin(&[("A", large)]), None);
+    assert_eq!(begin(&[("A", large), ("B", large)]), Some((Error::Status(Status::Full), None)));
+    assert_eq!(begin(&[("A", large), ("B", 50 * 512)]), None);
+    // `usbput` does not rely on the shell for the names.
+    for (files, status, which) in [
+        (&[(&b"A.TXT"[..], 1), (b"a.txt", 1)][..], Status::Twice, 2),
+        (&[(b"A", 1), (b"B/C", 1), (b"A", 1)], Status::BadName, 2),
+        (&[(b"A", 1), (b"B", large + 1)], Status::TooLong, 2),
+    ] {
+        let mut held = vec![0; large as usize];
+        let memory = Memory::new();
+        let words = memory.names(files, &facts.encode().unwrap());
+        let mut stick = Stick::new(image.clone());
+        let mut put = Put::new(&mut held, 1);
+        assert_eq!(put.handle(&mut stick, 0, op::BEGIN, words, Some(memory), || 1), (status, [which, 0, 0, 0]));
+        assert!(put.over(1) && stick.writes() == 0);
+    }
+}
+
+#[test]
+fn a_file_that_is_too_late_is_not_begun() {
+    // What is begun in time has all of a silent driver's before the end.
+    assert!(SAVE_LAST_NS + SAVE_SILENT_NS < SAVE_TOTAL_NS);
+    let image = volume(true);
+    let start = 7;
+    for late in [op::PUT, op::COMMIT] {
+        let mut stick = Stick::new(image.clone());
+        let mut held = [0; 10];
+        let memory = Memory::new();
+        let facts = told(&image).encode().unwrap();
+        let begin = memory.names(&[(b"A", 10), (b"B", 10)], &facts);
+        let mut put = Put::new(&mut held, start);
+        // The shell is never silent; each answer comes in time but the last.
+        let last = start + SAVE_LAST_NS;
+        let mut calls = vec![(op::BEGIN, begin), (op::PUT, [start, 0, 10, 0]), (op::COMMIT, [start, 10, 0, 0])];
+        if late == op::COMMIT {
+            calls.push((op::PUT, [start, 0, 10, 1]));
+        }
+        for (label, words) in calls {
+            let brought = put.takes(0, label).then(|| memory.clone());
+            assert_eq!(put.handle(&mut stick, 0, label, words, brought, || last).0, Status::Ok);
+        }
+        let kept = stick.mem.bytes.clone();
+        assert_eq!(sound(&kept).files["/A          "].len(), 10);
+        let words = if late == op::PUT { [start, 0, 10, 1] } else { [start, 10, 1, 0] };
+        assert_eq!(put.handle(&mut stick, 0, late, words, None, || last + 1), (Status::OutOfTime, [0; 4]));
+        assert!(put.over(last + 1) && stick.mem.bytes == kept);
+    }
+}
+
+#[test]
+fn a_save_of_several_given_up_keeps_what_was_committed() {
+    let image = volume(true);
+    let mut held = [0; 100];
+    let put = RefCell::new(Put::new(&mut held, 1));
+    let stick = RefCell::new(Stick::new(image.clone()));
+    let line = Line { put: &put, stick: &stick, memory: Memory::new() };
+    let mut saving = Saving::begin(line, &[("A", 100), ("B", 100)], &told(&image), &mut |_| false).ok().unwrap();
+    saving.put(&[1; 100]).unwrap();
+    assert_eq!(saving.commit(), Ok(()));
+    saving.put(&[2; 50]).unwrap();
+    let kept = stick.borrow().mem.bytes.clone();
+    saving.quit();
+    assert!(put.borrow().over(1) && stick.borrow().mem.bytes == kept);
+    let files = sound(&kept).files;
+    assert!(files["/A          "] == [1; 100] && !files.contains_key("/B          "));
 }
 
 #[test]

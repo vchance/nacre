@@ -154,6 +154,8 @@ pub enum Command<'a> {
     Stick,
     /// The file to copy, and where it goes.
     Copy(At<'a>, Destination<'a>),
+    /// `copy` with more than one file: to a stick, where that can be done.
+    CopyAll(Sources<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
     Alias(AliasCommand<'a>),
@@ -473,6 +475,38 @@ impl<'a> At<'a> {
             None => At { volume: None, path: word.trim_matches('/') },
         }
     }
+}
+
+/// The files of a `copy` with more than one, as they were typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sources<'a>(&'a str);
+
+impl<'a> Sources<'a> {
+    /// Each of them, in order.
+    pub fn each(self) -> impl Iterator<Item = At<'a>> {
+        let mut words = Words(self.0);
+        // `copy_of` has read them all once.
+        core::iter::from_fn(move || a_file(words.path().ok()??).ok())
+    }
+}
+
+/// `copy`: the last path says where to, those before it what.
+fn copy_of<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
+    let all = words.0;
+    let from = a_file(words.needed()?)?;
+    let mut rest = words.0;
+    let mut to = words.needed()?;
+    let mut several = false;
+    loop {
+        let after = words.0;
+        let Some(next) = words.path()? else {
+            break;
+        };
+        a_file(to)?;
+        (to, rest, several) = (next, after, true);
+    }
+    let to = Destination::typed(to)?;
+    Ok(if several { Command::CopyAll(Sources(&all[..all.len() - rest.len()]), to) } else { Command::Copy(from, to) })
 }
 
 /// Where `copy` and `rename` put something. Typed with a `/` at its end, or as
@@ -825,7 +859,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             let from = if word == SHELLS { file(word)? } else { ours(file(word)?)? };
             Command::File(FileCommand::Rename(from, word.ends_with('/'), Destination::typed(words.needed()?)?))
         }
-        "copy" => Command::Copy(a_file(words.needed()?)?, Destination::typed(words.needed()?)?),
+        "copy" => copy_of(&mut words)?,
         "date" => match words.next() {
             None => Command::Date(DateCommand::Show),
             Some("set") => {
@@ -1148,6 +1182,10 @@ pub trait System: Write {
     fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
+    /// Copies the files `from` to `to`, where several can be.
+    fn copy_all(&mut self, _from: Sources<'_>, _to: Destination<'_>) -> Result<(), Failure> {
+        Err(Failure::Said(ParseError::Extra.message()))
+    }
     /// Makes the volume called `volume` the one a path with no name is on,
     /// or with none the usual one.
     fn choose(&mut self, _volume: Option<&str>) -> Result<(), Failure> {
@@ -1248,6 +1286,10 @@ pub fn execute(
         }
         Ok(Command::Copy(from, to)) => {
             let done = system.copy(from, to);
+            outcome(system, done)
+        }
+        Ok(Command::CopyAll(from, to)) => {
+            let done = system.copy_all(from, to);
             outcome(system, done)
         }
         Ok(Command::Net(command)) => {

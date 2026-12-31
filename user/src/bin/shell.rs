@@ -18,6 +18,8 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
 use console::policy::Asked;
+#[cfg(feature = "stick-save")]
+use console::shell::Sources;
 use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
@@ -1534,48 +1536,76 @@ impl Jobs {
         }
     }
 
-    /// `copy` to the stick called `called`, which `volume` names: a new file in
+    /// `copy` to the stick called `called`, which `volume` names: new files in
     /// its top folder, from the pool (`docs/design-stick-write.md` 2).
     #[cfg(feature = "stick-save")]
-    fn save_to_stick(&mut self, from: At<'_>, volume: &str, to: Destination<'_>, called: alloc::string::String, session: user::stick::Session) -> Result<(), Refusal> {
+    fn save_to_stick(&mut self, froms: &[At<'_>], volume: &str, to: Destination<'_>, called: alloc::string::String, session: user::stick::Session) -> Result<(), Refusal> {
         const FROM_STICK: Refusal = Refusal::Said("a file of a stick is not copied to a stick: copy it to Nacre first");
         if self.names.refuse_once() {
             return Err(Refusal::Said("nothing was copied: type it again if this is the stick you mean"));
         }
-        let (folder, name) = to.place(from.path);
-        if !folder.is_empty() {
-            return Err(Refusal::Said("a file is saved to the top folder of a stick alone: copy <file> NAME:<FILE.TXT>"));
+        if froms.len() > 1 && !to.into {
+            return Err(Refusal::Said("several files keep their names: copy <file> <file> NAME:"));
         }
-        let Some(name) = user::stick::save_name(name) else {
-            return Err(Refusal::Said(
-                "a new file on a stick is called by at most 8 letters and digits, a dot and 3 more: copy <file> NAME:<FILE.TXT>",
-            ));
-        };
-        let session = match from.volume {
-            // The default volume, where it is not the pool, is a stick.
-            None if self.default.is_some() => return Err(FROM_STICK),
-            None => session,
+        if froms.len() > user::stick::MAX_SAVES {
+            return Err(Refusal::Said("at most 16 files are copied to a stick at once"));
+        }
+        let mut files: alloc::vec::Vec<(&str, alloc::string::String)> = alloc::vec::Vec::new();
+        for from in froms {
+            let (folder, name) = to.place(from.path);
+            if !folder.is_empty() {
+                return Err(Refusal::Said("a file is saved to the top folder of a stick alone: copy <file> NAME:<FILE.TXT>"));
+            }
+            let Some(name) = user::stick::save_name(name) else {
+                if froms.len() > 1 {
+                    self.write_str(ERROR)?;
+                    print_bytes(self, from.path.as_bytes(), false)?;
+                    writeln!(self, ": copy it by itself, under another name{PLAIN}")?;
+                }
+                return Err(Refusal::Said(
+                    "a new file on a stick is called by at most 8 letters and digits, a dot and 3 more: copy <file> NAME:<FILE.TXT>",
+                ));
+            };
+            if let Some((other, _)) = files.iter().find(|(_, had)| *had == name) {
+                self.write_str(ERROR)?;
+                print_bytes(self, other.as_bytes(), false)?;
+                self.write_str(" and ")?;
+                print_bytes(self, from.path.as_bytes(), false)?;
+                writeln!(self, " would both be {name} on the stick: copy one by itself, under another name{PLAIN}")?;
+                return Err(Refusal::Reported);
+            }
+            files.push((from.path, name));
+        }
+        // The default volume, where it is not the pool, is a stick.
+        if self.default.is_some() && froms.iter().any(|from| from.volume.is_none()) {
+            return Err(FROM_STICK);
+        }
+        let mut session = session;
+        let mut asked = None;
+        for from in froms.iter().filter(|from| from.volume.is_some()) {
             // To ask what this is called takes the stick's session: another is
             // opened then, on the same stick as it was put in.
-            Some(name) => {
-                let number = session.number();
-                drop(session);
-                let Place::Pool = self.place(name, from.path)? else {
-                    return Err(FROM_STICK);
-                };
-                match self.place(volume, to.path)? {
-                    Place::Stick { session, .. } if session.number() == number => session,
-                    _ => return Err(Refusal::Said("the stick was changed: try again")),
-                }
-            }
-        };
+            let Some(name) = from.volume.filter(|_| from.volume != asked) else {
+                continue;
+            };
+            asked = from.volume;
+            let number = session.number();
+            drop(session);
+            let Place::Pool = self.place(name, from.path)? else {
+                return Err(FROM_STICK);
+            };
+            session = match self.place(volume, to.path)? {
+                Place::Stick { session, .. } if session.number() == number => session,
+                _ => return Err(Refusal::Said("the stick was changed: try again")),
+            };
+        }
         self.files_there()?;
         self.read_names()?;
         self.unstopped()?;
         let (sources, interrupt) = (self.sources(), self.interrupt);
         let was = volumes::known_by(&session);
         self.attended(|shell| {
-            let (done, switched) = stick::save(session, &called, from.path, &name, FILES, interrupt, shell);
+            let (done, switched) = stick::save(session, &called, &files, FILES, interrupt, shell);
             if switched {
                 volumes::back(sources, &mut shell.names, shell.default.as_mut(), was, interrupt);
             }
@@ -1651,7 +1681,7 @@ impl Jobs {
                 }
                 #[cfg(feature = "stick-save")]
                 if let Place::Stick { called, session } = self.place(name, to.path)? {
-                    return self.save_to_stick(from, name, to, called, session);
+                    return self.save_to_stick(&[from], name, to, called, session);
                 }
             }
             // What changes files needs a name while the default is another.
@@ -1673,6 +1703,18 @@ impl Jobs {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }
         }
+    }
+
+    /// `copy` with several files.
+    #[cfg(feature = "stick-save")]
+    fn copy_all_watched(&mut self, from: Sources<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        if let Some(name) = to.volume
+            && let Place::Stick { called, session } = self.place(name, to.path)?
+        {
+            let froms: alloc::vec::Vec<At<'_>> = from.each().collect();
+            return self.save_to_stick(&froms, name, to, called, session);
+        }
+        Err(Refusal::Said("several files at once go to a USB stick alone: copy <file> <file> NAME:"))
     }
 
     fn net_watched(&mut self, command: NetCommand<'_>) -> Result<(), Refusal> {
@@ -2035,6 +2077,7 @@ impl System for Jobs {
         }
         "copy <file> NAME:<FILE.TXT>  save a file to the USB stick NAME, as a new one
                      in its top folder, up to 4 MiB; nothing there is replaced
+copy <file> <file> NAME:     the same with up to 16, which keep their names
                      the stick needs a mark: on another computer, make an empty
                      file NACRE.RPT in its top folder
 "
@@ -2042,6 +2085,11 @@ impl System for Jobs {
 
     fn copy(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
         self.attended(|shell| shell.copy_watched(from, to))
+    }
+
+    #[cfg(feature = "stick-save")]
+    fn copy_all(&mut self, from: Sources<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.copy_all_watched(from, to))
     }
 
     fn choose(&mut self, volume: Option<&str>) -> Result<(), Refusal> {
