@@ -81,7 +81,7 @@ use crate::memory::{DomainCell, MemoryGuard, MemoryLocks};
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
-use crate::object::{ChargeError, Handle, Meter, Object, Objects, Owed, Slot};
+use crate::object::{ChargeError, Handle, Meter, Object, Objects, Owed, Slot, Table};
 use crate::records::{Pool, RecordId, Records};
 use crate::serial::Console;
 use crate::slots::Slots;
@@ -677,6 +677,11 @@ struct Thread<C> {
     fault_cause: u64,
     /// The budget that paid for it, which it holds a reference to.
     budget: Option<ObjectId>,
+    /// Whether `budget` was charged a slot of the thread table for it
+    /// (`Table::Threads`), which it is given back when the thread ends. Not
+    /// the thread that frees an ending domain (`undertake`): that must always
+    /// be made.
+    slot_paid: bool,
     /// The `DESTROY` or `REVOKE` it is in the middle of.
     work: Option<Work>,
     /// The scheduling context bound to it (`Object::Context`); no reference.
@@ -718,6 +723,7 @@ impl<C> Thread<C> {
             pager_deadline: NEVER,
             fault_cause: 0,
             budget: None,
+            slot_paid: false,
             work: None,
             sched: None,
         }
@@ -3540,12 +3546,25 @@ impl<H: Host> Locked<'_, '_, H> {
         if !matches!(self.g.objects.get(budget), Some(Object::Budget { .. })) {
             return Err("not a budget");
         }
-        // The root table, charged before it is taken.
+        // The slots of the domain and of the thread, and the root table, charged before they are taken.
+        if !self.g.objects.charge_slot(budget, Table::Domains) {
+            return Err("over its budget of domains");
+        }
+        if !self.g.objects.charge_slot(budget, Table::Threads) {
+            self.g.objects.refund_slot(budget, Table::Domains);
+            return Err("over its budget of threads");
+        }
+        let given_back = |this: &Self| {
+            this.g.objects.refund_slot(budget, Table::Domains);
+            this.g.objects.refund_slot(budget, Table::Threads);
+        };
         if !self.g.objects.charge(budget, 1) {
+            given_back(self);
             return Err("over its budget");
         }
         let Some(space) = AddressSpace::new() else {
             self.g.objects.refund(budget, 1);
+            given_back(self);
             return Err("out of memory");
         };
         self.install_domain(domain, Name::new(name), budget, space, 1, None);
@@ -3561,6 +3580,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.domain(domain).ending = true;
                 self.free_domain_now(domain);
                 while self.g.objects.free_step(Some(budget), usize::MAX) != 0 {}
+                // The domain's slot went with it; the thread was never made.
+                self.g.objects.refund_slot(budget, Table::Threads);
                 return Err(why);
             }
         };
@@ -3598,6 +3619,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.objects.hold(budget);
         self.s.metrics.thread_started(thread, generation);
         let mut record = self.s.thread(thread);
+        record.slot_paid = true;
         record.context = Some(H::new_context(entry, STACK_TOP, argument));
         self.s.enqueue(thread, &record);
         Ok(thread)
@@ -4029,6 +4051,7 @@ impl<H: Host> Locked<'_, '_, H> {
         debug_assert_eq!(charged, 0, "page tables were lost or counted twice");
         drop(memory);
         self.g.objects.refund(budget, charged);
+        self.g.objects.refund_slot(budget, Table::Domains);
         if let Some(object) = object {
             self.release(object);
         }
@@ -4142,13 +4165,13 @@ impl<H: Host> Locked<'_, '_, H> {
         self.cancel_allocation(t);
         self.forget_context(t);
         s.unlink_waiter(t);
-        let (waiters, handler, paid, work) = {
+        let (waiters, handler, paid, work, slot_paid) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
             let handler = thread.handler.take();
-            let (paid, work) = (thread.budget, thread.work);
+            let (paid, work, slot_paid) = (thread.budget, thread.work, thread.slot_paid);
             thread.reset();
-            (waiters, handler, paid, work)
+            (waiters, handler, paid, work, slot_paid)
         };
         // A mapping it was making stays as far as it got; memory it was
         // freeing stays being freed, for whoever comes next (`mapping`).
@@ -4165,6 +4188,11 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => {}
         }
         if let Some(paid) = paid {
+            // The slot is free: given back before the reference that keeps
+            // the budget goes.
+            if slot_paid {
+                self.g.objects.refund_slot(paid, Table::Threads);
+            }
             self.release(paid);
         }
         for w in bits(waiters) {
@@ -4374,12 +4402,17 @@ impl<H: Host> Locked<'_, '_, H> {
             .object;
         let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let e = self.free_domain_slot().ok_or(status::NO_MEMORY)?;
-        // The root table, charged before it is taken.
+        // Its slot and the root table, charged before they are taken.
+        if !self.g.objects.charge_slot(budget, Table::Domains) {
+            return Err(status::NO_MEMORY);
+        }
         if !self.g.objects.charge(budget, 1) {
+            self.g.objects.refund_slot(budget, Table::Domains);
             return Err(status::NO_MEMORY);
         }
         let Some(space) = AddressSpace::new() else {
             self.g.objects.refund(budget, 1);
+            self.g.objects.refund_slot(budget, Table::Domains);
             return Err(status::NO_MEMORY);
         };
         let charged = space.table_count();
@@ -4391,6 +4424,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Ok(object) => object,
             Err(status) => {
                 self.g.objects.refund(budget, charged);
+                self.g.objects.refund_slot(budget, Table::Domains);
                 return Err(status);
             }
         };
@@ -4536,15 +4570,25 @@ impl<H: Host> Locked<'_, '_, H> {
             .find(|&t| !s.thread(t).alive)
             .ok_or(status::NO_MEMORY)?;
         let generation = s.thread(thread).generation + 1;
-        let object = self.create_charged(budget, 0, |_| {
+        if !self.g.objects.charge_slot(budget, Table::Threads) {
+            return Err(status::NO_MEMORY);
+        }
+        let object = match self.create_charged(budget, 0, |_| {
             Some(Object::thread(thread, generation))
-        })?;
+        }) {
+            Ok(object) => object,
+            Err(status) => {
+                self.g.objects.refund_slot(budget, Table::Threads);
+                return Err(status);
+            }
+        };
         let capability = self.new_capability(object, rights::CONTROL);
         // The destination is free (checked above), so this cannot fail.
         self.install_at(d, destination, capability, None)?;
         let root = s.memory(e).get(&self.domain(e).memory).space.root();
         let core = s.thread(thread).last_core;
         self.new_thread(thread, e, root, core, budget);
+        s.thread(thread).slot_paid = true;
         s.thread(thread).state = State::Stopped;
         self.g.objects.hold(budget);
         s.metrics.thread_started(thread, generation);
