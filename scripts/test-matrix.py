@@ -10656,8 +10656,8 @@ def shell_said(boot, text):
 def programs_from_files(b, program_bytes):
     """In the writing build (docs/design-posix.md 9.1): `startcheck` copied from
     the stick into the pool and started with arguments; one that reaches for
-    what it was not given; and one that takes the machine's threads and domains,
-    beside which the shell, the files and `off` are to work: `off` is the last
+    what it was not given; and one that takes all it may of the machine's threads, domains
+    and DMA spaces (a share of its own), beside which the shell, the files and `off` are to work: `off` is the last
     thing typed, with that one still running."""
     def said(line, *expected):
         """Enters `line` once: running a program again would not be the same."""
@@ -10693,12 +10693,19 @@ def programs_from_files(b, program_bytes):
     said("run --write /.nacre /check", "what is in .nacre is the shell's")
     b.answered("show in/a", "x")
     number = greedy()
+    # It got its own share and no more (docs/design-program-limits.md): no domain
+    # past its own, three threads beside the first, no DMA space.
+    for taken in (r"startcheck: took 0 domains, then OutOfMemory", r"startcheck: took 3 threads, then OutOfMemory",
+                  r"startcheck: took 0 DMA spaces, then OutOfMemory"):
+        if not b.lines(taken):
+            raise OSError(f"the greedy program did not say '{taken}'")
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
     b.answered("files", "during", "check")
     b.answered("copy VOLUME-0000:STARTCHK check2", f"copied {program_bytes} bytes")
-    # No thread is left: nothing starts, and the shell says why.
-    said("run /check exit 2", "no room to start it")
+    # It took what is its own and no more: the machine's domains and threads
+    # are not used up, and another program starts beside it.
+    said("run /check exit 2", "exited with code 2")
     b.answered(f"end {number}", f"ended {number}")
     said("run /check exit 2", "exited with code 2")
     greedy()
