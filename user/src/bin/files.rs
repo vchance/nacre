@@ -1275,8 +1275,9 @@ fn run_service<D: Rewirable>(
             // retention pass, and a client that has ended is reaped while
             // others are in the queue.
             server.service.tick(&now(boot));
-            if let Some(commit) = server.service.fs().and_then(|fs| fs.take_kept_commit()) {
-                println!("files: commit {commit} holds too many pieces of the drive to be given up here; it is kept");
+            let kept = server.service.fs().map_or(0, |fs| fs.take_kept_commits());
+            if kept > 0 {
+                println!("files: {kept} more of the kept commits hold too many pieces of the drive to be given up here");
             }
             if server.service.detached() {
                 println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");

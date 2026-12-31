@@ -13,6 +13,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::store::MATURE_RUNS;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
@@ -425,7 +426,10 @@ impl<D: BlockDevice> Fs<D> {
             if sequence > seq {
                 report.fault(format!("a run waits since {sequence}, after the root"));
             }
-            if settled && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
+            // On a larger pool there may be more due than a checkpoint
+            // frees.
+            let all_at_once = self.st.geo.data_blocks() <= MATURE_RUNS as u64;
+            if settled && all_at_once && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
                 report.fault(format!("a run freed at {sequence} is still waiting at {seq}"));
             }
             claim(&mut owner, &mut report, start, count, 2, "a waiting run");
@@ -442,6 +446,7 @@ impl<D: BlockDevice> Fs<D> {
         let matured: u64 = waiting
             .iter()
             .filter(|w| self.doubt.is_none() && w.0.checked_add(REUSE_DELAY).is_some_and(|until| until <= seq))
+            .take(MATURE_RUNS)
             .map(|w| w.2)
             .sum();
         if self.st.space.free_blocks != report.free_blocks + matured

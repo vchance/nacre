@@ -149,7 +149,10 @@ impl Plain {
 
     /// Frees the runs that have waited since checkpoint `upto` or earlier.
     pub fn mature(&mut self, upto: u64) -> Result<(), Error> {
-        while let Some((&(sequence, start), &count)) = self.waiting.iter().next() {
+        for _ in 0..crate::store::MATURE_RUNS {
+            let Some((&(sequence, start), &count)) = self.waiting.iter().next() else {
+                break;
+            };
             if sequence > upto {
                 break;
             }
@@ -282,4 +285,73 @@ fn the_compact_maps_do_what_the_plain_ones_did() {
         }
         assert_eq!(new.take_touched(), old.take_touched());
     }
+}
+
+/// More waits than one call frees, under several sequences; block 0 and the
+/// last, inserted in the worst order.
+#[test]
+fn many_due_at_once() {
+    let total = 1 << 20;
+    let (mut new, mut old) = (Space::new(total), Plain { total, ..Plain::default() });
+    for (sequence, from) in [(1, 0), (1, 200_000), (2, 400_000), (3, 100_001), (4, total - 20_000)] {
+        for n in (0..10_000).rev() {
+            assert_eq!(new.load_waiting(sequence, from + n * 2, 1), old.load_waiting(sequence, from + n * 2, 1));
+        }
+    }
+    for (sequence, at) in [(5, total - 1), (5, total)] {
+        let (a, b) = (new.load_waiting(sequence, at, 1), old.load_waiting(sequence, at, 1));
+        assert_eq!(alloc::format!("{a:?}"), alloc::format!("{b:?}"));
+    }
+    let mut calls = 0;
+    while old.due_runs(9) > 0 {
+        assert!(new.has_due(9));
+        assert_eq!(new.due_runs(9), old.due_runs(9));
+        let (a, b) = (new.mature(9), old.mature(9));
+        assert_eq!(alloc::format!("{a:?}"), alloc::format!("{b:?}"));
+        assert_eq!(new.take_touched(), old.take_touched());
+        assert_eq!((new.free_blocks, new.waiting_blocks), (old.free_blocks, old.waiting_blocks));
+        assert_eq!(new.alloc(1), old.alloc(1));
+        calls += 1;
+    }
+    assert!(!new.has_due(9));
+    assert!(calls >= 6, "{calls}");
+}
+
+/// What is refused is refused with the same error and changes nothing: freed
+/// twice, overlapping, touching, outside the data area, and one block waiting
+/// under two sequences.
+#[test]
+fn refusals_leave_both_as_they_were() {
+    let same = |new: &mut Space, old: &mut Plain| {
+        assert_eq!(new.take_touched(), old.take_touched());
+        assert_eq!((new.free_blocks, new.waiting_blocks), (old.free_blocks, old.waiting_blocks));
+        for block in 0..101 {
+            assert_eq!(new.is_available(block), old.is_available(block), "{block}");
+        }
+    };
+    let (mut new, mut old) = (Space::new(100), Plain { total: 100, ..Plain::default() });
+    macro_rules! both {
+        ($call:ident($($a:expr),*)) => {{
+            let (a, b) = (new.$call($($a),*), old.$call($($a),*));
+            assert_eq!(alloc::format!("{a:?}"), alloc::format!("{b:?}"), stringify!($call($($a),*)));
+            same(&mut new, &mut old);
+            a.is_ok()
+        }};
+    }
+    assert!(both!(load_free(0, 10)));
+    assert!(both!(load_free(20, 10)));
+    assert!(both!(load_free(99, 1)));
+    for (start, count) in [(5, 1), (10, 5), (19, 1), (30, 1), (100, 1), (98, 1), (50, 0), (u64::MAX, 2)] {
+        assert!(!both!(load_free(start, count)), "{start} {count}");
+    }
+    for (start, count) in [(0, 1), (9, 2), (15, 6), (99, 1), (99, 2), (100, 1)] {
+        assert!(!both!(release(start, count)), "{start} {count}");
+    }
+    assert!(both!(defer(1, 40, 5)));
+    assert!(both!(defer(2, 40, 5)));
+    for (start, count) in [(40, 1), (44, 2), (39, 2), (100, 1)] {
+        assert!(!both!(defer(1, start, count)), "{start} {count}");
+    }
+    // The second of the two is found out as it matures.
+    assert!(!both!(mature(2)));
 }
