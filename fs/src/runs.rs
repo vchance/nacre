@@ -207,6 +207,7 @@ impl Runs {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     /// Removing three of every four entries does not leave the rest in
@@ -220,6 +221,84 @@ mod tests {
             let room: usize = runs.slices.values().map(Vec::capacity).sum();
             assert!(room <= runs.len() * 2, "room for {room}, {} entries", runs.len());
         }
+    }
+
+    /// What a run costs and what an operation takes, under changing use: run
+    /// with `--ignored --nocapture`, release.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measured() {
+        const N: u64 = 600_000;
+        let mut seed = 1u64;
+        let mut r = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % m
+        };
+        // The entries' room, and 48 bytes a slice for the tree that holds them.
+        let say = |runs: &Runs, what: &str, ops: u64, from: std::time::Instant| {
+            let room: usize = runs.slices.values().map(Vec::capacity).sum();
+            let bytes = room * size_of::<Entry>() + runs.slices.len() * 48;
+            let full = runs.len as f64 / (runs.slices.len() * SLICE) as f64;
+            std::println!(
+                "{what}: {} runs, {:.2} bytes a run, slices {:.0}% full, {:.0} ns an operation",
+                runs.len, bytes as f64 / runs.len as f64, full * 100.0, from.elapsed().as_nanos() as f64 / ops as f64
+            );
+        };
+        let mut runs = Runs::default();
+        let mut from = std::time::Instant::now();
+        (0..N).for_each(|n| runs.insert(n * 16, 1));
+        say(&runs, "made in order", N, from);
+        // One run goes and another comes, anywhere: a drive in use.
+        let churn = |runs: &mut Runs, ops: u64, r: &mut dyn FnMut(u64) -> u64| {
+            for _ in 0..ops / 2 {
+                let at = runs.from(r(N * 16)).next().map_or(0, |e| e.0);
+                runs.remove(at);
+                let mut new = r(N * 16);
+                while runs.get(new).is_some() {
+                    new = r(N * 16);
+                }
+                runs.insert(new, 1);
+            }
+        };
+        for round in 1..=4 {
+            from = std::time::Instant::now();
+            churn(&mut runs, N, &mut r);
+            say(&runs, &std::format!("changed {round} times over"), N, from);
+        }
+        // Half go, then more use.
+        let all: Vec<u64> = runs.iter().map(|e| e.0).collect();
+        from = std::time::Instant::now();
+        let mut gone = 0;
+        for &at in &all {
+            if r(2) == 0 {
+                runs.remove(at);
+                gone += 1;
+            }
+        }
+        say(&runs, "half gone", gone, from);
+        from = std::time::Instant::now();
+        churn(&mut runs, N, &mut r);
+        say(&runs, "half gone, changed", N, from);
+        // Three of four of those, and they come back in other places.
+        let all: Vec<u64> = runs.iter().map(|e| e.0).collect();
+        for &at in &all {
+            if r(4) != 0 {
+                runs.remove(at);
+            }
+        }
+        say(&runs, "three of four gone", 1, std::time::Instant::now());
+        from = std::time::Instant::now();
+        let mut grown = 0;
+        while runs.len() < N as usize {
+            let new = r(N * 16);
+            if runs.get(new).is_none() {
+                runs.insert(new, 1);
+                grown += 1;
+            }
+        }
+        say(&runs, "grown again", grown, from);
     }
 
     #[test]
