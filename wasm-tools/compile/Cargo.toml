@@ -1,0 +1,11 @@
+[package]
+name = "nacre-wasm-compile"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "`nacre-wasm-compile in.wasm out.cwasm`: a component compiled for Pulley with the runner's own configuration"
+
+[dependencies]
+# The runner's configuration, from the engine itself, so that the file and the runner cannot disagree about it.
+nacre-wasm-engine = { path = "../../wasm/engine" }
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "runtime", "component-model", "component-model-async", "pulley", "anyhow"] }

@@ -1,12 +1,26 @@
 //! The engine of the runner (docs/design-wasm-programs.md): Wasmtime without `std`, Pulley, components with async. No
-//! virtual memory, no signals. One thread. The clock and the wait for a deadline are given by the program that links this
-//! (`set_hooks`). What W0 measured: docs/wasi-w0-results.md.
+//! virtual memory, no signals. One thread. The clock, the wait for a deadline and the stacks of the fibers are given by the
+//! program that links this (`set_hooks`, `StackSource`). What W0 measured: docs/wasi-w0-results.md.
 #![no_std]
+
+extern crate alloc;
+
+mod exec;
+mod host;
+mod stacks;
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
+use alloc::sync::Arc;
 use wasmtime::{Config, Engine, Result};
+
+/// The runtime itself, for the programs that link the engine: one dependency, one version.
+pub use wasmtime;
+
+pub use exec::{Pause, block_on};
+pub use host::{Loaded, add_clocks_and_random, escape, load, plain};
+pub use stacks::{GUARD, StackSource, Stacks};
 
 /// One thread, so two statics: slot 0 is the runtime's, slot 1 the async components' (wasmtime-platform.h).
 static TLS: [AtomicPtr<u8>; 2] = [AtomicPtr::new(null_mut()), AtomicPtr::new(null_mut())];
@@ -67,7 +81,8 @@ pub fn idle(until: u64) {
     (hooks().idle)(until)
 }
 
-/// The one configuration, used by the compiler tool and by the runner: they must agree.
+/// The one configuration, used by the compiler tool and by the runner: they must agree. Fibers take their stacks from the
+/// heap here; the runner uses [`run_config`] instead.
 pub fn config() -> Result<Config> {
     let mut config = Config::new();
     config.target("pulley64")?;
@@ -79,8 +94,20 @@ pub fn config() -> Result<Config> {
     // Without virtual memory a linear memory is heap, and the default 2 GiB "reserved for growth" would be asked of it.
     config.memory_reservation_for_growth(0);
     config.wasm_component_model_async(true);
-    config.max_wasm_stack(256 << 10);
-    config.async_stack_size(512 << 10);
+    config.max_wasm_stack(STACK_LIMIT);
+    config.async_stack_size(STACK_SIZE);
+    Ok(config)
+}
+
+/// What the guest's own stack may use of a fiber stack, and the size of that stack. The rest is for the host's frames.
+pub const STACK_LIMIT: usize = 256 << 10;
+pub const STACK_SIZE: usize = 512 << 10;
+
+/// The configuration of the runner: [`config`], with fiber stacks from `source` (a page unmapped below each, so that an overflow
+/// of a host frame ends the domain instead of writing into the heap beside it).
+pub fn run_config(source: Arc<dyn StackSource>) -> Result<Config> {
+    let mut config = config()?;
+    config.with_host_stack(Arc::new(Stacks::new(source)));
     Ok(config)
 }
 

@@ -12,8 +12,8 @@
 //! ended. It is ended with no call of the root task's: it holds nothing that
 //! has to be said first.
 //!
-//! In the kernel `full-save` the reader makes way for `usbput` while one file
-//! is saved (`docs/design-stick-write.md`): the pair is ended, and `usbdisk` is
+//! In the kernel `full-save` the reader makes way for `usbput` while files
+//! are saved (`docs/design-stick-write.md`): the pair is ended, and `usbdisk` is
 //! started with one client that may write, on the same stick as it was put in
 //! or not at all. No capability that may write is made at any other time.
 //! The shell calls `usbput` on an endpoint of its own, which no `usbread` has.
@@ -54,10 +54,12 @@ const PAGES: usize = 1024;
 #[cfg(feature = "stick-save")]
 const PUT_PAGES: usize = 2048;
 /// The longest a `usbput` may run, whatever it says: the right to write does
-/// not outlive a save by more. The shell sends without pause, and what is
-/// written then has [`SILENT_NS`].
+/// not outlive a save by more. It begins no write that this would cut off
+/// (`nacre_stick::SAVE_LAST_NS`).
 #[cfg(feature = "stick-save")]
-const PUT_NS: u64 = 300_000_000_000;
+const PUT_NS: u64 = nacre_stick::SAVE_TOTAL_NS;
+#[cfg(feature = "stick-save")]
+const _: () = assert!(SILENT_NS <= nacre_stick::SAVE_SILENT_NS);
 /// A call is answered this soon when there is no `usbread`, and most calls at
 /// one look.
 const LOOK_NS: u64 = 500_000_000;

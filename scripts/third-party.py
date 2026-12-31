@@ -516,15 +516,8 @@ def one_workspace_problems(label, folder, tls):
 
 
 def wasm_own_problems():
-    """The `wasm` workspace has no crate of ours but its own members (a later change may name some, here, by path, as `tls` does)."""
-    lock = tomllib.loads(WASM_LOCK.read_text())
-    own = {p["name"] for p in lock["package"] if "source" not in p}
-    members = set()
-    for member in tomllib.loads((WASM / "Cargo.toml").read_text()).get("workspace", {}).get("members", []):
-        members.add(tomllib.loads((WASM / member / "Cargo.toml").read_text())["package"]["name"])
-    if own != members:
-        return [f"wasm/Cargo.lock has crates of ours {sorted(own - members)} that are not members, or lacks {sorted(members - own)}"]
-    return []
+    """The crates of ours that the `wasm` runner is made with (WASM_OWN_CRATES), by the rules of `tls`'s."""
+    return path_crate_problems("wasm", WASM, WASM_LOCK, WASM_OWN_CRATES)
 
 
 # The crates of the repository that the `tls` program is made with, at their folders, and no others: a fixed list, so that a
@@ -532,34 +525,39 @@ def wasm_own_problems():
 # list and is seen in review.
 OWN_CRATES = {"nacre-rt": "rt", "nacre-net": "net", "nacre-tlswire": "tlswire", "nacre-ring": "ring", "nacre-sha256": "sha256",
               "abi": "abi", "loader": "loader"}
+# What the `wasm` runner is made with: `nacre-rt` and what it uses; not the TLS wire crate.
+WASM_OWN_CRATES = {k: v for k, v in OWN_CRATES.items() if k != "nacre-tlswire"}
 OWN_PACKAGE_KEYS = {"name", "version", "edition", "description", "license", "publish", "rust-version", "authors", "repository"}
 OWN_TABLES = {"package", "lib", "dependencies", "dev-dependencies", "features", "lints"}
 OWN_LIB_KEYS = {"name", "test", "bench", "doctest"}
 
 
-def path_crate_problems():
+def path_crate_problems(label="tls", folder=None, lock_path=None, crates=None):
     """The seven crates of ours that `tls` is made with (OWN_CRATES; `path` dependencies of `tls/Cargo.toml`, and theirs): each at its
     folder, with `[lib]` of at most a name and test and bench switches (no `path`, no `proc-macro`), no build script, no patch, no
     build-dependency, no `[target]` table, no other table, `publish = false`, a license, and path dependencies only to the others."""
+    folder = folder or TLS
+    lock_path = lock_path or LOCK
+    crates = crates or OWN_CRATES
     problems = []
-    lock = tomllib.loads(LOCK.read_text())
+    lock = tomllib.loads(lock_path.read_text())
     own = {p["name"] for p in lock["package"] if "source" not in p}
     members = set()
-    for member in tomllib.loads((TLS / "Cargo.toml").read_text()).get("workspace", {}).get("members", []):
-        members.add(tomllib.loads((TLS / member / "Cargo.toml").read_text())["package"]["name"])
-    if own - members != set(OWN_CRATES):
-        problems.append(f"tls/Cargo.lock has crates of ours {sorted(own - members)}, and the list is {sorted(OWN_CRATES)}")
-    wanted = {name: (ROOT / folder).resolve() for name, folder in OWN_CRATES.items()}
-    spec = tomllib.loads((TLS / "Cargo.toml").read_text()).get("workspace", {}).get("dependencies", {})
-    for name, folder in wanted.items():
+    for member in tomllib.loads((folder / "Cargo.toml").read_text()).get("workspace", {}).get("members", []):
+        members.add(tomllib.loads((folder / member / "Cargo.toml").read_text())["package"]["name"])
+    if own - members != set(crates):
+        problems.append(f"{label}/Cargo.lock has crates of ours {sorted(own - members)}, and the list is {sorted(crates)}")
+    wanted = {name: (ROOT / home).resolve() for name, home in crates.items()}
+    spec = tomllib.loads((folder / "Cargo.toml").read_text()).get("workspace", {}).get("dependencies", {})
+    for name, where in wanted.items():
         # (Those that `tls/` names itself; the others are reached by the path dependencies of these.)
         found = spec.get(name)
-        if found is not None and (not isinstance(found, dict) or "path" not in found or (TLS / found["path"]).resolve() != folder):
-            problems.append(f"tls/Cargo.toml: {name} is not the path {folder.relative_to(ROOT.resolve())}")
+        if found is not None and (not isinstance(found, dict) or "path" not in found or (folder / found["path"]).resolve() != where):
+            problems.append(f"{label}/Cargo.toml: {name} is not the path {where.relative_to(ROOT.resolve())}")
     for name, spec_of in spec.items():
-        if isinstance(spec_of, dict) and "path" in spec_of and name not in OWN_CRATES:
-            if not (TLS / spec_of["path"]).resolve().is_relative_to(TLS.resolve()):
-                problems.append(f"tls/Cargo.toml: {name}: a path that is neither in tls/ nor one of {sorted(OWN_CRATES)}")
+        if isinstance(spec_of, dict) and "path" in spec_of and name not in crates:
+            if not (folder / spec_of["path"]).resolve().is_relative_to(folder.resolve()):
+                problems.append(f"{label}/Cargo.toml: {name}: a path that is neither in {label}/ nor one of {sorted(crates)}")
     for name, d in wanted.items():
         rel = d.relative_to(ROOT.resolve())
         try:
@@ -588,7 +586,7 @@ def path_crate_problems():
             target = (d / how["path"]).resolve() if isinstance(how, dict) and "path" in how else None
             pkg = how.get("package", dep) if isinstance(how, dict) else dep
             if target is None or wanted.get(pkg) != target:
-                problems.append(f"{rel}/Cargo.toml: {dep} is not a path to one of {sorted(OWN_CRATES)}")
+                problems.append(f"{rel}/Cargo.toml: {dep} is not a path to one of {sorted(crates)}")
         for feature, items in m.get("features", {}).items():
             for item in items:
                 if "/" in item and item.split("/")[0].removeprefix("dep:").rstrip("?") not in m.get("dependencies", {}):
