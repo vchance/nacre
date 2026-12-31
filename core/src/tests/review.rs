@@ -552,6 +552,19 @@ struct Owed {
     ran: Vec<(usize, u64, u64)>,
 }
 
+/// Says where a failing run was, and what was left of the machine, when the
+/// test panics (the calls inside it do not know the seed).
+struct Where<'a>(&'a core::cell::Cell<[u64; 5]>);
+
+impl Drop for Where<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let [seed, step, what, sandbox, kernel] = self.0.get();
+            eprintln!("at seed {seed}, step {step}, {what}: {sandbox} frames free, {kernel} of the kernel's");
+        }
+    }
+}
+
 /// Domains that come and go set, run, move and delete contexts at random.
 /// After every step each core, and the shares together, count at least what
 /// is owed: for each context the larger of what it is set to and what has
@@ -572,6 +585,9 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
             state ^= state << 17;
             state % n
         };
+        let at = core::cell::Cell::new([seed, 0, 0, 0, 0]);
+        let _where = Where(&at);
+        let mut low = (usize::MAX, usize::MAX);
         let mut owed: Vec<Owed> = (0..CONTEXTS).map(|_| Owed::default()).collect();
         // Each child's capability to it, and the slot of its thread.
         let mut children: [Option<(u64, u64, usize)>; CHILDREN] = [None; CHILDREN];
@@ -588,6 +604,9 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
             let c = random(CHILDREN as u64) as usize;
             // What was done, for a failure to say.
             let what = random(24);
+            let (sandbox, kernel) = (rig.world.free_count(), rig.world.kernel_free_count());
+            low = (low.0.min(sandbox), low.1.min(kernel));
+            at.set([seed, step as u64, what, sandbox as u64, kernel as u64]);
             match what {
                 // A child starts, or ends.
                 0 => match children[c].take() {
@@ -696,6 +715,7 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
             let counted = shares(&mut rig);
             assert!(counted >= all, "seed {seed}, step {step}, {what}: shares {counted} < {all}");
         }
+        eprintln!("PEAK seed {seed}: lowest free {} frames, {} of the kernel's, of {}", low.0, low.1, rig.world.total());
         rig.advance(10_000 * MS);
         for core in 1..=2 {
             let set: u64 = owed.iter().filter_map(|o| o.set.filter(|s| s.0 == core)).map(|s| s.1).sum();
