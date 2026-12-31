@@ -552,11 +552,12 @@ struct Owed {
     ran: Vec<(usize, u64, u64)>,
 }
 
-/// A thread that was made and never started has its slot back when the last
-/// capability to it is deleted, bound to a context or not: there are only
+/// A thread that was made and never started has its slot back when it is
+/// stopped (`docs/threads.md`: `THREAD_STOP` of it frees the slot at once);
+/// deleting its capability does not, until its domain ends. There are only
 /// `MAX_THREADS` slots (16 under Miri), and three times that many are made.
 #[test]
-fn a_thread_never_started_gives_its_slot_back_when_its_capability_is_deleted() {
+fn a_thread_never_started_gives_its_slot_back_when_it_is_stopped() {
     for bound in [false, true] {
         let (mut rig, p, _) = one();
         for _ in 0..crate::scheduler::MAX_THREADS * 3 {
@@ -567,6 +568,7 @@ fn a_thread_never_started_gives_its_slot_back_when_its_capability_is_deleted() {
                 rig.ok(p, call::CONTEXT_BIND, [context, cap, 0, 0]);
                 rig.ok(p, call::DELETE, [context, 0, 0, 0]);
             }
+            rig.ok(p, call::THREAD_STOP, [cap, 0, 0, 0]);
             rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
         }
     }
@@ -703,6 +705,9 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
                         rig.ok(*q, call::DELETE, [9 + k as u64, 0, 0, 0]);
                     }
                     rig.ok(p, call::DELETE, [owed[k].cap, 0, 0, 0]);
+                    // Stopped as well as deleted: only that gives the slot of a
+                    // thread never started back (16 of them under Miri).
+                    rig.ok(p, call::THREAD_STOP, [owed[k].thread, 0, 0, 0]);
                     rig.ok(p, call::DELETE, [owed[k].thread, 0, 0, 0]);
                     let mut o = core::mem::take(&mut owed[k]);
                     make(&mut rig, &mut o);
