@@ -1220,6 +1220,20 @@ fn a_session_is_told_the_pool_and_the_volumes_name() {
     assert_eq!(nacre_files::attach::class(op::VOLUME), nacre_files::attach::Class::Read);
 }
 
+/// The third word of `VOLUME`: how much of the history a full pool gave up.
+#[test]
+fn a_session_is_told_how_much_history_was_given_up_for_room() {
+    let mut rig = Rig::new(MemDevice::new(512));
+    let slot = rig.open(Rights::ALL).unwrap();
+    assert_eq!(rig.ok(slot, op::VOLUME, [0; 4], &[]).0[2], 0);
+    let file = rig.create(slot, ROOT_HANDLE, "f", kind::FILE);
+    for n in 0..100u8 {
+        rig.write(slot, file, 0, &vec![n; BUFFER]);
+    }
+    let given_up = rig.ok(slot, op::VOLUME, [0; 4], &[]).0[2];
+    assert!(given_up > 0 && given_up <= 101, "{given_up}");
+}
+
 /// A change in a transaction that meets damage part of the way has given the
 /// transaction up: none of it can be committed.
 #[test]

@@ -1571,7 +1571,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 out[..16].copy_from_slice(&fs.info().pool);
                 out[16..].copy_from_slice(name);
                 // A pool holds one volume today, and it is number 0.
-                Ok(([end as u64, 0, 0, generation], end))
+                Ok(([end as u64, 0, fs.given_up_for_room(), generation], end))
             }
             op::LOOKUP => {
                 if input > PATH_MAX {
