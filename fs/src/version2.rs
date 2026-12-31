@@ -66,7 +66,7 @@ impl FileInfo {
     fn withheld(&self) -> bool {
         self.forgot
             || self.current.as_ref().is_some_and(|record| record.no_history())
-            || self.current.is_none() && !self.past.is_empty() && self.past.values().all(|record| record.no_history())
+            || false
     }
 }
 
