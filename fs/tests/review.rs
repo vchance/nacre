@@ -47,8 +47,8 @@ fn grown() -> Vec<u8> {
 /// Changes a field of a label block and hashes it again.
 fn relabel(block: &mut [u8], at: usize, value: &[u8]) {
     block[at..at + value.len()].copy_from_slice(value);
-    let hash = blake3::hash(&block[..224]);
-    block[224..256].copy_from_slice(hash.as_bytes());
+    let hash: [u8; 32] = nacre_fs::blake3::hash(&block[..224]).into();
+    block[224..256].copy_from_slice(&hash);
 }
 
 /// The partition grew and the first label is gone: the second one is inside the
