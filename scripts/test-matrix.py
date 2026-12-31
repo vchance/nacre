@@ -7870,38 +7870,41 @@ def limits_case(elf, large):
     with zeros after it, 8 MiB in all: what the loader does not read."""
     most = elf + bytes((8 << 20) - len(elf))
 
-    def waiting(said):
-        # The whole line: `type_script` also takes it with other text between its letters.
-        return ([], ("wait", lambda: "startcheck: waiting" in said()))
+    def waiting(said, count):
+        # Whole lines: `type_script` also takes one with other text between its letters.
+        return ([], ("wait", lambda: said().count("startcheck: waiting") >= count))
 
     def script_of(said):
         script = [
             (["nacre shell; type help", "> "], "run /bin/full8 exit 7\r"),
             (["argument 0: [/bin/full8]", posix_said(1, "full8", 7), "> "], "run /bin/over\r"),
             (["too large a program: 8 MiB at most", "> "], "run /bin/check wait\r"),
-            waiting(said), ([], "\x1d"),
-            # 8 MiB of program, 4 of a handed file, 2 for the program and the
-            # 2 of the one that waits do not fit 16 MiB. Asked nothing, the
-            # larger shell says the same.
-            (["console taken back: 2 is still running", "> "], "run --read /data /bin/full8\r"),
+        ]
+        # Three that wait hold 2 MiB each. With 8 of a program's file and 2
+        # for that program they are 16: nothing more fits a shell of 16 MiB,
+        # and a larger one says the same of a start that asked for nothing.
+        for number, after in ((2, "run /bin/check wait\r"), (3, "run /bin/check wait\r"), (4, "run /bin/full8\r")):
+            script += [waiting(said, number - 1), ([], "\x1d"),
+                       ([f"console taken back: {number} is still running", "> "], after)]
+        script += [
             (["no room to start it", "> "], "run --mem 65M /bin/check\r"),
             (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
         ]
         if large:
             script += [
-                ([posix_said(3, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
-                (["40000 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 64M /bin/check\r"),
+                ([posix_said(5, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+                (["40000 KiB: got", posix_said(6, "check", 0), "> "], "run --mem 64M /bin/check\r"),
                 # The shell's own use comes out of its 64 MiB.
                 (["no room to start it", "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(5, "check", 1), "> "],
+                (["4096 KiB: no memory", posix_said(7, "check", 1), "> "],
                  "run --mem 4M --read /data /bin/full8 exit 5\r"),
                 # Asked for, the start that was refused has the room.
-                ([posix_said(6, "full8", 5), "> "], None),
+                ([posix_said(8, "full8", 5), "> "], None),
             ]
         else:
             script += [
-                (["no room to start it", "> "], "run --mem 8M /bin/check heap 4096\r"),
-                (["4096 KiB: got", posix_said(3, "check", 0), "> "], None),
+                (["no room to start it", "> "], "run --mem 4M /bin/check heap 2048\r"),
+                (["2048 KiB: got", posix_said(5, "check", 0), "> "], None),
             ]
         return script
 
