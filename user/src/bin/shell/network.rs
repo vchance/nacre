@@ -466,7 +466,7 @@ struct Helper<'a> {
     mapped: Option<u64>,
     wire: Option<u64>,
     answer: Option<u64>,
-    lent: [Option<u64>; 2],
+    lent: [Option<u64>; 3],
     budget: Option<u64>,
     domain: Option<u64>,
 }
@@ -477,7 +477,7 @@ impl Drop for Helper<'_> {
             let _ = destroy(budget);
             let _ = delete(budget);
         }
-        for slot in [self.domain.take(), self.lent[0].take(), self.lent[1].take(), self.wire.take(), self.answer.take(), self.mapped.take(), self.memory.take()].into_iter().flatten() {
+        for slot in [self.domain.take(), self.lent[0].take(), self.lent[1].take(), self.lent[2].take(), self.wire.take(), self.answer.take(), self.mapped.take(), self.memory.take()].into_iter().flatten() {
             let _ = delete(slot);
         }
         if let Some(child) = self.child.take() {
@@ -489,7 +489,7 @@ impl Drop for Helper<'_> {
 
 impl<'a> Helper<'a> {
     fn start(root: &'a Grant, address: Admitted, url: &Url<'_>, request: &[u8], tls: Tls) -> Result<Helper<'a>, Ended> {
-        let mut helper = Helper { root, child: None, memory: None, mapped: None, wire: None, answer: None, lent: [None; 2], budget: None, domain: None };
+        let mut helper = Helper { root, child: None, memory: None, mapped: None, wire: None, answer: None, lent: [None; 3], budget: None, domain: None };
         // A grant for this one address and port, with one socket, and nothing else.
         let spec = Spec {
             roles: role::CONNECT,
@@ -522,7 +522,22 @@ impl<'a> Helper<'a> {
         helper.lent = [Some(call_wire), Some(pool)];
         let budget = split(BUDGET, TLS_PAGES).map_err(|_| no_room())?;
         helper.budget = Some(budget);
-        let capabilities = [
+        // The test image only (feature `tls-test-console`, which the kernel's `full-tls-test` turns on and
+        // nothing else): the console, to say its measurements (stack and heap used, "crashing on purpose") as
+        // `tls` did before 6.0. A program of the shell has no right to the kernel's log; the normal image
+        // lends the helper nothing, and a helper that parses what a server sends cannot write to the terminal.
+        #[cfg(feature = "tls-test-console")]
+        {
+            // The marker `kernel/build.rs` looks for in the shell: held here, and in no other build.
+            core::hint::black_box("NACRE-SHELL-LENDS-A-CONSOLE-TO-TLS: this is the test image of tls");
+            let console = derive(user::link::shell::CONSOLE, SEND, user::terminal::LENT).map_err(|_| no_room())?;
+            helper.lent[2] = Some(console);
+        }
+        #[cfg(feature = "tls-test-console")]
+        let console = helper.lent[2];
+        #[cfg(not(feature = "tls-test-console"))]
+        let console: Option<u64> = None;
+        let mut capabilities = alloc::vec![
             Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 },
             Give { from: call_wire, to: slot::WIRE, rights: SEND, badge: 0 },
             Give { from: pool, to: slot::POOL, rights: READ | WRITE, badge: 0 },
@@ -530,6 +545,9 @@ impl<'a> Helper<'a> {
             Give { from: user::link::shell::TLS_ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
             Give { from: user::link::shell::TLS_CLOCK, to: slot::CLOCK, rights: READ, badge: 0 },
         ];
+        if let Some(from) = console {
+            capabilities.push(Give { from, to: user::link::shell::LENT_CONSOLE, rights: SEND, badge: 0 });
+        }
         let program = Program { name: "tls", image: tls.image, argument: 1, capabilities: &capabilities, starts_programs: false };
         let started = spawn_with(&program, budget, TLS_STACK_PAGES, &mut |child| {
             if let Err(error) = fault_handler(child, tls.faults, tls.badge) {

@@ -2585,6 +2585,20 @@ class TlsServer:
         self.process.wait()
 
 
+def tls_stack_problems(text):
+    """The test image of `tls` says what it used of its stack, and of its heap, when it ends. A guard that
+    reads no figure passes nothing: the figures must be there (a program of the shell has no right to the
+    log; the test image is lent the console for this, `docs/design-tls.md`)."""
+    problems = []
+    figures = re.findall(r"tls: stack used (\d+) of (\d+) bytes, heap mapped (\d+) bytes", text)
+    if not figures:
+        problems.append("`tls` did not say what it used of its stack and heap: the guards have no figures")
+    for used, total, heap in figures:
+        if int(used) * 4 > int(total) * 3:
+            problems.append(f"tls used {used} of {total} bytes of its stack: more than three quarters")
+    return problems
+
+
 def tls_machine(variant):
     """`shell_net_machine` on the test image of `tls`, with the clock and the CPU the variant needs: `tls` (a seeded generator, a clock
     after the list of authorities), `noseed` (no CPU model: no seed, and so no network), `noclock` (a clock before the list), `crash`."""
@@ -2711,6 +2725,7 @@ def run_tls_history(machine, name, log, timeout):
     text = "\n".join(texts)
     if "NACRE-TLS-TEST-IMAGE" not in text:
         problems.append("the test image does not say that it is one")
+    problems += tls_stack_problems(text)
     problems += host_check(disk)
     if not problems:
         os.remove(disk)
@@ -2931,9 +2946,7 @@ def run_tls(machine, name, log, timeout):
         problems.append("the test image does not say that it is one")
     # The stack `tls` is given must hold what it used with room to spare (a quarter of it at least): the figures are the program's own, from its
     # last words before it ends (test image only).
-    for used, total in re.findall(r"tls: stack used (\d+) of (\d+) bytes", text):
-        if int(used) * 4 > int(total) * 3:
-            problems.append(f"tls used {used} of {total} bytes of its stack: more than three quarters")
+    problems += tls_stack_problems(text)
     if variant == "tls" and text.count("the list of authorities in this image is from") != 1:
         problems.append("the line about an old list of authorities was not printed exactly once")
     if variant in ("tls", "crash", "hostile", "redirect") and ".incoming-" in text:
@@ -2953,7 +2966,7 @@ def run_tls(machine, name, log, timeout):
             problems.append("the limit of the content in `tls` spoke before the shell's: the boot's check of which limit it was needs a look")
         # The hostile chain does not take the heap of its size: the line `tls` prints after it says what it mapped.
         heaps = [int(h) for h in re.findall(r"heap mapped (\d+) bytes", text)]
-        if heaps and max(heaps) > 512 * 1024:
+        if max(heaps, default=0) > 512 * 1024:
             problems.append(f"`tls` mapped {max(heaps)} bytes of heap in a boot of hostile servers")
     elif variant == "redirect":
         for path, wanted in (("big", tls_pattern(big)), ("small", tls_pattern(1000)), ("five", tls_pattern(3000)), ("nine", tls_pattern(1000)),
@@ -8506,8 +8519,12 @@ def run_console_lines(machine, name, log, timeout):
         ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+$",
                               text, re.MULTILINE))
         said = sum(1 for line in lines if line == "spinner: finished")
-        if ends != spinners + 1 or said != spinners + 1:
-            problems.append(f"{ends} whole lines of the kernel's and {said} of the program's, for {spinners + 1}")
+        if ends != spinners + 1:
+            problems.append(f"{ends} whole lines of the kernel's, for {spinners + 1}")
+        # A program of the shell has no right to the log, and the console it was lent is taken back
+        # before it ends: its last line is said nowhere. It ended (`ends`), so it did try.
+        if said:
+            problems.append(f"{said} lines of a program of the shell reached the log or the console it had lost")
         problems += whole_lines(text)
         problems += [f"the program's line starts inside a line: {line[:160]!r}"
                      for line in lines if re.search(r"(?<=.)spinner: (floating|finished)", line)][:3]
@@ -15495,7 +15512,13 @@ def check_shell(text, problem, machine=None):
     for wrong in ("WRONG", "[kernel] console killed", "[kernel] shell killed"):
         if wrong in text:
             problems.append(f"saw '{wrong}'")
-    for line in ("hog: the console was taken back", "[kernel] root exited",
+    # `hog` cannot say that its console was taken back: a program of the shell holds no right to the
+    # kernel's log, and the console it was lent is the one taken. It ends if it could still write
+    # (or had no notification): the shell then says it ended, and it is not "destroyed with its
+    # budget" below.
+    if re.search(r"\d+ hog (exited with code|ended without an exit code)", text):
+        problems.append("`hog` could still write to its console after it was taken back")
+    for line in ("[kernel] root exited",
                  "[kernel] demo exited",
                  # `end` destroys the program's budget: it goes, however it
                  # would not.
@@ -16037,15 +16060,16 @@ def wait_for_end(process, log, timeout):
 # root task (`usbroot`, `netroot`) do print `root: ` lines, under their own names.
 KERNEL_WORDS = frozenset(("root", "kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
 ROOT_COPIES = frozenset(("usbroot", "netroot"))
-TAGGED_LINE = re.compile(r"^\[([A-Za-z0-9_.-]{1,11})\] (?=([a-z0-9]+): )", re.MULTILINE)
+# Colour sequences the shell wrote just before may stand in front of the tag; they stay.
+TAGGED_LINE = re.compile(r"^((?:\x1b\[[0-9;]*m)*)\[([A-Za-z0-9_.-]{1,11})\] (?=([a-z0-9]+): )", re.MULTILINE)
 
 
 def untag(text):
     def strip(m):
-        tag, word = m.group(1), m.group(2)
+        tag, word = m.group(2), m.group(3)
         if word in KERNEL_WORDS and not (word == "root" and tag in ROOT_COPIES):
             return m.group(0)
-        return ""
+        return m.group(1)
     return TAGGED_LINE.sub(strip, text)
 
 
@@ -16063,6 +16087,8 @@ def check_untag():
     assert untag("[usbroot] root: usb: up\n") == "root: usb: up\n"
     assert untag("[netroot] root: net: up\n") == "root: net: up\n"
     assert re.search(r"^root: usb: up$", untag("[usbroot] root: usb: up\n"), re.MULTILINE)
+    # Colours written by the shell just before a tag do not hide it.
+    assert untag("\x1b[91m\x1b[0m[usbroot] root: usb: up\n") == "\x1b[91m\x1b[0mroot: usb: up\n"
     # A tag in the middle of a line, or too long, is left alone.
     assert untag("x [net] net: up\n") == "x [net] net: up\n"
     assert untag("[twelve-chars] net: up\n") == "[twelve-chars] net: up\n"
@@ -17022,7 +17048,7 @@ def aslr_problems(text, fixed):
     said = len(re.findall(r"^root: no good random number source: programs' addresses are weak", text, re.MULTILINE))
     if said != int(weak and not fixed):
         problems.append(f"weak addresses were said {said} times")
-    lines = re.findall(r"^loaded demo at (0x[0-9a-f]+) \(([^)\r\n]*)\)", text, re.MULTILINE)
+    lines = re.findall(r"^(?:\[shell\] )?loaded demo at (0x[0-9a-f]+) \(([^)\r\n]*)\)", text, re.MULTILINE)
     own = re.findall(r"demo: at code (0x[0-9a-f]+) stack (0x[0-9a-f]+) heap (0x[0-9a-f]+) windows (0x[0-9a-f]+)", text)
     if len(lines) != 3 or len(own) != 3:
         return problems + [f"wanted `demo` loaded three times, and each to say where it is: {lines}, {own}"], []

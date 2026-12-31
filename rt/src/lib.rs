@@ -191,6 +191,35 @@ pub fn set_sink(sink: fn(&[u8]) -> bool) {
     SINK.store(sink as usize, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Writes `bytes` to the console in slot 0, which the shell lends to what it starts
+/// (`user::link::shell::LENT_CONSOLE`), by the console protocol's `Write` (docs/terminal.md): the
+/// label `"CO" << 16 | 1`, the length in word 0 and the bytes, eight to a word, in the others. For a
+/// program that cannot link the `console` crate (`tls`); `user::early` has the full client. True if
+/// all of it was taken. A console taken back, or none in the slot, is false: there is nobody to tell.
+pub fn lent_console_write(bytes: &[u8]) -> bool {
+    const WRITE: u32 = 0x434f_0001;
+    const MOST: usize = 24;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let n = rest.len().min(MOST);
+        let mut words = [0u64; 4];
+        words[0] = n as u64;
+        for (i, &byte) in rest[..n].iter().enumerate() {
+            words[1 + i / 8] |= u64::from(byte) << (8 * (i % 8));
+        }
+        let Ok(answer) = call(0, &Message::new(WRITE, words), 0, NEVER) else {
+            return false;
+        };
+        // The error byte of the label is zero in an answer that took something.
+        let taken = usize::try_from(answer.words[0]).unwrap_or(0).min(n);
+        if answer.label >> 8 & 0xff != 0 || taken == 0 {
+            return false;
+        }
+        rest = &rest[taken..];
+    }
+    true
+}
+
 fn write_elsewhere(bytes: &[u8]) -> Result<(), Error> {
     match SINK.load(core::sync::atomic::Ordering::Relaxed) {
         0 => Err(Error::NoCapability),

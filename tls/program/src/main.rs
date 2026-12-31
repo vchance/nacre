@@ -310,6 +310,12 @@ fn self_test() {
 }
 
 fn main(argument: usize) {
+    // `run tls` is a program of the shell like any other: what it says goes to the console it was lent. The
+    // fetching helper is lent none, except in the test image (the shell's feature `tls-test-console`),
+    // where the slot holds the console and the measurements are said; elsewhere a write finds nothing and is dropped.
+    if argument != FETCH || cfg!(feature = "test-image") {
+        nacre_rt::set_sink(nacre_rt::lent_console_write);
+    }
     if argument != FETCH {
         self_test();
         return;

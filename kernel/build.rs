@@ -113,6 +113,11 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if cfg!(feature = "full-nvme-write") {
         features.extend(["--features", "never-format"]);
     }
+    // The test image of `tls` (feature `test-image` of the helper, below) is the one build whose shell
+    // lends the helper the console, to say its measurements: in no other build.
+    if cfg!(feature = "full-tls-test") {
+        features.extend(["--features", "tls-test-console"]);
+    }
     // The test kernel whose disk driver turns down one INFO: in no other build.
     if cfg!(feature = "full-nvme-mute-test") {
         features.extend(["--features", "mute-info-test"]);
@@ -198,6 +203,11 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     assert!(status.success(), "building the user programs failed");
     check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write || stick_save);
     if cfg!(feature = "shell") {
+        // The shell lends the helper a console (and holds this line) in the test image of `tls` and in no other build.
+        let shell = std::fs::read(target_dir.join(target).join("release").join("shell")).expect("missing user program");
+        let marker = "NACRE-SHELL-LENDS-A-CONSOLE-TO-TLS";
+        let lends = shell.windows(marker.len()).any(|at| at == marker.as_bytes());
+        assert_eq!(lends, cfg!(feature = "full-tls-test"), "the shell lends the TLS helper a console in a kernel that is not the test image of tls, or does not in the one that is");
         build_tls(target, &root, &out);
     }
     for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")).chain(stick_save.then_some("usbput")).chain(rt_report.then_some("rtlat")) {
