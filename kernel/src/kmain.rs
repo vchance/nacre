@@ -376,8 +376,6 @@ pub fn kmain() -> ! {
     arch::dma_report(SCHEDULER.dma_counts());
     report_lock(metrics);
     crate::services::report(&SCHEDULER);
-    #[cfg(feature = "slots-report")]
-    SCHEDULER.report_slots(&mut arch::Console);
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");

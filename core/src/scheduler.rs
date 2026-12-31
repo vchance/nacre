@@ -2162,12 +2162,6 @@ impl<H: Host> Scheduler<H> {
         self.world.next_id(H::core())
     }
 
-    /// What each budget took of the fixed tables, at most (`slots-report`).
-    #[cfg(feature = "slots-report")]
-    pub fn report_slots(&self, out: &mut impl fmt::Write) {
-        self.global().objects.report_slots(out);
-    }
-
     /// The counters of threads, domains and calls.
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
@@ -3693,6 +3687,27 @@ impl<H: Host> Locked<'_, '_, H> {
         record.generation
     }
 
+    /// Says what budgets took of the fixed tables at most, of what has changed
+    /// (`slots-report`: test kernels).
+    #[cfg(feature = "slots-report")]
+    fn say_slots(&self) {
+        use crate::object::slots;
+        self.g.objects.report_slots(|name, index, most, total| {
+            let one = |t| (slots::of(most, t), slots::of(total, t));
+            let (d, th, dma) = (one(Table::Domains), one(Table::Threads), one(Table::Dma));
+            match name {
+                Some(name) => self.s.log(format_args!(
+                    "slots: {name}: at most domains {}/{}, threads {}/{}, dma {}/{}",
+                    d.0, d.1, th.0, th.1, dma.0, dma.1
+                )),
+                None => self.s.log(format_args!(
+                    "slots: budget {index}: at most domains {}/{}, threads {}/{}, dma {}/{}",
+                    d.0, d.1, th.0, th.1, dma.0, dma.1
+                )),
+            }
+        });
+    }
+
     fn free_domain_slot(&self) -> Option<usize> {
         self.g.domains.iter().position(Option::is_none)
     }
@@ -3713,7 +3728,10 @@ impl<H: Host> Locked<'_, '_, H> {
     ) {
         self.g.objects.hold(budget);
         #[cfg(feature = "slots-report")]
-        self.g.objects.note_peak(budget, Some(name));
+        {
+            self.g.objects.note_peak(budget, Some(name));
+            self.say_slots();
+        }
         if let Some(object) = object {
             self.g.objects.hold(object);
         }
@@ -4055,6 +4073,8 @@ impl<H: Host> Locked<'_, '_, H> {
         drop(memory);
         self.g.objects.refund(budget, charged);
         self.g.objects.refund_slot(budget, Table::Domains);
+        #[cfg(feature = "slots-report")]
+        self.say_slots();
         if let Some(object) = object {
             self.release(object);
         }
