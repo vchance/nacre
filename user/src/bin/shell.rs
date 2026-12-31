@@ -295,10 +295,10 @@ struct OnStick {
     paths: alloc::vec::Vec<alloc::string::String>,
 }
 
-/// What a running program was handed: the paths it may read, as it opens
-/// them, and the libraries mapped into it.
+/// What a running program was handed: the paths, as it opens them, each with
+/// whether it may write there too, and the libraries mapped into it.
 struct Handed {
-    read: alloc::vec::Vec<alloc::string::String>,
+    paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     libraries: alloc::vec::Vec<alloc::string::String>,
 }
 
@@ -840,14 +840,18 @@ impl Jobs {
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
-        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, _)| path.as_str()));
-        let read = read.chain(start.files.iter().map(|(path, _)| *path));
-        let read = read.chain(start.on_stick.iter().flat_map(|s| &s.paths).map(alloc::string::String::as_str));
-        let handed: alloc::vec::Vec<alloc::string::String> = read.map(Into::into).collect();
+        // The same record as the program's handles are made from: a handed
+        // folder says whether it may be written, a file that was read may not.
+        let folders = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
+        let files = start.files.iter().map(|(path, _)| (*path, false));
+        // A stick's folder is handed over to be read and no more.
+        let sticks = start.on_stick.iter().flat_map(|s| &s.paths).map(|path| (path.as_str(), false));
+        let handed: alloc::vec::Vec<(alloc::string::String, bool)> =
+            folders.chain(files).chain(sticks).map(|(path, write)| (path.into(), write)).collect();
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.libraries.iter().map(|l| alloc::string::String::from_utf8_lossy(l.name).into_owned()).collect();
         if !handed.is_empty() || !libraries.is_empty() {
-            self.handed.push((self.number, Handed { read: handed, libraries }));
+            self.handed.push((self.number, Handed { paths: handed, libraries }));
         }
         self.jobs[start.place] = Some(Job {
             number: self.number,
@@ -1685,15 +1689,14 @@ impl System for Jobs {
         for n in 0..self.handed.len() {
             let number = self.handed[n].0;
             let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
-            let handed = core::mem::replace(&mut self.handed[n].1, Handed { read: Default::default(), libraries: Default::default() });
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { paths: Default::default(), libraries: Default::default() });
             let said = (|| {
                 writeln!(self, "{number} {}", job.name.text())?;
-                for (paths, how) in [(&handed.read, "read"), (&handed.libraries, "library")] {
-                    for path in paths {
-                        write!(self, "  {how}  ")?;
-                        print_bytes(self, path.as_bytes(), false)?;
-                        writeln!(self)?;
-                    }
+                let paths = handed.paths.iter().map(|(path, write)| (path, if *write { "read and write" } else { "read" }));
+                for (path, how) in paths.chain(handed.libraries.iter().map(|path| (path, "library"))) {
+                    write!(self, "  {how}  ")?;
+                    print_bytes(self, path.as_bytes(), false)?;
+                    writeln!(self)?;
                 }
                 Ok::<_, core::fmt::Error>(())
             })();

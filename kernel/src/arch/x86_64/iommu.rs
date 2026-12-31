@@ -559,34 +559,51 @@ impl State {
         let bar = u64::from(high) << 32 | u64::from(low);
         let base = bar & !0xf;
         // The registers are whole pages, inside what the processor can
-        // address: an entry past that would fault.
+        // address: an entry past that would fault. The first page here, the
+        // others where they are judged.
         let width = __cpuid(0x8000_0008).eax & 0xff;
-        let past = base.saturating_add(share::USB_REGISTERS as u64) > 1 << width.min(52);
+        let past = base.saturating_add(4096) > 1 << width.min(52);
         let why = if command & 2 == 0 {
             Some(Unread::NotDecoding)
         } else if low & 1 != 0 || base == 0 || base % 4096 != 0 {
             Some(Unread::NoBar)
         } else if past {
             Some(Unread::TooHigh)
-        } else if self.judge_span(at, (base, share::USB_REGISTERS as u64), &[]).is_err() {
-            // The value just read is the one judged and the one used.
-            Some(Unread::OnMemory)
         } else {
             None
         };
         if let Some(why) = why {
             return (share::Usb::unread(why), command, bar);
         }
+        // Its size is not known before the claim, since measuring writes, and
+        // another controller's registers may begin 16 KiB further on. So what
+        // is judged is the range from its base to the end of the page that is
+        // read, just before, and not all that might be: with the base in it, a
+        // neighbour that begins in between is met too. The value read above is
+        // the one judged and the one used.
+        let refused = core::cell::Cell::new(false);
+        // Bytes from the base that were judged good.
+        let good = core::cell::Cell::new(0);
         let read = share::usb_check(interface, |offset| {
             assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
-            let at = base as usize + offset;
-            window::with_registers(0, at & !4095, |page| {
+            let place = base as usize + offset;
+            let page = place & !4095;
+            let bytes = page + 4096 - base as usize;
+            if refused.get() || bytes > good.get() && self.judge_span(at, (base, bytes as u64), &[]).is_err() {
+                refused.set(true);
+                return u32::MAX;
+            }
+            good.set(good.get().max(bytes));
+            window::with_registers(0, page, |page| {
                 // SAFETY: a memory BAR that its function decodes: device
                 // registers, mapped uncached for this read, and the offset is
                 // in the page. Only read.
-                unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
+                unsafe { page.add(place & 4095).cast::<u32>().read_volatile() }
             })
         });
+        if refused.get() {
+            return (share::Usb::unread(Unread::OnMemory), command, bar);
+        }
         (read, command, bar)
     }
 
@@ -1734,7 +1751,7 @@ fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u6
         let memory = !matches!(bar.kind, pci::BarKind::Io);
         let size = bar.size.unwrap_or(0);
         if memory && bar.address != 0 {
-            // A size not known is taken as a page at least.
+            // A size not known is taken as a page at most (`pci::at_most`).
             // Its true size: `pci::judge` rounds to pages, and a BAR of 128
             // bytes does not reach into the next page.
             *whole = (bar.address, if size == 0 { pci::at_most(bar.address) } else { size });
@@ -1750,7 +1767,7 @@ fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u6
 }
 
 /// The memory BARs `function` has as they stand in its registers now, as base
-/// and bytes (a page at least, its size being unmeasured): what other
+/// and bytes (a page at most, its size being unmeasured): what other
 /// functions' ranges are taken to be when they have not been measured.
 fn programmed(space: &Space, function: &pci::Function) -> [pci::Span; 6] {
     let mut spans = [(0, 0); 6];
