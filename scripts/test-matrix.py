@@ -7967,7 +7967,8 @@ def run_wasm3(machine, name, log, timeout):
         f.write(virtio_gpt())
     command = on_disk(machine, disk)
     posix_pool(disk, files)
-    run = "run --mem 12M"
+    # The program file (3.85 MiB of the 4 MiB the shell reads) and `--mem` both come out of the shell's 16 MiB.
+    run = "run --mem 11M"
     script = [
         (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
         # Nothing given: no preopens at all.
