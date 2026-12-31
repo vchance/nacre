@@ -114,3 +114,45 @@ As before, until the cores are in their run loops.
 
 The screen's hand-over to a program (`DEVICE_MEMORY`) still fills and redraws
 under the world lock.
+
+## 12. Whole lines from pieces (proposed, not built)
+
+A call with a badge takes at most 32 bytes, so a longer line reaches the
+queue in pieces, and whatever is written between two of them ends the first:
+one line comes out as two, each with the name. Once the kernel need not write
+at once, it can put the pieces together and queue only whole lines.
+
+**Rule.** A piece of a badge that does not end in a line break is kept in a
+buffer of that badge and not queued. The line is queued as one entry when its
+break comes, when it reaches 256 bytes of text, or `HOLD` (proposed 100 ms)
+after its first piece. There are `HELD` buffers (proposed 8), one per badge
+at most. With all taken, a piece is queued as it is, as now. Text without a
+badge is never held.
+
+**Memory.** Per buffer: the badge (8), the length (2), the first piece's time
+(8) and 256 bytes of text, about 280 bytes; 8 of them about 2.2 KiB, static.
+
+**Time under the console lock.** A piece costs a search of `HELD` badges and
+a copy of at most 32 bytes. The call that completes a line also moves up to
+256 bytes and the header into the queue, where today it moves at most 32.
+Each append also looks for lines past `HOLD`. None of this is measured yet.
+
+**Who queues a line left open.** Whoever next takes the console lock to
+append or to write. An idle machine has nobody, so the earliest `HOLD` end
+joins the times a core arms its timer for (`write_due`).
+
+**What a program can do with it.**
+
+* Leave its line open: it shows `HOLD` late. A prompt printed this way is
+  late by that much.
+* Hold `HELD` badges' buffers, if it has that many print capabilities, or
+  several programs acting together: the others' long lines break in pieces
+  again, as they do now. Nothing is lost and nobody waits.
+* Keep a buffer for ever: it cannot. `HOLD` counts from the first piece, not
+  the last.
+
+**What changes besides.** A held line takes its place among kernel lines when
+it is queued, not when it began. The console program's write no longer ends
+it. A badge's share of the queue counts its held text. The flush at a panic,
+power-off or reset must queue the held lines first; a hang or a hardware
+reset loses them.
