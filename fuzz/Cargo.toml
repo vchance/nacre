@@ -16,6 +16,8 @@ ring = { package = "nacre-ring", path = "../ring" }
 loader = { path = "../loader" }
 console = { path = "../console" }
 pci = { path = "../pci" }
+fdt = { path = "../fdt" }
+nacre-gpt = { path = "../gpt" }
 iommu = { path = "../iommu" }
 nacre-fs = { path = "../fs" }
 nacre-files = { path = "../files" }
@@ -291,6 +293,20 @@ bench = false
 [[bin]]
 name = "posix_path"
 path = "fuzz_targets/posix_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt"
+path = "fuzz_targets/fdt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpt"
+path = "fuzz_targets/gpt.rs"
 test = false
 doc = false
 bench = false

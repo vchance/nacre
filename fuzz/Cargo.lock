@@ -319,6 +319,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdt"
+version = "0.1.0"
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -569,6 +573,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "console",
+ "fdt",
  "iommu",
  "libfuzzer-sys",
  "loader",
@@ -577,6 +582,7 @@ dependencies = [
  "nacre-fat",
  "nacre-files",
  "nacre-fs",
+ "nacre-gpt",
  "nacre-igb",
  "nacre-linker",
  "nacre-net",
