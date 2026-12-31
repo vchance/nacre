@@ -19,21 +19,22 @@ jobs:
           # A name `target-lexicon` reads: an unknown vendor, no OS. `target_os` still comes from the file.
           cp rust-std/x86_64-unknown-nacre.json rust-std/x86_64-nacre-none.json
           sed -i "s/x86_64-unknown-nacre.json/x86_64-nacre-none.json/" scripts/rust-std.py
-          for features in custom-virtual-memory runtime,custom-virtual-memory; do
-            echo "=== features: [$features]"
-            if python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going > build.log 2>&1; then
+          for variant in "false 2" "false 1" "true s"; do
+            export CARGO_PROFILE_RELEASE_LTO=${variant% *} CARGO_PROFILE_RELEASE_OPT_LEVEL=${variant#* }
+            features=runtime,custom-virtual-memory
+            echo "=== lto=$CARGO_PROFILE_RELEASE_LTO opt=$CARGO_PROFILE_RELEASE_OPT_LEVEL features: [$features]"
+            d=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release
+            if CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going > build.log 2>&1; then
               echo BUILT
-              d=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release
-              ls -l $d/w0-compile; size $d/w0-compile
-              CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features" >/dev/null 2>&1
-              ls -l $d/w0-compile
+              ls -l $d/w0-compile; size $d/w0-compile; strip -o stripped $d/w0-compile; ls -l stripped
               echo "--- std functions in it"
               nm -C --defined-only $d/w0-compile | grep -E " [tTwWdDbB] .*std::" | cut -d" " -f3- | sort > std.txt
               wc -l < std.txt
               grep -E "std::(sys::)?(fs|net|thread|process|time|sync|env|random|pipe|io::stdio|stdio)" std.txt | cut -c1-200 | head -150
-              echo "--- called from"
-              nm -C $d/w0-compile | grep -E "Instant.*now|SystemTime|available_parallelism" | cut -c1-200
+              echo "--- time and parallelism"
+              nm -C $d/w0-compile | grep -E "Instant|SystemTime|available_parallelism" | cut -c1-200 | head -20
             else
-              grep -v "Compiling\|Downloaded\|Downloading" build.log | cut -c1-200 | grep -v "^ *|\|^$" | head -150
+              grep -v "Compiling\|Downloaded\|Downloading\|^info" build.log | cut -c1-200 | grep -v "^ *|\|^$" | grep -v "process didn.t exit" | head -120
+              grep -o "crate-name [a-z0-9_]*" build.log | head -5
             fi
           done
