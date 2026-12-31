@@ -15,6 +15,10 @@ taken in for the POSIX layer and the programs that run on it
 fixed versions and hashes, and **never in a kernel image**. None is in yet; how
 that tree is held is written here when it comes.
 
+The owner's decision of 2026-12-31 adds a third: **Wasmtime**, for the WebAssembly runner
+(`docs/design-wasm-programs.md`), in a workspace of its own, `wasm/`, in the same `third_party/crates/`, **in programs only,
+never in the kernel**, and kept up to date by us (section "Wasmtime" below).
+
 ## What is where
 
 | Path | What |
@@ -38,12 +42,14 @@ not pinned with `=` or not from crates.io, a dev-dependency, and a `[patch]`.
 A **full** crate is the crates.io archive with these left out: `tests/`,
 `benches/`, `examples/`, `fuzz/`, `.github/`, `.gitignore`, `.gitattributes`,
 `Cargo.lock`, `Cargo.toml.orig`. Everything else, `build.rs` and every licence
-file included, is as the archive has it. A crate is full if a build of `tls/`
-needs it for one of the three bare targets or for Linux on x86-64 (the host tests).
+file included, is as the archive has it. A crate is full if a build of `tls/` needs it for one of the three bare targets or
+for Linux on x86-64 (the host tests), or a build of `wasm/` needs it for one of its two bare targets. `MANIFEST.txt` says which
+of the two (`tls`, `wasm`, `tls+wasm`), and `verify` compares that with what `cargo tree` says for each; a crate that `tls` did
+not build and `wasm` does (`serde`, `libc`, `cc`, ...) is therefore not a tripwire lost: it shows in the line as `wasm` only.
 
 A **stub** is a crate that cargo has to *find* in order to resolve the lock file
 offline but that no such build compiles (an optional dependency that is off; a
-Windows crate; `libc`, which only Apple's targets use). It has its own
+Windows crate; for `tls`, `libc`, which only Apple's targets use, but which `wasm/` compiles). It has its own
 `Cargo.toml`, its licence files, and one added `src/lib.rs` that is a
 `compile_error!`, and, if its `Cargo.toml` names a build script (`libc`, `ring`,
 `serde`, `serde_core` do), a `build.rs` that is the same `compile_error!`: a build that
@@ -56,13 +62,14 @@ file is missing), and cannot use something that looks like the crate. `verify` l
 
 For every folder in `third_party/crates/` it downloads the `.crate` from
 `static.crates.io`, checks that its SHA-256 is the one in
-`tls/Cargo.lock`, and compares file by file: each file there is
+the lock file of `tls/` or of `wasm/`, and compares file by file: each file there is
 byte-for-byte the archive's, nothing is there that the archive lacks, and each
 file the archive has and the tree lacks is one the rules above allow (it prints
 how many, by kind; `--list-pruned` prints every file). It checks the
 `.cargo-checksum.json` of each crate and `MANIFEST.txt` (hashes and counts), that
-the set of full crates is exactly what `cargo tree --workspace` gives for `tls/`, that
-cargo can resolve `tls/` from the tree alone, the layout of `third_party/`
+the set of full crates is exactly what `cargo tree --workspace` gives for `tls/` and `wasm/` together, and for each as `MANIFEST.txt` says,
+that cargo can resolve both from the tree alone, that the crates with a build script, the proc-macros and the files that are code
+are those of the lists in the script (below), the layout of `third_party/`
 (above), and that every copyright holder a vendored source names is in
 `THIRD-PARTY-NOTICES`. CI runs it on every change.
 
@@ -241,3 +248,46 @@ checks above instead, and is not counted in ours.
 - There is no `cargo fmt` check in CI; nothing formats `third_party/`.
 - `scripts/check-addresses.py` reads `user/src` only.
 - `.gitattributes` is untouched; the files are stored exactly as the archive has them.
+
+## Wasmtime
+
+The `wasm/` workspace (`docs/design-wasm-programs.md`) is held as `tls/` is: its own lock file, every outside dependency pinned with
+`=` in `wasm/Cargo.toml` alone, no build script or dev-dependency in a member, builds from `third_party/crates/` with no network
+(`wasm/.cargo/config.toml`, which `build-check` compares with its fixed content, and `build-check` refuses outside cargo
+configuration there as for `tls/`), the same compiler as `tls/` (`wasm/rust-toolchain.toml`; `verify` fails if the two differ). The
+crates of both workspaces are in one tree: a crate both need is there once, in full if either needs it.
+`scripts/third-party.py` reads both lock files.
+
+- **What it is.** Wasmtime 48 (the long-term-support line, security fixes to 2028) with `default-features = false` and the features
+  `runtime, component-model, component-model-async, pulley, anyhow`: no `std`, no virtual memory, no signals, no compiler. The
+  compiler (Cranelift) is not in this tree. It will run on a Linux machine, from a host tool that uses crates.io and is in no
+  image; **that tool is not written yet** (part 4 of W1).
+- **How many.** 53 outside crates are linked into the engine's probe on x86-64, 52 on AArch64 (W0, `docs/wasi-w0-results.md`
+  section 1); the tree holds more, because it also holds what only the build uses (proc-macros and what they use), and every crate
+  that a lock file names but no build compiles is a stub, as for `tls`.
+- **`cc` is compiled and runs, and compiles no C.** Wasmtime's runtime names it as a build dependency, for the assembly of its
+  fibers on Windows; the build scripts of `wasmtime` and `wasmtime-internal-fiber` call its `Build::new`, which looks for a compiler
+  and does not run one. `deny.toml` bans `cc` for every crate but those two, and CI builds `wasm/` with `CC` and `CXX` set to
+  `/bin/false`, so that a build script that did compile C would fail the build.
+- **`libc` is compiled for the bare targets.** `cargo tree -i libc --target x86_64-unknown-none` (and for AArch64; in the CI
+  log of the vendoring run of 2026-12-31) answers `libc` <- `wasmtime` <- `nacre-wasm-engine`: Wasmtime itself asks for it, and
+  nothing else does. Whether its code is called on a bare target is **not known**: there is no C library there, so it is most
+  likely declarations and constants only, but that is a guess, not a reading.
+- **Licence.** Its own crates are `Apache-2.0 WITH LLVM-exception`, which `deny.toml` allows; it only adds permissions.
+- **Updates.** Patch releases of the 48 line (security) are taken by editing the `=` pins, running `vendor` and `notices` on a
+  runner, and reading the diff; a move to the next long-term line is a stage of its own, decided by the owner. Advisories for
+  `wasm/` are checked every day with those of `tls/` (`daily.yml`) and on every change to the tree.
+- **No patch.** No crate is edited. If one has to be, it is a change to this file and the owner's yes first.
+
+### What runs at build time
+
+Of the full crates, `scripts/third-party.py` (`BUILD_SCRIPTS`, `PROC_MACROS`, `CODE_FILES`) lists by name and version the **24 with a
+build script** (anyhow, cpufeatures 0.3, curve25519-dalek, encoding_rs, generic-array, libc, libm, num-traits, object, proc-macro2,
+quote, rustls, rustversion, serde, serde_core, serde_json, target-lexicon, thiserror, wasmtime, wasmtime-internal-component-macro,
+-core, -fiber and -unwinder, zmij), the **9 proc-macros** (async-trait, curve25519-dalek-derive, multiversion_no_op, pulley-macros,
+rustversion, serde_derive, thiserror-impl, wasmtime-internal-component-macro, wasmtime-internal-versioned-export-macros), and the
+one file that is code and not text: `wit-component-0.254.2/libdl.so`, a WebAssembly module of 1,728 bytes that is a test fixture of
+`wit-component` (a crate the proc-macro of Wasmtime's component model uses at build time; nothing links or loads the file). `verify`
+fails if a full crate gains a build script, becomes a proc-macro or brings in code, or if one on the list is gone, so that an update
+that adds one is read before it is let in. The proc-macros and their helpers (`syn` in two versions, `quote`, `proc-macro2`,
+`wit-parser`, `wit-component`, `wasm-encoder`, ...) run on the build machine and are in no program.

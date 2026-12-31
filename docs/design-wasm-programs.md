@@ -1,0 +1,279 @@
+# WebAssembly as a program like any other
+
+Status: **a design; stage W1 was approved by the owner on 2026-12-31, with WASI 0.3 first** (0.1 comes after, not now), and
+Wasmtime in Nacre's main version: kept up to date by us, never in the kernel. The other stages are not decided. Written
+2026-12-31 for the owner's goal: *"I want to make wasm a first
+class citizen in Nacre. No different than running any other program."* The owner stays with Wasmtime and wants native code
+(JIT) considered. It builds on `docs/design-wasi.md` (the runner, the gate, the policy) and on the trial W0
+(`docs/plan-wasi-w0.md`, results in `docs/wasi-w0-results.md`; the trial's code is on the branch `wasi-w0`, which is not merged). No code was compiled or run for this
+text on the Mac. Every statement carries a mark:
+
+- **[R]** read in a source: a file here, or a page of Wasmtime 48.0.12 (linked or named).
+- **[M]** measured, in W0, on a GitHub runner (Linux, or Nacre under QEMU TCG as said).
+- **[G]** a guess or an estimate, with what it rests on.
+
+## 1. What "no different" means
+
+Today: `run [options] /bin/tool args`. The goal: `run [options] /bin/tool.wasm args`, and nothing else the person must know.
+
+| Point | For a native program today | For a `.wasm` | Same? |
+|---|---|---|---|
+| Told apart | The shell reads the file and the loader checks the ELF header **[R]** `docs/design-posix.md` 4.1; that the shell **decides** by content is the rule proposed here **[G]** | By content, the first four bytes `\0asm` and the version (module `01 00 00 00`, component `0d 00 01 00`) **[R]** the binary format. Never by the name | Same rule |
+| Options | `--mem`, `--read`, `--write`, `--space`, `--lib` | The same words, with the same meaning. `--mem` also bounds the engine and the component's own memories; `--lib` is refused (a component has no shared libraries) | Same, one refusal |
+| Policy file | `run --policy f.toml` **[R]** `docs/design-policy-file.md` (branch `policy-file`) | The same file and the same question "start it? y/n". `design-wasi.md` section 7 plans the same keys | Same |
+| Limits | Memory and threads of the domain; CPU share | The runner's domain carries them. The component's own limit is `--mem` too (a `ResourceLimiter`, **[G]** about 40 lines) | Same |
+| Console | Standard output through the console the shell lends | `wasi:cli/stdout` and `stderr` map to it; stdin the same **[G]** | Same |
+| Arguments, environment | The start block | `wasi:cli/arguments`, `environment` (a core module via `args_get`) | Same |
+| Files | The file service, folders by capability | `wasi:filesystem` preopens are the same folders. No more than `--read` and `--write` name | Same |
+| Exit status | The code in the start block; the shell prints it | `exit-with-code`, or the return of `run`. W0 saw `exit-with-code` refused as an unknown import, so this one is **to be written** **[M]** | Same once written |
+| `list`, `end`, `access` | The shell's | The runner **is** the program the shell lists. `access` shows the runner's folders; `end` ends its domain, so the component with it | Same, no work |
+| Programs that start programs | `posix_spawn` **[R]** `design-posix.md` section 6 | No spawn in WASI 0.3 as a standard. A component that needs one is refused unless a host interface is given (`nacre:spawn`) that starts only what the policy names, with the policy cut down, never wider **[G]** | **Differs**, on purpose |
+| Libraries | `--lib`, a shared file | None. A component is whole | **Differs**, by the format |
+| Threads | The domain's threads | One thread for the engine. A component's tasks are the engine's, on one thread **[R]** W0 and `design-wasi.md` section 3 | **Differs** |
+| Speed | Native | Pulley about 11 to 21 times slower than the same Rust code, on a real processor (Linux, and Nacre under KVM) **[M]**; up to 85 times under QEMU TCG, which slows an interpreter more than native code **[M]**. Native code: section 3 | **Differs** until native |
+
+**What a component adds.** Its imports are in the file and known before the first instruction. The shell can read them and
+say, before it asks "start it?": *"needs: files, the clock, the network; the policy gives files, the clock. Lacks: the network.
+Refuse, or start with that import turned to a refusal?"* A native program cannot say this; it learns what it lacks when it
+calls. **[R]** W0 used `define_unknown_imports_as_traps`, so a missing import is a plain refusal at call time too **[M]**.
+
+**What must stay different, and why.**
+
+1. **A compiled form exists.** A `.wasm` is not run as it is. Something turns it into Pulley or machine code first (section 3).
+   Native programs have no such step. The first start of a new file is slower; the next is not (the result is kept).
+2. **The compiled file is never taken from a person.** `design-wasi.md` took a `.cwasm` as input. Wasmtime trusts the
+   contents of a compiled file, so a crafted one takes over the runner **[R]** `design-wasi.md` section 2. Here the input is
+   the `.wasm`, and the compiled file is made on the machine. This removes a hostile input from the design.
+3. **One domain per program, always.** As today. The component's own sandbox is a second layer, not a replacement.
+
+## 2. Compiling on Nacre: what Cranelift needs
+
+A plain `.wasm` has to be compiled before it runs, even for Pulley, since Pulley code is made by the same compiler
+(Cranelift with the `pulley` target) **[R]**. W0 built a runner that only *loads* compiled files, with no compiler in it; the
+compiler ran on Linux, in `w0-compile` **[M]**. So for "no different" the compiler has to be on Nacre.
+
+**What Cranelift is.** Wasmtime's compiler: it turns WebAssembly into machine code for x86-64, AArch64, RISC-V and into
+Pulley bytecode. It is Rust, about the same project as Wasmtime and kept by the same people. One does not need it to run a
+compiled file; one does need it to make one.
+
+### 2.1 What keeps it from building without `std` (named places, 48.0.12)
+
+| # | Place | What | Mark |
+|---|---|---|---|
+| 1 | `crates/wasmtime/Cargo.toml` | `cranelift = ["dep:wasmtime-cranelift", "std", ...]`: the feature that brings the compiler **switches `std` on** | **[R]** |
+| 2 | same | `parallel-compilation = ["dep:rayon", "std"]`. Off by default for us; rayon is a thread pool over `std` | **[R]** |
+| 3 | `crates/environ/Cargo.toml` | the `compile` feature of `wasmtime-environ` has `'std'` in it, with `wasm-encoder`, `wasmprinter`, `gimli/write`, `object/write_core` | **[R]** |
+| 4 | `crates/cranelift/Cargo.toml` | `gimli = { features = ['std'] }` and `object = { features = ['write', 'std'] }` are written as plain dependencies, not behind a feature | **[R]** |
+| 5 | `crates/cranelift/src/lib.rs` | no `#![no_std]`, no `cfg(feature = "std")`: the crate is built against `std` throughout | **[R]** |
+| 6 | `cranelift-codegen` | has a `std` feature (default on) and is **checked upstream without it**: CI runs `cargo check -p cranelift-codegen --no-default-features --features x86,arm64,riscv64` on `x86_64-unknown-none`, and `cranelift-frontend --no-default-features` | **[R]** `main.yml`, step "Platform: x86_64-unknown-none" |
+| 7 | `cranelift-native` | detects the processor's features through `std`. Not needed for Pulley, where the target is fixed | **[G]** |
+| 8 | the glue that drives it: the thread of `Engine::precompile`, timing, the incremental cache (`incremental-cache` = `postcard`, `sha2`) | what in `wasmtime-cranelift` uses `std::` beyond 4 and 5 is **not counted** (a read of the whole crate was not done) | **[G]** |
+
+**Reading:** the code generator core is meant to be `no_std` and is tested so. The part that connects it to WebAssembly
+(`wasmtime-cranelift`, `wasmtime-environ` compile side) is not, and the manifest forces `std` on it in four places. The
+upstream CI builds that glue for `wasm32-wasip1` (which has `std`), not for a bare target **[R]**.
+
+### 2.2 Work, size and memory
+
+| Way | Work | Size of the compiler | Mark |
+|---|---|---|---|
+| **A. Patch the glue to `no_std`** (items 1 to 5, plus what 8 finds) | A fork kept against every Wasmtime release: **2,000 to 6,000 changed lines**, mostly `std::` to `core::`/`alloc::`, and moving the four forced features behind a flag. Upstream might take it; they accept `no_std` work for the runtime, none is known for the compiler | the same | **[G]** from counting the places above, not the lines |
+| **B. Run `w0-compile` as a program on a `std` port** | No Wasmtime change. The port: a Rust `std` target for Nacre. `design-posix.md` 3.2 puts it second, and out of tree it needs nightly and `-Z build-std` **[R]**. About 6,000 to 10,000 lines for threads, time, files, a memory map for the heap **[G]** | the same | **[G]** |
+| **C. Run it as a program on our C library** | Not possible: Cranelift is Rust. Only the C part of an engine (WAMR, wasm3) would go this way, and none of them has the component model | | **[R]** `design-wasi.md` section 3, table row for Wasmi |
+
+**Size.** `w0-compile` for Linux x86-64 is **18.5 MB** as built in W0 (release, with `std`, Pulley and the host's x86-64 backend,
+not stripped) **[M]**. The packed sources are 266 KB for `wasmtime-internal-cranelift` and 1.19 MB for `cranelift-codegen`
+**[R]** crates.io. With Pulley only and stripped, **[G]** 6 to 10 MiB. Either is over today's 4 MiB limit for a program
+file (section 5); the 18.5 MB build is over the shell's whole 16 MiB too.
+
+**Time and memory, measured on small inputs only.** `calc.wasm` (75 KB) compiled to Pulley in 0.07 s and `wait.wasm` (98 KB) in
+0.09 s, peak resident memory 14.5 and 14.9 MB **[M]**. Most of that memory is the compiler's own image, so the run says how
+big the compiler is, and almost nothing about how memory grows with the input. For a larger input the compiler holds the
+wasm, its IR for the function being compiled (it works function by function), and the whole output. **[G]** time grows about
+linearly (1 MB about 1 s, 20 MB about 20 s, one thread), memory by 2 to 4 times the wasm's size on top of the compiler. The
+table below is that guess; **it should be measured on a real 1 MB and 5 MB component before W4** (a job on a runner).
+
+| Component | Compiler memory **[G]** | Output **[G]** | Fits today? |
+|---|---|---|---|
+| 1 MB | about 25 MB (compiler 15 + 4 to 10) | 1.5 to 2.5 MB | No: the compiler alone is over the shell's 16 MiB |
+| 5 MB | about 35 to 50 MB | 8 to 12 MB | No |
+| 20 MB | about 100 to 150 MB | 30 to 50 MB | No, and over the 32 MiB a domain can map at once **[R]** `limits.md` 1.1 |
+
+**Which is less to keep up over the years.** A is a fork of the part of Wasmtime that changes most (every release moves
+Cranelift's interfaces). B keeps Wasmtime as it is and puts the cost in a port that has to follow Rust `std` instead, a
+moving target as well, but one the owner already plans (`design-posix.md`) and one that every other Rust program from
+crates.io then uses too. **Recommendation: B.** A only if the port is refused; it buys one thing, a compiler without `std`
+inside the runner, which the design does not want anyway (section 3).
+
+## 3. The translator, as a program with no rights
+
+Cranelift is the largest and most complex code in the design, and it reads hostile input. So it runs in a domain of its own
+with **no rights but its input and output**: no folder, no network, no clock but the one every program has, no print
+capability beyond a log line. A fault in it gives an attacker an empty domain.
+
+```
+person: run /bin/tool.wasm a b
+ shell: read, tell by content, hash (SHA-256)       -- shell: trusted
+ shell: look in the store for  hash + engine + target
+        found  -> go on
+        absent -> start `translate` with the wasm in a read-only object and an empty output object
+                  `translate` writes compiled bytes into the output object, ends (exit code says why it failed)
+                  shell: check size, store the bytes under the key
+ shell: start the runner, give it the compiled bytes, the policy's capabilities
+ runner: deserialize, instantiate, run
+```
+
+**The result is kept under the content's hash.** Key: `SHA-256(wasm)` + Wasmtime version + a hash of the `Config` (the flags that
+change the code) + target (`pulley64`, `x86_64`, `aarch64`). **By whom:** the shell, into a folder no program is handed
+(as `.nacre`, `docs/design-shared-libraries.md` section 3.3 **[R]**). **Who may trust it:** the runner, nobody else.
+No person puts a file there; a person can delete it (it is rebuilt). A compiled file in the store is exactly as
+trusted as the translator that made it; if the translator is taken over, every file it makes from then on is hostile code
+for its runner. That is why the translator is small in rights and why the store is keyed by hash: **a file made before the
+take-over stays good**, since its key is the content's hash and the compiler's version. Whether to **sign** the entries
+(so that a disk edited from outside is noticed) is the same question as `docs/design-signed-boot.md`; **[G]** not needed
+at first, since only the shell can write the store.
+
+### 3.1 Pulley or native first
+
+| Form | Needs from the kernel | Speed | Risk |
+|---|---|---|---|
+| **Pulley** | Nothing: the bytes are data in the runner's heap **[M]** W0 | 11 to 21x slower than native on a real processor (Linux; Nacre under KVM) **[M]**; 13 to 85x under TCG, which is noise from tiny native times **[M]** | A fault in the interpreter; no executable memory in any program |
+| **Native, mapped by the shell** | Nothing new: `MAP_INTO` with `READ|EXECUTE`, which the shell already uses for every ELF file **[R]** `abi/src/lib.rs` call 26, `docs/domains.md`. One memory object can be writable in the shell and executable in the runner **[R]** `design-posix.md` 4.1 and the domain test below | **[G]** 1.5 to 3 times native Rust | A crafted `.wasm` that tricks Cranelift into bad code is arbitrary code **in the runner**; the domain still holds |
+
+**Recommendation: Pulley first, native second, one key apart.** The target is part of the key, so a store can hold both; the
+runner tries native when the shell offers it and Pulley otherwise. Pulley needs no kernel, no shell code for executable
+memory, and nothing for unwinding. It is the form W0 proved **[M]**. Native is added when someone's workload shows the speed
+matters (section 6).
+
+### 3.2 What native code adds
+
+| Need | What | Mark |
+|---|---|---|
+| The shell maps the code | The runner cannot (no `CONTROL` on its own domain **[R]**). It writes into an object, asks the shell by endpoint. The shell **copies** into an object of its own, derives a capability without `WRITE`, `MAP_INTO` read-execute, answers with the address. The runner's capability to the copy never existed, so W^X holds for the object, not only for each mapping | **[R]** kernel facts, **[G]** the shell part, 300 to 500 lines |
+| Wasmtime accepts it | `CustomCodeMemory` has the three methods `required_alignment`, `publish_executable`, `unpublish_executable`; a raw deserialize path takes memory the host already placed. The no_std example of Wasmtime does this | **[R]** [`CustomCodeMemory`](https://docs.wasmtime.dev/api/wasmtime/trait.CustomCodeMemory.html), `examples/min-platform`; **[G]** that it works with `custom-virtual-memory` off |
+| Traps without signals | W0 runs Pulley with `signals_based_traps(false)`, the same setting native code would use, so every check is in the code: bounds in software, stack limit by a counter. Slower than signals (about 10 to 30% **[G]**) | **[R]** setting, **[G]** cost |
+| Unwinding | The custom platform file registers unwind information as a stub that does nothing **[R]** `vm/sys/custom/unwind.rs`. With no signals, a trap leaves by returning an error code, not by unwinding, which Cranelift's code supports **[G]** | **[G]** |
+| Instruction cache | x86 needs nothing; AArch64 the kernel does at `MAP_INTO` **[R]** `abi/src/lib.rs`, `kernel/src/arch/aarch64/user.rs` | **[R]** |
+| SSE | Cranelift emits SSE; programs are built soft-float, the kernel saves SSE state on switch **[R]** `kernel/src/arch/x86_64/fpu.rs` | **[R]** |
+| One file per processor | The key has the target. Baseline features only, for one image on any machine | **[G]** |
+
+**Is any kernel change needed?** For Pulley: none **[M]**. For native by the shell: none **[R]**, `MAP_INTO` read-execute exists
+and the host test shows one object executable in two domains and writable in neither
+(`core/src/tests/domains.rs`, `one_object_is_code_in_two_domains_and_need_stay_writable_nowhere` **[R]**). For a
+**compiler inside the runner** (a real JIT, code made while running): yes, a "write, then execute" permission, which today
+does not exist (`MAP_INTO` refuses both bits; `INVALID`, `core/src/scheduler.rs` near line 4963 **[R]**). It would need a
+way for a program to ask, a count of writable and executable mappings per object, a seal call that fails while a writable way
+in exists, a budget for code pages, and a policy key **[G]**. **Recommendation: do not build it.** The translator-as-a-program
+gives the same speed with no program that makes its own code, which keeps the rule "no program writes what it runs".
+
+## 4. Core modules and WASI 0.1, 0.2, 0.3
+
+What people really have (from the toolchains, **[G]** from knowledge of the ecosystem, not checked by reading today):
+
+| Form | Who makes it | What it needs from us |
+|---|---|---|
+| **Core module with WASI 0.1** (`wasm32-wasip1`, wasi-sdk C, TinyGo, many CLI tools, Lua, SQLite, ImageMagick builds) | The most programs today | One host with about 45 functions (`fd_read`, `fd_write`, `path_open`, `args_get`, `clock_time_get`, `proc_exit`, `random_get`...) **[G]**; no component model. Smallest to host. Pulley's component and async features are not needed, so the engine is smaller than W0's |
+| **Component, WASI 0.2** (`wasm32-wasip2`, componentize-py, jco) | Newer Rust, Python, JavaScript | The component model and the 0.2 interfaces (about 40 of them across `cli`, `io`, `filesystem`, `clocks`, `random`, `sockets`, `http`) with synchronous `wasi:io/poll` |
+| **Component, WASI 0.3** (`wasm32-wasip3`) | Rust 1.100 and later | The same with async `future`/`stream`. W0's target **[M]** |
+
+Wasmtime can wrap a 0.1 module as a component with an adapter and then run it through the 0.2 host **[G]**. That halves the
+host code (one set of interfaces) and costs the component model in the engine for every program.
+
+| Choice | Host code we write | Covers | Cost |
+|---|---|---|---|
+| 0.1 only | about 1,500 lines **[G]** | most existing tools | A dead end: 0.1 has no sockets that work like others, no async |
+| 0.2 plus 0.1 by the adapter | about 4,000 lines **[G]**; `wasmtime-wasi` is not usable (needs `std`, tokio; **[R]** `design-wasi.md`) | all but 0.3 | The adapter is a Wasmtime component we ship in the image |
+| 0.3 plus 0.2 plus 0.1 | about 7,000 lines **[G]** | everything above | 0.3's host side is the hard one (async `future`, `stream`, `Store::run_concurrent`), which W0 did for two functions |
+
+**Owner's decision (2026-12-31): 0.3 first; 0.1 after, not now.** My earlier recommendation was the other way round (0.1 has
+the most programs for the least host); the owner chose the interface the engine was proved with in W0. 0.2 comes with the
+adapter, whenever 0.1 does. The runner of W1 is built for components, and a core module later uses the same engine.
+
+## 5. Limits, and outside code
+
+**Limits that stand in the way.**
+
+| Limit | Value | Where | What it stops | Mark |
+|---|---|---|---|---|
+| A program file | 4 MiB | `storage.rs` line 812 | The compiler (18.5 MB as built **[M]**, 6 to 10 MiB stripped **[G]**). W0's runner was 2.68 MiB with two components inside **[M]** | **[R]** |
+| What a `run` program can have (`--mem`) | comes out of the shell's 16 MiB (`SHELL_PAGES` = 4096) | `user/src/bin/root.rs` line 840 | The 5 and 20 MB components, and the translator's memory | **[R]** |
+| Mapped at once | 32 MiB a domain | `docs/limits.md` 1.1 (this text may be older than the code) | A compiled 20 MB component read into the heap | **[R]** |
+
+**Raising them is a change to the shell's limits, outside W0**, and the owner's decision. What it would be: the file limit
+to 16 MiB; the shell's pool to 64 MiB, or a pool by policy (`--mem` above 16 MiB asks and is allowed only for named
+programs); the domain mapping limit to 128 MiB. **[G]** about 100 lines in `root.rs` and the shell, and the tests that
+check the numbers. W0 ran in 8 MiB of heap **[M]**.
+
+**Outside code in master.** Today: `third_party/crates/` holds the crates of TLS, vendored, pruned, hashed
+(`third_party/MANIFEST.txt`); never edited by hand; `deny.toml` checks licences; the C tree for the POSIX layer is allowed but
+has none yet **[R]** `docs/third-party.md`. Wasmtime and Cranelift would be the second exception and several times larger.
+
+| Question | Proposal | Mark |
+|---|---|---|
+| Where it lives | A workspace of its own, `wasm/` (as `tls/`), with the vendored crates in `third_party/crates/` beside the TLS ones, listed in the same `MANIFEST.txt`. `deny.toml` takes `Apache-2.0 WITH LLVM-exception` (D4 of the W0 plan, today on the branch only) | **[G]** |
+| How it is updated | One long-term line (48 now, to 2028), moved by the owner's yes; security patches of the line (48.0.x) taken by the script `vendor` and checked by `verify`. A move to the next line (60, a year from now) is a stage, not a chore | **[R]** `design-wasi.md` section 3 on lines |
+| Size of the tree | 53 outside crates are linked into the runner (x86-64; 52 on AArch64) **[M]** W0, counted with `cargo tree -e normal,no-proc-macro`; 23 more run only at build time on the host (proc-macros and what they use). Cranelift would add its own: **[G]** 25 to 40 more | **[M]**/**[G]** |
+| What is in an image | The shell and the **runner** (2.7 MiB **[M]**) if the owner wants `.wasm` from the first boot; the **translator** and the **cache folder** are files on a volume. An image of today holds only what boots | **[G]** |
+| What is a file on a volume | The translator (6 to 18 MB **[M]/[G]**), the adapter component (about 100 KB **[G]**), the store, the policy files, every user's `.wasm` | |
+
+**Unpatched code is a cost.** Nobody but us watches security releases of vendored crates. A weekly check that prints
+what `cargo audit` says about `wasm/Cargo.lock` runs on a GitHub runner (like `verify`), never on the Mac.
+
+## 6. Stages
+
+Each stage is useful alone. Lines are **[G]**.
+
+| Stage | What the person gets | Needs | Lines | Decision |
+|---|---|---|---|---|
+| **W0** (done) | Nothing to the person. The engine runs components on Nacre, no `std`, Pulley | **[M]** | about 1,500 (trial) | Results in `docs/wasi-w0-results.md` |
+| **W1 runner (approved 2026-12-31, WASI 0.3 only)** | `run [--policy a.toml] FILE` for a compiled component (compiled elsewhere, with `w0-compile` on a runner or a Linux machine), told by content, the policy, the console, clocks, random, arguments, exit status, the folders. It is run as a native program is: its rights are the run's rights, and it is never called sandboxed by WebAssembly. No network, no translator, no native code | ABI 6.0; the guard-page condition of 6.1 | 3,000 | Done as four small pull requests (outside code; runner; the start; how a person gets a compiled file) |
+| **W2 core modules, WASI 0.1** | `run /bin/tool.wasm` for the many existing tools, still compiled elsewhere | W1 | 2,000 | After W1, not now |
+| **W3 the shell names what lacks** | Says what the component imports and the policy does not give, before the question | W1 | 400 | Inside W1's third pull request |
+| **W4 translator** | `run /bin/tool.wasm` of a file that was **not** compiled elsewhere; the store; a first start slower, the next as fast | the compiler as a program (section 2, way B), the raised limits (section 5) | 1,500 plus the `std` port (**[G]** 6,000 to 10,000, owned by `design-posix`) | The port, the limits |
+| **W5 native** | The same, 1.5 to 3 times native speed | W4; shell code for `MAP_INTO` of the copy | 800 | If the speed matters |
+| **W6 0.2 and 0.3 hosts** | Components from Python and JavaScript, async | W1 | 3,000 and 3,000 | |
+
+**Owner's decisions, with a recommendation:**
+
+1. **Wasmtime in master, as the second outside-code exception?** **Decided yes, 2026-12-31** (53 outside crates linked, kept up
+   to date by us, never in the kernel).
+2. **Compiler on Nacre: way A (no_std fork), or B (`std` port)?** Recommend **B**, and not before the POSIX layer's `std` is
+   under way for its own sake. Until then W4 waits and W2 ships compiled files.
+3. **Raise 4 MiB and 16 MiB?** Recommend **yes**, at W4 and not before: a file limit of 16 MiB and an optional larger `--mem`
+   granted by policy.
+4. **Pulley first, native second?** Recommend **yes**.
+5. **A "write, then execute" permission for the runner?** Recommend **no**; the translator makes the code, the shell maps it.
+6. **Which WASI first?** **Decided: 0.3 first**, then 0.1 (and 0.2 with the adapter).
+
+## 6.1 A condition for W1: the stacks of a component's fibers
+
+W0 found that a component's fiber stacks come out of the runner's heap, and that **there is no guard page below them**.
+**[M]** The guest's own recursion is stopped by Pulley's stack limit (`deep` ended in "call stack exhausted" and the runner
+went on). **A host overflow is not stopped:** host frames (the engine's, and ours: a `func_wrap_concurrent` closure, a
+`ResourceLimiter`) run on the same stack, and nothing checks them. An overflow writes into the heap beside it, silently.
+It stays inside the runner's own domain, so it reaches no other program; but a hostile component could aim at it to
+corrupt the runner and then act with the runner's rights.
+
+**Whether we can give Wasmtime our own stacks.** **[R]** Yes, in the version we use:
+
+- `Config::with_host_stack(Arc<dyn StackCreator>)` is gated only on the `async` feature, not on `std` (`config.rs` 48.0.12).
+- `StackCreator::new_stack(size, zeroed) -> Result<Box<dyn StackMemory>, Error>`; its documentation says there should be at
+  least one guard page below the stack. `StackMemory` has `top()` (page aligned), `range()` and `guard_range()` (`runtime/stack.rs`).
+- The on-demand allocator uses it when set (`FiberStack::from_custom`), and the default path in the no-virtual-memory build,
+  which W0 runs, is `FiberStack::new`, heap memory with `guard_range() = None` (`crates/fiber/src/nostd.rs`: "without mmap or
+  guard pages").
+- Both traits are plain `alloc` Rust. **[G]** nothing in them needs `std`; not compiled.
+
+**On Nacre:** the creator maps a memory object with `MAP` at an address chosen from a range kept free, **leaving the page
+below unmapped**. There is no `mprotect`, and none is needed: a page nobody mapped faults, and the kernel ends the domain
+**[R]** `docs/faults.md` lines 11 and 72 (a fault with no handler ends the whole domain); the person sees "ended", not a corrupted run.
+The cost is address space and one `MAP` per stack, and `unmap` when the stack is freed (delete the capability **[R]**
+`abi/src/lib.rs`). A stack of 512 KiB is 128 pages **[M]** (W0 sets `async_stack_size(512 KiB)`).
+
+**How deep can host frames get?** **[G]** not measured. W0 sets the guest's limit to 256 KiB of the 512 KiB stack, so 256 KiB
+are left for host frames. The main stack used 20 KiB of 512 in the whole W0 run **[M]**, which says little about the fiber
+stacks: they were not measured. Before W1, a run that fills the guest limit and then calls the host from the deepest
+frame would give the figure; it is a test, not a design question.
+
+**Condition for W1, and for the runner (part 2 of W1), not for the engine crate of part 1:** the runner uses `with_host_stack` with a creator that maps its stacks with an unmapped page below, **and**
+a test that overflows a host frame on purpose and sees the domain end. Without both, W1 does not start.
