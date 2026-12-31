@@ -1,6 +1,7 @@
 THIRD-PARTY NOTICES
 
-Nacre's own code is Apache-2.0 (LICENSE). The `tls` program is built with the crates below, which
+Nacre's own code is Apache-2.0 (LICENSE). The `tls` program and the WebAssembly runner (`wasm/`) are built with
+the crates below, which
 are in third_party/crates/ unmodified (docs/third-party.md). This file is made by
 `scripts/third-party.py notices` and checked against the tree in CI: do not edit it by hand.
 Where a crate offers a choice (`MIT OR Apache-2.0`), the licence files it ships are all given.

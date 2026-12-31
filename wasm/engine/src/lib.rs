@@ -13,40 +13,58 @@ static TLS: [AtomicPtr<u8>; 2] = [AtomicPtr::new(null_mut()), AtomicPtr::new(nul
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasmtime_tls_get(slot: usize) -> *mut u8 {
+    hooks();
     TLS[slot].load(Relaxed)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
+    hooks();
     TLS[slot].store(ptr, Relaxed)
 }
 
-static NOW: AtomicUsize = AtomicUsize::new(0);
-static IDLE: AtomicUsize = AtomicUsize::new(0);
+/// What the program that links the engine gives it: functions, not a system's. The engine runs on one thread; `thread` says which
+/// (any number that is the same for one thread and differs between two), and every entry the runtime makes into the platform
+/// checks that it is still that one.
+pub struct Hooks {
+    /// A monotonic clock in nanoseconds.
+    pub now: fn() -> u64,
+    /// Called when everything waits; `until` is the earliest deadline of a pause under way (`u64::MAX` if none), and the
+    /// function may sleep until then.
+    pub idle: fn(until: u64),
+    /// The number of the thread that is running.
+    pub thread: fn() -> usize,
+}
 
-/// `now`: a monotonic clock in nanoseconds. `idle(until)`: called when everything waits; `until` is the earliest deadline
-/// of a pause under way (`u64::MAX` if none), and the hook may sleep until then.
-pub fn set_hooks(now: fn() -> u64, idle: fn(u64)) {
-    NOW.store(now as usize, Relaxed);
-    IDLE.store(idle as usize, Relaxed);
+static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(null_mut());
+/// The thread the engine runs on: set by `set_hooks`, checked by `hooks()`.
+static THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives the engine its functions, once, from the thread that will run it. A second call, or none before use, ends the program.
+pub fn set_hooks(hooks: &'static Hooks) {
+    let first = HOOKS.compare_exchange(null_mut(), core::ptr::from_ref(hooks).cast_mut(), Relaxed, Relaxed);
+    assert!(first.is_ok(), "set_hooks twice");
+    THREAD.store((hooks.thread)(), Relaxed);
+}
+
+/// The hooks, from the thread they were set on: the engine is for one thread (Wasmtime's own locks panic when two meet), and
+/// a call from another thread ends the program.
+pub fn hooks() -> &'static Hooks {
+    let at = HOOKS.load(Relaxed);
+    assert!(!at.is_null(), "set_hooks first");
+    // SAFETY: stored from a `&'static Hooks` by `set_hooks`, never changed.
+    let hooks = unsafe { &*at };
+    assert!((hooks.thread)() == THREAD.load(Relaxed), "the engine runs on one thread only");
+    hooks
 }
 
 pub fn now() -> u64 {
-    let at = NOW.load(Relaxed);
-    assert!(at != 0, "set_hooks first");
-    // SAFETY: stored from a `fn() -> u64` by `set_hooks`.
-    let f: fn() -> u64 = unsafe { core::mem::transmute::<usize, fn() -> u64>(at) };
-    f()
+    (hooks().now)()
 }
 
 /// What the program does when everything waits.
 pub fn idle(until: u64) {
-    let at = IDLE.load(Relaxed);
-    if at != 0 {
-        // SAFETY: stored from a `fn(u64)` by `set_hooks`.
-        let f: fn(u64) = unsafe { core::mem::transmute::<usize, fn(u64)>(at) };
-        f(until)
-    }
+    (hooks().idle)(until)
 }
 
 /// The one configuration, used by the compiler tool and by the runner: they must agree.

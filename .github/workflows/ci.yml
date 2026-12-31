@@ -338,20 +338,23 @@ jobs:
           command -v llvm-objdump
       - name: The program links for the bare targets, from the tree alone, with no vector code
         run: python3 -I scripts/third-party.py build-check
-      # The engine of the runner builds for the two bare targets from the tree alone, with no C compiler: a build script
-      # that asked for one would run /bin/false and fail (docs/third-party.md, "Wasmtime").
-      - name: The wasm/ engine links for the bare targets, from the tree alone, with no C compiler
+      # The engine of the runner builds, and is linted, for the two bare targets from the tree alone. `cc` is compiled and its
+      # `Build::new` is called by Wasmtime's build scripts (no C is compiled, and with CC and CXX set to /bin/false a build
+      # script that tried would fail). The program that links the engine is part 2 of the runner: only then is anything linked.
+      - name: The wasm/ engine builds and is linted for the bare targets, from the tree alone, with no C compiler
         env:
           CC: /bin/false
           CXX: /bin/false
         run: |
           cd wasm
           for t in x86_64-unknown-none aarch64-unknown-none; do
-            cargo build --locked --offline --release --target "$t" -p nacre-wasm-engine 2>&1 | tee "$RUNNER_TEMP/wasm-$t.log"
+            cargo build --locked --offline --release --target "$t" -p nacre-wasm-engine >"$RUNNER_TEMP/wasm-$t.log" 2>&1 || { cat "$RUNNER_TEMP/wasm-$t.log"; exit 1; }
+            cat "$RUNNER_TEMP/wasm-$t.log"
             if grep -E "Downloading|Downloaded|Updating (crates\.io|git)" "$RUNNER_TEMP/wasm-$t.log"; then
               echo "::error::the build of wasm/ fetched something" >&2
               exit 1
             fi
+            cargo clippy --locked --offline --target "$t" -p nacre-wasm-engine -- -D clippy::undocumented_unsafe_blocks -D warnings
           done
       - name: The existing checks do not see third_party/
         run: |

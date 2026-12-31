@@ -5,7 +5,7 @@ Wasmtime in Nacre's main version: kept up to date by us, never in the kernel. Th
 2026-12-31 for the owner's goal: *"I want to make wasm a first
 class citizen in Nacre. No different than running any other program."* The owner stays with Wasmtime and wants native code
 (JIT) considered. It builds on `docs/design-wasi.md` (the runner, the gate, the policy) and on the trial W0
-(`docs/plan-wasi-w0.md`, results in `docs/wasi-w0-results.md` on the branch `wasi-w0`). No code was compiled or run for this
+(`docs/plan-wasi-w0.md`, results in `docs/wasi-w0-results.md`; the trial's code is on the branch `wasi-w0`, which is not merged). No code was compiled or run for this
 text on the Mac. Every statement carries a mark:
 
 - **[R]** read in a source: a file here, or a page of Wasmtime 48.0.12 (linked or named).
@@ -275,5 +275,5 @@ are left for host frames. The main stack used 20 KiB of 512 in the whole W0 run 
 stacks: they were not measured. Before W1, a run that fills the guest limit and then calls the host from the deepest
 frame would give the figure; it is a test, not a design question.
 
-**Condition for W1:** the runner uses `with_host_stack` with a creator that maps its stacks with an unmapped page below, **and**
+**Condition for W1, and for the runner (part 2 of W1), not for the engine crate of part 1:** the runner uses `with_host_stack` with a creator that maps its stacks with an unmapped page below, **and**
 a test that overflows a host frame on purpose and sees the domain end. Without both, W1 does not start.

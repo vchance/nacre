@@ -57,9 +57,10 @@ deny = [
     { crate = "openssl", reason = "C library" },
     { crate = "openssl-sys", reason = "C library" },
     { crate = "native-tls", reason = "an operating system's TLS" },
-    # Wasmtime's runtime names `cc` as a build dependency, for the assembly of its fibers on Windows. It is in the tree and
-    # does not run here: the build of `wasm/` is done with CC and CXX set to /bin/false, which would fail it if any build script
-    # compiled C, and CI does so (docs/third-party.md, "Wasmtime"). No other crate may ask for it.
+    # Wasmtime's runtime names `cc` as a build dependency, for the assembly of its fibers on Windows. It is compiled, and the build
+    # scripts of `wasmtime` and `wasmtime-internal-fiber` call its `Build::new`; no C is compiled on the targets we build for.
+    # CI builds `wasm/` with CC and CXX set to /bin/false, which fails the build if a script tries (docs/third-party.md, "Wasmtime").
+    # No other crate may ask for it.
     { crate = "cc", reason = "no crate compiles C: nothing may need a C compiler", wrappers = ["wasmtime", "wasmtime-internal-fiber"] },
     { crate = "getrandom", reason = "entropy comes from the kernel through the provider's hook, not from the OS API", wrappers = [] },
 ]

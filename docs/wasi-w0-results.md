@@ -1,7 +1,7 @@
 # W0 results: Wasmtime without `std`, on Nacre
 
-Status: **the trial is done on the branch `wasi-w0`. Nothing is merged.** Written 2026-12-31. Plan: `docs/plan-wasi-w0.md`;
-the design that follows from it: `docs/design-wasm-programs.md` on the branch `wasi-design`. Everything here was
+Status: **the trial is done. Its code is on the branch `wasi-w0` and is not merged; this note is.** Written 2026-12-31. Plan: `docs/plan-wasi-w0.md`;
+the design that follows from it: `docs/design-wasm-programs.md`. Everything here was
 **[M]** measured on GitHub runners (nothing ran on the Mac), or **[R]** read, or **[G]** a guess. Runs:
 Linux checks 52956179703 and 52959841202/52960400940; Nacre under QEMU TCG: 52957096696 (one boot) and 52957987746
 (`repeat=3`); Nacre under KVM: 52960647782.

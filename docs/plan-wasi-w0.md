@@ -193,7 +193,7 @@ a recompile of the host tool on an engine update (design 4); or that vendoring t
 
 ## 9. Sources
 
-Design: `docs/design-wasi.md` on `origin/wasi-design`. Wasmtime 48.0.12: releases
+Design: `docs/design-wasi.md`. Wasmtime 48.0.12: releases
 <https://github.com/bytecodealliance/wasmtime/releases>; `crates/wasmtime/Cargo.toml`, `build.rs`,
 `src/runtime/vm/sys/custom/capi.rs`, `crates/fiber/{Cargo.toml,build.rs,src/lib.rs,src/nostd.rs}`, `Cargo.toml`,
 `docs/stability-tiers.md`, `.github/workflows/main.yml`, `examples/min-platform/{README.md,embedding/*}`, all under
