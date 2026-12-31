@@ -1091,9 +1091,9 @@ pub trait System: Write {
         Err(Failure::Said("there is no file system"))
     }
     /// Starts a program with what a policy file gives, if that is wanted when
-    /// it has been shown, and returns its number: `None` if it is not, or was
-    /// only to be shown.
-    fn policy(&mut self, _asked: Asked<'_>) -> Result<Option<u32>, Failure> {
+    /// it has been shown, and returns its number. One that is not wanted, or
+    /// was only to be shown, is [`Failure::Reported`].
+    fn policy(&mut self, _asked: Asked<'_>) -> Result<u32, Failure> {
         Err(Failure::Said("there is no file system"))
     }
     /// Reports the start of program `number`, after `run`. A system whose
@@ -1271,11 +1271,10 @@ pub fn execute(
             Err(failed) => outcome(system, Err(failed)),
         },
         Ok(Command::Policy(asked)) => match system.policy(asked) {
-            Ok(Some(number)) => {
+            Ok(number) => {
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Ok(None) => Ok(()),
             Err(failed) => outcome(system, Err(failed)),
         },
         Ok(Command::End(number)) => match system.end(number) {

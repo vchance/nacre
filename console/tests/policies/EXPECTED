@@ -4,6 +4,7 @@
 # there (Apache-2.0). Each is for a component, and asks for what stage 1 has not: a program is refused all of them.
 above.toml: refused line 2: [permissions] fs.write: --read and --write take the path of a file or folder: no / at its end, 32 names at most
 all.toml: read /opt/p/luts; read /w/docs/b; read photos:album; change /w/a folder; library /lib/libz.so.1; memory 999424; space 1024; linked
+backslash.toml: refused line 2: [permissions] fs.read: a path with \ is not taken
 design.toml: read /src; change /out; memory 8388608
 empty-lists.toml: nothing
 env.toml: refused line 2: [permissions] env.HOME: not supported yet

@@ -175,6 +175,9 @@ impl<'a> Policy<'a> {
                 let absolute = path.starts_with('/') || At::typed(path).volume.is_some();
                 let why = match () {
                     () if path.contains('*') => Some("a path with * is not taken: a folder goes with all in it"),
+                    // On a stick `\u{2e}` is another way to type a dot: what is
+                    // shown must be what is meant.
+                    () if path.contains('\\') => Some("a path with \\ is not taken"),
                     () if path.contains('"') => Some("a path with \" is not taken"),
                     () if path.chars().any(|c| c.is_control() && c != '\t') => Some("a control character"),
                     () if !absolute => Some("a path begins with / or with a volume's name"),
@@ -358,7 +361,7 @@ pub enum How {
 #[derive(Clone, Copy, Debug)]
 pub struct Given<'s> {
     pub how: How,
-    /// Where it is: resolved, and with the volume's own name.
+    /// Where it is: resolved, and on a stick with what that is called.
     pub path: &'s str,
     /// What the program opens it as, where that is another path.
     pub opened: Option<&'s str>,
