@@ -1,0 +1,6 @@
+[permissions]
+fs.read = ['V-0:\u{2e}\u{2e}/a']
+[determinism]
+enabled = false
+[signature]
+required = false

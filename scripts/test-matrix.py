@@ -7065,6 +7065,102 @@ def lib_refused_case(elf):
             "lib/missing.so": plugin_so("missing"), "plugin.lua": PLUGIN_SCRIPT}, script
 
 
+# What a program with a policy finds (docs/design-policy-file.md): what the policy gives, and nothing beside it.
+POLICY_SCRIPT = b"""local function open(path, mode)
+  local file = io.open(path, mode)
+  if not file then return "not there" end
+  if mode == "w" then file:write("made") file:close() return "written" end
+  local line = file:read("l")
+  file:close()
+  return line
+end
+print("src: " .. open("/src/a", "r"))
+print("src to change: " .. open("/src/a", "w"))
+print("out: " .. open("/out/made", "w"))
+print("policy: " .. open("/etc/tool.toml", "r") .. ", to change: " .. open("/etc/tool.toml", "w"))
+print("library: " .. tostring(package.loadlib("/lib/vector.so", "luaopen_vector") ~= nil))
+os.exit(7)
+"""
+POLICY_REST = "[determinism]\nenabled = false\n[signature]\nrequired = false\n"
+
+
+def lib_policy_case(elf):
+    """`run --policy` and `inspect --policy`. The answers that start nothing come first: the one program that does start is
+    number 1. A `y` typed before the question is none, and is no command either."""
+    policy = ("[permissions]\nfs.read = [\"/etc/../src\", \"${script}\"]\nfs.write = [\"${plugin_dir}/../out\"]\n"
+              "[limits]\nmemory = \"8MiB\"\n[nacre]\nspace = \"1MiB\"\nlibs = [\"/lib/vector.so\"]\n" + POLICY_REST)
+    files = {"bin/lua": elf, "lib/vector.so": plugin_so("vector"), "policy.lua": POLICY_SCRIPT, "src/a": b"from src\n",
+             "out/first": b"", "etc/tool.toml": policy.encode(),
+             "etc/self.toml": ("[permissions]\nfs.write = [\"${where}\"]\n" + POLICY_REST).encode(),
+             "etc/bad.toml": ("[permissions]\nfs.raed = [\"/src\"]\n" + POLICY_REST).encode(),
+             "etc/large.toml": b"#" * 65537,
+             "etc/library.toml": ("[permissions]\nfs.write = [\"/lib\"]\n[nacre]\nlibs = [\"/lib/vector.so\"]\n" + POLICY_REST).encode(),
+             # One name in the pool and on the stick: which it is has to be shown.
+             "vector.so": plugin_so("vector"),
+             "etc/stick.toml": ("[nacre]\nlibs = [\"/vector.so\"]\n" + POLICY_REST).encode()}
+    # A list of two screens, whatever the size of the terminal.
+    deep = ["/".join([letter * 250] * 3) for letter in "abc"]
+    files.update({path + "/file": b"" for path in deep})
+    files["etc/long.toml"] = (f"[permissions]\nfs.read = {json.dumps(['/' + path for path in deep])}\n" + POLICY_REST).encode()
+    words = "--policy /etc/tool.toml --var script=/policy.lua /bin/../bin/lua /policy.lua\r"
+    shown = ["/bin/lua may", "read             /src\n", "read             /policy.lua\n", "read and change  /out\n", "library          /lib/vector.so\n",
+             "store            1 MiB at most", "memory           8 MiB\n", "console          this one", "clock            time since the start (every program can read it)",
+             "not              date and time, random numbers, network"]
+    question = shown + ["start it? y/n "]
+    own = lambda where, policy="/etc/self.toml": f"run --policy {policy} --var where={where} /bin/lua\r"
+    pool = lambda log: re.findall(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", log)[-1]
+    named = lambda path: lambda log: own(pool(log) + ":" + path)
+    long = "run --policy /etc/long.toml /bin/lua\r"
+    more = "-- Enter for more, q and Enter to stop -- "
+    itself, program = "the program could change the policy file itself", "the program could change the program itself"
+    script = [
+        (["nacre shell; type help", "> "], "inspect " + words),
+        (shown + ["> "], "run " + words + "y\ry"),
+        (question, "\r"),
+        (["not started", "> "], "run " + words),
+        (question, "\x03"),
+        (["not started", "> "], "run " + words),
+        (question, "\x04"),
+        (["not started", "> "], "run " + words),
+        # Its last part, as the console gives it, is a `y` alone.
+        (question, "n" * 24 + "y\r"),
+        (["not started", "> "], own("/etc")),
+        ([itself, "> "], own("/bin/../etc/./self.toml")),
+        ([itself, "> "], own("/bin")),
+        ([program, "> "], own("/bin/lua")),
+        ([program, "> "], "volumes\r"),
+        (["Nacre pool", "> "], named("etc")),
+        ([itself, "> "], named("x/../bin")),
+        ([program, "> "], lambda log: f"alias mine {pool(log)}\r"),
+        (["> "], own("mine:etc")),
+        ([itself, "> "], "run --policy /etc/library.toml /bin/lua\r"),
+        (["the program could change one of its libraries", "> "], "inspect --policy /etc/stick.toml /bin/lua\r"),
+        (["library          /vector.so\n", "> "], "default VOLUME-0000\r"),
+        # A library with no volume's name is now the stick's.
+        (["paths with no name are on VOLUME-0000", "> "], "inspect --policy mine:etc/stick.toml mine:bin/lua\r"),
+        (["/bin/lua may", "library          VOLUME-0000:vector.so\n", "> "], "default\r"),
+        (["paths with no name are on the pool", "> "], long),
+        (["/bin/lua may", more], "q\r"),
+        (["not started", "> "], long),
+        # What is typed at one question is no answer to the next.
+        ([more], "\ry\r"),
+        (["not              date and time", "start it? y/n "], "\x03"),
+        (["not started", "> "], "run --policy /etc/tool.toml --var script=/a --var other=/b /bin/lua\r"),
+        (["--var gives a variable that the policy does not use: other", "> "], own("/.nacre")),
+        (["what is in .nacre is the shell's", "> "], own("/none")),
+        (["no such file or folder", "> "], own("/out", "/etc/none.toml")),
+        (["the policy: no such file or folder", "> "], own("/out", "/etc/large.toml")),
+        (["too large a policy: 64 KiB at most", "> "], own("/out", "/etc/bad.toml")),
+        (["/etc/bad.toml: line 2: [permissions] fs.raed: unknown key", "> "], "run --read /src " + words),
+        (["--policy says all a program gets", "> "], "run " + words),
+        (question, "y\r"),
+        (["src: from src", "src to change: not there", "out: written", "policy: not there, to change: not there",
+          "library: true", posix_said(1, "lua", 7), "> "], "show /out/made\r"),
+        (["made", "> "], None),
+    ]
+    return files, script
+
+
 # Where `scripts/lib-needed.py` leaves the shipped libraries, and zlib and its programs.
 LIB_NEEDED = os.path.join(ROOT, "target", "lib-needed")
 
@@ -7338,7 +7434,7 @@ def run_lib_list(machine, name, log, timeout):
     return "".join(texts), problems
 
 
-LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case, "needed": lib_needed_case}
+LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case, "policy": lib_policy_case, "needed": lib_needed_case}
 
 
 def lib_little_left(process, log, timeout):
@@ -7380,8 +7476,8 @@ def lib_little_left(process, log, timeout):
 
 def lib_machine(what, note):
     name = f"x86-full-lib-{what}"
-    # `plugin` has a stick too, and so the USB controllers of the `copy` lines.
-    base = usb_keyboard_machine(name, "full", note) if what == "plugin" else shell_files_machine()
+    # These have a stick too, and so the USB controllers of the `copy` lines.
+    base = usb_keyboard_machine(name, "full", note) if what in ("plugin", "policy") else shell_files_machine()
     runner = run_lib_list if what == "list" else run_posix
     return dict(base, name=name, runner=runner, what=what, note=note, c=True, libs=what in ("needed", "list"))
 
@@ -7699,7 +7795,7 @@ def run_posix(machine, name, log, timeout):
         files, on_stick, stick_run, stick_script = posix_stick_case(elf)
     else:
         files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
-        on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what == "plugin" else None
+        on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
@@ -7718,7 +7814,7 @@ def run_posix(machine, name, log, timeout):
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
         ] + stick_script
-    elif what == "plugin":
+    elif what in ("plugin", "policy"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -16178,7 +16274,7 @@ def main():
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
-        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("policy", "`run --policy` shows what a file gives a program and asks; only `y` starts it"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),

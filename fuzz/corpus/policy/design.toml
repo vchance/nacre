@@ -1,0 +1,13 @@
+# The example of docs/design-policy-file.md, section 1.
+[permissions]
+fs.read  = ["/src"]
+fs.write = ["/out"]
+
+[limits]
+memory  = "8MiB"
+
+[determinism]
+enabled = false          # a native program runs on the real clock
+
+[signature]
+required = false         # nobody has signed it

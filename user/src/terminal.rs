@@ -80,8 +80,12 @@ pub enum Failed {
 
 impl Client {
     fn ask(&self, request: Request, cap: Option<u64>) -> Result<Reply, Failed> {
+        self.ask_until(request, cap, NEVER)
+    }
+
+    fn ask_until(&self, request: Request, cap: Option<u64>, deadline: u64) -> Result<Reply, Failed> {
         let message = to_message(&request.encode(), cap);
-        let answer = call(self.endpoint, &message, 0, NEVER).map_err(Failed::Call)?;
+        let answer = call(self.endpoint, &message, 0, deadline).map_err(Failed::Call)?;
         match Reply::decode(&from_message(&answer).0) {
             Ok(Reply::Failed { error, .. }) => Err(Failed::Refused(error)),
             Ok(reply) => Ok(reply),
@@ -107,8 +111,15 @@ impl Client {
     }
 
     pub fn read(&self) -> Result<Input, Failed> {
+        self.read_until(NEVER)
+    }
+
+    /// [`Self::read`], given up at `deadline`. **The console still has the
+    /// read then**, and gives it what comes next, which is lost: a
+    /// [`Self::reset`] ends it.
+    pub fn read_until(&self, deadline: u64) -> Result<Input, Failed> {
         let max = protocol::DATA as u8;
-        match self.ask(Request::Read { max }, None)? {
+        match self.ask_until(Request::Read { max }, None, deadline)? {
             Reply::Input {
                 interrupted: true, ..
             } => Ok(Input::Interrupted),
@@ -116,6 +127,11 @@ impl Client {
             Reply::Input { data, .. } => Ok(Input::Data(data)),
             _ => Err(Failed::Garbled),
         }
+    }
+
+    /// Sets how input is handled, until the next reset.
+    pub fn mode(&self, mode: protocol::Mode) -> Result<(), Failed> {
+        self.ask(Request::Mode(mode), None).map(drop)
     }
 
     /// The terminal's rows and columns; 0 by 0 where it cannot say.
