@@ -129,12 +129,6 @@ fn gone(budget: u64) {
     let _ = delete(budget);
 }
 
-/// [`start`] for the file service on a partition, on a deeper stack, with its
-/// budget kept: the child and the budget.
-fn start_files_kept(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<(u64, u64)> {
-    start_on_kept(boot, "files", argument, capabilities, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
-}
-
 /// [`start`] for the file service on a partition, on a deeper stack.
 fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
     let (child, budget) = start_files_kept(boot, argument, capabilities)?;

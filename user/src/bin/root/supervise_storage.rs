@@ -29,7 +29,7 @@ use user::{
     revoke, wait_until,
 };
 
-use super::{FILES_GRANT, PAGES, SHELL_GRANT, VIRTIO_PATIENCE, give, sleep_until, start, start_files_kept, start_on_kept, start_shell, Terminal};
+use super::{FILES_GRANT, PAGES, files_pages, SHELL_GRANT, VIRTIO_PATIENCE, give, sleep_until, start, start_files_kept, start_on_kept, start_shell, Terminal};
 
 /// What wakes the supervisor: bits of one notification.
 mod ev {
