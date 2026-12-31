@@ -86,7 +86,11 @@ mod usbreport;
 mod usb;
 
 /// Whether the programs it starts print as lines of their own, each tagged
-/// with its name: in a kernel with the shell. Set once, before the first start.
+/// with its name (`docs/design-write-capability.md`). Off: the test matrix
+/// anchors lines of the programs of the kernels with the shell (`^net: `),
+/// which a tag in front would break, so the tag waits for the matrix to take one.
+/// A program holding a badged capability passes it on with that badge, so only
+/// the first root task may turn this on.
 static TAGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
@@ -191,7 +195,7 @@ fn start_image_kept(
     // What it prints goes out as its own lines, tagged with its name, in a
     // kernel with the shell; in the others as it is, for the tests' scripts.
     let badge = if TAGGED.load(Relaxed) { abi::print::badge(name) } else { 0 };
-    gives[capabilities.len() + 1] = give(PRINT_SLOT as u64, abi::PRINT_SLOT as u64, WRITE, badge);
+    gives[capabilities.len() + 1] = give(abi::PRINT_SLOT as u64, abi::PRINT_SLOT as u64, WRITE, badge);
     let program = Program {
         name,
         image,
@@ -2444,6 +2448,12 @@ fn main(argument: usize) {
         usb::sender();
         return;
     }
+    // The kernel's print capability is in the boot slot of the first of these
+    // only; each of them and the programs it starts have it in `abi::PRINT_SLOT`,
+    // where `rt` looks, and derive from it there.
+    if argument == 0 {
+        let _ = user::derive_at(PRINT_SLOT as u64, WRITE, 0, abi::PRINT_SLOT as u64);
+    }
     // The seed is this program's alone: taken and given up before any other
     // program exists, and before anything is mapped, as where this program
     // maps comes from it. The supervisors, which the kernel did not start,
@@ -2503,7 +2513,6 @@ fn main(argument: usize) {
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
-        TAGGED.store(true, Relaxed);
         if let Err(what) = interactive(&boot) {
             println!("root: could not start the shell: {what}");
         }
