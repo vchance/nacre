@@ -7125,11 +7125,13 @@ end
 print("reached: " .. reached)
 """.encode()
 # What no command line may hand over for writing: the list's folder, however it
-# is spelled, and the top folder, which holds it.
+# is spelled, and the top folder, which holds it. A spelling that says "a
+# folder" by its end (`/`, `..`, a volume alone) is no name `--write` takes, and
+# every spelling of the top folder is one of those.
 REACH_REFUSED = [(f"run --write {path} /bin/lua\r", "what is in .nacre is the shell's") for path in (
-    "/.nacre", ".nacre", "/.nacre/", "//.nacre", "/./.nacre", "/out/../.nacre", "disk:.nacre", "disk:/.nacre/",
-    "/.nacre/libraries")] + [(f"run --write {path} /bin/lua\r", "the top folder is not handed over") for path in (
-    "/", "/out/..", "disk:", "/.nacre/..")]
+    "/.nacre", ".nacre", "//.nacre", "/./.nacre", "/out/../.nacre", "disk:.nacre", "disk:x/../.nacre",
+    "/.nacre/libraries")] + [(f"run --write {path} /bin/lua\r", "no / at its end") for path in (
+    "/.nacre/", "disk:/.nacre/", "/", "/out/..", "disk:", "/.nacre/..", "disk:out/..")]
 
 
 def lib_list_boots(built):
