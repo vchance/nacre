@@ -58,3 +58,29 @@ fn mark_clear_and_give_up_under_power_cuts() {
         }
     }
 }
+
+/// The attributes of a file made without history, as a kept commit names them,
+/// after they have changed: as in format 1.
+#[test]
+fn a_file_without_history_keeps_the_attributes_a_commit_names() {
+    let read = |version| {
+        let options = FormatOptions { version, ..FormatOptions::default() };
+        let mut fs = Fs::format(MemDevice::new(1024), options).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NO_HISTORY).unwrap();
+        fs.set_attr(&mut txn, &file, "user.a", Some(b"first")).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let kept = fs.head();
+        let mut txn = fs.begin();
+        fs.set_attr(&mut txn, &file, "user.a", Some(b"second")).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let dir = fs.open_at(&root, kept).unwrap();
+        let found = fs.lookup(None, &dir, "f").and_then(|file| fs.get_attr(None, &file, "user.a"));
+        println!("format {version}: {found:?}");
+        found
+    };
+    let (one, two) = (read(1), read(2));
+    assert_eq!(one, Ok(Some(b"first".to_vec())));
+    assert_eq!(two, one);
+}
