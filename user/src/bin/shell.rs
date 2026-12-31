@@ -106,6 +106,15 @@ const COMPONENT: &str = "component";
 const COMPONENT_LEAST: usize = 8 << 20;
 /// The most of a compiled component the runner maps (`wasm/runner/src/run.rs`, `AT`): less than a program may be (`storage::PROGRAM_MOST`).
 const COMPONENT_MOST: usize = 4 << 20;
+/// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
+const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
+/// The most of a file `--input` takes: as much as a compiled component may be, and so as much as the translator reads.
+const INPUT_MOST: usize = 4 << 20;
+/// The name the file of `--input` is handed over under: a `start::kind::FILE`, told from one a person gave with `--read` by the shell,
+/// which refuses a `--read` of that name beside it.
+const INPUT_NAME: &str = "input";
+/// Where the output of a run is read when the program has ended (and written, once, when it is made ready).
+const OUTPUT_AT: Spot = user::spot!(0x4e00_0000, nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
 const LIBRARY_1: Spot = user::spot!(0x4800_0000, PART);
 const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
@@ -248,6 +257,13 @@ impl Notes {
     }
 }
 
+/// The output of a run: the shell's own capability of the object (the program has a copy of it), and the file it becomes.
+struct Output {
+    memory: u64,
+    /// The path as resolved, for what is said, and as it is for the pool without the first `/`.
+    path: alloc::string::String,
+}
+
 /// What a job is called: the image's name, or the last part of the file's
 /// path, as much of it as the kernel keeps of a domain's.
 #[derive(Clone, Copy)]
@@ -305,6 +321,8 @@ struct Start<'a> {
     asked: usize,
     /// The program is the WebAssembly runner, started for a compiled component (told by what `launch` did, not by a name).
     component: bool,
+    /// The memory object of `--output`, which the program is handed to write (`start::kind::OUTPUT`).
+    output: Option<u64>,
 }
 
 /// Whether `--write` works in the laptop's writing build. The owner decided
@@ -469,6 +487,8 @@ struct Jobs {
     /// The runner of compiled components as it was when it was last started in this boot: its size and its SHA-256, and how long
     /// the hash took (`user::clock`, nanoseconds). A runner that is not that one when it is started again is said.
     runner: Option<(usize, nacre_linker::list::Hash, u64)>,
+    /// The output of each running program that has one: made into its file when it has ended with exit code 0.
+    outputs: alloc::vec::Vec<Option<Output>>,
     /// The same, of the runner read for the start that is being made: `runner` once it has started.
     runner_read: Option<(usize, nacre_linker::list::Hash, u64)>,
 }
@@ -500,6 +520,97 @@ fn reclaim(job: Job) -> Result<(), Error> {
 }
 
 impl Jobs {
+    /// The exit code a program ended with, if it exited and said one.
+    fn exit_code(job: &Job, place: usize) -> Option<u32> {
+        job.status?;
+        let info = domain_info(job.domain).ok()?;
+        if info.state == abi::domain::state::ENDED && matches!(info.how, abi::domain::how::EXIT | abi::domain::how::LAST_THREAD) {
+            // SAFETY: `prepare` mapped the page there, and its budget has not been destroyed: its domain can still be asked.
+            unsafe { start::exit_code(STATUSES.here() + place * 4096) }
+        } else {
+            None
+        }
+    }
+
+    /// Makes the output of a program that has ended into its file, whole or not at all.
+    ///
+    /// The length is read once from the object, volatile, into a local, and checked against the capacity the shell kept in its own
+    /// memory (`nacre_start::OUTPUT_MOST`), never against what the object says. Each byte is copied from the object into the
+    /// shell's own piece once, and what is written is that piece, never the object again. The program's domain has ended, so nothing
+    /// of it writes the object any more; if it had passed the capability on, the console (the one thing it could pass it to) would
+    /// not write it, and if something did, the file would hold bytes in an order the program chose, which it could have written
+    /// itself: no harm to the shell, whose reads are bounded by the length it took once.
+    fn write_output(&mut self, output: Output, done: bool, name: &str) {
+        let Output { memory, path } = output;
+        let said = |shell: &mut Self, what: core::fmt::Arguments<'_>| {
+            let _ = writeln!(shell, "{ERROR}{what}{PLAIN}");
+        };
+        if !done {
+            let _ = delete(memory);
+            said(self, format_args!("{name}: nothing was written to {path}: it did not end with exit code 0"));
+            return;
+        }
+        let object = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
+        if user::map(memory, OUTPUT_AT.at(object)).is_err() {
+            let _ = delete(memory);
+            said(self, format_args!("{name}: nothing was written to {path}: its output could not be read (no room to map it)"));
+            return;
+        }
+        // SAFETY: the object is mapped there, at least 8 bytes of it, and this is the one read of the length.
+        let length = u64::from_le(unsafe { core::ptr::read_volatile(OUTPUT_AT.here() as *const u64) });
+        if length > nacre_start::OUTPUT_MOST as u64 {
+            let _ = delete(memory);
+            said(self, format_args!("{name}: nothing was written to {path}: it gave a length of {length} bytes, and the most is {}", nacre_start::OUTPUT_MOST));
+            return;
+        }
+        let length = length as usize;
+        let at = path.trim_start_matches('/');
+        // The place was checked before the start; it may have changed since.
+        let replaced = match storage::target(FILES, at, 0) {
+            Ok(there) => there,
+            Err(failure) => {
+                let _ = delete(memory);
+                said(self, format_args!("{name}: its output ({length} bytes) is lost: {path} cannot be written now: {}", Self::why(&failure)));
+                return;
+            }
+        };
+        let result = (|| {
+            let mut incoming = storage::Incoming::start(at, FILES)?;
+            let mut piece = alloc::vec![0_u8; stick::PIECE];
+            let mut offset = 0;
+            while offset < length {
+                let n = piece.len().min(length - offset);
+                // SAFETY: `offset + n <= length <= OUTPUT_MOST`, inside the mapped object, after its 8 bytes; this reads each byte once.
+                unsafe {
+                    core::ptr::copy_nonoverlapping((OUTPUT_AT.here() + nacre_start::OUTPUT_HEADER + offset) as *const u8, piece.as_mut_ptr(), n);
+                }
+                if let Err(failure) = incoming.write(&piece[..n]) {
+                    incoming.abandon();
+                    return Err(failure);
+                }
+                offset += n;
+            }
+            incoming.finish()
+        })();
+        let _ = delete(memory);
+        match result {
+            Ok(()) => {
+                let how = if replaced { "replaced" } else { "made" };
+                let _ = writeln!(self, "{name}: wrote {length} bytes to {path} ({how})");
+            }
+            Err(failure) => said(self, format_args!("{name}: its output ({length} bytes) is lost: {path} was not written: {}", Self::why(&failure))),
+        }
+    }
+
+    /// What a failure to write a file is, in words.
+    fn why(failure: &Refusal) -> &'static str {
+        match failure {
+            Refusal::Said(why) => *why,
+            Refusal::Kept => "that file is kept (`keep off` it first)",
+            _ => "the file could not be written",
+        }
+    }
+
     /// Says how a program that has a status page ended, and drops the page.
     /// One that faulted or was ended has been spoken of already, and has no
     /// code to believe.
@@ -557,7 +668,13 @@ impl Jobs {
             if let Some(job) = self.jobs[place]
                 && ended(job.domain)
             {
+                // Before the page is dropped: the program ended with 0, and the kernel ended its domain before this look, so that
+                // nothing of it runs any more but what it passed the object to (see `write_output`).
+                let done = Self::exit_code(&job, place) == Some(0);
                 self.say_exit(job, place);
+                if let Some(output) = self.outputs[place].take() {
+                    self.write_output(output, done, job.name.text());
+                }
                 if let Err(error) = reclaim(job) {
                     println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
                 }
@@ -781,6 +898,9 @@ impl Jobs {
         if let Some(notes) = notes {
             capabilities.push(Give { from: notes.page, to: granted + 2, rights: rights::READ | rights::WRITE, badge: 0 });
         }
+        if let Some(memory) = start.output {
+            capabilities.push(Give { from: memory, to: granted + 3, rights: rights::READ | rights::WRITE, badge: 0 });
+        }
         let program = Program {
             name,
             image: start.image,
@@ -832,6 +952,10 @@ impl Jobs {
                 if notes.is_some() {
                     let both = (rights::READ | rights::WRITE) as u32;
                     handles.push(start::Handle { name: "notes", kind: start::kind::NOTES, slot: granted + 2, rights: both });
+                }
+                if start.output.is_some() {
+                    let both = (rights::READ | rights::WRITE) as u32;
+                    handles.push(start::Handle { name: "output", kind: start::kind::OUTPUT, slot: granted + 3, rights: both });
                 }
                 for path in start.on_stick.iter().flat_map(|s| &s.paths) {
                     let kind = start::kind::STICK_PATH;
@@ -1414,6 +1538,100 @@ impl Jobs {
         }
     }
 
+    /// `--input` and `--output`: reads the input whole, and checks the place of the output and makes its object. Everything is said
+    /// before the program starts. Both come out of the shell's own memory, up to 4 MiB each, until the program has ended and its output
+    /// has been read (`--mem` is another memory): on a shell of 16 MiB, with a program's file of up to 8 MiB held beside them, they may
+    /// not both fit, and that is said.
+    fn read_io(
+        &mut self,
+        launch: &Launch<'_>,
+        program: Option<&str>,
+        files: &[(alloc::string::String, u64)],
+        input: &mut Option<storage::ProgramFile>,
+        output: &mut Option<Output>,
+    ) -> Result<(), Refusal> {
+        if launch.input.is_none() && launch.output.is_none() {
+            return Ok(());
+        }
+        // Both are files of the pool: a path with no volume's name is the pool's unless `default` says another.
+        if self.default.is_some() {
+            return Err(self.cannot(format_args!(
+                "--input and --output are files of the pool, and `default` puts paths with no name on another volume: type `default` first"
+            )));
+        }
+        self.files_there()?;
+        let interrupt = self.interrupt;
+        let no_room = "no room for the input and the output: they come out of the shell's own memory (4 MiB each at most, beside the program's file), and not of --mem";
+        if let Some(typed) = launch.input {
+            if files.iter().any(|(name, _)| name == INPUT_NAME) {
+                return Err(self.cannot(format_args!("--input hands over a file named {INPUT_NAME}, and a --read of that name is handed over too")));
+            }
+            let mut at = alloc::string::String::new();
+            console::policy::resolve(typed, &mut at).map_err(Refusal::Said)?;
+            let file = match storage::read_program(at.trim_start_matches('/'), FILES, interrupt, INPUT_AT) {
+                Ok(file) => file,
+                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}"))),
+                Err(Refusal::Said(why)) => return Err(self.cannot(format_args!("--input {typed}: {why}"))),
+                Err(other) => return Err(other),
+            };
+            if file.bytes > INPUT_MOST {
+                let _ = delete(file.memory);
+                return Err(self.cannot(format_args!("--input {typed} is {} bytes; the most is {INPUT_MOST} (4 MiB)", file.bytes)));
+            }
+            *input = Some(file);
+        }
+        let Some(typed) = launch.output else { return Ok(()) };
+        let mut at = alloc::string::String::new();
+        console::policy::resolve(typed, &mut at).map_err(Refusal::Said)?;
+        // What this run is made of may not be replaced by it: the program, its libraries, and the runner. (What `--write` may reach is
+        // the person's word, as it is today.)
+        let mut own = alloc::vec![("the WebAssembly runner", alloc::string::String::from(RUNNER_PATH))];
+        if let Some(program) = program {
+            let mut path = alloc::string::String::new();
+            if console::policy::resolve(program, &mut path).is_ok() {
+                own.push(("the program itself", path));
+            }
+        }
+        for lib in launch.libs.iter().flatten() {
+            let mut path = alloc::string::String::new();
+            if console::policy::resolve(lib, &mut path).is_ok() {
+                own.push(("one of its libraries", path));
+            }
+        }
+        for (what, file) in &own {
+            if console::policy::reaches(&at, file) {
+                return Err(self.cannot(format_args!("--output {typed} would replace {what}: refused")));
+            }
+        }
+        // Where it goes, and room by estimate: the capacity, and a megabyte over.
+        let blocks = ((nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST).div_ceil(4096) + 256) as u64;
+        match storage::target(FILES, at.trim_start_matches('/'), blocks) {
+            Ok(_) => {}
+            Err(Refusal::Kept) => return Err(self.cannot(format_args!("--output {typed}: that file is kept (`keep off` it first)"))),
+            Err(Refusal::Said(why)) => return Err(self.cannot(format_args!("--output {typed}: {why}"))),
+            Err(other) => return Err(other),
+        }
+        let bytes = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
+        let Ok(memory) = user::allocate(bytes.div_ceil(4096)) else {
+            return Err(self.cannot(format_args!("{no_room}")));
+        };
+        if user::map(memory, OUTPUT_AT.at(bytes)).is_err() {
+            let _ = delete(memory);
+            return Err(self.cannot(format_args!("{no_room}")));
+        }
+        // SAFETY: the object is mapped writable there, and nothing else touches it before the program has it. The capacity is what the
+        // program reads first; the shell does not read it back.
+        unsafe { (OUTPUT_AT.here() as *mut u64).write((nacre_start::OUTPUT_MOST as u64).to_le()) };
+        // The shell's own capability, which keeps the object when this one is deleted, and with it the mapping.
+        let kept = derive(memory, rights::READ | rights::WRITE, 0);
+        let _ = delete(memory);
+        let Ok(kept) = kept else {
+            return Err(self.cannot(format_args!("{no_room}")));
+        };
+        *output = Some(Output { memory: kept, path: at });
+        Ok(())
+    }
+
     /// Whether the runner takes this compiled file, and says, in words, what to do if it does not.
     fn component_fits(&mut self, launch: &Launch<'_>, made: &nacre_start::wasm::Compiled<'_>) -> Result<(), Refusal> {
         if launch.libs[0].is_some() {
@@ -1476,6 +1694,7 @@ impl Jobs {
         folders: Option<&Folders>,
         on_stick: Option<&OnStick>,
         component: bool,
+        output: Option<u64>,
     ) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
@@ -1548,6 +1767,7 @@ impl Jobs {
             on_stick,
             asked: launch.mem.filter(|_| !by_policy).map_or(0, |_| pages),
             component,
+            output,
         };
         self.kept_back = false;
         self.take_on(&start).map_err(|error| match error {
@@ -1946,7 +2166,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1984,6 +2204,10 @@ impl System for Jobs {
         let mut program = None;
         // The WebAssembly runner, read as a program is, if the file is a compiled component.
         let mut runner: Option<storage::ProgramFile> = None;
+        // `--input`, read, and `--output`, made: the shell's capability of it and the file's path.
+        let mut input: Option<storage::ProgramFile> = None;
+        let mut output: Option<Output> = None;
+        let mut in_pool: Option<alloc::string::String> = None;
         let reading = |shell: &mut Self| {
             shell.hand_over(&launch, &mut files, &mut folders, &mut on_stick)?;
             shell.read_libraries(&launch, &mut libraries)?;
@@ -2008,6 +2232,7 @@ impl System for Jobs {
                         }
                         Place::Pool => {
                             shell.files_there()?;
+                            in_pool = Some(alloc::string::String::from(at.path));
                             storage::read_program(at.path, FILES, interrupt, IMAGE)?
                         }
                     };
@@ -2025,6 +2250,11 @@ impl System for Jobs {
                 // What it is is told by its bytes, once: the same that are handed over or started.
                 match nacre_start::wasm::classify(image) {
                     nacre_start::wasm::File::Compiled(made) => {
+                        if launch.input.is_some() || launch.output.is_some() {
+                            return Err(shell.cannot(format_args!(
+                                "--input and --output are for programs that are native code: a WebAssembly component is given its files with --read and --write"
+                            )));
+                        }
                         shell.component_fits(&launch, &made)?;
                         if pages < COMPONENT_LEAST / 4096 {
                             return Err(shell.cannot(format_args!(
@@ -2056,6 +2286,7 @@ impl System for Jobs {
                     }
                 }
             }
+            shell.read_io(&launch, in_pool.as_deref(), &files, &mut input, &mut output)?;
             shell.unstopped()
         };
         // A program that is in the kernel, with no file to read, needs no
@@ -2064,7 +2295,11 @@ impl System for Jobs {
             true => self.attended(reading),
             false => Ok(()),
         };
-        let held = files.iter().map(|(name, memory)| (name.as_str(), *memory)).collect::<alloc::vec::Vec<_>>();
+        let mut held = files.iter().map(|(name, memory)| (name.as_str(), *memory)).collect::<alloc::vec::Vec<_>>();
+        if let Some(file) = &input {
+            held.push((INPUT_NAME, file.memory));
+        }
+        let made = output.as_ref().map(|o| o.memory);
         let started = read.and_then(|()| {
             // Said before the program can write: what it opens a volume's
             // file as.
@@ -2078,7 +2313,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None };
                 self.kept_back = false;
                 return self.take_on(&start).map_err(|error| match error {
                     RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
@@ -2102,9 +2337,9 @@ impl System for Jobs {
                 let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
                 let mut with = alloc::vec![(COMPONENT, file.memory)];
                 with.extend_from_slice(&held);
-                return self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true);
+                return self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true, None);
             }
-            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), false)
+            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), false, made)
         });
         // The program, if there is one, has its own copy of its file and of
         // the libraries, and holds what was handed to it. What was read goes
@@ -2112,6 +2347,17 @@ impl System for Jobs {
         // leave no room for the next one.
         if let Some(file) = program {
             let _ = delete(file.memory);
+        }
+        if let Some(file) = input {
+            let _ = delete(file.memory);
+        }
+        if let Some(output) = output {
+            // Kept for the end of the program, if it started; the file is made then.
+            if started.is_ok() {
+                self.outputs[place] = Some(output);
+            } else {
+                let _ = delete(output.memory);
+            }
         }
         if let Some(file) = runner {
             let _ = delete(file.memory);
@@ -2427,6 +2673,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         log: None,
         runner: None,
         runner_read: None,
+        outputs: (0..RUNNING).map(|_| None).collect(),
         showing: None,
         library_pending: None,
     })
@@ -2499,7 +2746,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE, RUNNER, NOTED],
+    &[STACK, STATUSES, IMAGE, RUNNER, INPUT_AT, OUTPUT_AT, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,

@@ -7921,7 +7921,42 @@ def limits_case(elf, large):
     return files, script_of
 
 
-POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
+def posix_output_case(elf):
+    """`run --input` and `run --output` (docs/design-posix.md, the start block's version 3): the file is made whole, or not at all."""
+    cap = 4 << 20
+    files = {"bin/check": elf, "bin/wasm-run": b"not a runner, only a name", "in/words": b"hello input\n", "in/huge": bytes(cap + 1),
+             "out/keep": b"kept\n", "out/old": b"old contents\n"}
+    script = [
+        (["nacre shell; type help", "> "], "run --output /out/made /bin/check output ok\r"),
+        ([f"output capacity {cap}", "check exited with code 0", "check: wrote 13 bytes to /out/made (made)", "> "], "show /out/made\r"),
+        (["hello output", "> "], "run --output /out/made /bin/check output ok\r"),
+        (["check: wrote 13 bytes to /out/made (replaced)", "> "], "run --output /out/x /bin/check output exit\r"),
+        # Any other end writes nothing, and says so.
+        (["check exited with code 1", "check: nothing was written to /out/x: it did not end with exit code 0", "> "], "show /out/x\r"),
+        (["no such file", "> "], "run --output /out/crash /bin/check output crash\r"),
+        (["check crashed", "check: nothing was written to /out/crash", "> "], "run --output /out/over /bin/check output over\r"),
+        (["check exited with code 0", f"it gave a length of {cap + 1} bytes, and the most is {cap}", "> "], "show /out/over\r"),
+        (["no such file", "> "], "run --output /nofolder/x /bin/check output ok\r"),
+        # The target is looked at before the start: nothing started, nothing said of an exit.
+        (["--output /nofolder/x: ", "> "], "run --output /bin/check /bin/check output ok\r"),
+        (["--output /bin/check would replace the program itself: refused", "> "], "run --output /bin/../bin/wasm-run /bin/check output ok\r"),
+        (["would replace the WebAssembly runner: refused", "> "], "run --output /out/keep/ /bin/check output ok\r"),
+        (["a file is wanted", "> "], "run --output /out /bin/check output ok\r"),
+        (["--output /out: ", "> "], "run --input /in/words --output /out/up /bin/check output copy\r"),
+        (["input 12 bytes", "check: wrote 12 bytes to /out/up (made)", "> "], "show /out/up\r"),
+        (["HELLO INPUT", "> "], "run --input /in/words --output /in/words /bin/check output copy\r"),
+        # The same file in and out: read whole before, written at the end, and the file written then is what stays.
+        (["check: wrote 12 bytes to /in/words (replaced)", "> "], "show /in/words\r"),
+        (["HELLO INPUT", "> "], "run --input /in/huge /bin/check output copy\r"),
+        (["--input /in/huge is 4194305 bytes; the most is 4194304", "> "], "run --input /in/words /bin/check output copy\r"),
+        # An input with no output is a start with one more file and the block of version 1.
+        (["no handle named output", "check exited with code 3", "> "], "run --policy /etc/none.toml --output /out/p /bin/check\r"),
+        (["--policy says all a program gets", "> "], None),
+    ]
+    return files, script
+
+
+POSIX_CASES = {"output": posix_output_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case}
 
 
@@ -17521,6 +17556,7 @@ def main():
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),

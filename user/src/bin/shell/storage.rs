@@ -1065,6 +1065,37 @@ pub fn grant(paths: &[(alloc::string::String, bool)], mebibytes: u64, grant: u64
     made
 }
 
+/// What a file made at `path` of the pool would meet, before anything is made: `Ok(true)` if a file is there that it would replace,
+/// `Ok(false)` if none is, and otherwise why not: a name that may not be made, a folder missing or at the name, a file that is kept. With
+/// `blocks` of 4 KiB not 0, also that the pool has that many free.
+pub fn target(grant: u64, path: &str, blocks: u64) -> Result<bool, Failure> {
+    let (parent, name) = split(path);
+    if name.starts_with(PREFIX) {
+        return Err(RESERVED);
+    }
+    if parent.is_empty() && name == SHELLS {
+        return Err(Failure::Said(SHELLS_NAME));
+    }
+    Temporary::of(name).ok_or(Failure::Said("too long a name"))?;
+    let mut session = open(grant)?;
+    let found = (|| {
+        let dir = folder(&mut session, 0, parent).map_err(said)?;
+        let there = match session.lookup(dir, 0, name).and_then(|file| session.stat(file, 0)) {
+            Ok(stat) if stat.kind != kind::FILE => return Err(said(Error::Status(status::IS_DIR))),
+            Ok(stat) if stat.marks & mark::NEVER_PURGE != 0 => return Err(Failure::Kept),
+            Ok(_) => true,
+            Err(Error::Status(status::NOT_FOUND)) => false,
+            Err(error) => return Err(said(error)),
+        };
+        if blocks != 0 && session.info().map_err(said)?[2] < blocks {
+            return Err(Failure::Said("the pool has less room than the output may take"));
+        }
+        Ok(there)
+    })();
+    let _ = session.close();
+    found
+}
+
 /// The blocks of 4 KiB that are free on the pool.
 pub fn free_blocks(grant: u64) -> Result<u64, Failure> {
     let mut session = open(grant)?;

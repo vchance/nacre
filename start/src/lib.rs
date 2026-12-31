@@ -11,6 +11,11 @@
 //! `dlsym`, and the functions to run before `main`. A block with no library is
 //! written as version 1, which is what it was.
 //!
+//! **Version 3** is written for a program that has an output (`kind::OUTPUT`, `run --output`) and for none other: the layout of version 2
+//! with the count of libraries allowed to be 0, and one handle of the kind [`kind::OUTPUT`]. Every other block is written as it was, so a
+//! program that is given no output gets the same bytes as before. A program built for version 1 and 2 refuses a block of version 3 with
+//! its own [`Error::Version`], which is what says to it (and to its person) that it was given what it does not know.
+//!
 //! [`parse`] checks everything before it gives any of it out: nothing here
 //! panics on any bytes.
 //!
@@ -35,6 +40,13 @@ pub const MAGIC: u64 = u64::from_le_bytes(*b"NACRSTRT");
 pub const VERSION: u32 = 1;
 /// A block with libraries.
 pub const WITH_LIBRARIES: u32 = 2;
+/// A block with an output (and maybe libraries).
+pub const WITH_OUTPUT: u32 = 3;
+/// The most bytes a program may write to its output: 4 MiB, as much as the WebAssembly runner takes of a compiled component
+/// (`COMPONENT_MOST` of the shell).
+pub const OUTPUT_MOST: usize = 4 << 20;
+/// What the object of an output has before the bytes: the capacity, at first, and then the length (see [`kind::OUTPUT`]).
+pub const OUTPUT_HEADER: usize = 8;
 /// The most bytes a block has.
 pub const MOST: usize = 64 << 10;
 /// The most arguments, variables, handles or libraries, each.
@@ -80,6 +92,17 @@ pub mod kind {
     /// files it holds open under a hidden name (`docs/design-posix.md` 8.1),
     /// for the shell to remove if the program does not. Given with `--write`.
     pub const NOTES: u32 = 7;
+    /// The one output of the program (`run --output FILE`), named `output`: a memory object of the shell's, mapped with read and
+    /// write, that is [`OUTPUT_HEADER`](super::OUTPUT_HEADER) + [`OUTPUT_MOST`](super::OUTPUT_MOST) bytes long. Its first 8 bytes,
+    /// little-endian, are the **capacity**, the most bytes the program may write, which the shell sets (4 MiB); the bytes the program
+    /// writes begin at offset 8; and the program puts the **length** it wrote in the first 8 bytes, over the capacity, **last**, when
+    /// it is all there and before it ends with exit code 0. The shell never reads the capacity back from the object (it keeps its
+    /// own) and reads the length once; a length above the capacity, or a program that ends otherwise than with code 0 (a crash, `end`,
+    /// another code), leaves no file. A program that ends with 0 and put no length leaves the capacity as it was, which is a length
+    /// of 4 MiB: it was told to put one. A block of version 3 is written for it and for nothing else.
+    pub const OUTPUT: u32 = 8;
+    // The one input of the program (`run --input FILE`) is a [`FILE`] named `input`: the shell refuses a `--read` of a file that is handed
+    // over under that name beside it, so that the name is the input's alone.
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +171,11 @@ pub fn size(
 ) -> Result<usize, Error> {
     let Libraries { mapped, starts } = *libraries;
     let exports = mapped.iter().try_fold(0usize, |sum, l| sum.checked_add(l.exports.len())).ok_or(Error::Count)?;
-    let header = if mapped.is_empty() { HEADER } else { HEADER + COUNTS };
+    if handles.iter().filter(|h| h.kind == kind::OUTPUT).count() > 1 {
+        return Err(Error::Count);
+    }
+    let output = handles.iter().any(|h| h.kind == kind::OUTPUT);
+    let header = if mapped.is_empty() && !output { HEADER } else { HEADER + COUNTS };
     if argv.len() > COUNT || envp.len() > COUNT || handles.len() > COUNT || mapped.len() > COUNT {
         return Err(Error::Count);
     }
@@ -189,10 +216,13 @@ pub fn write_with(
 ) -> Result<usize, Error> {
     let Libraries { mapped, starts } = *libraries;
     let with = !mapped.is_empty();
+    let output = handles.iter().any(|h| h.kind == kind::OUTPUT);
+    // Version 2's layout, with its counts, for either; version 3 is for the output.
+    let wide = with || output;
     if status == 0 || !status.is_multiple_of(PAGE) {
         return Err(Error::Status);
     }
-    let header = if with { HEADER + COUNTS } else { HEADER };
+    let header = if wide { HEADER + COUNTS } else { HEADER };
     let total = size(argv, envp, handles, libraries)?;
     let exports: usize = mapped.iter().map(|l| l.exports.len()).sum();
     if total > out.len() {
@@ -211,13 +241,13 @@ pub fn write_with(
     let out = &mut out[..total];
     out.fill(0);
     put(out, 0, &MAGIC.to_le_bytes());
-    put(out, 8, &if with { WITH_LIBRARIES } else { VERSION }.to_le_bytes());
+    put(out, 8, &if output { WITH_OUTPUT } else if with { WITH_LIBRARIES } else { VERSION }.to_le_bytes());
     put(out, 12, &(total as u32).to_le_bytes());
     put(out, 16, &(argv.len() as u32).to_le_bytes());
     put(out, 20, &(envp.len() as u32).to_le_bytes());
     put(out, 24, &(handles.len() as u32).to_le_bytes());
     put(out, 32, &status.to_le_bytes());
-    if with {
+    if wide {
         put(out, 28, &(mapped.len() as u32).to_le_bytes());
         put(out, HEADER, &(exports as u32).to_le_bytes());
         put(out, HEADER + 4, &(starts.len() as u32).to_le_bytes());
@@ -285,7 +315,7 @@ pub fn length(header: &[u8]) -> Result<usize, Error> {
     if word64(header, 0).ok_or(Error::Length)? != MAGIC {
         return Err(Error::Magic);
     }
-    if !matches!(word32(header, 8).ok_or(Error::Length)?, VERSION | WITH_LIBRARIES) {
+    if !matches!(word32(header, 8).ok_or(Error::Length)?, VERSION | WITH_LIBRARIES | WITH_OUTPUT) {
         return Err(Error::Version);
     }
     let total = word32(header, 12).ok_or(Error::Length)? as usize;
@@ -306,6 +336,8 @@ pub struct Start<'a> {
     exports: usize,
     starts: usize,
     status: u64,
+    /// The layout of version 2 and 3: the counts of exports and of start functions after the header.
+    wide: bool,
 }
 
 /// Checks the block at the start of `bytes`.
@@ -321,15 +353,16 @@ pub fn parse(bytes: &[u8]) -> Result<Start<'_>, Error> {
         let many = word32(bytes, at).ok_or(Error::Length)? as usize;
         if many > MANY { Err(Error::Count) } else { Ok(many) }
     };
-    let (libraries, exports, starts) = if word32(bytes, 8) == Some(VERSION) {
+    let version = word32(bytes, 8);
+    let (libraries, exports, starts) = if version == Some(VERSION) {
         if word32(bytes, 28) != Some(0) {
             return Err(Error::Version);
         }
         (0, 0, 0)
     } else {
         let libraries = count(28)?;
-        // Version 2 is written for libraries alone.
-        if libraries == 0 {
+        // Version 2 is written for libraries alone; version 3 for an output, with or without libraries.
+        if libraries == 0 && version == Some(WITH_LIBRARIES) {
             return Err(Error::Count);
         }
         (libraries, many(HEADER)?, many(HEADER + 4)?)
@@ -338,7 +371,7 @@ pub fn parse(bytes: &[u8]) -> Result<Start<'_>, Error> {
     if status == 0 || !status.is_multiple_of(PAGE) {
         return Err(Error::Status);
     }
-    let start = Start { bytes, argc, envc, handles, libraries, exports, starts, status };
+    let start = Start { bytes, argc, envc, handles, libraries, exports, starts, status, wide: version != Some(VERSION) };
     let entries = start.start_at(starts);
     if entries > total {
         return Err(Error::Length);
@@ -349,6 +382,11 @@ pub fn parse(bytes: &[u8]) -> Result<Start<'_>, Error> {
     for i in 0..handles {
         let name = start.check(start.handle_at(i), entries)?;
         core::str::from_utf8(name).map_err(|_| Error::Text)?;
+    }
+    // Version 3 has its one output and no other version has: a block that says otherwise was not written by this crate.
+    let outputs = start.handles().filter(|h| h.kind == kind::OUTPUT).count();
+    if outputs != usize::from(version == Some(WITH_OUTPUT)) {
+        return Err(Error::Version);
     }
     for i in 0..libraries {
         let at = start.library_at(i);
@@ -382,7 +420,7 @@ impl<'a> Start<'a> {
     }
 
     fn strings_at(&self) -> usize {
-        if self.libraries == 0 { HEADER } else { HEADER + COUNTS }
+        if self.wide { HEADER + COUNTS } else { HEADER }
     }
 
     fn handle_at(&self, i: usize) -> usize {
