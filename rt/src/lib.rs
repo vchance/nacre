@@ -153,11 +153,20 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
     /// The capability takes only short texts: it has a badge.
     static SHORT: AtomicBool = AtomicBool::new(false);
+    /// This program has been told once that it has no print capability.
+    static NONE: AtomicBool = AtomicBool::new(false);
+    if NONE.load(Relaxed) {
+        return write_elsewhere(bytes);
+    }
     let slot = abi::PRINT_SLOT as u64;
     let print = |piece: &[u8]| syscall(call::PRINT, [slot, piece.as_ptr() as u64, piece.len() as u64, 0]).map(drop);
     if !SHORT.load(Relaxed) {
         match print(bytes) {
             Err(Error::BadAddress) if bytes.len() > abi::print::MAX => SHORT.store(true, Relaxed),
+            Err(Error::NoCapability) => {
+                NONE.store(true, Relaxed);
+                return write_elsewhere(bytes);
+            }
             other => return other,
         }
     }
@@ -165,6 +174,30 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
         print(piece)?;
     }
     Ok(())
+}
+
+/// A program given no print capability, as the programs the shell starts,
+/// prints where the library that started it said: `set_sink`.
+static SINK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Where the text goes of a program that holds no print capability, which has
+/// no other way to say anything through the kernel: the console it was lent.
+/// Set once, at the start, by `user::program!`.
+pub fn set_sink(sink: fn(&[u8])) {
+    SINK.store(sink as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn write_elsewhere(bytes: &[u8]) -> Result<(), Error> {
+    match SINK.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => Err(Error::NoCapability),
+        address => {
+            // SAFETY: the word is zero or what `set_sink` stored, the address
+            // of a `fn(&[u8])`.
+            let sink: fn(&[u8]) = unsafe { core::mem::transmute(address) };
+            sink(bytes);
+            Ok(())
+        }
+    }
 }
 
 pub fn exit() -> ! {
@@ -662,9 +695,29 @@ pub fn check_version() {
             major,
             minor
         );
-        exit()
+        match MISMATCH.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => exit(),
+            address => {
+                // SAFETY: the word is zero or what `set_mismatch` stored, the
+                // address of a `fn() -> !`.
+                let ends: fn() -> ! = unsafe { core::mem::transmute(address) };
+                ends()
+            }
+        }
     }
 }
+
+/// What ends a program whose version check failed, if it was set: it leaves
+/// its parent a code to say so (`user::start::VERSION_MISMATCH`).
+static MISMATCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Sets what ends the program when its version check fails.
+pub fn set_mismatch(ends: fn() -> !) {
+    MISMATCH.store(ends as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `$early` of a program that needs nothing in place.
+pub fn no_early(_: usize) {}
 
 /// Maps a memory object at `address`, writable if the capability allows it.
 pub fn map(memory: u64, address: mapping::Addr) -> Result<(), Error> {
@@ -1046,6 +1099,12 @@ macro_rules! println {
 #[macro_export]
 macro_rules! program {
     ($main:path) => {
+        $crate::program!($main, $crate::no_early);
+    };
+    // `$early`, with the argument, runs before the version check: for what a
+    // program needs in place to say, or leave a code, when it does not match
+    // (`user::program!`).
+    ($main:path, $early:path) => {
         // The stack pointer is as the parent left it only before anything
         // has run: what is at it is taken first (`aslr.rs`).
         #[cfg(target_arch = "x86_64")]
@@ -1067,6 +1126,7 @@ macro_rules! program {
         extern "C" fn __nacre_run(argument: usize, stack: *mut u8) -> ! {
             // SAFETY: the pointer this thread started with, from `_start`.
             unsafe { $crate::aslr::adopt(stack) };
+            $early(argument);
             $crate::check_version();
             $main(argument);
             $crate::exit()

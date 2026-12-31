@@ -6877,9 +6877,10 @@ def posix_run_case(elf):
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
         ([posix_said(8, "check", 3), "> "], "end 7\r"),
-        (["ended 7", "> "], "run /bin/old\r"),
+        (["ended 7", "> "], "run /bin/check print\r"),
+        (["startcheck: print Some(NoCapability), write Some(Invalid)", posix_said(9, "check", 0), "> "], "run /bin/old\r"),
         # One left from before ABI 5.0 says why it does not start.
-        (["abi mismatch: kernel 5.0, program needs 4.5+", "9 old ended without an exit code", "> "], "off\r"),
+        (["abi mismatch: kernel 6.0, program needs 4.5+", "10 old ended at its start; it may be built for another kernel version", "> "], "off\r"),
         ([OFF_SAFE, "> "], "run /bin/check\r"),
         ([OFF_FILES, "> "], None),
     ]
@@ -14847,9 +14848,38 @@ def wait_for_end(process, log, timeout):
             break
 
 
+# A line of a program in a kernel with the shell starts with the tag the kernel puts
+# there, `[name] ` (docs/design-write-capability.md): `untag` takes it off so that the
+# patterns of every machine, which say `^net: ...`, read the same lines in both. Only a
+# line whose text has the shape of a program's (`word: `) loses its tag, and not one
+# whose word is one the kernel's own lines begin with: a program cannot make a line
+# of the kernel's by tagging it.
+KERNEL_WORDS = frozenset(("kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
+TAGGED_LINE = re.compile(r"^\[[A-Za-z0-9_.-]{1,11}\] (?=([a-z0-9]+): )", re.MULTILINE)
+
+
+def untag(text):
+    return TAGGED_LINE.sub(lambda m: m.group(0) if m.group(1) in KERNEL_WORDS else "", text)
+
+
+def check_untag():
+    assert untag("[net] net: up\n") == "net: up\n"
+    assert untag("root: up\n[files] files: ready\n") == "root: up\nfiles: ready\n"
+    # Not a program's line: the kernel's, or a spoof of it, keeps its tag and so does not match.
+    assert untag("[net] kernel: fault\n") == "[net] kernel: fault\n"
+    assert untag("[net] timer 1\n") == "[net] timer 1\n"
+    assert not re.search(r"^kernel: ", untag("[net] kernel: fault\n"), re.MULTILINE)
+    # A tag in the middle of a line, or too long, is left alone.
+    assert untag("x [net] net: up\n") == "x [net] net: up\n"
+    assert untag("[twelve-chars] net: up\n") == "[twelve-chars] net: up\n"
+
+
+check_untag()
+
+
 def log_text(log):
     with open(log, "rb") as f:
-        return f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+        return untag(f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", ""))
 
 
 def boot_once(command, log, timeout):

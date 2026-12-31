@@ -1034,12 +1034,13 @@ fn a_badged_capability_prints_tagged_lines_and_nothing_else() {
     let (mut rig, p) = printer();
     put(&rig, p, b"hi\tthere");
     rig.ok(p, call::PRINT, [4, TEXT, 8, 0]);
-    assert_eq!(rig.world.output(), b"[shell] hi\tthere\n");
+    // The line is open: the next call from the same badge goes on from there.
+    assert_eq!(rig.world.output(), b"[shell] hi\tthere");
     // Escapes, a carriage return, bytes from 0x80 up and a delete are `?`: it
     // cannot clear the screen, overwrite its tag or pass for the kernel's.
     put(&rig, p, b"\x1b[2J\rroot: \x9b\xc3\xa9\x7f\n");
     rig.ok(p, call::PRINT, [4, TEXT, 16, 0]);
-    assert_eq!(&rig.world.output()[17..], b"[shell] ?[2J?root: ????\n".as_slice());
+    assert_eq!(rig.world.output(), b"[shell] hi\tthere?[2J?root: ????\n".as_slice());
     // At most 32 bytes.
     assert_eq!(rig.call(p, call::PRINT, [4, TEXT, 33, 0]), failed(status::BAD_ADDRESS));
     rig.ok(p, call::PRINT, [4, TEXT, 32, 0]);
@@ -1055,5 +1056,31 @@ fn a_badged_capability_keeps_its_badge() {
     assert_eq!(rig.badge_in(p, kept), Some(abi::print::badge("shell")));
     put(&rig, p, b"x");
     rig.ok(p, call::PRINT, [kept, TEXT, 1, 0]);
-    assert_eq!(rig.world.output(), b"[shell] x\n");
+    assert_eq!(rig.world.output(), b"[shell] x");
+}
+
+#[test]
+fn a_line_is_tagged_once_and_ended_by_whoever_comes_between() {
+    let (mut rig, p) = printer();
+    let root = rig.ok(p, call::DERIVE, [0, rights::WRITE, abi::print::badge("root"), 0])[1];
+    put(&rig, p, b"ab");
+    rig.ok(p, call::PRINT, [4, TEXT, 2, 0]);
+    put(&rig, p, b"cd\n");
+    rig.ok(p, call::PRINT, [4, TEXT, 3, 0]);
+    assert_eq!(rig.world.output(), b"[shell] abcd\n");
+    // Another badge ends an open line and starts its own.
+    put(&rig, p, b"x");
+    rig.ok(p, call::PRINT, [4, TEXT, 1, 0]);
+    put(&rig, p, b"y\n");
+    rig.ok(p, call::PRINT, [root, TEXT, 2, 0]);
+    assert_eq!(&rig.world.output()[13..], b"[shell] x\r\n[root] y\n".as_slice());
+    // So does a line of the kernel's, or an untagged print.
+    put(&rig, p, b"z");
+    rig.ok(p, call::PRINT, [4, TEXT, 1, 0]);
+    rig.ok(p, call::PRINT, [0, TEXT, 0, 0]);
+    assert!(rig.world.output().ends_with(b"[shell] z\r\n"));
+    // A badged call with nothing in it writes nothing, tag included.
+    let before = rig.world.output().len();
+    rig.ok(p, call::PRINT, [4, TEXT, 0, 0]);
+    assert_eq!(rig.world.output().len(), before);
 }

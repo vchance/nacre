@@ -422,6 +422,10 @@ impl Jobs {
             let code = unsafe { start::exit_code(STATUSES.here() + place * 4096) };
             let (number, name) = (job.number, job.name.text());
             let _ = match code {
+                Some(start::VERSION_MISMATCH) => writeln!(
+                    self,
+                    "{number} {name} ended at its start; it may be built for another kernel version"
+                ),
                 Some(code) => writeln!(self, "{number} {name} exited with code {code}"),
                 None => writeln!(self, "{number} {name} ended without an exit code"),
             };

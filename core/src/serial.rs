@@ -150,6 +150,9 @@ pub struct SerialLine {
     reset: u8,
     /// The kernel ended a line of the program's, which has not been told.
     cut: bool,
+    /// The badge of the print capability whose line is open: its piece did not
+    /// end in a newline, and the next from the same badge goes on from there.
+    program: Option<u64>,
 }
 
 /// What goes before the kernel's own line.
@@ -166,7 +169,7 @@ impl Break {
 
 impl SerialLine {
     pub const fn new() -> Self {
-        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false }
+        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false, program: None }
     }
 
     /// The program's `bytes`, given to `write`, which takes what the port does
@@ -202,6 +205,22 @@ impl SerialLine {
         (taken, false)
     }
 
+    /// Before a piece through a print capability with `badge`: nothing if that
+    /// badge's own line is open, and its piece goes on from there with no tag.
+    /// Otherwise what `kernel` writes, which ends any other line, and the tag
+    /// is due.
+    pub fn tagged_start(&mut self, badge: u64) -> (Break, bool) {
+        if self.program == Some(badge) {
+            return (Break { bytes: [0; 8], length: 0 }, false);
+        }
+        (self.kernel(), true)
+    }
+
+    /// After the piece: whether it left the line open.
+    pub fn tagged_wrote(&mut self, badge: u64, open: bool) {
+        self.program = open.then_some(badge);
+    }
+
     /// Before the kernel writes: CAN if a sequence is open, so that it takes
     /// nothing of the kernel's, the plain colours if the line had any, and a
     /// line's end if something shows on it.
@@ -218,9 +237,10 @@ impl SerialLine {
         if self.coloured {
             add(b"\x1b[0m");
         }
-        if self.open {
+        if self.open || self.program.is_some() {
             add(b"\r\n");
         }
+        self.program = None;
         // A colour alone too: writing the line again brings it back.
         self.cut |= self.open || self.painted || escaped;
         (self.within, self.open) = (Within::Nothing, false);

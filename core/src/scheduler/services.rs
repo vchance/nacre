@@ -121,32 +121,39 @@ impl<H: Host> Scheduler<H> {
                 return Err(status::BAD_ADDRESS);
             }
         }
+        if badge != 0 && text.is_empty() {
+            return DONE;
+        }
         self.console_write();
         let mut console = self.console.lock();
-        H::serial_break(console.kernel().bytes());
         if badge == 0 {
+            H::serial_break(console.kernel().bytes());
             H::output(text);
             return DONE;
         }
-        let mut line = [0; abi::print::TAG_MAX + abi::print::MAX + 1];
+        // A line is tagged where it starts, whatever the pieces it comes in:
+        // a line that goes on in the next call is not tagged again, and one
+        // that another program or the kernel interrupts is ended first.
+        let (before, tagged) = console.tagged_start(badge);
+        H::serial_break(before.bytes());
+        let mut line = [0; abi::print::TAG_MAX + 3 + abi::print::MAX];
         let mut n = 0;
-        line[n] = b'[';
-        n += 1;
-        for byte in badge.to_le_bytes().into_iter().take_while(|&byte| byte != 0) {
-            line[n] = if (0x20..0x7f).contains(&byte) { byte } else { b'?' };
+        if tagged {
+            line[n] = b'[';
             n += 1;
+            for byte in badge.to_le_bytes().into_iter().take_while(|&byte| byte != 0) {
+                line[n] = if (0x20..0x7f).contains(&byte) { byte } else { b'?' };
+                n += 1;
+            }
+            line[n..n + 2].copy_from_slice(b"] ");
+            n += 2;
         }
-        line[n..n + 2].copy_from_slice(b"] ");
-        n += 2;
         for &byte in text.iter() {
             line[n] = if (0x20..0x7f).contains(&byte) || byte == b'\t' || byte == b'\n' { byte } else { b'?' };
             n += 1;
         }
-        if line[n - 1] != b'\n' {
-            line[n] = b'\n';
-            n += 1;
-        }
         H::output(&line[..n]);
+        console.tagged_wrote(badge, line[n - 1] != b'\n');
         DONE
     }
 

@@ -64,6 +64,15 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             writeln!(console, "startcheck: {} KiB: {}", bytes / 1024, if got { "got" } else { "no memory" })?;
             Ok(u32::from(!got))
         }
+        // A program the shell starts has no print capability: the kernel says so
+        // for the call, and the retired call 0 is an unknown number.
+        b"print" => {
+            let text = b"x";
+            let print = user::syscall(abi::call::PRINT, [abi::PRINT_SLOT as u64, text.as_ptr() as u64, 1, 0]);
+            let old = user::syscall(abi::call::WRITE, [text.as_ptr() as u64, 1, 0, 0]);
+            writeln!(console, "startcheck: print {:?}, write {:?}", print.err(), old.err())?;
+            Ok(0)
+        }
         b"reach" => reach(console),
         b"handed" => handed(start, console),
         b"folders" => folders(start, console),

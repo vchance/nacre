@@ -233,28 +233,9 @@ pub fn spawn_prepared(
     }
     CHILD.store(placed.map_or(0, |place| place.windows), Relaxed);
     SLIDE.store(placed.map_or(0, |place| place.slide), Relaxed);
-    // A program prints through a print capability (`abi::PRINT_SLOT`): this
-    // one passes on its own, as it was given, unless the caller named one
-    // (the root task, which may badge it).
-    let mut gifts = [Give { from: 0, to: 0, rights: 0, badge: 0 }; abi::SLOTS + 1];
-    let held = program.capabilities.len();
-    let capabilities = if held <= abi::SLOTS
-        && !program.capabilities.iter().any(|gift| gift.to == abi::PRINT_SLOT as u64)
-    {
-        gifts[..held].copy_from_slice(program.capabilities);
-        gifts[held] = Give {
-            from: abi::PRINT_SLOT as u64,
-            to: abi::PRINT_SLOT as u64,
-            rights: rights::WRITE,
-            badge: 0,
-        };
-        &gifts[..=held]
-    } else {
-        program.capabilities
-    };
     let request = SpawnRequest {
         budget,
-        capabilities,
+        capabilities: program.capabilities,
         argument: program.argument,
     };
     let mut spawner = Spawner {

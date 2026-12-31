@@ -93,6 +93,13 @@ mod usb;
 /// the first root task may turn this on.
 static TAGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// The print capability, for a program that is to print through the kernel
+/// (`call::PRINT`): the root task's own, passed on with `badge` if it has none.
+/// A program the shell starts is given none, and prints through its console.
+const fn printing(badge: u64) -> Give {
+    give(abi::PRINT_SLOT as u64, abi::PRINT_SLOT as u64, WRITE, badge)
+}
+
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
     Give {
         from,
@@ -195,7 +202,7 @@ fn start_image_kept(
     // What it prints goes out as its own lines, tagged with its name, in a
     // kernel with the shell; in the others as it is, for the tests' scripts.
     let badge = if TAGGED.load(Relaxed) { abi::print::badge(name) } else { 0 };
-    gives[capabilities.len() + 1] = give(abi::PRINT_SLOT as u64, abi::PRINT_SLOT as u64, WRITE, badge);
+    gives[capabilities.len() + 1] = printing(badge);
     let program = Program {
         name,
         image,
@@ -368,6 +375,7 @@ fn stubborn(boot: &Boot) -> Result<(), &'static str> {
     let capabilities = [
         give(report, stubborn::REPORT, SEND, 0),
         give(budget, abi::BUDGET_SLOT as u64, SPEND, 0),
+        printing(0),
     ];
     let program = Program {
         name: "stubborn",
@@ -443,6 +451,7 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
     let capabilities = [
         give(report, large::REPORT, SEND, 0),
         give(budget, abi::BUDGET_SLOT as u64, SPEND, 0),
+        printing(0),
     ];
     let program = Program {
         name: "large",
@@ -712,7 +721,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
         name: "lazy",
         image: boot.image("lazy"),
         argument: RUN_CODE,
-        capabilities: &[give(budget, abi::BUDGET_SLOT as u64, SPEND, 0)],
+        capabilities: &[give(budget, abi::BUDGET_SLOT as u64, SPEND, 0), printing(0)],
         starts_programs: false,
     };
     let mut ready = Ok(());
@@ -812,6 +821,7 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
     let capabilities = [
         give(image, 1, READ, 0),
         give(budget, abi::BUDGET_SLOT as u64, ALL, 0),
+        printing(0),
     ];
     let program = Program {
         name: "scale",
@@ -1428,13 +1438,14 @@ fn start_kept(boot: &Boot, name: &str, image: &str, argument: u64, capabilities:
 fn start_kept_then(boot: &Boot, name: &str, image: &str, argument: u64, capabilities: &[Give], pages: usize,
                    ready: &mut dyn FnMut(u64)) -> Result<(u64, u64), &'static str> {
     let budget = split(BUDGET, pages).map_err(|_| "no budget")?;
-    let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); 4];
+    let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); 8];
     gives[..capabilities.len()].copy_from_slice(capabilities);
+    gives[capabilities.len() + 1] = printing(0);
     let program = Program {
         name,
         image: boot.image(image),
         argument,
-        capabilities: &gives[..capabilities.len() + 1],
+        capabilities: &gives[..capabilities.len() + 2],
         starts_programs: false,
     };
     let spawned = spawn_then(&program, budget, ready).map_err(|_| "could not start it")?;
@@ -2513,6 +2524,7 @@ fn main(argument: usize) {
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
+        TAGGED.store(true, Relaxed);
         if let Err(what) = interactive(&boot) {
             println!("root: could not start the shell: {what}");
         }
