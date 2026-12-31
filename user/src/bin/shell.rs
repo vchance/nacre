@@ -50,7 +50,7 @@ mod stick;
 mod alias;
 #[path = "shell/volumes.rs"]
 mod volumes;
-
+#[path = "shell/policy.rs"]
 mod policy;
 #[path = "shell/waiting.rs"]
 mod waiting;
