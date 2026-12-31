@@ -46,9 +46,6 @@ nacre-rt = { path = "../rt" }
 nacre-tlswire = { path = "../tlswire" }
 
 [features]
-# A share of the fixed tables that cannot be set is only said, not a panic, in a
-# kernel with the shell. No kernel turns it on.
-limits-lenient = []
 # The `nvme` driver can write, inside the window its build names
 # (docs/design-nvme.md section 5.2). The kernel's `nvme-write` turns it on.
 nvme-write = ["nacre-nvme/write"]
