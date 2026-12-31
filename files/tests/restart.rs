@@ -8,8 +8,27 @@ use budget::said;
 use nacre_files::open::GIVE_UP_RUNS;
 use nacre_files::proto::{BUFFER, DURABLE, ROOT_HANDLE, SESSIONS, kind, op, status};
 use nacre_files::service::{Clock, Config, Service};
-use nacre_fs::device::FileDevice;
+use nacre_fs::device::{BlockDevice, DeviceError, DeviceInfo, FileDevice};
 use nacre_fs::{Durability, FormatOptions, Fs, Retention, Rights, Stamp, WallClock};
+
+/// The file, shared: the service wants a device it can copy.
+#[derive(Clone)]
+struct Shared(std::rc::Rc<std::cell::RefCell<FileDevice>>);
+
+impl BlockDevice for Shared {
+    fn info(&self) -> DeviceInfo {
+        self.0.borrow().info()
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.0.borrow_mut().read(block, buffer)
+    }
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
+        self.0.borrow_mut().write(block, data, fua)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.0.borrow_mut().flush()
+    }
+}
 
 const ONES: u64 = 240_000;
 const TWOS: u64 = 320_000;
@@ -90,14 +109,14 @@ fn prepare(path: &std::path::Path) {
 /// One run of the service: a durable save named `save`, then time goes by.
 fn serve(path: &std::path::Path, save: &str) {
     budget::bound();
-    let (fs, how) = nacre_files::open::open_pool(FileDevice::open(path, false).unwrap(), None).unwrap_or_else(|_| panic!("the pool does not open"));
+    let (fs, how) = nacre_files::open::open_pool(Shared(std::rc::Rc::new(std::cell::RefCell::new(FileDevice::open(path, false).unwrap()))), None).unwrap_or_else(|_| panic!("the pool does not open"));
     println!("opened {how:?}: {} commits", fs.commits().unwrap().len());
     let mut service = Service::new(fs, Config::F3);
     let mut now = 1_000_000_000u64;
     let slot = service.open(1 << 16 | u64::from(Rights::ALL.0), nacre_files::proto::VERSION, now).unwrap().slot;
     let mut buffer = vec![0u8; BUFFER];
     let clock = |now: u64| Clock { monotonic: now, wall: WallClock::Confirmed(NOW), stamp: Stamp { boot: [7; 16], monotonic: now, wall: Some(NOW) } };
-    let mut ok = |service: &mut Service<FileDevice>, label: u32, words: [u64; 4], input: &[u8]| {
+    let mut ok = |service: &mut Service<Shared>, label: u32, words: [u64; 4], input: &[u8]| {
         buffer[..input.len()].copy_from_slice(input);
         let reply = service.request(slot, label, words, &mut buffer, &clock(now));
         assert_eq!(reply.status, status::OK, "operation {label:#x}");
