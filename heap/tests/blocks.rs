@@ -264,7 +264,7 @@ fn filled_to_the_end(limit: usize, reserve: usize) -> (usize, usize) {
 fn the_end_of_a_budget_takes_few_objects() {
     for budget in [8192, 12288, 16384] {
         let (objects, left) = filled_to_the_end(budget - 640, 3072);
-        assert!(objects <= 24 && left <= 2, "{budget} pages: {objects} objects, {left} pages left");
+        assert!(objects <= 17 && left <= 2, "{budget} pages: {objects} objects, {left} pages left");
     }
 }
 

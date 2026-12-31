@@ -98,8 +98,9 @@ fn outside(bytes: usize) -> usize {
 /// the service has left for it at the worst. A boot of the service on a
 /// partition says "45 slots are free for sessions and the reply objects of
 /// calls kept", one less where its build takes one more; of those each session
-/// takes a token, an `OPEN` three, and the calls kept a reply object each.
-const MOST_OBJECTS: usize = 44 - SESSIONS - group::OPEN_SLOTS - (group::REPLY_OBJECTS - 1);
+/// takes a token and may hold the mapping of a version, an `OPEN` takes three,
+/// and the calls kept a reply object each.
+const MOST_OBJECTS: usize = 44 - 2 * SESSIONS - group::OPEN_SLOTS - (group::REPLY_OBJECTS - 1);
 
 fn grow(growth: &mut usize, used: &mut usize, mapped: &mut usize, objects: &mut usize, blocks: &mut Blocks, bytes: usize) -> bool {
     let needed = bytes.div_ceil(PAGE);

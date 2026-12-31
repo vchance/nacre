@@ -626,7 +626,9 @@ whose number nothing limits. A larger machine gives it more room and no bound.
 conflict log, every session's mappings and transactions, content not yet
 written) and gives up a commit of nearly 16,384 runs on a drive of 591,000:
 in the 48 MiB budget the heap used at most 30,840 KiB of the 46,592 it
-may map (measured; `bound_full_most.rs` is the same in 64; `bound_commit.rs`, transactions only, 22,940 of 30,208 in
+may map, and in the 64 MiB budget (`bound_full_most.rs`) 30,840 of 62,976
+(measured, run 52966402111; the load stops at about 30 MiB, so it does not
+reach the end of either budget, which only `heap/tests/blocks.rs` covers; `bound_commit.rs`, transactions only, 22,940 of 30,208 in
 32 MiB). From about where it no longer fits with 4 MiB to spare:
 
 | Budget | Runs, about (calculated) |
