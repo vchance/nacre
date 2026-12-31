@@ -35,8 +35,6 @@ PARTS = {
     # The report builds, and the drivers and programs in them.
     "sticks": r"^(report|stick|nvme|xhci|igb|usbstor|fat)/|^scripts/(laptop-stick|test-laptop-stick|test-write-stick)\.py$"
               r"|^kernel/src/(klog|rtholds)\.rs$|^kernel/build\.rs$"
-              # Which USB controller may be claimed: more than one is only in these.
-              r"|^kernel/src/arch/x86_64/iommu\.rs$|^pci/src/placement\.rs$|^iommu/src/share\.rs$"
               r"|^kernel/src/arch/x86_64/(laptop/|(benchreport|hwreport|nvmereport|nvmesave|reporttext|usbfile|varstore)\.rs$)"
               r"|^user/src/bin/(xhci/|(nvme|xhci|igb|usbdisk|usbfat|rtlat)\.rs$|root/usb(look|save|saver|report|reader)\.rs$)",
     # How a program enters the kernel and leaves it, on a real processor.
@@ -86,7 +84,6 @@ def self_test():
     assert on("core/src/elf.rs") == set()
     assert on("kernel/src/arch/x86_64/options.rs") == {"secureboot"}
     assert on("kernel/src/arch/x86_64/nvmesave.rs") == on("report/src/nvme.rs") == {"sticks"}
-    assert on("kernel/src/arch/x86_64/iommu.rs") == on("pci/src/placement.rs") == on("iommu/src/share.rs") == {"sticks"}
     assert on("kernel/src/arch/x86_64/user.s") == {"kvm"}
     assert on("docs/a.md", "ring/src/lib.rs", "tls/src/lib.rs") == {"loom", "outside"}
     # A name that only holds one of these is another file.
