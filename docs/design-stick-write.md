@@ -71,10 +71,10 @@ answered `NoGrant` or `NoStick`, as today. It never reaches another stick, as no
   capability for the save endpoint, and its copy of the shell's buffer is taken back before the new one is made.
 - One that says yes and then tells `usbroot` nothing leaves the shell waiting, which it says, for up to three minutes.
 - **What stays:** a stick may capture `usbput` too, as it reads the same FAT with the same code. Then it can lie about
-  that one save, and see that one file. It reaches nothing else.
+  that one save, and see all files of it. It reaches nothing else.
 - A `usbput` broken by the stick's contents can write **anything to that stick**, over every partition: the
   narrowing of its session to one partition (7.5) guards against its bugs, not against its capture. It cannot reach
-  another disk. It sees the file being saved.
+  another disk. It sees the files being saved.
 - Whoever types at the shell, a hostile USB keyboard on the named port included, can copy any file the shell can
   read to a marked stick.
 - Whoever made a copy of a stick, label and identity and mark, gets what is saved to it (`docs/design-volumes.md`
@@ -87,9 +87,9 @@ write path at all. It is not `usbfat`, whose messages carry 24 bytes each, take 
 ## 2. Which stick, and what is written
 
 **The command is `copy`**, as `docs/design-volumes.md` 8 decided, not `save`: `copy build.log NACRE-4F2A:BUILD.LOG`,
-or `copy build.log photos:` to keep the name. The source is a file of the pool; one on a stick is refused, "copy it
-to Nacre first", as its reader ends for the save. `write`, `fetch`, `remove`, `rename` and `folder` on a stick stay
-refused. `volumes` says of a stick in `full-save` "new files only, with copy" or "read-only: it has no NACRE.RPT".
+`copy build.log photos:` to keep the name, or `copy build.log notes.txt photos:` for several (section 3). The source
+is a file of the pool; one on a stick is refused, "copy it to Nacre first", as its reader ends for the save. `write`,
+`fetch`, `remove`, `rename` and `folder` on a stick stay refused. `volumes` says of a stick in `full-save` "new files only, with copy" or "read-only: it has no NACRE.RPT".
 
 **Which stick is meant.** One stick is served at a time, and `NAME` or an alias is looked up among the volumes that
 are there, as in every command: an unknown name, an absent alias, or a name two volumes have is refused. A path with
@@ -163,22 +163,26 @@ left has another connection.
   stick that comes and goes by itself, but no longer a `usbroot` that switches without end, or one that a captured
   `usbread` makes switch: that one needs a limit of its own then.
 
-**A third way, not built: several files in one change of programs**, `copy /a /b NAME:`. The limits stay as they are
-and hardly matter, as it is the change that costs resets and not the file.
+**Several files in one change of programs**, `copy /a /b NAME:`, is built (the owner, 2026-12-31). The limits stay as
+they are, "they count", and hardly matter, as it is the change that costs resets and not the file.
 
-- **How.** One `usbput` takes `BEGIN`, `PUT` and `COMMIT` for one file after another; a word of `COMMIT` says whether
-  more follow, else it ends as now. Each file is held in memory, flushed, read back and said to be copied by itself, so
+- **How.** `BEGIN` brings a list of up to 16 files, each its name and size; `PUT` and `COMMIT` say which file they are of,
+  and go through the list in order. Each is held in memory, written, flushed, read back and said to be copied by itself, so
   4 MiB stays the most for one. The first that fails ends the command: those before it are on the stick, those after it
-  are not, and the shell names both. Names keep to 8.3 and are checked, against each other too, before the switch.
-- **Cost, estimated:** 170 lines of code (parser 40, shell 70, `stick/` and `report/` 45, `usbput` and `usbroot` 15) and
-  200 of test: hosts, the fuzz target, one boot with a pull between two files. No new program, image, place or call of
-  the kernel's.
-- **What it weakens.** The right to write lasts for one command instead of one file: the 5 minutes that `usbput` may run
-  stay as the limit of all, so some 16 files at the most. A captured `usbput` sees, and can lie about, all files of the
-  command and not one. A pull in the middle leaves the earlier files whole. Which stick, the mark, new names only and the
-  root folder alone stay as they are.
-- **Recommended** together with "they count, as now": it takes away most of that answer's price, and `xhci` goes on
-  believing nobody.
+  are not, and the shell names both. A copy of one file is a list of one.
+- **Before the first is written** the shell has found every file in the pool and each has a name of its own in 8.3;
+  `usbput` has seen at `BEGIN` that no name is taken and that the free clusters are enough for all. A folder that has to
+  grow is not counted, nor a table too long to be searched, so a stick can still turn out to be full later.
+- **A file that changes meanwhile** is not copied: its size and the commit that last changed it are to be the same
+  before the switch, when its turn comes, and after it was read. A second change to a file whose last one is not in a
+  commit yet, with the size kept, is not seen.
+- **Time.** `usbput` runs 5 minutes at most, for all. It begins no file, and writes none, later than 140 s after its
+  start (`SAVE_LAST_NS`): one write may be silent for 150 s, so none is cut off by the end. On a slow stick a command
+  of many files ends early, with those before it whole. On a very slow stick with a very large folder the look at 16
+  names and at the free clusters may itself be silent for too long: the save ends then, with nothing written.
+- **What it weakens.** The right to write lasts for one command instead of one file. A captured `usbput` sees, and can lie
+  about, all files of the command and not one. A pull in the middle leaves the earlier files whole. Which stick, the
+  mark, new names only and the root folder alone stay as they are.
 
 **The stick that was saved to is the one read afterwards**, while it is there: `usbroot` waits for it also when another
 one is in. It may be out of the list for 10 s after a reset, as long as one try of `xhci`. After that a save that has
@@ -224,7 +228,7 @@ its own (`full-save-crash`), or `usb-write` (`usbfat`). `kmain.rs` goes on refus
   another stick exchanged between `SAVE` and the switch (**never written**, marked or not); a program that holds a
   folder of the stick (refused, and the program reads on); keyboard typing throughout.
 
-They are five: `x86-full-save`, `-refused`, `-pull`, `-two` (another marked stick waits) and `-crash`
+They are six: `x86-full-save`, `-refused`, `-pull`, `-two` (another marked stick waits), `-many` (several files) and `-crash`
 (`scripts/test-matrix.py`). In `full-save-crash` the
 name of the file says what is to fail (`user/src/bin/usbput.rs`, `harm`). Not tested there: that the program which
 holds a folder reads on after the refusal (it runs on, and keeps its grant), a stick that cannot flush (host test

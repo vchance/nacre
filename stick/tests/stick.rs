@@ -1366,7 +1366,7 @@ fn a_kernel_that_does_not_save_knows_nothing_of_it() {
 /// A save of 100 bytes with a `usbput` that answers `answers` after `BEGIN`.
 fn saving(answers: Vec<Result<(u32, [u64; 4]), Failed>>) -> Saving<Liar> {
     let answers = std::iter::once(Ok((0, [9, 0, 0, 0]))).chain(answers).collect();
-    Saving::begin(Liar { answers, ..Liar::default() }, "A.TXT", 100, &PLAIN, &mut |_| false).ok().unwrap()
+    Saving::begin(Liar { answers, ..Liar::default() }, &[("A.TXT", 100)], &PLAIN, &mut |_| false).ok().unwrap()
 }
 
 fn said(status: Status) -> Result<(u32, [u64; 4]), Failed> {
@@ -1379,11 +1379,11 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
         let calls = Rc::new(Cell::new(0));
         let link = Liar { answers, calls: calls.clone(), ..Liar::default() };
         let mut left = tries;
-        let begun = Saving::begin(link, "A.TXT", 100, &PLAIN, &mut |_| {
+        let begun = Saving::begin(link, &[("A.TXT", 100)], &PLAIN, &mut |_| {
             left = left.saturating_sub(1);
             left > 0
         });
-        (begun.err(), calls.get())
+        (begun.err().map(|(error, _)| error), calls.get())
     };
     let ok = Ok((0, [9, 0, 0, 0]));
     let (switching, gone) = (said(Status::Switching), Err(Failed::Gone));
@@ -1405,8 +1405,21 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
     }
     // Not even asked.
     for (name, size, status) in [("a b", 1, Status::BadName), ("A.TXT", MAX_SAVE as u32 + 1, Status::TooLong)] {
-        let begun = Saving::begin(Liar::default(), name, size, &PLAIN, &mut |_| true);
-        assert_eq!(begun.err(), Some(Error::Status(status)));
+        let begun = Saving::begin(Liar::default(), &[("B", 1), (name, size)], &PLAIN, &mut |_| true);
+        assert_eq!(begun.err(), Some((Error::Status(status), Some(1))));
+    }
+    let begun = Saving::begin(Liar::default(), &[("A.B", 1), ("C", 1), ("a.b", 1)], &PLAIN, &mut |_| true);
+    assert_eq!(begun.err(), Some((Error::Status(Status::Twice), Some(2))));
+    let names: Vec<String> = (0..17).map(|n| format!("F{n}")).collect();
+    let files: Vec<(&str, u32)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+    for files in [&files[..], &[]] {
+        assert_eq!(Saving::begin(Liar::default(), files, &PLAIN, &mut |_| true).err(), Some((Error::Status(Status::Invalid), None)));
+    }
+    // Which file a refusal is of; one that was not named is none.
+    for (which, wanted) in [(0, None), (1, Some(0)), (2, Some(1)), (3, None), (u64::MAX, None)] {
+        let link = Liar { answers: vec![Ok((Status::Exists as u32, [which, 0, 0, 0]))], ..Liar::default() };
+        let begun = Saving::begin(link, &[("A", 1), ("B", 1)], &PLAIN, &mut |_| true);
+        assert_eq!(begun.err(), Some((Error::Status(Status::Exists), wanted)));
     }
 }
 
@@ -1435,5 +1448,30 @@ fn saved_is_said_only_for_an_answer_that_says_so() {
         let mut save = saving(vec![sent, answer]);
         save.put(&[1; 100]).unwrap();
         assert_eq!(save.commit(), wanted, "{answer:?}");
+        // The one file is through, or the save is over.
+        assert_eq!(save.put(&[1]), Err(Error::Status(Status::Invalid)));
+        assert!(matches!(save.commit(), Err(NotSaved::No(_))));
     }
+}
+
+#[test]
+fn a_list_of_files_is_read_as_it_was_written() {
+    use nacre_stick::{decode_files, encode_files, FILES_MAX, MAX_SAVES};
+    let files: Vec<(String, u32)> = (0..MAX_SAVES as u32).map(|n| (format!("ABCDEF{n:02}.TXT"), n * 0x0101_0101)).collect();
+    for count in 1..=MAX_SAVES {
+        let bytes = encode_files(&files[..count]).unwrap();
+        assert!(bytes.len() <= FILES_MAX);
+        let read = decode_files(&bytes, count as u64).unwrap();
+        assert!(read.iter().zip(&files).all(|(read, file)| *read == (file.0.as_bytes(), file.1)));
+        // Neither more nor fewer, and nothing left out or added.
+        for other in [0, count as u64 - 1, count as u64 + 1, u64::MAX] {
+            assert!(decode_files(&bytes, other).is_none());
+        }
+        for end in 0..bytes.len() {
+            assert!(decode_files(&bytes[..end], count as u64).is_none());
+        }
+        assert!(decode_files(&[&bytes[..], &[0]].concat(), count as u64).is_none());
+    }
+    assert!(encode_files(&[]).is_none() && encode_files(&[("ABCDEFGH.TXTX".into(), 1)]).is_none());
+    assert!(decode_files(&[1, 0, 0, 0, 13, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65], 1).is_none());
 }

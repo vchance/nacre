@@ -13,7 +13,7 @@ use core::sync::atomic::{fence, Ordering};
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
 pub use nacre_stick::save::{NotSaved, Saving};
-pub use nacre_stick::{answer_wait_ns, op, save_name, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_SAVE, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
+pub use nacre_stick::{answer_wait_ns, op, save_name, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_SAVE, MAX_SAVES, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 

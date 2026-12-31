@@ -261,6 +261,7 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `rename <old> <new>` | Renames or moves a file or a folder; replaces nothing |
 | `copy <file> <file>` | Copies a file, within a volume or from a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
 | `copy <file> <folder>/` | The same, into a folder, keeping its name |
+| `copy <file> <file> NAME:` | Up to 16 files to a stick, only in the kernel `full-save` (below) |
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
@@ -272,6 +273,16 @@ pool with such a name is reached with `/` in front, `/a:b`. A path with no name 
 `files`, `show`, `copy` and `run` from it. `rename` is within one volume; `copy` is within one or across, never onto
 itself, and replaces what was there, whole or not at all. Every message names the volume. `stick` is gone and says what
 to type (`docs/design-volumes.md` 6 and 7).
+
+The kernel `full-save` can also copy files of the pool to a stick that has the file `NACRE.RPT`: new files only, in
+its top folder, at most 4 MiB each (`docs/design-stick-write.md`). `copy build.log NACRE-4F2A:BUILD.LOG` copies one, and
+`copy build.log notes.txt NACRE-4F2A:` several, each under its own name. All are looked at first: if one is missing or
+too large, if a name is taken, if two would have the same name on the stick, or if there is no room for all, nothing is
+written. Then each is written, read back and said to be copied by itself; the stick stays in until the last one is. At the first that fails the copy ends, and
+the shell says which files are on the stick and which are not. One copy may take 5 minutes in all; a file that would
+be begun too late for that is not copied, and that is said. If the stick is made to attack Nacre and takes over the
+program that writes to it, that program can read every file of the command, not only one, and can say "copied" of
+them when it is not so. So copy together only what may all be on that stick.
 
 `run NACRE-4F2A:tool` starts a program from a file of any volume that can be read, and says where it came from. The
 program gets what any other gets, and nothing of the volume. `default NACRE-4F2A` puts paths with no name on that
