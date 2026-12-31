@@ -7960,6 +7960,29 @@ WASM3_STD = [
 ]
 
 
+HEAP_GROWTH_MOST = 64  # KiB between 1,000 and 10,000 calls of one kind: nothing a call leaves, but the allocator's rounding
+
+
+def heap_flat(text):
+    """The leak test (`cli leak`): after 1,000 and 10,000 calls of each kind the runner says its mapped heap; ten times the calls must
+    not map more than `HEAP_GROWTH_MOST` KiB more (a call that leaves a few KB behind would map megabytes)."""
+    found = re.findall(r"cli: heap (\w+) (\d+)\s+(?:[^\n]*\n)*?[^\n]*runner: heap mapped (\d+) KiB", text)
+    seen = {}
+    for kind, count, kib in found:
+        seen.setdefault(kind, {})[int(count)] = int(kib)
+    problems = []
+    for kind in ("stat", "open", "read", "stdout", "sleep"):
+        counts = seen.get(kind, {})
+        if 1000 not in counts or 10000 not in counts:
+            problems.append(f"leak test: no heap figure after 1000 and 10000 calls of '{kind}'")
+            continue
+        growth = counts[10000] - counts[1000]
+        print(f"leak test: {kind}: heap {counts[1000]} KiB after 1000 calls, {counts[10000]} KiB after 10000", flush=True)
+        if growth > HEAP_GROWTH_MOST:
+            problems.append(f"leak test: '{kind}' mapped {growth} KiB more heap in 9000 more calls (limit {HEAP_GROWTH_MOST})")
+    return problems
+
+
 def run_wasm3(machine, name, log, timeout):
     """One boot of `full` with `w2` (the folder W1_DIR) on its disk and folders `/in` and `/out` on the pool: once with no folder given,
     once with `/in` for reading and `/out` for writing."""
@@ -7984,6 +8007,8 @@ def run_wasm3(machine, name, log, timeout):
         (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
         # Nothing given: no preopens at all.
         (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
+        # The heap stays flat: the same call 1,000 and 10,000 times (wasm-guests/cli/src/files.rs `leak`), the runner's mapped heap said after each.
+        (["cli: heap sleep 10000", "cli: leak test done", "exited with code 0", "> "], f"{run} --read /in /bin/w2 leak\r"),
         # A single file is not a folder: said, and refused with the runner's code.
         (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
         (["w2: refused: /in/a is a file, not a folder", f"exited with code {REFUSED}", "> "], f"{run} /bin/w2 bench\r"),
@@ -8012,6 +8037,7 @@ def run_wasm3(machine, name, log, timeout):
         problems.append("a line of the component names the secret folder")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
+    problems += heap_flat(text)
     # What was given for reading and what was not given at all is as it was, read from the disk by the host.
     image = disk + ".pool"
     with open(image, "wb") as f:

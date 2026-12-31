@@ -27,6 +27,8 @@ pub const INTERRUPTED: u32 = 130;
 
 /// The notification the console signals for the interrupt key, plus one; 0 if there is none (the watch was refused).
 static WATCHED: AtomicU64 = AtomicU64::new(0);
+/// Whether the test program `w2` asked for the heap to be said after a line that begins `cli: heap ` (the leak test of part 3).
+static PROBE: AtomicBool = AtomicBool::new(false);
 /// Whether the last byte said was a newline (or none was said yet).
 static LAST_NEWLINE: AtomicBool = AtomicBool::new(true);
 
@@ -86,7 +88,17 @@ fn send(bytes: &[u8], looking: bool) -> bool {
 
 /// Says `bytes`, and looks for the interrupt key before each message. False if the console is gone or answered what it should not.
 pub fn sink(bytes: &[u8]) -> bool {
-    send(bytes, true)
+    let said = send(bytes, true);
+    // The test component says `cli: heap WHAT COUNT` after a block of calls; the heap is a number the component cannot see.
+    if PROBE.load(Relaxed) && bytes.starts_with(b"cli: heap ") {
+        nacre_rt::println!("runner: heap mapped {} KiB", nacre_rt::heap::mapped() / 1024);
+    }
+    said
+}
+
+/// Makes the sink say the runner's heap after the lines of the leak test (`w2` only).
+pub fn probe() {
+    PROBE.store(true, Relaxed);
 }
 
 /// What comes before a line of the runner's own: cancels what a component may have left half written (CAN), puts the colours back,

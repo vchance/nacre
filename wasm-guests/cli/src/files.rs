@@ -284,3 +284,62 @@ pub fn run() {
         names.join(" ")
     }));
 }
+
+/// The leak test: the same call 1,000 and 10,000 times, in blocks of one kind of call; after each count the line `cli: heap KIND COUNT` is
+/// what the test runner answers with the heap it has mapped. Flat from one count to the next is what a runner that leaks nothing shows.
+pub fn leak() {
+    use std::io::Write as _;
+    let dirs = get_directories();
+    let Some((ro, _)) = dirs.iter().find(|(_, n)| n == "/in") else {
+        println!("fs: WRONG, no /in");
+        return;
+    };
+    let none = OpenFlags::empty();
+    let said = |kind: &str, n: usize| {
+        println!("cli: heap {kind} {n}");
+    };
+    // 100 calls to warm up; then the counts, each of them cumulative.
+    for kind in ["stat", "open", "read", "stdout", "sleep"] {
+        let mut done = 0;
+        for target in [100usize, 1000, 10000] {
+            let n = target - done;
+            done = target;
+            match kind {
+                "stat" => wit_bindgen::block_on(async {
+                    for _ in 0..n {
+                        let _ = ro.stat().await;
+                    }
+                }),
+                "open" => wit_bindgen::block_on(async {
+                    for _ in 0..n {
+                        let _ = open(ro, "a", none, READ).await;
+                    }
+                }),
+                "read" => wit_bindgen::block_on(async {
+                    let a = open(ro, "a", none, READ).await.expect("a");
+                    for _ in 0..n {
+                        let (mut stream, _done) = a.read_via_stream(0);
+                        let _ = stream.read(Vec::with_capacity(64)).await;
+                    }
+                }),
+                "stdout" => {
+                    let mut out = std::io::stdout();
+                    for _ in 0..n {
+                        let _ = out.write_all(b".");
+                        let _ = out.flush();
+                    }
+                    println!();
+                }
+                _ => {
+                    for _ in 0..n {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+            if target > 100 {
+                said(kind, target);
+            }
+        }
+    }
+    println!("cli: leak test done");
+}
