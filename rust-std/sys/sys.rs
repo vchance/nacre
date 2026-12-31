@@ -56,7 +56,7 @@ pub fn started() -> Option<start::Start<'static>> {
 fn end() -> ! {
     // SAFETY: the program ends.
     unsafe { syscall(abi::call::EXIT, [0; 8]) };
-    crate::intrinsics::abort()
+    crate::intrinsics::abort_immediate()
 }
 
 /// Says `code` to the parent, if there is a block to say it in, and ends.
