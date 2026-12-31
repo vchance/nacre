@@ -734,7 +734,7 @@ impl Fs {
     }
 
     fn create_directory_at(&self, rep: u32, path: &str) -> (Plain<()>,) {
-        let r = self.inner.with(|i| {
+        let r = self.inner.with(|i| -> Result<(), Errno> {
             let base = i.desc(rep)?;
             Inner::changeable(&base)?;
             let path = parse(path)?;
