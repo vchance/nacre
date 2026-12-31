@@ -62,7 +62,10 @@ impl<W: Wire> Disk<W> {
         Ok(Disk { wire, facts, waiting: false, changed: false })
     }
 
-    /// Whether the disk is no longer the one the session began on.
+    /// Whether the disk is no longer the one the session began on. It goes
+    /// by what the disk says of itself, its size among it: **another stick of
+    /// the same size is not noticed here**, only because `usbdisk` ends when
+    /// a stick is pulled, and this program with it.
     pub fn changed(&self) -> bool {
         self.changed
     }

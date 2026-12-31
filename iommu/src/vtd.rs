@@ -119,6 +119,9 @@ pub enum Refusal {
     Domains,
     /// It has no invalidation queue and refuses the registers (version 6 on).
     Invalidation,
+    /// Its fault records or its IOTLB registers lie past the registers its
+    /// table says it has.
+    Registers,
 }
 
 /// What a unit reports of itself (11.4.1 to 11.4.3).
@@ -218,6 +221,19 @@ impl Caps {
     /// Its interrupt table entries can name 32-bit APIC IDs.
     pub fn extended_interrupts(&self) -> bool {
         self.extended & 16 != 0
+    }
+
+    /// Whether the registers this unit says it has, in `bytes` bytes from its
+    /// base, include its fault records and, without an invalidation queue, its
+    /// IOTLB registers: they may lie past the first page (11.4), and the
+    /// kernel reads only what is in the bytes it maps.
+    pub fn within(&self, bytes: usize) -> Result<(), Refusal> {
+        let faults = self.fault_offset() + self.fault_records() * 16;
+        let iotlb = if self.queued() { 0 } else { self.iotlb_offset() + 16 };
+        if faults > bytes || iotlb > bytes {
+            return Err(Refusal::Registers);
+        }
+        Ok(())
     }
 
     /// Whether the kernel drives a unit like this, with `spaces` DMA spaces

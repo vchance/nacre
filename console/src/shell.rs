@@ -31,6 +31,13 @@ show <file> [n]      what is in a file, or was in its version n
 versions <file>      its earlier versions; of a folder, the names gone from it
 restore <file> [n]   bring a version back; without n, a removed file
 info <file>          its size, times, versions and marks
+keep <file>          it cannot be removed or replaced, and no version of it
+                     is given up, until `keep off <file>`. Changing it in
+                     place works; a program that saves by writing a new file
+                     and renaming it over the old one gets an error. One that
+                     may write above its folder can still rename the folder
+                     and put another file at the old path; the kept one stays
+                     whole under the new
 access               what running programs were given, and how
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none
@@ -463,6 +470,8 @@ pub enum FileCommand<'a> {
     /// The version to bring back; none for the newest of a file not there.
     Restore(At<'a>, Option<u64>),
     Info(At<'a>),
+    /// The file, and whether it is to be kept or no longer.
+    Keep(At<'a>, bool),
     /// The path, and the line that becomes all the file holds.
     Write(At<'a>, &'a str),
     /// The path, and whether a `/` ended it: it is then to be a folder.
@@ -675,6 +684,13 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         }
         "info" => Command::File(FileCommand::Info(ours(file(words.needed()?)?)?)),
         "access" => Command::Access,
+        "keep" => {
+            // `keep off` by itself keeps a file called off.
+            let first = words.there()?;
+            let off = first == "off" && !words.0.trim_start_matches(BLANK).is_empty();
+            let word = if off { words.there()? } else { first };
+            Command::File(FileCommand::Keep(ours(file(word)?)?, !off))
+        }
         "remove" => {
             let word = words.there()?;
             Command::File(FileCommand::Remove(ours(file(word)?)?, word.ends_with('/')))
@@ -913,6 +929,9 @@ pub enum Failure {
     /// The terminal is gone.
     Print,
     Said(&'static str),
+    /// A file that is kept was to be removed or replaced. A command that
+    /// knows its name says it instead.
+    Kept,
     /// The same, with a number after it.
     Number(&'static str, u32),
     /// No USB network adapter on the port the owner named, as the one number
@@ -1171,6 +1190,7 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Ok(()) => Ok(()),
         Err(Failure::Print) => Err(core::fmt::Error),
         Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
+        Err(Failure::Kept) => complain(system, format_args!("it is kept: `keep off` it first")),
         Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
         Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
         Err(Failure::Reported) => Ok(()),

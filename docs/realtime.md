@@ -1450,6 +1450,20 @@ stage 6's in 9.13 (open). 4 and 5 were decided on 2026-12-15
    purpose. (a) is acceptable only for servers whose callers trust each
    other, which is what decision 6 says cannot be assumed.
 
+### 11.1 Open, not decided: the heap's lock is a bare spin lock
+
+`rt/src/heap.rs` (`Heap::with`) guards a program's heap with a flag that a
+thread takes by spinning. Two threads of one program that allocate at once
+make the second spin until the first lets go, and a thread of a higher level
+that spins on a lock held by a thread of a lower one waits for as long as the
+lower one is kept off the core: nothing lends it the level (section 9 lends it
+across a call, not across a lock). So a real-time thread must not allocate
+while another thread of its program can, and no program is stopped from doing
+so today. It is left as it is on purpose; what would fix it is one of: no
+allocation after start-up in a real-time thread (a rule for the program), a
+heap for each thread, or a lock that blocks and lends its level. The owner has
+not chosen, and none of them is built.
+
 ## 12. Sources
 
 1. Linux, Deadline Task Scheduling, read 2026-12-15 through a tool that

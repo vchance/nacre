@@ -21,6 +21,9 @@ fn frequency() -> u64 {
     let frequency: u64;
     // SAFETY: reading a register.
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack)) };
+    // Some firmware leaves it 0; every time here divides by it, so the
+    // machine says so and stops rather than divide by zero.
+    assert!(frequency != 0, "CNTFRQ_EL0 is 0: the firmware did not give the counter's frequency");
     frequency
 }
 

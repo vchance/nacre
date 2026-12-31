@@ -42,6 +42,8 @@ struct Pool {
     length: usize,
     /// `flag`s of the file service.
     flags: u64,
+    /// Saved states given up to make room since the pool was opened.
+    given_up: u64,
 }
 
 fn pool(grant: u64) -> Result<Pool, Failure> {
@@ -87,7 +89,7 @@ fn remembered() -> Option<Named> {
 }
 
 fn ask(session: &mut Session) -> Result<Pool, Failure> {
-    let [bytes, number, ..] = session.volume().map_err(storage::said)?;
+    let [bytes, number, given_up, _] = session.volume().map_err(storage::said)?;
     let odd = || Failure::Said("the file system's answer makes no sense");
     let mut held = [0; 16 + LABEL_BYTES];
     let bytes = usize::try_from(bytes).ok().filter(|&bytes| (16..=held.len()).contains(&bytes)).ok_or_else(odd)?;
@@ -100,7 +102,7 @@ fn ask(session: &mut Session) -> Result<Pool, Failure> {
     label[..chosen.len()].copy_from_slice(chosen);
     let named = Named { identity, label: clean(chosen) };
     remember(&named);
-    Ok(Pool { named, label, length: chosen.len(), flags })
+    Ok(Pool { named, label, length: chosen.len(), flags, given_up })
 }
 
 /// The pool's alias, which its messages use; all zeros where it has none. Not
@@ -492,6 +494,10 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                     say(out, called, format_args!("Nacre pool{drive}"), state, usual.is_none())?;
                     say_label(out, &pool.label[..pool.length], &pool.named)?;
                     say_alias(out, held, &pool.named)?;
+                    if pool.given_up != 0 {
+                        let were = if pool.given_up == 1 { "was" } else { "were" };
+                        writeln!(out, "  {} of the oldest saved states {were} given up to make room since this start", pool.given_up)?;
+                    }
                 }
                 Err(Failure::Said(why)) => {
                     writeln!(out, "Nacre pool: {why}")?;
