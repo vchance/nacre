@@ -5021,7 +5021,6 @@ fn loom_a_budget_running_out_racing_a_middle_callers_deadline() {
     });
 }
 
-<<<<<<< HEAD
 /// What the core of a thread does when an interrupt takes it from its program
 /// (`kernel/src/process.rs`, `run` and `interrupted`): charges it, and once
 /// more if it was moved meanwhile. Answers what the timer is then set for.
@@ -5101,7 +5100,9 @@ fn loom_a_loan_taken_back_reaches_the_servers_timer() {
         }
         let now = machine::now();
         assert!(armed <= now + 5 * MS, "the timer is set {} us ahead", (armed.wrapping_sub(now)) / 1000);
-=======
+    });
+}
+
 /// The counts of the fixed tables that `budget` has left, as `slots::pack` words.
 fn slots_left(s: &Sched, budget: ObjectId) -> u32 {
     s.global().objects.get(budget).and_then(Object::account).expect("a budget").slots_left & crate::object::slots::MASK
@@ -5244,6 +5245,5 @@ fn loom_a_limits_set_racing_a_split_of_the_parent() {
         free_endings(&s, 0);
         s.check_waits();
         assert_eq!(slots_left(&s, budget), before, "every count is back, once");
->>>>>>> origin/master
     });
 }
