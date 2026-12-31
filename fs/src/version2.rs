@@ -863,8 +863,10 @@ impl<D: BlockDevice> Fs<D> {
             if let Some(record) = &info.current {
                 held.insert((*id, record.changed));
             }
-            for (seq, record) in &info.past {
-                if record.never_purge() {
+            // Every version of a file that is kept now, and no other.
+            let kept = info.current.as_ref().is_some_and(|r| r.never_purge());
+            for (seq, _) in &info.past {
+                if kept {
                     held.insert((*id, *seq));
                 }
             }
@@ -1525,6 +1527,55 @@ mod tests {
         assert!(record.never_purge());
         assert_eq!(record.size, 4096);
         assert!(fs.obj_get(&past_key(id, first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_some());
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_version_from_before_the_mark_remains_too() {
+        let mut fs = pool();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NONE).unwrap();
+        fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let first = fs.head();
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+        fs.set_never_purge(&mut txn, &file, true).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(first).unwrap();
+        fs.checkpoint().unwrap();
+        assert!(fs.obj_get(&past_key(file.id(), first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_some());
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_removed_file_holds_nothing_once_the_mark_was_taken_away() {
+        let mut fs = pool();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NEVER_PURGE).unwrap();
+        fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let first = fs.head();
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let second = fs.head();
+        let mut txn = fs.begin();
+        fs.set_never_purge(&mut txn, &file, false).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let off = fs.head();
+        let mut txn = fs.begin();
+        fs.remove(&mut txn, &root, "f").unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        for commit in [off, first, second] {
+            fs.drop_commit(commit).unwrap();
+        }
+        fs.checkpoint().unwrap();
+        assert!(fs.obj_get(&past_key(file.id(), first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_none());
         let report = fs.check().unwrap();
         assert!(report.ok(), "{:?}", report.errors);
     }

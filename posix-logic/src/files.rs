@@ -69,6 +69,8 @@ fn errno(refused: Refused) -> c_int {
         status::NOT_DIR => ENOTDIR,
         status::IS_DIR => EISDIR,
         status::DENIED => EACCES,
+        // A kept file (`keep`): not removed, replaced or moved.
+        status::NEVER_PURGE => EPERM,
         status::EXISTS => EEXIST,
         status::NOT_EMPTY => ENOTEMPTY,
         status::NO_SPACE => ENOSPC,

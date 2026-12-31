@@ -867,6 +867,24 @@ fn a_quote_inside_a_path_is_refused() {
     }
 }
 
+#[test]
+fn keep_and_keep_off() {
+    fn file(line: &str) -> Result<FileCommand<'_>, ParseError> {
+        match parse(line.as_bytes()) {
+            Ok(Command::File(command)) => Ok(command),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+    assert!(matches!(file("keep a/b"), Ok(FileCommand::Keep(at, true)) if at.path == "a/b"));
+    assert!(matches!(file("keep off a/b"), Ok(FileCommand::Keep(at, false)) if at.path == "a/b"));
+    assert!(matches!(file("keep off"), Ok(FileCommand::Keep(at, true)) if at.path == "off"));
+    assert!(parse(b"keep").is_err());
+    assert!(parse(b"keep a b").is_err());
+    assert!(parse(b"keep off a b").is_err());
+    assert!(parse(b"keep .nacre/aliases").is_err());
+}
+
 /// What a program may store against what is free: twice the limit must fit, as
 /// a space grows to that with removals.
 #[test]

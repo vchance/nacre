@@ -430,8 +430,9 @@ fn never_purge_versions_outlive_a_full_pool() {
     assert!(!pass.dropped.contains(&first) && pass.left >= 1);
     assert!(fs.commits().unwrap().iter().any(|c| c.sequence == first));
 
-    // Setting the mark needs WRITE and clearing it ADMIN; either is a change
-    // to the file, and the versions made before keep the mark they had.
+    // Setting the mark needs WRITE, and clearing it the history's right too;
+    // either is a change to the file. Without the mark its versions may be
+    // given up again.
     let mut t = fs.begin();
     let writer = precious.derive(Rights::READ.with(Rights::WRITE));
     assert_eq!(fs.set_never_purge(&mut t, &writer, false), Err(Error::Denied));
@@ -442,7 +443,8 @@ fn never_purge_versions_outlive_a_full_pool() {
     assert_eq!(t.size().0, 1);
     fs.commit(t, Durability::Durable).unwrap();
     assert_eq!(fs.stat(None, &precious).unwrap().flags, FileFlags::NONE);
-    assert_eq!(fs.drop_commit(first), Err(Error::NeverPurge));
+    fs.drop_commit(first).unwrap();
+    fs.checkpoint().unwrap();
     sound(&mut fs).unwrap();
     let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
     sound(&mut fs).unwrap();

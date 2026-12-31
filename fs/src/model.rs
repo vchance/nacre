@@ -344,8 +344,8 @@ pub fn history_tree_of(objects: &Objects) -> BTreeMap<String, Entry> {
 }
 
 impl Model {
-    /// Whether the kept commit `sequence` alone holds a version of a
-    /// never-purge file: one newer than the kept commit before it, that the
+    /// Whether the kept commit `sequence` alone holds a version of a kept
+    /// (never-purge) file, as it is now: one newer than the kept commit before it, that the
     /// kept commit after it (or the head, if none is) does not have. Such a
     /// commit is never dropped.
     pub fn holds_never_purge(&self, sequence: u64) -> bool {
@@ -355,11 +355,15 @@ impl Model {
         let before = self.commits.range(..sequence).next_back().map_or(0, |(&s, _)| s);
         let after = self.commits.range(sequence + 1..).next().map_or(&self.objects, |(_, objects)| objects);
         mine.iter().any(|(id, object)| match object {
-            Object::File { flags, changed, .. } if flags.has(FileFlags::NEVER_PURGE) && *changed > before => {
+            Object::File { changed, .. } if *changed > before && self.kept_now(*id) => {
                 !matches!(after.get(id), Some(Object::File { changed: then, .. }) if then == changed)
             }
             _ => false,
         })
+    }
+
+    fn kept_now(&self, id: u64) -> bool {
+        matches!(self.objects.get(&id), Some(Object::File { flags, .. }) if flags.has(FileFlags::NEVER_PURGE))
     }
 
     /// A new volume as `Fs::format` leaves it: an empty root directory, one
@@ -517,7 +521,10 @@ impl Model {
                         }
                         true
                     }
-                    Some(Object::File { links, changed, .. }) => {
+                    Some(Object::File { links, changed, flags, .. }) => {
+                        if *links <= 1 && flags.has(FileFlags::NEVER_PURGE) {
+                            return Err(Error::NeverPurge);
+                        }
                         if *links > 1 {
                             *links -= 1;
                             *changed = stamp;
