@@ -108,6 +108,74 @@ pub const VERSION_BYTES: usize = 24;
 /// See `VERSION_BYTES`.
 pub const COMMIT_BYTES: usize = 32;
 
+/// Bytes of one entry of `PAST`.
+pub const PAST_BYTES: usize = 48;
+/// Bytes of one entry of `GONE` before its name.
+pub const GONE_BYTES: usize = 24;
+/// The most commits one `PAST` or `GONE` looks at, so that no request keeps
+/// other callers waiting for a whole long history.
+pub const PAST_BATCH: usize = 128;
+
+/// What a path named over a run of kept commits: an entry of `PAST`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Past {
+    /// The oldest commit of the run, which names this version; 0 for what the
+    /// path names now.
+    pub commit: u64,
+    /// When that commit was made, in seconds; `i64::MIN` where not known.
+    pub wall: i64,
+    /// The checkpoint at which the object took this form.
+    pub changed: u64,
+    /// The size it had.
+    pub size: u64,
+    /// The object.
+    pub object: u64,
+    /// One of `kind`.
+    pub kind: u8,
+    /// `mark` bits.
+    pub marks: u8,
+}
+
+impl Past {
+    /// Whether both are the same object in the same form.
+    pub fn same(&self, other: &Past) -> bool {
+        (self.object, self.changed) == (other.object, other.changed)
+    }
+
+    /// The entry as the buffer holds it.
+    pub fn encode(&self) -> [u8; PAST_BYTES] {
+        let mut out = [0; PAST_BYTES];
+        let words = [self.commit, self.wall as u64, self.changed, self.size, self.object, u64::from(self.kind) | u64::from(self.marks) << 8];
+        for (into, word) in out.chunks_exact_mut(8).zip(words) {
+            into.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    /// The first entry of an answer to `PAST` and what follows it.
+    pub fn first(bytes: &[u8]) -> Option<(Past, &[u8])> {
+        let (head, rest) = bytes.split_first_chunk::<PAST_BYTES>()?;
+        let word = |n: usize| u64::from_le_bytes(core::array::from_fn(|i| head[n * 8 + i]));
+        let (commit, wall, changed, size, object) = (word(0), word(1) as i64, word(2), word(3), word(4));
+        Some((Past { commit, wall, changed, size, object, kind: head[40], marks: head[41] }, rest))
+    }
+}
+
+/// In the commit that `GONE` says to ask with next: it ended inside one, and
+/// is to go on after the name of its last entry. An entry whose commit is 0 is
+/// such a name only, and no name that is gone.
+pub const GONE_CUT: u64 = 1 << 63;
+
+/// The first entry of an answer to `GONE` and what follows it: (the newest
+/// kept commit that has the name, the size there, the kind, the name).
+#[allow(clippy::type_complexity)]
+pub fn gone(bytes: &[u8]) -> Option<((u64, u64, u8, &[u8]), &[u8])> {
+    let (head, rest) = bytes.split_first_chunk::<GONE_BYTES>()?;
+    let (name, rest) = rest.split_at_checked(usize::from(head[17]))?;
+    let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| head[at + i]));
+    Some(((word(0), word(8), head[16], name), rest))
+}
+
 /// Beyond this, what the open transactions of a session hold
 /// (`Txn::held`) comes out of [`TXN_SHARED`]. No session can take another's.
 pub const TXN_SHARE: u64 = 640 << 10;
@@ -284,6 +352,21 @@ pub mod op {
     /// (the grant's number) -> (). The derived grant is gone, and every
     /// session opened through it. Only for a session of the grant that made it.
     pub const UNDERIVE: u32 = 37;
+    /// (folder, commit to look below or 0, path bytes) -> (entries, bytes, the
+    /// commit to go on below or 0, generation). What the path named from that
+    /// folder, newest first: with 0 first what it names now, then each kept
+    /// commit. One [`super::Past`] for each run of commits in which it named
+    /// the same, [`super::PAST_BATCH`] commits at most; a run cut there goes on
+    /// in the next answer. Where it named nothing there is no entry. Needs
+    /// `HISTORY`.
+    pub const PAST: u32 = 38;
+    /// (folder, commit to look at again or 0, bytes of the name to start
+    /// after) -> (entries, bytes, the commit to ask with next or 0,
+    /// generation). The names that the folder had in a kept commit and has
+    /// not now ([`super::gone`]); a name may be said again. What was removed
+    /// since the last checkpoint is not said: `SYNC` first. Needs `HISTORY`
+    /// and `LIST`.
+    pub const GONE: u32 = 39;
 }
 
 /// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:
@@ -402,7 +485,7 @@ pub mod mark {
 pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
     let [_, _, c, d] = words;
     let bytes = match label & OP_MASK {
-        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::LIST_STAT | op::DERIVE => c,
+        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::LIST_STAT | op::DERIVE | op::PAST | op::GONE => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
         op::WRITE | op::APPEND | op::MAP_STORE => d,
         _ => 0,

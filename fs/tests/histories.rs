@@ -122,7 +122,7 @@ fn change(fs: &mut Fs<FaultDevice>, t: &mut Txn, root: &Handle, n: &str, k: u64,
 #[test]
 fn only_an_overtaken_transaction_finds_anything_wrong() {
     for version in [1, VERSION_2] {
-        for seed in 1..=700 {
+        for seed in 1..=if common::short() { 150 } else { 700 } {
             if let Err(e) = run(seed, version) {
                 panic!("version {version}, seed {seed}: {e}");
             }

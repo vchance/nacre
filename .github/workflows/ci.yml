@@ -97,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [core, fs, usb, rest]
+        part: [core, fs, files, usb, rest]
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -112,7 +112,12 @@ jobs:
       - name: The lock of posix/ is up to date
         if: matrix.part == 'rest'
         run: cargo metadata --locked --format-version 1 --manifest-path posix/Cargo.toml > /dev/null
+      # A pull request runs the file system's long tests in a short form, to
+      # stay short itself (the tests say which cases); the daily run, and a run
+      # by hand, run them whole.
       - name: Tests
+        env:
+          NACRE_SHORT: ${{ github.event_name == 'pull_request' && '1' || '' }}
         run: python3 scripts/ci-parts.py host ${{ matrix.part }}
       # The store's suites once more on format version 2, which no other test
       # runs them on. With the daily run: they add minutes to a pull request.
@@ -121,6 +126,14 @@ jobs:
         env:
           NACRE_FS_VERSION: "2"
         run: cargo test --locked --release -p nacre-fs --test crash --test model
+      # Long forms of two tests that a pull request runs short.
+      - name: Giving up history, long
+        if: matrix.part == 'fs' && needs.placement.outputs.daily == 'true'
+        env:
+          NACRE_LONG: "1"
+        run: |
+          cargo test --locked --release -p nacre-fs --test full_pools
+          cargo test --locked --release -p nacre-files --test history
 
   loom:
     name: Loom models

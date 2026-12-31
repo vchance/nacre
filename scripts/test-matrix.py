@@ -4264,6 +4264,41 @@ def build_nvmesave():
 # measurement before them, which is what is saved (the kernel `rt-report`). A
 # release kernel, as the stick's is.
 RTREPORT_TARGET = os.path.join(ROOT, "target", "rtreport")
+
+# The kernel that embeds `msitest` alone (ABI 5.2, `MESSAGE` by MSI or MSI-X).
+MESSAGE_TARGET = os.path.join(ROOT, "target", "message")
+MESSAGE_STICK = os.path.join(OUT, "x86-message-stick.img")
+
+
+def build_message():
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", "message-test",
+                    "--target-dir", MESSAGE_TARGET], cwd=ROOT, check=True)
+    os.makedirs(OUT, exist_ok=True)
+    make_stick(os.path.join(MESSAGE_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))), MESSAGE_STICK)
+
+
+def message_machine():
+    """An Intel 82574 (`e1000e`: both MSI and MSI-X) behind a root port with
+    interrupt remapping. `msitest` takes one interrupt by the default `MESSAGE`
+    (MSI-X; the card says by bit 24 of its cause that it came that way) and one
+    by `MESSAGE` for MSI (no such bit)."""
+    machine = x86("x86-message-msi", 1, cpu="max", note="MESSAGE by MSI-X (the default) and by MSI, from a card that has both",
+                  devices=("intel-iommu,intremap=on", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off",
+                           f"e1000e,bus=rp,romfile=,mac={NET_MAC}"))
+    command = [MESSAGE_STICK if a == STICK else a.replace(STICK, MESSAGE_STICK) for a in machine["command"]]
+    return dict(machine, command=command, runner=run_message, variants=False, message_test=True)
+
+
+def run_message(machine, name, log, timeout):
+    text = boot_once(machine["command"], log, timeout)
+    problems = expect_lines(text, (
+        "msitest: msix (default): interrupt taken (cause 0x81",
+        "msitest: msi: interrupt taken (cause 0x80",
+        "msitest: both taken",
+        "root: msitest ended",
+    ))
+    return text, problems
+
 RTREPORT_KERNEL = os.path.join(RTREPORT_TARGET, "x86_64-unknown-uefi", "release", "kernel.efi")
 RTREPORT_LAST = r"^rtsave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
 # Drivers of drives, by what each says of its build: in no report kernel.
@@ -7857,6 +7892,19 @@ def run_full_console(machine, name, log, timeout):
             if not prompt_is_back(output, wait):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             problems += rings_under_attack(output, wait, serial)
+            # How long the pictures of the kernel's strip took is in its log.
+            start_of_log = len(output())
+            serial("log\r")
+            for _ in range(80):
+                seen = len(output())
+                wait(lambda: LOG_MORE in output()[seen:] or "\n> " in output()[seen:], "a screenful of the log")
+                if LOG_MORE not in output()[seen:]:
+                    break
+                serial("\r")
+            said = re.findall(r"screen: the kernel's strip drawn [^\n]*", output()[start_of_log:])
+            if not said:
+                problems.append("the log does not say how long the kernel's strip took to draw")
+            print("\n".join(said[-3:]), flush=True)
             mark = len(output())
             serial("files VOLUME-0000:big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
@@ -12283,6 +12331,130 @@ def run_full_folders(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def full_versions_machine():
+    return dict(full_nvme_machine("x86-full-shell-versions", "full", "versions",
+                                  "earlier versions at the shell, on a virtio disk: `versions`, `show` and `restore` of "
+                                  "a changed, a replaced and a removed file, `info`, `access`, the mark in `files`, "
+                                  "the refusals, and the same numbers after a restart"), runner=run_full_versions)
+
+
+def run_full_versions(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, on what files held before."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    small = COPY_SMALL
+    kept = {}
+    program = startcheck_elf()
+
+    def numbers(said):
+        """The number of the newest version of each size that `versions` said."""
+        found = {}
+        for number, size in re.findall(r"^  (\d+) +(\d+) bytes", said, re.MULTILINE):
+            found.setdefault(int(size), int(number))
+        return found
+
+    def first(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("help", "show <file> [n]", "versions <file>", "restore <file> [n]", "info <file>", "access")
+        for line, answer in (("write note one", "wrote 4 bytes"), ("write note second", "wrote 7 bytes"),
+                             ("write note the-third", "wrote 10 bytes"), ("folder docs", "made the folder docs"),
+                             ("write docs/a letter", "wrote 7 bytes")):
+            b.answered(line, answer)
+        # Changed since it was made, and not.
+        b.answered("files", "note  10 bytes *")
+        said = b.answered("files docs", "a  7 bytes")
+        if "a  7 bytes *" in said:
+            raise OSError(f"a file that was not changed is marked: {said!r}")
+        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "not confirmed")
+        kept.update(numbers(said))
+        if not {4, 7} <= set(kept):
+            raise OSError(f"no numbers of the versions: {said!r}")
+        b.answered(f"show note {kept[4]}", "\none")
+        b.answered("show note", "the-third")
+        b.answered(f"restore note {kept[4]}", f"restored", f"note as it was in {kept[4]}, 4 bytes")
+        b.answered("show note", "\none")
+        # What it replaced is among the versions.
+        b.answered("versions note", "now     4 bytes", "10 bytes", "7 bytes")
+        b.answered(f"copy VOLUME-0000:SMALL.TXT docs/a", f"copied {len(small)} bytes")
+        b.answered("versions docs/a", f"now     {len(small)} bytes", "7 bytes")
+        b.answered("info note", "  4 bytes", "this version: ", "the oldest kept: ", "earlier versions kept: ")
+        b.answered("info docs", "a folder")
+        # Removed, found and brought back.
+        b.answered("remove note", "removed")
+        b.answered("versions note", "it is not there now", "4 bytes", "10 bytes")
+        b.answered("versions", "no longer there", "note  4 bytes, last in ")
+        b.answered("restore note", "note as it was in ", "4 bytes")
+        b.answered("show note", "\none")
+        b.answered("restore note", "it is there: say which version")
+        b.answered("remove docs/a", "removed")
+        b.answered("versions docs", "a  ", "last in ")
+        b.answered("remove docs", "removed")
+        b.answered("restore docs/a", "no such file or folder")
+        b.answered("versions", "docs/  a folder, last in ", "kept but not listed")
+        b.answered("versions docs", "it is not there now", "a folder", "kept but not listed")
+        b.answered("folder docs", "made the folder docs")
+        b.answered("restore docs/a", f"docs/a as it was in ", f"{len(small)} bytes")
+        for line, answer in (
+                ("versions .nacre", "what is in .nacre is the shell's"),
+                ("versions .nacre/volumes", "what is in .nacre is the shell's"),
+                ("show .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("restore .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("info .nacre/volumes", "what is in .nacre is the shell's"),
+                ("versions docs/../.nacre", "not a name"),
+                ("versions never", "no such file, now or in any kept version"),
+                ("restore never", "no kept version of it"),
+                ("show note 999999", "that version is not kept any more"),
+                ("show docs/a 1", "there was no such file in that version"),
+                ("show note x", "not a version number"),
+                ("versions VOLUME-0000:SMALL.TXT", "a stick keeps no versions")):
+            b.answered(line, answer)
+        # What a running program was given.
+        b.answered("access", "no running program was given any file")
+        b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+        mark = len(b.output())
+        # One that stays when the console is taken from it.
+        b.serial("run --read docs --read note /check nap\r")
+        b.until(r"startcheck: napping.*$")
+        time.sleep(1)
+        b.serial("\x1d")
+        # What is typed before the shell has the console again is its.
+        b.until(r"console taken back: \d+ is still running$")
+        number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
+        b.answered("access", f"{number} check", "read  docs", "read  note")
+        # It ends by itself, and nothing but `access` is typed after that.
+        time.sleep(40)
+        b.answered("access", "no running program was given any file")
+
+    def second(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered(f"show note {kept[4]}", "\none")
+        b.answered(f"show note {kept[7]}", "second")
+        b.answered("versions note", "now     4 bytes")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("made", first), ("after a restart", second)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script,
+                                      more_files={"STARTCHK": program})
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -12924,6 +13096,7 @@ def full_machines():
         *full_nvme_machines(),
         *full_off_machines(),
         full_folders_machine(),
+        full_versions_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
@@ -13998,14 +14171,18 @@ class Monitor:
         # small buffer waiting on a slow machine.
         time.sleep(0.04)
 
-    def screen(self):
-        """What `read_screen` makes of the screen now."""
+    def picture(self):
+        """The screen now, as a PPM picture."""
         dump = self.path + ".ppm"
         self.command(f"screendump {dump}")
         with open(dump, "rb") as f:
             picture = f.read()
         os.remove(dump)
-        return read_screen(picture)
+        return picture
+
+    def screen(self):
+        """What `read_screen` makes of the screen now."""
+        return read_screen(self.picture())
 
 
 def load_font():
@@ -14021,7 +14198,7 @@ def load_font():
     return glyphs
 
 
-def read_screen(picture):
+def read_screen(picture, console_too=True):
     """(console, kernel strip, console inks, kernel inks) of a PPM picture
     (docs/terminal.md): the text of each, read with the font, and the colours
     (red, green, blue) its characters are drawn in. A cell is two colours, and
@@ -14054,7 +14231,8 @@ def read_screen(picture):
         return text.rstrip()
 
     inks, kernel_inks = set(), set()
-    console = [line(row * cell_height, inks) for row in range((height - strip) // cell_height)]
+    rows = (height - strip) // cell_height if console_too else 0
+    console = [line(row * cell_height, inks) for row in range(rows)]
     kernel = [line(height - strip + 4 + row * cell_height, kernel_inks) for row in range(5)]
     return "\n".join(console).rstrip(), "\n".join(kernel).rstrip(), inks, kernel_inks
 
@@ -14098,6 +14276,21 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
+def strips_shown(monitor, seconds):
+    """Pictures of the screen taken one after another for `seconds`, without
+    reading them: (the last one, the kernel's strip of each that differs)."""
+    end, strips = time.monotonic() + seconds, {}
+    while True:
+        picture = monitor.picture()
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+        width = int(header.group(1))
+        # The strip is the last lines of the picture: `read_screen`.
+        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+        strips.setdefault(picture[-high * width * 3:], picture)
+        if time.monotonic() >= end:
+            return picture, list(strips.values())
+
+
 def screen_script(monitor, process, log, timeout):
     """Carries out SCREEN_SCRIPT and writes the screens to the log; returns the
     problem, or None."""
@@ -14112,15 +14305,22 @@ def screen_script(monitor, process, log, timeout):
         # there: a line counts if it was on any of the screens looked at.
         no_serial = False
         while True:
-            console, kernel, inks, kernel_inks = monitor.screen()
-            no_serial |= "console: no serial port" in kernel
+            if typed is None:
+                # A line is in the strip for as long as four more take to be
+                # written, which is less than reading a picture does.
+                picture, shown = strips_shown(monitor, 0.5)
+                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
+                console, kernel, inks, kernel_inks = read_screen(picture)
+            else:
+                console, kernel, inks, kernel_inks = monitor.screen()
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.05 if typed is None else 0.2)
+            if typed is not None:
+                time.sleep(0.2)
         if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
@@ -14140,7 +14340,32 @@ def screen_script(monitor, process, log, timeout):
         return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
     if kernel_inks != {KERNEL_INK}:
         return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
-    return scroll_back(monitor, log)
+    return scroll_back(monitor, log) or crash_screen(monitor, log)
+
+
+def crash_screen(monitor, log):
+    """A panic (an NMI) takes the whole screen: the last lines written and
+    the report below them; returns the problem, or None."""
+    _, strip, *_ = monitor.screen()
+    # The lines of the strip that have been written: the newest last.
+    kept = [line for line in strip.split("\n") if line.strip("? ")]
+    monitor.command("nmi")
+    said = "kernel " + "panic: "
+    for _ in range(50):
+        console, *_ = monitor.screen()
+        if said in console:
+            break
+        time.sleep(0.2)
+    else:
+        return "the crash is not on the screen"
+    # Not the report itself: the log is searched for that word.
+    lines = console.split("\n")
+    at = next(n for n, line in enumerate(lines) if said in line)
+    with open(log, "a") as f:
+        f.write("--- the crash screen, above the report\n" + "\n".join(lines[:at]) + "\n")
+    if not kept or kept[-1] not in lines[:at]:
+        return f"the crash screen lacks the last line written before it, {kept[-1:]}"
+    return None
 
 
 def scroll_back(monitor, log):
@@ -15500,7 +15725,7 @@ def main():
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
         lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
-                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
+                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
                   usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
                   usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False),
@@ -15618,7 +15843,7 @@ def main():
     usb = any(m.get("usbfat") for m in chosen)
     # The `log` lines and those that save a report build their own kernels, and
     # make their own sticks.
-    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave"))]
+    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave", "message_test"))]
     block_only = bool(others) and all(m.get("block") for m in others)
     net_only = bool(others) and all(m.get("net") for m in others)
     x86_only = all(m.get("block") or m.get("net") for m in others)
@@ -15649,6 +15874,8 @@ def main():
             build_nvmesave()
         if any(m.get("rtreport") for m in chosen):
             build_rtreport()
+        if any(m.get("message_test") for m in chosen):
+            build_message()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:

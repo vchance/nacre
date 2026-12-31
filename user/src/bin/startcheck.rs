@@ -93,6 +93,13 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
         // Takes of the machine's tables what a budget lets it, says how much,
         // and holds it until it is given a line or ended.
         b"greedy" => greedy(console),
+        // Ends by itself after half a minute, reading nothing.
+        b"nap" => {
+            let asleep = never()?;
+            writeln!(console, "startcheck: napping")?;
+            let _ = user::wait_until(asleep, 1, user::clock() + 30_000_000_000);
+            Ok(0)
+        }
         // Reads a line, so that it runs until it is given one or ended.
         b"wait" => {
             let asleep = never()?;

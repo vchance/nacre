@@ -774,6 +774,25 @@ impl Session {
         Ok(count)
     }
 
+    /// What `path` named from the folder `dir` below the commit `before`, or
+    /// with 0 now and before ([`proto::PAST`]): fills `into` with entries, and
+    /// answers their bytes and the commit to go on below, 0 at the end.
+    pub fn past(&mut self, dir: u64, before: u64, path: &str, into: &mut [u8]) -> Result<(usize, u64), Error> {
+        let words = self.request(op::PAST, [dir, before, path.len() as u64, 0], path.as_bytes())?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2]))
+    }
+
+    /// The names that the folder `dir` had and has not ([`proto::GONE`]):
+    /// entries, their bytes and the commit to ask with next, 0 at the end.
+    pub fn gone(&mut self, dir: u64, commit: u64, after: &[u8], into: &mut [u8]) -> Result<(usize, u64), Error> {
+        let words = self.request(op::GONE, [dir, commit, after.len() as u64, 0], after)?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2]))
+    }
+
     /// The newest commit made at or before `wall` seconds; `None` if none.
     pub fn at_time(&mut self, handle: u64, wall: i64) -> Result<Option<u64>, Error> {
         let words = self.request(op::AT_TIME, [handle, wall as u64, 0, 0], &[])?;

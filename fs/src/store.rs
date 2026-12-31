@@ -12,6 +12,9 @@ use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
 
+/// The most waiting runs one checkpoint frees.
+pub(crate) const MATURE_RUNS: usize = 8192;
+
 /// Free space and blocks waiting for reuse (format note, section 8), with a
 /// record of which entries changed since they were last written to the pool
 /// tree.
@@ -117,13 +120,28 @@ impl Space {
     }
 
     /// Puts blocks freed while making checkpoint `sequence` on the waiting
-    /// list.
+    /// list. Runs of one checkpoint that adjoin become one, so that a large
+    /// file given up takes few entries here and on the disk.
     pub fn defer(&mut self, sequence: u64, start: u64, count: u64) -> Result<(), Error> {
-        self.in_range(start, count)?;
-        if self.waiting.insert((sequence, start), count).is_some() {
+        let end = self.in_range(start, count)?;
+        let same = |(&(s, at), &length): (&(u64, u64), &u64)| (s == sequence).then_some((at, length));
+        let before = self.waiting.range(..=(sequence, start)).next_back().and_then(same);
+        let after = self.waiting.range((sequence, start)..).next().and_then(same);
+        if before.is_some_and(|(at, length)| at + length > start) || after.is_some_and(|(at, _)| at < end) {
             return Err(Error::Corrupt("a block was freed twice"));
         }
-        self.touched_waiting.insert((sequence, start));
+        let (mut first, mut length) = (start, count);
+        if let Some((at, len)) = before.filter(|&(at, len)| at + len == start) {
+            first = at;
+            length += len;
+        }
+        if let Some((at, len)) = after.filter(|&(at, _)| at == end) {
+            self.waiting.remove(&(sequence, at));
+            self.touched_waiting.insert((sequence, at));
+            length += len;
+        }
+        self.waiting.insert((sequence, first), length);
+        self.touched_waiting.insert((sequence, first));
         self.waiting_blocks += count;
         Ok(())
     }
@@ -138,9 +156,20 @@ impl Space {
         self.waiting.range(..=(upto, u64::MAX)).count()
     }
 
-    /// Frees the runs that have waited since checkpoint `upto` or earlier.
+    /// Whether a run has waited since `upto` or earlier.
+    pub fn has_due(&self, upto: u64) -> bool {
+        self.waiting.first_key_value().is_some_and(|(&(sequence, _), _)| sequence <= upto)
+    }
+
+    /// Frees runs that have waited since checkpoint `upto` or earlier, the
+    /// oldest first and at most [`MATURE_RUNS`] of them: what is freed here
+    /// is held several times over until the next checkpoint writes it. The
+    /// rest are freed by the checkpoints after.
     pub fn mature(&mut self, upto: u64) -> Result<(), Error> {
-        while let Some((&(sequence, start), &count)) = self.waiting.iter().next() {
+        for _ in 0..MATURE_RUNS {
+            let Some((&(sequence, start), &count)) = self.waiting.iter().next() else {
+                break;
+            };
             if sequence > upto {
                 break;
             }
@@ -161,6 +190,13 @@ impl Space {
             free.into_iter().map(|k| (k, self.free.get(&k).copied())).collect(),
             waiting.into_iter().map(|k| (k, self.waiting.get(&k).copied())).collect(),
         )
+    }
+
+    /// The waiting runs that changed and are not written yet. Each is held
+    /// three times until a checkpoint: in the map, here, and then among the
+    /// pool tree's changed nodes.
+    pub fn unwritten_runs(&self) -> usize {
+        self.touched_waiting.len()
     }
 
     pub fn untouched(&self) -> bool {
@@ -774,5 +810,26 @@ mod tests {
         st.write_run(500, &big).unwrap();
         st.write_run(700, &big).unwrap();
         assert_eq!(st.dev.batches.0, 2, "a write that would overfill sends what is queued first");
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+
+    #[test]
+    fn runs_of_one_checkpoint_that_adjoin_become_one() {
+        let mut space = Space::new(100);
+        for (start, count) in [(10, 2), (14, 2), (12, 2), (20, 1), (19, 1)] {
+            space.defer(5, start, count).unwrap();
+        }
+        space.defer(6, 16, 1).unwrap();
+        assert_eq!(space.waiting, BTreeMap::from([((5, 10), 6), ((5, 19), 2), ((6, 16), 1)]));
+        assert_eq!(space.waiting_blocks, 9);
+        for (start, count) in [(10, 1), (15, 2), (9, 2), (20, 3)] {
+            assert!(space.defer(5, start, count).is_err(), "{start} {count}");
+        }
+        space.mature(6).unwrap();
+        assert_eq!(space.free, BTreeMap::from([(10, 7), (19, 2)]));
     }
 }

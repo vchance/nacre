@@ -20,3 +20,23 @@ proptest = "1"
 [[test]]
 name = "memory"
 harness = false
+
+[[test]]
+name = "history"
+harness = false
+
+[[test]]
+name = "large_commit"
+harness = false
+
+[[test]]
+name = "open_pieces"
+harness = false
+
+[[test]]
+name = "removal"
+harness = false
+
+[[test]]
+name = "given_up"
+harness = false

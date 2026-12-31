@@ -20,7 +20,25 @@ static RING: nacre_klog::Ring<SLOTS> = nacre_klog::Ring::new();
 /// Keeps `text`, a part of the kernel's log.
 pub fn keep(_text: &str) {
     #[cfg(feature = "shell")]
-    RING.push(_text.as_bytes());
+    {
+        RING.push(_text.as_bytes());
+        if let Some(&last) = _text.as_bytes().last() {
+            BETWEEN.store(last == b'\n', core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether the log's last line has ended.
+#[cfg(feature = "shell")]
+static BETWEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether a line of its own may be kept now without cutting another's.
+#[cfg(target_arch = "x86_64")]
+pub fn between_lines() -> bool {
+    #[cfg(feature = "shell")]
+    return BETWEEN.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "shell"))]
+    false
 }
 
 /// The kernels `nvme-save` and `rt-report`: the ring holds the lines of the
