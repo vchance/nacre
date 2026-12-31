@@ -289,6 +289,12 @@ program gets what any other gets, and nothing of the volume. `default NACRE-4F2A
 volume until the next start, which the prompt shows; while it is another than the pool, what changes files needs a
 name. It is tied to this attachment: once the stick has been out, nothing falls back, until `default` is typed again.
 
+`run /bin/x.cwasm ARGS` starts a compiled WebAssembly component the way it starts any program, told by the file's content and not
+its name: the shell starts `/bin/wasm-run` (a fixed place in the pool, hashed at each start) and hands it the component as a file.
+The component has the options and exactly the rights of that run, no more than a native program, and is never called sandboxed.
+It needs `--mem 8M` or more; its name is the one in `list`, `end` and the "exited with code" line, and the exit code
+2147483137 is the runner's refusal (`docs/design-wasm-programs.md`, part 3). A `--policy` may not let it write over `/bin`.
+
 `alias photos NACRE-4F2A` gives a volume a name of the owner's, used wherever the made one is; `alias` lists them and
 `unalias photos` or `unalias all` drops them. They are kept in `.nacre/aliases` of the pool, which no other command
 writes; where the pool cannot be written they last until the next start. A file that is damaged gives none, and
