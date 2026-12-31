@@ -121,10 +121,13 @@ impl<L: Link> Saving<L> {
     }
 
     fn write(&mut self) -> Result<(), NotSaved> {
-        let Some(&size) = self.sizes.get(self.at).filter(|&&size| size == self.sent) else {
+        const INVALID: NotSaved = NotSaved::No(Error::Status(Status::Invalid));
+        // Over already: there is nobody to tell.
+        let &size = self.sizes.get(self.at).ok_or(INVALID)?;
+        if size != self.sent {
             self.end();
-            return Err(NotSaved::No(Error::Status(Status::Invalid)));
-        };
+            return Err(INVALID);
+        }
         let size = u64::from(size);
         match answered(&mut self.link, op::COMMIT, [self.number, size, self.at as u64, 0], false) {
             Ok([written, ..]) if written == size => Ok(()),
