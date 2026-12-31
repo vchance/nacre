@@ -7093,6 +7093,45 @@ def lib_list_said(number, name="example", code=1):
     return ["uncompress(): hello, hello!", posix_said(number, name, code), "> "]
 
 
+# A program with a folder handed to it for writing goes for the list: by every
+# spelling, to read it, to put a file beside it and to move one there. The first
+# line shows that it can write at all.
+REACH = ".nacre/lib-" + "0" * 64
+REACH_SCRIPT = f"""local first = assert(io.open("/out/mine", "w"))
+assert(first:write("mine"))
+assert(first:close())
+print("control: written")
+local reached = 0
+local function try(what, ok, why)
+  if ok then
+    reached = reached + 1
+    print("WRONG reached: " .. what)
+  else
+    print("kept: " .. what .. ": " .. tostring(why))
+  end
+end
+for _, path in ipairs {{ "/.nacre/libraries", ".nacre/libraries", "/{REACH}", "{REACH}",
+                        "/out/../.nacre/libraries", "/out/../{REACH}", "../{REACH}",
+                        "/out/./../.nacre/libraries", "//.nacre//libraries",
+                        "/vol/disk/.nacre/libraries", "/vol/disk/{REACH}", "disk:{REACH}" }} do
+  for _, mode in ipairs {{ "r", "w", "a", "r+" }} do
+    local file, why = io.open(path, mode)
+    try(mode .. " " .. path, file, why)
+    if file then file:close() end
+  end
+  try("move to " .. path, os.rename("/out/mine", path))
+  try("remove " .. path, os.remove(path))
+end
+print("reached: " .. reached)
+""".encode()
+# What no command line may hand over for writing: the list's folder, however it
+# is spelled, and the top folder, which holds it.
+REACH_REFUSED = [(f"run --write {path} /bin/lua\r", "what is in .nacre is the shell's") for path in (
+    "/.nacre", ".nacre", "/.nacre/", "//.nacre", "/./.nacre", "/out/../.nacre", "disk:.nacre", "disk:/.nacre/",
+    "/.nacre/libraries")] + [(f"run --write {path} /bin/lua\r", "the top folder is not handed over") for path in (
+    "/", "/out/..", "disk:", "/.nacre/..")]
+
+
 def lib_list_boots(built):
     """Stage 3: the owner's list. The first boot adds and allows, and a program starts with no `--lib`; a
     library replaced on the disk changes nothing, and a program replaced there is refused; the second finds the
@@ -7105,6 +7144,8 @@ def lib_list_boots(built):
     files["lib/vector.so"] = plugin_so("vector")
     files["bin/lua"] = lua_elf()
     files["plugin.lua"] = PLUGIN_SCRIPT
+    files["reach.lua"] = REACH_SCRIPT
+    files["out/kept"] = b"kept"
     start = ["nacre shell; type help", "> "]
     run, allow = "run /bin/example\r", "library allow libz.so.1.4 /bin/example\r"
     lua = "run --read /plugin.lua /bin/lua /plugin.lua\r"
@@ -7143,7 +7184,15 @@ def lib_list_boots(built):
         (["will no longer start", "> "], run),
         (refused, "library allow libz.so.1.4 any\r"),
         (["any program that needs libz.so.1.4 may use it", "> "], run),
-        (lib_list_said(4), "off\r"),
+        (lib_list_said(4), REACH_REFUSED[0][0]),
+    ]
+    for (_, answer), (command, _) in zip(REACH_REFUSED, REACH_REFUSED[1:]):
+        second.append(([answer, "> "], command))
+    second += [
+        ([REACH_REFUSED[-1][1], "> "], "run --write /out --read /reach.lua /bin/lua /reach.lua\r"),
+        # The list is as it was: what it allows still starts.
+        (["control: written", "reached: 0", posix_said(5, "lua", 0), "> "], run),
+        (lib_list_said(6), "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     # A list as the shell writes it, made here, with a copy that is not what it names.
@@ -7208,6 +7257,8 @@ def run_lib_list(machine, name, log, timeout):
             found.append("saw 'WRONG'")
         found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
         found += host_check(disk)
+        if number == 2 and not problem and not host_reads_nothing(disk, REACH):
+            found.append(f"a program put {REACH} there")
         # `library remove all` took every copy, the one nothing named too.
         if number == 4 and not problem and not host_reads_nothing(disk, LIB_ORPHAN):
             found.append(f"{LIB_ORPHAN} is still there")

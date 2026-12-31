@@ -463,9 +463,9 @@ is needed. `--lib` comes before the list.
 - No program the shell starts: it gets the console, its budget and read-only copies of
   files, and no way to the file service. **Where a program is handed folders for
   writing (`--write`), neither the pool's top folder nor `.nacre` or anything in it is
-  handed over for writing** (`docs/design-volumes.md` 5.2; `docs/design-posix.md`,
-  whose writing step refuses both). That step is not on the branch this stage was built
-  on; whoever merges the two keeps the refusal.
+  handed over for writing** (`docs/design-volumes.md` 5.2; `docs/design-posix.md`):
+  the shell refuses the command, and a program reaches only what is below what it was
+  handed. `x86-full-lib-list` tries both.
 - **No stick.** The list and the copies are read from the pool through the shell's own
   grant alone. A stick's `.nacre` is a folder like any other and is not looked at. A
   program that is on a stick is judged by the pool's list, by its content.
