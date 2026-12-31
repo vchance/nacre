@@ -23,8 +23,8 @@ change; each change writes its own lines.
 - New `PRINT (service, address, length)`, call 68. The service is a print
   capability (`Service::Print`, right `WRITE`), which the kernel gives the root
   task in `boot::PRINT_SLOT` (5; the images move up to slots 6 and on). A
-  capability with a badge prints at most 32 bytes a call, as a line of its own
-  that starts `[badge] `, with every byte that is not printable ASCII (or tab
+  capability with a badge prints at most 32 bytes and one line a call; a line
+  starts with `[badge] ` where it starts, whatever the calls it comes in, with every byte that is not printable ASCII (or tab
   and newline) written as `?`. One without a badge prints up to 256 bytes as
   `WRITE` did, and only the root task holds one, to hand on. The reply's first
   word after the status is how many bytes it took: through a badge, the text up

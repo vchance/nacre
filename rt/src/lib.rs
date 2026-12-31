@@ -145,9 +145,9 @@ pub fn check(status: u64) -> Result<(), Error> {
 
 /// Writes `bytes` to the kernel's console through the program's print
 /// capability (`abi::PRINT_SLOT`, `call::PRINT`). Through a capability with a
-/// badge the kernel takes 32 bytes at a time and writes each call as a line of
-/// its own, so a longer text goes in pieces of that size once the kernel has
-/// said so (a piece of 256 without a badge, until a badge has refused one that
+/// badge the kernel takes at most 32 bytes at a time, and one line at most,
+/// and tags a line where it starts, so a longer text goes in pieces of that
+/// size once the kernel has said so (a piece of 256 without a badge, until a badge has refused one that
 /// long). A program that holds none writes to its sink (`set_sink`, which
 /// `user::program!` sets to the console it was lent) and gets `Error::NoCapability`
 /// if it has none (`docs/design-write-capability.md`).

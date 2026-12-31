@@ -137,6 +137,11 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   (so the reply says less than was offered), the line is then ended, and the next call begins a line with the
   name. Empty text takes 0. A line of 256 bytes is one line for the kernel; a terminal of 80 columns wraps it. When the console program writes (`CONSOLE_WRITE`) it
   ends a driver's open line first, and the driver's next piece begins a line with its name again.
+  The end of that line goes to the port a byte at a time if the port takes that (only the rest is sent the next
+  time), and while it has not all gone the console's text waits. A driver that opens half lines and never ends
+  them can therefore hold back the console's text on the serial port for as long as the port refuses the end;
+  it holds nothing back once the port takes a byte a call. The screen's row is ended by what the screen shows
+  (`Host::screen_break`: its own column), and only once the line is ended.
 - **Children of a supervisor print under its name.** A copy of the root task (`usbroot`, `netroot`) hands on the
   capability it holds, badge and all, so what the programs it starts print is tagged with the copy's name.
   They get no capability of their own for it. The matrix reads a `[usbroot] root: ` line as the root's, and a

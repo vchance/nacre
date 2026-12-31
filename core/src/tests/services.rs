@@ -1148,3 +1148,132 @@ fn empty_text_through_a_print_capability_takes_nothing() {
     assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 0, 0])[1], 0);
     assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 0, 0])[1], 0);
 }
+
+/// Every order of seven kinds of write, up to five of them, with a serial port
+/// that takes 0, 1, 2 or all the bytes of a write: two badged writers (`a`,
+/// `b`), an unbadged one (`z`), a line of the kernel's (`q`), the console
+/// program (`c`). What the serial line carries and what the screen shows must
+/// keep a driver's text on rows that begin with its own name, and the console's
+/// text must go out in a bounded number of calls when the port takes any byte.
+#[test]
+fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name() {
+    let mut rig = Rig::new(2048);
+    let control = rig.control();
+    let print = rig.service(Service::Print);
+    let memory = rig.memory(1);
+    let budget = rig.budget(64);
+    let p = rig.spawn(
+        &[(control, rights::CONTROL), (print, rights::WRITE), (memory, rights::READ | rights::WRITE)],
+        budget,
+    );
+    rig.ok(p, call::MAP, [2, TEXT, abi::access::READ_WRITE, 0]);
+    rig.ok(p, call::DERIVE, [1, rights::WRITE, abi::print::badge("AA"), 3]);
+    rig.ok(p, call::DERIVE, [1, rights::WRITE, abi::print::badge("BB"), 4]);
+    let (a, b) = (3, 4);
+    let unbadged = 1;
+    let port = rig.ok(p, call::PORTS_CREATE, [0, 0x3f8, 8, 0])[1];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Print(u64, &'static [u8]),
+        Kernel,
+        Console(&'static [u8]),
+    }
+    let steps = [
+        Step::Print(a, b"a"),
+        Step::Print(a, b"a\n"),
+        Step::Print(b, b"b"),
+        Step::Print(unbadged, b"z\n"),
+        Step::Kernel,
+        Step::Console(b"c"),
+        Step::Console(b"c\n"),
+    ];
+    let words = |bytes: &[u8]| {
+        let mut all = [0u8; 16];
+        all[..bytes.len()].copy_from_slice(bytes);
+        [0, 8].map(|at| u64::from_le_bytes(all[at..at + 8].try_into().unwrap()))
+    };
+    let rows = |stream: &[u8]| -> Vec<Vec<u8>> {
+        let clean: Vec<u8> = stream.iter().copied().filter(|&byte| byte != b'\r').collect();
+        clean.split(|&byte| byte == b'\n').map(<[u8]>::to_vec).collect()
+    };
+    let has = |row: &[u8], byte: u8| row.contains(&byte);
+    let check = |stream: &[u8], what: &str, trail: &str| {
+        for row in rows(stream) {
+            let shown = String::from_utf8_lossy(&row).into_owned();
+            if has(&row, b'a') {
+                assert!(row.starts_with(b"[AA] "), "{what}: row {shown:?} has a's text with no name: {trail}");
+                assert!(!has(&row, b'b') && !has(&row, b'z') && !has(&row, b'c') && !has(&row, b'q'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'b') {
+                assert!(row.starts_with(b"[BB] "), "{what}: row {shown:?} has b's text with no name: {trail}");
+                assert!(!has(&row, b'a') && !has(&row, b'z') && !has(&row, b'c') && !has(&row, b'q'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'z') {
+                assert!(!has(&row, b'a') && !has(&row, b'b') && !has(&row, b'c'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'c') {
+                assert!(!has(&row, b'a') && !has(&row, b'b') && !has(&row, b'z'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'q') {
+                assert!(row.starts_with(b"[kernel] "), "{what}: {shown:?}: {trail}");
+            }
+        }
+    };
+    let console = |rig: &mut Rig, text: &[u8], all: bool| {
+        let mut rest = text;
+        let mut calls = 0;
+        // With a port that takes something a call, it goes out in a few calls.
+        while !rest.is_empty() && calls < 8 {
+            let [low, high] = words(rest);
+            let r = rig.ok(p, call::CONSOLE_WRITE, [port, rest.len() as u64, low, high]);
+            rest = &rest[(r[1] as usize).min(rest.len())..];
+            calls += 1;
+            if !all {
+                return true;
+            }
+        }
+        rest.is_empty()
+    };
+    let kinds = steps.len();
+    for takes in [0usize, 1, 2, usize::MAX] {
+        for depth in 1..=5u32 {
+            for mut code in 0..kinds.pow(depth) {
+                let mut sequence = Vec::new();
+                for _ in 0..depth {
+                    sequence.push(steps[code % kinds]);
+                    code /= kinds;
+                }
+                rig.world.serial_takes(takes);
+                rig.world.clear_streams();
+                for step in &sequence {
+                    match *step {
+                        Step::Print(slot, text) => {
+                            let mut rest = text;
+                            while !rest.is_empty() {
+                                put(&rig, p, rest);
+                                let r = rig.ok(p, call::PRINT, [slot, TEXT, rest.len() as u64, 0]);
+                                assert!(r[1] > 0);
+                                rest = &rest[r[1] as usize..];
+                            }
+                        }
+                        Step::Kernel => rig.scheduler.log(format_args!("q")),
+                        Step::Console(text) => {
+                            assert!(console(&mut rig, text, takes >= 1), "{sequence:?}, port takes {takes}: the console's text did not go out in 8 calls");
+                        }
+                    }
+                }
+                let trail = format!("{sequence:?}, port takes {takes}");
+                check(&rig.world.trace(), "serial", &trail);
+                check(&rig.world.screen(), "screen", &trail);
+                // Back to a clean line: the kernel's line ends whatever is open,
+                // and a console call takes the note that the line was cut.
+                rig.world.serial_takes(usize::MAX);
+                rig.scheduler.log(format_args!("q"));
+                let [low, high] = words(b"");
+                rig.ok(p, call::CONSOLE_WRITE, [port, 0, low, high]);
+            }
+        }
+    }
+    rig.check();
+}
