@@ -81,6 +81,8 @@ const FIRST_FILE: u64 = 1;
 /// Where the status pages of the programs that have one are read, a page for
 /// each job, and where a program file is while it is loaded.
 const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
+/// Where an ended program's page of hidden files is read.
+const NOTED: Spot = user::spot!(0x2300_0000, nacre_posix::notes::BYTES);
 // A handed file is read here too, after its length: a page more.
 const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
@@ -194,6 +196,27 @@ struct Job {
     folders: Option<u64>,
     /// And of its grant of the stick's.
     on_stick: Option<u64>,
+    /// What is kept to remove the hidden files it may leave.
+    notes: Option<Notes>,
+}
+
+/// The page a program that may write notes its hidden files in, and what
+/// they are removed with when it has ended (`docs/design-posix.md` 8.1).
+#[derive(Clone, Copy)]
+struct Notes {
+    /// The shell's own capability of the page.
+    page: u64,
+    /// A copy of the capability of the program's grant of folders.
+    grant: u64,
+    /// Which folders of the grant may be written, the first lowest.
+    writable: u8,
+}
+
+impl Notes {
+    fn drop_both(self) {
+        let _ = delete(self.page);
+        let _ = delete(self.grant);
+    }
 }
 
 /// What a job is called: the image's name, or the last part of the file's
@@ -443,6 +466,21 @@ impl Jobs {
         let _ = delete(page);
     }
 
+    /// Removes what an ended program held open under a hidden name and did
+    /// not remove itself. Its grant of folders must still be there.
+    fn sweep(&mut self, notes: Notes) {
+        if !self.off.files_off() && user::map(notes.page, NOTED.part(0, nacre_posix::notes::BYTES)).is_ok() {
+            let mut page = alloc::vec![0_u8; nacre_posix::notes::BYTES];
+            // SAFETY: the page is mapped there, and the program that could
+            // write it has ended.
+            unsafe { core::ptr::copy_nonoverlapping(NOTED.here() as *const u8, page.as_mut_ptr(), page.len()) };
+            let writable: [bool; user::files::proto::ROOTS] = core::array::from_fn(|n| notes.writable & (1 << n) != 0);
+            storage::sweep(notes.grant, &page, &writable);
+        }
+        // Its mapping goes with it.
+        notes.drop_both();
+    }
+
     /// Forgets the programs that have ended.
     fn reap(&mut self) {
         for place in 0..RUNNING {
@@ -452,6 +490,9 @@ impl Jobs {
                 self.say_exit(job, place);
                 if let Err(error) = reclaim(job) {
                     println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
+                }
+                if let Some(notes) = job.notes {
+                    self.sweep(notes);
                 }
                 self.stale.extend(job.folders);
                 self.stale_on_stick.extend(job.on_stick);
@@ -610,7 +651,7 @@ impl Jobs {
 
     /// Starts a program: returns the capabilities to its domain, its budget
     /// and, if it has one, its status page.
-    fn start(&mut self, start: &Start<'_>) -> Result<(u64, u64, Option<u64>), RunError> {
+    fn start(&mut self, start: &Start<'_>, notes: Option<Notes>) -> Result<(u64, u64, Option<u64>), RunError> {
         let _ = self.out.flush();
         let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
@@ -646,6 +687,9 @@ impl Jobs {
         }
         if let Some(stick) = start.on_stick {
             capabilities.push(Give { from: stick.capability, to: granted + 1, rights: SEND | GRANT, badge: 0 });
+        }
+        if let Some(notes) = notes {
+            capabilities.push(Give { from: notes.page, to: granted + 2, rights: rights::READ | rights::WRITE, badge: 0 });
         }
         let program = Program {
             name,
@@ -691,6 +735,10 @@ impl Jobs {
                         false => (start::kind::PATH, storage::READING),
                     };
                     handles.push(start::Handle { name: path, kind, slot: granted, rights: rights as u32 });
+                }
+                if notes.is_some() {
+                    let both = (rights::READ | rights::WRITE) as u32;
+                    handles.push(start::Handle { name: "notes", kind: start::kind::NOTES, slot: granted + 2, rights: both });
                 }
                 for path in start.on_stick.iter().flat_map(|s| &s.paths) {
                     let kind = start::kind::STICK_PATH;
@@ -753,9 +801,31 @@ impl Jobs {
         self.jobs[..self.running_most].iter().position(Option::is_none)
     }
 
+    /// The page for the hidden files of a program that may write, if this
+    /// one may. It is the shell's, so that it outlives the program.
+    fn notes(&mut self, start: &Start<'_>) -> Result<Option<Notes>, RunError> {
+        let Some(folders) = start.folders else { return Ok(None) };
+        let writable = folders.paths.iter().enumerate().fold(0_u8, |bits, (n, &(_, write))| bits | u8::from(write) << n);
+        if writable == 0 {
+            return Ok(None);
+        }
+        let page = user::allocate(1).map_err(|_| RunError::NoRoom)?;
+        let Ok(grant) = derive(folders.capability, SEND | GRANT, 0) else {
+            let _ = delete(page);
+            return Err(RunError::NoRoom);
+        };
+        Ok(Some(Notes { page, grant, writable }))
+    }
+
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
-        let (domain, budget, status) = self.start(start).inspect_err(|_| self.failed += 1)?;
+        let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
+        let (domain, budget, status) = self.start(start, notes).inspect_err(|_| {
+            self.failed += 1;
+            if let Some(notes) = notes {
+                notes.drop_both();
+            }
+        })?;
         self.number += 1;
         self.started += 1;
         self.jobs[start.place] = Some(Job {
@@ -766,6 +836,7 @@ impl Jobs {
             budget,
             folders: start.folders.map(|f| f.number),
             on_stick: start.on_stick.map(|s| s.number),
+            notes,
         });
         Ok(self.number)
     }
