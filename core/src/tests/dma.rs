@@ -1578,6 +1578,7 @@ fn message_takes_only_the_two_kinds_and_checks_before_it_asks_the_machine() {
         failed(status::OCCUPIED)
     );
     assert_eq!(fake_dma::take_events(), []);
+}
 
 /// A window that cannot be finished is taken back as an unmap is: with a
 /// device attached, the unit is told, so that nothing it read of the entries
