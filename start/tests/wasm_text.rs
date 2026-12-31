@@ -37,3 +37,37 @@ fn a_name_that_holds_control_characters_cannot_move_the_cursor() {
     let trap = line("wasm trap: unreachable\x07\n$ rm -rf");
     assert!(!trap.contains('\n') && !trap.contains('\x07'), "{trap:?}");
 }
+
+#[path = "../../wasm/engine/src/path.rs"]
+mod path;
+
+#[test]
+fn a_path_never_leaves_its_folder() {
+    use path::{Refused, parse};
+    for leaving in ["/", "/etc", "/in/a", "..", "../secret", "a/../b", "a/..", "a/b/../../..", "./..", "a/./../b"] {
+        assert_eq!(parse(leaving), Err(Refused::Leaves), "{leaving}");
+    }
+    assert_eq!(parse(""), Err(Refused::Empty));
+    assert_eq!(parse("a\0b"), Err(Refused::Odd));
+    assert_eq!(parse(&"x".repeat(256)), Err(Refused::TooLong));
+    assert_eq!(parse(&"x".repeat(255)).unwrap().names.len(), 1);
+    assert_eq!(parse(&format!("{}/a", "y/".repeat(600))), Err(Refused::TooLong));
+    for hidden in [".nacre", ".nacre/x", "a/.nacre", "a/.nacre/b", "./.nacre/"] {
+        assert_eq!(parse(hidden), Err(Refused::Hidden), "{hidden}");
+    }
+    // Names that only look like it are names.
+    for fine in [".nacres", "..a", "a..", "...", ".nacre.", "a b", "ü", "\\", "a\n"] {
+        assert_eq!(parse(fine).unwrap().names.len(), 1, "{fine:?}");
+    }
+}
+
+#[test]
+fn a_path_goes_down_name_by_name() {
+    use path::parse;
+    let p = parse("a//b/./c/").unwrap();
+    assert_eq!((p.names.as_slice(), p.folder, p.joined().as_str()), (&["a".to_string(), "b".into(), "c".into()][..], true, "a/b/c"));
+    let here = parse(".").unwrap();
+    assert!(here.names.is_empty() && !here.folder);
+    assert!(parse("./").unwrap().names.is_empty());
+    assert!(parse("a").unwrap().names == ["a"] && !parse("a").unwrap().folder);
+}

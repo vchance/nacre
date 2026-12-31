@@ -12,6 +12,7 @@ use wasmtime::component::{Accessor, Component, Instance, Linker};
 use wasmtime::{Engine, Error, Result, Store};
 
 use crate::cli::{Cli, Exit, add_cli};
+use crate::filesystem::{Fs, add_filesystem};
 use crate::exec::{Pause, block_on};
 use crate::now;
 
@@ -104,6 +105,21 @@ pub struct Loaded {
 /// Wasmtime runs it as native code is run, with all the rights of the program, and checks nothing of it
 /// (docs/design-wasm-programs.md section 1). It is not sandboxed by WebAssembly.
 pub unsafe fn load(engine: &Engine, bytes: &[u8], cli: Option<&Arc<Cli>>, extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
+    // SAFETY: the caller's.
+    unsafe { load_with(engine, bytes, cli, None, extra) }
+}
+
+/// As [`load`], and gives the component `wasi:filesystem` over the folders of `fs`, if there are any.
+///
+/// # Safety
+/// As [`load`].
+pub unsafe fn load_with(
+    engine: &Engine,
+    bytes: &[u8],
+    cli: Option<&Arc<Cli>>,
+    fs: Option<&Arc<Fs>>,
+    extra: &dyn Fn(&mut Linker<()>) -> Result<()>,
+) -> Result<Loaded> {
     let start = now();
     // SAFETY: the caller's: the file is trusted as a native program is.
     let component = unsafe { Component::deserialize(engine, bytes)? };
@@ -112,6 +128,9 @@ pub unsafe fn load(engine: &Engine, bytes: &[u8], cli: Option<&Arc<Cli>>, extra:
     add_clocks_and_random(&mut linker, &imports)?;
     if let Some(cli) = cli {
         add_cli(&mut linker, &imports, cli)?;
+    }
+    if let Some(fs) = fs {
+        add_filesystem(&mut linker, &imports, fs)?;
     }
     let run_name = component.component_type().exports(engine).map(|(name, _)| name).find(|name| name.starts_with("wasi:cli/run@0.3.")).map(ToString::to_string);
     extra(&mut linker)?;

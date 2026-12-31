@@ -12,3 +12,5 @@ path = "src/main.rs"
 [dependencies]
 # `block_on`, for the case that waits for what can never come.
 wit-bindgen = "=0.64.1"
+# The raw calls of `wasi:filesystem`, for what `std` would not say as it is (`..`, an empty path).
+wasip3 = "=0.12.0"

@@ -8105,6 +8105,121 @@ def run_wasm2(machine, name, log, timeout):
     return text, problems
 
 
+def wasm3_machine():
+    """The WebAssembly runner, part 2c (docs/design-wasm-programs.md): `wasi:filesystem` over exactly the folders the run was given. The
+    same program as `x86-full-wasm2`, `w2`, with `fs` as its argument: what a path may be, what a folder given for reading refuses,
+    that `.nacre` is not there, the bounds, and what the file service cannot do."""
+    return dict(shell_files_machine(), name="x86-full-wasm3", runner=run_wasm3, timeout=900, what="cli", wasm=True,
+                note="the runner: a component finds the folders it was given and nothing else, and no path leaves them")
+
+
+# What the component `fs` says, in order (wasm-guests/cli/src/files.rs).
+WASM3_RAW = [
+    "fs: preopens: 2 [", "fs: in: dotdot: not-permitted", "fs: in: absolute: not-permitted", "fs: in: down and out: not-permitted",
+    "fs: in: dot dot at the end: not-permitted", "fs: in: empty path: no-entry", "fs: in: .nacre: no-entry", "fs: in: below .nacre: no-entry",
+    "fs: in: nul in a name: invalid", "fs: in: a name of 300 bytes: name-too-long", "fs: in: no such name: no-entry",
+    "fs: in: below a file: not-directory", "fs: in: file as folder: not-directory", "fs: in: the folder itself: ok",
+    "fs: in: open a to read: ok", "fs: in: open a to write: read-only", "fs: in: create new: read-only", "fs: in: truncate a: read-only",
+    "fs: in: set the size of the open a: read-only", "fs: in: make a folder: read-only", "fs: in: unlink a: read-only",
+    "fs: in: remove sub: read-only", "fs: in: rename a: read-only", "fs: in: rename into the writable folder: read-only",
+    "fs: in: set times: unsupported", "fs: in: symlink: unsupported", "fs: in: readlink: unsupported", "fs: in: metadata hash: ok", "fs: in: metadata hash of a: ok",
+    "fs: in: metadata hash of zzz: no-entry", "fs: in: metadata hash outside: not-permitted",
+    "fs: in: sync: ok", "fs: in: open sub: ok", "fs: in: sub: b: ok", "fs: in: sub: dotdot: not-permitted", "fs: in: sub: create: read-only",
+    "fs: in: sub: unlink b: read-only",
+    "fs: open files: 16 then insufficient-memory", "fs: in: open big: ok", "fs: open files after dropped streams: 16", "bytes: bounded",
+    "fs: out: dotdot into in: not-permitted", "fs: out: .nacre: no-entry", "fs: out: create n: ok", "fs: out: create n again: exist",
+    "fs: out: open the folder to write: is-directory", "fs: out: set the size of n: ok", "fs: out: make d: ok", "fs: out: make d again: exist",
+    "fs: out: create d/x: ok", "fs: out: remove d, not empty: not-empty", "fs: out: unlink d as a file: is-directory",
+    "fs: out: remove n as a folder: not-directory", "fs: out: unlink d/x: ok", "fs: out: remove d: ok", "fs: out: unlink none: no-entry",
+    "fs: out: rename n over old: ok", "fs: out: open old, now n: ok", "fs: out: old is now n: size 5",
+    "fs: out: rename a folder over a file: not-directory", "fs: out: rename a file over a folder: is-directory", "fs: out: make e: ok",
+    "fs: out: rename e over sub: exist", "fs: out: remove e: ok", "fs: out: make dot: exist", "fs: out: sync a written file: ok",
+    "fs: out: sync data: ok", "fs: out: rename old to moved: ok", "fs: out: the descriptor after the rename: set the size: ok",
+    "fs: out: unlink moved: ok", "fs: out: the descriptor after the remove: stat: no-entry", "fs: out: open sub: ok",
+    "fs: out: sub: dotdot: not-permitted", "fs: out: sub: keep: ok", "fs: out: sub: create inside: ok", "fs: out: sub: unlink fresh: ok",
+    "fs: out: make many: ok", "fs: out: open many: ok", "fs: out: many: made 520, listed 520: all", "fs: out: many: removed 520",
+    "fs: out: remove many: ok",
+]
+WASM3_STD = [
+    "fs: std read /in/a: ok first line", "fs: std read /in/big: ok 262144 bytes, sum 18382848", "fs: std list /in: ok a big sub",
+    "fs: std read /in/.nacre/x: error NotFound", "fs: std write /in/a: error", "fs: std create /in/new: error",
+    "fs: std write to a file open for reading: error", "fs: std write /out/w: ok", "fs: std read /out/w: ok hello",
+    "fs: std append /out/w: ok", "fs: std read /out/w again: ok hello world", "fs: std overwrite /out/w: ok",
+    "fs: std read /out/w once more: ok new", "fs: std read in two parts: ok ne+w", "fs: std metadata /out/w: ok 3 bytes, file true",
+    "fs: std rename /out/w: ok", "fs: std make /out/target: ok", "fs: std rename over /out/target: ok", "fs: std read /out/target: ok new",
+    "fs: std make /out/dir: ok", "fs: std remove /out/dir: ok", "fs: std remove /out/target: ok", "fs: std read /out/target again: error NotFound",
+    "fs: std list /out: ok sub",
+]
+
+
+def run_wasm3(machine, name, log, timeout):
+    """One boot of `full` with `w2` (the folder W1_DIR) on its disk and folders `/in` and `/out` on the pool: once with no folder given,
+    once with `/in` for reading and `/out` for writing."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "w2"), "rb") as f:
+            files = {"bin/w2": f.read()}
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
+                  "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n", "out/old": b"old\n", "out/sub/keep": b"kept\n"})
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    # The program file (2 MiB of the 4 MiB the shell reads) and `--mem` both come out of the shell's 16 MiB.
+    run = "run --mem 11M"
+    script = [
+        (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
+        # Nothing given: no preopens at all.
+        (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
+        # A single file is not a folder: said, and refused with the runner's code.
+        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
+        (["w2: refused: /in/a is a file, not a folder", f"exited with code {REFUSED}", "> "], f"{run} /bin/w2 bench\r"),
+        # Computing only, to see the speed of Pulley's interpreter in this build (reported, not judged: TCG varies).
+        (["cli: bench: fib ", "exited with code 0", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"w2 program: {len(files['bin/w2'])} bytes, of which the component {os.path.getsize(os.path.join(folder, 'cli.cwasm'))}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "fs:" in line or "w2" in line or "bench" in line), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if text.count("w2: refused") != 1:
+        problems.append("the runner refused a component other than the one that names a file (or did not refuse that one)")
+    # The second run, the first number of each program that ended: no folder was reached outside the two.
+    if re.search(r"fs: [^\n]*secret", text):
+        problems.append("a line of the component names the secret folder")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    # What was given for reading and what was not given at all is as it was, read from the disk by the host.
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    for path in ("in/a", "in/big", "in/sub/b", "in/.nacre/x", "secret/s", "out/sub/keep"):
+        cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+        if cat.returncode != 0 or cat.stdout != files[path]:
+            problems.append(f"{path} is not as it was on the disk after the run")
+    for path in ("in/new", "in/sub/c", "secret/x", "out/old", "out/many/f0000"):
+        if subprocess.run([NACRE_FS, "cat", image, path], capture_output=True).returncode == 0:
+            problems.append(f"{path} is on the disk after the run, and should not be")
+    os.remove(image)
+    os.remove(disk)
+    return text, problems
+
+
 def posix_arm_machine():
     machine = log_machine("arm-posix-start", "shell",
                           "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
@@ -17129,7 +17244,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),

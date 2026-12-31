@@ -28,6 +28,13 @@ nacre-start = { path = "../start" }
 panic = "abort"
 lto = true
 overflow-checks = true
+# Size (docs/design-wasm-programs.md, part 2c): a program file may be 4 MiB, and `--mem` comes out of the same 16 MiB of the shell.
+# `s` is a third smaller than 3 and the engine's speed is in Pulley's interpreter alone, which stays at 3. Symbols were most of a
+# megabyte and nothing loads them: `scripts/wasm-build.sh` strips the program and keeps a copy with them beside it (`NAME.sym`).
+opt-level = "s"
+
+[profile.release.package.pulley-interpreter]
+opt-level = 3
 
 [profile.dev]
 panic = "abort"

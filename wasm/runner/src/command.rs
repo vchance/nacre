@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use nacre_rt::println;
 use nacre_wasm_engine::wasmtime::Engine;
-use nacre_wasm_engine::{Cli, Exit, escape, load, plain};
+use nacre_wasm_engine::{Cli, Exit, Fs, escape, load_with, plain};
 
 use crate::console;
 
@@ -30,12 +30,14 @@ pub fn refuse(name: &str, what: &str) -> u32 {
 /// console for it, and ends with 130); Ctrl-] and `end` of the shell, which end any program. Nothing counts its instructions, so
 /// one that only computes goes on until Ctrl-] or `end`.
 ///
+/// `fs` holds the folders the run was given (none, for a run that was given none: the component then finds no preopens).
+///
 /// # Safety
 /// `component` is trusted as a native program is (`nacre_wasm_engine::load`).
-pub unsafe fn command(engine: &Engine, name: &str, component: &[u8], args: Vec<String>) -> u32 {
+pub unsafe fn command(engine: &Engine, name: &str, component: &[u8], args: Vec<String>, fs: &Arc<Fs>) -> u32 {
     let cli = Arc::new(Cli { args, env: Vec::new(), out: console::sink, err: console::sink, input: console::read });
     // SAFETY: the caller's.
-    let mut loaded = match unsafe { load(engine, component, Some(&cli), &|_| Ok(())) } {
+    let mut loaded = match unsafe { load_with(engine, component, Some(&cli), Some(fs), &|_| Ok(())) } {
         Ok(l) => l,
         // A component that exits while it is being made ready has exited, and is not refused.
         Err(e) => match e.root_cause().downcast_ref::<Exit>() {

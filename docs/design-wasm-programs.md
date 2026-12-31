@@ -312,3 +312,60 @@ A component is a program like any other: Ctrl-C does not end the domain, and a c
 output may be lost. The test component is `std` only and cannot start a task. Everything the runner prints about a component
 (import names, trap reasons) has its control characters written out, so that it cannot move the cursor or pass for a line of the
 runner's own (the component's own standard output is its own, as any program's is).
+
+## Part 2c: the folders a run was given (built 2026-12-31)
+
+`wasi:filesystem` 0.3 over exactly the folders of `run --read` and `run --write`, and nothing else. The runner holds one file
+service session, opened through the grant the shell handed over (`start::kind::PATH`, `PATH_WRITE`, as `docs/design-posix.md` 4.2).
+It takes no right that it was not given: the session's handles 1, 2 and so on are the folders, in the order of the start block. No
+kernel or ABI change, no raised limit (program 4 MiB, `--mem` 16 MiB). **[R]** until the boot `x86-full-wasm3` has run on the head of the pull request (after the review of 2026-12-31 the rows of *Review* below are new); the first boot passed every earlier row, 21.7 s **[M]**.
+
+| Rule | How it holds | Test (`x86-full-wasm3`, `wasm-guests/cli/src/files.rs`) |
+|---|---|---|
+| A path cannot leave its folder | `wasm/engine/src/path.rs`: `..` anywhere, a leading `/`, an empty path, a NUL, a name over 255 bytes or a path over 1,024 are refused (`not-permitted`, `no-entry`, `invalid`, `name-too-long`); the service resolves names only below the handle it is given, so this is the second wall | raw `open-at` of `../secret/s`, `/secret/s`, `sub/../../secret/s`, `sub/..`, ``, `a\0b`, 300 bytes; host tests in `start/tests/wasm_text.rs` |
+| A folder given for reading refuses every write | A descriptor below it is read-only for good: `open-at` with write, create or truncate, `set-size`, `create-directory-at`, unlink, remove, rename, write and append streams all answer `read-only` before the service is asked; the service's grant has no write right either | the same calls on `/in`, and `set-size` on a file opened for reading |
+| `.nacre` is not reachable | Any name `.nacre` is `no-entry` and is not listed | `in/.nacre/x` exists on the pool; opened raw and through `std`, listed through `std` |
+| Nothing given, no preopens | `get-directories` is the empty list; there is no descriptor to ask anything of | `run /bin/w2 fs`: `preopens: 0 []` |
+| Open files and reads are bounded | 16 open descriptors (`insufficient-memory` after; the session has 32 handles); one read or write passes at most 64 KiB to the service | 20 opens of one file; a read into room for 1 MiB |
+| Refusals become the right errors | `not-found` is `no-entry`, `exists` is `exist`, `not-dir` is `not-directory`, `is-dir` is `is-directory`, `not-empty` is `not-empty`, no space is `insufficient-space`, too large is `file-too-large`, a read-only pool is `read-only`, a denied right is `access`, a full session is `insufficient-memory`, the rest `io` | the lines of the boot |
+| What the service cannot do is refused | `link-at`, `symlink-at`, `readlink-at`, `set-times`, `set-times-at` answer `unsupported`.  `stat` has no times. `metadata-hash` and `is-same-object` go by the *name* below the folder (the service has no number for a file that holds in two sessions), so two names of one file differ; the C library asks for the hash for every `stat` and every entry of a folder, so it cannot be refused | set times, symlink, readlink; the hash of a name that is there, one that is not, one outside |
+
+**Review of 2026-12-31 (rows added):**
+
+| Rule | How it holds | Test |
+|---|---|---|
+| `sync` says when a change may be lost | The runner keeps the commit and the generation of the last change (words 2 and 3 of its answer) and passes them to `SYNC`. `LOST`, a session that went with a change in flight, or two changes of different generations is `io`, said once; as `landed` and `settle` of `posix-logic/src/files.rs` do | `sync` of a written file and of a read-only folder: `ok`. The `io` case needs a service that opens its pool again: **not tested** |
+| A single file is not a folder | Each root is looked at when the runner starts; a file is refused with a sentence (`/in/a is a file, not a folder: name the folder it is in`) and the exit code of a refusal. A folder of a stick (`STICK_PATH`) and a file handed over by `--read` of a stick (`FILE`) are refused with a sentence as well, and no longer dropped in silence | `run --read /in/a /bin/w2 fs` |
+| A descriptor names an object over time | `is-same-object` and `metadata-hash` mix the path (the root's path name by name, then the names below it) with the commit that made the object (word 3 of `STAT`): a file removed and made again under the same name is another | the hash lines of the boot; two objects of one name over time: **not tested** |
+| A session the service closed | The runner opens another for the next call that goes to a folder of the grant (a look-up from a root is made again once); a descriptor of the session that went answers `io`, as the C library's does | **not tested** (needs a minute idle) |
+| Paths | At most 1,024 bytes (`name-too-long`); `create-directory-at(".")` is `exist` | the lines of the boot |
+| A list asks for what it can hold | `LIST_STAT` is asked for `most * ENTRY_ROOM` bytes, `most` being what the reader has room for | 520 names listed whole, thirty directory streams dropped after one piece |
+| A rename over a file is whole | One transaction: `BEGIN`, remove the old name, rename, `COMMIT` (`ABORT` on an error, asked again three times on a conflict); this is how nearly every program saves safely. A folder is never taken over (`exist`), a file does not take the place of a folder (`is-directory`), a folder that of a file (`not-directory`) | the lines `rename n over old`, the three kinds, `std` rename over a file |
+| A stream dropped halfway gives its handle up | the thirty read streams and thirty directory streams of the boot, and the count of open files after them is 16 again | `open files after dropped streams: 16` |
+
+**What differs from Unix, said once:**
+- A file that is removed is gone for its open descriptors too (they answer `no-entry`), not kept until the last one is closed. A
+  descriptor follows its object through a rename.
+- A folder opened without `mutate-directory` is not stopped from changing names below it: what stops a write is the folder's
+  grant, `--write`, not the flag. The sync flags of `open-at` are ignored (every `sync` is the service's checkpoint).
+- Ctrl-C does nothing during one write or read (one 64 KiB call to the service); it is looked at between two, as the runner's other
+  waits are.
+- A descriptor past 16 open is `insufficient-memory`; a written file closed without `sync` is on the drive after the service's next
+  checkpoint, as for a native program.
+
+Not in 2c: history, and the length of a path past 1,024 bytes. A component is trusted like a native program (it holds the
+grant the shell gave the program, nothing more); this is a runner that keeps a component to the folders it was given, not a sandbox
+made by WebAssembly.
+
+**Size and speed [M]** (the program file is read by the shell, at most 4 MiB, and `--mem` comes out of the same 16 MiB):
+
+| Build of `w2` | Bytes | `bench` in the boot (fib 25, a 800k-step loop, a sort of 20k), ms |
+|---|---|---|
+| opt-level 3 throughout, with symbols (first 2c build) | 4,050,808 | not run |
+| opt-level 3 throughout, no symbols | 3,405,000 | 143 / 808 / 193 and 156 / 746 / 194 |
+| `s`, Pulley's interpreter at 3, no symbols (now) | 2,127,056 | 145 / 721 / 212 and 150 / 780 / 217 |
+
+The symbols were 0.67 MB and the loader does not read them; `s` takes another 1.3 MB. The interpreter at 3 costs 28 KB (with symbols). The test
+component `cli.cwasm` is inside this file (649,488 bytes), so **the runner alone is about 1.4 MiB**, which is what part 3 starts from.
+The speed is within what TCG varies between two runs of one build, except the sort, about 10% slower. The cost is per typed host function
+(about 12 KB each, 24 for `wasi:filesystem`); making the rarely used ones untyped is the next cut and is not needed now.

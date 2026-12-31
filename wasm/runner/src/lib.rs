@@ -6,6 +6,8 @@ extern crate alloc;
 
 pub mod command;
 pub mod console;
+pub mod fileproto;
+pub mod files;
 pub mod pool;
 pub mod start;
 

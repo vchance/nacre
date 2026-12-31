@@ -72,9 +72,11 @@ const STDIN: &str = "wasi:cli/stdin@0.3.";
 
 /// How a stream ended, for the future that comes with it: set when the stream is dropped, and the waker of whoever waits.
 #[derive(Default)]
-struct Ended {
-    closed: AtomicBool,
-    failed: AtomicBool,
+pub(crate) struct Ended {
+    pub(crate) closed: AtomicBool,
+    pub(crate) failed: AtomicBool,
+    /// Why, for a user of this that has more than one reason (`filesystem`): its own number.
+    pub(crate) code: core::sync::atomic::AtomicU32,
     lock: AtomicBool,
     waker: UnsafeCell<Option<Waker>>,
 }
@@ -83,7 +85,7 @@ struct Ended {
 unsafe impl Sync for Ended {}
 
 impl Ended {
-    fn with_waker<R>(&self, f: impl FnOnce(&mut Option<Waker>) -> R) -> R {
+    pub(crate) fn with_waker<R>(&self, f: impl FnOnce(&mut Option<Waker>) -> R) -> R {
         while self.lock.swap(true, Acquire) {
             core::hint::spin_loop();
         }
@@ -93,7 +95,7 @@ impl Ended {
         r
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.store(true, Release);
         if let Some(waker) = self.with_waker(Option::take) {
             waker.wake();
