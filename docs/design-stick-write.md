@@ -50,8 +50,9 @@ new file, only on a stick with `NACRE.RPT`, never on an EFI system partition.
    switched", not "no stick".
 4. The shell calls `BEGIN` until `usbput` takes it: the name, the size, and what tells the volume from others. It
    sends the file with `PUT`, in pieces, and then `COMMIT`.
-5. `usbput` answers, signals `usbroot` that it is done, and ends. `usbroot` ends the driver and starts `usbdisk` and
-   `usbread` as before. This too is planned; a `usbput` that ends without having said so is counted.
+5. `usbput` answers and signals `usbroot` that it is done. `usbroot` ends it and the driver, and starts `usbdisk` and
+   `usbread` as before. This too is planned; a `usbput` that ends by itself is counted, as is one not done 5 minutes
+   after its start.
 
 The driver is started again rather than given a second client: its badges are all made before it starts, and a spare
 one kept by `usbroot` would be a right to write that outlives the save.
@@ -161,7 +162,7 @@ as it is. Nothing here needs a new call.
 ## 5. Build and tests
 
 `full-save` is `full` with `usbdisk`'s `write` feature and `usbput`; not with `full-nvme-write`, a crash build but
-its own, or `usb-write` (`usbfat`). `kmain.rs` goes on refusing `full` with `usb-write`. `kernel/build.rs` and
+its own (`full-save-crash`), or `usb-write` (`usbfat`). `kmain.rs` goes on refusing `full` with `usb-write`. `kernel/build.rs` and
 `scripts/test-matrix.py` learn the one new kernel that may carry the write marks, and `full` must still carry none.
 
 - **Host:** the new messages from both sides with hostile answers (as `stick/` has), `usbput`'s choice and refusals
@@ -171,6 +172,11 @@ its own, or `usb-write` (`usbfat`). `kmain.rs` goes on refusing `full` with `usb
   protected; full; pulled during the transfer and during the write; `usbput`, `usbdisk` and `xhci` ended or hung;
   another stick exchanged between `SAVE` and the switch (**never written**, marked or not); a program that holds a
   folder of the stick (refused, and the program reads on); keyboard typing throughout.
+
+They are four: `x86-full-save`, `-refused`, `-pull` and `-crash` (`scripts/test-matrix.py`). In `full-save-crash` the
+name of the file says what is to fail (`user/src/bin/usbput.rs`, `harm`). Not tested there: that the program which
+holds a folder reads on after the refusal (it runs on, and keeps its grant), a stick that cannot flush (host test
+only), and a real stick.
 
 ## 6. Stages
 
