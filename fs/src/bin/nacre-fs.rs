@@ -36,7 +36,7 @@ fn fail<T>(what: impl std::fmt::Display) -> Result<T, String> {
 
 fn open(image: &str) -> Result<Fs<FileDevice>, String> {
     let device = FileDevice::open(Path::new(image), true).map_err(|e| format!("{image}: {e}"))?;
-    Fs::open(device, OpenOptions { read_only: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))
+    Fs::open(device, OpenOptions { read_only: true, search_for_label: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))
 }
 
 /// Says so when the pool is open at an older root than its newest.
@@ -342,7 +342,7 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 return Ok(false);
             }
             let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
-            let fs = Fs::open(device, OpenOptions { allow_rollback: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))?;
+            let fs = Fs::open(device, OpenOptions { allow_rollback: true, search_for_label: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))?;
             let now = fs.info();
             if now.read_only {
                 return fail(format!("{image}: the pool opens read-only; nothing was changed"));

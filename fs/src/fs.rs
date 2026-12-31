@@ -95,6 +95,11 @@ pub struct OpenOptions {
     /// its trees is read. The file service sets it: nothing makes such a pool
     /// there, and the code for it is not finished.
     pub refuse_version_2: bool,
+    /// When neither of the places a label is looked for holds one, searches
+    /// the device for the second copy of a pool that ends before it
+    /// (`docs/filesystem-format.md` 7). It can read the whole device, so the
+    /// file service does not set it: a tool on a host does.
+    pub search_for_label: bool,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -481,6 +486,73 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+
+/// The second label of a pool that ends before its device does, when the
+/// first does not read: a label that names the block it lies in as its pool's
+/// last, has the identifier of the root records in ring A, which begins where
+/// it does on a device of any size, and has behind it a ring B with at least
+/// one of those records in the same slot (every root is written to both, and a
+/// file's content that looks like a label has no such ring). Without a root in
+/// ring A nothing is searched. Looks from the device's end down, and gives up
+/// when the device stops answering.
+#[inline(never)]
+fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label> {
+    /// Blocks read at once.
+    const STEP: u64 = 64;
+    let blocks = dev.info().blocks;
+    let geo = Geometry::new(blocks)?;
+    let mut ring = alloc::vec![0u8; SLOTS as usize * BLOCK];
+    for slot in 0..SLOTS {
+        read_block(dev, geo.slot(0, slot), &mut ring[slot as usize * BLOCK..][..BLOCK])?;
+    }
+    let pool = ring.chunks_exact(BLOCK).find_map(|slot| RootRecord::decode(slot, verify).ok().flatten())?.pool;
+    let mut buf = alloc::vec![0u8; STEP as usize * BLOCK];
+    let mut slot_b = alloc::vec![0u8; BLOCK];
+    let mut end = blocks;
+    while end > 0 {
+        let from = end.saturating_sub(STEP);
+        let whole = match dev.read(from, &mut buf[..(end - from) as usize * BLOCK]) {
+            Ok(()) => true,
+            Err(DeviceError::Medium(_)) => false,
+            Err(_) => return None,
+        };
+        for at in (from..end).rev() {
+            let block = &mut buf[(at - from) as usize * BLOCK..][..BLOCK];
+            // One block that does not read does not hide its neighbours.
+            if !whole && !read_block(dev, at, block)? {
+                continue;
+            }
+            let Ok(label) = Label::decode(block) else { continue };
+            let Some(geo) = Geometry::new(label.blocks).filter(|_| label.pool == pool && label.blocks == at + 1) else {
+                continue;
+            };
+            for slot in 0..SLOTS {
+                let a = &ring[slot as usize * BLOCK..][..BLOCK];
+                if RootRecord::decode(a, verify).ok().flatten().is_some()
+                    && read_block(dev, geo.slot(1, slot), &mut slot_b)?
+                    && slot_b == a
+                {
+                    return Some(label);
+                }
+            }
+        }
+        end = from;
+    }
+    None
+}
+
+/// Reads one block for a search: whether it did, and `None` when the device no
+/// longer answers, which ends the search.
+fn read_block<D: BlockDevice>(dev: &mut D, at: u64, block: &mut [u8]) -> Option<bool> {
+    match dev.read(at, block) {
+        Ok(()) => Some(true),
+        Err(DeviceError::Medium(_)) => {
+            block.fill(0);
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;
@@ -662,7 +734,16 @@ impl<D: BlockDevice> Fs<D> {
                 Err(_) => {}
             }
         }
-        let label = label?;
+        // A pool smaller than its device (the partition grew, or an image was
+        // copied to a larger one) has its second label inside the device. A
+        // label that reads and says it is of a kind not known here is not
+        // passed over.
+        let label = match label {
+            Err(error @ (Error::NotFormatted | Error::Device(_))) if options.search_for_label => {
+                find_second_label(&mut dev, verify).ok_or(error)?
+            }
+            other => other?,
+        };
         if label.blocks > info.blocks {
             return Err(Error::Corrupt("the device is smaller than its label says"));
         }

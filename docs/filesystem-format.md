@@ -399,7 +399,12 @@ flush between them: every block it has written is reused only through table 6
 (section 8). So between two flushes the writes are a set, and the device may
 keep any subset of it, whole or torn, in any order.
 
-**Opening.** Read the label. Read all 128 slots. A slot holds a candidate if
+**Opening.** Read the label. (When neither block 0 nor the device's last
+block holds one, the pool may end before the device does. A host tool, never
+the file service, then searches for the second copy from the end down: the
+label that names the block it lies in as the pool's last, carries the pool
+identifier of ring A's roots, and has behind it a ring B holding one of them
+in the same slot.) Read all 128 slots. A slot holds a candidate if
 its magic, hash, version, pool identifier and slot position
 (`sequence mod 64`) are right. Take candidates by falling sequence number;
 the first whose pool tree root reads and verifies, and whose volume, commit,
