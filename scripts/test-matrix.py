@@ -7163,9 +7163,21 @@ print("reached: " .. reached)
 # is spelled, and the top folder, which holds it. A spelling that says "a
 # folder" by its end (`/`, `..`, a volume alone) is no name `--write` takes, and
 # every spelling of the top folder is one of those.
-REACH_REFUSED = [(f"run --write {path} /bin/lua\r", "what is in .nacre is the shell's") for path in (
-    "/.nacre", ".nacre", "//.nacre", "/./.nacre", "/out/../.nacre", "/.nacre/libraries")] + [(f"run --write {path} /bin/lua\r", "no / at its end") for path in (
-    "/.nacre/", "/", "/out/..", "/.nacre/..")]
+# In another letter case it is another name, of which there is nothing.
+REACH_REFUSED = [(f"run --write {path} /bin/lua\r", answer) for answer, paths in (
+    ("what is in .nacre is the shell's", ("/.nacre", ".nacre", "//.nacre", "/./.nacre", "/out/../.nacre",
+                                          "/.nacre/.", "/.nacre/libraries", "/.nacre/libraries/..")),
+    ("no / at its end", ("/.nacre/", ".nacre/", "/", ".", "..", "/.", "/..", "/out/..", "/.nacre/..")),
+    ("no such file", ("/.NACRE", "/.Nacre/libraries")),
+) for path in paths]
+
+
+# A program changes the file a library was added from.
+CHANGE_SCRIPT = b"""local file = assert(io.open("/lib/libz.so.1.4", "w"))
+assert(file:write("changed by a program"))
+assert(file:close())
+print("library changed")
+"""
 
 
 def reach_by_name(path):
@@ -7184,7 +7196,7 @@ REACH_NAMED = [(reach_by_name(path), answer) for path, answer in (
 
 def lib_list_boots(built):
     """Stage 3: the owner's list. The first boot adds and allows, and a program starts with no `--lib`; a
-    library replaced on the disk changes nothing, and a program replaced there is refused; the second finds the
+    program changes the library's file, which changes nothing, and a program replaced there is refused; the second finds the
     list after a restart, hands Lua a plugin and takes both away; the third has a copy on the list that is
     damaged; the fourth a list that is."""
     files = {path: built[path] for path in ("bin/example", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1")}
@@ -7195,6 +7207,7 @@ def lib_list_boots(built):
     files["bin/lua"] = lua_elf()
     files["plugin.lua"] = PLUGIN_SCRIPT
     files["reach.lua"] = REACH_SCRIPT
+    files["change.lua"] = CHANGE_SCRIPT
     files["out/kept"] = b"kept"
     start = ["nacre shell; type help", "> "]
     run, allow = "run /bin/example\r", "library allow libz.so.1.4 /bin/example\r"
@@ -7208,18 +7221,19 @@ def lib_list_boots(built):
         (refused, allow),
         (["may use libz.so.1.4", "> "], run),
         (lib_list_said(1), "library needs /bin/example\r"),
-        (["it may use it", "shipped", "> "], "write /lib/libz.so.1.4 old\r"),
+        (["it may use it", "shipped", "> "], "run --write /lib --space 1M --read /change.lua /bin/lua /change.lua\r"),
+        (["library changed", posix_said(2, "lua", 0), "> "], "show /lib/libz.so.1.4\r"),
         # The list holds a copy of its own.
-        (["wrote 4 bytes", "> "], run),
-        (lib_list_said(2), "copy /bin/other /bin/example\r"),
+        (["changed by a program", "> "], run),
+        (lib_list_said(3), "copy /bin/other /bin/example\r"),
         (["copied", "> "], run),
         (["/bin/example is not the file that was allowed libz.so.1.4: it has changed since", "> "],
          "copy /bin/spare /bin/example\r"),
         (["copied", "> "], run),
-        (lib_list_said(3), "write .nacre/libraries x\r"),
+        (lib_list_said(4), "write .nacre/libraries x\r"),
         (["what is in .nacre is the shell's", "> "], "library remove libz.so.1.4\r"),
         (["will no longer start", "nothing is removed yet; type it again if you mean it", "> "], run),
-        (lib_list_said(4), "off\r"),
+        (lib_list_said(5), "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     second = [

@@ -425,10 +425,11 @@ SHA-256, and is not in this tree. x86-64 only.
   SQLite's was built and counted once, not kept: without its own layer for
   files, which needs headers that are not here.
 - A program with a C library of its own takes none of the system's.
-- **A `--lib` file is bound to no SHA-256.** It is taken as it is at the start,
-  so a program that may write its folder can change what a later `run --lib`
-  loads. What is bound: the two shipped libraries, and what is on the owner's
-  list (12.3).
+- **A file given with `--lib`, like the program's own file, is taken as it is at
+  the start; a library on the list is Nacre's own checked copy** (12.3). So a
+  program that may write a folder can change what a later `run --lib` loads from
+  it. `--lib` is the owner's word for one run, `library add` the way for lasting
+  use (decision 1 of 14).
 - Before the first file is parsed the shell asks for a fixed room, 128 KiB
   (`nacre_linker::PARSE_ROOM`), and says `no room to start it` without it.
 - A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.

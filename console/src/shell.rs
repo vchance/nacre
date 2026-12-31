@@ -60,6 +60,8 @@ run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
+a --lib file, like the program's own, is taken as it is at the start; a library
+on the list is Nacre's own checked copy
 ";
 
 /// And with files too: the list of who may use which shared library
