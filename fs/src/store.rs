@@ -12,6 +12,9 @@ use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
 
+/// The most waiting runs one checkpoint frees.
+pub(crate) const MATURE_RUNS: usize = 8192;
+
 /// Free space and blocks waiting for reuse (format note, section 8), with a
 /// record of which entries changed since they were last written to the pool
 /// tree.
@@ -153,9 +156,20 @@ impl Space {
         self.waiting.range(..=(upto, u64::MAX)).count()
     }
 
-    /// Frees the runs that have waited since checkpoint `upto` or earlier.
+    /// Whether a run has waited since `upto` or earlier.
+    pub fn has_due(&self, upto: u64) -> bool {
+        self.waiting.first_key_value().is_some_and(|(&(sequence, _), _)| sequence <= upto)
+    }
+
+    /// Frees runs that have waited since checkpoint `upto` or earlier, the
+    /// oldest first and at most [`MATURE_RUNS`] of them: what is freed here
+    /// is held several times over until the next checkpoint writes it. The
+    /// rest are freed by the checkpoints after.
     pub fn mature(&mut self, upto: u64) -> Result<(), Error> {
-        while let Some((&(sequence, start), &count)) = self.waiting.iter().next() {
+        for _ in 0..MATURE_RUNS {
+            let Some((&(sequence, start), &count)) = self.waiting.iter().next() else {
+                break;
+            };
             if sequence > upto {
                 break;
             }
