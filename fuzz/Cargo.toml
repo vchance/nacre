@@ -34,6 +34,7 @@ nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-usbstor = { path = "../usbstor", features = ["write"] }
 nacre-gpt = { path = "../gpt" }
 nacre-stick = { path = "../stick" }
+nacre-report = { path = "../report" }
 # The TLS client, the only place `test-roots` and `test-provider` are turned on besides the host tests
 # (scripts/check-tls.py).
 nacre-tls = { path = "../tls/nacre-tls", features = ["test-roots", "test-provider"] }
@@ -43,6 +44,13 @@ rustls = { version = "=0.23.49", default-features = false }
 [[bin]]
 name = "stick_server"
 path = "fuzz_targets/stick_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stick_put"
+path = "fuzz_targets/stick_put.rs"
 test = false
 doc = false
 bench = false

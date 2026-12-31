@@ -148,11 +148,22 @@ pub struct Server<'a, D: Stepped, B> {
     turn: u64,
     /// Holds what goes to or from the buffer, [`BUFFER`] bytes.
     bytes: Vec<u8>,
+    /// The file that marks a volume for saves, in a kernel that saves.
+    marker: Option<&'static str>,
+    /// `SAVE` was answered `Ok`: this `usbread` makes way.
+    leaving: bool,
 }
 
 fn status_of(error: Error, limit: &Limit) -> Status {
     match error {
         Error::Device if limit.gave_up.get() => Status::GaveUp,
+        error => volume_status(error),
+    }
+}
+
+/// What a reader says of an error of the volume.
+pub fn volume_status(error: Error) -> Status {
+    match error {
         Error::Device => Status::Failed,
         Error::NoVolume => Status::NoVolume,
         Error::Ntfs => Status::Ntfs,
@@ -178,12 +189,23 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
         let number = number.max(1);
         let bytes = vec![0; BUFFER];
-        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes }
+        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes, marker: None, leaving: false }
     }
 
     /// The USB port the stick is on, which `OPEN` says.
     pub fn set_port(&mut self, port: u64) {
         self.port = port;
+    }
+
+    /// Lets the shell ask for a save, to a volume with a file `marker` in its
+    /// root. Without this `SAVE` is no message of this interface.
+    pub fn set_saves(&mut self, marker: &'static str) {
+        self.marker = Some(marker);
+    }
+
+    /// Whether `usbput` is to take this one's place: it answers nothing more.
+    pub fn leaving(&self) -> bool {
+        self.leaving
     }
 
     /// Where a buffer that comes with this call is to be mapped, below
@@ -237,11 +259,17 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     }
 
     fn shell(&mut self, label: u32, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], Status> {
+        if self.leaving {
+            return Err(Status::Switching);
+        }
         self.limit.start(false);
         let done = match label {
             op::OPEN => self.open(words, brought),
             op::UNGRANT => self.ungrant(words[0]),
             op::LIST | op::FILE | op::READ | op::CLOSE | op::GRANT => self.in_session(label, words),
+            op::SAVE if self.marker.is_some() => self.in_session(label, words),
+            // For a `usbput` that has made way for this one.
+            op::BEGIN | op::PUT | op::COMMIT | op::QUIT if self.marker.is_some() => Err(Status::NoSession),
             _ => Err(Status::Invalid),
         };
         // The shell's next request is likely on its way.
@@ -260,9 +288,14 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         let dirty = volume.dirty().map_err(|error| status_of(error, self.limit))?;
         let facts = facts(&mut volume).map_err(|error| status_of(error, self.limit))?;
         let facts = facts.encode().ok_or(Status::Damaged)?;
+        let mut flags = if dirty { 0 } else { flag::CLEAN };
+        // A mark that cannot be read is none.
+        if self.marker.is_some_and(|marker| volume.size(&[marker]).is_ok()) {
+            flags |= flag::MARKED;
+        }
         buffer.copy_out(&facts).map_err(|()| Status::BadBuffer)?;
         self.session = Some(Session { buffer, volume, file: None });
-        Ok([self.number, if dirty { 0 } else { flag::CLEAN }, facts.len() as u64, self.port])
+        Ok([self.number, flags, facts.len() as u64, self.port])
     }
 
     fn in_session(&mut self, label: u32, words: [u64; 4]) -> Result<[u64; 4], Status> {
@@ -288,6 +321,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
                 read(&mut session.volume, &mut session.buffer, &mut self.bytes, file, words[1], words[2], self.limit)
             }),
             op::GRANT => return self.grant(words[1], words[2], words[3]),
+            op::SAVE => return self.save(),
             _ => {
                 self.session = None;
                 return Ok([0; 4]);
@@ -298,6 +332,32 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             self.session = None;
         }
         done
+    }
+
+    /// Makes way for a save, unless what can be seen from here speaks against
+    /// it. `usbput` looks at all of it again before it writes.
+    fn save(&mut self) -> Result<[u64; 4], Status> {
+        let (Some(session), Some(marker)) = (self.session.as_mut(), self.marker) else {
+            return Err(Status::Invalid);
+        };
+        // A grant ends with its `usbread`: none is taken from a program.
+        if !self.grants.is_empty() {
+            return Err(Status::InUse);
+        }
+        match session.volume.size(&[marker]) {
+            Ok(_) => {}
+            Err(Error::NotFound) => return Err(Status::NotMarked),
+            Err(error) => return Err(status_of(error, self.limit)),
+        }
+        if session.volume.place().read_only {
+            return Err(Status::WriteProtected);
+        }
+        if session.volume.dirty().map_err(|error| status_of(error, self.limit))? {
+            return Err(Status::NeedsCheck);
+        }
+        (self.session, self.volume, self.file) = (None, None, None);
+        self.leaving = true;
+        Ok([0; 4])
     }
 
     /// Makes a grant of the `count` folders whose paths are the first `length`
@@ -424,7 +484,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
 }
 
 /// What the volume and its partition say of themselves.
-fn facts<D: Device>(volume: &mut Volume<D>) -> Result<Facts, Error> {
+pub fn facts<D: Device>(volume: &mut Volume<D>) -> Result<Facts, Error> {
     let label = volume.label()?.map_or_else(Vec::new, |label| label.to_vec());
     let partition = volume.partition()?;
     let (guid, partition) = match partition {

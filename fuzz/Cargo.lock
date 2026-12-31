@@ -582,6 +582,7 @@ dependencies = [
  "nacre-linker",
  "nacre-net",
  "nacre-posix",
+ "nacre-report",
  "nacre-ring",
  "nacre-start",
  "nacre-stick",
@@ -625,6 +626,15 @@ name = "nacre-posix"
 version = "0.1.0"
 dependencies = [
  "nacre-files",
+ "nacre-stick",
+]
+
+[[package]]
+name = "nacre-report"
+version = "0.1.0"
+dependencies = [
+ "nacre-blk",
+ "nacre-fat",
  "nacre-stick",
 ]
 

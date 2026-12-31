@@ -79,6 +79,8 @@ pub struct Client<L> {
     number: u64,
     /// The volume was put away cleanly.
     clean: bool,
+    /// The volume has the mark for saves, as a kernel that saves says.
+    marked: bool,
     /// What `OPEN` said of the volume.
     facts: Facts,
     /// The USB port, 0 where it was not said.
@@ -91,7 +93,7 @@ pub struct Client<L> {
     root: u64,
 }
 
-fn answered<L: Link>(link: &mut L, label: u32, words: [u64; 4], give: bool) -> Result<[u64; 4], Error> {
+pub(crate) fn answered<L: Link>(link: &mut L, label: u32, words: [u64; 4], give: bool) -> Result<[u64; 4], Error> {
     let (label, words) = link.call(label, words, give).map_err(Error::Call)?;
     match Status::of(label) {
         Some(Status::Ok) => Ok(words),
@@ -128,7 +130,7 @@ impl<L: Link> Client<L> {
         let held = &mut held[..length as usize];
         link.take(held);
         let facts = Facts::decode(held).ok_or((Error::Answer, port))?;
-        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, facts, port, size: None, finished: None, root: 0 })
+        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, marked: flags & flag::MARKED != 0, facts, port, size: None, finished: None, root: 0 })
     }
 
     /// A program's session, on the capability the shell made for it: it
@@ -138,7 +140,7 @@ impl<L: Link> Client<L> {
         if number == 0 {
             return Err(Error::Answer);
         }
-        Ok(Client { link, number, clean: true, facts: Facts::default(), port: 0, size: None, finished: None, root: 0 })
+        Ok(Client { link, number, clean: true, marked: false, facts: Facts::default(), port: 0, size: None, finished: None, root: 0 })
     }
 
     /// Which folder of a program's grant the paths of the next requests are
@@ -193,6 +195,19 @@ impl<L: Link> Client<L> {
     /// Whether the volume was put away cleanly.
     pub fn clean(&self) -> bool {
         self.clean
+    }
+
+    /// Whether a file may be saved to the volume, as far as its mark goes.
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// Asks `usbread` to make way for a save to this volume, and gives back
+    /// the link and what tells the volume from others, for
+    /// [`crate::save::Saving::begin`]. The session is over either way.
+    pub fn save(mut self) -> Result<(L, Facts), Error> {
+        self.ask(op::SAVE, [0; 3])?;
+        Ok((self.link, self.facts))
     }
 
     /// Before the buffer is touched or anything asked.
