@@ -109,7 +109,7 @@ jobs:
         working-directory: wasm0
         run: |
           cargo build --release -p w0-check 2>&1 | tail -30; test "${PIPESTATUS[0]}" = 0
-          ./target/release/w0-check ../wasm0-tools/calc.cwasm ../wasm0-tools/wait.cwasm
+          timeout 240 ./target/release/w0-check ../wasm0-tools/calc.cwasm ../wasm0-tools/wait.cwasm
       - name: Crates compiled for the target (clean count)
         working-directory: wasm0
         run: |

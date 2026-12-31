@@ -64,6 +64,8 @@ pub fn config() -> Result<Config> {
     config.memory_guard_size(0);
     // The compiler tool has virtual memory and would otherwise bake copy-on-write memory images into the file.
     config.memory_init_cow(false);
+    // Without virtual memory a linear memory is heap, and the default 2 GiB "reserved for growth" would be asked of it.
+    config.memory_reservation_for_growth(0);
     config.wasm_component_model_async(true);
     config.max_wasm_stack(256 << 10);
     config.async_stack_size(512 << 10);
@@ -74,7 +76,32 @@ pub fn engine() -> Result<Engine> {
     Engine::new(&config()?)
 }
 
-/// Runs a future to its end on this thread, calling `idle` whenever it waits.
+/// Wakers of the pauses under way, with their deadlines. One thread only: `Pause::poll` and `block_on` never run
+/// at the same moment, so nothing else touches the list.
+struct Timers(core::cell::UnsafeCell<Vec<(u64, Waker)>>);
+// SAFETY: see above; the engine runs on one thread.
+unsafe impl Sync for Timers {}
+static TIMERS: Timers = Timers(core::cell::UnsafeCell::new(Vec::new()));
+
+/// Wakes every pause whose time has come; true if there was one.
+fn wake_due() -> bool {
+    let now = now();
+    // SAFETY: one thread, and not inside `Pause::poll`.
+    let timers = unsafe { &mut *TIMERS.0.get() };
+    let mut woke = false;
+    let mut i = 0;
+    while i < timers.len() {
+        if timers[i].0 <= now {
+            timers.swap_remove(i).1.wake();
+            woke = true;
+        } else {
+            i += 1;
+        }
+    }
+    woke
+}
+
+/// Runs a future to its end on this thread. When it waits, wakes what is due, or else calls `idle`.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
@@ -82,7 +109,9 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
             return value;
         }
-        idle();
+        if !wake_due() {
+            idle();
+        }
     }
 }
 
@@ -90,8 +119,13 @@ struct Pause(u64);
 
 impl Future for Pause {
     type Output = ();
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-        if now() >= self.0 { Poll::Ready(()) } else { Poll::Pending }
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if now() >= self.0 {
+            return Poll::Ready(());
+        }
+        // SAFETY: one thread, and not inside `wake_due`.
+        unsafe { &mut *TIMERS.0.get() }.push((self.0, cx.waker().clone()));
+        Poll::Pending
     }
 }
 
