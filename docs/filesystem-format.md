@@ -1148,7 +1148,9 @@ that no remaining version stores, go to table 6 under that checkpoint's
 sequence. Record, attributes and content go in the same checkpoint. A
 version held only by the mark, or only as another's content, has no row
 left in the held table once the commit that named it is gone, so a drop
-also removes every past version that nothing holds. Section 8's delay is unchanged. Inline bytes of a dropped version
+also removes every past version that nothing holds. The past records and
+attributes of a removed file that was converted with `NO_HISTORY` (14.6) stay,
+also once no commit names them. Section 8's delay is unchanged. Inline bytes of a dropped version
 sit in an object-tree leaf; the leaf is rewritten without them and the old
 leaf goes to table 6. Snapshot nodes follow section 9, and only snapshot
 nodes do. A dead-list item is a record of a snapshot node an older snapshot
