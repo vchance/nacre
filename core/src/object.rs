@@ -175,6 +175,8 @@ pub enum Service {
     Entropy = 0,
     /// The wall clock: `TIME_READ`, `TIME_SET`.
     WallClock = 1,
+    /// The kernel's console, for text: `PRINT`.
+    Print = 2,
 }
 
 pub enum Object<A: Arch> {

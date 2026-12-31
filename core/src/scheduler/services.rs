@@ -90,6 +90,66 @@ impl<H: Host> Scheduler<H> {
         Ok(short([status::OK, taken as u64, u64::from(cut), 0]))
     }
 
+    /// `PRINT` by thread `i`: the text of its memory, at most `print::MAX`
+    /// bytes (`print::MAX_UNBADGED` for a capability with no badge), is copied
+    /// as `WRITE` copied it, under the caller's memory lock and the world's,
+    /// and written under the console lock alone. A badged capability's text is
+    /// a line of its own: the tag the badge makes before it, anything but
+    /// printable ASCII as `?` (so that it cannot clear the screen, overwrite
+    /// the tag or pass for the kernel's), and a line's end if it lacks one.
+    pub(super) fn print(&self, i: usize, slot: u64, address: u64, length: u64) -> Reply {
+        let capability = self.service(i, slot, rights::WRITE, Service::Print)?;
+        let badge = capability.badge;
+        let most = if badge == 0 { abi::print::MAX_UNBADGED } else { abi::print::MAX };
+        let mut buffer = [0; abi::print::MAX_UNBADGED];
+        let text = usize::try_from(length)
+            .ok()
+            .filter(|&n| n <= most)
+            .and_then(|n| buffer.get_mut(..n))
+            .ok_or(status::BAD_ADDRESS)?;
+        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+        {
+            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::WRITE));
+            let mut locked = slow.view();
+            let d = self.domain_of(i);
+            // A kernel copy of program memory holds the domain's memory lock
+            // (`docs/design-fault-locking.md` section 3.1), as this one does
+            // the world too.
+            let mut guard = self.memory(d);
+            let memory = &locked.domain(d).memory;
+            if !guard.get_mut(memory).space.read(address, text) {
+                return Err(status::BAD_ADDRESS);
+            }
+        }
+        self.console_write();
+        let mut console = self.console.lock();
+        H::serial_break(console.kernel().bytes());
+        if badge == 0 {
+            H::output(text);
+            return DONE;
+        }
+        let mut line = [0; abi::print::TAG_MAX + abi::print::MAX + 1];
+        let mut n = 0;
+        line[n] = b'[';
+        n += 1;
+        for byte in badge.to_le_bytes().into_iter().take_while(|&byte| byte != 0) {
+            line[n] = if (0x20..0x7f).contains(&byte) { byte } else { b'?' };
+            n += 1;
+        }
+        line[n..n + 2].copy_from_slice(b"] ");
+        n += 2;
+        for &byte in text.iter() {
+            line[n] = if (0x20..0x7f).contains(&byte) || byte == b'\t' || byte == b'\n' { byte } else { b'?' };
+            n += 1;
+        }
+        if line[n - 1] != b'\n' {
+            line[n] = b'\n';
+            n += 1;
+        }
+        H::output(&line[..n]);
+        DONE
+    }
+
     /// `ENTROPY_READ`.
     ///
     /// The bytes pass through this call's stack on their way to the caller's

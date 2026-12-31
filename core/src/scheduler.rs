@@ -2301,6 +2301,10 @@ impl<H: Host> Scheduler<H> {
                 let reply = self.write(i, args[0], args[1]);
                 self.complete(i, reply)
             }
+            call::PRINT => {
+                let reply = self.print(i, args[0], args[1], args[2]);
+                self.complete(i, reply)
+            }
             _ => {
                 let mut slow = self.lock_slow_for(Some(i), metrics::bucket(number));
                 slow.view().syscall(i, number, args)

@@ -973,3 +973,87 @@ fn an_empty_fill_still_asks() {
     assert_ne!(word.expect("seeded") & quality::SEEDED, 0);
     assert_eq!(entropy.totals().reads, 1);
 }
+
+/// A program with the print service (slot 0, `WRITE`), a read-only one (1),
+/// a badged one (2, the badge `shell`), and a page of its own at `TEXT`.
+const TEXT: u64 = crate::space::USER_BASE as u64 + 0x10_0000;
+
+fn printer() -> (Rig, usize) {
+    let mut rig = Rig::new(1024);
+    let print = rig.service(Service::Print);
+    let entropy = rig.service(Service::Entropy);
+    let memory = rig.memory(1);
+    let budget = rig.budget(64);
+    let p = rig.spawn(
+        &[
+            (print, rights::WRITE),
+            (print, rights::READ),
+            (memory, rights::READ | rights::WRITE),
+            (entropy, rights::READ),
+        ],
+        budget,
+    );
+    rig.ok(p, call::MAP, [2, TEXT, abi::access::READ_WRITE, 0]);
+    rig.ok(p, call::DERIVE, [0, rights::WRITE, abi::print::badge("shell"), 4]);
+    (rig, p)
+}
+
+fn put(rig: &Rig, p: usize, bytes: &[u8]) {
+    let object = rig.object_in(p, 2).unwrap();
+    let frame = rig.scheduler.global().objects.get(object).unwrap().page_address(0);
+    // SAFETY: the test's own page, mapped by the fake machine.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), crate::fake::host(frame) as *mut u8, bytes.len()) };
+}
+
+#[test]
+fn print_needs_the_service_and_the_right() {
+    let (mut rig, p) = printer();
+    put(&rig, p, b"hello\n");
+    assert_eq!(rig.call(p, call::PRINT, [9, TEXT, 6, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::PRINT, [3, TEXT, 6, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::PRINT, [2, TEXT, 6, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::PRINT, [1, TEXT, 6, 0]), failed(status::NOT_PERMITTED));
+    assert!(rig.world.output().is_empty());
+    rig.ok(p, call::PRINT, [0, TEXT, 6, 0]);
+    assert_eq!(rig.world.output(), b"hello\n");
+}
+
+#[test]
+fn an_unbadged_capability_prints_as_it_is_to_a_limit() {
+    let (mut rig, p) = printer();
+    put(&rig, p, b"\x1b[2Jroot: x");
+    rig.ok(p, call::PRINT, [0, TEXT, 11, 0]);
+    assert_eq!(rig.world.output(), b"\x1b[2Jroot: x");
+    assert_eq!(rig.call(p, call::PRINT, [0, TEXT, 257, 0]), failed(status::BAD_ADDRESS));
+    assert_eq!(rig.call(p, call::PRINT, [0, TEXT + 4090, 10, 0]), failed(status::BAD_ADDRESS));
+    assert_eq!(rig.call(p, call::PRINT, [0, 8, 4, 0]), failed(status::BAD_ADDRESS));
+}
+
+#[test]
+fn a_badged_capability_prints_tagged_lines_and_nothing_else() {
+    let (mut rig, p) = printer();
+    put(&rig, p, b"hi\tthere");
+    rig.ok(p, call::PRINT, [4, TEXT, 8, 0]);
+    assert_eq!(rig.world.output(), b"[shell] hi\tthere\n");
+    // Escapes, a carriage return, bytes from 0x80 up and a delete are `?`: it
+    // cannot clear the screen, overwrite its tag or pass for the kernel's.
+    put(&rig, p, b"\x1b[2J\rroot: \x9b\xc3\xa9\x7f\n");
+    rig.ok(p, call::PRINT, [4, TEXT, 16, 0]);
+    assert_eq!(&rig.world.output()[17..], b"[shell] ?[2J?root: ????\n".as_slice());
+    // At most 32 bytes.
+    assert_eq!(rig.call(p, call::PRINT, [4, TEXT, 33, 0]), failed(status::BAD_ADDRESS));
+    rig.ok(p, call::PRINT, [4, TEXT, 32, 0]);
+}
+
+#[test]
+fn a_badged_capability_keeps_its_badge() {
+    let (mut rig, p) = printer();
+    // Another badge is refused, and none keeps it.
+    let other = rig.call(p, call::DERIVE, [4, rights::WRITE, abi::print::badge("root"), 0]);
+    assert!(matches!(other, Outcome::Reply([status, ..]) if status != status::OK), "{other:?}");
+    let kept = rig.ok(p, call::DERIVE, [4, rights::WRITE, 0, 0])[1];
+    assert_eq!(rig.badge_in(p, kept), Some(abi::print::badge("shell")));
+    put(&rig, p, b"x");
+    rig.ok(p, call::PRINT, [kept, TEXT, 1, 0]);
+    assert_eq!(rig.world.output(), b"[shell] x\n");
+}

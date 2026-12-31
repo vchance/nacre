@@ -695,6 +695,36 @@ pub mod call {
     /// object. Any thread of the domain that holds the capability may ask;
     /// `LENT` and `WITHDRAWN` are about the calling thread.
     pub const REPLY_INFO: u64 = 67;
+    /// (print, address, length) -> status: writes the text of the caller's
+    /// memory to the kernel's console, through a capability for the print
+    /// service with `rights::WRITE` (version 6.0; `docs/design-write-capability.md`).
+    /// `print` names a `Service` capability: `NO_CAPABILITY` for anything
+    /// else, `NOT_PERMITTED` without `WRITE`. At most `print::MAX` bytes if the
+    /// capability has a badge, `print::MAX_UNBADGED` if it has none;
+    /// `BAD_ADDRESS` for more, or for memory that is not the caller's. A
+    /// badged capability's text goes out as lines of its own: see `print`.
+    pub const PRINT: u64 = 68;
+}
+
+/// `call::PRINT`.
+pub mod print {
+    /// The most bytes of one call through a capability with a badge.
+    pub const MAX: usize = 32;
+    /// The most through one with none: the root task's, and the test
+    /// kernels' programs'.
+    pub const MAX_UNBADGED: usize = 256;
+    /// What the kernel writes before a badged call's text: `[`, the badge's
+    /// bytes from the low one up to the first 0 or 8 of them (a byte that is
+    /// not printable ASCII as `?`), `] `.
+    pub const TAG_MAX: usize = 11;
+
+    /// The badge that makes the tag `name`: its first 8 bytes.
+    pub fn badge(name: &str) -> u64 {
+        let mut bytes = [0; 8];
+        let length = name.len().min(8);
+        bytes[..length].copy_from_slice(&name.as_bytes()[..length]);
+        u64::from_le_bytes(bytes)
+    }
 }
 
 /// Flags of an endpoint, the fourth word of `call::CREATE` of
@@ -1444,9 +1474,13 @@ pub mod boot {
     /// page on.
     pub const SEED_SLOT: usize = 4;
     pub const SEED_WORDS: usize = 5;
+    /// The slot of the print service (`call::PRINT`), with `rights::WRITE` and
+    /// no badge: the one capability that prints as it is. The root task
+    /// derives badged ones for those it starts.
+    pub const PRINT_SLOT: usize = 5;
     /// The images' capabilities are in the slots from this one up, as the
     /// information says.
-    pub const IMAGE_SLOTS: usize = 5;
+    pub const IMAGE_SLOTS: usize = 6;
     /// The header: the magic number, the address of kernel code, how many
     /// images, then the screen a console program may be given: its physical
     /// address, width, height and pixels per line, all 0 if there is none
