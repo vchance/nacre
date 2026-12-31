@@ -1149,7 +1149,7 @@ fn empty_text_through_a_print_capability_takes_nothing() {
     assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 0, 0])[1], 0);
 }
 
-/// Every order of seven kinds of write, up to five of them, with a serial port
+/// Every order of eight kinds of write, up to five of them (two under Miri), with a serial port
 /// that takes 0, 1, 2 or all the bytes of a write: two badged writers (`a`,
 /// `b`), an unbadged one (`z`), a line of the kernel's (`q`), the console
 /// program (`c`). What the serial line carries and what the screen shows must
@@ -1187,6 +1187,8 @@ fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name(
         Step::Kernel,
         Step::Console(b"c"),
         Step::Console(b"c\n"),
+        // Only asking whether the line was cut: it writes and ends nothing.
+        Step::Console(b""),
     ];
     let words = |bytes: &[u8]| {
         let mut all = [0u8; 16];
@@ -1224,7 +1226,8 @@ fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name(
         let mut rest = text;
         let mut calls = 0;
         // With a port that takes something a call, it goes out in a few calls.
-        while !rest.is_empty() && calls < 8 {
+        // An empty write is one call.
+        while (!rest.is_empty() || calls == 0) && calls < 8 {
             let [low, high] = words(rest);
             let r = rig.ok(p, call::CONSOLE_WRITE, [port, rest.len() as u64, low, high]);
             rest = &rest[(r[1] as usize).min(rest.len())..];
@@ -1237,7 +1240,7 @@ fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name(
     };
     let kinds = steps.len();
     for takes in [0usize, 1, 2, usize::MAX] {
-        for depth in 1..=5u32 {
+        for depth in 1..=if cfg!(miri) { 2u32 } else { 5 } {
             for mut code in 0..kinds.pow(depth) {
                 let mut sequence = Vec::new();
                 for _ in 0..depth {

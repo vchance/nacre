@@ -774,52 +774,48 @@ impl State {
 }
 
 /// The interrupt thread's turn: everything the devices have to say, and the
-/// screen at once if a key was among it. Which devices there are.
-fn service(lock: u64) -> (bool, bool) {
+/// screen at once if a key was among it. Which devices there are, and when a
+/// line the kernel cut is to be written, which this turn's flush has just
+/// written if its time had come (`NEVER` if none waits).
+fn service(lock: u64) -> ((bool, bool), u64) {
     WANTED.store(1, SeqCst);
     let turn = STATE.with(lock, |s| {
         // It has the lock: the other thread may wait for it in the usual way.
         WANTED.store(0, SeqCst);
         s.as_mut().map(|s| {
             s.service();
-            ((s.uart.is_some(), s.keyboard.is_some()), core::mem::take(&mut s.urgent))
+            (
+                (s.uart.is_some(), s.keyboard.is_some()),
+                core::mem::take(&mut s.urgent),
+                s.settle_due().unwrap_or(NEVER),
+            )
         })
     });
-    let (present, urgent) = turn.unwrap_or_default();
+    let (present, urgent, due) = turn.unwrap_or(((false, false), false, NEVER));
     if urgent {
         picture(lock, None);
     }
-    present
-}
-
-/// Writes the line the kernel cut, if its time has come (a key may have
-/// brought it).
-fn writes_again(lock: u64) {
-    STATE.with(lock, |s| {
-        if let Some(s) = s.as_mut()
-            && s.transmit.is_held()
-        {
-            s.flush(false);
-        }
-    });
+    (present, due)
 }
 
 /// Waits for the devices' interrupts.
 extern "C" fn interrupts(packed: usize) -> ! {
     // The interrupts' notification and the lock's.
     let (fired, lock) = ((packed & 0xffff) as u64, (packed >> 16) as u64);
+    // The wait for an interrupt is also the wait for the time of a line the
+    // kernel cut: the turn says when that is.
+    let mut due = NEVER;
     loop {
-        // The wait for an interrupt is also the wait for a cut line's time.
-        let due = STATE.with(lock, |s| s.as_mut().and_then(|s| s.settle_due())).unwrap_or(NEVER);
         match wait_until(fired, 0, due) {
             Ok(_) => {}
             Err(Error::TimedOut) => {
-                writes_again(lock);
+                // Its time has come: the turn's flush writes it.
+                due = service(lock).1;
                 continue;
             }
             Err(_) => break,
         }
-        let (serial, keyboard) = service(lock);
+        let ((serial, keyboard), _) = service(lock);
         if serial {
             let _ = interrupt_ack(INTERRUPT);
         }
@@ -827,8 +823,7 @@ extern "C" fn interrupts(packed: usize) -> ! {
             let _ = interrupt_ack(KEYBOARD_INTERRUPT);
         }
         // An edge that came while a line was masked is not seen again.
-        service(lock);
-        writes_again(lock);
+        due = service(lock).1;
     }
     println!("console: WRONG, the interrupt thread stopped");
     user::thread_exit()

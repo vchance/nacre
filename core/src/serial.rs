@@ -189,6 +189,10 @@ impl SerialLine {
         if core::mem::take(&mut self.cut) {
             return (0, true);
         }
+        // Asking whether the line was cut writes nothing, and ends nothing.
+        if bytes.is_empty() {
+            return (0, false);
+        }
         // A line of a driver's, through a print capability, is open: it is
         // ended first, and does not go on after this text without its name.
         // Only once both bytes of the line's end went does the text go: the

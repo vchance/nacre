@@ -144,11 +144,14 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   (`Host::screen_break`: its own column), and only once the line is ended.
   **The console's own line is written again late.** The console program learns that the kernel cut its line (a
   prompt) and used to write it again at once, which ended a driver's open line between two of its pieces and tore
-  the line (`[usbroot] served, ...` after a prompt). It now waits until nothing has cut for 50 ms, or until a key
-  is pressed, and at most 500 ms from the first cut (`console::Settle`, host-tested; the wait is the interrupt
-  thread's own wait for devices, with a deadline). Known limit until the log ring (`log-ring`) keeps a line whole
-  in the kernel: when the shell prints a command's output at that very moment, or the quiet does not come within
-  500 ms, a line is still torn, each piece with its name. The matrix is not loosened for it.
+  the line (`[usbroot] served, ...` after a prompt). It now waits 50 ms from the cut, or until a key is pressed
+  (`console::Settle`, host-tested; the wait is the interrupt thread's own wait for devices, with a deadline).
+  The kernel tells it of a cut once, when its own line was open, and a line that waits is not open, so the wait
+  is 50 ms from the *first* cut and cannot be made longer: a driver that talks for longer than that still gets
+  the prompt written into its lines. Only a line alone is held: with output waiting behind it, it goes at once
+  as before, so a busy driver does not slow a long listing. Known limit until the log ring (`log-ring`) keeps
+  a line whole in the kernel: a line is torn by the prompt after 50 ms, or by the shell printing a command's
+  output at that very moment, each piece with its name. The matrix is not loosened for it.
 - **Children of a supervisor print under its name.** A copy of the root task (`usbroot`, `netroot`) hands on the
   capability it holds, badge and all, so what the programs it starts print is tagged with the copy's name.
   They get no capability of their own for it. The matrix reads a `[usbroot] root: ` line as the root's, and a
