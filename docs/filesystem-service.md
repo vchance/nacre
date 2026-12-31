@@ -695,7 +695,9 @@ shell's 64 MiB are held for good. At the threshold, the file service's 64 MiB
 and the shell's 64 are a quarter of what is free: 384 MiB or more are left to
 drivers, the network, programs of the system and restarts. The boot
 `x86-full-limits-restart` keeps a program of 48 MiB while a driver is ended and
-started again.
+started again, on 1 GiB, of which 940 MiB were free at boot: about 810 MiB are
+left beside the two 64s. The file service's budget is taken whole when it
+starts, so a full one takes nothing more from the others.
 
 A program file may be 8 MiB; libraries (together) and the files of `--read`
 (together) stay at 4 MiB each. In a shell of 16 MiB a program file of more than
