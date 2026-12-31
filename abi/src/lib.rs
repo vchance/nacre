@@ -136,6 +136,9 @@ pub mod call {
     /// are freed by the `DESTROY` of the budget, by the end of a domain
     /// that the budget pays for, or by the next `ALLOCATE` the budget cannot
     /// pay.
+    /// `DELETE` of the capability to a thread that was made and never started
+    /// does not free its place in the thread table: that is `THREAD_STOP`
+    /// of it, or the end of its domain.
     pub const DELETE: u64 = 11;
     /// (slot, rights to keep, badge: 0 keeps the source's, destination): a new
     /// capability for the same object, in slot `destination`, with fewer
@@ -181,6 +184,11 @@ pub mod call {
     /// is ending or has ended). `NO_MEMORY` if the budget cannot pay or the
     /// kernel has no free thread slot. The domain argument is new in version
     /// 1.2: a program must pass `NO_SLOT` for its own domain, not zero.
+    /// A thread made and never started keeps its place in the kernel's table
+    /// until `THREAD_STOP` of it or the end of its domain, also if the
+    /// capability to it is deleted (nothing can start it then): a program that
+    /// makes threads and drops them unstarted uses up its share of the table
+    /// (`LIMITS`), `NO_MEMORY` past it.
     pub const THREAD_CREATE: u64 = 20;
     /// (thread, entry, stack, argument): starts a stopped thread at `entry`,
     /// with `stack` as its stack pointer and `argument` in its first argument
