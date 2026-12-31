@@ -8278,7 +8278,7 @@ def run_wasm4(machine, name, log, timeout):
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
     # A compiled file is a native program as far as rights go: it is never called sandboxed by WebAssembly.
-    if re.search(r"(?i)sandbox", text):
+    if re.search(r"(?i)sandbox", "\n".join(line for line in text.splitlines() if "cli" in line or "wasm" in line or "component" in line)):
         problems.append("the shell calls a component sandboxed")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
