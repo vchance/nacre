@@ -263,7 +263,7 @@ fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
         }
     }
     loom::model(|| {
-        let shared = Arc::new((Console::new(), Turn::new()));
+        let shared = Arc::new((crate::sync::blocking_locks(Console::new), Turn::new()));
         shared.0.lock().out.push(0, 0, b"a\n");
         shared.1.appended();
         let other = {
