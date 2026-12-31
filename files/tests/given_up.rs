@@ -11,7 +11,7 @@ use nacre_files::proto::{DURABLE, ROOT_HANDLE, kind, op};
 use nacre_fs::{Durability, FormatOptions, Fs, OpenOptions, Retention, Stamp};
 
 /// Waiting runs the host leaves, about.
-const RUNS: u64 = 100_000;
+const RUNS: u64 = 150_000;
 
 fn write(fs: &mut Fs<budget::Drive>, file: &nacre_fs::Handle, step: u64, count: u64) {
     let chunk = [0; 4096];
@@ -32,11 +32,14 @@ fn give_up_all_but(fs: &mut Fs<budget::Drive>, keep: u64) {
         }
     }
     fs.checkpoint().unwrap();
-    // What waits for reuse is free before anything goes on.
-    for n in 0..4 {
+    // What waits for reuse is free before anything goes on: a checkpoint
+    // frees only so much of it.
+    let mut n = 0;
+    while n < 4 || fs.info().waiting_blocks > 1000 {
         let (mut txn, root) = (fs.begin(), fs.root());
         fs.create_file(&mut txn, &root, &format!("s{}.{n}", fs.head())).unwrap();
         fs.commit(txn, Durability::Durable).unwrap();
+        n += 1;
     }
 }
 
