@@ -101,6 +101,10 @@ fn main(argument: usize) {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
         },
+        wiring::ROLE_CALLBENCH => match callbench((argument >> 16) & 0xff) {
+            Ok(()) => {}
+            Err(error) => println!("callbench: WRONG, {error}"),
+        },
         wiring::ROLE_MAPBENCH => match mapbench() {
             Ok(()) => println!("mapbench: done"),
             Err(error) => println!("mapbench: WRONG, {error}"),
@@ -2902,6 +2906,83 @@ fn between() -> Result<(), Refused> {
     Ok(())
 }
 
+
+// ---- what a call costs on one core (docs/plan-mapped-files-1.md, step 0) ----
+//
+// 64 calls of one kind, timed, one line. The kernel's own line when the
+// program exits says how many of its switches were direct.
+
+pub const CALL_VARIANTS: &[&str] = &[
+    "echo thread, no deadline either side",
+    "echo thread, the caller has a deadline",
+    "echo thread, the receiver has a deadline",
+    "file service, INFO",
+    "file service, READ 4 KiB, after a write that is not durable",
+    "file service, READ 4 KiB, after a durable write",
+];
+const CB_CALLS: usize = 64;
+
+extern "C" fn cb_echo(argument: usize) -> ! {
+    let endpoint = argument as u64 >> 8;
+    let deadline = argument & 1 != 0;
+    let Ok(answer) = create_reply(BUDGET) else { user::thread_exit() };
+    let mut pending: Option<Message> = None;
+    loop {
+        let until = if deadline { clock() + 60_000_000_000 } else { NEVER };
+        let got = match pending.take() {
+            Some(m) => user::reply_receive(endpoint, answer, &m, 0, until),
+            None => receive(endpoint, answer, 0, until),
+        };
+        match got {
+            Ok(got) => pending = Some(Message::new(got.message.label, got.message.words)),
+            Err(_) => continue,
+        }
+    }
+}
+
+fn callbench(variant: u64) -> Result<(), &'static str> {
+    let name = CALL_VARIANTS.get(variant as usize).ok_or("no such variant")?;
+    let mut total = 0u64;
+    let mut worst = 0u64;
+    let mut note = |ns: u64| {
+        total += ns;
+        worst = worst.max(ns);
+    };
+    if variant < 3 {
+        let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+        let send = derive(endpoint, SEND, 0).map_err(|_| "no send capability")?;
+        let stack = allocate(8).map_err(|_| "no stack")?;
+        map(stack, VERSION_STACK.at(8 * PAGE)).map_err(|_| "could not map the stack")?;
+        let thread = user::thread_create(BUDGET).map_err(|_| "no thread")?;
+        let argument = (endpoint as usize) << 8 | usize::from(variant == 2);
+        user::thread_start(thread, cb_echo, VERSION_STACK.here() + 8 * PAGE, argument).map_err(|_| "could not start the echo")?;
+        for _ in 0..CB_CALLS + 4 {
+            let start = clock();
+            let deadline = if variant == 1 { clock() + 60_000_000_000 } else { NEVER };
+            call(send, &Message::new(1, [0; 4]), 0, deadline).map_err(|_| "the echo call failed")?;
+            note(clock() - start);
+        }
+    } else {
+        let mut session = Session::open(wiring::SERVICE).map_err(|_| "no session")?;
+        let file = session.create(ROOT, 0, "callbench", kind::FILE, 0, false).map_err(|_| "no file")?;
+        let data = vec![7u8; 64 * 1024];
+        if variant >= 4 {
+            session.write(file, 0, 0, &data, variant == 5).map_err(|_| "no write")?;
+        }
+        let mut buffer = vec![0u8; PAGE];
+        for _ in 0..CB_CALLS + 4 {
+            let start = clock();
+            if variant == 3 {
+                session.info().map_err(|_| "INFO failed")?;
+            } else {
+                session.read(file, 0, 0, &mut buffer).map_err(|_| "READ failed")?;
+            }
+            note(clock() - start);
+        }
+    }
+    println!("callbench: {name}: {} calls, {} ns each on average, the slowest {worst} ns", CB_CALLS + 4, total / (CB_CALLS as u64 + 4));
+    Ok(())
+}
 
 // ---- the cost of a fault against READ (docs/plan-mapped-files-1.md, step 0) ----
 //

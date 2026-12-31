@@ -15314,11 +15314,11 @@ def check(text, cores, arm=False, machine=None, window=None):
             "filetest: 8 sessions open, and one more was refused",
             "filetest: done",
             "[kernel] filetest exited",
-            "mapbench: done",
+            "callbench: done",
             "[kernel] files destroyed with its budget",
             "root: the file service ran its test and went with its budget",
         ]
-    if "mapbench: WRONG" in text:
+    if "callbench: WRONG" in text or "mapbench: WRONG" in text:
         problems.append("the mapping bench reported an error")
     if "filetest: WRONG" in text or "files: WRONG" in text:
         problems.append("the file service or its test reported an error")

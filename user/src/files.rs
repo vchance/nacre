@@ -82,6 +82,10 @@ pub mod wiring {
     /// Times faults answered by a pager in this program against `READ`, on a
     /// file of 1 MiB (`docs/plan-mapped-files-1.md`, step 0). Measures only.
     pub const ROLE_MAPBENCH: usize = 14;
+    /// Times single calls: an echo thread of the program, or the file service
+    /// with a trivial request or a small read. The variant is the argument
+    /// above bit 16 (`CALL_VARIANTS` names them). Measures only.
+    pub const ROLE_CALLBENCH: usize = 15;
     /// In that program: a grant without a cap.
     pub const OTHER: u64 = 2;
     /// Its cap.

@@ -1790,33 +1790,36 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         delete(slot).map_err(|_| "could not delete")?;
     }
 
-    // The cost of a fault answered by a pager in a program, against `READ`
-    // (`docs/plan-mapped-files-1.md`, step 0). It only measures: what goes wrong
-    // is said and the boot goes on.
-    {
-        let mut region = None;
-        let started = start_kept_then(boot, "mapbench", "files", wiring::ROLE_MAPBENCH as u64, &client[..1], PAGES, &mut |child| {
-            region = Some(user::pager::create(child, wiring::BENCH_AT.in_child(user::spawn::child_base(), 256 * 4096), 256,
-                abi::access::READ_ONLY, FILES_PATIENCE).and_then(|region| {
-                domain_give(child, region, wiring::REGION, user::rights::PAGE, 0)?;
-                Ok(region)
-            }));
-        });
-        match started {
+    // What one call costs on this machine, by kind, with the root task spinning
+    // on the child's state (as the waits above do) and waiting on a
+    // notification (`docs/plan-mapped-files-1.md`, step 0). Only measures: what
+    // goes wrong is said and the boot goes on. The mapping bench (role
+    // `ROLE_MAPBENCH`) is not run in this build: its figures are in the plan.
+    for (variant, sleeping) in [(0u64, false), (1, false), (2, false), (3, false), (4, false), (5, false), (0, true), (1, true), (3, true), (5, true)] {
+        let argument = wiring::ROLE_CALLBENCH as u64 | variant << 16;
+        println!("callbench: root is {}", if sleeping { "waiting on a notification" } else { "spinning" });
+        match start_kept(boot, "callbench", "files", argument, &client[..1], PAGES) {
             Ok((bench, bench_budget)) => {
                 let give_up = clock() + FILES_PATIENCE;
-                while domain_info(bench).map_or(false, |info| info.state != abi::domain::state::ENDED) && clock() < give_up {}
-                if let Some(Ok(region)) = region {
-                    let _ = delete(region);
+                if sleeping {
+                    if let Ok(done) = create_notification(BUDGET) {
+                        if user::domain_notify(bench, done, 1).is_ok() {
+                            let _ = wait_until(done, 0, give_up);
+                        }
+                        let _ = delete(done);
+                    }
+                } else {
+                    while domain_info(bench).map_or(false, |info| info.state != abi::domain::state::ENDED) && clock() < give_up {}
                 }
                 let _ = destroy(bench_budget);
                 for slot in [bench, bench_budget] {
                     let _ = delete(slot);
                 }
             }
-            Err(error) => println!("mapbench: WRONG, did not start: {error}"),
+            Err(error) => println!("callbench: WRONG, did not start: {error}"),
         }
     }
+    println!("callbench: done");
 
     // The first program whose grant has a cap (`docs/design-storage-fairness.md`),
     // with a number of its own, beside a grant without.

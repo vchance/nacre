@@ -32,11 +32,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler
-      - name: x86
-        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-4 || true
+      - name: x86, one core
+        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-1 || true
+      - name: Arm, one core
+        if: ${{ !cancelled() }}
+        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =arm-virt-1 || true
       - name: The figures
         if: ${{ !cancelled() }}
-        run: grep -H "mapbench:" target/matrix/*.log || true
+        run: grep -aH "callbench\|mapbench:" target/matrix/*.log | cut -c1-260 || true
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -71,7 +74,7 @@ jobs:
         run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-1-kvm || true
       - name: The figures
         if: ${{ !cancelled() }}
-        run: grep -H "mapbench:" target/matrix/*.log || true
+        run: grep -aH "callbench\|mapbench:" target/matrix/*.log | cut -c1-260 || true
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
