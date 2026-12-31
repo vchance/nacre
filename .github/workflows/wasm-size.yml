@@ -18,7 +18,7 @@ jobs:
           out="$RUNNER_TEMP/w1"
           ls -l "$out"
           echo "runner alone: $(( $(stat -c%s "$out/w2") - $(stat -c%s "$out/cli.cwasm") )) bytes (w2 minus its component)"
-          nm -S -C --size-sort "$out/w2" | tail -n 60 | awk '{print strtonum("0x"$2), $4, $5, $6, $7}' | sort -rn | head -40
+          nm -S -C --size-sort "$out/w2" | tail -n 40 | tac | cut -c1-200
           nm -S -C "$out/w2" | python3 -c '
           import sys, re, collections
           by = collections.Counter()
