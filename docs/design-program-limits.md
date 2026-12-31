@@ -66,12 +66,12 @@ for 64 threads: the hole. Pages and slots are not proportional. C is rejected.
 get a share by a rule from its pages. That cannot be right for a 512-page `run` program (1 domain, 4
 threads, no DMA) and for `usbroot` (6,144 pages, 5 domains, perhaps 15 threads) at once; pages are not slots
 (C above). A rule by depth (the boot budget's children unlimited, deeper ones 1/4/0) fails the trusted depth-2
-drivers (`xhci` needs a DMA space), and the restart reserve then rests on the shell's own limit of 2 programs.
+drivers (`xhci` needs a DMA space).
 
 **The smallest change: one new call, `call::LIMITS` (69), additive.**
 
 ```
-LIMITS(budget, set, domains, threads, dma) -> [domains_left, domains_total, threads_left, threads_total, dma_left, dma_total]
+LIMITS(budget, set, domains, threads, dma) -> [left, total]   (each a word of three counts, a byte each)
 ```
 - `set = 0` reads; needs `SPEND`. `set = 1` sets the totals of a budget split from the caller's: needs
   `DESTROY`, the right the splitter alone has. The difference moves between the budget and its parent in one
@@ -104,25 +104,25 @@ and threads are charged to the budget it runs on, so a supervisor's budget cover
 |---|---|---|---|---|
 | root, own use | 1 | 3 | 0 | boot domain and thread, a supervisor thread or two |
 | console | 1 | 3 | 0 | |
-| shell (itself + 2 programs) | 3 | 12 | 0 | itself 4; `run` programs 4 each; the shell's limit is 2 programs |
-| block (disk driver) | 1 | 2 | 1 | |
-| files | 1 | 5 | 0 | |
-| netroot (itself, driver, net) | 3 | 8 | 1 | |
-| usbroot (itself, xhci, usbkbd, usbdisk, usbread) | 5 | 16 | 1 | |
-| **sum given** | **15** | **49** | **3** | |
-| **root's reserve** | **1** | **15** | **5** | restarts that overlap, one more program, `run` raised |
+| shell, with USB (itself, 2 programs, the TLS helper) | 4 | 16 | 0 | itself 4; `run` programs 4 each (the limit is 2) |
+| shell, without USB (itself, 8 programs) | 9 | 35 | 0 | the 8 programs the shell always allowed |
+| block (disk driver) | 1 | 3 | 1 | |
+| files | 1 | 4 | 0 | measured peak 1 |
+| netroot (itself, driver, net) | 3 | 10 | 1 | measured peak 1 each |
+| usbroot (itself, xhci, usbkbd, usbdisk, usbread) | 5 | 20 | 1 | |
+| **sum given** | **16** | **59 / 58** | **3** | with USB / without (no `usbroot`: 16 / 62 domains, threads) |
+| **root's reserve** | **0** | **4** | **1** | one restart of `files` or a disk driver; none for domains (the old budget goes first) |
 | a `run` program, default | 1 | 4 | 0 | `Lua`, `check`, most things |
 
-**They add up** because shares are cut from the parent: the sum cannot exceed the table; root checks it at boot.
+**They add up** because shares are cut from the parent; `root.rs` also checks the sums when it is built (both shells).
 
 **Every driver can restart while a hostile program holds all it may.** The hostile program is inside the
-shell's budget. It can hold 1 domain, 4 threads, 0 DMA, twice: 2 of the shell's 3 domains and 8 of its 12
+shell's budget. It can hold 1 domain, 4 threads, 0 DMA, twice with USB: 2 of the shell's 4 domains and 8 of its 16
 threads. It cannot reach `usbroot`'s, `netroot`'s or the reserve: those are other parents' counts. A restart
 destroys the old budget (its counts go back to its supervisor) and splits a new one, so it needs only what it
 gave back. **Checked in the code:** `supervise_storage` (`reap_driver`, `reap_files_instance`), `netsup`
 (`reap_net`, `reap_vnet`) and `usbsupervise` (`reap`) all end and `destroy` the old budget first. Block and
 `files` restart from root's own pool, the network from `netroot`'s, xhci and the stick from `usbroot`'s.
-
 **Honest programs that hit it.**
 - *Lua, a check:* one domain, one thread. No limit seen.
 - *A pipeline of three:* needs 3 domains; the shell has 3 with itself. The **domain table** wall, as today (L5, L6).
@@ -139,10 +139,11 @@ gave back. **Checked in the code:** `supervise_storage` (`reap_driver`, `reap_fi
   first, and the budget goes when `left == total`. Counts follow the same order; the new assertion says a
   destroyed budget has all its counts. A slot is back when the thread or domain *ended*, not when its
   object is freed, so a stale thread capability costs nothing.
-- **Cores.** Thread, domain and DMA creation and ends hold the world lock exclusively; `SPLIT`, `CREATE` and
-  `LIMITS` hold it shared. A count changes only under the budget's lock, as `left` does. `take` refuses a
+- **Cores.** Thread, domain and DMA creation and ends hold the world lock exclusively; `SPLIT` and `CREATE` hold it shared, `LIMITS`
+  exclusive (`set_slots` takes no budget lock). A count changes only under the budget's lock, as `left` does. `take` refuses a
   `dying` budget under that lock, so a charge cannot slip past `DESTROY`. Two cores splitting the last count
-  from one parent: one wins (a loom model, section 6).
+  from one parent: one wins (a loom model, section 6). Root gives out at most 59 of the 64 threads; threads no budget pays
+  for (a domain's helper that frees it, a thread that let its budget go) share the rest.
 - **A budget split again and again.** Each split cuts from its own parent, so `left + children's total` is
   the same at every level: a chain of 16 cannot hold more than the first had. Tested (nested).
 - **A thread outlives its owner.** A thread made in domain E with A's budget is paid by A. If A's program ends
@@ -180,7 +181,6 @@ share. This is the test `design-posix.md` 9 says is missing. (2) the same on `ar
 | 3 | In `report`: peak use a budget; read the real thread counts at boot. Then root's numbers, `usbroot` and others, the boot assertion | about 60 user | medium: a number too small stops a driver | the table in section 4, measured, not estimated |
 | 4 | Flip the default to 1/4/0; the shell's message when a `run` is refused (it says which limit); `run --threads` optional | about 40 user | low | what honest programs see |
 | 5 | The two boots, printing each budget's counts | test config | low | the hostile program and the restart |
-
 
 ## 8. Is it worth it, or should L4 start now?
 

@@ -60,7 +60,8 @@ program gets its own limits"; "build the limits into 6.0"):
   255, or a nonzero word past the fifth. `SPLIT` is unchanged.
 - A domain, thread or DMA space is charged to the budget that pays for it and
   given back when it ends. Past the budget's share the call answers `NO_MEMORY`,
-  the status a full table gave.
+  the status a full table of domains or threads gave (`DMA_CREATE` past its share
+  answers `NO_MEMORY` too, where a full table of DMA spaces answers `FULL`).
 - **A change of behaviour:** in a kernel with the shell (`full` and the like),
   a budget that is split off has, until `LIMITS` sets it, 1 domain, 4 threads and
   no DMA space, taken from its parent's (less if the parent has less). A program

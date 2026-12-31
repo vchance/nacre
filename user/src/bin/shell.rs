@@ -1047,7 +1047,7 @@ impl Jobs {
             folders,
         };
         self.take_on(&start).map_err(|error| match error {
-            RunError::NoRoom => Refusal::Said("no room to start it: there is not enough memory (--mem comes out of the shell's 16 MiB), or the shell has used its share of domains and threads (it may run two programs, of one domain and four threads each)"),
+            RunError::NoRoom => Refusal::Said("no room to start it: there is not enough memory (--mem comes out of the shell's 16 MiB), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)"),
             other => run_said(other),
         })
     }

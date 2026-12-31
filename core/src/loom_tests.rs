@@ -5076,3 +5076,52 @@ fn loom_a_split_of_a_budget_racing_its_destroy_loses_no_count() {
         assert_eq!(slots_left(&s, budget), before, "every count is back, once");
     });
 }
+
+/// `LIMITS` sets a budget's share on one core while another core splits it or
+/// destroys it: the set is made, or finds the budget gone, and either way every
+/// count is back in the budget the share was cut from, once.
+fn limits_against(destroy: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        s.set_default_share(Some(crate::object::slots::pack(2, 3, 0)));
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let before = slots_left(&s, budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || {
+                if destroy {
+                    syscall(&s, t, 1, call::DESTROY, args([sub, 0, 0, 0]))
+                } else {
+                    syscall(&s, t, 1, call::SPLIT, args([sub, 10, 0, 0]))
+                }
+            })
+        };
+        let set = syscall(&s, m, 0, call::LIMITS, [sub, 1, 1, 2, 0, 0, 0, 0]);
+        assert!(
+            matches!(set, Done::Ran([status::OK | status::GONE | status::NO_CAPABILITY | status::NO_MEMORY, ..])),
+            "{set:?}"
+        );
+        other.join().unwrap();
+        if !destroy {
+            let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+            assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        free_endings(&s, 0);
+        s.check_waits();
+        assert_eq!(slots_left(&s, budget), before, "every count is back, once");
+    });
+}
+
+#[test]
+fn loom_a_limits_set_racing_a_split_of_the_budget() {
+    limits_against(false);
+}
+
+#[test]
+fn loom_a_limits_set_racing_the_destroy_of_the_budget() {
+    limits_against(true);
+}

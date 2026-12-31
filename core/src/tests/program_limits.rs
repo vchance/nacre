@@ -78,11 +78,14 @@ fn a_thread_made_and_never_started_costs_a_slot_and_gives_it_back_when_the_domai
 }
 
 #[test]
-fn a_split_budget_has_a_copy_of_its_parents_counts_and_takes_none() {
+fn a_split_budget_has_a_copy_of_its_parents_total_and_takes_none() {
     let (mut rig, p, budget) = world();
+    // The parent has used some: the copy is of its total, not of what is left.
+    rig.spawn(&[], budget);
     let before = counts(&rig, budget);
+    assert_ne!(before.0, before.1);
     let (_, sub) = split(&mut rig, p);
-    assert_eq!(counts(&rig, sub), (before.0, before.0));
+    assert_eq!(counts(&rig, sub), (before.1, before.1));
     assert_eq!(counts(&rig, budget), before);
 }
 
@@ -258,4 +261,19 @@ fn limits_refuses_what_is_not_a_call_of_its_form_and_a_budget_without_a_share() 
     let (slot, _) = split(&mut rig, p);
     assert_eq!(limits_call(&mut rig, p, slot, 1, [1, 1, 0]), failed(status::NOT_PERMITTED));
     rig.check();
+}
+
+#[test]
+fn limits_set_on_a_budget_that_is_being_destroyed_is_gone() {
+    let (mut rig, p, budget) = world();
+    rig.scheduler.global().objects.set_default_share(Some(slots::pack(1, 3, 0)));
+    let (slot, sub) = split(&mut rig, p);
+    let before = counts(&rig, budget);
+    // As a `DESTROY` in its steps leaves it.
+    let Some(crate::object::Object::Budget { dying, .. }) = rig.scheduler.global().objects.get(sub) else {
+        panic!("a budget")
+    };
+    dying.store(true, core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(limits_call(&mut rig, p, slot, 1, [1, 2, 0]), failed(status::GONE));
+    assert_eq!(counts(&rig, budget).0, before.0);
 }

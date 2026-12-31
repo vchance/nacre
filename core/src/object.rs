@@ -194,6 +194,11 @@ pub mod slots {
         crate::scheduler::MAX_THREADS as u32,
         crate::dma::SPACES as u32,
     );
+    #[cfg(not(any(loom, miri)))]
+    const _: () = assert!(
+        crate::scheduler::MAX_DOMAINS as u64 == abi::limits::DOMAINS
+            && crate::scheduler::MAX_THREADS as u64 == abi::limits::THREADS
+    );
     const _: () = assert!(
         crate::scheduler::MAX_DOMAINS <= MOST as usize
             && crate::scheduler::MAX_THREADS <= MOST as usize
@@ -1413,7 +1418,9 @@ impl<A: Arch> Objects<A> {
         // Its counts: a copy of the parent's, or a share cut from them.
         let share = self.default_share.load(Relaxed);
         let (cut, slots) = if share == NOT_CUT {
-            (0, account.slots_left & slots::MASK)
+            // Of the parent's total, not what it has left now: a kernel that copies
+            // limits no program more than the tables do.
+            (0, account.slots_total & slots::MASK)
         } else {
             let cut = slots::least(share, account.slots_left);
             (slots::CUT, cut)
