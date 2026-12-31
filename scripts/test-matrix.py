@@ -562,10 +562,17 @@ FIRMWARE = (
 )
 
 
+# True when the run only prints names (`--list`, `--needs-c`, `--needs-wasm`): nothing is started, so no firmware is looked for, and
+# which machines are chosen does not depend on it (a machine's command line only holds its path).
+LISTING = False
+
+
 def firmware():
     """The UEFI firmware for x86 machines, read-only. NACRE_X86_FIRMWARE names
     it; else QEMU_SHARE/edk2-x86_64-code.fd; else Homebrew's QEMU; else the
     usual Linux paths."""
+    if LISTING:
+        return "firmware-is-not-looked-for-when-only-listing"
     named = os.environ.get("NACRE_X86_FIRMWARE")
     if named:
         return named
@@ -16225,6 +16232,7 @@ def main():
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
     args.list = args.list or args.needs_c or args.needs_wasm
+    sys.modules[__name__].LISTING = args.list
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
