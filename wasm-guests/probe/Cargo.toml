@@ -1,0 +1,13 @@
+[package]
+name = "w1-guest-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0"
+# The WASI 0.3 interfaces, as Rust (clocks and random are the ones used here).
+wasip3 = "0"

@@ -7,7 +7,7 @@
 # Wasmtime 48 is the long-term-support line (security fixes to 2028; docs/design-wasi.md section 3).
 [workspace]
 resolver = "3"
-members = ["engine"]
+members = ["engine", "runner"]
 
 [workspace.package]
 edition = "2024"
@@ -17,6 +17,10 @@ publish = false
 [workspace.dependencies]
 # What W0 measured (docs/wasi-w0-results.md): no `std`, no virtual memory, no signals; Pulley.
 wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "component-model", "component-model-async", "pulley", "anyhow"] }
+
+# Our own crates of this workspace and of the repository (`scripts/third-party.py` lists the repository's: WASM_OWN_CRATES).
+nacre-wasm-engine = { path = "engine" }
+nacre-rt = { path = "../rt" }
 
 # The repository's release profile (programs are built with it).
 [profile.release]
