@@ -108,6 +108,21 @@ pub fn serial_break(bytes: &[u8]) {
     bytes.iter().for_each(|&byte| serial::put_raw(byte));
 }
 
+/// A piece of what waits for the screen (`screen::draw_piece`).
+pub fn draw_screen(next: &mut u64, now: u64) -> u64 {
+    screen::draw_piece(next, now)
+}
+
+/// The screen's bytes are queued, or drawn at once (`screen::defer`).
+pub fn defer_screen(on: bool) {
+    screen::defer(on);
+}
+
+/// The pieces of the screen drawn, and the longest in nanoseconds.
+pub fn screen_pieces() -> (u64, u64) {
+    screen::pieces()
+}
+
 /// Before a line of the kernel's or a program's under its name: the screen's
 /// row is ended if something is on it, whatever the serial line was told.
 pub fn screen_break() {

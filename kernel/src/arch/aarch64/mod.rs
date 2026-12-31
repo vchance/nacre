@@ -82,6 +82,17 @@ pub fn serial_break(bytes: &[u8]) {
 /// There is no screen of its own.
 pub fn screen_break() {}
 
+/// Nothing waits for one.
+pub fn draw_screen(_next: &mut u64, _now: u64) -> u64 {
+    u64::MAX
+}
+
+pub fn defer_screen(_on: bool) {}
+
+pub fn screen_pieces() -> (u64, u64) {
+    (0, 0)
+}
+
 /// The physical address of `address`, which is in the kernel's image.
 #[cfg(feature = "shell")]
 pub fn kernel_physical(address: usize) -> usize {

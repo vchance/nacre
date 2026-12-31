@@ -282,6 +282,8 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         switched_from: None,
         since: None,
         budget: NEVER,
+        draw_next: 0,
+        draw_due: NEVER,
     };
     loop {
         // After a direct switch nothing else is looked at: the next thread
@@ -304,6 +306,11 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         // go: here nothing is held, and whatever this core logged since it
         // was last here comes before it runs a program or sleeps.
         scheduler.console_signal();
+        // A piece of what waits for the screen: here nothing is held, and
+        // interrupts were taken since the last one.
+        if cpu.switched_from.is_none() {
+            cpu.draw_due = arch::draw_screen(&mut cpu.draw_next, arch::now_ns());
+        }
         if cpu.current.is_none() {
             cpu.current = take(scheduler, core);
         }
@@ -351,6 +358,10 @@ struct Cpu {
     /// When the budget or the period of the thread this core holds ends, as
     /// of its last charge (`Scheduler::charge`); `NEVER` without a budget.
     budget: u64,
+    /// When this core may draw its next piece of the screen.
+    draw_next: u64,
+    /// The latest it looks again, `NEVER` if nothing waits to be drawn.
+    draw_due: u64,
 }
 
 /// A thread's event, handled: who it was and what the scheduler answered.
@@ -446,9 +457,9 @@ impl Cpu {
             // thread set aside whose next period begins.
             self.slice_end = None;
             let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core)];
-            match due.into_iter().flatten().min() {
-                Some(due) => arch::arm_timer(due),
-                None => arch::disarm_timer(),
+            match due.into_iter().flatten().fold(self.draw_due, u64::min) {
+                NEVER => arch::disarm_timer(),
+                due => arch::arm_timer(due),
             }
             self.armed = None;
             let from = arch::now_ns();
@@ -559,7 +570,7 @@ impl Cpu {
             NEVER
         };
         let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core)];
-        let target = due.into_iter().flatten().fold(slice.min(self.budget), u64::min);
+        let target = due.into_iter().flatten().fold(slice.min(self.budget).min(self.draw_due), u64::min);
         if self.armed != Some(target) {
             if target == NEVER {
                 arch::disarm_timer();

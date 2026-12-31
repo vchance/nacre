@@ -324,10 +324,16 @@ pub fn kmain() -> ! {
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();
     start_root(&SCHEDULER);
+    arch::defer_screen(true);
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
+    }
+    arch::defer_screen(false);
+    let (pieces, longest) = arch::screen_pieces();
+    if pieces != 0 {
+        let _ = writeln!(arch::Console, "screen: {pieces} pieces drawn, the longest {} us", longest / 1000);
     }
     // Saves the report and shows it, and restarts when asked to.
     #[cfg(all(feature = "bench", target_arch = "x86_64"))]

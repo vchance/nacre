@@ -14,9 +14,22 @@
 //! everything that draws, so that it is on the screen whatever comes next. The
 //! strip is drawn once for all of a message, at its end (`flush`); a crash
 //! draws every kept line again.
+//!
+//! **Drawing later.** Once the cores run programs (`defer`), `feed` only puts
+//! the byte in `QUEUE`; it is drawn a piece at a time (`draw_piece`) by a core
+//! that holds no lock, at the top of its loop, so that no core waits for a lock
+//! while another draws. One core draws at a time (`DRAWING`), so the screen has
+//! the lines in the order they were put in. A core whose queue is not empty
+//! sets its timer to come back, so the last byte is drawn though nothing else
+//! enters the kernel.
+//!
+//! **Lock order.** `DRAWING` is a leaf: whoever holds it takes no other lock,
+//! so it may be taken while holding any (a full queue under the console's lock,
+//! `hand_over` under what gives the screen away) with no circle. It is held for
+//! one piece, or for `hand_over`'s pass over the queue, which draws nothing.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 
 use font::text::{Strip, cells as draw_cells, framebuffer_bytes, overlaps};
 
@@ -49,6 +62,23 @@ static LINES: Strip<STRIP_ROWS, COLUMNS> = Strip::new();
 /// Pictures of the strip drawn, and the longest, in cycles.
 static PICTURES: AtomicU64 = AtomicU64::new(0);
 static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes not yet drawn, each with `FULL` set; a slot without it is not written.
+const QUEUED: usize = 16 * 1024;
+const FULL: u16 = 0x8000;
+/// In the queue: the row is ended if something is on it.
+const END_ROW: u16 = 0x100;
+static QUEUE: [AtomicU16; QUEUED] = [const { AtomicU16::new(0) }; QUEUED];
+/// Bytes taken out of the queue, and bytes given a slot in it.
+static HEAD: AtomicUsize = AtomicUsize::new(0);
+static TAIL: AtomicUsize = AtomicUsize::new(0);
+static DRAWING: AtomicBool = AtomicBool::new(false);
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+/// How long one piece draws before it stops, and how long until the next.
+const PIECE_NS: u64 = 1_000_000;
+const GAP_NS: u64 = 1_000_000;
+static PIECES: AtomicU64 = AtomicU64::new(0);
+static LONGEST_PIECE: AtomicU64 = AtomicU64::new(0);
 
 /// # Safety
 /// `base` must be a mapped framebuffer of `height` lines of `stride` 32-bit
@@ -210,6 +240,11 @@ fn draw(x: usize, y: usize, text: &[u8]) {
 }
 
 pub fn clear() {
+    if DEFERRED.load(Relaxed) {
+        lock();
+        while take_one() {}
+        unlock();
+    }
     fill(0, 0, usize::MAX, usize::MAX, background());
     LINES.blank();
     COLUMN.store(0, Relaxed);
@@ -229,20 +264,35 @@ fn draw_kept(top: usize) {
 /// A program has been given the console's part of the screen: from now the
 /// kernel draws only in its strip, which starts with the last lines written.
 pub fn hand_over() {
-    if BASE.load(Relaxed).is_null() || CONFINED.swap(true, Relaxed) {
+    if BASE.load(Relaxed).is_null() {
         return;
     }
+    // The queue is emptied first, and nothing of it is drawn: what is put in
+    // the kept lines is drawn in the strip below, and no byte written before
+    // lands on the program's part of the screen afterwards.
+    lock();
+    if CONFINED.swap(true, Relaxed) {
+        unlock();
+        return;
+    }
+    while take_one() {}
     fill(0, strip_top(), usize::MAX, usize::MAX, 0);
     let rule = layout().pixel(font::DARK_GREY);
     fill(0, strip_top() + 1, usize::MAX, 1, rule);
     draw_kept(strip_top() + RULE);
     fence();
+    unlock();
 }
 
 /// For a crash: the whole screen is the kernel's again, and white on red. It
 /// starts over at the top with the last lines written, so that what the kernel
 /// says now is in one piece below them; the serial port has the rest.
 pub fn take_back() {
+    // From now every byte is drawn at once. What waits goes to the kept lines,
+    // which are drawn below, waiting for no lock: who held it is stopped.
+    DEFERRED.store(false, SeqCst);
+    CONFINED.store(true, Relaxed);
+    while take_one() {}
     CRASHED.store(true, Relaxed);
     CONFINED.store(false, Relaxed);
     let partial = COLUMN.load(Relaxed) != 0;
@@ -279,6 +329,12 @@ fn new_line() {
 /// The end of a message: draws what of the strip it changed, and sees that all
 /// that was drawn gets to the screen.
 pub fn flush() {
+    if !DEFERRED.load(Relaxed) {
+        flush_now();
+    }
+}
+
+fn flush_now() {
     if BASE.load(Relaxed).is_null() {
         return;
     }
@@ -358,17 +414,129 @@ pub fn put(byte: u8) {
 
 /// Ends the row if something is on it; an empty row is left as it is.
 pub fn end_row() {
-    if COLUMN.load(Relaxed) != 0 {
+    if DEFERRED.load(Relaxed) {
+        push(END_ROW);
+    } else if COLUMN.load(Relaxed) != 0 {
         feed(b'\n');
         flush();
     }
 }
+
 
 /// One byte of a message: what is in the strip is drawn by `flush`.
 pub fn feed(byte: u8) {
     if BASE.load(Relaxed).is_null() {
         return;
     }
+    if DEFERRED.load(Relaxed) {
+        push(u16::from(byte));
+    } else {
+        put_now(byte);
+    }
+}
+
+/// From now bytes are queued, or, with `false`, drawn at once again, what
+/// waits first. For when the cores start to run programs, and when they have
+/// all stopped.
+pub fn defer(on: bool) {
+    if on {
+        DEFERRED.store(true, SeqCst);
+        return;
+    }
+    DEFERRED.store(false, SeqCst);
+    lock();
+    while take_one() {}
+    flush_now();
+    unlock();
+}
+
+fn lock() {
+    while DRAWING.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock() {
+    DRAWING.store(false, Release);
+}
+
+fn push(value: u16) {
+    loop {
+        let tail = TAIL.load(SeqCst);
+        if tail.wrapping_sub(HEAD.load(SeqCst)) >= QUEUED {
+            // Full: the writer draws, as it did before there was a queue.
+            lock();
+            take_one();
+            flush_now();
+            unlock();
+            continue;
+        }
+        if TAIL.compare_exchange(tail, tail.wrapping_add(1), SeqCst, SeqCst).is_ok() {
+            QUEUE[tail % QUEUED].store(value | FULL, Release);
+            return;
+        }
+    }
+}
+
+/// Takes the oldest byte out of the queue and does what it says; false if none
+/// is there. The caller holds `DRAWING`, or the machine has crashed.
+fn take_one() -> bool {
+    let head = HEAD.load(SeqCst);
+    let value = QUEUE[head % QUEUED].swap(0, Acquire);
+    if value == 0 {
+        return false;
+    }
+    match value & !FULL {
+        END_ROW if COLUMN.load(Relaxed) != 0 => new_line(),
+        END_ROW => {}
+        byte => put_now(byte as u8),
+    }
+    HEAD.store(head.wrapping_add(1), SeqCst);
+    true
+}
+
+fn waiting() -> bool {
+    HEAD.load(SeqCst) != TAIL.load(SeqCst)
+}
+
+/// Draws a piece of what waits, if it is time and no other core is drawing.
+/// `next` is the caller's: when to draw again, zero for at once. Answers what
+/// the caller's timer must be set for at the latest, `u64::MAX` if nothing
+/// waits. The caller holds no lock.
+pub fn draw_piece(next: &mut u64, now: u64) -> u64 {
+    if !waiting() {
+        *next = 0;
+        return u64::MAX;
+    }
+    if now < *next {
+        return *next;
+    }
+    let mut after = now;
+    if DRAWING.compare_exchange(false, true, Acquire, Relaxed).is_ok() {
+        let from = timestamp();
+        let spent = |from| super::timer::ns_of_cycles(timestamp() - from);
+        while take_one() && spent(from) < PIECE_NS {}
+        flush_now();
+        unlock();
+        let took = spent(from);
+        after = now + took;
+        PIECES.fetch_add(1, Relaxed);
+        LONGEST_PIECE.fetch_max(took, Relaxed);
+    }
+    if !waiting() {
+        *next = 0;
+        return u64::MAX;
+    }
+    *next = after + GAP_NS;
+    *next
+}
+
+/// The pieces drawn, and the longest in nanoseconds.
+pub fn pieces() -> (u64, u64) {
+    (PIECES.load(Relaxed), LONGEST_PIECE.load(Relaxed))
+}
+
+fn put_now(byte: u8) {
     match byte {
         b'\n' => return new_line(),
         b'\r' => return COLUMN.store(0, Relaxed),
