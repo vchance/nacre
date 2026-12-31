@@ -259,6 +259,10 @@ jobs:
         run: |
           cargo-deny --manifest-path tls/Cargo.toml check advisories
           cargo-deny --manifest-path wasm/Cargo.toml check advisories
+      # docs/third-party.md, "std's own crates": builds `hello` with the pinned release and its library, and holds each
+      # crate it took from crates.io to the archive there.
+      - name: The outside crates of std's build
+        run: python3 scripts/rust-std.py verify
       - name: The roots were looked at in the last 90 days
         run: |
           version=$(sed -n 's/^version=//p' third_party/ROOTS_DATE)

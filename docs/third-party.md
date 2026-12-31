@@ -249,6 +249,27 @@ checks above instead, and is not counted in ours.
 - `scripts/check-addresses.py` reads `user/src` only.
 - `.gitattributes` is untouched; the files are stored exactly as the archive has them.
 
+## `std`'s own crates
+
+A program built with Rust's `std` for Nacre (`docs/plan-rust-std.md`, `rust-std/`) has outside code that is **not in the
+tree**: the library itself, from the `rust-src` component of one stable release, and the crates cargo takes from crates.io to
+build it. Nothing of either is stored here; a program that has them is built by a test, and is in no kernel image and on no
+stick.
+
+- **The compiler and the library.** `rust-std/rust-toolchain.toml` names the release exactly. `rust-std/library.sha256` is one
+  digest over every file of its `rust-src` library (`scripts/rust-std.py digest`); the script refuses to build from any other.
+  The edits to it are in the script, each found exactly once or nothing is built. To raise the release: change the pin, read the
+  changes to the places edited, write the new digest.
+- **The crates.** `rust-std/crates.txt` lists what is compiled from crates.io, by name, version and licence: `cfg-if`,
+  `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and SHA-256 are in the
+  library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. The script refuses a build with another
+  crate, version or licence text in its `Cargo.toml`. `compiler_builtins`, `std_detect` and the rest of the library are part of
+  `rust-src`, under the digest.
+- **Checked** once a day (`daily.yml`, job `third-party`, `scripts/rust-std.py verify`): each of those crates' archives is
+  downloaded from crates.io, its SHA-256 compared with the lock's, and every file of it compared with what was compiled.
+- **Not done:** no `cargo deny` advisory check of these five, and no `THIRD-PARTY-NOTICES` for a program built this way; one
+  that is shipped needs both.
+
 ## Wasmtime
 
 The `wasm/` workspace (`docs/design-wasm-programs.md`) is held as `tls/` is: its own lock file, every outside dependency pinned with
