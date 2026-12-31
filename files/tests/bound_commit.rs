@@ -115,7 +115,7 @@ fn main() {
         } else {
             assert_eq!(st, status::OK, "at {at}");
             at += BUFFER as u64;
-            if at % (4 << 20) == 0 {
+            if at % (4 << 20) == 0 || (at > 64 << 20 && at % (256 << 10) == 0) {
                 let fs = rig.service.fs().unwrap();
                 println!("at {} MiB: {} runs, held kept {}", at >> 20, fs.free_pieces(), fs.commits().unwrap().iter().any(|c| c.sequence == held));
                 said("thinning");
