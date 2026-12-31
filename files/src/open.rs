@@ -148,7 +148,7 @@ pub const GIVE_UP_RUNS: u64 = 32 << 10;
 /// grant stores another small chunk, and at which nobody does. The service
 /// holds them all in memory, about 8 bytes each, and was seen to open and work
 /// with more (`docs/filesystem-service.md`).
-pub const MOST_PIECES: [u64; 2] = [200_000, 250_000];
+pub const MOST_PIECES: [u64; 2] = [600000, 600000];
 
 /// How the service opens its pool: its node cache is bounded from the first
 /// node read, for the service has a bounded heap.
