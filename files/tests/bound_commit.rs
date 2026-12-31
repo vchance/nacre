@@ -87,7 +87,8 @@ fn main() {
     fs.set_time(Stamp { boot: [7; 16], monotonic: 1, wall: Some(MADE) });
     pieces(&mut fs, &[("ones", 12, ONES), ("twos", 13, TWOS)]);
     drop_all_but_head(&mut fs);
-    pieces(&mut fs, &[("held", 12, HELD)]);
+    // Every block of it is a run of its own, lying in the others' holes.
+    pieces(&mut fs, &[("held", 12, HELD / 2)]);
     drop_all_but_head(&mut fs);
     drop_all_but_head(&mut fs);
     let held = fs.head();
