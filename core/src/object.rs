@@ -155,6 +155,14 @@ use crate::sync::{Guard, SpinLock, rank};
 pub const PER_CHUNK: usize = if cfg!(loom) { 8 } else { 48 };
 const _: () = assert!(PER_CHUNK < 64, "`occupied` has a bit per place");
 
+/// Why `set_slots` refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitError {
+    Gone,
+    NotPermitted,
+    NoMemory,
+}
+
 /// The fixed tables of the scheduler that a budget counts what it takes of
 /// (`docs/design-program-limits.md`): a slot of one is not paid for in pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1432,6 +1440,50 @@ impl<A: Arch> Objects<A> {
                 Err(ChargeError::NoMemory)
             }
         }
+    }
+
+    /// `LIMITS` of a budget `child` with a share of its own: sets its totals to
+    /// `new` (words of counts), moving the difference between it and its
+    /// parent. With the world lock held exclusively: no charge or split changes
+    /// a count meanwhile, so no budget lock is taken (the rule that a budget's
+    /// lock is the only one held stays).
+    pub fn set_slots(&self, child: ObjectId, new: u32) -> Result<(), LimitError> {
+        if self.doomed(child) {
+            return Err(LimitError::Gone);
+        }
+        let Some(Object::Budget { parent: Some(parent), slots_left, slots_total, .. }) = self.get(child) else {
+            return Err(LimitError::NotPermitted);
+        };
+        let Some(Object::Budget { slots_left: parents, .. }) = self.get(*parent) else {
+            return Err(LimitError::NotPermitted);
+        };
+        let total = slots_total.load(Relaxed);
+        if total & slots::CUT == 0 {
+            return Err(LimitError::NotPermitted);
+        }
+        let (mut left, mut above) = (slots_left.load(Relaxed), parents.load(Relaxed));
+        for lane in 0..3 {
+            let shift = 8 * lane;
+            let (t, l, n, p) = (total >> shift & 0xff, left >> shift & 0xff, new >> shift & 0xff, above >> shift & 0xff);
+            let used = t - l;
+            if n < used {
+                return Err(LimitError::NoMemory);
+            }
+            let (l, p) = if n >= t {
+                if p < n - t {
+                    return Err(LimitError::NoMemory);
+                }
+                (l + (n - t), p - (n - t))
+            } else {
+                (l - (t - n), p + (t - n))
+            };
+            left = left & !(0xff << shift) | l << shift;
+            above = above & !(0xff << shift) | p << shift;
+        }
+        slots_left.store(left, Relaxed);
+        parents.store(above, Relaxed);
+        slots_total.store(new & slots::MASK | slots::CUT, Relaxed);
+        Ok(())
     }
 
     /// What a budget split from another gets of the fixed tables when nothing

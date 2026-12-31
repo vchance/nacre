@@ -125,6 +125,8 @@ pub fn bucket(number: u64) -> usize {
     match number {
         // `PRINT` has the bucket `WRITE`, retired, had: the first.
         abi::call::PRINT => 0,
+        // `LIMITS` is counted with `SPLIT`, the other call that moves a budget's shares.
+        abi::call::LIMITS => abi::call::SPLIT as usize,
         0..=DOMAIN_CEILING => number as usize,
         RECOVER => DOMAIN_CEILING as usize + 1,
         REGION_CREATE..=REGION_UNMAP => {
