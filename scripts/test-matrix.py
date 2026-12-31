@@ -4264,6 +4264,41 @@ def build_nvmesave():
 # measurement before them, which is what is saved (the kernel `rt-report`). A
 # release kernel, as the stick's is.
 RTREPORT_TARGET = os.path.join(ROOT, "target", "rtreport")
+
+# The kernel that embeds `msitest` alone (ABI 5.2, `MESSAGE` by MSI or MSI-X).
+MESSAGE_TARGET = os.path.join(ROOT, "target", "message")
+MESSAGE_STICK = os.path.join(OUT, "x86-message-stick.img")
+
+
+def build_message():
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", "message-test",
+                    "--target-dir", MESSAGE_TARGET], cwd=ROOT, check=True)
+    os.makedirs(OUT, exist_ok=True)
+    make_stick(os.path.join(MESSAGE_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))), MESSAGE_STICK)
+
+
+def message_machine():
+    """An Intel 82574 (`e1000e`: both MSI and MSI-X) behind a root port with
+    interrupt remapping. `msitest` takes one interrupt by the default `MESSAGE`
+    (MSI-X; the card says by bit 24 of its cause that it came that way) and one
+    by `MESSAGE` for MSI (no such bit)."""
+    machine = x86("x86-message-msi", 1, cpu="max", note="MESSAGE by MSI-X (the default) and by MSI, from a card that has both",
+                  devices=("intel-iommu,intremap=on", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off",
+                           f"e1000e,bus=rp,romfile=,mac={NET_MAC}"))
+    command = [MESSAGE_STICK if a == STICK else a.replace(STICK, MESSAGE_STICK) for a in machine["command"]]
+    return dict(machine, command=command, runner=run_message, variants=False, message_test=True)
+
+
+def run_message(machine, name, log, timeout):
+    text = boot_once(machine["command"], log, timeout)
+    problems = expect_lines(text, (
+        "msitest: msix (default): interrupt taken (cause 0x81",
+        "msitest: msi: interrupt taken (cause 0x80",
+        "msitest: both taken",
+        "root: msitest ended",
+    ))
+    return text, problems
+
 RTREPORT_KERNEL = os.path.join(RTREPORT_TARGET, "x86_64-unknown-uefi", "release", "kernel.efi")
 RTREPORT_LAST = r"^rtsave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
 # Drivers of drives, by what each says of its build: in no report kernel.
@@ -15354,7 +15389,7 @@ def main():
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
         lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
-                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
+                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
                   usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
                   usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False),
@@ -15472,7 +15507,7 @@ def main():
     usb = any(m.get("usbfat") for m in chosen)
     # The `log` lines and those that save a report build their own kernels, and
     # make their own sticks.
-    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave"))]
+    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave", "message_test"))]
     block_only = bool(others) and all(m.get("block") for m in others)
     net_only = bool(others) and all(m.get("net") for m in others)
     x86_only = all(m.get("block") or m.get("net") for m in others)
@@ -15503,6 +15538,8 @@ def main():
             build_nvmesave()
         if any(m.get("rtreport") for m in chosen):
             build_rtreport()
+        if any(m.get("message_test") for m in chosen):
+            build_message()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:

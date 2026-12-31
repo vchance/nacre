@@ -42,6 +42,8 @@ fn read(offset: usize) -> u32 {
 
 /// Arms `interrupt`, raises the link status cause, waits for the message.
 fn take(name: &str, interrupt: Result<u64, user::Error>, routed_by_ivar: bool) -> bool {
+    // The card says which kind carried it: with MSI-X routing it sets "other" (bit 24) beside the link
+    // cause; with MSI it does not. A wrong default kind would show here.
     let Ok(interrupt) = interrupt else {
         println!("msitest: {name}: MESSAGE refused");
         return false;
@@ -69,6 +71,11 @@ fn take(name: &str, interrupt: Result<u64, user::Error>, routed_by_ivar: bool) -
     let cause = read(ICR);
     write(IMC, u32::MAX);
     let _ = interrupt_ack(interrupt);
+    let kind_right = (cause & OTHER != 0) == routed_by_ivar;
+    if taken && !kind_right {
+        println!("msitest: {name}: taken, but by the wrong kind (cause {cause:#x})");
+        return false;
+    }
     if taken {
         println!("msitest: {name}: interrupt taken (cause {cause:#x})");
     } else {

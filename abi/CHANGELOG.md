@@ -21,6 +21,10 @@ sees no change.
   route its causes to MSI-X vectors only through registers a driver written
   for one MSI never sets.
 - `rt::message_msi`.
+- A raw caller that left something other than 0 in the third word (none in this
+  repository: only `rt` makes the call, and it passed 0) now gets `INVALID` or MSI.
+- A function has one message at a time; delete the first interrupt before asking again.
+  A `MESSAGE` whose destination slot is taken now fails before anything is programmed.
 
 ## 5.1 (2026-12-30): donation, step 6a
 

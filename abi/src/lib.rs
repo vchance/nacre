@@ -623,6 +623,9 @@ pub mod call {
     /// `how` (version 5.2) is `message::DEFAULT` (0: MSI-X if the function has
     /// it, else MSI) or `message::MSI` (1: MSI only; a function without it is
     /// `NOT_PERMITTED`, nothing programmed). Any other value is `INVALID`.
+    /// A function has one message at a time: delete the interrupt of the first
+    /// `MESSAGE` before asking again (dropping either turns off the function's
+    /// MSI and MSI-X both).
     /// The kernel writes one interrupt-table entry that accepts only that
     /// function's requester ID, and programs the function's MSI or MSI-X
     /// capability. `INTERRUPT_BIND` and `INTERRUPT_ACK` are the same as for

@@ -1086,7 +1086,9 @@ pub fn message(function: u64) -> Result<u64, Error> {
 }
 
 /// The same, as an MSI and nothing else (version 5.2): `NOT_PERMITTED` for a
-/// function that has no MSI capability, whatever else it has.
+/// function that has no MSI capability, whatever else it has. Delete the
+/// interrupt of an earlier `message` of the same function before asking: a
+/// function has one message at a time.
 pub fn message_msi(function: u64) -> Result<u64, Error> {
     slots::placed(|slot| syscall(call::MESSAGE, [function, slot, abi::message::MSI, 0]).map(drop))
 }
