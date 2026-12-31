@@ -40,7 +40,3 @@ harness = false
 [[test]]
 name = "given_up"
 harness = false
-
-[[test]]
-name = "bound_commit"
-harness = false
