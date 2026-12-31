@@ -295,7 +295,8 @@ fn the_items_taken_over_after_a_change_of_metadata_are_admitted() {
     let fill = with(&mut fs, Durability::Durable, |fs, txn| fs.create_file(txn, &root, "fill")).unwrap();
     let base = fs.into_device().into_image();
     // Fill levels at which the room not asked for was missing.
-    for level in [8, 11, 14] {
+    let levels: &[u64] = if common::short() { &[11] } else { &[8, 11, 14] };
+    for &level in levels {
         let mut fs = Fs::open(MemDevice::from_image(base.clone()), OpenOptions::default()).unwrap();
         let wanted = 790 + level * 20u64;
         let mut at = 0;

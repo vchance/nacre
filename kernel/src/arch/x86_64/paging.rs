@@ -41,7 +41,15 @@ pub fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
         Kind::Device => WRITABLE | NO_EXECUTE | WRITE_THROUGH | CACHE_DISABLE,
         Kind::DeviceReadOnly => NO_EXECUTE | WRITE_THROUGH | CACHE_DISABLE,
     };
-    address as u64 | PRESENT | form | permissions
+    let mut entry = address as u64 | PRESENT | form | permissions;
+    // The screen is write-combining (PAT entry 1, `set_pat`), not uncached:
+    // text that scrolls writes much of it. The same for every view, the
+    // kernel's and a program's: one memory, one type. Whole pages of the
+    // screen only (a block is given only for a region that is all screen).
+    if matches!(kind, Kind::Device | Kind::DeviceReadOnly) && is_screen(address) {
+        entry &= !CACHE_DISABLE;
+    }
+    entry
 }
 
 pub fn user_table_entry(address: usize) -> u64 {
@@ -49,17 +57,18 @@ pub fn user_table_entry(address: usize) -> u64 {
 }
 
 pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
-    let mut entry = leaf_entry(address, kind, false) | USER;
-    // The screen is mapped write-combining (PAT entry 1, `set_pat`), not
-    // uncached: a program that scrolls writes much of it.
-    if matches!(kind, Kind::Device | Kind::DeviceReadOnly) && is_screen(address) {
-        entry &= !CACHE_DISABLE;
-    }
-    entry
+    leaf_entry(address, kind, false) | USER
+}
+
+/// The whole pages of the screen: none that holds anything else.
+fn screen_pages() -> Option<(usize, usize)> {
+    let (start, size) = screen::extent()?;
+    let (from, to) = (start.next_multiple_of(PAGE), (start + size) / PAGE * PAGE);
+    (from < to).then_some((from, to))
 }
 
 fn is_screen(address: usize) -> bool {
-    screen::extent().is_some_and(|(start, size)| (start..start + size).contains(&address))
+    screen_pages().is_some_and(|(from, to)| (from..to).contains(&address))
 }
 
 /// The frame behind a page a program can read, if `entry` maps one.
@@ -414,6 +423,14 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
             count += 1;
         }
     });
+    // The screen is mapped apart, as what it is (below).
+    if let Some((from, to)) = screen_pages()
+        && from < FOUR_GIB
+    {
+        assert!(count < holes.len(), "too many memory map entries");
+        holes[count] = (from, to.min(FOUR_GIB));
+        count += 1;
+    }
     let holes = &mut holes[..count];
     holes.sort_unstable();
     let mut start = PAGE;
@@ -434,16 +451,26 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
         end: reserved.end,
         kind: Kind::Data,
     });
+    // The screen, below 4 GiB or above: its whole pages write-combining
+    // (`leaf_entry`), and above 4 GiB, where nothing else maps them, what is
+    // left of a page at either end uncached.
     if let Some((start, size)) = screen::extent() {
-        if start >= FOUR_GIB {
-            let end = (start + size).next_multiple_of(PAGE);
-            mapper.map(Region {
-                start,
-                end,
-                kind: Kind::Device,
-            });
+        let (first, past) = (start / PAGE * PAGE, (start + size).next_multiple_of(PAGE));
+        let (from, to) = screen_pages().unwrap_or((past, past));
+        let pieces = [(first, from, start >= FOUR_GIB), (from, to, true), (to, past, start >= FOUR_GIB)];
+        for (start, end, map) in pieces {
+            if map && start < end {
+                mapper.map(Region {
+                    start,
+                    end,
+                    kind: Kind::Device,
+                });
+            }
         }
     }
+    // Before a table with the screen in it is loaded: entry 1 of the page
+    // attribute table is what such an entry names.
+    set_pat();
 
     let root = mapper.root();
     if let Some(page) = low {
@@ -519,7 +546,6 @@ pub fn finish_move() {
 /// Per core: PCIDs, and SMEP and SMAP where the CPU has them, so the kernel can
 /// neither run nor touch program memory. Call with tag 0 loaded.
 pub fn enable_core_protections() {
-    set_pat();
     enable_tags();
     // SAFETY: CPUID, then CR4 bits the CPU reports.
     unsafe {
@@ -541,7 +567,7 @@ pub fn enable_core_protections() {
 /// Makes entry 1 of this core's page attribute table write-combining, in place
 /// of write-through, which nothing uses: the kernel's device mappings are
 /// entry 3, uncached.
-fn set_pat() {
+pub(super) fn set_pat() {
     const PAT: u32 = 0x277;
     const WRITE_COMBINING: u32 = 1;
     // SAFETY: every x86-64 CPU has the PAT MSR; no live mapping uses the entry

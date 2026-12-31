@@ -94,7 +94,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: ProptestConfig::default().cases / 16, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: ProptestConfig::default().cases / if common::short() { 48 } else { 16 }, ..ProptestConfig::default() })]
     #[test]
     fn a_large_volume_is_the_model(steps in prop::collection::vec(step(), 1..40)) {
         finish(populated(), &steps)?;

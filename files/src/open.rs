@@ -140,6 +140,16 @@ pub fn may_format<D: BlockDevice>(nacre_type: bool, device: &mut D) -> Result<()
     Ok(())
 }
 
+/// The most runs of blocks one commit given up may free in the service: each
+/// is held several times over until it is written, about 150 bytes in all.
+pub const GIVE_UP_RUNS: u64 = 16 << 10;
+
+/// How the service opens its pool: its node cache is bounded from the first
+/// node read, for the service has a bounded heap.
+pub(crate) fn options() -> OpenOptions {
+    OpenOptions { cache_limit: Some(nacre_fs::CACHE_BYTES), ..OpenOptions::default() }
+}
+
 /// What [`open_pool`] is to do, decided before any pool is held: a program's
 /// stack is small, and a pool is not.
 enum Plan {
@@ -153,7 +163,7 @@ enum Plan {
 /// writes nothing.
 #[inline(never)]
 fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result<Plan, Refusal> {
-    match Fs::open(&mut *device, OpenOptions::default()).map(drop) {
+    match Fs::open(&mut *device, options()).map(drop) {
         Ok(()) => Ok(Plan::Open),
         Err(Error::OlderRoot { .. }) => Ok(Plan::OpenReadOnly),
         Err(Error::NotFormatted) => {
@@ -171,9 +181,9 @@ fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result
 /// one that does.
 pub fn open_pool<D: BlockDevice>(mut device: D, format: Option<FormatOptions>) -> Result<(Fs<D>, Opened), Refusal> {
     let (made, how) = match plan(&mut device, format)? {
-        Plan::Open => (Fs::open(device, OpenOptions::default()), Opened::Existing),
+        Plan::Open => (Fs::open(device, options()), Opened::Existing),
         Plan::OpenReadOnly => {
-            let read_only = OpenOptions { read_only: true, ..OpenOptions::default() };
+            let read_only = OpenOptions { read_only: true, ..options() };
             (Fs::open(device, read_only), Opened::OlderRoot)
         }
         Plan::Format(options) => (Fs::format(device, options), Opened::Formatted),

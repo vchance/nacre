@@ -666,3 +666,99 @@ fn not_a_device_tree() {
     assert!(hosts(&[]).is_empty());
     assert!(hosts(&[0xff; 64]).is_empty());
 }
+
+/// A function with the capabilities in `caps` (offset, id), MSI at 0x40 and
+/// MSI-X at 0x50 when present, as a test needs them.
+fn message_function(msi_cap: bool, msix_cap: bool) -> (Fake, Address, Function) {
+    let mut f = Fake::default();
+    let a = at(0, 0, 0);
+    f.endpoint(a);
+    let mut caps = vec![];
+    if msi_cap {
+        caps.push((0x40, 5));
+    }
+    if msix_cap {
+        caps.push((0x50, 0x11));
+    }
+    if !caps.is_empty() {
+        f.list(a, &caps);
+    }
+    // writable: the MSI control word's enable bit and the whole message
+    for offset in [0x40u16, 0x50] {
+        f.masks.insert((a, offset), 0x8001_0000);
+    }
+    for offset in [0x44u16, 0x48, 0x4c] {
+        f.masks.insert((a, offset), u32::MAX);
+    }
+    if msi_cap {
+        f.or(a, 0x40, 1 << 23); // 64-bit address
+    }
+    if msix_cap {
+        f.or(a, 0x50, 0x0003 << 16); // 4 vectors
+        f.set(a, 0x54, 1); // table in BAR 1, offset 0
+        f.set(a, 0x58, 0x1000 | 1);
+    }
+    let function = one(&f, a);
+    (f, a, function)
+}
+
+fn enabled(f: &Fake, a: Address) -> (bool, bool) {
+    (f.read(a, 0x40) >> 16 & 1 == 1, f.read(a, 0x50) >> 31 & 1 == 1)
+}
+
+#[test]
+fn message_default_prefers_msix() {
+    let (mut f, a, function) = message_function(true, true);
+    let place = arm_message(&mut f, &function, 0xfee0_0000, 7, MessageKind::MsixFirst);
+    assert!(matches!(place, Some(MessagePlace::Table { .. })));
+    assert_eq!(f.read(a, 0x44), 0, "MSI was not programmed");
+    assert_eq!(enabled(&f, a), (false, false), "enabled once the table entry is written");
+}
+
+#[test]
+fn message_msi_on_a_function_with_both() {
+    let (mut f, a, function) = message_function(true, true);
+    // MSI-X was on from before: the MSI request turns it off
+    f.or(a, 0x50, 1 << 31);
+    let place = arm_message(&mut f, &function, 0xfee0_1000, 9, MessageKind::Msi);
+    assert_eq!(place, Some(MessagePlace::Config));
+    assert_eq!(f.read(a, 0x44), 0xfee0_1000);
+    assert_eq!(f.read(a, 0x4c) & 0xffff, 9);
+    assert_eq!(enabled(&f, a), (true, false), "MSI on, MSI-X off");
+    disarm_messages(&mut f, &function);
+    assert_eq!(enabled(&f, a), (false, false), "both are cleared");
+}
+
+#[test]
+fn message_msi_only_and_msix_only() {
+    let (mut f, a, function) = message_function(true, false);
+    assert_eq!(arm_message(&mut f, &function, 0xfee0_0000, 1, MessageKind::MsixFirst), Some(MessagePlace::Config));
+    assert_eq!(enabled(&f, a).0, true);
+    let (mut f, a, function) = message_function(true, false);
+    assert_eq!(arm_message(&mut f, &function, 0xfee0_0000, 1, MessageKind::Msi), Some(MessagePlace::Config));
+    assert_eq!(enabled(&f, a).0, true);
+
+    // MSI-X only: the default uses it, MSI is refused and nothing changes
+    let (mut f, a, function) = message_function(false, true);
+    assert!(matches!(
+        arm_message(&mut f, &function, 0xfee0_0000, 1, MessageKind::MsixFirst),
+        Some(MessagePlace::Table { .. })
+    ));
+    let (mut f, a2, function) = message_function(false, true);
+    f.or(a2, 0x50, 1 << 31); // MSI-X on from before
+    let writes = f.writes.len();
+    assert_eq!(arm_message(&mut f, &function, 0xfee0_0000, 1, MessageKind::Msi), None);
+    assert_eq!(f.writes.len(), writes, "nothing was written");
+    assert_eq!(enabled(&f, a2), (false, true), "and MSI-X was not touched, nor used in its place");
+    let _ = a;
+}
+
+#[test]
+fn message_without_either() {
+    let (mut f, a, function) = message_function(false, false);
+    for kind in [MessageKind::MsixFirst, MessageKind::Msi] {
+        assert_eq!(arm_message(&mut f, &function, 0xfee0_0000, 1, kind), None);
+    }
+    assert!(f.writes.is_empty());
+    let _ = a;
+}

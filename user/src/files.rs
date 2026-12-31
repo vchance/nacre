@@ -439,12 +439,19 @@ impl Session {
 
     /// Opens a session through the capability in `grant`.
     pub fn open(grant: u64) -> Result<Session, Error> {
+        Self::open_by(grant, NEVER)
+    }
+
+    /// As [`Self::open`], giving up at `deadline`, which is then that of every
+    /// call of the session: for one that must not wait for a service that
+    /// does not answer.
+    pub fn open_by(grant: u64, deadline: u64) -> Result<Session, Error> {
         if !ARMED.swap(true, Relaxed) {
             guarded::arm().map_err(Error::Call)?;
         }
         let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
         let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
-        let answer = match call(grant, &asked, 2, NEVER) {
+        let answer = match call(grant, &asked, 2, deadline) {
             Ok(answer) => answer,
             Err(error) => {
                 // It was not sent, and is still here.
@@ -473,7 +480,7 @@ impl Session {
             open: true,
             flags: answer.words[1],
             generation: answer.words[2],
-            deadline: NEVER,
+            deadline,
             restarted: false,
             reopened: false,
         })
@@ -765,6 +772,25 @@ impl Session {
             *version = core::array::from_fn(|w| u64::from_le_bytes(core::array::from_fn(|b| raw[w * 8 + b])));
         }
         Ok(count)
+    }
+
+    /// What `path` named from the folder `dir` below the commit `before`, or
+    /// with 0 now and before ([`proto::PAST`]): fills `into` with entries, and
+    /// answers their bytes and the commit to go on below, 0 at the end.
+    pub fn past(&mut self, dir: u64, before: u64, path: &str, into: &mut [u8]) -> Result<(usize, u64), Error> {
+        let words = self.request(op::PAST, [dir, before, path.len() as u64, 0], path.as_bytes())?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2]))
+    }
+
+    /// The names that the folder `dir` had and has not ([`proto::GONE`]):
+    /// entries, their bytes and the commit to ask with next, 0 at the end.
+    pub fn gone(&mut self, dir: u64, commit: u64, after: &[u8], into: &mut [u8]) -> Result<(usize, u64), Error> {
+        let words = self.request(op::GONE, [dir, commit, after.len() as u64, 0], after)?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2]))
     }
 
     /// The newest commit made at or before `wall` seconds; `None` if none.

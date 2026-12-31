@@ -74,6 +74,10 @@ pub mod kind {
     /// n-th handle of this kind is the folder `n` of the grant
     /// (`docs/design-posix.md` 8.2). Read only.
     pub const STICK_PATH: u32 = 6;
+    /// A page of memory, to be written, in which the C library notes the
+    /// files it holds open under a hidden name (`docs/design-posix.md` 8.1),
+    /// for the shell to remove if the program does not. Given with `--write`.
+    pub const NOTES: u32 = 7;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

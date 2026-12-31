@@ -10,6 +10,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod text;
+
 /// A character cell, before scaling.
 pub const WIDTH: usize = 8;
 pub const HEIGHT: usize = 16;

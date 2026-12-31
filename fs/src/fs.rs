@@ -86,6 +86,11 @@ pub struct OpenOptions {
     /// Has an effect only in a build with `--cfg fuzzing`: hashes are not
     /// compared, so that damaged images reach the code behind them.
     pub skip_verification_for_fuzzing: bool,
+    /// The most memory the cached nodes may hold, from the first one read
+    /// ([`Fs::set_cache_limit`] changes it later). `None` for the store's own
+    /// bound, which suits a host: opening reads the whole map of free space,
+    /// and in a bounded heap that must not stay cached.
+    pub cache_limit: Option<usize>,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -415,6 +420,10 @@ pub struct Fs<D: BlockDevice> {
     /// The newest root's sequence number, when this is not it.
     rolled_back_from: Option<u64>,
     pub(crate) failed: bool,
+    /// [`Fs::set_give_up_runs`], and the commits found to hold more.
+    pub(crate) give_up_runs: u64,
+    pub(crate) too_many: BTreeSet<u64>,
+    pub(crate) left_unsaid: usize,
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
@@ -461,6 +470,13 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+/// The most entries of the free and waiting tables held at once at opening,
+/// beside the maps they are loaded into.
+const LOAD_SLICE: usize = 1024;
+/// The most changed waiting runs that giving up history holds before it writes
+/// them: commit after commit given up from a file whose chunks lie apart would
+/// name every block of it at once.
+pub(crate) const UNWRITTEN_RUNS: usize = 8192;
 
 /// Runs kept back for the pool tree's own nodes while a checkpoint is made.
 const POOL_RUNS: u64 = 8;
@@ -559,6 +575,9 @@ impl<D: BlockDevice> Fs<D> {
             read_only: false,
             rolled_back_from: None,
             failed: false,
+            give_up_runs: u64::MAX,
+            too_many: BTreeSet::new(),
+            left_unsaid: 0,
             target: None,
             doubt: None,
             #[cfg(test)]
@@ -679,6 +698,9 @@ impl<D: BlockDevice> Fs<D> {
 
         let mut st = Store::new(dev, geo);
         st.verify = verify;
+        if let Some(limit) = options.cache_limit {
+            st.cache_limit = limit;
+        }
         let mut first_error = None;
         for record in &candidates {
             st.space = crate::store::Space::new(geo.data_blocks());
@@ -729,6 +751,9 @@ impl<D: BlockDevice> Fs<D> {
                         read_only,
                         rolled_back_from,
                         failed: false,
+                        give_up_runs: u64::MAX,
+                        too_many: BTreeSet::new(),
+                        left_unsaid: 0,
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
@@ -797,30 +822,50 @@ impl<D: BlockDevice> Fs<D> {
             (Tree::open(head.tree, TREE_VOLUME), None)
         };
 
+        // In slices: there is an entry for every run, and a list of them all
+        // beside the maps they go into is several MiB.
+        let mut from = alloc::vec![table::FREE];
         let mut runs: Vec<(u8, [u64; 2], u64)> = Vec::new();
-        pool.scan(st, &[table::FREE], Some(&[table::WAITING + 1]), &mut |k, v| {
-            let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
-            let numbers = if k[0] == table::FREE {
-                key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
-            } else {
-                key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
-            };
-            match (numbers, length) {
-                (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
-                _ => bad = true,
+        // Every key must be above the one before it: a tree that says
+        // otherwise would have an entry counted twice, or read for ever.
+        let mut last: Vec<u8> = Vec::new();
+        loop {
+            let mut next = None;
+            pool.scan(st, &from, Some(&[table::WAITING + 1]), &mut |k, v| {
+                let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
+                let numbers = if k[0] == table::FREE {
+                    key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
+                } else {
+                    key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
+                };
+                let ordered = k > &last[..];
+                last.clear();
+                last.extend_from_slice(k);
+                match (numbers.filter(|_| ordered), length) {
+                    (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
+                    _ => bad = true,
+                }
+                let more = !bad && runs.len() < LOAD_SLICE;
+                if !more {
+                    next = Some([k, &[0]].concat());
+                }
+                more
+            })?;
+            if bad {
+                return Err(Error::Corrupt("free table"));
             }
-            true
-        })?;
-        if bad {
-            return Err(Error::Corrupt("free table"));
-        }
-        for (which, [sequence, start], length) in runs {
-            if which == table::FREE {
-                st.space.load_free(start, length)?;
-            } else if sequence <= record.sequence {
-                st.space.load_waiting(sequence, start, length)?;
-            } else {
-                return Err(Error::Corrupt("waiting table"));
+            for (which, [sequence, start], length) in runs.drain(..) {
+                if which == table::FREE {
+                    st.space.load_free(start, length)?;
+                } else if sequence <= record.sequence {
+                    st.space.load_waiting(sequence, start, length)?;
+                } else {
+                    return Err(Error::Corrupt("waiting table"));
+                }
+            }
+            match next {
+                Some(next) => from = next,
+                None => break,
             }
         }
         if st.space.free_blocks != record.free || st.space.waiting_blocks != record.waiting {
@@ -859,12 +904,29 @@ impl<D: BlockDevice> Fs<D> {
         &self.vol.name
     }
 
+    /// The most runs of adjoining blocks that giving up one commit may free
+    /// from now on: a commit that alone holds more is kept
+    /// ([`Error::TooManyPieces`]), because freeing it takes memory for every
+    /// run at once. There is no bound until this is called, which suits a
+    /// host.
+    pub fn set_give_up_runs(&mut self, runs: u64) {
+        self.give_up_runs = runs;
+        self.too_many.clear();
+    }
+
+    /// How many commits were found, since the last call, to be too large to
+    /// give up ([`Error::TooManyPieces`]), for a log. Each is counted once.
+    pub fn take_kept_commits(&mut self) -> usize {
+        core::mem::take(&mut self.left_unsaid)
+    }
+
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
-        // first change, and has these then: they are counted as free.
+        // first change, and has as many of these then as one checkpoint
+        // frees: they are counted as free.
         let due = match self.next().checked_sub(REUSE_DELAY) {
-            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due(upto),
+            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due_next(upto),
             _ => 0,
         };
         PoolInfo {
@@ -1785,6 +1847,12 @@ impl<D: BlockDevice> Fs<D> {
             }
             Durability::Atomic => {
                 let at = self.next();
+                // Blocks no older commit holds go straight to the waiting
+                // runs, and a change that removes them shrinks the tree: the
+                // look at what changed nodes hold does not see them.
+                if self.st.space.deferred_runs() > UNWRITTEN_RUNS {
+                    self.checkpoint()?;
+                }
                 if self.changed_keys >= CHANGED_LOOK {
                     self.changed_keys = 0;
                     if self.changed_held() > CHANGED_LIMIT {
@@ -2181,9 +2249,9 @@ impl<D: BlockDevice> Fs<D> {
     /// `objects` of the object tree. A change that runs out of places fails
     /// the pool: `NoSpace`, with nothing changed, where the nodes that stay
     /// written have none.
-    pub(crate) fn room_to_drop<'a>(
+    pub(crate) fn room_to_drop(
         &mut self,
-        keys: impl Iterator<Item = &'a [u8]>,
+        mut doomed: Vec<(Vec<u8>, Vec<u8>)>,
         objects: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), Error> {
         // Where there is room for both trees whole, nothing has to be read.
@@ -2194,7 +2262,6 @@ impl<D: BlockDevice> Fs<D> {
         if self.st.space.slots(NODE_BLOCKS, all) {
             return Ok(());
         }
-        let mut doomed: Vec<_> = keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect();
         doomed.sort();
         // One node on the way out, and its neighbour, beside what stays.
         let mut nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
@@ -2214,12 +2281,28 @@ impl<D: BlockDevice> Fs<D> {
         Ok(POOL_RUNS.min(self.pool.nodes(&mut self.st)? + 2))
     }
 
+    /// Between two commits given up: writes what waits once there is much of
+    /// it, by checkpoints, which also free it. False where there is no room
+    /// for one.
+    pub(crate) fn write_runs(&mut self) -> Result<bool, Error> {
+        if self.st.space.unwritten_runs() <= UNWRITTEN_RUNS {
+            return Ok(true);
+        }
+        self.mature()
+    }
+
     /// Makes the checkpoints after which what waits is free. False where
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
     fn mature(&mut self) -> Result<bool, Error> {
-        for _ in 0..=REUSE_DELAY + 1 {
+        for round in 0.. {
             if self.st.space.waiting_blocks == 0 {
+                break;
+            }
+            // A checkpoint frees only so many runs: what the last one could
+            // free and did not takes more of them.
+            let due = self.seq.checked_sub(REUSE_DELAY);
+            if round > REUSE_DELAY + 1 && !due.is_some_and(|upto| self.st.space.has_due(upto)) {
                 break;
             }
             let runs = self.pool_runs()?;
@@ -2260,7 +2343,7 @@ impl<D: BlockDevice> Fs<D> {
         };
         // More commits each round: the free space may have the blocks and
         // not the runs, and only freeing more can join its pieces.
-        let mut batch = 8;
+        let mut batch = 8usize;
         loop {
             if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
                 return Ok(());
@@ -2301,6 +2384,9 @@ impl<D: BlockDevice> Fs<D> {
                 if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
                     break;
                 }
+                if dropped > 0 && !self.write_runs()? {
+                    break;
+                }
                 #[cfg(test)]
                 {
                     self.drop_tries += 1;
@@ -2311,6 +2397,9 @@ impl<D: BlockDevice> Fs<D> {
                     Err(Error::NoSpace) => {
                         refused.insert(oldest);
                     }
+                    Err(Error::TooManyPieces) => {
+                        held.insert(oldest);
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -2320,7 +2409,7 @@ impl<D: BlockDevice> Fs<D> {
             if dropped == 0 {
                 return Ok(());
             }
-            batch *= 4;
+            batch = batch.saturating_mul(4);
         }
     }
 }

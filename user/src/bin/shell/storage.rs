@@ -205,13 +205,23 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     // Every message names the volume (`docs/design-volumes.md` 7).
     let v = super::volumes::prefix(&mut session);
     // Asking for that took a call: nothing is changed after a Ctrl-C.
-    if !matches!(command, FileCommand::List(_) | FileCommand::Show(_)) && stop() {
+    if command.changes() && stop() {
         let _ = session.close();
         return Err(Failure::Said("interrupted"));
     }
     let done = match command {
         FileCommand::List(at) => list(&mut session, at.path, &mut stop, out),
-        FileCommand::Show(at) => show(&mut session, at.path, &mut stop, out),
+        FileCommand::Show(at) => {
+            let file = session.lookup(ROOT_HANDLE, 0, at.path).map_err(said);
+            file.and_then(|file| show(&mut session, file, &mut stop, out))
+        }
+        FileCommand::ShowVersion(at, number) => {
+            let file = past::then(&mut session, number, at.path);
+            file.and_then(|file| show(&mut session, file, &mut stop, out))
+        }
+        FileCommand::Versions(at) => past::versions(&mut session, at.path, &mut stop, out),
+        FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, &mut stop, out),
+        FileCommand::Info(at) => past::info(&mut session, at.path, &mut stop, out),
         FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
         FileCommand::Remove(at, is_folder) => remove(&mut session, &v, at.path, is_folder, out),
         FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
@@ -258,6 +268,8 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
                 writeln!(out, "/")?;
             } else {
                 match entry.state {
+                    // Changed since it was made: nothing more is asked for it.
+                    status::OK if entry.changed > entry.created => writeln!(out, "  {} bytes *", entry.size)?,
                     status::OK => writeln!(out, "  {} bytes", entry.size)?,
                     status::NOT_FOUND | status::REMOVED => writeln!(out, "  removed")?,
                     refused => return Err(said(Error::Status(refused))),
@@ -282,8 +294,7 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
     Ok(())
 }
 
-fn show(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
-    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+fn show(session: &mut Session, file: u64, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
     let mut offset = 0;
     let mut ended = true;
     loop {
@@ -334,6 +345,9 @@ impl Temporary {
         core::str::from_utf8(&self.0[..self.1]).unwrap_or("")
     }
 }
+
+#[path = "storage/past.rs"]
+mod past;
 
 /// Test only, in `full-crash`: a file holds `END.BLK!` in a block at which the
 /// disk's driver ends when it writes it (`user/src/bin/block.rs`). After the
@@ -848,11 +862,49 @@ pub fn free_blocks(grant: u64) -> Result<u64, Failure> {
     Ok(info?[2])
 }
 
+/// How long the shell waits for the file service over what an ended program
+/// left: past it, the files stay, and the grant is taken away later.
+const SWEEP_NS: u64 = 1_000_000_000;
+
+/// Removes the files that a program held open under a hidden name and noted
+/// (`nacre_posix::notes`), through `capability`, the program's own grant: so
+/// nothing goes that the program could not have removed itself. `page` is the
+/// program's to write, and `writable` says which folders of the grant were
+/// handed over to be written.
+pub fn sweep(capability: u64, page: &[u8], writable: &[bool]) {
+    let noted = nacre_posix::notes::read(page, writable);
+    if noted.is_empty() {
+        return;
+    }
+    // The session the program left open makes way for this one.
+    let Ok(mut session) = Session::open_by(capability, user::clock() + SWEEP_NS) else { return };
+    for note in noted {
+        // The handle of the n-th folder of a grant is n + 1.
+        let root = note.root as u64 + 1;
+        let Ok(found) = session.lookup(root, 0, note.path) else { continue };
+        let file = session.stat(found, 0).is_ok_and(|stat| stat.kind == kind::FILE);
+        let _ = session.release(found);
+        if !file {
+            continue;
+        }
+        let parent = match note.folder {
+            "" => Ok(root),
+            folder => session.lookup(root, 0, folder),
+        };
+        let Ok(parent) = parent else { continue };
+        let _ = session.remove(parent, 0, note.name, false);
+        if parent != root {
+            let _ = session.release(parent);
+        }
+    }
+    let _ = session.close();
+}
+
 /// Takes the derived grant of `number` away, and any session of it. `false`
 /// if that could not be asked for now: all places of the service are taken, or
 /// its driver is being replaced.
 pub fn ungrant(number: u64, grant: u64) -> bool {
-    let Ok(mut session) = open(grant) else { return false };
+    let Ok(mut session) = Session::open_by(grant, user::clock() + SWEEP_NS) else { return false };
     // One that the service does not know is gone already.
     let gone = matches!(session.underive(number), Ok(()) | Err(Error::Status(status::NOT_FOUND)));
     let _ = session.close();

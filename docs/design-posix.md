@@ -389,6 +389,21 @@ format changes. What the sections above left open, and what was chosen:
 - A file removed or replaced while the program holds it open is renamed to
   `.unlinked-<n>` beside itself, which the program's own listing shows, and is
   removed at the last `close` or at `exit`.
+  A program that is ended, or faults, does neither: the shell removes what it
+  left. With `--write` a program is given a page of the shell's, in which the C
+  library notes each such name once the rename has given it, and takes the
+  note away before the name is freed. When the program has ended the shell
+  reads the page and removes the files noted, **through the program's own
+  grant**, so that nothing goes that the program could not have removed. It
+  believes nothing else of the page: a path must be below a folder handed over
+  to be written, of names only, the last of them `.unlinked-<n>`, and a file.
+  It never looks for such names by their form. It waits a second at most for
+  the file service. **What can still be left:** a file whose program ended
+  between the rename and the note; one whose path below the folder is over 252
+  bytes; and any when the machine or the shell goes down, the file service is
+  restarted or does not answer, or another program holds the places it keeps
+  sessions in. A file of the user's can be removed only if, while the program
+  runs, somebody else removes the hidden file and makes another of its name.
 - A never-purge file is not handed over to be written when `--write` names it.
   One **inside** a folder that is written is written like any other, and what
   is written to it is kept for good, up to the limit in each run. The program
