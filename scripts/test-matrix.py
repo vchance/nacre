@@ -566,10 +566,17 @@ FIRMWARE = (
 )
 
 
+# True when the run only prints names (`--list`, `--needs-c`, `--needs-wasm`): nothing is started, so no firmware is looked for, and
+# which machines are chosen does not depend on it (a machine's command line only holds its path).
+LISTING = False
+
+
 def firmware():
     """The UEFI firmware for x86 machines, read-only. NACRE_X86_FIRMWARE names
     it; else QEMU_SHARE/edk2-x86_64-code.fd; else Homebrew's QEMU; else the
     usual Linux paths."""
+    if LISTING:
+        return "firmware-is-not-looked-for-when-only-listing"
     named = os.environ.get("NACRE_X86_FIRMWARE")
     if named:
         return named
@@ -7864,6 +7871,82 @@ def run_posix(machine, name, log, timeout):
     os.remove(disk)
     if stick:
         os.remove(stick)
+    return text, problems
+
+
+def wasm1_machine(smash=False):
+    """The WebAssembly runner, part 2a (docs/design-wasm-programs.md): `w1` is read from the pool and run once, and says what the
+    clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
+    host frame on purpose and the domain must end with the shell at its prompt again. Built by scripts/wasm-build.sh (W1_DIR)."""
+    return dict(shell_files_machine(), name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
+                what="smash" if smash else "w1", wasm=True,
+                note="the runner: a host frame that overflows its fiber stack ends the domain, not the heap beside it" if smash
+                else "the runner: a component is given the monotonic clock and insecure random numbers, and refused the date; the depth of host frames")
+
+
+def run_wasm1(machine, name, log, timeout):
+    """One boot of `full` with `w1` and `w1-smash` (the folder W1_DIR, from scripts/wasm-build.sh) on its disk: `run --mem 12M /bin/w1`."""
+    folder = os.environ.get("W1_DIR")
+    files = {}
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        for program in ("w1", "w1-smash"):
+            with open(os.path.join(folder, program), "rb") as f:
+                files["bin/" + program] = f.read()
+    except OSError as why:
+        # A problem of this one machine, and no SystemExit: that would lose the results of every machine of its part.
+        return "", [f"the test programs are not there: {why}"]
+    smash = machine["what"] == "smash"
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    if smash:
+        script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1-smash\r"),
+                  (["w1-smash: about to overflow a host frame", "> "], None)]
+    else:
+        script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1\r"),
+                  (["w1 start", "w1 clocks ok", "w1 random ok", "w1 depth ok", "w1 refusal ok", "w1 overflow ok", "w1 all done in", "> "], None)]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"w1 programs: {', '.join(f'{k} {len(v)} bytes' for k, v in files.items())}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "w1" in line or "fault" in line.lower()), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if smash:
+        if "survived" in text or "the call came back" in text or "exited with code" in text:
+            problems.append("the program lived through the overflow of a host frame")
+        if "w1-smash: the host function is on a fiber stack of the pool: true" not in text:
+            problems.append("the host function was not on a fiber stack of the pool")
+        crash = re.search(r"w1-smash crashed: write of 0x([0-9a-f]+) at", text)
+        if not crash:
+            problems.append("the shell did not say that w1-smash crashed on a write")
+        else:
+            # The address the program printed for the guard page: the fault must be inside it.
+            guard = re.search(r"w1-smash: guard page 0x([0-9a-f]+)\.\.0x([0-9a-f]+)", text)
+            if not guard:
+                problems.append("w1-smash did not print where its guard page is")
+            elif not int(guard.group(1), 16) <= int(crash.group(1), 16) < int(guard.group(2), 16):
+                problems.append(f"the fault at 0x{crash.group(1)} is not in the guard page 0x{guard.group(1)}..0x{guard.group(2)}")
+    elif "w1 refusal ok: " in text:
+        if "system-clock" not in text.split("w1 refusal ok: ", 1)[1].split("\n", 1)[0]:
+            problems.append("the refusal does not name system-clock")
+        if "call stack exhausted" not in text.split("w1 overflow ok: ", 1)[-1].split("\n", 1)[0]:
+            problems.append("the overflow of the guest's stack was not `call stack exhausted`")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
     return text, problems
 
 
@@ -16849,10 +16932,13 @@ def main():
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
     parser.add_argument("--needs-c", action="store_true",
                         help="print `needed=true` if a machine that would run builds a C program, else `needed=false`")
+    parser.add_argument("--needs-wasm", action="store_true",
+                        help="print `wasm=true` if a machine that would run needs the WebAssembly test programs (scripts/wasm-build.sh), else `wasm=false`")
     parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
-    args.list = args.list or args.needs_c
+    args.list = args.list or args.needs_c or args.needs_wasm
+    sys.modules[__name__].LISTING = args.list
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
@@ -16876,7 +16962,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
@@ -17063,6 +17149,9 @@ def main():
         chosen = [m for m in chosen if m["cores"] <= host_cores()]
     if args.needs_c:
         print(f"needed={str(any(m.get('c') for m in chosen)).lower()}")
+        return 0
+    if args.needs_wasm:
+        print(f"wasm={str(any(m.get('wasm') for m in chosen)).lower()}")
         return 0
     if args.list:
         for m in chosen:

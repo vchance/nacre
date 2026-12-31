@@ -257,11 +257,14 @@ The `wasm/` workspace (`docs/design-wasm-programs.md`) is held as `tls/` is: its
 configuration there as for `tls/`), the same compiler as `tls/` (`wasm/rust-toolchain.toml`; `verify` fails if the two differ). The
 crates of both workspaces are in one tree: a crate both need is there once, in full if either needs it.
 `scripts/third-party.py` reads both lock files.
+The runner is made with `nacre-rt` and what it uses (`WASM_OWN_CRATES`: those of `tls`'s list but the TLS wire crate), checked by the same
+rules as for `tls`: each at its folder, no build script, no `[target]` table, path dependencies only to the others.
 
 - **What it is.** Wasmtime 48 (the long-term-support line, security fixes to 2028) with `default-features = false` and the features
   `runtime, component-model, component-model-async, pulley, anyhow`: no `std`, no virtual memory, no signals, no compiler. The
   compiler (Cranelift) is not in this tree. It will run on a Linux machine, from a host tool that uses crates.io and is in no
-  image; **that tool is not written yet** (part 4 of W1).
+  image. Today it is `wasm-tools/compile` (`nacre-wasm-compile in.wasm out.cwasm`, built from crates.io on a GitHub runner by
+  `scripts/wasm-build.sh`, for the test components only); the one a person uses is part 4 of W1, not written yet.
 - **How many.** 53 outside crates are linked into the engine's probe on x86-64, 52 on AArch64 (W0, `docs/wasi-w0-results.md`
   section 1); the tree holds more, because it also holds what only the build uses (proc-macros and what they use), and every crate
   that a lock file names but no build compiles is a stub, as for `tls`.

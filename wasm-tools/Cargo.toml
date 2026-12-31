@@ -1,0 +1,8 @@
+# Tools that run on a person's Linux machine or a GitHub runner, with `std` and the compiler of Wasmtime (Cranelift). They use
+# crates.io and are never in an image or in `third_party/` (docs/third-party.md, "Wasmtime").
+[workspace]
+members = ["compile"]
+resolver = "3"
+
+[profile.release]
+opt-level = 2

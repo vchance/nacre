@@ -270,10 +270,15 @@ below unmapped**. There is no `mprotect`, and none is needed: a page nobody mapp
 The cost is address space and one `MAP` per stack, and `unmap` when the stack is freed (delete the capability **[R]**
 `abi/src/lib.rs`). A stack of 512 KiB is 128 pages **[M]** (W0 sets `async_stack_size(512 KiB)`).
 
-**How deep can host frames get?** **[G]** not measured. W0 sets the guest's limit to 256 KiB of the 512 KiB stack, so 256 KiB
-are left for host frames. The main stack used 20 KiB of 512 in the whole W0 run **[M]**, which says little about the fiber
-stacks: they were not measured. Before W1, a run that fills the guest limit and then calls the host from the deepest
-frame would give the figure; it is a test, not a design question.
+**How deep can host frames get?** **[M]** (part 2a, `w1`, KVM-less TCG boot of 2026-12-31): a host function called from the guest runs
+**2,041 bytes** below the top of its fiber stack, at guest recursion depths of 0, 100, 1,000 and 4,000 alike, and the most any fiber
+stack had written (first word that is not zero, counted from the bottom) was **3,072 bytes of 524,288**. The guest's frames are
+not on the fiber stack: Pulley keeps them on a stack of its own, in the heap. So the host's share is small and does not grow
+with the guest's depth. What it will be for the heavier host functions of 2b and 2c (a file read, a write) is measured again when
+they exist; `w1` prints the figure each time. Until then the 512 KiB is far more than used, and is not lowered.
 
-**Condition for W1, and for the runner (part 2 of W1), not for the engine crate of part 1:** the runner uses `with_host_stack` with a creator that maps its stacks with an unmapped page below, **and**
-a test that overflows a host frame on purpose and sees the domain end. Without both, W1 does not start.
+**Condition for W1, and for the runner (part 2 of W1), not for the engine crate of part 1 (met in part 2a, 2026-12-31):** the runner uses
+`with_host_stack` with a creator that maps its stacks with an unmapped page below (`wasm/runner/src/pool.rs`, `wasm/engine/src/stacks.rs`),
+**and** a test overflows a host frame on purpose and sees the domain end (`w1-smash`, matrix machine `x86-full-wasm1-smash`: the host
+function is on a pool stack, recurses, and the shell reports `w1-smash crashed: write of ...` and is at its prompt again; the program never
+says "survived").

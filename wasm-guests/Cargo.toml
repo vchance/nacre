@@ -1,0 +1,10 @@
+# The test components of the WebAssembly runner (docs/design-wasm-programs.md), built for wasm32-wasip3 on GitHub's runners only
+# (`scripts/wasm-build.sh`), with crates.io and a current stable compiler. Nothing here is in an image or in `third_party/`: a
+# component is the attacker in the tests, and these are the friendly ones.
+[workspace]
+members = ["probe"]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = true

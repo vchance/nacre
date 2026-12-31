@@ -1,0 +1,21 @@
+[package]
+name = "nacre-wasm-runner"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The runner of WebAssembly components on Nacre (docs/design-wasm-programs.md): what the engine needs of a program, and the test programs of part 2a"
+
+# `w1` is the positive tests (clocks, random numbers, the depth of the host's frames on a fiber stack); `w1-smash` overflows a host
+# frame on purpose, and the domain must end. Both are started by the shell (`run --mem 12M /bin/w1`) and are for the test image.
+[[bin]]
+name = "w1"
+path = "src/w1.rs"
+
+[[bin]]
+name = "w1-smash"
+path = "src/smash.rs"
+
+[dependencies]
+nacre-wasm-engine.workspace = true
+nacre-rt.workspace = true
