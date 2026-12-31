@@ -1,0 +1,27 @@
+# `translate` (docs/plan-rust-std.md, S1): Wasmtime's compiler as a program on Nacre, which makes of a component what
+# `wasm-tools/compile` makes of it on Linux. A preparation: it takes no input on Nacre yet.
+# A workspace of its own: it has its own compiler (../rust-toolchain.toml).
+[package]
+name = "translate"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# The release of the runner (wasm/Cargo.toml), so that the two agree on what a compiled file is.
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "component-model", "component-model-async", "pulley", "anyhow", "custom-virtual-memory"] }
+# No SHA-NI on a soft-float target: a feature of the crate, no patch.
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+[features]
+runtime = ["wasmtime/runtime"]
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = true
+
+[workspace]
