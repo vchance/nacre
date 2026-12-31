@@ -29,7 +29,7 @@ caller's memory lock), then:
 
 - **Bound**: copy at most 256 bytes under the world lock; the console lock is taken alone. The hold is
   what master's `write` has: up to about 22 ms at 115200 baud with the port draining and interrupts masked,
-  not better and not worse. We first meant 32 bytes a call (3.5 ms), and took it back: with several cores,
+  not better and not worse (with a badge the tag and the end of another program's open line go out under the same lock: up to about 270 bytes, 23 to 24 ms). We first meant 32 bytes a call (3.5 ms), and took it back: with several cores,
   a line that needs several calls is torn by another program's between them, and nothing in the console can
   mend that. The short hold comes with the log ring (`log-ring`), which keeps a line whole in the kernel and
   lets the console take it later. **The ABI keeps the door open**: a call "takes at most `print::MAX` (256)
