@@ -898,6 +898,16 @@ impl<D: BlockDevice> Fs<D> {
                 enqueue_drop(&files, *object, *birth, &held, &mut drop_seqs);
             }
         }
+        // A version held only because its file was kept, or as another's
+        // content, lost its row when the commit that named it was dropped:
+        // nothing would come back to it. Once nothing holds it, record and
+        // content go here together, never one without the other.
+        for (id, info) in &files {
+            if info.forgot || info.current.as_ref().is_some_and(|r| r.no_history()) {
+                continue;
+            }
+            drop_seqs.extend(info.past.keys().filter(|seq| !held.contains(&(*id, **seq))).map(|seq| (*id, *seq)));
+        }
         Ok(DropPlan { held_keys: selected, drop_seqs: drop_seqs.into_iter().collect() })
     }
 
@@ -1572,6 +1582,40 @@ mod tests {
         fs.drop_commit(first).unwrap();
         fs.checkpoint().unwrap();
         assert!(fs.obj_get(&past_key(file.id(), first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_some());
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    /// Seed 59 of `full_pools`, small: a version made while the file was
+    /// kept outlived its commit, and once the mark was cleared the content it
+    /// goes back to was dropped under it.
+    #[test]
+    fn a_released_version_goes_with_its_content() {
+        let mut fs = pool();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NONE).unwrap();
+        fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let written = fs.head();
+        // A change of the record alone: it goes back to the bytes of `written`.
+        let mut txn = fs.begin();
+        fs.set_never_purge(&mut txn, &file, true).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let marked = fs.head();
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(marked).unwrap();
+        fs.checkpoint().unwrap();
+        let record = past_key(file.id(), marked, crate::format::item::RECORD, &[]);
+        assert!(fs.obj_get(&record).unwrap().is_some(), "a kept file's version stays");
+        let mut txn = fs.begin();
+        fs.set_never_purge(&mut txn, &file, false).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(written).unwrap();
+        fs.checkpoint().unwrap();
+        assert!(fs.obj_get(&record).unwrap().is_none(), "the record stayed without its content");
         let report = fs.check().unwrap();
         assert!(report.ok(), "{:?}", report.errors);
     }
