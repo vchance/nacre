@@ -12167,7 +12167,9 @@ def run_full_versions(machine, name, log, timeout):
         b.answered("access", "no running program was given any file")
         mark = len(b.output())
         b.serial("run --read docs --read note demo\r")
-        b.until(r"demo: type a line: ")
+        # Its prompt ends no line.
+        b.until(r"demo: at code .*$")
+        time.sleep(1)
         b.serial("\x1d")
         number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
         b.answered("access", f"{number} demo", "read  docs", "read  note")
