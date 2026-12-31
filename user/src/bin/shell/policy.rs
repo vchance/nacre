@@ -46,6 +46,9 @@ pub struct Showing {
     /// The program's, as it is shown, and if it is in the pool.
     from: String,
     program: Option<String>,
+    /// The program is a compiled component, which is run by the runner in the pool (`RUNNER_PATH`): a policy may not let it change that
+    /// either, wherever the component itself lies (on a stick too).
+    pub runner: bool,
     paths: Vec<Shown>,
     /// The libraries read from where a path says, each with its place among
     /// those of the start. One that is not here is from the owner's list.
@@ -119,6 +122,7 @@ impl Jobs {
             policy: policy_at,
             from: String::new(),
             program: None,
+            runner: false,
             paths: Vec::new(),
             libraries: Vec::new(),
             interrupts,
@@ -177,7 +181,8 @@ impl Jobs {
         // gives itself more the next time. By where each is, not by how it was
         // typed.
         let libraries = showing.libraries.iter().filter(|(_, shown)| shown.pool).map(|(_, shown)| ("one of its libraries", &shown.path));
-        let own = [("the policy file itself", &showing.policy), ("the program itself", &showing.program)];
+        let runner = showing.runner.then(|| String::from(super::RUNNER_PATH));
+        let own = [("the policy file itself", &showing.policy), ("the program itself", &showing.program), ("the WebAssembly runner", &runner)];
         for (what, file) in own.into_iter().filter_map(|(what, file)| Some((what, file.as_ref()?))).chain(libraries) {
             if showing.paths.iter().any(|shown| shown.write && shown.pool && reaches(&shown.path, file)) {
                 return Err(self.cannot(format_args!("refused: with this policy the program could change {what}")));

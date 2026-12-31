@@ -8295,6 +8295,29 @@ WASM3_STD = [
 ]
 
 
+HEAP_GROWTH_MOST = 64  # KiB between 1,000 and 10,000 calls of one kind: nothing a call leaves, but the allocator's rounding
+
+
+def heap_flat(text):
+    """The leak test (`cli leak`): after 1,000 and 10,000 calls of each kind the runner says its mapped heap; ten times the calls must
+    not map more than `HEAP_GROWTH_MOST` KiB more (a call that leaves a few KB behind would map megabytes)."""
+    found = re.findall(r"cli: heap (\w+) (\d+)\s+(?:[^\n]*\n)*?[^\n]*runner: heap mapped (\d+) KiB", text)
+    seen = {}
+    for kind, count, kib in found:
+        seen.setdefault(kind, {})[int(count)] = int(kib)
+    problems = []
+    for kind in ("stat", "open", "read", "stdout", "sleep"):
+        counts = seen.get(kind, {})
+        if 1000 not in counts or 10000 not in counts:
+            problems.append(f"leak test: no heap figure after 1000 and 10000 calls of '{kind}'")
+            continue
+        growth = counts[10000] - counts[1000]
+        print(f"leak test: {kind}: heap {counts[1000]} KiB after 1000 calls, {counts[10000]} KiB after 10000", flush=True)
+        if growth > HEAP_GROWTH_MOST:
+            problems.append(f"leak test: '{kind}' mapped {growth} KiB more heap in 9000 more calls (limit {HEAP_GROWTH_MOST})")
+    return problems
+
+
 def run_wasm3(machine, name, log, timeout):
     """One boot of `full` with `w2` (the folder W1_DIR) on its disk and folders `/in` and `/out` on the pool: once with no folder given,
     once with `/in` for reading and `/out` for writing."""
@@ -8319,8 +8342,10 @@ def run_wasm3(machine, name, log, timeout):
         (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
         # Nothing given: no preopens at all.
         (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
+        # The heap stays flat: the same call 1,000 and 10,000 times (wasm-guests/cli/src/files.rs `leak`), the runner's mapped heap said after each.
+        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in /bin/w2 leak\r"),
         # A single file is not a folder: said, and refused with the runner's code.
-        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
+        (["cli: heap sleep 10000", "cli: leak test done", "exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
         (["w2: refused: /in/a is a file, not a folder", f"exited with code {REFUSED}", "> "], f"{run} /bin/w2 bench\r"),
         # Computing only, to see the speed of Pulley's interpreter in this build (reported, not judged: TCG varies).
         (["cli: bench: fib ", "exited with code 0", "> "], None),
@@ -8347,6 +8372,7 @@ def run_wasm3(machine, name, log, timeout):
         problems.append("a line of the component names the secret folder")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
+    problems += heap_flat(text)
     # What was given for reading and what was not given at all is as it was, read from the disk by the host.
     image = disk + ".pool"
     with open(image, "wb") as f:
@@ -8359,6 +8385,110 @@ def run_wasm3(machine, name, log, timeout):
         if subprocess.run([NACRE_FS, "cat", image, path], capture_output=True).returncode == 0:
             problems.append(f"{path} is on the disk after the run, and should not be")
     os.remove(image)
+    os.remove(disk)
+    return text, problems
+
+
+def wasm4_machine():
+    """The WebAssembly runner, part 3 (docs/design-wasm-programs.md): `run /bin/cli.cwasm` starts `/bin/wasm-run` with the component as a
+    file handed over: told by content, the same words as for a native program (`--mem`, `--read`, `--write`), the component's name in
+    the lists and the lines, and plain sentences for what is not a compiled component for this runner."""
+    return dict(shell_files_machine(), name="x86-full-wasm4", runner=run_wasm4, timeout=900, what="cli", wasm=True,
+                note="`run FILE` of a compiled WebAssembly component: told by content, the runner started with the file handed over")
+
+
+def run_wasm4(machine, name, log, timeout):
+    """One boot of `full` with `/bin/wasm-run`, a component and files that are not one, on the pool."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            runner = f.read()
+        with open(os.path.join(folder, "cli.cwasm"), "rb") as f:
+            component = f.read()
+        with open(os.path.join(folder, "w2"), "rb") as f:
+            other = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    # A component made by another Wasmtime: the engine section holds a zero, the length of the version (2) and the version, `48` (the major
+    # version only), and then the engine's flags; the same length, with another number.
+    if component.count(b"\x00\x0248") < 1:
+        return "", ["the engine section of the component is not where it was: the test cannot make an old one"]
+    old = component.replace(b"\x00\x0248", b"\x00\x0247", 1)
+    files = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "bin/tool": component, "bin/old.cwasm": old, "bin/other": other,
+             "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
+             "bin/fake.cwasm": b"this is text, whatever its name says\n",
+             "comp/cli.cwasm": component,
+             # A policy that lets the component write over /bin, where the runner is: refused, as for its own file and libraries.
+             "etc/own.toml": ("[permissions]\nfs.write = [\"/bin/../bin\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode(),
+             # A compiled component of 4 MiB and a little: more than the runner maps, less than a program may be (8 MiB).
+             "bin/huge.cwasm": component + bytes((4 << 20) + 100_000 - len(component))}
+    files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
+                  "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n", "out/old": b"old\n", "out/sub/keep": b"kept\n"})
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    run = "run --mem 11M"
+    script = [
+        (["nacre shell; type help", "> "], f"{run} /bin/cli.cwasm hello world\r"),
+        # The component's name is the one in the lines; the first argument is the path as typed.
+        (["cli: 3 arguments", "cli: argument 0: [/bin/cli.cwasm]", "cli: argument 1: [hello]", "cli: done", "cli.cwasm exited with code 0", "> "],
+         f"{run} /bin/tool exit 3\r"),
+        # Told by its content, not its name.
+        (["cli: argument 1: [exit]", "tool exited with code 3", "> "], f"{run} /bin/cli.cwasm wall\r"),
+        (["cli.cwasm: refused: the component asked for `", "cli.cwasm was refused or stopped by the WebAssembly runner", "> "], f"{run} /bin/plain.wasm\r"),
+        (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
+        (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
+        (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
+        # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
+        (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
+        (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
+        (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
+        # No --mem: 2 MiB cannot hold the runner, its stacks and the heap (8M was the least that ran in the sweep of 2026-12-31).
+        (["needs more memory than this run has (2048 KiB)", "--mem 8M or more", "> "], "run --mem 8M /bin/cli.cwasm hello\r"),
+        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
+        # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
+        (["cli: pausing"], "\x1d"),
+        (["console taken back", "is still running", "> "], "list\r"),
+        (["cli.cwasm", "> "], "stats\r"),
+        (["wasm runner: /bin/wasm-run, ", " bytes, SHA-256 ", "> "], "end 6\r"),
+        (["ended 6", "> "], f"{run} /bin/cli.cwasm pause\r"),
+        (["cli: pausing"], "\x03"),
+        (["cli.cwasm exited with code 130", "> "], "remove /bin/wasm-run\r"),
+        (["> "], "rename /bin/other /bin/wasm-run\r"),
+        # Another runner than the one started before in this boot is said, once, and then it starts.
+        (["> "], f"{run} /bin/cli.cwasm exit 4\r"),
+        (["is not the runner that was started before in this boot", "cli: argument 1: [exit]", "cli.cwasm exited with code 4", "> "], "remove /bin/wasm-run\r"),
+        (["> "], f"{run} /bin/cli.cwasm\r"),
+        (["which is not on this machine", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"wasm-run: {len(runner)} bytes, the component {len(component)}", flush=True)
+    print("\n".join(line for line in text.splitlines() if "cli" in line or "wasm" in line or "runner" in line), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    # A compiled file is a native program as far as rights go: it is never called sandboxed by WebAssembly.
+    if re.search(r"(?i)sandbox", "\n".join(line for line in text.splitlines() if "cli" in line or "wasm" in line or "component" in line)):
+        problems.append("the shell calls a component sandboxed")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    # Said once, for the one run that came after the runner was replaced (and not again at the next, the runner being the same).
+    if text.count("is not the runner that was started before in this boot") != 1:
+        problems.append("the notice of another runner was not said exactly once")
+    problems += host_check(disk)
     os.remove(disk)
     return text, problems
 
@@ -17389,7 +17519,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),

@@ -16,7 +16,7 @@ use user::stick::{Error, Seen, Session, Status, typed};
 use user::mapping::Spot;
 use user::{clock, wait_until};
 
-use super::storage::{Incoming, PROGRAM_MOST, ProgramFile, TOO_MUCH, handed, held};
+use super::storage::{Incoming, PROGRAM_MOST, ProgramFile, TOO_MUCH, handed, held_with};
 
 /// The most names one command prints.
 const SHOWN: usize = 500;
@@ -108,7 +108,7 @@ pub fn copy(
 /// The program file at `path` of the stick, read whole as one of the pool is
 /// (`super::storage::read_program`).
 pub fn read_program(session: Session, path: &str, interrupt: u64, at: Spot, out: &mut impl Write) -> Result<ProgramFile, Failure> {
-    read_whole(session, path, interrupt, at, &super::storage::PROGRAM, PROGRAM_MOST, out)
+    read_whole(session, path, interrupt, at, &super::storage::PROGRAM, PROGRAM_MOST, super::storage::HEADER, out)
 }
 
 /// As [`read_program`] reads a program: a shared library of at most `most`
@@ -122,7 +122,7 @@ pub fn read_library(
     words: &super::storage::Words,
     out: &mut impl Write,
 ) -> Result<ProgramFile, Failure> {
-    read_whole(session, path, interrupt, at, words, most, out)
+    read_whole(session, path, interrupt, at, words, most, 0, out)
 }
 
 fn read_whole(
@@ -132,6 +132,7 @@ fn read_whole(
     at: Spot,
     words: &super::storage::Words,
     most: u64,
+    header: usize,
     out: &mut impl Write,
 ) -> Result<ProgramFile, Failure> {
     say_unclean(&session, out)?;
@@ -143,7 +144,7 @@ fn read_whole(
         return Err(Failure::Said(words.large));
     }
     let bytes = size as usize;
-    let (memory, into) = held(bytes, at)?;
+    let (memory, into) = held_with(bytes, at, header)?;
     let mut got = 0;
     while got < bytes {
         let failure = if wait_until(interrupt, 0, 0).is_ok() {

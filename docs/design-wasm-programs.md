@@ -41,9 +41,13 @@ calls. **[R]** W0 used `define_unknown_imports_as_traps`, so a missing import is
 
 1. **A compiled form exists.** A `.wasm` is not run as it is. Something turns it into Pulley or machine code first (section 3).
    Native programs have no such step. The first start of a new file is slower; the next is not (the result is kept).
-2. **The compiled file is never taken from a person.** `design-wasi.md` took a `.cwasm` as input. Wasmtime trusts the
-   contents of a compiled file, so a crafted one takes over the runner **[R]** `design-wasi.md` section 2. Here the input is
-   the `.wasm`, and the compiled file is made on the machine. This removes a hostile input from the design.
+2. **A compiled file is trusted as native code is** (changed with part 3, 2026-12-31; it said "never taken from a person").
+   `design-wasi.md` took a `.cwasm` as input. Wasmtime trusts the contents of a compiled file, so a crafted one runs as code
+   in the runner **[R]** `design-wasi.md` section 2. Part 3 takes `run /bin/x.cwasm` from a person, as `run` takes any
+   native program from one, and says so: a forged or damaged `.cwasm` can run any code inside the runner's domain, use
+   everything that ONE start was given (the console, its `--mem`, its folders) and end with any code; nothing beyond that, except
+   what it can overwrite through `--write`. Nacre does not compile a `.wasm` itself yet (it is refused in words), so the file
+   comes from `nacre-wasm-compile` on another machine.
 3. **One domain per program, always.** As today. The component's own sandbox is a second layer, not a replacement.
 
 ## 2. Compiling on Nacre: what Cranelift needs
@@ -294,7 +298,7 @@ says "survived").
 | Standard output and error | `write-via-stream` makes a consumer that writes each chunk to the lent console as it arrives, and a `future` that is ready, with how it went, when the stream is dropped | both appear at the console (the shell lends one console; the two are not told apart there) |
 | Standard input | `read-via-stream`: a producer that reads the console in line mode; **it blocks the whole runner while it waits** (one thread). The shell's prompt comes back only after Enter when stdin is read first, as for any program that reads | a typed line came back as 11 bytes |
 | Exit status | `exit-with-code`, or `run` returning `ok` (0) or `error` (1), written on the start block's status page | `exit 7` shows `exited with code 7` |
-| Refusal | an import that is not given, a trap, or a file with no `wasi:cli/run`: **one line first**, `NAME: refused: ...`, and exit code `0x7fff_fe01` (2147483137), above anything a component can say (0 to 255), beside `VERSION_MISMATCH` (`0x7fff_fe00`); the shell shows it as a number. Before the line the runner cancels a half-written line of the component (CAN, colours reset, a newline unless the last byte was one). An `exit` while the component is made ready is an exit, not a refusal | `w2: refused: the component asked for 'wasi:clocks/system-clock@0.3.0#now', which it is not given`; `w2: refused: wasm trap: wasm 'unreachable' instruction executed` |
+| Refusal | an import that is not given, a trap, or a file with no `wasi:cli/run`: **one line first**, `NAME: refused: ...`, and exit code `0x7fff_fe01` (2147483137), above anything a component can say (0 to 255), beside `VERSION_MISMATCH` (`0x7fff_fe00`); the shell shows it as a number for a native program, and in words for a component (part 3). Before the line the runner cancels a half-written line of the component (CAN, colours reset, a newline unless the last byte was one). An `exit` while the component is made ready is an exit, not a refusal | `w2: refused: the component asked for 'wasi:clocks/system-clock@0.3.0#now', which it is not given`; `w2: refused: wasm trap: wasm 'unreachable' instruction executed` |
 
 Not given in 2b, so a refusal when asked for: the date and time, the secret random generator, files, the network, terminal handles.
 The environment is empty and there is no initial directory. What ends a component, as it ends any program (`docs/terminal.md`: a program that neither reads nor watches is not ended by Ctrl-C):
@@ -369,3 +373,31 @@ The symbols were 0.67 MB and the loader does not read them; `s` takes another 1.
 component `cli.cwasm` is inside this file (649,488 bytes), so **the runner alone is about 1.4 MiB**, which is what part 3 starts from.
 The speed is within what TCG varies between two runs of one build, except the sort, about 10% slower. The cost is per typed host function
 (about 12 KB each, 24 for `wasi:filesystem`); making the rarely used ones untyped is the next cut and is not needed now.
+
+## Part 3: `run FILE` of a compiled component (built 2026-12-31)
+
+`run [--mem N] [--read P] [--write P] [--policy F] /bin/x.cwasm ARGUMENTS` starts a compiled WebAssembly component as any program. No
+kernel or ABI change, no new start-block version, no raised limit. Booted: `x86-full-wasm4` (run ids in the pull request, #252).
+
+| Point | How it is done |
+|---|---|
+| Told by content | `nacre_start::wasm::classify` (`start/src/wasm.rs`), on the bytes the shell has read, once: an ELF that Wasmtime made (os-abi 200 and a module or component flag in `e_flags`) is a compiled file; any other ELF is native, which the loader checks as before; `\0asm` is a plain WebAssembly file; the rest is "not a program". The name decides nothing (`/bin/tool` is a component) |
+| What is read is what is used | The program file is read once into an object that begins with its length, 8 bytes: the same object is what is classified and what is handed to the runner as a file (`start::kind::FILE`, named `component`, the first of the files). No second look by path. The runner is read the same way, once, into its own place (`RUNNER`), and what is hashed is what is started |
+| Where the runner is | One fixed place: **`/bin/wasm-run` in the pool** (never a path that a person or a file names). The shell starts it as a native program from that file, with the component handed over, and the arguments, folders, console and budget of this run: **it has no right that a native program started the same way would not have**, and no right to the folder the component lies in. A compiled component is trusted as native code is, and is never called sandboxed by WebAssembly |
+| What the place costs | *On the disk (built):* the image grows by 0 bytes (the runner is 1.4 MiB, in the pool). A program given `--write` over `/bin` can replace it, as it can any program there; **a policy may not** (refused, as for the policy file, the program and its libraries, also when the component is on a stick: `the program could change the WebAssembly runner`). The shell hashes the runner (SHA-256, 1.4 MiB) each time it starts it: **37 to 120 ms under QEMU TCG** in the boots of 2026-12-31 (`stats` prints it for the last start; the figure varies with the machine that runs the boot), and says one line when it is not the one that was started before in this boot; the new one is remembered only after the component has started, so a "no" to a policy's question does not use the warning up; `stats` shows the hash. **What this does NOT catch:** a runner replaced before the boot, or at the first start. *In the image (not built):* only an image change replaces it, but the boot images are capped by `abi::MAX_IMAGES` (24), and a 25th would be an ABI change; embedding the bytes in the shell program instead adds 1.4 MiB to the kernel image and makes every kernel build compile Wasmtime. *An expected hash in the image:* closes the gap above, and needs a build that knows the runner's hash. The stronger way stays an open choice for the owner |
+| A compiled file for another engine | The shell says it plainly, before anything starts: *"this file was compiled by Wasmtime X; this machine runs Wasmtime 48: compile it again with nacre-wasm-compile"* (a compiled file names the major version only), or for another processor (*"compiled for another processor (x86-64); this machine runs pulley64"*), or a core module. The runner checks version and target again itself, when it loads: the shell's sentence is the friendlier one, not the check |
+| A plain `.wasm` | Refused with: *"this is a WebAssembly file that is not compiled, and Nacre does not compile it yet: compile it on another machine with nacre-wasm-compile (`wasm-tools/compile` in the Nacre repository, not the wasm-tools of the Bytecode Alliance), and run the .cwasm file it makes"* |
+| REFUSED in words | The runner ends with `0x7fff_fe01` after one line of its own (`NAME: refused: ...`). For a job that is a component the shell then says *"N NAME was refused or stopped by the WebAssembly runner (exit code 2147483137): the line above says why"* (the last words only if the console was with it to the end: after Ctrl-] they are left out). A native program that ends with that number is not told this: it is a component's runner only |
+| Names | The job's name is the component's file name: `list`, `end`, the "exited with code" line and the refusal show it, not `wasm-run`. `access` shows the component under the name `component` among what it was handed |
+| Options | `--mem`, `--read`, `--write`, `--space` as for a native program (the runner's own memory and the component's come out of `--mem`, as `design-wasm-programs.md` section 1 says); `--lib` is refused for a component (**not tested**: the library read comes first). A component counts its `--mem` as asked, as a program does. `--policy` goes through the same path as for a native program (`console/src/policy.rs`, #227): it asks about the file, shows `--read`/`--write`, and nothing about the component's imports yet: *needs / lacks* is not built |
+| Memory | **The least `--mem` is 8M** (measured 2026-12-31, `cli hello` and `cli bench`: 8M and 9M ran; 7M, 6M and 5M ended with "no fiber stack" (the heap is about 4.4 MiB, the stack 512 KiB, the runner 1.4 MiB), 4M with an allocation failure, 3M and 2M with a panic of the runner). **Without `--mem` a component is refused before it starts**, in one sentence naming `--mem 8M`; the default of a program (2 MiB) is not changed. A larger component needs more than 8M. In the shell's own 16 MiB, the program file (≤ 4 MiB for a component) and the runner (1.4 MiB) are read, and the shell gives its own capabilities back when the start is made; **but the component's object stays paid from the shell's budget until the job ends** (the runner holds the handed-over file for the whole run), on top of `--mem`. The runner does not drop it after loading: whether Wasmtime keeps referring to the bytes after `deserialize` is not established, so it was left. `--mem 12M` is used by the folder test and passes (the 520-name case needs more than 11M) |
+
+Not in part 3: the imports of a component said before the question (*needs / lacks*), a runner anywhere else, a second runner for core
+modules, anything of WASI 0.1 or 0.2.
+
+### The heap does not grow with calls (measured 2026-12-31)
+
+`cli leak` (run by `x86-full-wasm3`) makes the same call 1,000 and then 10,000 times (stat, open, a short read through a stream, a
+write to standard output, a 1 ms wait) and the runner says its mapped heap after each count. For every kind it was **4,428 KiB at both
+counts**: the mapped heap does not grow with calls (a leak that reuses freed blocks would not show here; one that holds them would). The matrix goes red if 9,000 more calls map more than 64 KiB. The 8.3 MiB seen with
+`--mem 11M` failing is the 520-name test (all the names and their listing at once), not growth.

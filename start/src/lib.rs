@@ -28,6 +28,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod wasm;
+
 /// `NACRSTRT`.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NACRSTRT");
 pub const VERSION: u32 = 1;

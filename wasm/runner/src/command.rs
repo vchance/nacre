@@ -10,10 +10,8 @@ use nacre_wasm_engine::{Cli, Exit, Fs, escape, load_with, plain};
 
 use crate::console;
 
-/// The exit code of a program that the runner refused to run: the component asked for what it is not given, or trapped, or is no
-/// command, or there is no engine. A component's own exit code is 0 to 255 at most, so no code of one can be taken for this. It
-/// is beside `user::start::VERSION_MISMATCH` (`0x7fff_fe00`), which the shell says in words; this one it says as a number.
-pub const REFUSED: u32 = 0x7fff_fe01;
+// The exit code of a program that the runner refused (`nacre_start::wasm::REFUSED`, which the shell says in words).
+pub use nacre_start::wasm::REFUSED;
 
 /// Says in one line, after cleaning what a component may have left on the line, that `name` was refused for `what`.
 pub fn refuse(name: &str, what: &str) -> u32 {

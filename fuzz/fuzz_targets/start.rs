@@ -9,6 +9,10 @@ use libfuzzer_sys::fuzz_target;
 use nacre_start::{Handle, Libraries, Library, MAGIC, MOST, VERSION, WITH_LIBRARIES, parse, write_with};
 
 fuzz_target!(|data: &[u8]| {
+    // The same bytes as a program file: what `run` tells of it must not panic (part 3, `nacre_start::wasm`).
+    if let nacre_start::wasm::File::Compiled(made) = nacre_start::wasm::classify(data) {
+        let _ = made.fits().map_err(|why| why.to_string());
+    }
     let mut block = data.to_vec();
     // Most random bytes fail the first checks: the first byte says whether to
     // get past them.
