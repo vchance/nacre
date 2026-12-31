@@ -7260,7 +7260,14 @@ def run_posix_arm(machine, name, log, timeout):
         (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
         (["4096 KiB: got", posix_said(5, "startcheck", 0), "> "], "run startcheck\r"),
         (["started with nothing", "> "], "run /bin/check\r"),
-        (["there is no file system", "> "], None),
+        # A program that takes all it may of the machine's domains, threads and DMA
+        # spaces gets its own share and no more (docs/design-program-limits.md), and
+        # another program starts beside it.
+        (["there is no file system", "> "], "run --mem 8M startcheck greedy\r"),
+        (["startcheck: took 0 domains, then OutOfMemory", "startcheck: took 3 threads, then OutOfMemory",
+          "startcheck: took 0 DMA spaces, then OutOfMemory", "startcheck: holding"], "\x1d"),
+        (["is still running", "> "], "run startcheck exit 2\r"),
+        (["exited with code 2", "> "], None),
     ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
