@@ -1856,7 +1856,7 @@ fn print_reads_shared_memory_across_a_page_boundary_through_the_window() {
     let before = rig.world.window_maps();
     assert_eq!(
         rig.call(p, call::PRINT, [0, AT + PAGE_SIZE as u64 - 4, 8, 0]),
-        Outcome::Reply(OK)
+        Outcome::Reply([status::OK, 8, 0])
     );
     assert_eq!(rig.world.output(), b"abcdefgh");
     assert_eq!(rig.world.window_maps() - before, 2, "one window use per page");
