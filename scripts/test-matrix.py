@@ -8101,12 +8101,21 @@ WASM3_RAW = [
     "fs: in: remove sub: read-only", "fs: in: rename a: read-only", "fs: in: rename into the writable folder: read-only",
     "fs: in: set times: unsupported", "fs: in: symlink: unsupported", "fs: in: readlink: unsupported", "fs: in: metadata hash: ok", "fs: in: metadata hash of a: ok",
     "fs: in: metadata hash of zzz: no-entry", "fs: in: metadata hash outside: not-permitted",
-    "fs: open files: 16 then insufficient-memory", "fs: in: open big: ok", "bytes: bounded",
+    "fs: in: sync: ok", "fs: in: open sub: ok", "fs: in: sub: b: ok", "fs: in: sub: dotdot: not-permitted", "fs: in: sub: create: read-only",
+    "fs: in: sub: unlink b: read-only",
+    "fs: open files: 16 then insufficient-memory", "fs: in: open big: ok", "fs: open files after dropped streams: 16", "bytes: bounded",
     "fs: out: dotdot into in: not-permitted", "fs: out: .nacre: no-entry", "fs: out: create n: ok", "fs: out: create n again: exist",
     "fs: out: open the folder to write: is-directory", "fs: out: set the size of n: ok", "fs: out: make d: ok", "fs: out: make d again: exist",
     "fs: out: create d/x: ok", "fs: out: remove d, not empty: not-empty", "fs: out: unlink d as a file: is-directory",
     "fs: out: remove n as a folder: not-directory", "fs: out: unlink d/x: ok", "fs: out: remove d: ok", "fs: out: unlink none: no-entry",
-    "fs: out: rename n over old: exist", "fs: out: rename n to moved: ok", "fs: out: unlink moved: ok",
+    "fs: out: rename n over old: ok", "fs: out: open old, now n: ok", "fs: out: old is now n: size 5",
+    "fs: out: rename a folder over a file: not-directory", "fs: out: rename a file over a folder: is-directory", "fs: out: make e: ok",
+    "fs: out: rename e over sub: exist", "fs: out: remove e: ok", "fs: out: make dot: exist", "fs: out: sync a written file: ok",
+    "fs: out: sync data: ok", "fs: out: rename old to moved: ok", "fs: out: the descriptor after the rename: set the size: ok",
+    "fs: out: unlink moved: ok", "fs: out: the descriptor after the remove: stat: no-entry", "fs: out: open sub: ok",
+    "fs: out: sub: dotdot: not-permitted", "fs: out: sub: keep: ok", "fs: out: sub: create inside: ok", "fs: out: sub: unlink fresh: ok",
+    "fs: out: make many: ok", "fs: out: open many: ok", "fs: out: many: made 520, listed 520: all", "fs: out: many: removed 520",
+    "fs: out: remove many: ok",
 ]
 WASM3_STD = [
     "fs: std read /in/a: ok first line", "fs: std read /in/big: ok 262144 bytes, sum 18382848", "fs: std list /in: ok a big sub",
@@ -8114,8 +8123,9 @@ WASM3_STD = [
     "fs: std write to a file open for reading: error", "fs: std write /out/w: ok", "fs: std read /out/w: ok hello",
     "fs: std append /out/w: ok", "fs: std read /out/w again: ok hello world", "fs: std overwrite /out/w: ok",
     "fs: std read /out/w once more: ok new", "fs: std read in two parts: ok ne+w", "fs: std metadata /out/w: ok 3 bytes, file true",
-    "fs: std rename /out/w: ok", "fs: std rename over /out/old: error AlreadyExists", "fs: std make /out/dir: ok",
-    "fs: std remove /out/dir: ok", "fs: std remove /out/w2: ok", "fs: std read /out/w2: error NotFound", "fs: std list /out: ok old sub",
+    "fs: std rename /out/w: ok", "fs: std make /out/target: ok", "fs: std rename over /out/target: ok", "fs: std read /out/target: ok new",
+    "fs: std make /out/dir: ok", "fs: std remove /out/dir: ok", "fs: std remove /out/target: ok", "fs: std read /out/target again: error NotFound",
+    "fs: std list /out: ok sub",
 ]
 
 
@@ -8143,8 +8153,10 @@ def run_wasm3(machine, name, log, timeout):
         (["nacre shell; type help", "> "], f"{run} /bin/w2 fs\r"),
         # Nothing given: no preopens at all.
         (["fs: preopens: 0 []", "exited with code 0", "> "], f"{run} --read /in --write /out /bin/w2 fs\r"),
+        # A single file is not a folder: said, and refused with the runner's code.
+        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} --read /in/a /bin/w2 fs\r"),
+        (["w2: refused: /in/a is a file, not a folder", f"exited with code {REFUSED}", "> "], f"{run} /bin/w2 bench\r"),
         # Computing only, to see the speed of Pulley's interpreter in this build (reported, not judged: TCG varies).
-        (WASM3_RAW + WASM3_STD + ["exited with code 0", "> "], f"{run} /bin/w2 bench\r"),
         (["cli: bench: fib ", "exited with code 0", "> "], None),
     ]
     with open(log, "wb") as out:
@@ -8162,13 +8174,25 @@ def run_wasm3(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
-    if "w2: refused" in text:
-        problems.append("the runner refused the component")
+    if text.count("w2: refused") != 1:
+        problems.append("the runner refused a component other than the one that names a file (or did not refuse that one)")
     # The second run, the first number of each program that ended: no folder was reached outside the two.
     if re.search(r"fs: [^\n]*secret", text):
         problems.append("a line of the component names the secret folder")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
+    # What was given for reading and what was not given at all is as it was, read from the disk by the host.
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    for path in ("in/a", "in/big", "in/sub/b", "in/.nacre/x", "secret/s", "out/sub/keep"):
+        cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+        if cat.returncode != 0 or cat.stdout != files[path]:
+            problems.append(f"{path} is not as it was on the disk after the run")
+    for path in ("in/new", "in/sub/c", "secret/x", "out/old", "out/many/f0000"):
+        if subprocess.run([NACRE_FS, "cat", image, path], capture_output=True).returncode == 0:
+            problems.append(f"{path} is on the disk after the run, and should not be")
+    os.remove(image)
     os.remove(disk)
     return text, problems
 

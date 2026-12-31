@@ -16,7 +16,7 @@ use nacre_rt::mapping::Spot;
 use nacre_rt::{BUDGET, Message, NEVER, call, clock, create_endpoint, create_notification, delete, derive, guarded, map, rights, wait_until};
 use nacre_wasm_engine::{Entry, Errno, Fs, Root, STEP, Stat, Volume};
 
-use crate::fileproto::{BUFFER, VERSION, kind, listed, op, status};
+use crate::fileproto::{BUFFER, ENTRY_ROOM, VERSION, kind, listed, op, status};
 
 /// Where the session's buffer is mapped.
 const AT: Spot = nacre_rt::spot!(0xc000_0000, 1 << 20);
@@ -83,6 +83,11 @@ impl Session {
             return Err(Fail::Gone);
         }
         Ok(Session { endpoint, memory, open: true })
+    }
+
+    /// Whether the session is still there (the service closes one that has been idle, and a failed call ends it).
+    fn alive(&self) -> bool {
+        self.open
     }
 
     fn end(&mut self) {
@@ -187,64 +192,170 @@ fn words(r: Result<[u64; 4], Fail>) -> Result<[u64; 4], Errno> {
     r.map_err(errno)
 }
 
-/// The volume of the engine: one session.
+/// The volume of the engine: one session, opened again when the service has closed it (it does so for one that has been idle). A
+/// handle of an earlier session is given up by it: the number the engine holds is the service's with the session's count above it,
+/// and one of another count is `io`, as the C library has it. The folders' own handles (1, 2, ...) are the grant's, and are the same
+/// in every session.
 struct Served {
+    grant: u64,
     session: Session,
+    /// Which session it is: 1 for the first.
+    epoch: u64,
     /// For the answer of a listing.
     room: Vec<u8>,
+    /// The commit and the generation of the last change, for `sync`.
+    last: Option<(u64, u64)>,
+    /// A change may have been lost (a session that went with a change in flight, or two changes of generations that differ).
+    lost: bool,
+}
+
+/// The number the engine holds for a handle of session `epoch`.
+fn tag(epoch: u64, raw: u64) -> u64 {
+    raw | epoch << 32
+}
+
+impl Served {
+    /// The service's number for a handle the engine holds, if it is of this session.
+    fn raw(&mut self, held: u64) -> Result<u64, Errno> {
+        match held >> 32 {
+            0 => Ok(held),
+            epoch if epoch == self.epoch && self.session.alive() => Ok(held & 0xffff_ffff),
+            _ => Err(Errno::Io),
+        }
+    }
+
+    /// Opens another session if the last one is gone.
+    fn connected(&mut self) -> Result<(), Errno> {
+        if !self.session.alive() {
+            self.session.end();
+            self.session = Session::open(self.grant).map_err(errno)?;
+            self.epoch += 1;
+        }
+        Ok(())
+    }
+
+    /// One request, in a session there is. A change that was in flight when the session went may have been lost.
+    fn ask(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Errno> {
+        self.connected()?;
+        let answer = self.session.request(label, words, input);
+        if !self.session.alive() && matches!(label, op::CREATE | op::REMOVE | op::RENAME | op::WRITE | op::APPEND | op::TRUNCATE | op::COMMIT) {
+            self.lost = true;
+        }
+        answer.map_err(errno)
+    }
+
+    /// A change that was made, at this commit of this generation. The pool opened again between two changes: the earlier one may not be
+    /// on the drive, and asking about the later one would not say.
+    fn landed(&mut self, words: [u64; 4]) {
+        let landed = (words[2], words[3]);
+        self.lost |= self.last.is_some_and(|before| before.1 != landed.1);
+        self.last = Some(landed);
+    }
+
+    fn change(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Errno> {
+        let answer = self.ask(label, words, input)?;
+        self.landed(answer);
+        Ok(answer)
+    }
 }
 
 impl Volume for Served {
     fn lookup(&mut self, dir: u64, path: &str) -> Result<u64, Errno> {
-        Ok(words(self.session.request(op::LOOKUP, [dir, 0, path.len() as u64, 0], path.as_bytes()))?[0])
+        // A folder of the grant is the same in any session: a session found closed is replaced and the look is made again, once. A
+        // handle of the session that is gone is not (`raw` says `io`).
+        let of_grant = dir >> 32 == 0;
+        let raw = self.raw(dir)?;
+        let mut answer = self.ask(op::LOOKUP, [raw, 0, path.len() as u64, 0], path.as_bytes());
+        if of_grant && answer.is_err() && !self.session.alive() {
+            answer = self.ask(op::LOOKUP, [raw, 0, path.len() as u64, 0], path.as_bytes());
+        }
+        Ok(tag(self.epoch, answer?[0]))
     }
 
     fn stat(&mut self, handle: u64) -> Result<Stat, Errno> {
-        let [size, what, _, _] = words(self.session.request(op::STAT, [handle, 0, 0, 0], &[]))?;
-        Ok(Stat { folder: what & 0xff == kind::DIR, size, links: what >> 32 })
+        let handle = self.raw(handle)?;
+        let [size, what, _, created] = self.ask(op::STAT, [handle, 0, 0, 0], &[])?;
+        Ok(Stat { folder: what & 0xff == kind::DIR, size, links: what >> 32, created })
     }
 
     fn create(&mut self, dir: u64, name: &str, folder: bool) -> Result<u64, Errno> {
+        let dir = self.raw(dir)?;
         let what = if folder { kind::DIR } else { kind::FILE };
-        Ok(words(self.session.request(op::CREATE, [dir, 0, name.len() as u64, what], name.as_bytes()))?[0])
+        let answer = self.change(op::CREATE, [dir, 0, name.len() as u64, what], name.as_bytes())?;
+        Ok(tag(self.epoch, answer[0]))
     }
 
     fn read(&mut self, file: u64, offset: u64, into: &mut [u8]) -> Result<usize, Errno> {
+        let file = self.raw(file)?;
         let asked = into.len().min(STEP).min(BUFFER);
-        let got = (words(self.session.request(op::READ, [file, 0, offset, asked as u64], &[]))?[0] as usize).min(asked);
+        let got = (self.ask(op::READ, [file, 0, offset, asked as u64], &[])?[0] as usize).min(asked);
         self.session.fetch(&mut into[..got]).map_err(errno)?;
         Ok(got)
     }
 
     fn write(&mut self, file: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        words(self.session.request(op::WRITE, [file, 0, offset, data.len() as u64], data)).map(drop)
+        let file = self.raw(file)?;
+        self.change(op::WRITE, [file, 0, offset, data.len() as u64], data).map(drop)
     }
 
     fn append(&mut self, file: u64, data: &[u8]) -> Result<(), Errno> {
-        words(self.session.request(op::APPEND, [file, 0, 0, data.len() as u64], data)).map(drop)
+        let file = self.raw(file)?;
+        self.change(op::APPEND, [file, 0, 0, data.len() as u64], data).map(drop)
     }
 
     fn truncate(&mut self, file: u64, size: u64) -> Result<(), Errno> {
-        words(self.session.request(op::TRUNCATE, [file, 0, size, 0], &[])).map(drop)
+        let file = self.raw(file)?;
+        self.change(op::TRUNCATE, [file, 0, size, 0], &[]).map(drop)
     }
 
     fn remove(&mut self, dir: u64, name: &str) -> Result<(), Errno> {
-        words(self.session.request(op::REMOVE, [dir, 0, name.len() as u64, 0], name.as_bytes())).map(drop)
+        let dir = self.raw(dir)?;
+        self.change(op::REMOVE, [dir, 0, name.len() as u64, 0], name.as_bytes()).map(drop)
     }
 
     fn rename(&mut self, from: u64, name: &str, to: u64, new_name: &str) -> Result<(), Errno> {
-        let mut names = Vec::with_capacity(name.len() + new_name.len());
-        names.extend_from_slice(name.as_bytes());
-        names.extend_from_slice(new_name.as_bytes());
-        if names.len() > 510 {
-            return Err(Errno::NameTooLong);
-        }
-        let lengths = name.len() as u64 | (new_name.len() as u64) << 32;
-        words(self.session.request(op::RENAME, [from, 0, to, lengths], &names)).map(drop)
+        let (from, to) = (self.raw(from)?, self.raw(to)?);
+        let (names, lengths) = rename_words(name, new_name)?;
+        self.change(op::RENAME, [from, 0, to, lengths], &names).map(drop)
     }
 
-    fn list(&mut self, dir: u64, after: &[u8]) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno> {
-        let answer = words(self.session.request(op::LIST_STAT, [dir, 0, after.len() as u64, BUFFER as u64], after))?;
+    fn rename_over(&mut self, from: u64, name: &str, to: u64, new_name: &str) -> Result<(), Errno> {
+        let (from, to) = (self.raw(from)?, self.raw(to)?);
+        let (names, lengths) = rename_words(name, new_name)?;
+        // The old file goes and the new name is taken in one transaction, as the C library does it: whole, or not made. Another's change
+        // to the same folder is asked again, three times.
+        let mut tries = 0;
+        loop {
+            let txn = self.ask(op::BEGIN, [0; 4], &[])?[0];
+            let done = self
+                .ask(op::REMOVE, [to, txn, new_name.len() as u64, 0], new_name.as_bytes())
+                .and_then(|_| self.ask(op::RENAME, [from, txn, to, lengths], &names))
+                .and_then(|_| self.ask(op::COMMIT, [txn, 0, 0, 0], &[]));
+            match done {
+                Ok(words) => {
+                    self.landed(words);
+                    return Ok(());
+                }
+                Err(e) => {
+                    if self.session.alive() {
+                        let _ = self.ask(op::ABORT, [txn, 0, 0, 0], &[]);
+                    } else {
+                        self.lost = true;
+                    }
+                    match e {
+                        Errno::Busy if tries < 3 => tries += 1,
+                        e => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    fn list(&mut self, dir: u64, after: &[u8], most: usize) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno> {
+        let dir = self.raw(dir)?;
+        // Room for as many entries as the caller can take, with the longest name each may have.
+        let room = most.clamp(1, BUFFER / ENTRY_ROOM) * ENTRY_ROOM;
+        let answer = self.ask(op::LIST_STAT, [dir, 0, after.len() as u64, room as u64], after)?;
         let bytes = (answer[1] as usize).min(self.room.len());
         self.session.fetch(&mut self.room[..bytes]).map_err(errno)?;
         let mut entries = Vec::new();
@@ -265,13 +376,42 @@ impl Volume for Served {
         Ok((entries, next))
     }
 
+    /// Everything changed so far is on the drive, or it is `io`: the service said `LOST` for the commit (the pool was opened again, or the
+    /// commit is gone), or a change was lost with its session, or two changes were of different generations. It says it once; the next
+    /// `sync` asks again.
     fn sync(&mut self) -> Result<(), Errno> {
-        words(self.session.request(op::SYNC, [0; 4], &[])).map(drop)
+        if core::mem::take(&mut self.lost) {
+            self.last = None;
+            return Err(Errno::Io);
+        }
+        let Some((commit, generation)) = self.last else { return Ok(()) };
+        match self.ask(op::SYNC, [generation, commit, 0, 0], &[]) {
+            Ok(_) => Ok(()),
+            Err(Errno::Io) => {
+                self.last = None;
+                Err(Errno::Io)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn release(&mut self, handle: u64) {
-        let _ = self.session.request(op::RELEASE, [handle, 0, 0, 0], &[]);
+        // A handle of a session that is gone is gone with it.
+        if let Ok(raw) = self.raw(handle) {
+            let _ = self.session.request(op::RELEASE, [raw, 0, 0, 0], &[]);
+        }
     }
+}
+
+/// The names of a rename in one buffer, and their lengths in one word.
+fn rename_words(name: &str, new_name: &str) -> Result<(Vec<u8>, u64), Errno> {
+    let mut names = Vec::with_capacity(name.len() + new_name.len());
+    names.extend_from_slice(name.as_bytes());
+    names.extend_from_slice(new_name.as_bytes());
+    if names.len() > 510 {
+        return Err(Errno::NameTooLong);
+    }
+    Ok((names, name.len() as u64 | (new_name.len() as u64) << 32))
 }
 
 /// Nothing was given: no folder, no session, and nothing that could be asked of one.
@@ -305,7 +445,10 @@ impl Volume for Nothing {
     fn rename(&mut self, _: u64, _: &str, _: u64, _: &str) -> Result<(), Errno> {
         Err(Errno::ReadOnly)
     }
-    fn list(&mut self, _: u64, _: &[u8]) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno> {
+    fn rename_over(&mut self, _: u64, _: &str, _: u64, _: &str) -> Result<(), Errno> {
+        Err(Errno::ReadOnly)
+    }
+    fn list(&mut self, _: u64, _: &[u8], _: usize) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno> {
         Err(Errno::BadDescriptor)
     }
     fn sync(&mut self) -> Result<(), Errno> {
@@ -318,18 +461,29 @@ impl Volume for Nothing {
 /// handles 1, 2 and so on), as what `wasi:filesystem` is given. Without any, an `Fs` with none: the component finds no preopens.
 /// An error says, for a person, why the folders could not be opened.
 pub fn folders(start: Option<&nacre_start::Start<'_>>) -> Result<Arc<Fs>, String> {
-    let given: Vec<(String, bool, u64)> = match start {
-        Some(start) => start
-            .handles()
-            .filter(|h| h.kind == nacre_start::kind::PATH || h.kind == nacre_start::kind::PATH_WRITE)
-            .map(|h| (h.name.to_string(), h.kind == nacre_start::kind::PATH_WRITE, h.slot))
-            .collect(),
-        None => Vec::new(),
-    };
+    folders_but(start, &[])
+}
+
+/// As [`folders`], for a program that is also handed files by these names (the component of `wasm-run`).
+pub fn folders_but(start: Option<&nacre_start::Start<'_>>, handed: &[&str]) -> Result<Arc<Fs>, String> {
+    let mut given: Vec<(String, bool, u64)> = Vec::new();
+    for h in start.iter().flat_map(|s| s.handles()) {
+        match h.kind {
+            nacre_start::kind::PATH | nacre_start::kind::PATH_WRITE => given.push((h.name.to_string(), h.kind == nacre_start::kind::PATH_WRITE, h.slot)),
+            // Dropped in silence they would be a folder the component looks for and does not find: said instead.
+            nacre_start::kind::STICK_PATH => {
+                return Err(alloc::format!("{}: a folder of a stick cannot be given to a component yet: copy it to the pool", nacre_wasm_engine::escape(h.name)));
+            }
+            nacre_start::kind::FILE if !handed.contains(&h.name) => {
+                return Err(alloc::format!("{}: a single file cannot be given to a component yet: give the folder it is in", nacre_wasm_engine::escape(h.name)));
+            }
+            _ => {}
+        }
+    }
     let Some(&(_, _, grant)) = given.first() else {
-        return Ok(Fs::new(Box::new(Nothing), Vec::new()));
+        return Fs::new(Box::new(Nothing), Vec::new());
     };
     let session = Session::open(grant).map_err(|e| alloc::format!("the folders could not be opened ({e:?})"))?;
     let roots = given.into_iter().enumerate().map(|(n, (name, write, _))| Root { name, handle: n as u64 + 1, write }).collect();
-    Ok(Fs::new(Box::new(Served { session, room: vec![0; BUFFER] }), roots))
+    Fs::new(Box::new(Served { grant, session, epoch: 1, room: vec![0; BUFFER], last: None, lost: false }), roots)
 }

@@ -33,6 +33,8 @@ fn the_numbers_are_the_protocols() {
         [mirror::status::FULL, mirror::status::REMOVED, mirror::status::NEVER_PURGE, mirror::status::READ_ONLY, mirror::status::NO_SESSION, mirror::status::BAD_HANDLE, mirror::status::LATER],
         [s::FULL, s::REMOVED, s::NEVER_PURGE, s::READ_ONLY, s::NO_SESSION, s::BAD_HANDLE, s::LATER]
     );
+    assert_eq!([mirror::op::BEGIN, mirror::op::COMMIT, mirror::op::ABORT], [op::BEGIN, op::COMMIT, op::ABORT]);
+    assert_eq!(mirror::status::LOST, s::LOST);
     assert_eq!([mirror::kind::FILE, mirror::kind::DIR], [proto::kind::FILE, proto::kind::DIR]);
 }
 

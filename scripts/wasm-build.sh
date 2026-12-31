@@ -21,6 +21,9 @@ g=$root/wasm-guests/target/wasm32-wasip3/release
 for bin in w1 w1-smash w2 wasm-run; do
   (cd "$root/wasm" && W1_PROBE="$out/probe.cwasm" W2_CLI="$out/cli.cwasm" cargo rustc $locked --offline --release --target x86_64-unknown-none -p nacre-wasm-runner --bin "$bin" \
     -- "-Clink-arg=-T$root/user/user.ld")
-  cp "$root/wasm/target/x86_64-unknown-none/release/$bin" "$out/$bin"
+  # The program the shell reads has no symbols (they are most of a megabyte, and nothing loads them). A copy with them stays beside it,
+  # `$bin.sym`, so that an address of a crash can be looked up: `addr2line -f -C -e $bin.sym ADDRESS`.
+  cp "$root/wasm/target/x86_64-unknown-none/release/$bin" "$out/$bin.sym"
+  strip --strip-all -o "$out/$bin" "$out/$bin.sym"
 done
 echo "$out"
