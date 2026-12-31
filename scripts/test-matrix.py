@@ -7136,7 +7136,7 @@ REACH_REFUSED = [(f"run --write {path} /bin/lua\r", "what is in .nacre is the sh
 def reach_by_name(path):
     """The command for `path` of the pool by its volume name, which `volumes` said."""
     def typed(log):
-        pool = re.findall(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", log)[-1]
+        pool = re.findall(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", log)[-1]
         return f"run --write {pool}:{path} /bin/lua\r"
     return typed
 
