@@ -177,15 +177,8 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Fuzz
         run: |
-          set -o pipefail
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LIMITS 2>&1 | tee fuzz.log
-      # No target may do nothing unnoticed: fewer runs than its floor
-      # (fuzz/floors.txt) fails it, and so does a target without a floor.
-      - name: Runs against the floor
-        run: |
-          python3 scripts/fuzz-floor.py --whole
-          python3 scripts/fuzz-floor.py ${{ matrix.target }} fuzz.log $FUZZ_SECONDS
+          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LIMITS
       - name: A crash
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

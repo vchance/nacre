@@ -2,7 +2,8 @@
 """The nightly's check that a fuzz target did its work (fuzz/floors.txt).
 
     fuzz-floor.py TARGET LOG SECONDS   the runs libFuzzer reports are at least the
-                                       target's floor, scaled to the seconds it ran
+                                       target's floor, scaled to the seconds it ran,
+                                       and its coverage is at least its floor
     fuzz-floor.py --whole              every target of fuzz/Cargo.toml and of the
                                        nightly's matrix has a floor, and the other way
 
@@ -22,8 +23,8 @@ def floors():
         for line in f:
             line = line.strip()
             if line and not line.startswith("#"):
-                name, runs = line.split()
-                table[name] = int(runs)
+                name, runs, coverage = line.split()
+                table[name] = (int(runs), int(coverage))
     return table
 
 
@@ -57,17 +58,28 @@ def check(target, log, seconds):
     if target not in table:
         return [f"{target} has no floor in fuzz/floors.txt"]
     with open(log, errors="replace") as f:
-        done = re.findall(r"Done (\d+) runs in (\d+) second", f.read())
+        text = f.read()
+    done = re.findall(r"Done (\d+) runs in (\d+) second", text)
     if not done:
         return [f"{target}: libFuzzer said no 'Done N runs' (it did not finish its time)"]
     runs, took = int(done[-1][0]), int(done[-1][1])
     # The seconds it took, not the seconds it was asked for: it stops a second late.
-    floor = table[target] * max(took, seconds) // BASE
-    if runs < floor:
-        return [f"{target}: {runs} runs in {took} s, below its floor of {floor} (fuzz/floors.txt): "
-                "idle, stopped at a first check, or far slower than it was"]
-    print(f"{target}: {runs} runs in {took} s, floor {floor}")
-    return []
+    runs_floor = table[target][0] * max(took, seconds) // BASE
+    problems = []
+    if runs < runs_floor:
+        problems.append(f"{target}: {runs} runs in {took} s, below its floor of {runs_floor} (fuzz/floors.txt): "
+                        "idle, or far slower than it was")
+    # The line libFuzzer ends with: `#N DONE cov: C ft: ...`.
+    ended = re.findall(r"DONE\s+cov: (\d+)", text)
+    if not ended:
+        problems.append(f"{target}: libFuzzer said no 'DONE cov' line")
+    else:
+        coverage = int(ended[-1])
+        if coverage < table[target][1]:
+            problems.append(f"{target}: coverage {coverage}, below its floor of {table[target][1]} (fuzz/floors.txt): "
+                            "stopped at a first check, or its seeds no longer fit")
+        print(f"{target}: {runs} runs in {took} s (floor {runs_floor}), coverage {coverage} (floor {table[target][1]})")
+    return problems
 
 
 def main(argv):
