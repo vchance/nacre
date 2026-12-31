@@ -444,6 +444,7 @@ fn never_purge_versions_outlive_a_full_pool() {
     fs.commit(t, Durability::Durable).unwrap();
     assert_eq!(fs.stat(None, &precious).unwrap().flags, FileFlags::NONE);
     fs.drop_commit(first).unwrap();
+    fs.checkpoint().unwrap();
     sound(&mut fs).unwrap();
     let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
     sound(&mut fs).unwrap();
