@@ -261,16 +261,22 @@ stick.
   digest over every file of the `rust-src` library (`scripts/rust-std.py digest`), taken of the copy that is compiled, before
   it is edited; the script refuses to build from any other. The edits to it are in the script, each found exactly once or
   nothing is built. To raise the release: change the pin, read the changes to the places edited, write the new digest.
-- **The crates.** `rust-std/crates.txt` lists what is compiled from crates.io, by name, version and licence: `cfg-if`,
-  `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and SHA-256 are in the
-  library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. The script refuses a build **of `hello`**
-  with another crate, version or licence text in its `Cargo.toml`; another program is not held to the list yet, and one with
-  dependencies of its own needs that first. `compiler_builtins`, `std_detect` and the rest of the library are part of
-  `rust-src`, under the digest.
-- **Checked** once a day (`daily.yml`, job `third-party`, `scripts/rust-std.py verify`): each of those crates' archives is
-  downloaded from crates.io, its SHA-256 compared with the lock's, and its files compared with the folder compiled from: a
-  changed, missing or added file fails the step. The next step runs `cargo deny check advisories` on the library's whole
-  lock, which also holds crates of other systems that are not compiled for Nacre.
+- **The crates.** `rust-std/crates.txt` lists what the library's build takes from crates.io, by name, version and licence:
+  `cfg-if`, `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and
+  SHA-256 are in the library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. A program (a
+  folder of `rust-std/` with a `Cargo.toml`) lists those of its own in `crates.txt` beside it, held by its own
+  `Cargo.lock`. The script refuses a build of **any program** whose compiled crates are not these two lists, no more and
+  no fewer, in name, version or licence text; one that compiles a crate from another registry, from git or from a folder
+  outside the repository; and, before anything is fetched, a lock file with another source than crates.io. A crate's build
+  script or macro runs on the machine that builds before the lists are compared: what a new one adds is read in the change
+  to the lock file.
+  `compiler_builtins`, `std_detect` and the rest of the library are part of `rust-src`, under the digest.
+- **Checked** on a change to `rust-std/`, the script or `deny.toml`, before it is merged (`ci.yml`, job `third-party`), and
+  once a day (`daily.yml`, job `third-party`). `scripts/rust-std.py verify` builds every program and downloads each outside
+  crate's archive from crates.io, compares its SHA-256 with the lock's, and its files with the folder compiled from: a
+  changed, missing or added file fails the step. `scripts/rust-std.py deny` runs `cargo deny`: the advisories of the
+  library's whole lock (which also holds crates of other systems that are not compiled for Nacre), and for every program
+  its advisories, licences, bans and sources (`deny.toml`).
 - **Not done:** no `THIRD-PARTY-NOTICES` for a program built this way; one that is shipped needs it.
 
 ## Wasmtime

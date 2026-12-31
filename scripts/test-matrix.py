@@ -6998,7 +6998,7 @@ def std_hello_case(elf):
         (["hello from std: 3 arguments", "argument 0: [/bin/hello]", "argument 1: [7]", "argument 2: [two words]",
           "exiting with 7", posix_said(1, "hello", 7), "> "], "run /bin/hello\r"),
         (["hello from std: 1 arguments", 'counted: [("one", 1), ("three", 3), ("two", 2)]',
-          "on the error stream: nacre", "a file: Err(Unsupported)", "a thread: Err(Unsupported)",
+          "on the error stream: nacre", "10 ms passed, never backwards: true", "a file: Err(Unsupported)", "a thread: Err(Unsupported)",
           "a connection: Err(Unsupported)", "input: Err(Unsupported)", "the last line has no end of its own",
           posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
