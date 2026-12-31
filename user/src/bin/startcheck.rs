@@ -265,8 +265,10 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     Ok(u32::from(wrong != 0))
 }
 
-/// Domains, then threads, then endpoints, each until the kernel refuses: a
-/// program's budget pays for them, and nothing else limits how many it makes.
+/// Domains, then threads, then endpoints and DMA spaces, each until the kernel
+/// refuses: what a program may take of the kernel's fixed tables is its budget's
+/// share (`LIMITS`); a program the shell starts has one domain, its own, and
+/// four threads.
 fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
     let budget = abi::BUDGET_SLOT as u64;
     // Before the rest is taken.
@@ -295,6 +297,14 @@ fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
         }
     };
     writeln!(console, "startcheck: took {endpoints} endpoints, then {why:?}")?;
+    let mut spaces = 0;
+    let why = loop {
+        match user::dma_create(budget) {
+            Ok(_) => spaces += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {spaces} DMA spaces, then {why:?}")?;
     writeln!(console, "startcheck: holding")?;
     hold(console, asleep);
     Ok(0)
