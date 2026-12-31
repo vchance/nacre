@@ -178,7 +178,7 @@ fn look(path: &std::path::Path, saves: &[&str]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 4 && args[1] == "serve" {
+    if args.len() == 5 && args[1] == "serve" {
         serve(args[2].as_ref(), &args[3], args[4] == "new");
         return;
     }
@@ -189,7 +189,7 @@ fn main() {
     // written early.
     let saves = ["first", "second", "third", "fourth"];
     for (n, save) in saves.iter().enumerate() {
-        let status = std::process::Command::new(&args[0]).arg("serve").arg(&path).arg(save).arg(if n < 2 { "old" } else { "new" }).status().unwrap();
+        let status = std::process::Command::new(&args[0]).env("NACRE_CP", "1").arg("serve").arg(&path).arg(save).arg(if n < 2 { "old" } else { "new" }).status().unwrap();
         println!("run {}: {status}", n + 1);
         look(&path, &saves[..=n]);
     }

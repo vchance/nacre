@@ -2172,7 +2172,9 @@ impl<D: BlockDevice> Fs<D> {
 
     fn checkpoint_now(&mut self) -> Result<u64, Error> {
         let k = self.next();
-        std::eprintln!("CP {k} begins: {} free blocks, {} waiting blocks, {} dirty, {} nodes held", self.st.space.free_blocks, self.st.space.waiting_blocks, self.vol_dirty, self.pool.dirty_nodes());
+        if std::env::var_os("NACRE_CP").is_some() {
+ std::eprintln!("CP {k} begins: {} free blocks, {} waiting blocks, {} dirty, {} nodes held", self.st.space.free_blocks, self.st.space.waiting_blocks, self.vol_dirty, self.pool.dirty_nodes());
+ }
         // An instance's first writes may go over blocks the last one wrote and
         // never flushed: no block is written twice between flushes.
         if self.doubt.is_some() {
@@ -2228,7 +2230,9 @@ impl<D: BlockDevice> Fs<D> {
                 break;
             }
             let (free, waiting) = self.st.space.take_touched();
-            std::eprintln!("CP {k} round {rounds}: {} free and {} waiting entries, {} nodes held", free.len(), waiting.len(), self.pool.dirty_nodes());
+            if std::env::var_os("NACRE_CP").is_some() {
+ std::eprintln!("CP {k} round {rounds}: {} free and {} waiting entries, {} nodes held", free.len(), waiting.len(), self.pool.dirty_nodes());
+ }
             let mut done = 0usize;
             for (start, now) in free {
                 let at = key(table::FREE, &[start], &[]);
@@ -2239,7 +2243,9 @@ impl<D: BlockDevice> Fs<D> {
                 self.write_early(k)?;
                 done += 1;
                 if done % 2048 == 0 {
-                    std::eprintln!("CP {k}: {done} applied, {} nodes held", self.pool.dirty_nodes());
+                    if std::env::var_os("NACRE_CP").is_some() {
+ std::eprintln!("CP {k}: {done} applied, {} nodes held", self.pool.dirty_nodes());
+ }
                 }
             }
             for ((sequence, start), now) in waiting {
@@ -2251,7 +2257,9 @@ impl<D: BlockDevice> Fs<D> {
                 self.write_early(k)?;
                 done += 1;
                 if done % 2048 == 0 {
-                    std::eprintln!("CP {k}: {done} applied, {} nodes held", self.pool.dirty_nodes());
+                    if std::env::var_os("NACRE_CP").is_some() {
+ std::eprintln!("CP {k}: {done} applied, {} nodes held", self.pool.dirty_nodes());
+ }
                 }
             }
             rounds += 1;
@@ -2259,7 +2267,9 @@ impl<D: BlockDevice> Fs<D> {
                 return Err(Error::Corrupt("the free table does not settle"));
             }
         }
-        std::eprintln!("CP {k} settled after {rounds} rounds, {} nodes held", self.pool.dirty_nodes());
+        if std::env::var_os("NACRE_CP").is_some() {
+ std::eprintln!("CP {k} settled after {rounds} rounds, {} nodes held", self.pool.dirty_nodes());
+ }
         self.pool.frozen = false;
         let (root, nodes) = self.pool.flush(&mut self.st, k)?;
         self.st.writing = None;
