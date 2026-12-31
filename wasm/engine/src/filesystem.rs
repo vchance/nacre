@@ -12,9 +12,10 @@
 //! - Nothing given means no preopens: `get-directories` is the empty list, and no descriptor can exist.
 //! - Open descriptors: [`MOST_OPEN`] (of the session's 32 handles); a read or write is [`STEP`] bytes at most at a time.
 //!
-//! **What the service cannot do is refused plainly:** hard links, symbolic links, setting times, a hash that names the object, and a
-//! rename over a name that exists (`exist`). Times in `stat` are absent. `is-same-object` is true only for the same handle, so two
-//! opens of one file differ. Nothing is pretended.
+//! **What the service cannot do is refused plainly:** hard links, symbolic links, setting times, and a
+//! rename over a name that exists (`exist`). Times in `stat` are absent. The hash of `metadata-hash` and `is-same-object` are of the
+//! *name* below the folder, not of the object (the service has no number for a file that is the same in two sessions), so two
+//! names of one file differ. The C library asks for it for every `stat` and entry of a folder. Nothing is pretended.
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
@@ -425,6 +426,24 @@ impl<T> Locked<T> {
     }
 }
 
+/// The number of the name `name` below what has the number `ident`.
+fn chain(ident: u64, name: &str) -> u64 {
+    let mut h = ident.wrapping_mul(0x0100_0000_01b3) ^ 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes().chain(core::iter::once(b'/')) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn ident_of(base: u64, names: &[String]) -> u64 {
+    names.iter().fold(base, |h, name| chain(h, name))
+}
+
+fn hash_value(ident: u64) -> MetadataHashValue {
+    MetadataHashValue { lower: ident, upper: !ident.rotate_left(17) }
+}
+
 /// What a descriptor of the component is.
 #[derive(Clone, Copy)]
 struct Desc {
@@ -435,6 +454,9 @@ struct Desc {
     write: bool,
     /// Below a folder given for reading: nothing that changes anything is passed on, whatever else.
     read_only: bool,
+    /// A number for the name it was reached by, below its folder: a hash of the folder's name and the names down to it
+    /// (`metadata-hash`, `is-same-object`). It names a path, not an object: two names of one file differ, and a file renamed keeps it.
+    ident: u64,
     /// Counts against [`MOST_OPEN`] (the folders themselves do not, but have a limit of their own).
     counted: bool,
 }
@@ -566,6 +588,7 @@ impl Fs {
                     read: true,
                     write: root.write,
                     read_only: !root.write,
+                    ident: chain(0, &root.name),
                     counted: false,
                 });
                 list.push((Resource::new_own(rep), root.name.clone()));
@@ -635,12 +658,14 @@ impl Fs {
             }
             let path = parse(path)?;
             let read = flags.contains(DescriptorFlags::READ) || !(write || mutate);
+            let ident = ident_of(base.ident, &path.names);
             let made = |handle: u64, folder: bool| Desc {
                 handle,
                 folder,
                 read,
                 write: write || mutate,
                 read_only: base.read_only,
+                ident,
                 counted: true,
             };
             // The folder itself, once more.
@@ -799,9 +824,27 @@ impl Fs {
 
     fn same(&self, rep: u32, other: u32) -> (bool,) {
         (self.inner.with(|i| match (i.desc(rep), i.desc(other)) {
-            (Ok(a), Ok(b)) => a.handle == b.handle,
+            (Ok(a), Ok(b)) => a.ident == b.ident,
             _ => false,
         }),)
+    }
+
+    fn metadata_hash(&self, rep: u32) -> (Plain<MetadataHashValue>,) {
+        (self.inner.with(|i| i.desc(rep)).map(|d| hash_value(d.ident)).map_err(Into::into),)
+    }
+
+    /// The hash of a name that is there.
+    fn metadata_hash_at(&self, rep: u32, path: &str) -> (Plain<MetadataHashValue>,) {
+        let r = self.inner.with(|i| {
+            let d = i.desc(rep)?;
+            if !d.folder {
+                return Err(Errno::NotDirectory);
+            }
+            let path = parse(path)?;
+            i.stat_of(&d, &path)?;
+            Ok(hash_value(ident_of(d.ident, &path.names)))
+        });
+        (r.map_err(Into::into),)
     }
 
     fn ok(&self, rep: u32) -> (Plain<()>,) {
@@ -1084,6 +1127,8 @@ fn add_types(i: &mut wasmtime::component::LinkerInstance<'_, ()>, fs: &Arc<Fs>) 
     op!(i, fs, "[method]descriptor.remove-directory-at", (this, path) => (D, String), |f| f.remove_at(this.rep(), &path, true));
     op!(i, fs, "[method]descriptor.unlink-file-at", (this, path) => (D, String), |f| f.remove_at(this.rep(), &path, false));
     op!(i, fs, "[method]descriptor.rename-at", (this, old, to, new) => (D, String, D, String), |f| f.rename_at(this.rep(), &old, to.rep(), &new));
+    op!(i, fs, "[method]descriptor.metadata-hash", (this,) => (D,), |f| f.metadata_hash(this.rep()));
+    op!(i, fs, "[method]descriptor.metadata-hash-at", (this, _p, path) => (D, PathFlags, String), |f| f.metadata_hash_at(this.rep(), &path));
     op!(i, fs, "[method]descriptor.is-same-object", (this, other) => (D, D), |f| f.same(this.rep(), other.rep()));
     // What the service cannot do.
     op!(i, fs, "[method]descriptor.set-times", (this, _a, _m) => (D, NewTimestamp, NewTimestamp), |f| f.unsupported::<()>(this.rep()));
@@ -1091,8 +1136,6 @@ fn add_types(i: &mut wasmtime::component::LinkerInstance<'_, ()>, fs: &Arc<Fs>) 
     op!(i, fs, "[method]descriptor.link-at", (this, _p, _old, _d, _new) => (D, PathFlags, String, D, String), |f| f.unsupported::<()>(this.rep()));
     op!(i, fs, "[method]descriptor.symlink-at", (this, _old, _new) => (D, String, String), |f| f.unsupported::<()>(this.rep()));
     op!(i, fs, "[method]descriptor.readlink-at", (this, _path) => (D, String), |f| f.unsupported::<String>(this.rep()));
-    op!(i, fs, "[method]descriptor.metadata-hash", (this,) => (D,), |f| f.unsupported::<MetadataHashValue>(this.rep()));
-    op!(i, fs, "[method]descriptor.metadata-hash-at", (this, _p, _path) => (D, PathFlags, String), |f| f.unsupported::<MetadataHashValue>(this.rep()));
 
     // Plain functions in the WIT: they make a stream and its future, and return.
     let f = fs.clone();

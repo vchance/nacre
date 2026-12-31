@@ -96,6 +96,9 @@ pub fn run() {
         show("in: symlink", ro.symlink_at("a".to_string(), "l".to_string()).await);
         show("in: readlink", ro.readlink_at("a".to_string()).await);
         show("in: metadata hash", ro.metadata_hash().await);
+        show("in: metadata hash of a", ro.metadata_hash_at(PathFlags::empty(), "a".to_string()).await);
+        show("in: metadata hash of zzz", ro.metadata_hash_at(PathFlags::empty(), "zzz".to_string()).await);
+        show("in: metadata hash outside", ro.metadata_hash_at(PathFlags::empty(), "../secret".to_string()).await);
         // The number of open files is bounded.
         let mut held = Vec::new();
         let mut why = "none";
