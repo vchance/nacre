@@ -790,7 +790,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         let read_only = device.info().read_only || was_read_only;
         self.reopened_flushed = flushed;
-        match Fs::open(device, OpenOptions { read_only, ..OpenOptions::default() }) {
+        match Fs::open(device, OpenOptions { read_only, ..crate::open::options() }) {
             Ok(fs) => {
                 let info = fs.info();
                 self.loss_read_only = info.read_only;
@@ -895,11 +895,11 @@ impl<D: BlockDevice + Clone> Service<D> {
             session.maps.clear();
         }
         self.unproven = true;
-        let only_reading = OpenOptions { read_only: true, ..OpenOptions::default() };
+        let only_reading = OpenOptions { read_only: true, ..crate::open::options() };
         self.fs = if read_only {
             Fs::open(device, only_reading).ok()
         } else {
-            Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
+            Fs::open(device, crate::open::options()).or_else(|_| Fs::open(spare, only_reading)).ok()
         };
         // A drive that now shows no trace of the checkpoint the pool was at
         // (both copies of its root record read wrong) shows an older pool.
