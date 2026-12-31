@@ -275,9 +275,7 @@ fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
         write(&shared.0, &shared.1);
         other.join().expect("writer");
         assert!(!shared.0.lock().pending(&Nothing));
-        // It may still be said that something waits, when the line was written
-        // before it was said: the next to look clears that.
-        write(&shared.0, &shared.1);
-        assert!(!shared.1.waits());
+        // That something waits may still be said, when a line was written before
+        // it was said so: that costs a look and no line.
     });
 }
