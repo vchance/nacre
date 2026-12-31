@@ -6,26 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  std:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Digest and target specification
-        run: |
-          echo "digest $(python3 scripts/rust-std.py digest | tail -1)"
-          python3 scripts/rust-std.py digest | tail -1 > rust-std/library.sha256
-          (cd rust-std && RUSTC_BOOTSTRAP=1 rustc -Zunstable-options --print target-spec-json --target x86_64-unknown-none)
-          ls "$(cd rust-std && rustc --print sysroot)/lib/rustlib/src/rust/library/vendor" | head -50
-      - name: Build hello
-        run: |
-          python3 scripts/rust-std.py build || true
-          f=rust-std/hello
-          ls -l target/rust-std/build/hello/x86_64-unknown-nacre/release/hello
-          readelf -hl target/rust-std/build/hello/x86_64-unknown-nacre/release/hello
-          readelf -d target/rust-std/build/hello/x86_64-unknown-nacre/release/hello | head -20
-      - name: Outside crates
-        run: python3 scripts/rust-std.py verify || true
   trial-nacre:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -54,13 +34,6 @@ jobs:
               echo "--- called from"
               nm -C $d/w0-compile | grep -E "Instant.*now|SystemTime|available_parallelism" | cut -c1-200
             else
-              grep -E "^error|undefined symbol|^ +-->|panicked|rust-lld" build.log | cut -c1-250 | head -80
+              grep -v "Compiling\|Downloaded\|Downloading" build.log | cut -c1-200 | grep -v "^ *|\|^$" | head -150
             fi
           done
-  trial-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Peak memory on Linux
-        run: rust-std-trial/measure.sh
