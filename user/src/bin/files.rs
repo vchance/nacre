@@ -101,6 +101,10 @@ fn main(argument: usize) {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
         },
+        wiring::ROLE_MAPBENCH => match mapbench() {
+            Ok(()) => println!("mapbench: done"),
+            Err(error) => println!("mapbench: WRONG, {error}"),
+        },
         wiring::ROLE_GREEDY => match greedy() {
             Ok(()) => {}
             Err(error) => println!("filegreedy: WRONG, {error:?}"),
@@ -2895,6 +2899,264 @@ fn between() -> Result<(), Refused> {
     let lost = session.create(ROOT, t, "between-lost", kind::FILE, 0, false)?;
     session.write(lost, t, 0, b"never committed", false)?;
     call(wiring::REPORT, &Message::new(wiring::READY, [0; 4]), 0, NEVER).map_err(Refused::Call)?;
+    Ok(())
+}
+
+
+// ---- the cost of a fault against READ (docs/plan-mapped-files-1.md, step 0) ----
+//
+// One file of 1 MiB, written once. A worker thread reads it through a region
+// of 256 pages whose pager is this program's main thread, which fills pages
+// from the file service (`MAP_PAGE`, one call a page, as built) or, in the
+// "no fill" cases, from a frame of its own with no call to the service. The
+// same bytes are read with `READ` in 4, 16 and 64 KiB requests. Every figure is
+// printed whole: nothing is averaged but by the reader. It changes nothing in
+// the service, the kernel or the ABI.
+
+const MB_PAGES: usize = 256;
+const MB_BADGE: u64 = 91;
+const MB_JUMPS: usize = 64;
+const MB_REPS: usize = 6;
+const MB_SEQ: u64 = 1;
+const MB_JUMP: u64 = 2;
+const MB_EXIT: u64 = 3;
+static MB_KIND: AtomicU64 = AtomicU64::new(0);
+static MB_NS: AtomicU64 = AtomicU64::new(0);
+static MB_SUM: AtomicU64 = AtomicU64::new(0);
+static MB_GO: AtomicU64 = AtomicU64::new(0);
+static MB_END: AtomicU64 = AtomicU64::new(0);
+static MB_DONE: AtomicBool = AtomicBool::new(false);
+
+/// The byte at `offset` of the bench's file.
+fn mb_byte(offset: u64) -> u8 {
+    (offset.wrapping_mul(2654435761) >> 7) as u8
+}
+
+/// The little-endian word at byte `offset`.
+fn mb_word(offset: u64) -> u64 {
+    (0..8).fold(0u64, |word, i| word | u64::from(mb_byte(offset + i)) << (8 * i))
+}
+
+/// The page the `i`-th jump goes to: no two of 256 alike, never the next.
+fn mb_page(i: usize) -> usize {
+    (i * 101 + 7) % MB_PAGES
+}
+
+fn mb_sum(bytes: &[u8]) -> u64 {
+    bytes.chunks_exact(8).fold(0u64, |sum, c| sum.wrapping_add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])))
+}
+
+/// What a whole pass over the file, and a jumping pass, must add up to.
+fn mb_expected() -> (u64, u64) {
+    let whole = (0..(MB_PAGES * PAGE / 8) as u64).fold(0u64, |sum, w| sum.wrapping_add(mb_word(w * 8)));
+    let jumps = (0..MB_JUMPS).fold(0u64, |sum, i| sum.wrapping_add(mb_word((mb_page(i) * PAGE + (i % 512) * 8) as u64)));
+    (whole, jumps)
+}
+
+/// The thread that touches the region and times itself.
+extern "C" fn mb_worker(_: usize) -> ! {
+    let at = wiring::BENCH_AT.here() as *const u64;
+    loop {
+        let _ = user::wait(MB_GO.load(Ordering::Relaxed));
+        let kind = MB_KIND.load(Ordering::Relaxed);
+        if kind == MB_EXIT {
+            break;
+        }
+        let mut sum = 0u64;
+        let start = clock();
+        // SAFETY: the parent reserved MB_PAGES pages here, read only. The pager
+        // maps a frame before it answers; a fault it cannot answer ends us.
+        unsafe {
+            if kind == MB_SEQ {
+                for w in 0..MB_PAGES * PAGE / 8 {
+                    sum = sum.wrapping_add(at.add(w).read_volatile());
+                }
+            } else {
+                for i in 0..MB_JUMPS {
+                    sum = sum.wrapping_add(at.add(mb_page(i) * (PAGE / 8) + i % 512).read_volatile());
+                }
+            }
+        }
+        MB_NS.store(clock() - start, Ordering::Relaxed);
+        MB_SUM.store(sum, Ordering::Relaxed);
+        MB_DONE.store(true, Ordering::Release);
+        let _ = user::signal(MB_END.load(Ordering::Relaxed));
+    }
+    user::thread_exit()
+}
+
+/// "first" is the first pass; "again" the others: smallest, middle, largest.
+fn mb_say(what: &str, times: &[u64], faults: u64, calls: &str) {
+    let mut rest = [0u64; MB_REPS - 1];
+    rest.copy_from_slice(&times[1..]);
+    rest.sort_unstable();
+    println!("mapbench: {what}: first {} ns, again {} / {} / {} ns, {faults} faults, {calls}",
+        times[0], rest[0], rest[MB_REPS / 2 - 1], rest[MB_REPS - 2]);
+}
+
+/// `READ` of the whole file in requests of `size` bytes, or `MB_JUMPS` single pages.
+fn mb_reads(session: &mut Session, file: u64, size: usize, jump: bool, buffer: &mut [u8]) -> Result<[u64; MB_REPS], &'static str> {
+    let (whole, jumps) = mb_expected();
+    let mut times = [0u64; MB_REPS];
+    for time in times.iter_mut() {
+        let mut sum = 0u64;
+        let start = clock();
+        if jump {
+            for i in 0..MB_JUMPS {
+                let got = session.read(file, 0, (mb_page(i) * PAGE) as u64, &mut buffer[..PAGE]).map_err(|_| "a read failed")?;
+                if got != PAGE {
+                    return Err("a short read");
+                }
+                let at = (i % 512) * 8;
+                sum = sum.wrapping_add(mb_sum(&buffer[at..at + 8]));
+            }
+        } else {
+            for offset in (0..MB_PAGES * PAGE).step_by(size) {
+                let got = session.read(file, 0, offset as u64, &mut buffer[..size]).map_err(|_| "a read failed")?;
+                if got != size {
+                    return Err("a short read");
+                }
+                sum = sum.wrapping_add(mb_sum(&buffer[..size]));
+            }
+        }
+        *time = clock() - start;
+        if sum != if jump { jumps } else { whole } {
+            return Err("READ gave other bytes than were written");
+        }
+    }
+    Ok(times)
+}
+
+fn mb_frame(page: usize) -> &'static mut [u8; PAGE] {
+    // SAFETY: FRAME maps the source object, MB_PAGES pages. Only this thread
+    // writes a frame, and only while the region has no entry for it.
+    unsafe { &mut *((FRAME.here() + page * PAGE) as *mut [u8; PAGE]) }
+}
+
+/// One pass of the worker over the region while this thread is the pager.
+/// `fill` is how many pages one answer maps; `from_file` says whether they
+/// are read from the service first. Returns (ns, faults, sum).
+fn mb_pass(
+    file: &mut user::files::DemandMapping<'_>, endpoint: u64, answer: u64, kind: u64, fill: usize, from_file: bool, unmap: bool,
+) -> Result<(u64, u64, u64), &'static str> {
+    if unmap {
+        while !user::pager::unmap_step(wiring::REGION, 0, MB_PAGES as u64).map_err(|_| "unmap")? {}
+    }
+    MB_DONE.store(false, Ordering::Relaxed);
+    MB_KIND.store(kind, Ordering::Relaxed);
+    user::signal(MB_GO.load(Ordering::Relaxed)).map_err(|_| "go")?;
+    let mut faults = 0u64;
+    let mut pending: Option<Message> = None;
+    let mut deadline = clock() + 2_000_000;
+    loop {
+        let got = match pending.take() {
+            Some(answered) => user::reply_receive(endpoint, answer, &answered, 0, deadline),
+            None => receive(endpoint, answer, 0, deadline),
+        };
+        match got {
+            Ok(got) => {
+                let fault = user::pager::Request::of(&got.message).ok_or("not a region fault")?;
+                if fault.badge != MB_BADGE || fault.access != abi::fault::access::READ {
+                    return Err("a fault that is not a read of ours");
+                }
+                let first = fault.page as usize / fill * fill;
+                let count = fill.min(MB_PAGES - first);
+                if from_file {
+                    for page in first..first + count {
+                        file.page(page as u64, mb_frame(page)).map_err(|_| "MAP_PAGE failed")?;
+                    }
+                }
+                user::pager::map(wiring::REGION, first as u64, 0, first as u64, count as u64, abi::access::READ_ONLY)
+                    .map_err(|_| "REGION_MAP failed")?;
+                faults += 1;
+                pending = Some(user::pager::retry());
+            }
+            Err(Error::TimedOut) => {
+                if MB_DONE.load(Ordering::Acquire) {
+                    break;
+                }
+                deadline = clock() + 2_000_000;
+            }
+            Err(_) => return Err("the pager's receive failed"),
+        }
+    }
+    wait_until(MB_END.load(Ordering::Relaxed), 0, clock() + 5_000_000_000).map_err(|_| "the worker did not say it was done")?;
+    Ok((MB_NS.load(Ordering::Relaxed), faults, MB_SUM.load(Ordering::Relaxed)))
+}
+
+fn mb_faults(
+    what: &str, file: &mut user::files::DemandMapping<'_>, endpoint: u64, answer: u64, kind: u64, fill: usize, from_file: bool,
+) -> Result<(), &'static str> {
+    let (whole, jumps) = mb_expected();
+    let mut times = [0u64; MB_REPS];
+    let mut faults = 0;
+    for time in times.iter_mut() {
+        let (ns, count, sum) = mb_pass(file, endpoint, answer, kind, fill, from_file, true)?;
+        if from_file && sum != if kind == MB_SEQ { whole } else { jumps } {
+            return Err("a fault gave other bytes than were written");
+        }
+        *time = ns;
+        faults = count;
+    }
+    mb_say(what, &times, faults, if from_file { "1 MAP_PAGE and 1 copy a page, 1 REGION_MAP a fault" } else { "no call to the service, 1 REGION_MAP a fault" });
+    Ok(())
+}
+
+fn mapbench() -> Result<(), &'static str> {
+    let refused = |_| "a request failed";
+    let mut session = Session::open(wiring::SERVICE).map_err(refused)?;
+    let file = session.create(ROOT, 0, "mapbench", kind::FILE, 0, false).map_err(refused)?;
+    let piece = 32 * 1024;
+    let mut bytes = vec![0u8; piece];
+    let mut landed = None;
+    for start in (0..MB_PAGES * PAGE).step_by(piece) {
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = mb_byte((start + i) as u64);
+        }
+        landed = Some(session.write(file, 0, start as u64, &bytes, start + piece == MB_PAGES * PAGE).map_err(refused)?);
+    }
+    let version = session.open_at(file, landed.ok_or("nothing written")?.commit).map_err(refused)?;
+    println!("mapbench: a file of {} KiB, {} reps of each case, clock in ns, a 4 KiB page", MB_PAGES * PAGE / 1024, MB_REPS);
+
+    let mut buffer = vec![0u8; BUFFER];
+    for size in [PAGE, 4 * PAGE, 16 * PAGE] {
+        let times = mb_reads(&mut session, version, size, false, &mut buffer)?;
+        mb_say(&format!("READ the whole file in {} KiB requests", size / 1024), &times, 0, &format!("{} calls", MB_PAGES * PAGE / size));
+    }
+    let times = mb_reads(&mut session, version, PAGE, true, &mut buffer)?;
+    mb_say(&format!("READ {MB_JUMPS} single pages, jumping about"), &times, 0, &format!("{MB_JUMPS} calls"));
+
+    let source = allocate(MB_PAGES).map_err(|_| "no source frames")?;
+    map(source, FRAME.at(MB_PAGES * PAGE)).map_err(|_| "could not map the source")?;
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let go = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let end = create_notification(BUDGET).map_err(|_| "no notification")?;
+    MB_GO.store(go, Ordering::Relaxed);
+    MB_END.store(end, Ordering::Relaxed);
+    user::pager::attach(wiring::REGION, [Some(source), None], endpoint, MB_BADGE).map_err(|_| "could not attach the pager")?;
+    let stack = allocate(8).map_err(|_| "no stack")?;
+    map(stack, VERSION_STACK.at(8 * PAGE)).map_err(|_| "could not map the stack")?;
+    let thread = user::thread_create(BUDGET).map_err(|_| "no thread")?;
+    user::thread_start(thread, mb_worker, VERSION_STACK.here() + 8 * PAGE, 0).map_err(|_| "could not start the worker")?;
+
+    let mut mapping = session.demand_mapping(version, 0, (MB_PAGES * PAGE) as u64, false).map_err(refused)?;
+    let (e, a) = (endpoint, answer);
+    mb_faults("fault, nothing read: 1 page a fault", &mut mapping, e, a, MB_SEQ, 1, false)?;
+    mb_faults("fault, nothing read: 16 pages a fault", &mut mapping, e, a, MB_SEQ, 16, false)?;
+    mb_faults("fault, whole file in order: 1 page a fault", &mut mapping, e, a, MB_SEQ, 1, true)?;
+    mb_faults("fault, whole file in order: 4 pages a fault", &mut mapping, e, a, MB_SEQ, 4, true)?;
+    mb_faults("fault, whole file in order: 16 pages a fault", &mut mapping, e, a, MB_SEQ, 16, true)?;
+    // Mapped already: no unmap before, so no fault at all.
+    let (ns, faults, _) = mb_pass(&mut mapping, e, a, MB_SEQ, 16, true, false)?;
+    println!("mapbench: the whole file again, all mapped: {ns} ns, {faults} faults");
+    mb_faults(&format!("fault, {MB_JUMPS} jumps: 1 page a fault"), &mut mapping, e, a, MB_JUMP, 1, true)?;
+    mb_faults(&format!("fault, {MB_JUMPS} jumps: 16 pages a fault"), &mut mapping, e, a, MB_JUMP, 16, true)?;
+    mb_faults(&format!("fault, nothing read, {MB_JUMPS} jumps: 1 page a fault"), &mut mapping, e, a, MB_JUMP, 1, false)?;
+
+    MB_KIND.store(MB_EXIT, Ordering::Relaxed);
+    user::signal(go).map_err(|_| "could not stop the worker")?;
+    drop(mapping);
     Ok(())
 }
 

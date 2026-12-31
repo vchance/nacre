@@ -1790,6 +1790,34 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         delete(slot).map_err(|_| "could not delete")?;
     }
 
+    // The cost of a fault answered by a pager in a program, against `READ`
+    // (`docs/plan-mapped-files-1.md`, step 0). It only measures: what goes wrong
+    // is said and the boot goes on.
+    {
+        let mut region = None;
+        let started = start_kept_then(boot, "mapbench", "files", wiring::ROLE_MAPBENCH as u64, &client[..1], PAGES, &mut |child| {
+            region = Some(user::pager::create(child, wiring::BENCH_AT.in_child(user::spawn::child_base(), 256 * 4096), 256,
+                abi::access::READ_ONLY, FILES_PATIENCE).and_then(|region| {
+                domain_give(child, region, wiring::REGION, user::rights::PAGE, 0)?;
+                Ok(region)
+            }));
+        });
+        match started {
+            Ok((bench, bench_budget)) => {
+                let give_up = clock() + FILES_PATIENCE;
+                while domain_info(bench).map_or(false, |info| info.state != abi::domain::state::ENDED) && clock() < give_up {}
+                if let Some(Ok(region)) = region {
+                    let _ = delete(region);
+                }
+                let _ = destroy(bench_budget);
+                for slot in [bench, bench_budget] {
+                    let _ = delete(slot);
+                }
+            }
+            Err(error) => println!("mapbench: WRONG, did not start: {error}"),
+        }
+    }
+
     // The first program whose grant has a cap (`docs/design-storage-fairness.md`),
     // with a number of its own, beside a grant without.
     let capped = user::files::proto::capped(FILES_GRANT + 0x1_0000, wiring::GREEDY_MIB);

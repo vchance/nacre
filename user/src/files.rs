@@ -38,6 +38,8 @@ pub mod wiring {
     /// In the test client only, a PAGE-only capability for a single file page.
     pub const REGION: u64 = 1;
     pub const REGION_AT: Spot = crate::spot!(0xa400_0000, 4096);
+    /// The mapping bench's region: 256 pages (`docs/plan-mapped-files-1.md`, step 0).
+    pub const BENCH_AT: Spot = crate::spot!(0xa700_0000, 256 * 4096);
     /// What it says.
     pub const READY: u32 = 0x4649_4c45;
     /// The program's argument: which of the four it is.
@@ -77,6 +79,9 @@ pub mod wiring {
     /// Stores all it may through a grant with a cap of `GREEDY_MIB`, and looks
     /// from another client's side what that did.
     pub const ROLE_GREEDY: usize = 13;
+    /// Times faults answered by a pager in this program against `READ`, on a
+    /// file of 1 MiB (`docs/plan-mapped-files-1.md`, step 0). Measures only.
+    pub const ROLE_MAPBENCH: usize = 14;
     /// In that program: a grant without a cap.
     pub const OTHER: u64 = 2;
     /// Its cap.
@@ -984,4 +989,4 @@ impl Drop for DemandMapping<'_> {
 }
 
 /// Where this module maps (`mapping::apart`).
-pub const SPOTS: &[crate::mapping::Spot] = &[wiring::REGION_AT, AT];
+pub const SPOTS: &[crate::mapping::Spot] = &[wiring::REGION_AT, wiring::BENCH_AT, AT];

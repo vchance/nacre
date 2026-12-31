@@ -1,0 +1,79 @@
+name: Mapbench
+
+# The measurement of docs/plan-mapped-files-1.md, step 0: a fault answered by a
+# pager in a program, against READ of the same bytes. It runs on a push of the
+# measuring branch only (a workflow that is not on master cannot be started by
+# hand) and is not a check of anything. `tcg` is QEMU's emulation, on x86 and on
+# Arm: counts and ratios at best. `kvm` is the runner's own x86 processor.
+# The figures are the `mapbench:` lines, printed at the end of each job.
+on:
+  push:
+    branches: [mapped-files-measure]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  tcg:
+    name: QEMU emulation, x86 and Arm
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU, firmware and device tree compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler
+      - name: x86
+        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-4
+      - name: Arm
+        if: ${{ !cancelled() }}
+        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =arm-virt-4
+      - name: The figures
+        if: ${{ !cancelled() }}
+        run: grep -H "mapbench:" target/matrix/*.log || true
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: mapbench-tcg
+          path: target/matrix/*.log
+          retention-days: 7
+
+  kvm:
+    name: x86 on the runner's own processor (KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NACRE_MATRIX_KVM: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU, OVMF and /dev/kvm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler
+          sudo chmod 666 /dev/kvm
+          lscpu | grep 'Model name'
+      - name: x86 under KVM
+        run: python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 1 --timeout 600 --only =x86-usb-q35-4-kvm
+      - name: The figures
+        if: ${{ !cancelled() }}
+        run: grep -H "mapbench:" target/matrix/*.log || true
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: mapbench-kvm
+          path: target/matrix/*.log
+          retention-days: 7

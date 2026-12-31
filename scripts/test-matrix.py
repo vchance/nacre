@@ -867,8 +867,9 @@ X86_ENTROPY = ()
 
 
 def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", release=False,
-        entropy=X86_ENTROPY, devices=(), dma=None):
-    """`dma` says what becomes of the `edu` test device among `devices`
+        entropy=X86_ENTROPY, devices=(), dma=None, accel=None):
+    """`accel` is QEMU's accelerator (`kvm`: the runner's own processor, for the
+    mapping bench, docs/plan-mapped-files-1.md; `NACRE_MATRIX_KVM`). `dma` says what becomes of the `edu` test device among `devices`
     (`check_dma`); the one where it is "trusted" boots the stick with the boot
     options. Of these machines one has a variant with the shell: its keyboard
     and serial interrupts then come through the interrupt remapping table."""
@@ -881,6 +882,8 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", 
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,drive=stick,removable=on",
     ]
+    if accel:
+        command += ["-accel", accel]
     if cpu:
         command += ["-cpu", cpu]
     for device in devices:
@@ -1005,7 +1008,12 @@ def machines():
         # seeded and says so, and the wall clock waits to be set.
         arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G", entropy=(), clock=0,
             note="Raspberry Pi 4: starts at EL2, spin-table cores, device tree from x0"),
-    ]
+    ] + ([
+        # Only where a job asks for it (it needs /dev/kvm): the same boot on the
+        # host's own processor, so that the mapping bench has real cycle costs.
+        x86("x86-usb-q35-4-kvm", 4, cpu="host", accel="kvm", entropy=("seed", "generator"),
+            note="the host's processor under KVM"),
+    ] if os.environ.get("NACRE_MATRIX_KVM") else [])
 
 
 def scale_machine(machine):
@@ -15304,9 +15312,12 @@ def check(text, cores, arm=False, machine=None, window=None):
             "filetest: 8 sessions open, and one more was refused",
             "filetest: done",
             "[kernel] filetest exited",
+            "mapbench: done",
             "[kernel] files destroyed with its budget",
             "root: the file service ran its test and went with its budget",
         ]
+    if "mapbench: WRONG" in text:
+        problems.append("the mapping bench reported an error")
     if "filetest: WRONG" in text or "files: WRONG" in text:
         problems.append("the file service or its test reported an error")
     if "(x86_64)" in text:
