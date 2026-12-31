@@ -1966,9 +1966,9 @@ impl System for Jobs {
             return Err(Refusal::Said("--policy takes a program that is a file"));
         }
         let Some(place) = self.free_place() else {
+            let most = self.running_most;
             return Err(self.cannot(format_args!(
-                "no room to start it: {} programs run already, the most this shell has places for (end one, or wait for one to end)",
-                self.running_most
+                "no room to start it: {most} programs run already, the most this shell has places for (end one, or wait for one to end)"
             )));
         };
         // The path as typed, then the words after it.
