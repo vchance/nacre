@@ -125,9 +125,11 @@ fn goes_on(image: &[u8], ok: bool, late: bool) {
     assert_eq!(sound(fs.device().image()), 3);
 }
 
-/// Some 200 of `0..n`, and the last eight.
+/// Some 200 of `0..n`, 30 in the short form of a pull request, and the last
+/// eight.
 fn some(n: u64) -> impl Iterator<Item = u64> {
-    let step = (n / 200).max(1) as usize;
+    let short = std::env::var("NACRE_SHORT").is_ok_and(|short| short == "1");
+    let step = (n / if short { 30 } else { 200 }).max(1) as usize;
     (0..n).step_by(step).chain(n.saturating_sub(8)..n)
 }
 
