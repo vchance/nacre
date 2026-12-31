@@ -485,8 +485,10 @@ impl Needs {
 const REFUSALS: usize = 8;
 /// The most changed nodes of the pool's tree a checkpoint holds before it
 /// writes them (`docs/design-checkpoint-memory.md`); none for the suites that
-/// try it, so that every checkpoint of theirs writes early.
-const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 0 } else { 256 };
+/// try it, so that every checkpoint of theirs writes early. A node of the free
+/// table takes up to some 56 KiB of heap, for all its 16 KiB on the drive: so
+/// many are under 2 MiB.
+const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 0 } else { 32 };
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;

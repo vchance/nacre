@@ -176,6 +176,8 @@ pub struct Rig {
     pub service: Service<Drive>,
     pub buffer: Vec<u8>,
     pub now: u64,
+    /// Nobody vouches for the time: nothing is dropped by age.
+    pub unconfirmed: bool,
 }
 
 impl Rig {
@@ -186,7 +188,7 @@ impl Rig {
         let seconds = 1_800_000_000 + (self.now / 1_000_000_000) as i64;
         let clock = Clock {
             monotonic: self.now,
-            wall: WallClock::Confirmed(seconds),
+            wall: if self.unconfirmed { WallClock::Unconfirmed } else { WallClock::Confirmed(seconds) },
             stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(seconds) },
         };
         let reply = self.service.request(slot, label, words, &mut self.buffer, &clock);
@@ -256,9 +258,14 @@ pub fn said(what: &str) {
 
 /// The service on `drive`, with every session open.
 pub fn start(drive: Drive) -> Rig {
+    start_with(drive, Config::F3)
+}
+
+/// [`start`], with the service set as `config` says.
+pub fn start_with(drive: Drive, config: Config) -> Rig {
     bound();
     let (fs, _) = nacre_files::open::open_pool(drive, None).unwrap_or_else(|_| panic!("the pool does not open"));
-    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1_000_000_000 };
+    let mut rig = Rig { service: Service::new(fs, config), buffer: vec![0; BUFFER], now: 1_000_000_000, unconfirmed: false };
     for n in 0..SESSIONS {
         let grant = (n as u64 + 1) << 16 | u64::from(Rights::ALL.0);
         assert_eq!(rig.service.open(grant, proto::VERSION, rig.now).unwrap().slot, n);
