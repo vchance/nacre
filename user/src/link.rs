@@ -243,6 +243,13 @@ pub mod shell {
     /// in [`TLS_CLOCK`]. It lends `tls` a `READ` copy of both for one fetch (`docs/design-tls.md` 4). The clock it uses itself, for `date`
     /// and, typed at its console, `date set` (7); it is lent to nothing. It holds them only in a kernel that has both a network and the image.
     pub const WITH_TLS: u64 = 1 << 12;
+    /// The shell's budget is [`PAGES_MORE`], not [`PAGES`]: a machine with
+    /// much memory. What it has beyond [`PAGES`] is for programs that were
+    /// asked for with `--mem`.
+    pub const WITH_MORE: u64 = 1 << 13;
+    /// Pages of the shell's budget, its own use included.
+    pub const PAGES: usize = 4096;
+    pub const PAGES_MORE: usize = 16384;
     pub const TLS_ENTROPY: u64 = 34;
     pub const TLS_CLOCK: u64 = 35;
     const _: () = assert!(TLS_CLOCK < abi::BUDGET_SLOT as u64 + 5 && TLS_ENTROPY > OFF_ANSWER);

@@ -1,5 +1,7 @@
 //! What joining costs the shell, counted by the allocator. The shell has 16 MiB
-//! for everything (`console::shell::MEM_MOST`): with a program file of 4 MiB,
+//! for everything on a small machine (`user::link::shell::PAGES`; a program
+//! file may be 8 MiB, and what it makes this crate collect is bounded whatever
+//! its size): with a program file of 4 MiB,
 //! 4 MiB of libraries and 4 MiB of files handed over, and the 2 MiB it splits
 //! off for the program, what is left beside its own image is little over 1 MiB,
 //! and a shell that runs out of it panics. So the files are bounded by what

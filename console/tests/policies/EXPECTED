@@ -20,8 +20,8 @@ list-of-numbers.toml: refused line 3: [permissions] fs.read: each entry of the l
 logging.toml: refused line 2: [permissions] logging: not for a program: it has its console
 memory-decimal.toml: refused line 2: [limits] memory: not a size: "8MiB", with KiB, MiB or GiB, or a number of bytes
 memory-fraction.toml: refused line 2: [limits] memory: not a value: "text", a whole number from 0, true, false or a list
-memory-little.toml: refused line 2: [limits] memory: a program here has 64 KiB to 16 MiB
-memory-much.toml: refused line 2: [limits] memory: a program here has 64 KiB to 16 MiB
+memory-little.toml: refused line 2: [limits] memory: a policy file gives 64 KiB to 16 MiB; only run --mem, without the file, gives more
+memory-much.toml: refused line 2: [limits] memory: a policy file gives 64 KiB to 16 MiB; only run --mem, without the file, gives more
 misspelt.toml: refused line 2: [permissions] fs.raed: unknown key
 monotonic.toml: refused line 2: [permissions] clocks: not supported yet
 net-list.toml: refused line 2: [permissions] net: it is "deny" or "linked"

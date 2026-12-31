@@ -135,8 +135,8 @@ impl Jobs {
     }
 
     /// Reads the file typed as `path` whole, as the first library.
-    fn read_typed(&mut self, path: &str, words: &'static storage::Words) -> Result<ProgramFile, Refusal> {
-        self.read_one(path, 0, storage::PROGRAM_MOST, words)?
+    fn read_typed(&mut self, path: &str, most: u64, words: &'static storage::Words) -> Result<ProgramFile, Refusal> {
+        self.read_one(path, 0, most, words)?
             .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))
     }
 
@@ -180,7 +180,7 @@ impl Jobs {
         };
         let mut now = None;
         if let Some(place) = place
-            && let Ok(file) = self.read_in(place, path, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
+            && let Ok(file) = self.read_in(place, path, 0, storage::LIBRARY_MOST, &storage::PROGRAM)?
         {
             now = Some(list::hash(read_bytes(0, &file)));
             let _ = user::delete(file.memory);
@@ -233,7 +233,7 @@ impl Jobs {
     }
 
     fn library_needs(&mut self, path: &str) -> Result<(), Refusal> {
-        let file = self.read_typed(path, &storage::PROGRAM)?;
+        let file = self.read_typed(path, storage::PROGRAM_MOST, &storage::PROGRAM)?;
         let done = self.say_needs(path, read_bytes(0, &file));
         let _ = user::delete(file.memory);
         done
@@ -284,7 +284,7 @@ impl Jobs {
     }
 
     fn library_add(&mut self, path: &str) -> Result<(), Refusal> {
-        let file = self.read_typed(path, &storage::ADDED)?;
+        let file = self.read_typed(path, storage::LIBRARY_MOST, &storage::ADDED)?;
         let done = self.add_read(path, read_bytes(0, &file), digest(0, &file));
         let _ = user::delete(file.memory);
         done
@@ -648,7 +648,7 @@ impl Jobs {
                 "{name} in {SHELLS} is damaged: its content is not what was added\n    library add FILE"
             );
             let interrupt = self.interrupt;
-            let file = match storage::read_library(&copy, FILES, interrupt, LIBRARIES[n], storage::PROGRAM_MOST - taken, &storage::LISTED) {
+            let file = match storage::read_library(&copy, FILES, interrupt, LIBRARIES[n], storage::LIBRARY_MOST - taken, &storage::LISTED) {
                 Ok(file) => file,
                 Err(Refusal::Said(why)) if why == storage::NOT_THERE || why == storage::LISTED.empty => {
                     return Err(self.cannot(format_args!("{damaged}")));

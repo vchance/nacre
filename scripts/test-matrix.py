@@ -7863,7 +7863,36 @@ def posix_stick_case(elf):
     return files, {"STARTCHK": elf, "IN": folder, "OUT.TXT": b"not handed over"}, run, script
 
 
-POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case}
+def limits_case(elf, large):
+    """The limits on a program file and on `--mem`, on a machine where the
+    shell has 16 MiB and, `large`, on one where it has 64
+    (docs/filesystem-service.md, "The shell's memory"). `full8` is `check`
+    with zeros after it, 8 MiB in all: what the loader does not read."""
+    most = elf + bytes((8 << 20) - len(elf))
+    script = [
+        (["nacre shell; type help", "> "], "run /bin/full8 exit 7\r"),
+        (["argument 0: [/bin/full8]", posix_said(1, "full8", 7), "> "], "run /bin/over\r"),
+        (["too large a program: 8 MiB at most", "> "], "run --mem 65M /bin/check\r"),
+        (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
+    ]
+    if large:
+        script += [
+            ([posix_said(2, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+            (["40000 KiB: got", posix_said(3, "check", 0), "> "], "run --mem 64M /bin/check\r"),
+            # The shell's own use comes out of its 64 MiB.
+            (["no room to start it", "> "], "run /bin/check heap 4096\r"),
+            (["4096 KiB: no memory", posix_said(4, "check", 1), "> "], None),
+        ]
+    else:
+        script += [
+            (["no room to start it", "> "], "run --mem 8M /bin/check heap 4096\r"),
+            (["4096 KiB: got", posix_said(2, "check", 0), "> "], None),
+        ]
+    return {"bin/check": elf, "bin/full8": most, "bin/over": most + b"\0"}, script
+
+
+POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case}
 
 
 def posix_machine(what, note):
@@ -7871,6 +7900,81 @@ def posix_machine(what, note):
     # The stick's line has the USB controllers of the `copy` lines.
     base = usb_keyboard_machine(name, "full", note) if what == "stick" else shell_files_machine()
     return dict(base, name=name, runner=run_posix, what=what, note=note)
+
+
+def with_memory(machine, memory):
+    """`machine` with `memory` of RAM."""
+    command = list(machine["command"])
+    command[command.index("-m") + 1] = memory
+    return dict(machine, command=command, ram=mib(memory))
+
+
+def limits_large_machine():
+    return with_memory(posix_machine("limits-large", "as x86-full-posix-limits, where the shell has 64 MiB"), "1G")
+
+
+def limits_restart_machine():
+    """The most that is reserved at once: the file service's 64 MiB, the
+    shell's 64 with a program of 48 in it, and then a driver (`vnet`) ended and
+    started again."""
+    machine = with_memory(shell_restart_machine("vnet"), "1G")
+    return dict(machine, name="x86-full-limits-restart", runner=run_limits_restart,
+                note="a program of 48 MiB stays while `vnet` faults and is restarted, on 1 GiB")
+
+
+def run_limits_restart(machine, name, log, timeout):
+    """One boot of `limits_restart_machine`."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    posix_pool(disk, {"bin/check": startcheck_elf()})
+    body = random.Random(11).randbytes(5_000)
+    web = Web({"/one": b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body})
+    at = f"http://10.0.2.2:{web.port}"
+    problems = []
+    script = [
+        (["nacre shell; type help", "> "], "run --mem 48M /bin/check wait\r"),
+        (["startcheck: waiting"], "\x1d"),
+        (["console taken back: 1 is still running", "> "], "lookup crash-vnet-1.test\r"),
+        (["there is no such name", "> "], None),
+        ([], ("wait", lambda: "root: vnet restarted (instance 1," in log_text(log))),
+        ([], ("wait", lambda: "root: net rewired" in log_text(log))),
+        ([], "ping 10.0.2.2\r"),
+        (["4 of 4 answered", "> "], f"fetch {at}/one one\r"),
+        (["fetched 5000 bytes", "> "], "run /bin/check\r"),
+        ([posix_said(2, "check", 0), "> "], "access\r"),
+        (["check", "> "], None),
+    ]
+    text = ""
+    try:
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        web.close()
+    problems += [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    for wanted in ("root: the file service has 64 MiB", "root: the shell has 64 MiB"):
+        if wanted not in text:
+            problems.append(f"no '{wanted}'")
+    if "1 check exited" in text:
+        problems.append("the program of 48 MiB did not stay")
+    free = re.search(r"^(\d+) MiB free", text, re.MULTILINE)
+    machine["bench_note"] = f"{free and free.group(1)} MiB free of {machine['ram']} at boot"
+    problems += check_memory(text, machine["ram"]) + host_check(disk)
+    problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "one", body)]
+    return text, problems
 
 
 def std_machine():
@@ -17252,6 +17356,9 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
+        posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"),
+        limits_large_machine(),
+        limits_restart_machine(),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),

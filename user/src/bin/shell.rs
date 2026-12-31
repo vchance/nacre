@@ -24,7 +24,7 @@ use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
-    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
 use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
@@ -99,7 +99,7 @@ const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
 const LIBRARY_3: Spot = user::spot!(0x4a00_0000, PART);
 const LIBRARY_4: Spot = user::spot!(0x4b00_0000, PART);
 const LIBRARIES: [Spot; console::shell::LIBS] = [LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4];
-const PART: usize = storage::PROGRAM_MOST as usize + 4096;
+const PART: usize = storage::LIBRARY_MOST as usize + 4096;
 /// The names a fault's badge stands for: the images', and after them one for
 /// each job that is a file.
 const NAMED: usize = abi::boot::MAX_IMAGES + RUNNING;
@@ -206,6 +206,8 @@ struct Job {
     on_stick: Option<u64>,
     /// What is kept to remove the hidden files it may leave.
     notes: Option<Notes>,
+    /// The pages `--mem` asked for, or 0.
+    asked: usize,
 }
 
 /// The page a program that may write notes its hidden files in, and what
@@ -280,6 +282,8 @@ struct Start<'a> {
     folders: Option<&'a Folders>,
     /// The folders `--read` names of the stick.
     on_stick: Option<&'a OnStick>,
+    /// The pages the person asked for with `--mem`, or 0.
+    asked: usize,
 }
 
 /// Whether `--write` works in the laptop's writing build. The owner decided
@@ -309,7 +313,7 @@ struct OnStick {
 }
 
 /// What is said when the shell cannot pay for a start.
-const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's 16 MiB), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
 /// of a program: both are taken and given back at once.
@@ -683,6 +687,22 @@ impl Jobs {
         let _ = self.out.flush();
         let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
+        // What a shell with more has beyond [`shell::PAGES`] is for programs
+        // that were asked for: one that was not is refused where a shell
+        // without it would refuse it. The check gives everything back.
+        if start.asked == 0 && self.argument & WITH_MORE != 0 {
+            let used: usize = self.jobs.iter().flatten().map(|job| job.asked).sum();
+            let kept = (user::link::shell::PAGES_MORE - user::link::shell::PAGES).saturating_sub(used);
+            match split(BUDGET, kept + start.pages) {
+                Ok(both) => {
+                    let _ = delete(both);
+                }
+                Err(error) => {
+                    let _ = delete(lent);
+                    return Err(why(error));
+                }
+            }
+        }
         let budget = match split(BUDGET, start.pages) {
             Ok(budget) => budget,
             Err(error) => {
@@ -916,6 +936,7 @@ impl Jobs {
             folders: start.folders.map(|f| f.number),
             on_stick: start.on_stick.map(|s| s.number),
             notes,
+            asked: start.asked,
         });
         Ok(self.number)
     }
@@ -947,7 +968,7 @@ impl Jobs {
         on_stick: &mut Option<OnStick>,
     ) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
-        let mut left = storage::PROGRAM_MOST;
+        let mut left = storage::HANDED_MOST;
         // Said before anything is looked at.
         if launch.writes != 0
             && let Some(why) = console::shell::write_refusal(cfg!(feature = "never-format"), WRITE_IN_THE_WRITING_BUILD)
@@ -1113,7 +1134,7 @@ impl Jobs {
         launch: &Launch<'a>,
         libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
-        let mut left = storage::PROGRAM_MOST;
+        let mut left = storage::LIBRARY_MOST;
         for (n, path) in launch.libs.iter().copied().flatten().enumerate() {
             let file = self
                 .read_one(path, n, left, &storage::LIBRARY)?
@@ -1217,7 +1238,7 @@ impl Jobs {
                 Some(volume) => alloc::format!("{volume}:/lib/{name}"),
                 None => alloc::format!("/lib/{name}"),
             };
-            let file = match self.read_one(&path, n, storage::PROGRAM_MOST - taken, &storage::SHIPPED_LIBRARY)? {
+            let file = match self.read_one(&path, n, storage::LIBRARY_MOST - taken, &storage::SHIPPED_LIBRARY)? {
                 Ok(file) => file,
                 Err((_, console::shell::Failure::Said(why))) if why == storage::NOT_THERE => {
                     return Err(self.cannot(format_args!("{name} is needed: it belongs at {path}")));
@@ -1413,6 +1434,8 @@ impl Jobs {
         if theirs >= pages as u64 {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
+        // Its memory is a policy file's word, not the person's.
+        let by_policy = self.showing.is_some();
         // Everything is read and checked, and what is handed over is there.
         if let Some(showing) = self.showing.take() {
             self.wanted(showing, read, pages)?;
@@ -1431,6 +1454,7 @@ impl Jobs {
             needing: needing.as_ref(),
             folders,
             on_stick,
+            asked: launch.mem.filter(|_| !by_policy).map_or(0, |_| pages),
         };
         self.take_on(&start).map_err(|error| match error {
             RunError::NoRoom => Refusal::Said(NO_ROOM),
@@ -1827,7 +1851,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0 })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1850,6 +1874,7 @@ impl System for Jobs {
         arguments.push(launch.program.as_bytes());
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
+        let asked = launch.mem.filter(|_| self.showing.is_none()).map_or(0, |_| pages);
         let mut files = alloc::vec::Vec::new();
         let mut folders = None;
         let mut on_stick = None;
@@ -1926,7 +1951,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = &program else {
