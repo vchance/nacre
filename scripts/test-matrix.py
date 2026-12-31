@@ -8245,7 +8245,8 @@ def run_wasm4(machine, name, log, timeout):
         (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
         (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
-        (["not a program", "> "], f"{run} --read /in --write /out /bin/cli.cwasm fs\r"),
+        # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
+        (["not a program", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
         (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),
