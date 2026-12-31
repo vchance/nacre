@@ -14,7 +14,7 @@ other call goes through `wake`, `run_again` and `enqueue`: the woken thread goes
 to the back of its core's queue.
 
 The file service always receives with a deadline (its periodic work: retention,
-transaction age, checkpoint gap; never later than 10 ms ahead). So each call to
+transaction age, checkpoint gap; the deadline is never nearer than 10 ms, but it is finite). So each call to
 it is one general-path wake of the client. If another thread of the same
 priority is runnable on that core, the client waits for it until the end of its
 time slice, 10 ms (`TIME_SLICE_US`).
@@ -38,7 +38,7 @@ person reading a file while a build runs would feel it as 100 calls per second.
 
 ## 2. The two changes
 
-**3. Finite deadlines on the fast path.** CALL and REPLY_RECEIVE with a deadline
+**Option 3: finite deadlines on the fast path.** CALL and REPLY_RECEIVE with a deadline
 arm the caller's (or the receive's) timer entry, then switch directly.
 - Gain: the file service's replies and every client call with a timeout (all of
   them in the libraries) go direct: about 20 to 25 us instead of 10 ms beside a
@@ -56,7 +56,7 @@ arm the caller's (or the receive's) timer entry, then switch directly.
   path; this change does not touch it, but both change the order of events at a
   CALL, so they should be reviewed together.
 
-**4. Run the woken thread first.** When a thread blocks right after waking
+**Option 4: run the woken thread first.** When a thread blocks right after waking
 another on the same core by the general path, the woken one runs next (a bonus
 that lasts one slice at most).
 - Gain: the same as 3 for the replies; also covers a wake by a notification.
