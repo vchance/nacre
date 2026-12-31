@@ -2435,7 +2435,7 @@ fn a_drive_in_too_many_pieces_takes_no_more_small_ones() {
     let (mut rig, s) = configured(Config { most_pieces: [20, 60], ..NO_AGE });
     let capped = opened(&mut rig, proto::capped(0x3_0000 | u64::from(Rights::ALL.0), 64)).unwrap();
     // Small files, every second one removed: a hole each.
-    let files: Vec<String> = (0..48).map(|n| format!("f{n}")).collect();
+    let files: Vec<String> = (0..256).map(|n| format!("f{n}")).collect();
     let holes = |rig: &mut Rig<MemDevice>, from: usize, to: usize| {
         for name in &files[from..to] {
             let file = rig.create(s, ROOT_HANDLE, name, kind::FILE | 12 << 16);
@@ -2467,5 +2467,33 @@ fn a_drive_in_too_many_pieces_takes_no_more_small_ones() {
     let data = vec![3; BUFFER];
     rig.ok(capped, op::WRITE | DURABLE, [large, 0, 0, BUFFER as u64], &data);
     rig.ok(capped, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 6, 0], b"before");
+    // Past the level for everybody nobody stores a small chunk, and removing
+    // and giving up history still go through: they are what makes room.
+    while rig.service.fs().unwrap().free_pieces() < 60 {
+        holes(&mut rig, n, n + 8);
+        n += 8;
+    }
+    assert_eq!(small(&mut rig, s, "nobody"), status::NO_SPACE);
+    for name in files[..n].iter().skip(1).step_by(2) {
+        rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+    }
+    for name in ["large", "refused", "uncapped", "nobody"] {
+        rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+    }
+    let fs = rig.service.fs().unwrap();
+    for commit in fs.commits().unwrap() {
+        if commit.sequence != fs.head() {
+            fs.drop_commit(commit.sequence).unwrap();
+        }
+    }
+    // What was given up is free after a few checkpoints.
+    for _ in 0..8 {
+        rig.create(s, ROOT_HANDLE, "tick", kind::FILE);
+        rig.ok(s, op::SYNC, [0; 4], &[]);
+        rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 4, 0], b"tick");
+    }
+    let after = rig.service.fs().unwrap().free_pieces();
+    assert!(after < 20, "{after} runs after everything was given up");
+    assert_eq!(small(&mut rig, capped, "again"), status::OK);
     rig.sound();
 }
