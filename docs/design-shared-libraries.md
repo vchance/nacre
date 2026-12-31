@@ -428,7 +428,7 @@ SHA-256, and is not in this tree. x86-64 only.
   file is taken as it is at the start, so a program that may write its folder
   can change what the next start loads. This holds until the list of pairs
   (3, stage 3).
-- Before the first file is parsed the shell asks for a fixed room, 100 KiB
+- Before the first file is parsed the shell asks for a fixed room, 128 KiB
   (`nacre_linker::PARSE_ROOM`), and says `no room to start it` without it.
 - A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
 - `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of

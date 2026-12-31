@@ -119,7 +119,7 @@ fn counted<'a>(
 /// ([`Library::needing`], [`Library::shipped`], [`Library::program`]), with all
 /// of them held: what the shell asks for before it parses the first.
 /// `tests/memory.rs` fails if this is too little.
-pub const PARSE_ROOM: usize = 100 << 10;
+pub const PARSE_ROOM: usize = 128 << 10;
 
 /// The bytes of heap that [`wire`] of these takes at the most, when it is run
 /// twice as the shell does: once to see that it can be done and once, its
