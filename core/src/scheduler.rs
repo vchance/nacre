@@ -2166,6 +2166,12 @@ impl<H: Host> Scheduler<H> {
         self.world.next_id(H::core())
     }
 
+    /// What each budget took of the fixed tables, at most (`slots-report`).
+    #[cfg(feature = "slots-report")]
+    pub fn report_slots(&self, out: &mut impl fmt::Write) {
+        self.global().objects.report_slots(out);
+    }
+
     /// The counters of threads, domains and calls.
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
@@ -3711,6 +3717,8 @@ impl<H: Host> Locked<'_, '_, H> {
         object: Option<ObjectId>,
     ) {
         self.g.objects.hold(budget);
+        #[cfg(feature = "slots-report")]
+        self.g.objects.note_peak(budget, Some(name));
         if let Some(object) = object {
             self.g.objects.hold(object);
         }
