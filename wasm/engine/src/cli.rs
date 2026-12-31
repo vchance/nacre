@@ -7,7 +7,6 @@
 //! program that is started to run one component; a component that reads stdin while another task of its own should run is not
 //! served well, and says so by waiting).
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -18,7 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
 use core::task::{Context, Poll, Waker};
 
 use wasmtime::component::{
-    Accessor, ComponentType, Destination, FutureProducer, FutureReader, Lift, Linker, Lower, Source, StreamConsumer, StreamProducer,
+    ComponentType, Destination, FutureProducer, FutureReader, Lift, Linker, Lower, Source, StreamConsumer, StreamProducer,
     StreamReader, StreamResult, VecBuffer,
 };
 use wasmtime::{AsContextMut, Error, Result, StoreContextMut};
@@ -214,28 +213,20 @@ pub fn add_cli(linker: &mut Linker<()>, imports: &[String], cli: &Arc<Cli>) -> R
             i.func_wrap("exit-with-code", |_, (code,): (u8,)| -> Result<()> { Err(Error::new(Exit(u32::from(code)))) })?;
         } else if name.starts_with(STDOUT) || name.starts_with(STDERR) {
             let write = if name.starts_with(STDOUT) { cli.out } else { cli.err };
-            linker.instance(name)?.func_wrap_concurrent("write-via-stream", move |accessor: &Accessor<()>, (data,): (StreamReader<u8>,)| {
-                Box::pin(async move {
-                    let future = accessor.with(|mut access| -> Result<FutureReader<Outcome>> {
-                        let ended = Arc::new(Ended::default());
-                        data.pipe(&mut access, Sink { write, ended: ended.clone() })?;
-                        FutureReader::new(&mut access, Finish(ended))
-                    })?;
-                    Ok((future,))
-                })
+            // A plain function in the WIT (not `async`): it makes the stream's consumer and the future, and returns.
+            linker.instance(name)?.func_wrap("write-via-stream", move |mut store: StoreContextMut<()>, (data,): (StreamReader<u8>,)| {
+                let ended = Arc::new(Ended::default());
+                data.pipe(&mut store, Sink { write, ended: ended.clone() })?;
+                let future: FutureReader<Outcome> = FutureReader::new(&mut store, Finish(ended))?;
+                Ok((future,))
             })?;
         } else if name.starts_with(STDIN) {
             let read = cli.input;
-            linker.instance(name)?.func_wrap_concurrent("read-via-stream", move |accessor: &Accessor<()>, (): ()| {
-                Box::pin(async move {
-                    let both = accessor.with(|mut access| -> Result<(StreamReader<u8>, FutureReader<Outcome>)> {
-                        let ended = Arc::new(Ended::default());
-                        let stream = StreamReader::new(&mut access, Reads { read, ended: ended.clone() })?;
-                        let future = FutureReader::new(&mut access, Finish(ended))?;
-                        Ok((stream, future))
-                    })?;
-                    Ok((both,))
-                })
+            linker.instance(name)?.func_wrap("read-via-stream", move |mut store: StoreContextMut<()>, (): ()| {
+                let ended = Arc::new(Ended::default());
+                let stream = StreamReader::new(&mut store, Reads { read, ended: ended.clone() })?;
+                let future: FutureReader<Outcome> = FutureReader::new(&mut store, Finish(ended))?;
+                Ok(((stream, future),))
             })?;
         }
     }
