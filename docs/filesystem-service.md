@@ -308,8 +308,10 @@ Rules, each of which the engine's tests hold it to:
   copy the file until per-file versions exist. That copy is not in this
   spike.
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
-  later: setting needs `WRITE`, clearing `ADMIN`. A commit that alone holds
-  a version of such a file is not dropped, to make room or by retention;
+  later: setting needs `WRITE`, clearing `WRITE` and `HISTORY`, and a derived
+  grant does neither. Such a file is **kept**: `REMOVE` of its last name
+  answers `NEVER_PURGE`, and no commit that alone holds a version of it, from
+  before the mark or after, is dropped, to make room or by retention;
   `RETAIN` counts it among "left". The owner (12v.3) does not want that
   pinning: a kept version should hold that file's data only. The change is
   a format change with F2, and it does not block this spike.
@@ -832,7 +834,7 @@ the mapper's own):
   chunk need not equal any commit.
 * The commit of the first touch does not last: a full pool drops old commits
   (12q), a `NO_HISTORY` file has none, the mark can be set later, and
-  `ADMIN` can clear `NEVER_PURGE`.
+  the mark can be cleared (`HISTORY` and `WRITE`).
 * Comparing a version or a digest at reload finds a change but cannot undo it.
 * The client's copy of a page is not an authority. The service cannot read
   it back, and MAP_PAGE must answer the same bytes if asked again.

@@ -1081,7 +1081,8 @@ impl Jobs {
             | FileCommand::ShowVersion(at, _)
             | FileCommand::Versions(at)
             | FileCommand::Restore(at, _)
-            | FileCommand::Info(at) => (at, None),
+            | FileCommand::Info(at)
+            | FileCommand::Keep(at, _) => (at, None),
         };
         let changes = command.changes();
         // The second name first: the session that is kept is then `at`'s.

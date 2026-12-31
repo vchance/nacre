@@ -191,13 +191,17 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         moved(*number, target.as_deref().unwrap_or(&[]), url.as_ref(), out)?;
         return Err(Failure::Reported);
     }
-    done.map_err(|ended| match ended {
+    let done = done.map_err(|ended| match ended {
         // Whatever the command made of the silence, this is why.
         Ended::Net(Error::Restarted | Error::TimedOut | Error::Ring) if lost => Failure::Said(if there(&grant) { LOST } else { GONE }),
         Ended::Net(error) => said(error),
         Ended::Said(failure) => failure,
         Ended::Moved(..) => Failure::Reported,
-    })
+    });
+    match (done, command, files) {
+        (Err(Failure::Kept), NetCommand::Fetch(_, at), Some(files)) => Err(super::storage::say_kept(out, &super::storage::prefix(files)?, "", at.path)),
+        (done, ..) => done,
+    }
 }
 
 /// Whether there is, or is to be, a service behind the root grant: `false`

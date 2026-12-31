@@ -832,3 +832,19 @@ fn a_quote_inside_a_path_is_refused() {
         assert!(parse(taken.as_bytes()).is_ok(), "{taken}");
     }
 }
+
+#[test]
+fn keep_and_keep_off() {
+    let file = |line: &str| match parse(line.as_bytes()) {
+        Ok(Command::File(command)) => Ok(command),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    assert!(matches!(file("keep a/b"), Ok(FileCommand::Keep(at, true)) if at.path == "a/b"));
+    assert!(matches!(file("keep off a/b"), Ok(FileCommand::Keep(at, false)) if at.path == "a/b"));
+    assert!(matches!(file("keep off"), Ok(FileCommand::Keep(at, true)) if at.path == "off"));
+    assert!(parse(b"keep").is_err());
+    assert!(parse(b"keep a b").is_err());
+    assert!(parse(b"keep off a b").is_err());
+    assert!(parse(b"keep .nacre/aliases").is_err());
+}

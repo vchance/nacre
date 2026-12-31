@@ -243,7 +243,7 @@ When the policy is applied (owner's decisions 12q and 12r of
   that is confirmed and wrong then costs a part of the history each pass and
   not all of it at once.
 - **Oldest first**, never the head commit, never a pinned commit, never a
-  commit that alone holds a version of a never-purge file (section 6.1).
+  commit that alone holds a version of a never-purge (kept) file (section 6.1).
 - A policy of no tiers ("no history") has no age in it: it asks no clock and
   has no share.
 
@@ -345,23 +345,29 @@ current content exists.
   commits, and for as long as the reuse delay, the bytes on the device.
   This is a way to spend no space on history, not a way to erase.
 
-**`NEVER_PURGE`** (data that must survive the dropping of history, and
-later a purge of its folder or volume): a commit that **alone holds a
-version** of such a file is never dropped, neither to make room (section 8)
-nor by retention (5.1), and `drop` of it by name answers `NEVER_PURGE`.
+**`NEVER_PURGE`** (a *kept* file): it is not removed, and a commit that
+**alone holds a version** of it is never dropped, neither to make room
+(section 8) nor by retention (5.1); `drop` of it by name answers `NEVER_PURGE`.
 
 - Commit `r`, with `p` the kept commit before it (0 if none) and `n` the
   kept commit after it, alone holds a version when some file's record in
-  `r` has the mark, has a changed-at sequence greater than `p`, and is not
-  the record `n` has for that file (which includes `n` not having the
-  file). A record's changed-at moves with content, attributes, link count
-  and the mark itself, so this is the file's version in every sense the
-  store has.
-- The mark can be set (with the right to write) and cleared (with `ADMIN`)
-  after the file is made. Either is a change to the file. Versions made
-  before keep, in their commits, the mark they had: clearing the mark does
-  not release the versions made under it, and setting it does not reach
-  back.
+  `r` has a changed-at sequence greater than `p`, is not the record `n` has
+  for that file (which includes `n` not having the file), and the file is
+  kept. A record's changed-at moves with content, attributes, link count and
+  the mark itself, so this is the file's version in every sense the store
+  has.
+- **The file as it is now says whether it is kept**, not the version: the
+  versions from before the mark are held too, and clearing the mark releases
+  all of them. A file that is gone is kept if the last kept commit that has it
+  says so. That can only be a file removed before removing was refused, or one
+  whose mark was cleared and which was removed in the same transaction.
+- **Removing** the last name of a kept file is refused (`NEVER_PURGE`), inside
+  a transaction too; `RENAME` replaces nothing, so nothing takes its name. It
+  can be written, truncated, renamed and given another name. `NO_HISTORY` is
+  not set on it.
+- The mark is set with the right to write and cleared with the rights to write
+  **and to the history**, after the file is made too. Either is a change to
+  the file.
 - Cost, stated plainly: a commit is the whole volume. A commit kept for one
   marked file keeps every other file's blocks that only it reaches. Marking
   a file that changes often pins much of the history; the mark is for data
