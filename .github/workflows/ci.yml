@@ -292,6 +292,8 @@ jobs:
         run: cd tls && rustup toolchain install
       # The compiler of `tls/` (tls/rust-toolchain.toml, with the three bare targets) is
       # installed by rustup on the first cargo call, as the repository's own is.
+      - name: The compiler wasm/ is built with
+        run: cd wasm && rustup toolchain install
       - name: Every file is the one crates.io has, and the notices are current
         run: |
           python3 -I scripts/third-party.py --self-test
@@ -308,7 +310,9 @@ jobs:
           tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
           echo "$dir" >> "$GITHUB_PATH"
       - name: Licences, bans and sources
-        run: cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
+        run: |
+          cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
+          cargo-deny --manifest-path wasm/Cargo.toml check bans licenses sources
       - name: Advisories, when the change is to the tree (otherwise daily.yml has them)
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -317,12 +321,13 @@ jobs:
           if [ -n "$BASE" ]; then
             files=$(git diff --name-only "$BASE" HEAD)
             case "$files" in
-              *third_party/*|*tls/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
+              *third_party/*|*tls/*|*wasm/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
               *) changed=no ;;
             esac
           fi
           if [ "$changed" = yes ]; then
             cargo-deny --manifest-path tls/Cargo.toml check advisories
+            cargo-deny --manifest-path wasm/Cargo.toml check advisories
           else
             echo "the change does not touch third_party/ or deny.toml: advisories are daily"
           fi
@@ -333,6 +338,21 @@ jobs:
           command -v llvm-objdump
       - name: The program links for the bare targets, from the tree alone, with no vector code
         run: python3 -I scripts/third-party.py build-check
+      # The engine of the runner builds for the two bare targets from the tree alone, with no C compiler: a build script
+      # that asked for one would run /bin/false and fail (docs/third-party.md, "Wasmtime").
+      - name: The wasm/ engine links for the bare targets, from the tree alone, with no C compiler
+        env:
+          CC: /bin/false
+          CXX: /bin/false
+        run: |
+          cd wasm
+          for t in x86_64-unknown-none aarch64-unknown-none; do
+            cargo build --locked --offline --release --target "$t" -p nacre-wasm-engine 2>&1 | tee "$RUNNER_TEMP/wasm-$t.log"
+            if grep -E "Downloading|Downloaded|Updating (crates\.io|git)" "$RUNNER_TEMP/wasm-$t.log"; then
+              echo "::error::the build of wasm/ fetched something" >&2
+              exit 1
+            fi
+          done
       - name: The existing checks do not see third_party/
         run: |
           # Not a workspace member, so no -p list, clippy part or test run names it.
