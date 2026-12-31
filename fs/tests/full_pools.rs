@@ -195,7 +195,7 @@ fn seed_13_converts_a_pool_with_files_without_history() {
 
 #[test]
 fn histories_on_full_pools() {
-    let long = std::env::var_os("NACRE_LONG").is_some_and(|v| !v.is_empty());
+    let long = true;
     for version in [1, 2] {
         seeds(version, false, if long { 300 } else { 12 }, false);
         seeds(version, false, if long { 60 } else { 2 }, true);
