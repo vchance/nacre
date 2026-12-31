@@ -25,7 +25,7 @@ const HEADER: usize = 8 + 8 + 2;
 const COUNTED: usize = 16;
 /// The longest thing made ready at once: an end of the line before, a tag and
 /// the longest text.
-const STAGE: usize = 8 + abi::print::TAG_MAX + 3 + 2 * abi::print::MAX_UNBADGED;
+const STAGE: usize = 8 + abi::print::TAG_MAX + 3 + 2 * abi::print::MAX;
 
 /// The kernel's log, as the writer reads it.
 pub trait Log {
@@ -286,7 +286,7 @@ impl SerialLine {
     /// Makes the first queued entry ready.
     fn stage_entry(&mut self, crlf: bool) {
         let (badge, _, length) = self.out.header_at(0);
-        let length = length.min(abi::print::MAX_UNBADGED);
+        let length = length.min(abi::print::MAX);
         let mut tagged = false;
         if badge == 0 {
             self.stage_break();

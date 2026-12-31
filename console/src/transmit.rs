@@ -178,10 +178,8 @@ impl Transmit {
     fn cut<const N: usize>(&mut self, pending: &mut Ring<u8, N>) {
         self.noticed = self.noticed.wrapping_add(1);
         self.cut_line(pending);
-        // Only a line alone is held: with output waiting behind it, it goes
-        // at once, as the prompt always did, and a busy driver cannot slow a
-        // long listing.
-        self.held = self.holding && self.again.is_some() && pending.is_empty();
+        // Output that comes while it is held waits with it (`Settle`).
+        self.held = self.holding && self.again.is_some();
     }
 
     fn cut_line<const N: usize>(&mut self, pending: &mut Ring<u8, N>) {

@@ -117,8 +117,12 @@ under the world lock.
 
 ## 12. Whole lines from pieces (proposed, not built)
 
-A call with a badge takes at most 32 bytes, so a longer line reaches the
-queue in pieces, and whatever is written between two of them ends the first:
+With pieces of 256 bytes most lines come in one call, and this buys little;
+the recommendation is not to build it unless split lines are still seen.
+
+A call with a badge takes at most 256 bytes (32 when this was asked for), so
+only a longer line, or one a program writes in parts, reaches the queue in
+pieces; then whatever is written between two of them ends the first:
 one line comes out as two, each with the name. Once the kernel need not write
 at once, it can put the pieces together and queue only whole lines.
 
@@ -133,8 +137,8 @@ badge is never held.
 (8) and 256 bytes of text, about 280 bytes; 8 of them about 2.2 KiB, static.
 
 **Time under the console lock.** A piece costs a search of `HELD` badges and
-a copy of at most 32 bytes. The call that completes a line also moves up to
-256 bytes and the header into the queue, where today it moves at most 32.
+a copy of at most 256 bytes. The call that completes a line also moves up to
+256 bytes and the header into the queue, as any full-sized call does now.
 Each append also looks for lines past `HOLD`. None of this is measured yet.
 
 **Who queues a line left open.** Whoever next takes the console lock to

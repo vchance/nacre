@@ -708,31 +708,29 @@ pub mod call {
     /// memory to the kernel's console, through a capability for the print
     /// service with `rights::WRITE` (version 6.0; `docs/design-write-capability.md`).
     /// `print` names a `Service` capability: `NO_CAPABILITY` for anything
-    /// else, `NOT_PERMITTED` without `WRITE`. At most `print::MAX` bytes if the
-    /// capability has a badge, `print::MAX_UNBADGED` if it has none;
+    /// else, `NOT_PERMITTED` without `WRITE`. At most `print::MAX` (256) bytes;
     /// `BAD_ADDRESS` for more, or for memory that is not the caller's. A
     /// badged capability's text goes out as lines of its own: see `print`.
-    /// The first result word is how many bytes the call took: with a badge the
-    /// text up to and including the first line break, or all of it if there is
-    /// none (the caller sends the rest with the next call); with none, all.
+    /// The first result word is how many bytes the call took, and it may be
+    /// fewer than asked: with a badge the text up to and including the first
+    /// line break, or all of it if there is none; with none, all. The caller
+    /// sends the rest with the next call (a kernel may take fewer bytes a call
+    /// without a new ABI); a count of 0 for text that is not empty is an error.
     /// Empty text takes 0. Anything but printable ASCII, tab and newline is
     /// written as `?`. A badged line that does not end in a newline stays open:
     /// the next call with the same badge goes on in it, with no tag, until
     /// anyone else writes or the line has 256 bytes of text, when the call that
     /// reaches 256 takes only what is left and the next starts a line with its
-    /// name. `BAD_ADDRESS` for a length above `print::MAX` is how a program
-    /// learns that its capability has a badge. A program started by a supervisor
-    /// prints under the supervisor's badge.
+    /// name. A program started by a supervisor prints under the supervisor's
+    /// badge, and a line of one of them can go on another's open line.
     pub const PRINT: u64 = 68;
 }
 
 /// `call::PRINT`.
 pub mod print {
-    /// The most bytes of one call through a capability with a badge.
-    pub const MAX: usize = 32;
-    /// The most through one with none: the root task's, and the test
-    /// kernels' programs'.
-    pub const MAX_UNBADGED: usize = 256;
+    /// The most bytes one call may be given, with a badge or without. A call
+    /// may take fewer: its answer says how many.
+    pub const MAX: usize = 256;
     /// What the kernel writes before a badged call's text: `[`, the badge's
     /// bytes from the low one up to the first 0 or 8 of them (a byte that is
     /// not printable ASCII as `?`), `] `.
