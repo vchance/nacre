@@ -282,3 +282,23 @@ they exist; `w1` prints the figure each time. Until then the 512 KiB is far more
 **and** a test overflows a host frame on purpose and sees the domain end (`w1-smash`, matrix machine `x86-full-wasm1-smash`: the host
 function is on a pool stack, recurses, and the shell reports `w1-smash crashed: write of ...` and is at its prompt again; the program never
 says "survived").
+
+
+## Part 2b: what a command component is given (built 2026-12-31)
+
+**[M]** boot `x86-full-wasm2` (`w2` running `wasm-guests/cli`, Rust `std` for wasm32-wasip3):
+
+| What | How | Result |
+|---|---|---|
+| Arguments | `get-arguments` from the shell's start block, the program's own name first | `/bin/w2 hello world` gives 3 |
+| Standard output and error | `write-via-stream` makes a consumer that writes each chunk to the lent console as it arrives, and a `future` that is ready, with how it went, when the stream is dropped | both appear at the console (the shell lends one console; the two are not told apart there) |
+| Standard input | `read-via-stream`: a producer that reads the console in line mode; **it blocks the whole runner while it waits** (one thread) | a typed line came back as 11 bytes |
+| Exit status | `exit-with-code`, or `run` returning `ok` (0) or `error` (1), written on the start block's status page | `exit 7` shows `exited with code 7` |
+| Refusal | an import that is not given, a trap, or a file with no `wasi:cli/run`: **one line first**, `NAME: refused: ...`, and exit code 126 | `w2: refused: the component asked for 'wasi:clocks/system-clock@0.3.0#now', which it is not given`; `w2: refused: wasm trap: wasm 'unreachable' instruction executed` |
+
+Not given in 2b, so a refusal when asked for: the date and time, the secret random generator, files, the network, terminal handles.
+The environment is empty and there is no initial directory. What bounds a component: `run --mem` (memory) and the person's Ctrl-C
+(ends the domain). Nothing counts its instructions, so a component that computes for ever does so until one of the two; a fuel or
+epoch limit changes the compiled file, and is a decision for a later stage. Everything the runner prints about a component
+(import names, trap reasons) has its control characters written out, so that it cannot move the cursor or pass for a line of the
+runner's own (the component's own standard output is its own, as any program's is).
