@@ -1,0 +1,44 @@
+# The fewest runs a fuzz target must make in 300 seconds, checked by the nightly
+# (scripts/fuzz-floor.py). Each is a fifth of the lower of the runs of the nights of
+# 2026-12-30 and 2026-12-31 (runs 52720452695 and 52939874952), to two figures: a target
+# that does nothing, stops at a first check, or has gone a hundred times slower falls
+# below it, and a slow night does not. The floor scales with the seconds the target runs.
+# A target without a line here fails its night, so that none runs unwatched.
+blk_vector 21000
+cdc_ncm 3300000
+console 260000
+console_stream 2300000
+dmar 12000
+elf 110000
+fat_volume 9800
+files 250
+files_damage 1500
+files_grant 3700
+fs 1800
+group 130000
+igb_device 1100000
+igb_ring 47000
+liblist 2100000
+linker 17000000
+loader 2800000
+net_dhcp 6100000
+net_dns 2700000
+net_frame 9800000
+net_proto 320000
+net_tcp 320000
+pci 120000
+ports 100000
+posix_path 1100000
+ring 830000
+start 9100000
+stick_server 250000
+syscall 3100
+tls_chain 28000
+tls_records 56000
+tls_session 40000
+tls_wire 9900000
+usb_control_filter 10000000
+usb_descriptors 3700000
+usbstor_answers 380000
+vnet_used 240000
+xhci_events 13000
