@@ -13411,6 +13411,9 @@ def run_full_volumes_run(machine, name, log, timeout):
 
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
+# The fewest free places of root's, one under `full`'s on this machine (29), and of the USB supervisor's: the save endpoint.
+SAVE_PLACES = 28
+SAVE_USBROOT_PLACES = 32
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
@@ -13584,6 +13587,8 @@ def run_full_save(machine, name, log, timeout):
     problems, said, wanted = [], "", {one: ({}, None) for one in sticks}
 
     def boot(b):
+        # The stick's name is in what is waited for.
+        b.unnamed = False
         s = SaveBoot(b, sticks)
         for file, data in SAVE_FILES.items():
             b.answered(f"copy VOLUME-0000:{file.upper()}.BIN {file}", f"copied {len(data)} bytes")
@@ -13597,7 +13602,10 @@ def run_full_save(machine, name, log, timeout):
         faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
         if machine["kernel"] == "fullsave" and any(faults):
             problems.append(f"DMA faults: {faults}")
-        problems.extend(check_places(text, FULL_USB_PLACES - 1))
+        problems.extend(check_places(text, SAVE_PLACES, SHELL_FREE))
+        low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
+        if not low or min(low) < SAVE_USBROOT_PLACES:
+            problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
 
     try:
         with open(disk, "wb") as f:
@@ -13627,7 +13635,6 @@ def run_full_save(machine, name, log, timeout):
 def save_works(s, wanted):
     b, called = s.b, s.sticks["good"][1]
     saved = wanted["good"][0]
-    b.unnamed = False
     s.plug("good", called)
     s.keyboard("before")
     # Refused before the reader makes way.

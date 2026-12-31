@@ -140,20 +140,25 @@ In every case the other files are as they were. A dirty stick is refused from th
 checked it. Two things `fat` cannot promise: that a sector is written whole, and that the stick's flush means it. A
 torn directory sector can damage other files' entries.
 
+**Some 15 saves in 10 minutes, and no more.** `xhci` lists a stick anew when its driver changes, so twice for a save,
+and turns off a port that lists 30 in 10 minutes (`xhci/src/bus/mod.rs`, `LISTINGS`), as it would for one that comes
+and goes by itself. What was saved stays; the stick must be taken out and put in again. An exchange is not hidden by
+it: a stick that left has another connection, however soon it, or another, is back.
+
 `usbput` that says nothing for 150 s is ended, as `usbfat` is, and the shell waits a little longer than that for
 `COMMIT`. A stick so slow that 4 MiB take longer ends as "may be saved".
 
 ## 4. Room
 
-Counted from the code and the boots' own lines (`docs/design-one-kernel.md` 10.4), to be measured in stage 2:
+Counted from the code; the places measured in `x86-full-save`, 2026-12-31:
 
 | Limit | Today | With this |
 |---|---|---|
 | Images (24, `abi::boot::MAX_IMAGES`) | 19: 17 programs, the options, the log | 20. **`MAX_IMAGES` stays.** The shell is given every image not named, so `usbput` must be named (`user/src/bin/root.rs`) |
 | Shell's and `usbroot`'s places | | One each, slot 5 of both, for the save endpoint. The root task holds two more only until both have started |
 | Domains (16) | 15 at most | The same: `usbput` takes `usbread`'s place |
-| `usbroot`'s places (64), fewest free | 33 | 32, for the image |
-| Root's places (64), fewest free | 31 | 30: it holds one more image until the hand-over |
+| `usbroot`'s places (64), fewest free | 33 | **32**, measured |
+| Root's places (64), fewest free | 29 on the same machine | **28**, measured: the shell's capability for the save endpoint, until the shell has it |
 | `usbroot`'s pages (6 144) | `usbread` 1 024 | `usbput` needs about 2 048, 1 024 of them the file: 7 168 in `full-save` |
 | `xhci` sessions (3) | 3 | The same |
 
