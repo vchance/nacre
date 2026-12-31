@@ -2427,3 +2427,45 @@ fn comparing_one_pair_ends_after_enough_reads() {
     assert_ne!(words[2] & proto::GONE_CUT, 0);
     assert_eq!(gone(&mut rig, shell, dir), Vec::<String>::new());
 }
+
+/// Past so many free runs a small chunk is refused, to a capped grant first;
+/// large chunks and removal go on.
+#[test]
+fn a_drive_in_too_many_pieces_takes_no_more_small_ones() {
+    let (mut rig, s) = configured(Config { most_pieces: [20, 60], ..NO_AGE });
+    let capped = opened(&mut rig, proto::capped(0x3_0000 | u64::from(Rights::ALL.0), 64)).unwrap();
+    // Small files, every second one removed: a hole each.
+    let files: Vec<String> = (0..48).map(|n| format!("f{n}")).collect();
+    let holes = |rig: &mut Rig<MemDevice>, from: usize, to: usize| {
+        for name in &files[from..to] {
+            let file = rig.create(s, ROOT_HANDLE, name, kind::FILE | 12 << 16);
+            rig.ok(s, op::WRITE | DURABLE, [file, 0, 0, 4096], &[1; 4096]);
+            rig.ok(s, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        for name in files[from..to].iter().step_by(2) {
+            rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+        }
+    };
+    let small = |rig: &mut Rig<MemDevice>, slot: usize, name: &str| {
+        let file = rig.create(slot, ROOT_HANDLE, name, kind::FILE | 12 << 16);
+        rig.call(slot, op::WRITE | DURABLE, [file, 0, 0, 4096], &[2; 4096]).0
+    };
+    assert_eq!(small(&mut rig, capped, "before"), status::OK);
+    assert_eq!(rig.service.take_pieces_refusal(), None);
+    let mut n = 0;
+    while rig.service.fs().unwrap().free_pieces() < 20 {
+        holes(&mut rig, n, n + 8);
+        n += 8;
+    }
+    assert!(rig.service.fs().unwrap().free_pieces() < 60);
+    assert_eq!(small(&mut rig, capped, "refused"), status::NO_SPACE);
+    assert!(rig.service.take_pieces_refusal().is_some());
+    assert_eq!(rig.service.take_pieces_refusal(), None);
+    assert_eq!(small(&mut rig, s, "uncapped"), status::OK);
+    // A large chunk and a removal go on for the capped grant too.
+    let large = rig.create(capped, ROOT_HANDLE, "large", kind::FILE | 17 << 16);
+    let data = vec![3; BUFFER];
+    rig.ok(capped, op::WRITE | DURABLE, [large, 0, 0, BUFFER as u64], &data);
+    rig.ok(capped, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 6, 0], b"before");
+    rig.sound();
+}

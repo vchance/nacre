@@ -541,7 +541,7 @@ whenever more than 8,192 runs of blocks wait to be written down, so commit
 after commit of a file whose chunks lie apart does not add up. A commit is
 given up in one change, since on the disk no commit is half given up, and each
 run it frees is held until that change is written. So **the service keeps a
-commit that alone would free more than 16,384 runs**: it counts them before
+commit that alone would free more than 32,768 runs**: it counts them before
 anything changes, gives up what else it can, and says once that it keeps the
 commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
 deleting files nor time brings that space back; a host that opens the pool
@@ -561,7 +561,7 @@ each:
 | Chunks written over, found as a checkpoint writes the new data | The data not yet written: 2 MiB, and one transaction's 2 MiB |
 | Nodes of the trees replaced | The changed nodes held: 2 MiB, then a checkpoint |
 | History given up, for space or by retention | A checkpoint between commits when more than 8,192 runs wait |
-| One commit given up | 16,384 runs, or it is kept |
+| One commit given up | 32,768 runs, or it is kept |
 | Runs whose wait is over, made free | 16,384 a checkpoint; the rest wait for the next |
 
 Nothing else frees blocks: a rename replaces nothing, the end of a grant or
@@ -578,11 +578,17 @@ real one. Cutting such a change into
 several requests of the service's own loop, with others served between them, is
 work for later.
 
-Not bounded by any of this: the pool's map of its free space, 8 bytes a free
-or waiting run just after opening and, as the drive is used, 12 to 16 (21 where
-it has thinned out badly; calculated). The service opens some 2 million runs
-and has room to work with about 1 million; a drive can have that many only with
-more than 8 GiB in pieces of one block. Nor the
+**The map of free space is in memory**, every free and waiting run of the
+drive: 8 bytes each just after opening and, as the drive is used, 12 to 16 (21
+where it has thinned out badly; calculated). So **at 500,000 runs no program
+with a capped grant stores another small chunk, and at 600,000 nobody does**:
+a write that would store less than 64 KiB as a run of its own is refused with
+`NO_SPACE`, and the service says so once. Removing, giving up history and
+large chunks go on, and each may still add runs: removing files that were
+stored next to each other can pass any number, so this stops a drive from
+being fragmented by writing to it and does not bound the map by itself.
+`files/tests/bound_commit.rs` shows the service at that number with a thinned
+map, full transactions and a commit being given up. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive

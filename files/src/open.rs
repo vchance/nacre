@@ -142,7 +142,13 @@ pub fn may_format<D: BlockDevice>(nacre_type: bool, device: &mut D) -> Result<()
 
 /// The most runs of blocks one commit given up may free in the service: each
 /// is held several times over until it is written, about 150 bytes in all.
-pub const GIVE_UP_RUNS: u64 = 16 << 10;
+pub const GIVE_UP_RUNS: u64 = 32 << 10;
+
+/// The free and waiting runs of the drive at which no program with a capped
+/// grant stores another small chunk, and at which nobody does. The service
+/// holds them all in memory, about 8 bytes each, and was seen to open and work
+/// with more (`docs/filesystem-service.md`).
+pub const MOST_PIECES: [u64; 2] = [500_000, 600_000];
 
 /// How the service opens its pool: its node cache is bounded from the first
 /// node read, for the service has a bounded heap.

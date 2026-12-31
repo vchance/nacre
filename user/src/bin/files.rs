@@ -1279,6 +1279,9 @@ fn run_service<D: Rewirable>(
             if kept > 0 {
                 println!("files: {kept} more of the kept commits hold too many pieces of the drive to be given up here");
             }
+            if let Some(pieces) = server.service.take_pieces_refusal() {
+                println!("files: the drive's free space is in {pieces} pieces; small writes are refused from here (NO_SPACE)");
+            }
             if server.service.detached() {
                 println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
                 attachment.lost(clock());
