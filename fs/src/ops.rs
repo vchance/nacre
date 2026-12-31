@@ -793,7 +793,8 @@ impl<D: BlockDevice> Fs<D> {
 
     /// As [`Self::cuts_of`], of the file whose removal by `name` from `dir`
     /// would drop it: `None` for a folder and for a file with another name
-    /// too. The handle answered is to truncate it with, for who may remove it.
+    /// too. The handle answered is to truncate it with and nothing more (`WRITE`),
+    /// for who may remove it.
     pub fn cuts_of_removed(
         &mut self,
         mut txn: Option<&mut Txn>,
@@ -825,7 +826,7 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(None);
         }
         let cuts = self.cuts(&mut src, object, &record, 0, most)?;
-        Ok(Some((Handle { object, kind, rights: Rights::READ.with(Rights::WRITE), at: dir.at }, cuts)))
+        Ok(Some((Handle { object, kind, rights: Rights::WRITE, at: dir.at }, cuts)))
     }
 
     fn cuts(&mut self, src: &mut Src<'_>, object: u64, record: &ObjectRecord, size: u64, most: usize) -> Result<Vec<u64>, Error> {

@@ -146,6 +146,12 @@ pub fn init() {
                     let _ = writeln!(Console, "ioapic: at {:#x} left alone: {}", apic.address, why.why());
                     return;
                 }
+                // Its first line is the firmware's word: lines have vectors only
+                // below `LINES`.
+                if apic.base >= LINES as u32 {
+                    let _ = writeln!(Console, "ioapic: at {:#x} left alone: its first line is {}", apic.address, apic.base);
+                    return;
+                }
                 BASE[found].store(DIRECT + apic.address, Relaxed);
                 ID[found].store(u32::from(apic.id), Relaxed);
                 FIRST[found].store(apic.base, Relaxed);
@@ -163,10 +169,12 @@ pub fn init() {
     let _registers = REGISTERS.lock();
     for i in 0..found {
         let base = BASE[i].load(Relaxed);
-        let count = (access(base, 1, None) >> 16 & 0xff) + 1;
+        // The count is the unit's own word: no more lines than have vectors.
+        let first = FIRST[i].load(Relaxed);
+        let count = ((access(base, 1, None) >> 16 & 0xff) + 1).min(LINES as u32 - first);
         COUNT[i].store(count, Relaxed);
         for pin in 0..count {
-            let line = FIRST[i].load(Relaxed) + pin;
+            let line = first + pin;
             // ISA lines are edge-triggered and active high, others (PCI)
             // level-triggered and active low, unless an override says.
             let overridden = flags.iter().flatten().find(|(l, _)| *l == line);

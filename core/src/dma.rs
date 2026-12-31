@@ -498,6 +498,15 @@ impl<H: DmaHost> Space<H> {
                         H::dma_sync(last);
                     }
                     self.clear(window.address, page);
+                    // The entries were written while a device may be
+                    // attached: the unit may have read them, and says
+                    // that it has let them go before the frames are.
+                    if page != 0
+                        && self.device.is_some()
+                        && !H::dma_unmapped(self.domain, window.address, page)
+                    {
+                        refused("an invalidation");
+                    }
                     return Err(error);
                 }
             };

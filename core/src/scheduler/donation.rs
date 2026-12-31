@@ -22,8 +22,8 @@ use crate::sync::atomic::Ordering::SeqCst;
 use crate::sync::atomic::{AtomicU16, AtomicU8};
 
 /// Whether a level above the server's own domain's ceiling is lent: question 1
-/// of `docs/realtime.md` 9.13, **not yet answered**. The one place that says
-/// which level a server runs at.
+/// of `docs/realtime.md` 9.13, answered (a) by the owner on 2026-12-30 (see
+/// [`ABOVE`]). The one place that says which level a server runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Above {
     /// (a): the caller's level.
