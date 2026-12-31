@@ -1,5 +1,9 @@
 #pragma once
 #define __FAST_STRCMP 1
+/* `fread` and `fwrite` move a large piece in one call. Without it a stream
+   that was made unbuffered writes one call for each byte. */
+#define __FAST_BUFIO 1
+#define __HAVE_BUILTIN_MUL_OVERFLOW 1
 #define __GLOBAL_ERRNO 1
 /* `errno` is reached through a function (c/process.c), so that a shared library
    built today need not be built again when there are threads

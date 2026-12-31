@@ -1400,7 +1400,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
 /// (4 MiB), eight sessions' buffers, their tables, and a heap for all that it
 /// holds at once (`docs/filesystem-service.md`, "Who holds how much";
 /// `files/tests/memory.rs`).
-const FILES_PAGES: usize = 16384;
+const FILES_PAGES: usize = 8192;
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
 /// The grant of the test's clients: every right over the root folder
