@@ -145,11 +145,14 @@ At most 97 nodes were held after an entry, of those changed before the loop.
 ## What is still not bounded
 
 The map of free space grows with the runs, and nothing limits their number. So
-memory is not bounded in every case. At 591,000 runs, with every client's
-transactions holding what they may, the service used 23,004 KiB of 30,208.
-Mappings (4 MiB at most) and the conflict log (4 MiB) were empty in that test:
-with them full too the sum is about 31 MiB, above the 29.5 the service may map
-(calculated, not measured). A limit on the runs is separate work.
+memory is not bounded in every case. With everything held at once
+(transactions, mappings, the conflict log, content not yet written) and 591,000
+runs, the service used 30,840 KiB of the 46,592 it may map in a budget of
+48 MiB (measured, `files/tests/bound_full.rs`): more than a budget of 32 MiB
+may map. A machine with more memory gives the service more
+(`docs/filesystem-service.md`, "The budget, by the machine's memory", which
+also says from about how many runs each budget no longer fits, calculated). A
+limit on the runs is separate work.
 
 ## The other trees
 

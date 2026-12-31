@@ -521,8 +521,25 @@ service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
 more while an `OPEN` is answered, one for the window a token arrives in.
 That left about six of 31, and the heap would take more than that if it grew
 an object at a time, so the service maps its heap as one object of 12 MiB
-at start (`user::heap::reserve`, new with this stage). Its budget is 8192
-pages: the pool, the buffers, the heap and their tables.
+at start (`user::heap::reserve`, new with this stage). Its budget pays for
+the pool, the buffers, the heap and their tables.
+
+### The budget, by the machine's memory
+
+The root task looks once, before it starts anything, at what memory is free,
+and gives the service one of three budgets (`FILES_PAGES` in
+`user/src/bin/root.rs`). A restart of the service gets the same one.
+
+| Free at the start | Budget | Machines of the matrix | Why |
+| --- | --- | --- | --- |
+| under 384 MiB | 32 MiB (8,192 pages) | 128 and 256 MiB of RAM | The least the service works in: all that the table below bounds, and 2 MiB and more to spare |
+| 384 MiB or more | 48 MiB (12,288 pages) | 512 MiB | The rest is for the map of the drive's free space, which nothing bounds |
+| 512 MiB or more | 64 MiB (16,384 pages) | 2 GiB and more; a PC or laptop | As above |
+
+Above 32 MiB the service never has more than an eighth of the free memory, and
+so of the machine's. On a small machine 32 MiB is more than that (a quarter of
+128 MiB), and stays. Nothing else is scaled: every bound below is the same on
+every machine, and no other program's budget changes.
 
 ### Who holds how much
 
@@ -539,7 +556,7 @@ client can make it hold has a bound. In MiB:
 | The conflict log | 4.0 | `LOG_BYTES`, `OWNER_BYTES` a grant; `FULL` while another's transaction is kept, else the oldest go |
 | Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
 | Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
-| **Sum** | **26.3** | of 32 |
+| **Sum** | **26.3** | of 32, the smallest budget |
 
 `files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
 then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
@@ -593,15 +610,26 @@ The map of it is in memory, 8 bytes a free or waiting run just after opening
 and 12 to 16 in use (21 where it has thinned out badly; calculated), and it
 grows with the runs. A checkpoint writes the changed nodes of the pool's tree
 early past 32 of them (`docs/design-checkpoint-memory.md`), so what it holds
-no longer grows with them. `files/tests/bound_commit.rs`, with the daily run,
-gives up a commit of nearly 16,384 runs on a drive of 591,000, with every
-client's transactions holding what they may: the heap used at most 23,004 KiB
-of the 30,208 it may map. **Memory is still not bounded in every case**: that
-test fills transactions only; with the mappings and the conflict log (4 MiB
-each at most) full too the sum is about 31 MiB, above the 29.5 the service may
-map (calculated, not measured). And the map grows with the runs, whose number
-nothing limits. In a simulated year about 200 runs came of
-each MiB of a database written at random in chunks of 4 KiB. Nor the
+no longer grows with them.
+**Memory is still not bounded in every case**: the map grows with the runs,
+whose number nothing limits. A larger machine gives it more room and no bound.
+`files/tests/bound_full.rs`, with the daily run, holds everything at once (the
+conflict log, every session's mappings and transactions, content not yet
+written) and gives up a commit of nearly 16,384 runs on a drive of 591,000:
+in the 48 MiB budget the heap used at most 30,840 KiB of the 46,592 it
+may map (measured; `bound_commit.rs`, transactions only, 22,940 of 30,208 in
+32 MiB). From about where it no longer fits with 4 MiB to spare:
+
+| Budget | Runs, about |
+| --- | --- |
+| 32 MiB | 210,000 (calculated) |
+| 48 MiB | 1,500,000 (calculated) |
+| 64 MiB | 2,800,000 (calculated) |
+
+These are calculated from two measurements of that load in a larger budget
+(27,376 KiB at 315,000 runs, 30,840 at 591,000: about 23,400 KiB and 12.7
+bytes a run); nothing has been run near them. In a simulated year about 200
+runs came of each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
