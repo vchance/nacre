@@ -126,6 +126,14 @@ jobs:
         env:
           NACRE_FS_VERSION: "2"
         run: cargo test --locked --release -p nacre-fs --test crash --test model
+      # Long forms of two tests that a pull request runs short.
+      - name: Giving up history, long
+        if: matrix.part == 'fs' && needs.placement.outputs.daily == 'true'
+        env:
+          NACRE_LONG: "1"
+        run: |
+          cargo test --locked --release -p nacre-fs --test full_pools
+          cargo test --locked --release -p nacre-files --test history
 
   loom:
     name: Loom models

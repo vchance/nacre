@@ -16,6 +16,9 @@ use crate::fs::{Fs, Src, VOLUME};
 use crate::ops::{Handle, Rights};
 use crate::tree;
 
+/// The most items of the dead list held at once while a commit is given up.
+const DEAD_SLICE: usize = 1024;
+
 /// A kept commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitInfo {
@@ -250,30 +253,76 @@ impl<D: BlockDevice> Fs<D> {
         })
     }
 
-    /// The dead-list items that dropping `sequence` would free: key and
-    /// blocks (format note, section 9).
-    fn only_held_by(&mut self, sequence: u64) -> Result<Vec<(Vec<u8>, u64, u64)>, Error> {
+    /// The commits kept before and after `sequence`, 0 for none before.
+    /// `Pinned` without one after.
+    fn neighbours(&self, sequence: u64) -> Result<(u64, u64), Error> {
         let before = self.commits.range(..sequence).next_back().copied().unwrap_or(0);
-        let after = self
-            .commits
-            .range(sequence + 1..)
-            .next()
-            .copied()
-            .ok_or(Error::Pinned)?;
-        let low = key(table::DEAD, &[VOLUME, sequence + 1], &[]);
+        let after = self.commits.range(sequence + 1..).next().copied().ok_or(Error::Pinned)?;
+        Ok((before, after))
+    }
+
+    /// The first key of the dead list that dropping `sequence` looks at.
+    fn dead_from(sequence: u64) -> Vec<u8> {
+        key(table::DEAD, &[VOLUME, sequence + 1], &[])
+    }
+
+    /// The next of the dead-list items that dropping `sequence` would free
+    /// (format note, section 9), from the key `from` on: their keys and their
+    /// blocks, [`DEAD_SLICE`] at most. There can be one for every block of a
+    /// file, so they are not held all at once.
+    fn only_held_by(&mut self, sequence: u64, from: &[u8]) -> Result<Vec<(Vec<u8>, u64, u64)>, Error> {
+        let (before, after) = self.neighbours(sequence)?;
         let high = key(table::DEAD, &[VOLUME, after + 1], &[]);
         let mut out = Vec::new();
-        for (k, v) in self.pool.range(&mut self.st, &low, Some(&high))? {
-            let ([_, _death, birth, address], rest) = key_numbers::<4>(&k)?;
-            let count = <[u8; 4]>::try_from(&v[..]).map_err(|_| Error::Corrupt("dead list"))?;
-            if !rest.is_empty() {
-                return Err(Error::Corrupt("dead list"));
+        let mut bad = false;
+        self.pool.scan(&mut self.st, from, Some(&high), &mut |k, v| {
+            match (key_numbers::<4>(k), <[u8; 4]>::try_from(v)) {
+                (Ok(([_, _death, birth, address], [])), Ok(count)) => {
+                    if before < birth && birth <= sequence {
+                        out.push((k.to_vec(), address, u64::from(u32::from_le_bytes(count))));
+                    }
+                }
+                _ => bad = true,
             }
-            if before < birth && birth <= sequence {
-                out.push((k, address, u64::from(u32::from_le_bytes(count))));
-            }
+            out.len() < DEAD_SLICE
+        })?;
+        if bad {
+            return Err(Error::Corrupt("dead list"));
         }
         Ok(out)
+    }
+
+    /// What dropping `sequence` takes from the dead list: the blocks, and the
+    /// ranges of keys, items that follow one another in one.
+    #[allow(clippy::type_complexity)]
+    fn dead_ranges(&mut self, sequence: u64) -> Result<(u64, Vec<(Vec<u8>, Vec<u8>)>), Error> {
+        let (before, after) = self.neighbours(sequence)?;
+        let high = key(table::DEAD, &[VOLUME, after + 1], &[]);
+        let mut blocks = 0;
+        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let (mut adjoins, mut bad) = (false, false);
+        self.pool.scan(&mut self.st, &Self::dead_from(sequence), Some(&high), &mut |k, v| {
+            match (key_numbers::<4>(k), <[u8; 4]>::try_from(v)) {
+                (Ok(([_, _death, birth, _], [])), Ok(count)) => {
+                    let goes = before < birth && birth <= sequence;
+                    if goes {
+                        blocks += u64::from(u32::from_le_bytes(count));
+                        let end = [k, &[0]].concat();
+                        match ranges.last_mut().filter(|_| adjoins) {
+                            Some(range) => range.1 = end,
+                            None => ranges.push((k.to_vec(), end)),
+                        }
+                    }
+                    adjoins = goes;
+                }
+                _ => bad = true,
+            }
+            true
+        })?;
+        if bad {
+            return Err(Error::Corrupt("dead list"));
+        }
+        Ok((blocks, ranges))
     }
 
     fn droppable(&mut self, sequence: u64) -> Result<(), Error> {
@@ -327,7 +376,7 @@ impl<D: BlockDevice> Fs<D> {
     /// The blocks that dropping the commit `sequence` would free.
     pub fn would_free(&mut self, sequence: u64) -> Result<u64, Error> {
         self.droppable(sequence)?;
-        Ok(self.only_held_by(sequence)?.iter().map(|(_, _, count)| count).sum())
+        Ok(self.dead_ranges(sequence)?.0)
     }
 
     /// Drops the kept commit `sequence` and frees the blocks only it held.
@@ -341,21 +390,28 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.writable()?;
         self.droppable(sequence)?;
-        let dead = self.only_held_by(sequence)?;
+        let (_, mut going) = self.dead_ranges(sequence)?;
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
-        self.room_to_drop(dead.iter().map(|d| &d.0[..]).chain([&commit[..]]), &[])?;
+        going.push((commit.clone(), [&commit[..], &[0]].concat()));
+        self.room_to_drop(going, &[])?;
         self.mutate(|fs| {
             let k = fs.next();
             let mut freed = 0;
-            for (at, address, count) in dead {
-                fs.pool.delete(&mut fs.st, &at)?;
-                fs.st.space.defer(k, address, count)?;
-                fs.vol.dead_blocks = fs
-                    .vol
-                    .dead_blocks
-                    .checked_sub(count)
-                    .ok_or(Error::Corrupt("the dead list's block count"))?;
-                freed += count;
+            let mut from = Self::dead_from(sequence);
+            loop {
+                let dead = fs.only_held_by(sequence, &from)?;
+                let Some(last) = dead.last() else { break };
+                from = [&last.0[..], &[0]].concat();
+                for (at, address, count) in dead {
+                    fs.pool.delete(&mut fs.st, &at)?;
+                    fs.st.space.defer(k, address, count)?;
+                    fs.vol.dead_blocks = fs
+                        .vol
+                        .dead_blocks
+                        .checked_sub(count)
+                        .ok_or(Error::Corrupt("the dead list's block count"))?;
+                    freed += count;
+                }
             }
             fs.pool.delete(&mut fs.st, &key(table::COMMIT, &[VOLUME, sequence], &[]))?;
             fs.commits.remove(&sequence);
@@ -422,7 +478,7 @@ impl<D: BlockDevice> Fs<D> {
             usize::MAX
         };
         for &sequence in &drops {
-            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? {
+            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? || !self.write_runs()? {
                 pass.left += 1;
                 continue;
             }
@@ -561,5 +617,44 @@ impl<D: BlockDevice> Fs<D> {
             change.chunks.dedup();
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::fs::UNWRITTEN_RUNS;
+    use crate::{Durability, FormatOptions, Tier};
+
+    #[test]
+    fn a_retention_pass_over_scattered_chunks_holds_few_runs_at_once() {
+        const CHUNKS: u64 = 40 << 10;
+        let mut fs = Fs::format(MemDevice::new(96 << 10), FormatOptions::default()).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_with(&mut txn, &root, "f", 12).unwrap();
+        for n in 0..CHUNKS {
+            fs.write(&mut txn, &file, n * 4096, &[1; 4096]).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        // Every second chunk again, so that what each commit held lies apart.
+        for part in 0..CHUNKS / 2000 {
+            let mut txn = fs.begin();
+            for n in 0..1000 {
+                fs.write(&mut txn, &file, (part * 2000 + 2 * n) * 4096, &[2; 4096]).unwrap();
+            }
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+        // No tiers: all but the head goes, in one pass.
+        fs.set_retention(Retention([Tier { age: 0, interval: 0 }; 4])).unwrap();
+        fs.checkpoint().unwrap();
+        let kept = fs.commits().unwrap().len();
+        let pass = fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+        assert_eq!((pass.dropped.len(), pass.left), (kept - 1, 0));
+        let held = fs.st.space.unwritten_runs();
+        assert!(held <= UNWRITTEN_RUNS + 2000, "{held}");
+        fs.checkpoint().unwrap();
+        assert!(fs.check().unwrap().ok());
     }
 }

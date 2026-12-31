@@ -521,6 +521,19 @@ then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
 and had used 26 MiB of heap: the heap does not merge small blocks, and a list
 that grows leaves its old place behind.
 
+Giving up history, for space or by retention, writes what it has freed
+whenever more than 8,192 runs of blocks wait to be written down, so commit
+after commit of a file whose chunks lie apart does not add up. **One commit
+alone is not bounded:** it is given up in one change, since on the disk no
+commit is half given up, and each run it frees is held until that change is
+written. 75,000 chunks lying apart fit; a commit that alone holds 150,000 (600
+MiB of 4 KiB chunks in the holes of another file) takes 31.6 MiB and ends the
+service, again at each start that gives it up. Through the service it takes
+that file, its removal, and retention having thinned the commits of the
+removal's pieces before the older commit goes. A bound needs either retention
+to keep some of those commits, or a commit given up over several checkpoints
+in the format.
+
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and
 each grant's count of what it stored. A format 2 pool, which no program makes,
@@ -528,11 +541,7 @@ has every chunk offset of a file collected to cut it. **To solve before any driv
 gets format 2:** giving up history there walks more than the 2 MiB of cached
 nodes hold, and reads them again each time: a history of a file of 10,000
 chunks takes over 13 times as long as with a large cache, and one as long as
-with a small one needs about 12 MiB (format 1: no difference). **Open:** giving up
-history for space, where a commit given up holds very many small chunks,
-takes an entry in the free map's lists for each block, and more than 10 MiB at
-150,000 of them: a file of 600 MiB in 4 KiB chunks, removed, on a pool that
-then fills.
+with a small one needs about 12 MiB (format 1: no difference).
 
 A change of the service's own that drops more than 2048 chunks of one file (a
 truncation, a removal) is made in pieces, each a commit: a loss in the middle
