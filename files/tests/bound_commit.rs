@@ -162,5 +162,6 @@ fn main() {
     rig.ok(0, op::WRITE | DURABLE, [last, 0, 0, 4096], &[1; 4096]);
     said("served");
     let (ever, heap) = budget::ever();
-    assert!(ever + SPARE <= heap, "{} KiB of heap were used, of {} KiB", ever >> 10, heap >> 10);
+    // At the guard's level 4 MiB stay free.
+    assert!(ever + SPARE.max(4 << 20) <= heap, "{} KiB of heap were used, of {} KiB", ever >> 10, heap >> 10);
 }

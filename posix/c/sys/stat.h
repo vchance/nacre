@@ -37,5 +37,6 @@ struct stat {
 int stat(const char *path, struct stat *out);
 int lstat(const char *path, struct stat *out);
 int fstat(int fd, struct stat *out);
+int mkdir(const char *path, mode_t mode);
 
 #endif

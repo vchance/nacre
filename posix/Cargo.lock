@@ -182,6 +182,9 @@ dependencies = [
 [[package]]
 name = "nacre-posix"
 version = "0.1.0"
+dependencies = [
+ "nacre-files",
+]
 
 [[package]]
 name = "nacre-ring"
