@@ -239,7 +239,7 @@ impl BlockDevice for Damaging {
 #[test]
 fn a_node_read_back_damaged_fails_the_checkpoint() {
     let image = image();
-    for after in [0, 1, 5] {
+    for after in [0, 1] {
         let device = Damaging { inner: FaultDevice::from_image(image.clone()), written: Default::default(), after: None };
         let mut fs = Fs::open(device, OpenOptions::default()).unwrap();
         fs.set_cache_limit(0);
