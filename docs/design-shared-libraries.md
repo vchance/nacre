@@ -425,6 +425,12 @@ SHA-256, and is not in this tree. x86-64 only.
   SQLite's was built and counted once, not kept: without its own layer for
   files, which needs headers that are not here.
 - A program with a C library of its own takes none of the system's.
+- **A `--lib` file is bound to no SHA-256.** It is taken as it is at the start,
+  so a program that may write its folder can change what a later `run --lib`
+  loads. What is bound: the two shipped libraries, and what is on the owner's
+  list (12.3).
+- Before the first file is parsed the shell asks for a fixed room, 128 KiB
+  (`nacre_linker::PARSE_ROOM`), and says `no room to start it` without it.
 - A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
 - `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of
   zlib's. No patch. libtool is still untried.
@@ -514,6 +520,8 @@ the library list cannot be read, so nothing on it is allowed
 | Power is cut in `remove` | The list first, then the copy: at worst a copy nothing names |
 | Two builds of one soname | Both are listed. A program has at most one; its own comes before `any`'s; the commands ask for `name@<hash>` where the name is not enough |
 | After `off` | The list cannot be read; a program that needs it says that files are off |
+| `restore` of the list or a copy | Refused, as every change in `.nacre` is: an earlier list, with what was since denied, is not brought back from the shell. `restore` of a library's own file changes nothing on the list |
+| `keep` | The list and the copies cannot be named to it. It is not needed for them, and it is no protection for a `--lib` file: a program that may write its folder can still write into a kept file (`docs/design-shell-files.md`) |
 
 **Bounds.** 32 libraries, 256 pairs, 4 libraries allowed to one program by name, a
 file of at most 96 KiB. A start takes at most 4 libraries and 4 MiB, shipped ones

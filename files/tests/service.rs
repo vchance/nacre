@@ -336,10 +336,11 @@ fn marked_files() {
     let (words, _) = rig.ok(s, op::RETAIN, [ROOT_HANDLE, 100, 0, 0], &[]);
     assert_eq!((words[0], words[2]), (0, 1));
     assert!(rig.service.fs().unwrap().commit_info(more).is_ok());
-    // The mark is set with WRITE and cleared with ADMIN only.
+    // The mark is set with WRITE and cleared with WRITE and HISTORY.
+    let plain = rig.open(Rights::ALL.without(Rights::HISTORY)).unwrap();
+    let theirs = rig.lookup(plain, ROOT_HANDLE, "deed").unwrap();
+    assert_eq!(rig.call(plain, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
     let writer = rig.open(Rights::ALL.without(Rights::ADMIN)).unwrap();
-    let theirs = rig.lookup(writer, ROOT_HANDLE, "deed").unwrap();
-    assert_eq!(rig.call(writer, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
     rig.ok(s, op::SET_NEVER_PURGE, [deed, 0, 0, 0], &[]);
     // Volume-wide requests need the root folder with ADMIN (F-12).
     assert_eq!(rig.call(writer, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::DENIED);
@@ -1219,6 +1220,20 @@ fn a_session_is_told_the_pool_and_the_volumes_name() {
     assert_eq!(nacre_files::attach::class(op::VOLUME), nacre_files::attach::Class::Read);
 }
 
+/// The third word of `VOLUME`: how much of the history a full pool gave up.
+#[test]
+fn a_session_is_told_how_much_history_was_given_up_for_room() {
+    let mut rig = Rig::new(MemDevice::new(512));
+    let slot = rig.open(Rights::ALL).unwrap();
+    assert_eq!(rig.ok(slot, op::VOLUME, [0; 4], &[]).0[2], 0);
+    let file = rig.create(slot, ROOT_HANDLE, "f", kind::FILE);
+    for n in 0..100u8 {
+        rig.write(slot, file, 0, &vec![n; BUFFER]);
+    }
+    let given_up = rig.ok(slot, op::VOLUME, [0; 4], &[]).0[2];
+    assert!(given_up > 0 && given_up <= 101, "{given_up}");
+}
+
 /// A change in a transaction that meets damage part of the way has given the
 /// transaction up: none of it can be committed.
 #[test]
@@ -1353,6 +1368,25 @@ fn what_derive_refuses() {
         derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
     }
     assert_eq!(derive(&mut rig, shell, &[(inside, READING)], 0), Err(status::FULL));
+}
+
+/// A kept file is not renamed by a program, so one that cannot be asked
+/// whether it is kept renames nothing.
+#[test]
+fn a_derived_grant_that_cannot_look_up_renames_nothing() {
+    let (mut rig, shell, _, out) = granting();
+    let file = rig.create(shell, out, "f", kind::FILE);
+    rig.ok(shell, op::SET_NEVER_PURGE, [file, 0, 1, 0], &[]);
+    let badge = derive(&mut rig, shell, &[(out, WRITING & !Rights::LOOKUP.0)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::DENIED);
+    let badge = derive(&mut rig, shell, &[(out, WRITING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::NEVER_PURGE);
+    // Nor does a program take the mark away, whatever it may write.
+    let kept = rig.lookup(program, 1, "f").unwrap();
+    assert_eq!(rig.call(program, op::SET_NEVER_PURGE, [kept, 0, 0, 0], &[]).0, status::DENIED);
+    assert_eq!(rig.ok(program, op::STAT, [kept, 0, 0, 0], &[]).0[1] >> 8 & 0xff, mark::NEVER_PURGE);
 }
 
 #[test]
@@ -1520,7 +1554,7 @@ fn a_list_with_what_stat_says() {
     rig.write(s, note, 0, b"hello");
     let large = rig.create(s, docs, "large", kind::FILE);
     rig.write(s, large, 0, &vec![7; BUFFER]);
-    rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
+    let kept = rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
     rig.create(s, docs, "inner", kind::DIR);
     assert_eq!(as_one_by_one(&mut rig, s, docs, 0), 4);
     let names: Vec<String> = all(&mut rig, s, docs, 0).into_iter().map(|(name, _)| name).collect();
@@ -1530,6 +1564,9 @@ fn a_list_with_what_stat_says() {
     let txn = rig.ok(s, op::BEGIN, [0; 4], &[]).0[0];
     rig.ok(s, op::WRITE, [note, txn, 0, 9], b"rewritten");
     rig.ok(s, op::CREATE, [docs, txn, 3, kind::FILE], b"new");
+    // A kept file is not removed, and the transaction goes on.
+    assert_eq!(rig.call(s, op::REMOVE, [docs, txn, 4, 0], b"kept").0, status::NEVER_PURGE);
+    rig.ok(s, op::SET_NEVER_PURGE, [kept, txn, 0, 0], &[]);
     rig.ok(s, op::REMOVE, [docs, txn, 4, 0], b"kept");
     assert_eq!(as_one_by_one(&mut rig, s, docs, txn), 4);
     let inside: Vec<(String, u64)> = all(&mut rig, s, docs, txn).into_iter().map(|(name, e)| (name, e.size)).collect();
@@ -2096,4 +2133,349 @@ fn a_never_purge_file_is_not_named_to_be_written() {
     let program = rig.service.open(badge, proto::VERSION, rig.now).unwrap().slot;
     let file = rig.lookup(program, 1, "kept").unwrap();
     rig.ok(program, op::WRITE, [file, 0, 0, 1], b"x");
+}
+
+/// The entries `PAST` answers for `path`, page by page.
+fn past(rig: &mut Rig<MemDevice>, slot: usize, path: &str) -> Vec<proto::Past> {
+    let (mut before, mut all) = (0, Vec::new());
+    loop {
+        let (words, out) = rig.ok(slot, op::PAST, [ROOT_HANDLE, before, path.len() as u64, 0], path.as_bytes());
+        let mut rest = &out[..];
+        while let Some((entry, more)) = proto::Past::first(rest) {
+            all.push(entry);
+            rest = more;
+        }
+        if words[2] == 0 {
+            return all;
+        }
+        assert!(before == 0 || words[2] < before, "it does not go on");
+        before = words[2];
+    }
+}
+
+/// The names `GONE` answers for the folder `dir`.
+fn gone(rig: &mut Rig<MemDevice>, slot: usize, dir: u64) -> Vec<String> {
+    let (mut cursor, mut after, mut all) = (0, String::new(), Vec::new());
+    loop {
+        let (words, out) = rig.ok(slot, op::GONE, [dir, cursor, after.len() as u64, 0], after.as_bytes());
+        let mut rest = &out[..];
+        let mut last = String::new();
+        while let Some(((commit, _, _, name), more)) = proto::gone(rest) {
+            last = String::from_utf8(name.to_vec()).unwrap();
+            if commit != 0 {
+                all.push(last.clone());
+            }
+            rest = more;
+        }
+        if words[2] == 0 {
+            all.sort();
+            all.dedup();
+            return all;
+        }
+        after = if words[2] & proto::GONE_CUT == 0 { String::new() } else { last };
+        cursor = words[2];
+    }
+}
+
+#[test]
+fn what_a_path_named_before_and_what_left_a_folder() {
+    let (mut rig, shell, inside, _) = granting();
+    let a = rig.lookup(shell, inside, "a").unwrap();
+    rig.write(shell, a, 0, b"second!");
+    // Replaced by another object under the same name, then removed.
+    let new = rig.create(shell, inside, "new", kind::FILE);
+    rig.write(shell, new, 0, b"third");
+    rig.ok(shell, op::REMOVE | DURABLE, [inside, 0, 1, 0], b"a");
+    rig.ok(shell, op::RENAME | DURABLE, [inside, 0, inside, 3 | 1 << 32], b"newa");
+    let sizes: Vec<u64> = past(&mut rig, shell, "in/a").iter().map(|p| p.size).collect();
+    // Now; then each commit's run, newest first. Created empty in the oldest.
+    assert_eq!(sizes[0], 5);
+    let mut forms = sizes.clone();
+    forms.dedup();
+    assert_eq!(forms, [5, 7, 6, 0]);
+    let entries = past(&mut rig, shell, "in/a");
+    assert_eq!(entries[0].commit, 0);
+    for entry in &entries[1..] {
+        let (words, _) = rig.ok(shell, op::OPEN_AT, [ROOT_HANDLE, entry.commit, 0, 0], &[]);
+        let then = rig.lookup(shell, words[0], "in/a").unwrap();
+        assert_eq!(rig.read(shell, then, 0, 100).unwrap().len() as u64, entry.size);
+        rig.ok(shell, op::RELEASE, [then, 0, 0, 0], &[]);
+        rig.ok(shell, op::RELEASE, [words[0], 0, 0, 0], &[]);
+    }
+    assert_eq!(gone(&mut rig, shell, inside), ["new"]);
+    rig.ok(shell, op::REMOVE | DURABLE, [inside, 0, 1, 0], b"a");
+    assert_eq!(gone(&mut rig, shell, inside), ["a", "new"]);
+    assert!(past(&mut rig, shell, "in/a").iter().all(|p| p.commit != 0));
+    assert_eq!(past(&mut rig, shell, "in/never"), []);
+    // A path is names, walked downward: no spelling goes round a refusal.
+    for spelled in ["./in/a", "in/../in/a", "/in/a", "in//a", "in/a/"] {
+        let status = rig.call(shell, op::PAST, [ROOT_HANDLE, 0, spelled.len() as u64, 0], spelled.as_bytes()).0;
+        assert_eq!(status, status::BAD_NAME, "{spelled}");
+    }
+    rig.sound();
+}
+
+#[test]
+fn a_long_history_is_answered_in_parts() {
+    let mut rig = Rig::new(MemDevice::new(16 << 10));
+    let shell = rig.open(Rights::ALL).unwrap();
+    let inside = rig.create(shell, ROOT_HANDLE, "in", kind::DIR);
+    let a = rig.create(shell, inside, "a", kind::FILE);
+    rig.write(shell, a, 0, b"inside");
+    rig.create(shell, inside, "early", kind::FILE);
+    rig.ok(shell, op::REMOVE | DURABLE, [inside, 0, 5, 0], b"early");
+    for n in 0..2 * proto::PAST_BATCH as u64 + 10 {
+        let made = rig.create(shell, ROOT_HANDLE, &format!("other-{n}"), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    rig.write(shell, a, 0, b"changed!!");
+    let (words, _) = rig.ok(shell, op::PAST, [ROOT_HANDLE, 0, 4, 0], b"in/a");
+    assert_ne!(words[2], 0, "one answer looked at all of it");
+    let mut sizes: Vec<u64> = past(&mut rig, shell, "in/a").iter().map(|p| p.size).collect();
+    sizes.dedup();
+    assert_eq!(sizes, [9, 6, 0]);
+    assert_eq!(gone(&mut rig, shell, inside), ["early"]);
+}
+
+#[test]
+fn a_program_reads_nothing_of_the_past() {
+    let (mut rig, shell, inside, out) = granting();
+    let badge = derive(&mut rig, shell, &[(inside, READING), (out, WRITING)], 0).unwrap();
+    let program = opened(&mut rig, badge).unwrap();
+    let a = rig.lookup(program, 1, "a").unwrap();
+    for (label, words, input) in [
+        (op::PAST, [1, 0, 1, 0], &b"a"[..]),
+        (op::GONE, [1, 0, 0, 0], b""),
+        (op::OPEN_AT, [1, 1, 0, 0], b""),
+        (op::OPEN_AT, [a, 1, 0, 0], b""),
+        (op::VERSIONS, [a, 0, 0, 0], b""),
+    ] {
+        assert_eq!(rig.call(program, label, words, input).0, status::DENIED, "{label}");
+    }
+    // Nor is it given the right: asking `DERIVE` for it is refused.
+    assert_eq!(derive(&mut rig, shell, &[(inside, READING | Rights::HISTORY.0)], 0), Err(status::INVALID));
+    // And a past folder is no folder to ask about.
+    let (words, _) = rig.ok(shell, op::OPEN_AT, [ROOT_HANDLE, 1, 0, 0], &[]);
+    assert_eq!(rig.call(shell, op::PAST, [words[0], 0, 1, 0], b"a").0, status::DENIED);
+}
+
+/// What a file held while it was in a folder of its own is found by that path
+/// only, and not by the one it was moved to.
+#[test]
+fn a_moved_file_brings_no_past_to_its_new_path() {
+    let (mut rig, shell, inside, _) = granting();
+    let hidden = rig.create(shell, ROOT_HANDLE, ".nacre", kind::DIR);
+    let x = rig.create(shell, hidden, "x", kind::FILE);
+    rig.write(shell, x, 0, b"the shell's own");
+    rig.ok(shell, op::TRUNCATE | DURABLE, [x, 0, 0, 0], &[]);
+    rig.write(shell, x, 0, b"given");
+    rig.ok(shell, op::RENAME | DURABLE, [hidden, 0, inside, 1 | 1 << 32], b"xx");
+    let seen = past(&mut rig, shell, "in/x");
+    assert!(seen.iter().all(|p| p.size == 5), "{seen:?}");
+    assert_eq!(gone(&mut rig, shell, inside), Vec::<String>::new());
+    // The older version of the folder has no `x`.
+    let oldest = seen.last().unwrap().commit;
+    let (words, _) = rig.ok(shell, op::OPEN_AT, [ROOT_HANDLE, oldest - 1, 0, 0], &[]);
+    assert_eq!(rig.lookup(shell, words[0], "in/x"), Err(status::NOT_FOUND));
+}
+
+/// Measured, not asserted on time: `cargo test -p nacre-files --release --test
+/// service long_history_costs -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn long_history_costs() {
+    let mut rig = Rig::new(MemDevice::new(256 << 10));
+    // Nothing is dropped by age while the clock is not confirmed.
+    rig.confirmed = false;
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    for n in 0..10_000 {
+        let made = rig.create(shell, dir, &format!("name-{n:05}"), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    for n in 0..100 {
+        let name = format!("name-{:05}", n * 97 + 1);
+        rig.ok(shell, op::REMOVE | DURABLE, [dir, 0, name.len() as u64, 0], name.as_bytes());
+    }
+    println!("{} commits", rig.service.fs().unwrap().commits().unwrap().len());
+    let count = |rig: &mut Rig<MemDevice>| rig.service.fs().unwrap().device_reads();
+    let (start, reads) = (std::time::Instant::now(), count(&mut rig));
+    let entries = past(&mut rig, shell, "d/name-00097");
+    println!("versions of one name: {} entries, {} reads, {:?}", entries.len(), count(&mut rig) - reads, start.elapsed());
+    let (start, reads) = (std::time::Instant::now(), count(&mut rig));
+    let names = gone(&mut rig, shell, dir);
+    println!("names gone from the folder: {}, {} reads, {:?}", names.len(), count(&mut rig) - reads, start.elapsed());
+}
+
+#[test]
+fn every_name_that_left_is_said_however_the_answers_are_cut() {
+    let mut rig = Rig::new(MemDevice::new(32 << 10));
+    rig.confirmed = false;
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let long = |n: usize| format!("{}-{n:03}", "n".repeat(240));
+    for n in 0..600 {
+        let made = rig.create(shell, dir, &long(n), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    // One commit for most of them, more than one answer holds; then some in
+    // commits of their own.
+    for n in 0..600 {
+        let label = if n < 400 { op::REMOVE } else { op::REMOVE | DURABLE };
+        rig.ok(shell, label, [dir, 0, long(n).len() as u64, 0], long(n).as_bytes());
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    assert_eq!(gone(&mut rig, shell, dir), (0..600).map(long).collect::<Vec<_>>());
+}
+
+/// Reads of the drive that one request made.
+fn reads_of(rig: &mut Rig<MemDevice>, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> (u64, [u64; 4]) {
+    let before = rig.service.fs().unwrap().device_reads();
+    let (words, _) = rig.ok(slot, label, words, input);
+    (rig.service.fs().unwrap().device_reads() - before, words)
+}
+
+/// One pair of commits with much changed in it, in the folder and beside it,
+/// as when the commits between have been given up: no request does it all.
+#[test]
+fn one_request_of_gone_stays_small_within_one_commit() {
+    // Room for every commit, until they are given up here.
+    let mut rig = Rig::new(MemDevice::new(256 << 10));
+    rig.confirmed = false;
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let other = rig.create(shell, ROOT_HANDLE, "other", kind::DIR);
+    let name = |n: usize| format!("name-{n:05}-{}", "x".repeat(100));
+    for n in 0..3000 {
+        for folder in [dir, other] {
+            let made = rig.create(shell, folder, &name(n), kind::FILE);
+            rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+        }
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let before = *rig.service.fs().unwrap().commits().unwrap().last().map(|c| &c.sequence).unwrap();
+    for n in 0..3000 {
+        for folder in [dir, other] {
+            // Every second name of `d` goes; the rest of both get another object.
+            rig.ok(shell, op::REMOVE, [folder, 0, name(n).len() as u64, 0], name(n).as_bytes());
+            if n % 2 == 1 || folder == other {
+                let made = rig.create(shell, folder, &name(n), kind::FILE);
+                rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+            }
+        }
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let fs = rig.service.fs().unwrap();
+    let all: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+    for &between in &all[..all.len() - 1] {
+        if between != before {
+            fs.drop_commit(between).unwrap();
+        }
+    }
+    assert_eq!(fs.commits().unwrap().len(), 2);
+    let (reads, words) = reads_of(&mut rig, shell, op::GONE, [dir, 0, 0, 0], &[]);
+    assert!(reads < 400, "{reads}");
+    assert_ne!(words[2] & proto::GONE_CUT, 0);
+    let names = gone(&mut rig, shell, dir);
+    assert_eq!(names, (0..3000).step_by(2).map(name).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_cursor_of_gone_whose_commit_was_given_up_goes_on() {
+    let (mut rig, shell, inside, _) = granting();
+    rig.create(shell, inside, "early", kind::FILE);
+    rig.ok(shell, op::REMOVE | DURABLE, [inside, 0, 5, 0], b"early");
+    for n in 0..proto::PAST_BATCH + 10 {
+        let made = rig.create(shell, ROOT_HANDLE, &format!("other-{n}"), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    let (words, _) = rig.ok(shell, op::GONE, [inside, 0, 0, 0], &[]);
+    let cursor = words[2];
+    assert!(cursor != 0 && cursor & proto::GONE_CUT == 0);
+    rig.service.fs().unwrap().drop_commit(cursor).unwrap();
+    let (words, _) = rig.ok(shell, op::GONE, [inside, cursor, 0, 0], &[]);
+    assert_eq!(words[0], 1, "`early` is still to be said");
+}
+
+/// A pool that takes no writes: asking to save fails, and the past is there.
+#[test]
+fn the_past_is_read_where_nothing_can_be_saved() {
+    let (mut rig, shell, _, _) = granting();
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let image = rig.service.fs().unwrap().device().clone().into_image();
+    let options = nacre_fs::OpenOptions { read_only: true, ..Default::default() };
+    let fs = Fs::open(MemDevice::from_image(image), options).unwrap();
+    let mut rig = Rig { service: Service::new(fs, Config::F3), ..rig };
+    let shell = rig.open(Rights::ALL).unwrap();
+    let inside_now = rig.lookup(shell, ROOT_HANDLE, "in").unwrap();
+    assert_eq!(past(&mut rig, shell, "in/a")[0].size, 6);
+    assert_eq!(gone(&mut rig, shell, inside_now), Vec::<String>::new());
+    let saved = rig.call(shell, op::SYNC, [0; 4], &[]).0;
+    assert!(matches!(saved, status::OK | status::READ_ONLY), "{saved}");
+}
+
+/// Kept commits `between` the first and the last given up.
+fn thin(rig: &mut Rig<MemDevice>, before: u64) {
+    let fs = rig.service.fs().unwrap();
+    let all: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+    for &between in &all[..all.len() - 1] {
+        if between != before {
+            fs.drop_commit(between).unwrap();
+        }
+    }
+}
+
+/// The answer is full just as a pair of commits ends, and the next begins: the
+/// pair is then asked from its start, and no name of it is passed over.
+#[test]
+fn an_answer_full_at_a_pairs_end_loses_no_name() {
+    let mut rig = Rig::new(MemDevice::new(32 << 10));
+    rig.confirmed = false;
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let long = |n: usize| format!("{}-{n:03}", "n".repeat(233));
+    for n in 0..300 {
+        let made = rig.create(shell, dir, &long(n), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    for ten in 0..30 {
+        let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
+        for n in ten * 10..ten * 10 + 10 {
+            rig.ok(shell, op::REMOVE, [dir, txn, long(n).len() as u64, 0], long(n).as_bytes());
+        }
+        rig.ok(shell, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+    }
+    assert_eq!(gone(&mut rig, shell, dir), (0..300).map(long).collect::<Vec<_>>());
+}
+
+/// Much rewritten between two commits and no name different in the end: what
+/// the comparing alone reads is bounded too.
+#[test]
+fn comparing_one_pair_ends_after_enough_reads() {
+    // A request that is to end after few reads, so that few names show it.
+    let device = MemDevice::new(256 << 10);
+    let options = FormatOptions { pool: *b"file service pl!", ..FormatOptions::default() };
+    let service = Service::new(Fs::format(device, options).unwrap(), Config { list_reads: 4, ..Config::F3 });
+    let mut rig = Rig { service, confirmed: false, ..Rig::new(MemDevice::new(1024)) };
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let name = |n: usize| format!("name-{n:05}");
+    for n in 0..12_000 {
+        let made = rig.create(shell, dir, &name(n), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let before = rig.service.fs().unwrap().commits().unwrap().last().unwrap().sequence;
+    for n in (0..12_000).step_by(8) {
+        let temporary = format!("{}x", name(n));
+        let made = rig.create(shell, dir, &temporary, kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+        rig.ok(shell, op::REMOVE, [dir, 0, temporary.len() as u64, 0], temporary.as_bytes());
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    thin(&mut rig, before);
+    let (reads, words) = reads_of(&mut rig, shell, op::GONE, [dir, 0, 0, 0], &[]);
+    assert!(reads < 40, "{reads}");
+    assert_ne!(words[2] & proto::GONE_CUT, 0);
+    assert_eq!(gone(&mut rig, shell, dir), Vec::<String>::new());
 }

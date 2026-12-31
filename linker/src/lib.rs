@@ -28,7 +28,7 @@ extern crate alloc;
 
 pub mod list;
 mod wire;
-pub use wire::{Joined, Unjoined, Wiring, room, wire};
+pub use wire::{Joined, PARSE_ROOM, Unjoined, Wiring, room, wire};
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;

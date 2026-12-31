@@ -1481,6 +1481,11 @@ impl Rig {
                 keep(&mut client, words[0], Held { rights: h.rights.without(Rights::CHANGING), at: Some(b), ..h });
             }
             op::VERSIONS | op::AT_TIME => need(&held(&client, a), Rights::HISTORY, "history"),
+            op::PAST | op::GONE => {
+                let h = held(&client, a);
+                need(&h, Rights::HISTORY, "history");
+                assert!(h.at.is_none(), "the past of a past folder");
+            }
             op::COMMITS | op::RETAIN => {
                 let h = held(&client, a);
                 need(&h, Rights::ADMIN, "the whole volume");
@@ -2246,7 +2251,15 @@ fn call(rig: &Rig, input: &mut Input, slot: usize) -> Call {
             (op::OPEN_AT, [h, commit, 0, 0])
         }
         210..=213 => (op::VERSIONS, [handle(input, rig, slot, None), 0, 0, 0]),
-        214..=215 => (op::AT_TIME, [handle(input, rig, slot, None), 1_800_000_000 + u64::from(input.byte()), 0, 0]),
+        214 => (op::AT_TIME, [handle(input, rig, slot, None), 1_800_000_000 + u64::from(input.byte()), 0, 0]),
+        // A path or a name of the input's, asked about before.
+        215 => {
+            let h = handle(input, rig, slot, None);
+            let commit = if input.byte() < 160 { 0 } else { rig.service.pool_sequence().saturating_sub(u64::from(input.byte() % 8)) };
+            bytes = input.name();
+            let label = if input.byte() & 1 == 0 { op::PAST } else { op::GONE };
+            (label, [h, commit, bytes.len() as u64, 0])
+        }
         216..=219 => (if pick < 218 { op::COMMITS } else { op::RETAIN }, [handle(input, rig, slot, Some(true)), u64::from(input.byte() % 110), 0, 0]),
         220..=223 => {
             let generation = match input.byte() {

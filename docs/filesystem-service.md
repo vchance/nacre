@@ -208,13 +208,31 @@ request alone".
 | 22 | `COMMITS` | root folder | | entries | commit (8), wall seconds (8), id (16), for each |
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
-| 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+| 34 | `VOLUME` | | | bytes, the volume's number, states given up for room, generation | the pool's identifier (16), then the volume's name |
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 | 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
 | 37 | `UNDERIVE` | the grant's number | | | |
+| 38 | `PAST` | folder, commit to look below or 0, path bytes | the path | entries, bytes, commit to go on below or 0, generation | commit (8, 0: now), wall seconds (8), changed (8), size (8), object (8), kind (1), marks (1), 6 zero, for each |
+| 39 | `GONE` | folder, commit to ask with or 0, bytes of the name to start after | that name | entries, bytes, commit to ask with next or 0, generation | last commit (8), size (8), kind (1), name length (1), 6 zero, name, for each |
+
+`PAST` says what a path from the folder named: with 0 first what it names now,
+then in each kept commit, one entry for each run of commits that name the same
+object unchanged, with the run's oldest commit. Nothing is said for commits in
+which the path names nothing. `GONE` says names that the folder had in a kept
+commit and has not now; a name may come again. A top bit in the commit it
+answers means that the answer ended inside that commit: ask with it as it is,
+with the name of the last entry. An entry whose commit is 0 is only such a
+name. Of a pair of commits only the folder's own entries are compared. A cursor
+whose commit has been given up goes on with the next newer kept one. What was removed since the last checkpoint is not there, so
+ask for `SYNC` first. Both look at 128 commits at most for one request, both
+need `HISTORY` (`GONE` `LIST` too) and a folder that is not fixed at a commit,
+and a derived grant never has the right.
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
+The third word is how many of the oldest kept commits have been given up to
+make room since the pool was opened; the shell's `volumes` says it when it is
+not 0. A derived grant gets no answer to `VOLUME`, and so none of this.
 
 `LIST_STAT` is `LIST` with what `STAT` says of each name, so that a listing
 does not take three requests a name. It needs `LIST`; what it says beyond the
@@ -295,8 +313,13 @@ Rules, each of which the engine's tests hold it to:
   copy the file until per-file versions exist. That copy is not in this
   spike.
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
-  later: setting needs `WRITE`, clearing `ADMIN`. A commit that alone holds
-  a version of such a file is not dropped, to make room or by retention;
+  later: setting needs `WRITE`, clearing `WRITE` and `HISTORY` (owner,
+  2026-12-31, in place of `ADMIN`; the shell is not given `ADMIN`), and a derived
+  grant does neither. Such a file is **kept**: `REMOVE` of its last name
+  answers `NEVER_PURGE`, a derived grant cannot `RENAME` it either (a folder that holds it can still be
+  renamed, and the file goes with it), and no
+  commit that alone holds a version of it, from
+  before the mark or after, is dropped, to make room or by retention;
   `RETAIN` counts it among "left". The owner (12v.3) does not want that
   pinning: a kept version should hold that file's data only. The change is
   a format change with F2, and it does not block this spike.
@@ -523,18 +546,66 @@ then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
 and had used 26 MiB of heap: the heap does not merge small blocks, and a list
 that grows leaves its old place behind.
 
-Not bounded by any of this: the pool's map of its free space (more the more
-pieces it is in), the list of kept commits (8 bytes and its place each), and
-each grant's count of what it stored. A format 2 pool, which no program makes,
+Giving up history, for space or by retention, writes what it has freed
+whenever more than 8,192 runs of blocks wait to be written down, so commit
+after commit of a file whose chunks lie apart does not add up. A commit is
+given up in one change, since on the disk no commit is half given up, and each
+run it frees is held until that change is written. So **the service keeps a
+commit that alone would free more than 16,384 runs**: it counts them before
+anything changes, gives up what else it can, and says once that it keeps the
+commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
+deleting files nor time brings that space back; a host that opens the pool
+without the bound can give the commit up, and should then
+make checkpoints until nothing waits: the runs it frees are otherwise the
+service's to take up, 16,384 a checkpoint (tried with 150,000). It happens to a file of very many
+pieces that was removed, once retention has thinned the commits of the
+removal's pieces. Format 2, which no program makes, is not bounded so.
+
+Blocks on their way to reuse are held in memory until a checkpoint writes
+them down. Every road by which they get there, on format 1, and what bounds
+each:
+
+| Road | Bound |
+| --- | --- |
+| Chunks no kept commit holds (of a file without history, or written since the last kept commit), removed, cut off or written over by a change | A change brings at most 4,096 items (a transaction) or 2,048 chunks (a piece of a removal or truncation); after the change that takes what was given up and not written past 8,192, a checkpoint is made before the next |
+| Chunks written over, found as a checkpoint writes the new data | The data not yet written: 2 MiB, and one transaction's 2 MiB |
+| Nodes of the trees replaced | The changed nodes held: 2 MiB, then a checkpoint |
+| History given up, for space or by retention | A checkpoint between commits when more than 8,192 runs wait |
+| One commit given up | 16,384 runs, or it is kept |
+| Runs whose wait is over, made free | 16,384 a checkpoint; the rest wait for the next |
+
+Nothing else frees blocks: a rename replaces nothing, the end of a grant or
+session drops transactions that have written nothing to the pool, a name of a
+file that has others frees nothing, and nothing removes a volume. Format 2 has
+roads of its own (the mark set on a file later drops its older content) that
+are not bounded.
+
+**Others wait while one request is worked on.** The service takes one request
+at a time, so a removal or truncation made in pieces, with the checkpoints
+between them, holds every client for all of it: 0.7 s for 75,000 single-block
+pieces on a development machine, with the drive in memory, and longer on a
+real one. Cutting such a change into
+several requests of the service's own loop, with others served between them, is
+work for later.
+
+Not bounded by any of this: **a pool with its free space in very many pieces**.
+The map of it is 8 bytes a free or waiting run just after opening and 12 to 16
+in use (21 where it has thinned out badly; calculated). Far more than the map,
+a checkpoint whose changes are spread over the pool's free table holds every
+changed node in memory until it is written, and with a few thousand changes
+that is the whole table: about 3.6 nodes per 1,000 runs. Measured, the heap
+peaked at 16 MiB with 123,000 runs, 24 MiB with 249,000 and 33 MiB with
+561,000, and the service has 29.5: **past some 300,000 runs it can run out of
+memory**. In a simulated year about 200 runs came of each MiB of a database
+written at random in chunks of 4 KiB, so 1 to 2 GiB of such a database is
+enough. Nor the
+list of kept commits (8 bytes and its place each) or each grant's count of what
+it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
 gets format 2:** giving up history there walks more than the 2 MiB of cached
 nodes hold, and reads them again each time: a history of a file of 10,000
 chunks takes over 13 times as long as with a large cache, and one as long as
-with a small one needs about 12 MiB (format 1: no difference). **Open:** giving up
-history for space, where a commit given up holds very many small chunks,
-takes an entry in the free map's lists for each block, and more than 10 MiB at
-150,000 of them: a file of 600 MiB in 4 KiB chunks, removed, on a pool that
-then fills.
+with a small one needs about 12 MiB (format 1: no difference).
 
 A change of the service's own that drops more than 2048 chunks of one file (a
 truncation, a removal) is made in pieces, each a commit: a loss in the middle
@@ -781,7 +852,7 @@ the mapper's own):
   chunk need not equal any commit.
 * The commit of the first touch does not last: a full pool drops old commits
   (12q), a `NO_HISTORY` file has none, the mark can be set later, and
-  `ADMIN` can clear `NEVER_PURGE`.
+  the mark can be cleared (`HISTORY` and `WRITE`).
 * Comparing a version or a digest at reload finds a change but cannot undo it.
 * The client's copy of a page is not an authority. The service cannot read
   it back, and MAP_PAGE must answer the same bytes if asked again.

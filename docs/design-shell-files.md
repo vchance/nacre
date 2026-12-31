@@ -69,7 +69,8 @@ left over can be looked at and removed.
   and a budget and nothing else. Commands as programs would need arguments, and
   each a grant of its own. So no program started at the prompt can reach a file.
 - **The grant** is of the top folder, with read, write, look up, list, create and
-  remove. It has no history, retention, mapping or passing on.
+  remove, `GRANT` to hand a program less, and `HISTORY` for the commands of 5.
+  It has no retention, policy or mapping.
 - **A session for each command**, closed after it. A service that was restarted
   between two commands is not noticed, and an idle shell holds none of the eight
   sessions.
@@ -139,3 +140,87 @@ minutes.
 
 Not tested: a restart of the service in the middle of a command (the paths of the
 library are, `docs/restart-r3.md`).
+
+## 5. What files held before
+
+| Command | Does |
+|---|---|
+| `versions <file>` | what the name held, newest first: number, size, time |
+| `versions [folder]` | the names that were in the folder and are not |
+| `show <file> <n>` | the file as version `n` has it |
+| `restore <file> [n]` | brings version `n` back; without `n`, a file that is not there |
+| `info <file>` | size, times, how many earlier versions, marks |
+| `access` | which running program was given which paths, each to read or to read and write, and which libraries |
+
+**A version is what a path named in a kept commit**, and its number is that of
+the oldest commit that has it so. A number never comes to mean something else:
+the commit holds what it held, or it is gone and the shell says so. By path, not
+by object, because a file that is replaced whole (`copy`, `fetch`, `restore`, a
+program that writes a new file and renames it over) is a new object under the
+old name, and a removed file has no object to ask.
+
+**Two operations of the service** (`docs/filesystem-service.md`), both with
+`HISTORY`: `PAST`, what a path named, commit by commit, and `GONE`, the names a
+folder had, from the differences between kept commits. Each request looks at 128
+commits at most and reads the drive a bounded number of times, so Ctrl-C is
+heard and others are served in between. The shell gets `HISTORY` and no
+`ADMIN`; no program it starts is given `HISTORY` (`DERIVE` refuses it).
+`GONE` compares only the folder's own entries of two commits, a few names at a
+time, and may end inside a pair: commits that lay far apart, because those
+between were given up, are no more work for one request. One gap: an answer that
+ends inside a pair goes on by the newer commit and a name, so if the older one is
+given up before the next request, a removed name that only the commit before it
+had, earlier in byte order, is missed by that listing. Where the volume takes
+no writes, `versions` and `info` answer from what is saved and say so.
+
+**`.nacre` is closed in the past too.** A path is walked down from the top of a
+commit, and the parser refuses every path that begins with `.nacre`, now or
+then; `.`, `..` and empty names are no names to the file system. What a file
+held under `.nacre` is at no other path. What it held before it was moved there
+is at its old path, as it was.
+
+**`restore`** writes where `write` may and is refused where it is. The version
+is written beside the file and put in its place by one durable transaction
+(`Incoming`, as `copy`), of any size: a power cut leaves the old or the new. What
+it replaces stays among the versions. It makes no folder: one that was removed
+is made again with `folder` first. A removed folder's files are not listed, and
+`versions` says so where it shows one; by path, `versions` and `restore` of each
+work.
+
+**The mark in `files`.** `*` means *changed since it was made*, and no more. It
+costs nothing: `LIST_STAT` already says both times. It stays when the old
+versions have been dropped for room. A file that `copy`, `fetch`, `restore` or a
+program's rename puts in the place of another is a new one and has none, though
+`versions` lists what the name held; marking it would take a second durable
+commit for each replacement. A large file that was copied may have the mark
+though the name is new. `versions` gives the exact answer.
+The exact mark would need the differences of all kept commits: 38,699 reads in a
+folder of 10,000 names with 10,102 commits, against 270 for `files`.
+
+**`keep <file>` and `keep off <file>`** set and clear the never-purge mark
+(`docs/filesystem-format.md` 6.1). A kept file is not removed or replaced:
+`remove`, `copy`, `fetch`, `restore` and a program's `REMOVE` are refused, and
+the shell says `NAME is kept: keep off NAME first`, before anything is fetched
+or copied. Changing it in place works (`write`, a program that writes into it).
+A program that saves by writing a new file and renaming it over the old one
+removes the old one first, so it gets the error (`EPERM`) and the file is as it
+was; nor does a program rename a kept file. A folder that holds one can still be
+renamed, and the kept file goes with it: a program that may write above it can
+put a folder and a file of its own at the old path, with the kept file and its
+versions whole under the new one
+(owner, 2026-12-31: the simple way; and that `keep off` needs `WRITE` and
+`HISTORY` where clearing the mark needed `ADMIN`, which the shell is not given). Every version is held, so a kept file that
+is written often fills the drive; then writes say the disk is full, and `keep
+off` and `remove` still work. A copy of a kept file is not kept. `keep` needs
+`WRITE`; `keep off` needs `HISTORY` too, which no program is given.
+
+**What it costs** with those 10,000 names and 10,102 commits (measured on a
+simulated drive, `files/tests/service.rs`, `long_history_costs`): `versions` or
+`info` of one file 11,435 reads; `versions` of the folder 34,839. Both grow with
+the number of commits and stop at Ctrl-C.
+
+**Times** are those of the commits. The clock they are read from is not
+confirmed by anything, and the shell says so.
+
+Tests: host (`files/tests/service.rs`, `console/tests/shell.rs`) and QEMU
+`x86-full-shell-versions`.

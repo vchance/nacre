@@ -419,6 +419,30 @@ The model of section 4, with these choices:
   that function is claimed, and nothing else of PCI. The kernel keeps
   configuration space; it reads BARs as firmware left them and does not
   size or move them.
+  **A BAR is a device's word.** At the claim, from the values measured then,
+  `pci::judge` decides once which BARs are given out, and nothing reads a BAR
+  from the device later and trusts it. A BAR is refused if its size is not
+  known, its address plus size wraps, it overlaps memory the firmware's map
+  calls RAM of any kind (loader, boot and runtime services, conventional,
+  unusable, ACPI, PAL code, persistent; a *reserved* range counts only if the
+  map says it can be cached write-back (the attributes say what a range can
+  do, not what it is: a further check, not proof; kinds not known count the
+  same way); memory-mapped I/O is not RAM), it overlaps the interrupt window,
+  an I/O APIC, a remapping unit, the configuration window or the HPET, or it
+  overlaps a BAR of another function (then neither is given out; a function
+  already claimed whose BAR it lies on is also not attached). A refused BAR is
+  absent, the function is switched off (memory decoding and bus mastering; not
+  the screen's function, whose BAR size is not known, which is refused but
+  keeps decoding) and is not attached that boot, and one line names function and reason. The same test, without
+  the cached-reserved rule, is applied to the addresses firmware's tables give
+  for a remapping unit, an I/O APIC and the configuration window: one that
+  fails is not used, and what depends on it is refused as on a machine
+  without it. Left open: the screen's function is chosen at boot from the BAR values devices report, so a device that puts a BAR closer below the frame buffer than the real graphics function is taken for it and keeps decoding when refused (and the real one could be switched off if refused): a nuisance, as it gets no registers and no DMA. Left open: a function that already holds a BAR when an
+  unmeasured function's larger BAR is found to contain it keeps what it was
+  given (the kernel cannot size a function without writing its BARs): it
+  keeps its mapping, and its DMA if it is attached; `barred` stops new maps
+  and a later attach. The framebuffer, and addresses past what the processor
+  addresses, are refused too.
 - **`DMA_ATTACH (space, device)`**: one device a space in stage 1 (sharing
   waits). The kernel writes the context entry (domain number: the space's
   slot plus one), invalidates, and only then turns bus mastering on. A
@@ -594,6 +618,9 @@ shared. As built:
   it. The kernel writes nothing to `USBLEGCTLSTS`. An owner that is the
   operating system does not count, so our own driver having had it refuses
   nothing. Of class `0c03` only an xHCI may be held off at all.
+  What is read is judged first (`pci::judge`), from the base to the end of the
+  page read and no further: the size of the BAR is not known by then, and the
+  next controller's may begin 16 KiB on.
 - **Nothing measures a USB controller before its claim**: `PCI_INFO` with a
   `which` other than zero gives nothing for class `0c03`, since measuring
   writes it. Before a claim it measures only a virtio endpoint that may be

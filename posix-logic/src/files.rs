@@ -19,6 +19,7 @@ use nacre_stick::client::{Client, Error as StickError, Link};
 use nacre_stick::{Entry, Status};
 
 use crate::errno::*;
+use crate::notes;
 use crate::path::{Bad, Full, below, same, towards, within};
 
 /// The most descriptors open on files and folders at once.
@@ -83,6 +84,8 @@ fn errno(refused: Refused) -> c_int {
         status::NOT_DIR => ENOTDIR,
         status::IS_DIR => EISDIR,
         status::DENIED => EACCES,
+        // A kept file (`keep`): not removed, replaced or moved.
+        status::NEVER_PURGE => EPERM,
         status::EXISTS => EEXIST,
         status::NOT_EMPTY => ENOTEMPTY,
         status::NO_SPACE => ENOSPC,
@@ -379,6 +382,8 @@ pub struct Files<'m, W: Wire> {
     unsynced: Vec<(Vec<u8>, u64)>,
     /// The earliest of those no longer remembered.
     forgotten: Option<u64>,
+    /// The page the shell gave for the hidden names ([`notes`]).
+    notes: Option<&'m mut [u8]>,
 }
 
 /// What `path` names from the top.
@@ -398,7 +403,38 @@ impl<'m, W: Wire> Files<'m, W> {
     pub const fn new(wire: W) -> Self {
         let tree = Tree { wire, roots: Vec::new(), connected: false, epoch: 0, last: None, losses: 0 };
         let stick = Stick { roots: Vec::new(), client: None, open: None };
-        Files { tree, stick, singles: Vec::new(), open: [const { None }; OPEN], unsynced: Vec::new(), forgotten: None }
+        Files { tree, stick, singles: Vec::new(), open: [const { None }; OPEN], unsynced: Vec::new(), forgotten: None, notes: None }
+    }
+
+    /// The page in which hidden files are noted.
+    pub fn set_notes(&mut self, page: &'m mut [u8]) {
+        self.notes = Some(page);
+    }
+
+    /// The page as it is, for the tests.
+    pub fn notes(&self) -> &[u8] {
+        self.notes.as_deref().unwrap_or_default()
+    }
+
+    /// Notes the hidden file at `path`, resolved, or takes its note away.
+    fn set_note(&mut self, path: &[u8], there: bool) {
+        let Some((root, rest)) = within(path, self.tree.roots.iter().map(|r| r.path.as_slice())) else { return };
+        let Some(page) = self.notes.as_deref_mut() else { return };
+        match there {
+            true => notes::note(page, root, rest),
+            false => notes::unnote(page, root, rest),
+        }
+    }
+
+    /// Takes away the notes of the hidden files at `from`, below it or at
+    /// `to`, before a change to those names: which they were.
+    fn unnote_below(&mut self, from: &[u8], to: &[u8]) -> Vec<Vec<u8>> {
+        let touched = |h: &&Vec<u8>| below(h, from).is_some() || h.as_slice() == to;
+        let hidden: Vec<Vec<u8>> = self.open.iter().flatten().filter_map(|o| o.hidden.as_ref()).filter(touched).cloned().collect();
+        for path in &hidden {
+            self.set_note(path, false);
+        }
+        hidden
     }
 
     /// The next folder of the grant of a stick's, in the order of the start
@@ -844,6 +880,8 @@ impl<'m, W: Wire> Files<'m, W> {
         }
         let Ok(full) = Full::of(&hidden) else { return Ok(()) };
         if let Ok(place) = self.place(&full) {
+            // The note goes first: once the name is free another may take it.
+            self.set_note(&hidden, false);
             let _ = self.remove_at(&place);
             self.leave(place);
         }
@@ -1176,10 +1214,16 @@ impl<'m, W: Wire> Files<'m, W> {
     fn hidden_now(&mut self, path: &[u8], name: &str) {
         let folder = &path[..path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1)];
         let hidden = [folder, name.as_bytes()].concat();
+        let mut held = false;
         for open in self.open.iter_mut().flatten() {
             if open.hidden.is_none() && open.path == path {
                 open.hidden = Some(hidden.clone());
+                held = true;
             }
+        }
+        // Noted only now that the name is this program's.
+        if held {
+            self.set_note(&hidden, true);
         }
     }
 
@@ -1211,6 +1255,9 @@ impl<'m, W: Wire> Files<'m, W> {
                 self.hidden_now(full.bytes(), &name);
                 return Ok(());
             }
+            // The program may remove a hidden file by its name: the note goes
+            // first, so that it is not of what takes the name next.
+            self.set_note(full.bytes(), false);
             self.remove_at(&place)
         })();
         self.leave(place);
@@ -1274,7 +1321,14 @@ impl<'m, W: Wire> Files<'m, W> {
                 _ => {}
             }
             let keep = there == Some(kind::FILE) && self.held(to.bytes());
-            if let Some(name) = self.move_over(source, &target, there.is_some(), keep)? {
+            let noted = self.unnote_below(from.bytes(), to.bytes());
+            let done = self.move_over(source, &target, there.is_some(), keep);
+            if done.is_err() {
+                for path in &noted {
+                    self.set_note(path, true);
+                }
+            }
+            if let Some(name) = done? {
                 self.hidden_now(to.bytes(), &name);
             }
             // What was open below the old name is below the new one, and what
@@ -1291,6 +1345,14 @@ impl<'m, W: Wire> Files<'m, W> {
             for open in self.open.iter_mut().flatten() {
                 let paths = [open.hidden.is_none().then_some(&mut open.path), open.hidden.as_mut()];
                 paths.into_iter().flatten().for_each(renamed);
+            }
+            // Those that went with a folder, under where they are now.
+            let carried: Vec<Vec<u8>> = noted
+                .iter()
+                .filter_map(|path| below(path, from.bytes()).filter(|rest| !rest.is_empty()).map(|rest| [to.bytes(), b"/", rest].concat()))
+                .collect();
+            for path in carried {
+                self.set_note(&path, true);
             }
             // A rename can itself be lost: both names keep what was noted.
             let moved: Vec<Vec<u8>> = self.unsynced.iter().filter(|u| below(&u.0, from.bytes()).is_some()).map(|u| u.0.clone()).collect();

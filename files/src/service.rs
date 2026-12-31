@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
+use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -242,6 +242,7 @@ pub fn status_of(error: Error) -> u32 {
         Error::Conflict => status::CONFLICT,
         Error::Pinned => status::PINNED,
         Error::NeverPurge => status::NEVER_PURGE,
+        Error::TooManyPieces => status::NO_SPACE,
         Error::NoHistory => status::NO_HISTORY,
     }
 }
@@ -262,6 +263,7 @@ fn harmless(error: Error) -> bool {
             | Error::TooLarge
             | Error::Denied
             | Error::NoHistory
+            | Error::NeverPurge
             | Error::ReadOnly
     )
 }
@@ -414,11 +416,175 @@ fn alive<D: BlockDevice>(fs: &mut Fs<D>, txn: Option<&mut Txn>, handle: &Handle)
     }
 }
 
+/// What `path` names from the folder `dir` in the view `at`, if anything.
+fn named<D: BlockDevice>(fs: &mut Fs<D>, at: &Handle, path: &str) -> Result<Option<proto::Past>, Stop> {
+    let found = match fs.lookup(None, at, path) {
+        Ok(found) => found,
+        Err(Error::NotFound | Error::NotDir) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let stat = fs.stat(None, &found)?;
+    let (kind, marks) = (kind_word(stat.kind) as u8, stat.flags.0);
+    Ok(Some(proto::Past { commit: 0, wall: i64::MIN, changed: stat.changed, size: stat.size, object: stat.id, kind, marks }))
+}
+
+/// `PAST`: fills `buffer` and answers (entries, bytes, where to go on).
+fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, reads: u64, buffer: &mut [u8]) -> Result<(u64, usize, u64), Stop> {
+    let (mut count, mut out) = (0, 0);
+    let mut put = |entry: proto::Past, buffer: &mut [u8]| {
+        buffer[out..out + proto::PAST_BYTES].copy_from_slice(&entry.encode());
+        (count, out) = (count + 1, out + proto::PAST_BYTES);
+    };
+    if before == 0
+        && let Some(now) = named(fs, dir, path)?
+    {
+        put(now, buffer);
+    }
+    let commits = fs.commits_before(before, proto::PAST_BATCH)?;
+    let whole = commits.len() < proto::PAST_BATCH;
+    let mut run: Option<proto::Past> = None;
+    let read = fs.device_reads();
+    let mut last = 0;
+    let mut stopped = false;
+    for (sequence, wall) in commits {
+        // One at least, so that the answers go on.
+        if last != 0 && fs.device_reads() - read >= reads {
+            stopped = true;
+            break;
+        }
+        last = sequence;
+        let here = match fs.open_at(dir, sequence) {
+            Ok(at) => named(fs, &at, path)?,
+            // The folder was not there.
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let here = here.map(|one| proto::Past { commit: sequence, wall: wall.unwrap_or(i64::MIN), ..one });
+        if let Some(ended) = run
+            && !here.is_some_and(|one| one.same(&ended))
+        {
+            put(ended, buffer);
+        }
+        run = here;
+    }
+    if let Some(run) = run {
+        put(run, buffer);
+    }
+    Ok((count, out, if whole && !stopped { 0 } else { last }))
+}
+
+/// Names of one pair of commits that `GONE` takes from the file system at once.
+const GONE_NAMES: usize = 64;
+
+/// An entry of an answer to `GONE`.
+fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, name: &str) -> usize {
+    let end = out + proto::GONE_BYTES + name.len();
+    let record = &mut buffer[out..end];
+    record[..8].copy_from_slice(&commit.to_le_bytes());
+    record[8..16].copy_from_slice(&size.to_le_bytes());
+    record[16..proto::GONE_BYTES].fill(0);
+    record[16] = kind;
+    record[17] = name.len() as u8;
+    record[proto::GONE_BYTES..].copy_from_slice(name.as_bytes());
+    end
+}
+
+/// The answer of a `GONE` that ends inside the pair whose newer commit is
+/// `newer`, having looked at the names up to `after`, the last it said of them
+/// being `said`. With nothing looked at yet, it is to start the pair.
+fn cut(buffer: &mut [u8], mut count: u64, mut out: usize, said: &str, after: &str, newer: u64) -> (u64, usize, u64) {
+    if after.is_empty() {
+        return (count, out, newer);
+    }
+    // An entry of commit 0 is no name, only where to go on.
+    if said != after {
+        out = put_gone(buffer, out, 0, 0, 0, after);
+        count += 1;
+    }
+    (count, out, newer | proto::GONE_CUT)
+}
+
+/// `GONE`: what the commits, each against the one after it, had in the folder
+/// `dir` that it has not now. Of a pair only the folder's own names are
+/// compared, a few at a time, and the request ends inside one when it has read
+/// enough. It goes on by the pair's newer commit and a name; should the older
+/// one be given up in between, a name before that one which only the commit
+/// before it had is not said.
+fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, reads: u64, buffer: &mut [u8]) -> Result<(u64, usize, u64), Stop> {
+    // Room for where to go on, past the last entry.
+    const MARKER: usize = proto::GONE_BYTES + nacre_fs::format::NAME_MAX;
+    let folder = fs.stat(None, dir)?.id;
+    let asked = cursor & !proto::GONE_CUT;
+    // The commit `asked` against the one before it, then down from there. If
+    // that one has been given up, the next that is kept.
+    let mut newer = match asked {
+        0 => fs.commits_before(0, 1)?.first().map_or(0, |one| one.0),
+        asked => fs.commit_from(asked).ok_or(Error::NotFound)?,
+    };
+    let mut after = String::from(if cursor & proto::GONE_CUT != 0 && newer == asked { after } else { "" });
+    let older = fs.commits_before(newer, proto::PAST_BATCH)?;
+    let whole = older.len() < proto::PAST_BATCH;
+    let (mut count, mut out) = (0, 0);
+    let read = fs.device_reads();
+    for (nth, (older, _)) in older.into_iter().enumerate() {
+        if nth != 0 && fs.device_reads() - read >= reads {
+            return Ok((count, out, newer));
+        }
+        let then = match fs.open_at(dir, older) {
+            Ok(then) => Some(then),
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        };
+        // The last name of this pair that was said, or "".
+        let mut said = after.clone();
+        while let Some(then) = then.as_ref() {
+            // The comparing has `reads` of its own, so that what it answers is
+            // looked at before the request ends for it.
+            let (names, listed) = fs.names_changed(older, newer, folder, &after, GONE_NAMES, reads)?;
+            let more = listed != Listed::All;
+            let reached = match listed {
+                Listed::Reached(name) => Some(name),
+                Listed::All | Listed::Full => None,
+            };
+            let ends = reached.is_some();
+            for (name, was) in names {
+                let mut had = None;
+                if was && named(fs, dir, &name)?.is_none() {
+                    had = named(fs, then, &name)?;
+                }
+                let full = had.is_some() && out + proto::GONE_BYTES + name.len() + MARKER > BUFFER;
+                if !full {
+                    if let Some(had) = had {
+                        out = put_gone(buffer, out, older, had.size, had.kind, &name);
+                        count += 1;
+                        said.clone_from(&name);
+                    }
+                    after = name;
+                }
+                if full || !ends && fs.device_reads() - read >= reads {
+                    return Ok(cut(buffer, count, out, &said, &after, newer));
+                }
+            }
+            if let Some(reached) = reached {
+                after = reached;
+                return Ok(cut(buffer, count, out, &said, &after, newer));
+            }
+            if !more {
+                break;
+            }
+        }
+        newer = older;
+        after.clear();
+    }
+    Ok((count, out, if whole { 0 } else { newer }))
+}
+
 impl<D: BlockDevice + Clone> Service<D> {
     /// The service over an open pool, with no session.
     pub fn new(mut fs: Fs<D>, config: Config) -> Self {
         // The service's heap is bounded.
         fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+        fs.set_give_up_runs(crate::open::GIVE_UP_RUNS);
         Self {
             fs: Some(fs),
             config,
@@ -790,7 +956,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         let read_only = device.info().read_only || was_read_only;
         self.reopened_flushed = flushed;
-        match Fs::open(device, OpenOptions { read_only, ..OpenOptions::default() }) {
+        match Fs::open(device, OpenOptions { read_only, ..crate::open::options() }) {
             Ok(fs) => {
                 let info = fs.info();
                 self.loss_read_only = info.read_only;
@@ -807,7 +973,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
-                self.bound_cache();
+                self.bound_pool();
                 self.forget_unmade();
                 Ok(())
             }
@@ -895,11 +1061,11 @@ impl<D: BlockDevice + Clone> Service<D> {
             session.maps.clear();
         }
         self.unproven = true;
-        let only_reading = OpenOptions { read_only: true, ..OpenOptions::default() };
+        let only_reading = OpenOptions { read_only: true, ..crate::open::options() };
         self.fs = if read_only {
             Fs::open(device, only_reading).ok()
         } else {
-            Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
+            Fs::open(device, crate::open::options()).or_else(|_| Fs::open(spare, only_reading)).ok()
         };
         // A drive that now shows no trace of the checkpoint the pool was at
         // (both copies of its root record read wrong) shows an older pool.
@@ -914,7 +1080,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }) {
             self.fs = None;
         }
-        self.bound_cache();
+        self.bound_pool();
         if self.fs.is_none() {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
@@ -1308,9 +1474,10 @@ impl<D: BlockDevice + Clone> Service<D> {
     }
 
     /// For a pool opened again.
-    fn bound_cache(&mut self) {
+    fn bound_pool(&mut self) {
         if let Some(fs) = &mut self.fs {
             fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+            fs.set_give_up_runs(crate::open::GIVE_UP_RUNS);
         }
     }
 
@@ -1404,7 +1571,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 out[..16].copy_from_slice(&fs.info().pool);
                 out[16..].copy_from_slice(name);
                 // A pool holds one volume today, and it is number 0.
-                Ok(([end as u64, 0, 0, generation], end))
+                Ok(([end as u64, 0, fs.given_up_for_room(), generation], end))
             }
             op::LOOKUP => {
                 if input > PATH_MAX {
@@ -1473,9 +1640,25 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let name = String::from(text(&buffer[..first])?);
                 let new_name = String::from(text(&buffer[first..input])?);
                 let (from, to) = (session.handle(a)?, session.handle(c)?);
+                let derived = session.grant & DERIVED_BADGE != 0;
+                // Whether what it moves is kept cannot be looked at without
+                // the right to look up.
+                if derived && !from.rights().has(Rights::LOOKUP) {
+                    return refuse(status::DENIED);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &from)?;
                     alive(fs, Some(&mut *txn), &to)?;
+                    // A program does not move a kept file: what it could not
+                    // remove would go to another name, and one of its own take
+                    // its place (the POSIX layer does so for a file that is
+                    // removed or replaced while open).
+                    if derived
+                        && let Ok(moved) = fs.lookup(Some(&mut *txn), &from, &name)
+                        && fs.stat(Some(&mut *txn), &moved)?.flags.has(FileFlags::NEVER_PURGE)
+                    {
+                        return Err(nacre_fs::Error::NeverPurge.into());
+                    }
                     Ok(fs.rename(txn, &from, &name, &to, &new_name)?)
                 });
                 done(0, sequence)
@@ -1778,6 +1961,31 @@ impl<D: BlockDevice + Clone> Service<D> {
                     }
                 }
                 Ok(([(out / VERSION_BYTES) as u64, 0, 0, generation], out))
+            }
+            op::PAST => {
+                if input > PATH_MAX {
+                    return refuse(status::TOO_LARGE);
+                }
+                let path = String::from(text(&buffer[..input])?);
+                let dir = session.handle(a)?;
+                if !dir.rights().has(Rights::HISTORY) || dir.commit().is_some() {
+                    return refuse(status::DENIED);
+                }
+                past(fs, &dir, &path, b, self.config.list_reads, buffer)
+                    .map(|(count, out, next)| ([count, out as u64, next, generation], out))
+            }
+            op::GONE => {
+                if input > nacre_fs::format::NAME_MAX {
+                    return refuse(status::BAD_NAME);
+                }
+                let after = String::from(text(&buffer[..input])?);
+                let dir = session.handle(a)?;
+                if !dir.rights().has(Rights::HISTORY.with(Rights::LIST)) || dir.commit().is_some() {
+                    return refuse(status::DENIED);
+                }
+                alive(fs, None, &dir)?;
+                gone(fs, &dir, &after, b, self.config.list_reads, buffer)
+                    .map(|(count, out, next)| ([count, out as u64, next, generation], out))
             }
             op::AT_TIME => {
                 let handle = session.handle(a)?;

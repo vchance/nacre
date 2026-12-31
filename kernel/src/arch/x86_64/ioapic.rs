@@ -13,7 +13,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 use nacre_core::sync::SpinLock;
 
-use super::{DIRECT, acpi, timer};
+use core::fmt::Write;
+
+use super::{Console, DIRECT, acpi, timer};
 
 pub const VECTOR: u64 = 0x30;
 /// Lines that have a vector.
@@ -84,6 +86,11 @@ pub fn controller(i: usize) -> Option<(u8, u32, u32)> {
     })
 }
 
+/// The physical address of I/O APIC `i`'s registers.
+pub fn registers(i: usize) -> Option<u64> {
+    (i < APICS && BASE[i].load(Relaxed) != 0).then(|| (BASE[i].load(Relaxed) - DIRECT) as u64)
+}
+
 /// Core 0, once, with interrupts off and every line masked (`init`): puts
 /// the entries of I/O APIC `i` in the remappable format (the VT-d
 /// specification, 5.1.5.1), each pointing at the interrupt table entry whose
@@ -134,6 +141,17 @@ pub fn init() {
     acpi::interrupt_controllers(
         |apic| {
             if found < APICS && apic.address != 0 && apic.address < 1 << 32 {
+                if let Err(why) = super::efi::firmware_window(apic.address as u64, 4096) {
+                    // Its lines are not there: nothing is routed to it.
+                    let _ = writeln!(Console, "ioapic: at {:#x} left alone: {}", apic.address, why.why());
+                    return;
+                }
+                // Its first line is the firmware's word: lines have vectors only
+                // below `LINES`.
+                if apic.base >= LINES as u32 {
+                    let _ = writeln!(Console, "ioapic: at {:#x} left alone: its first line is {}", apic.address, apic.base);
+                    return;
+                }
                 BASE[found].store(DIRECT + apic.address, Relaxed);
                 ID[found].store(u32::from(apic.id), Relaxed);
                 FIRST[found].store(apic.base, Relaxed);
@@ -151,10 +169,16 @@ pub fn init() {
     let _registers = REGISTERS.lock();
     for i in 0..found {
         let base = BASE[i].load(Relaxed);
-        let count = (access(base, 1, None) >> 16 & 0xff) + 1;
+        // The count is the unit's own word: no more lines than have vectors,
+        // and none on the line of the DMA fault (`iommu::FAULT_LINE`).
+        let first = FIRST[i].load(Relaxed);
+        // The count is the unit's word, up to 256, and the register index
+        // has 8 bits: past pin 120 it would wrap onto the first registers.
+        let real = ((access(base, 1, None) >> 16 & 0xff) + 1).min(120);
+        let count = real.min((LINES as u32 - 1).saturating_sub(first));
         COUNT[i].store(count, Relaxed);
         for pin in 0..count {
-            let line = FIRST[i].load(Relaxed) + pin;
+            let line = first + pin;
             // ISA lines are edge-triggered and active high, others (PCI)
             // level-triggered and active low, unless an override says.
             let overridden = flags.iter().flatten().find(|(l, _)| *l == line);
@@ -170,6 +194,12 @@ pub fn init() {
                 | if low { ACTIVE_LOW } else { 0 }
                 | if level { LEVEL } else { 0 };
             access(base, 0x10 + 2 * pin + 1, Some(0));
+            access(base, 0x10 + 2 * pin, Some(entry));
+        }
+        // The pins the clamp left out keep what firmware put there, which may
+        // be unmasked: only the mask is written to them.
+        for pin in count..real {
+            let entry = access(base, 0x10 + 2 * pin, None) | MASKED;
             access(base, 0x10 + 2 * pin, Some(entry));
         }
     }

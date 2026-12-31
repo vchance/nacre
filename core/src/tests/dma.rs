@@ -1550,3 +1550,64 @@ fn a_group_that_changed_before_the_claim_is_given_to_nobody() {
     assert_eq!(w.state_of(SIBLING), reason::GROUP_CHANGED << quality::REASON_SHIFT);
     assert!(!fake_dma::take_events().iter().any(|e| matches!(e, Event::Claimed(_))));
 }
+
+#[test]
+fn message_takes_only_the_two_kinds_and_checks_before_it_asks_the_machine() {
+    let mut w = world();
+    let (function, _) = w.claim(EDU);
+    let slot = w.free_slot();
+    fake_dma::take_events();
+    // Anything but 0 and 1 is refused first: before the function is looked
+    // up (a bad slot gives the same answer) and before the machine is asked.
+    for how in [2, 3, u64::MAX] {
+        w.refused(call::MESSAGE, [function, slot, how, 0], status::INVALID);
+        w.refused(call::MESSAGE, [7, slot, how, 0], status::INVALID);
+    }
+    assert_eq!(fake_dma::take_events(), []);
+    // Both kinds reach the machine with the choice, and a machine that
+    // cannot answers NOT_PERMITTED; the destination slot stays free.
+    w.refused(call::MESSAGE, [function, slot, 0, 0], status::NOT_PERMITTED);
+    w.refused(call::MESSAGE, [function, slot, 1, 0], status::NOT_PERMITTED);
+    assert_eq!(fake_dma::take_events(), [Event::Message(EDU, false), Event::Message(EDU, true)]);
+    let d = w.rig.domain(w.p);
+    assert!(w.rig.scheduler.capability_of(d, slot).is_none());
+    // A destination that is taken is refused before the machine is asked
+    // (nothing is programmed for a call that cannot be completed).
+    assert_eq!(
+        w.rig.call_exact(w.p, call::MESSAGE, [function, function, 1, 0]),
+        failed(status::OCCUPIED)
+    );
+    assert_eq!(fake_dma::take_events(), []);
+}
+
+/// A window that cannot be finished is taken back as an unmap is: with a
+/// device attached, the unit is told, so that nothing it read of the entries
+/// written before the failure outlives the frames (the module's one rule).
+#[test]
+fn a_window_that_fails_half_way_is_invalidated_when_a_device_is_attached() {
+    use crate::dma::{MapError, Space, Window};
+    use crate::fake::Fake;
+    let mut w = world();
+    let budget = w.budget;
+    for attached in [true, false] {
+        fake_dma::take_events();
+        let mut space = Space::<Fake>::new(1, budget).expect("a space");
+        if attached {
+            space.attach(EDU);
+        }
+        // Room for the first page's two tables, and not for a second leaf.
+        space.set_limit(space.table_count() + 2);
+        let window = Window { address: 0x20_0000 - P, object: budget, via: 0, pages: 2, write: true };
+        assert_eq!(space.map(window, |page| 0x10_0000 + page * PAGE), Err(MapError::NoMemory));
+        assert_eq!(space.window_count(), 0);
+        let events = fake_dma::take_events();
+        let told: Vec<_> = events.iter().filter(|e| matches!(e, Event::Unmapped(..))).collect();
+        if attached {
+            assert!(matches!(told[..], [Event::Unmapped(1, at, 1, _)] if *at == 0x20_0000 - P), "{events:?}");
+            space.detach();
+        } else {
+            assert!(told.is_empty(), "{events:?}");
+        }
+        drop(space);
+    }
+}

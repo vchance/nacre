@@ -399,6 +399,32 @@ fn a_file_removed_or_replaced_while_open_is_read_until_closed() {
     assert_eq!(pool.borrow_mut().read("out/x").unwrap(), b"new");
 }
 
+/// A kept file is written in place, and neither removed, replaced nor moved,
+/// open or not.
+#[test]
+fn a_kept_file_stays_under_its_name() {
+    let (mut files, pool) = start();
+    put(&mut files, "/out/deed", b"one").unwrap();
+    put(&mut files, "/out/new", b"new").unwrap();
+    {
+        let mut pool = pool.borrow_mut();
+        let handle = pool.ok(op::LOOKUP, [ROOT_HANDLE, 0, 8, 0], b"out/deed").0[0];
+        pool.ok(op::SET_NEVER_PURGE, [handle, 0, 1, 0], &[]);
+    }
+    put(&mut files, "/out/deed", b"two").unwrap();
+    for held in [false, true] {
+        let fd = held.then(|| files.open(b"/out/deed", 0).unwrap());
+        assert_eq!(files.remove(b"/out/deed", None), Err(EPERM), "held {held}");
+        assert_eq!(files.rename(b"/out/new", b"/out/deed"), Err(EPERM), "held {held}");
+        assert_eq!(files.rename(b"/out/deed", b"/out/aside"), Err(EPERM), "held {held}");
+        if let Some(fd) = fd {
+            files.close(fd).unwrap();
+        }
+    }
+    assert_eq!(list(&mut files, "/out").unwrap(), ["deed", "new"]);
+    assert_eq!(all(&mut files, "/out/deed").unwrap(), "two");
+}
+
 #[test]
 fn the_descriptors_run_out_and_the_handles_go_back() {
     let (mut files, _) = start();
@@ -618,4 +644,40 @@ fn a_write_cut_by_a_lost_session_is_told_when_the_file_is_opened_again() {
     let again = files.open(b"/out/big", 0).unwrap();
     assert_eq!(files.sync(again), Err(EIO));
     assert_eq!(files.sync(again), Ok(()));
+}
+
+/// What the shell would remove if the program ended now.
+fn noted(files: &Program) -> Vec<String> {
+    nacre_posix::notes::read(files.notes(), &[true; 8]).iter().map(|note| note.path.to_string()).collect()
+}
+
+#[test]
+fn a_hidden_file_is_noted_while_it_is_there() {
+    let (mut files, _pool) = start();
+    files.set_notes(Box::leak(Box::new([0; nacre_posix::notes::BYTES])));
+    files.make_folder(b"/out/d").unwrap();
+    // A user's file of such a name is never noted.
+    put(&mut files, "/out/d/.unlinked-0", b"mine").unwrap();
+    put(&mut files, "/out/d/a", b"a").unwrap();
+    let a = files.open(b"/out/d/a", 0).unwrap();
+    assert!(noted(&files).is_empty());
+    files.remove(b"/out/d/a", Some(false)).unwrap();
+    assert_eq!(noted(&files), ["d/.unlinked-1"]);
+    // The note goes with a folder that is renamed, and stays when it is not.
+    assert!(files.rename(b"/out/d", b"/out/d/e").is_err());
+    assert_eq!(noted(&files), ["d/.unlinked-1"]);
+    files.rename(b"/out/d", b"/out/e").unwrap();
+    assert_eq!(noted(&files), ["e/.unlinked-1"]);
+    files.close(a).unwrap();
+    assert!(noted(&files).is_empty());
+    assert_eq!(all(&mut files, "/out/e/.unlinked-0").unwrap(), "mine");
+    // Replaced while open, and then removed by its hidden name.
+    put(&mut files, "/out/b", b"old").unwrap();
+    put(&mut files, "/out/c", b"new").unwrap();
+    let b = files.open(b"/out/b", 0).unwrap();
+    files.rename(b"/out/c", b"/out/b").unwrap();
+    assert_eq!(noted(&files), [".unlinked-0"]);
+    files.remove(b"/out/.unlinked-0", Some(false)).unwrap();
+    assert!(noted(&files).is_empty());
+    let _ = files.close(b);
 }

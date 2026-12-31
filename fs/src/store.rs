@@ -1,7 +1,7 @@
 //! The device as the trees see it: verified runs of blocks, an allocator, and
 //! a cache of clean nodes named by their pointers.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -9,8 +9,12 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::blake3;
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
+use crate::runs::Runs;
 use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
+
+/// The most waiting runs one checkpoint frees.
+pub(crate) const MATURE_RUNS: usize = 16 << 10;
 
 /// Free space and blocks waiting for reuse (format note, section 8), with a
 /// record of which entries changed since they were last written to the pool
@@ -18,13 +22,19 @@ use crate::tree::Node;
 #[derive(Default)]
 pub(crate) struct Space {
     pub total: u64,
-    free: BTreeMap<u64, u64>,
+    free: Runs,
     pub free_blocks: u64,
-    waiting: BTreeMap<(u64, u64), u64>,
+    /// By the sequence number they have waited since.
+    waiting: BTreeMap<u64, Runs>,
     pub waiting_blocks: u64,
     cursor: u64,
-    touched_free: BTreeSet<u64>,
-    touched_waiting: BTreeSet<(u64, u64)>,
+    /// Sets: the counts say nothing.
+    touched_free: Runs,
+    touched_waiting: BTreeMap<u64, Runs>,
+    touched_waiting_runs: usize,
+    /// The entries [`Self::defer`] has added to those to be written, since
+    /// the tables were last written.
+    deferred: usize,
 }
 
 impl Space {
@@ -45,17 +55,12 @@ impl Space {
     /// Takes `count` adjoining free blocks: the first run large enough at or
     /// after where the last allocation ended, then from the start.
     pub fn alloc(&mut self, count: u64) -> Option<u64> {
-        let fits = |&(_, &length): &(&u64, &u64)| length >= count;
-        let (&start, &length) = self
-            .free
-            .range(self.cursor..)
-            .find(fits)
-            .or_else(|| self.free.range(..self.cursor).find(fits))?;
-        self.free.remove(&start);
-        self.touched_free.insert(start);
+        let (start, length) = self.from_cursor().find(|&(_, length)| length >= count)?;
+        self.free.remove(start);
+        self.touched_free.insert(start, 1);
         if length > count {
             self.free.insert(start + count, length - count);
-            self.touched_free.insert(start + count);
+            self.touched_free.insert(start + count, 1);
         }
         self.cursor = start + count;
         self.free_blocks -= count;
@@ -65,12 +70,8 @@ impl Space {
     /// Whether `start` is already free or waiting. Conversion must not defer
     /// such a block again.
     pub(crate) fn is_available(&self, start: u64) -> bool {
-        let free = self
-            .free
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(&s, &len)| start < s.saturating_add(len));
-        free || self.waiting.iter().any(|(&(_, s), &len)| s <= start && start < s.saturating_add(len))
+        let holds = |runs: &Runs| runs.at_or_before(start).is_some_and(|(s, len)| start < s.saturating_add(len));
+        holds(&self.free) || self.waiting.values().any(holds)
     }
 
     /// Whether `want` runs of `size` blocks can be cut from the free runs.
@@ -80,7 +81,7 @@ impl Space {
     pub fn slots(&self, size: u64, want: u64) -> bool {
         let mut found = 0;
         let size = size.max(1);
-        for (_, &length) in self.free.range(self.cursor..).chain(self.free.range(..self.cursor)) {
+        for (_, length) in self.from_cursor() {
             found += length / size;
             if found >= want {
                 return true;
@@ -93,59 +94,118 @@ impl Space {
     /// waiting runs whose time has come.
     pub fn release(&mut self, start: u64, count: u64) -> Result<(), Error> {
         let end = self.in_range(start, count)?;
-        let before = self.free.range(..=start).next_back().map(|(&s, &l)| (s, l));
-        let after = self.free.range(start..).next().map(|(&s, &l)| (s, l));
+        let before = self.free.at_or_before(start);
+        let after = self.free.from(start).next();
         if before.is_some_and(|(s, l)| s + l > start) || after.is_some_and(|(s, _)| s < end) {
             return Err(Error::Corrupt("a block was freed twice"));
         }
         let mut first = start;
         let mut length = count;
         if let Some((s, l)) = before.filter(|&(s, l)| s + l == start) {
-            self.free.remove(&s);
+            self.free.remove(s);
             first = s;
             length += l;
         }
         if let Some((s, l)) = after.filter(|&(s, _)| s == end) {
-            self.free.remove(&s);
-            self.touched_free.insert(s);
+            self.free.remove(s);
+            self.touched_free.insert(s, 1);
             length += l;
         }
         self.free.insert(first, length);
-        self.touched_free.insert(first);
+        self.touched_free.insert(first, 1);
         self.free_blocks += count;
         Ok(())
     }
 
     /// Puts blocks freed while making checkpoint `sequence` on the waiting
-    /// list.
+    /// list. Runs of one checkpoint that adjoin become one, so that a large
+    /// file given up takes few entries here and on the disk.
     pub fn defer(&mut self, sequence: u64, start: u64, count: u64) -> Result<(), Error> {
-        self.in_range(start, count)?;
-        if self.waiting.insert((sequence, start), count).is_some() {
+        let end = self.in_range(start, count)?;
+        // A run that joins one already waiting is one entry more to write all
+        // the same, the one that is gone.
+        let touched = self.touched_waiting_runs;
+        let runs = self.waiting.get(&sequence);
+        let before = runs.and_then(|runs| runs.at_or_before(start));
+        let after = runs.and_then(|runs| runs.from(start).next());
+        if before.is_some_and(|(at, length)| at + length > start) || after.is_some_and(|(at, _)| at < end) {
             return Err(Error::Corrupt("a block was freed twice"));
         }
-        self.touched_waiting.insert((sequence, start));
+        let (mut first, mut length) = (start, count);
+        if let Some((at, len)) = before.filter(|&(at, len)| at + len == start) {
+            first = at;
+            length += len;
+        }
+        if let Some((at, len)) = after.filter(|&(at, _)| at == end) {
+            if let Some(runs) = self.waiting.get_mut(&sequence) {
+                runs.remove(at);
+            }
+            self.touch_waiting(sequence, at);
+            length += len;
+        }
+        self.waiting.entry(sequence).or_default().insert(first, length);
+        self.touch_waiting(sequence, first);
+        self.deferred += self.touched_waiting_runs - touched;
         self.waiting_blocks += count;
         Ok(())
     }
 
+    /// The free runs from where the last allocation ended, then from the
+    /// start to there.
+    fn from_cursor(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let cursor = self.cursor;
+        self.free.from(cursor).chain(self.free.iter().take_while(move |&(start, _)| start < cursor))
+    }
+
+    fn touch_waiting(&mut self, sequence: u64, start: u64) {
+        let touched = self.touched_waiting.entry(sequence).or_default();
+        let before = touched.len();
+        touched.insert(start, 1);
+        self.touched_waiting_runs += touched.len() - before;
+    }
+
     /// The blocks of the runs that have waited since `upto` or earlier.
     pub fn due(&self, upto: u64) -> u64 {
-        self.waiting.range(..=(upto, u64::MAX)).map(|(_, &count)| count).sum()
+        self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).map(|(_, count)| count).sum()
+    }
+
+    /// The blocks of the due runs one call of [`Self::mature`] frees.
+    pub fn due_next(&self, upto: u64) -> u64 {
+        self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).take(MATURE_RUNS).map(|(_, count)| count).sum()
     }
 
     /// How many runs have waited since `upto` or earlier.
     pub fn due_runs(&self, upto: u64) -> usize {
-        self.waiting.range(..=(upto, u64::MAX)).count()
+        self.waiting.range(..=upto).map(|(_, runs)| runs.len()).sum()
     }
 
-    /// Frees the runs that have waited since checkpoint `upto` or earlier.
+    /// Whether a run has waited since `upto` or earlier.
+    pub fn has_due(&self, upto: u64) -> bool {
+        self.waiting.first_key_value().is_some_and(|(&sequence, _)| sequence <= upto)
+    }
+
+    /// Frees runs that have waited since checkpoint `upto` or earlier, the
+    /// oldest first and at most [`MATURE_RUNS`] of them: what is freed here
+    /// is held several times over until the next checkpoint writes it. The
+    /// rest are freed by the checkpoints after.
     pub fn mature(&mut self, upto: u64) -> Result<(), Error> {
-        while let Some((&(sequence, start), &count)) = self.waiting.iter().next() {
+        for _ in 0..MATURE_RUNS {
+            // No sequence is left with no runs: see `has_due`.
+            let Some(mut oldest) = self.waiting.first_entry() else {
+                break;
+            };
+            let sequence = *oldest.key();
             if sequence > upto {
                 break;
             }
-            self.waiting.remove(&(sequence, start));
-            self.touched_waiting.insert((sequence, start));
+            let Some((start, count)) = oldest.get().iter().next() else {
+                return Err(Error::Corrupt("waiting table"));
+            };
+            oldest.get_mut().remove(start);
+            if oldest.get().is_empty() {
+                oldest.remove();
+            }
+            self.touch_waiting(sequence, start);
             self.waiting_blocks -= count;
             self.release(start, count)?;
         }
@@ -157,10 +217,32 @@ impl Space {
     pub fn take_touched(&mut self) -> (Vec<(u64, Option<u64>)>, Vec<((u64, u64), Option<u64>)>) {
         let free = core::mem::take(&mut self.touched_free);
         let waiting = core::mem::take(&mut self.touched_waiting);
-        (
-            free.into_iter().map(|k| (k, self.free.get(&k).copied())).collect(),
-            waiting.into_iter().map(|k| (k, self.waiting.get(&k).copied())).collect(),
-        )
+        let entries = core::mem::take(&mut self.touched_waiting_runs);
+        self.deferred = 0;
+        // Sized first: a list grown by doubling is half as large again while
+        // it is made.
+        let mut now_free = Vec::with_capacity(free.len());
+        now_free.extend(free.iter().map(|(at, _)| (at, self.free.get(at))));
+        let mut now_waiting = Vec::with_capacity(entries);
+        now_waiting.extend(
+            waiting
+                .iter()
+                .flat_map(|(&sequence, runs)| runs.iter().map(move |(at, _)| (sequence, at)))
+                .map(|(sequence, at)| ((sequence, at), self.waiting.get(&sequence).and_then(|runs| runs.get(at)))),
+        );
+        (now_free, now_waiting)
+    }
+
+    /// The runs given up and not written yet, those matured aside.
+    pub fn deferred_runs(&self) -> usize {
+        self.deferred
+    }
+
+    /// The waiting runs that changed and are not written yet. Each is held
+    /// three times until a checkpoint: in the map, here, and then among the
+    /// pool tree's changed nodes.
+    pub fn unwritten_runs(&self) -> usize {
+        self.touched_waiting_runs
     }
 
     pub fn untouched(&self) -> bool {
@@ -170,8 +252,8 @@ impl Space {
     /// Loads an entry of the free table as it is on the disk.
     pub fn load_free(&mut self, start: u64, count: u64) -> Result<(), Error> {
         let end = self.in_range(start, count)?;
-        let before = self.free.range(..=start).next_back().map(|(&s, &l)| s + l);
-        let after = self.free.range(start..).next().map(|(&s, _)| s);
+        let before = self.free.at_or_before(start).map(|(s, l)| s + l);
+        let after = self.free.from(start).next().map(|(s, _)| s);
         if before.is_some_and(|e| e >= start) || after.is_some_and(|s| s <= end) {
             return Err(Error::Corrupt("free runs overlap or touch"));
         }
@@ -183,7 +265,7 @@ impl Space {
     /// Loads an entry of the waiting table as it is on the disk.
     pub fn load_waiting(&mut self, sequence: u64, start: u64, count: u64) -> Result<(), Error> {
         self.in_range(start, count)?;
-        self.waiting.insert((sequence, start), count);
+        self.waiting.entry(sequence).or_default().insert(start, count);
         self.waiting_blocks = self
             .waiting_blocks
             .checked_add(count)
@@ -713,6 +795,9 @@ impl<D: BlockDevice> Store<D> {
 }
 
 #[cfg(test)]
+mod plain;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::FaultDevice;
@@ -774,5 +859,27 @@ mod tests {
         st.write_run(500, &big).unwrap();
         st.write_run(700, &big).unwrap();
         assert_eq!(st.dev.batches.0, 2, "a write that would overfill sends what is queued first");
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+
+    #[test]
+    fn runs_of_one_checkpoint_that_adjoin_become_one() {
+        let mut space = Space::new(100);
+        for (start, count) in [(10, 2), (14, 2), (12, 2), (20, 1), (19, 1)] {
+            space.defer(5, start, count).unwrap();
+        }
+        space.defer(6, 16, 1).unwrap();
+        let waiting: Vec<_> = space.waiting.iter().flat_map(|(&s, runs)| runs.iter().map(move |(a, c)| ((s, a), c))).collect();
+        assert_eq!(waiting, [((5, 10), 6), ((5, 19), 2), ((6, 16), 1)]);
+        assert_eq!(space.waiting_blocks, 9);
+        for (start, count) in [(10, 1), (15, 2), (9, 2), (20, 3)] {
+            assert!(space.defer(5, start, count).is_err(), "{start} {count}");
+        }
+        space.mature(6).unwrap();
+        assert!(space.free.iter().eq([(10, 7), (19, 2)]));
     }
 }

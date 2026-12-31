@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use nacre_linker::{
-    Joined, Library, RELOCATIONS_MOST, RELOCATIONS_TOGETHER, Refusal, STARTS_MOST, SYMBOLS_MOST, SYMBOLS_TOGETHER,
+    Joined, Library, PARSE_ROOM, RELOCATIONS_MOST, RELOCATIONS_TOGETHER, Refusal, STARTS_MOST, SYMBOLS_MOST, SYMBOLS_TOGETHER,
     VERSIONS_MOST, VERSIONS_TOGETHER, exports, room, wire,
 };
 
@@ -279,6 +279,7 @@ fn what_joining_takes() {
     together();
     looking();
     the_list();
+    parsing();
 }
 
 /// What the shell does of a program before it asks for the room to join it:
@@ -330,6 +331,25 @@ fn the_list() {
     });
     println!("the list at its fullest, {} bytes: {used} bytes of heap", file.len());
     assert!(used <= list::ROOM, "{used}");
+}
+
+/// What parsing takes: a program and its libraries, each with as many versions
+/// as one file may have, all held, as the shell holds them.
+fn parsing() {
+    let program = versioned(PROGRAM, SYMBOLS_MOST, SYMBOLS_MOST / 2, 0, 0, false, VERSIONS_MOST);
+    let library = versioned(0, SYMBOLS_MOST, SYMBOLS_MOST / 2, RELOCATIONS_MOST, STARTS_MOST, false, VERSIONS_MOST);
+    let used = peak(|| {
+        let needing = Library::program(&program, X86).unwrap();
+        let held: Vec<Library> = (0..4)
+            .map(|n| match n {
+                0 | 1 => Library::shipped(&library, X86).unwrap(),
+                _ => Library::needing(&library, X86).unwrap(),
+            })
+            .collect();
+        std::hint::black_box((&needing, &held));
+    });
+    println!("parsing a program and four libraries: {used} bytes");
+    assert!(used <= PARSE_ROOM, "{used}");
 }
 
 /// What wiring a program and its libraries takes at the limits they have

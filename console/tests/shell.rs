@@ -141,6 +141,26 @@ fn file_commands() {
     assert_eq!(file("files /a/b/"), Ok(FileCommand::List(at("a/b"))));
     assert_eq!(file("files a b"), Err(ParseError::Extra));
     assert_eq!(file("show a/b"), Ok(FileCommand::Show(at("a/b"))));
+    assert_eq!(file("show a/b 12"), Ok(FileCommand::ShowVersion(at("a/b"), 12)));
+    assert_eq!(file("versions a/b"), Ok(FileCommand::Versions(at("a/b"))));
+    assert_eq!(file("versions"), Ok(FileCommand::Versions(at(""))));
+    assert_eq!(file("restore a/b 7"), Ok(FileCommand::Restore(at("a/b"), Some(7))));
+    assert_eq!(file("restore a/b"), Ok(FileCommand::Restore(at("a/b"), None)));
+    assert_eq!(file("info a/b"), Ok(FileCommand::Info(at("a/b"))));
+    for wrong in ["show a 0", "show a x", "show a +1", "restore a -1", "restore a 1.0"] {
+        assert_eq!(file(wrong), Err(ParseError::Version), "{wrong}");
+    }
+    assert_eq!(file("restore a 1 2"), Err(ParseError::Extra));
+    // What is the shell's own is closed in the past too, by any spelling.
+    // `.`, `..` and an empty name are no names to the file system, which
+    // refuses them (`files/tests/service.rs`).
+    for theirs in [".nacre", ".nacre/", "/.nacre/x", ".nacre/volumes"] {
+        for command in ["versions", "info"] {
+            assert!(file(format!("{command} {theirs}").leak()).is_err(), "{command} {theirs}");
+        }
+        assert!(file(format!("show {theirs} 3").leak()).is_err(), "show {theirs}");
+        assert!(file(format!("restore {theirs} 3").leak()).is_err(), "restore {theirs}");
+    }
     assert_eq!(file("show"), Err(ParseError::Missing));
     assert_eq!(file("show /"), Err(ParseError::Missing));
     assert_eq!(file("remove /x"), Ok(FileCommand::Remove(at("x"), false)));
@@ -871,9 +891,27 @@ fn the_library_commands() {
     assert_eq!(library("library add lib/"), Err(ParseError::Slash));
     // The list is the shell's own: no other command writes it, whatever the
     // volume is called.
-    for line in ["write .nacre/libraries x", "write pool:.nacre/libraries x", "remove .nacre/libraries", "copy x .nacre/libraries", "rename x .nacre/libraries", "folder .nacre/x", "fetch https://x/ .nacre/libraries"] {
+    for line in ["write .nacre/libraries x", "write pool:.nacre/libraries x", "remove .nacre/libraries", "copy x .nacre/libraries", "rename x .nacre/libraries", "folder .nacre/x", "fetch https://x/ .nacre/libraries", "restore .nacre/libraries", "restore pool:.nacre/libraries 2", "keep .nacre/libraries", "keep off .nacre/libraries"] {
         assert_eq!(parse(line.as_bytes()), Err(ParseError::Shells), "{line}");
     }
+}
+
+#[test]
+fn keep_and_keep_off() {
+    fn file(line: &str) -> Result<FileCommand<'_>, ParseError> {
+        match parse(line.as_bytes()) {
+            Ok(Command::File(command)) => Ok(command),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+    assert!(matches!(file("keep a/b"), Ok(FileCommand::Keep(at, true)) if at.path == "a/b"));
+    assert!(matches!(file("keep off a/b"), Ok(FileCommand::Keep(at, false)) if at.path == "a/b"));
+    assert!(matches!(file("keep off"), Ok(FileCommand::Keep(at, true)) if at.path == "off"));
+    assert!(parse(b"keep").is_err());
+    assert!(parse(b"keep a b").is_err());
+    assert!(parse(b"keep off a b").is_err());
+    assert!(parse(b"keep .nacre/aliases").is_err());
 }
 
 /// What a program may store against what is free: twice the limit must fit, as

@@ -82,7 +82,10 @@ pub fn copy(
     if wait_until(interrupt, 0, 0).is_ok() {
         return Err(Failure::Said("interrupted"));
     }
-    let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_on(out, &pool, failure))?;
+    let mut incoming = match Incoming::start_in(folder, name, files) {
+        Err(Failure::Kept) => return Err(super::storage::say_kept(out, &pool, folder, name)),
+        started => started.map_err(|failure| said_on(out, &pool, failure))?,
+    };
     if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
         return Err(said_on(out, if on_stick { &stick } else { &pool }, failure));

@@ -17,7 +17,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -84,6 +84,8 @@ const FIRST_FILE: u64 = 1;
 /// Where the status pages of the programs that have one are read, a page for
 /// each job, and where a program file is while it is loaded.
 const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
+/// Where an ended program's page of hidden files is read.
+const NOTED: Spot = user::spot!(0x2300_0000, nacre_posix::notes::BYTES);
 // A handed file is read here too, after its length: a page more.
 const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
@@ -197,6 +199,27 @@ struct Job {
     folders: Option<u64>,
     /// And of its grant of the stick's.
     on_stick: Option<u64>,
+    /// What is kept to remove the hidden files it may leave.
+    notes: Option<Notes>,
+}
+
+/// The page a program that may write notes its hidden files in, and what
+/// they are removed with when it has ended (`docs/design-posix.md` 8.1).
+#[derive(Clone, Copy)]
+struct Notes {
+    /// The shell's own capability of the page.
+    page: u64,
+    /// A copy of the capability of the program's grant of folders.
+    grant: u64,
+    /// Which folders of the grant may be written, the first lowest.
+    writable: u8,
+}
+
+impl Notes {
+    fn drop_both(self) {
+        let _ = delete(self.page);
+        let _ = delete(self.grant);
+    }
 }
 
 /// What a job is called: the image's name, or the last part of the file's
@@ -243,6 +266,9 @@ struct Start<'a> {
     files: &'a [(&'a str, u64)],
     /// What `--lib` names, and the system's that are needed, read and checked.
     libraries: &'a [Joined<'a>],
+    /// The path each of `libraries` was read from, as `--lib` had it typed; of
+    /// one that the system ships and was not given, its name.
+    library_paths: &'a [(&'a str, storage::ProgramFile)],
     /// The program itself, if it needs libraries.
     needing: Option<&'a Library<'a>>,
     /// What `--read` and `--write` name of the pool.
@@ -290,6 +316,9 @@ fn room_for(heap: usize, pages: usize) -> bool {
     theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
 }
 
+/// What is said when no address is found for a library.
+const NO_PLACE: &str = "no free place for a library";
+
 /// The libraries the system ships, those that need others first, each with
 /// the SHA-256 of its content where this build was told it
 /// (`scripts/posix-sysroot.py`): their files are on a volume, and what is there
@@ -303,6 +332,13 @@ fn is_hex(digest: &[u8; 32], hex: &str) -> bool {
         && hex.as_bytes().chunks_exact(2).zip(digest.iter().copied()).all(|(pair, byte)| {
             core::str::from_utf8(pair).is_ok_and(|pair| u8::from_str_radix(pair, 16) == Ok(byte))
         })
+}
+
+/// What a running program was handed: the paths, as it opens them, each with
+/// whether it may write there too, and the libraries mapped into it.
+struct Handed {
+    paths: alloc::vec::Vec<(alloc::string::String, bool)>,
+    libraries: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// The bytes of addresses a program's image and its libraries take.
@@ -356,6 +392,8 @@ struct Jobs {
     /// A command of the shell\'s own is being watched for it.
     watched: bool,
     jobs: [Option<Job>; RUNNING],
+    /// By job number, what a job was handed of the files.
+    handed: alloc::vec::Vec<(u32, Handed)>,
     /// Derived grants that are to be taken away and have not been: asked again
     /// at the next `reap`, since the service keeps only so many.
     stale: alloc::vec::Vec<u64>,
@@ -444,6 +482,21 @@ impl Jobs {
         let _ = delete(page);
     }
 
+    /// Removes what an ended program held open under a hidden name and did
+    /// not remove itself. Its grant of folders must still be there.
+    fn sweep(&mut self, notes: Notes) {
+        if !self.off.files_off() && user::map(notes.page, NOTED.part(0, nacre_posix::notes::BYTES)).is_ok() {
+            let mut page = alloc::vec![0_u8; nacre_posix::notes::BYTES];
+            // SAFETY: the page is mapped there, and the program that could
+            // write it has ended.
+            unsafe { core::ptr::copy_nonoverlapping(NOTED.here() as *const u8, page.as_mut_ptr(), page.len()) };
+            let writable: [bool; user::files::proto::ROOTS] = core::array::from_fn(|n| notes.writable & (1 << n) != 0);
+            storage::sweep(notes.grant, &page, &writable);
+        }
+        // Its mapping goes with it.
+        notes.drop_both();
+    }
+
     /// Forgets the programs that have ended.
     fn reap(&mut self) {
         for place in 0..RUNNING {
@@ -453,6 +506,9 @@ impl Jobs {
                 self.say_exit(job, place);
                 if let Err(error) = reclaim(job) {
                     println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
+                }
+                if let Some(notes) = job.notes {
+                    self.sweep(notes);
                 }
                 self.stale.extend(job.folders);
                 self.stale_on_stick.extend(job.on_stick);
@@ -611,7 +667,7 @@ impl Jobs {
 
     /// Starts a program: returns the capabilities to its domain, its budget
     /// and, if it has one, its status page.
-    fn start(&mut self, start: &Start<'_>) -> Result<(u64, u64, Option<u64>), RunError> {
+    fn start(&mut self, start: &Start<'_>, notes: Option<Notes>) -> Result<(u64, u64, Option<u64>), RunError> {
         let _ = self.out.flush();
         let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
@@ -647,6 +703,9 @@ impl Jobs {
         }
         if let Some(stick) = start.on_stick {
             capabilities.push(Give { from: stick.capability, to: granted + 1, rights: SEND | GRANT, badge: 0 });
+        }
+        if let Some(notes) = notes {
+            capabilities.push(Give { from: notes.page, to: granted + 2, rights: rights::READ | rights::WRITE, badge: 0 });
         }
         let program = Program {
             name,
@@ -696,6 +755,10 @@ impl Jobs {
                     };
                     handles.push(start::Handle { name: path, kind, slot: granted, rights: rights as u32 });
                 }
+                if notes.is_some() {
+                    let both = (rights::READ | rights::WRITE) as u32;
+                    handles.push(start::Handle { name: "notes", kind: start::kind::NOTES, slot: granted + 2, rights: both });
+                }
                 for path in start.on_stick.iter().flat_map(|s| &s.paths) {
                     let kind = start::kind::STICK_PATH;
                     handles.push(start::Handle { name: path, kind, slot: granted + 1, rights: storage::READING as u32 });
@@ -709,7 +772,7 @@ impl Jobs {
                         None => match wire_at(image, user::spawn::child_slide(), None, libraries) {
                             Ok(wiring) => wiring,
                             Err(Unjoined::NoPlace) => {
-                                let _ = writeln!(console, "{ERROR}no free place for a library{PLAIN}");
+                                let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
                                 return Err(Error::Invalid);
                             }
                             // All of this was done once, and said.
@@ -740,11 +803,16 @@ impl Jobs {
             }
             Ok(argument)
         };
+        // Set by `link`, which cannot write while `ready` holds the console.
+        let no_place = core::cell::Cell::new(false);
         let started = match needing {
             None => spawn_prepared(&program, budget, stack, &mut ready),
             Some(needing) => {
                 let mut link = |slide| {
-                    let mut wiring = wire_at(image, slide, Some(needing), libraries).map_err(|_| Error::Invalid)?;
+                    let mut wiring = wire_at(image, slide, Some(needing), libraries).map_err(|why| {
+                        no_place.set(matches!(why, Unjoined::NoPlace));
+                        Error::Invalid
+                    })?;
                     let table = core::mem::take(&mut wiring.program);
                     *wired.borrow_mut() = Some(wiring);
                     Ok(table)
@@ -759,6 +827,9 @@ impl Jobs {
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
+                if no_place.get() {
+                    let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
+                }
                 // Whatever was made of it goes too.
                 let _ = destroy(budget);
                 let _ = delete(budget);
@@ -780,11 +851,50 @@ impl Jobs {
         self.jobs[..self.running_most].iter().position(Option::is_none)
     }
 
+    /// The page for the hidden files of a program that may write, if this
+    /// one may. It is the shell's, so that it outlives the program.
+    fn notes(&mut self, start: &Start<'_>) -> Result<Option<Notes>, RunError> {
+        let Some(folders) = start.folders else { return Ok(None) };
+        let writable = folders.paths.iter().enumerate().fold(0_u8, |bits, (n, &(_, write))| bits | u8::from(write) << n);
+        if writable == 0 {
+            return Ok(None);
+        }
+        let page = user::allocate(1).map_err(|_| RunError::NoRoom)?;
+        let Ok(grant) = derive(folders.capability, SEND | GRANT, 0) else {
+            let _ = delete(page);
+            return Err(RunError::NoRoom);
+        };
+        Ok(Some(Notes { page, grant, writable }))
+    }
+
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
-        let (domain, budget, status) = self.start(start).inspect_err(|_| self.failed += 1)?;
+        let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
+        let (domain, budget, status) = self.start(start, notes).inspect_err(|_| {
+            self.failed += 1;
+            if let Some(notes) = notes {
+                notes.drop_both();
+            }
+        })?;
         self.number += 1;
         self.started += 1;
+        // What it was handed, for `access`; those of ended jobs go.
+        let jobs = &self.jobs;
+        self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
+        // The same record as the program's handles are made from: a handed
+        // folder says whether it may be written, a file that was read may not.
+        let folders = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
+        let files = start.files.iter().map(|(path, _)| (*path, false));
+        // A stick's folder is handed over to be read and no more.
+        let sticks = start.on_stick.iter().flat_map(|s| &s.paths).map(|path| (path.as_str(), false));
+        let handed: alloc::vec::Vec<(alloc::string::String, bool)> =
+            folders.chain(files).chain(sticks).map(|(path, write)| (path.into(), write)).collect();
+        // Not the soname, which the file's maker chose.
+        let libraries: alloc::vec::Vec<alloc::string::String> =
+            start.library_paths.iter().map(|&(path, _)| path.into()).collect();
+        if !handed.is_empty() || !libraries.is_empty() {
+            self.handed.push((self.number, Handed { paths: handed, libraries }));
+        }
         self.jobs[start.place] = Some(Job {
             number: self.number,
             name: start.name,
@@ -793,6 +903,7 @@ impl Jobs {
             budget,
             folders: start.folders.map(|f| f.number),
             on_stick: start.on_stick.map(|s| s.number),
+            notes,
         });
         Ok(self.number)
     }
@@ -1050,6 +1161,11 @@ impl Jobs {
         libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let machine = user::spawn::MACHINE;
+        // Before the first file is parsed, here and for the start: what that
+        // collects is small, and a shell that runs out of heap ends.
+        if !room_for(nacre_linker::PARSE_ROOM.div_ceil(4096), 1) {
+            return Err(Refusal::Said(NO_ROOM));
+        }
         for (name, hash) in SHIPPED {
             // What is wrong with a file is said when all are checked.
             let needs = |found: Result<Library<'_>, _>| {
@@ -1285,6 +1401,7 @@ impl Jobs {
             said,
             files,
             libraries: &libraries,
+            library_paths: read,
             needing: needing.as_ref(),
             folders,
             on_stick,
@@ -1388,9 +1505,14 @@ impl Jobs {
             | FileCommand::Show(at)
             | FileCommand::Write(at, _)
             | FileCommand::Remove(at, _)
-            | FileCommand::Folder(at) => (at, None),
+            | FileCommand::Folder(at)
+            | FileCommand::ShowVersion(at, _)
+            | FileCommand::Versions(at)
+            | FileCommand::Restore(at, _)
+            | FileCommand::Info(at)
+            | FileCommand::Keep(at, _) => (at, None),
         };
-        let changes = !matches!(command, FileCommand::List(_) | FileCommand::Show(_));
+        let changes = command.changes();
         // The second name first: the session that is kept is then `at`'s.
         let to_stick = match to {
             Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
@@ -1422,6 +1544,9 @@ impl Jobs {
                     FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
                     FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
                     FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
+                    FileCommand::ShowVersion(..) | FileCommand::Versions(_) | FileCommand::Info(_) => {
+                        Err(Refusal::Said("a stick keeps no versions"))
+                    }
                     _ => Err(self.stick_read_only(&called)),
                 };
                 done.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))
@@ -1567,7 +1692,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], needing: None, folders: None, on_stick: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1658,7 +1783,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = &program else {
@@ -1764,6 +1889,34 @@ impl System for Jobs {
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
         self.attended(|shell| shell.file_watched(command))
+    }
+
+    fn access(&mut self) -> Result<(), Refusal> {
+        // One that ended by itself is not running.
+        self.reap();
+        let mut any = false;
+        for n in 0..self.handed.len() {
+            let number = self.handed[n].0;
+            let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { paths: Default::default(), libraries: Default::default() });
+            let said = (|| {
+                writeln!(self, "{number} {}", job.name.text())?;
+                let paths = handed.paths.iter().map(|(path, write)| (path, if *write { "read and write" } else { "read" }));
+                for (path, how) in paths.chain(handed.libraries.iter().map(|path| (path, "library"))) {
+                    write!(self, "  {how}  ")?;
+                    print_bytes(self, path.as_bytes(), false)?;
+                    writeln!(self)?;
+                }
+                Ok::<_, core::fmt::Error>(())
+            })();
+            self.handed[n].1 = handed;
+            said.map_err(|_| Refusal::Print)?;
+            any = true;
+        }
+        if !any {
+            writeln!(self, "no running program was given any file").map_err(|_| Refusal::Print)?;
+        }
+        Ok(())
     }
 
     fn has_stick(&self) -> bool {
@@ -1906,6 +2059,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         interrupt,
         watched: false,
         jobs: [None; RUNNING],
+        handed: alloc::vec::Vec::new(),
         stale: alloc::vec::Vec::new(),
         stale_on_stick: alloc::vec::Vec::new(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
@@ -1993,7 +2147,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE],
+    &[STACK, STATUSES, IMAGE, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,

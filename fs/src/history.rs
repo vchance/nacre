@@ -9,12 +9,33 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
-    CommitRecord, Hash, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key_parts,
+    CommitRecord, Hash, Kind, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key, object_key_parts,
     table,
 };
 use crate::fs::{Fs, Src, VOLUME};
 use crate::ops::{Handle, Rights};
 use crate::tree;
+
+/// How far [`Fs::names_changed`] got.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// These are all the names that differ.
+    All,
+    /// `limit` names, and there is at least one more after the last of them.
+    Full,
+    /// The reads ran out: every name up to this one has been looked at.
+    Reached(String),
+}
+
+/// The most items of the dead list held at once while a commit is given up.
+const DEAD_SLICE: usize = 1024;
+
+/// What a commit alone holds, by the dead list.
+struct Dead {
+    blocks: u64,
+    runs: u64,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
 
 /// A kept commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +188,70 @@ impl<D: BlockDevice> Fs<D> {
         Ok(out)
     }
 
+    /// The newest kept commits older than `before` (0: than all that will
+    /// be), newest first, `limit` at most: each with the wall-clock time it
+    /// was made at, if there was one.
+    pub fn commits_before(&mut self, before: u64, limit: usize) -> Result<Vec<(u64, Option<i64>)>, Error> {
+        let end = if before == 0 { u64::MAX } else { before };
+        let found: Vec<u64> = self.commits.range(..end).rev().take(limit).copied().collect();
+        found.into_iter().map(|sequence| Ok((sequence, self.commit_record(sequence)?.stamp.wall))).collect()
+    }
+
+    /// The oldest kept commit that is `sequence` or newer.
+    pub fn commit_from(&self, sequence: u64) -> Option<u64> {
+        self.commits.range(sequence..).next().copied()
+    }
+
+    /// The names of the folder with the object number `folder` that differ
+    /// between the kept commits `old` and `new`, in byte order: those after
+    /// `after`, `limit` at most, each with whether `old` has it. Only that
+    /// folder's part of the two trees is read, and of it what differs. After
+    /// `reads` reads of the drive it stops. The second answer says whether
+    /// these are all of them, and if not why ([`Listed`]).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn names_changed(
+        &mut self,
+        old: u64,
+        new: u64,
+        folder: u64,
+        after: &str,
+        limit: usize,
+        reads: u64,
+    ) -> Result<(Vec<(String, bool)>, Listed), Error> {
+        let a = self.commit_record(old)?.tree;
+        let b = self.commit_record(new)?.tree;
+        let mut low = object_key(folder, item::ENTRY, after.as_bytes());
+        if !after.is_empty() {
+            // The smallest key above `after`.
+            low.push(0);
+        }
+        let high = object_key(folder, item::ENTRY + 1, &[]);
+        let kind = if self.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
+        let (mut names, mut bad) = (Vec::new(), false);
+        let name_of = |k: &[u8]| object_key_parts(k).ok().and_then(|(_, _, rest)| core::str::from_utf8(rest).ok()).map(String::from);
+        let reached = tree::diff_within(&mut self.st, kind, a, b, &low, Some(&high), reads, &mut |k, before, _| {
+            match name_of(k) {
+                Some(name) => names.push((name, before.is_some())),
+                None => bad = true,
+            }
+            // One past the limit is what tells a full answer from the whole.
+            names.len() <= limit
+        })?;
+        let listed = if names.len() > limit {
+            names.truncate(limit);
+            Listed::Full
+        } else {
+            match reached {
+                Some(key) => Listed::Reached(name_of(&key).ok_or(Error::Corrupt("volume tree key"))?),
+                None => Listed::All,
+            }
+        };
+        if bad {
+            return Err(Error::Corrupt("volume tree key"));
+        }
+        Ok((names, listed))
+    }
+
     /// One kept commit.
     pub fn commit_info(&mut self, sequence: u64) -> Result<CommitInfo, Error> {
         let record: CommitRecord = self.commit_record(sequence)?;
@@ -250,30 +335,80 @@ impl<D: BlockDevice> Fs<D> {
         })
     }
 
-    /// The dead-list items that dropping `sequence` would free: key and
-    /// blocks (format note, section 9).
-    fn only_held_by(&mut self, sequence: u64) -> Result<Vec<(Vec<u8>, u64, u64)>, Error> {
+    /// The commits kept before and after `sequence`, 0 for none before.
+    /// `Pinned` without one after.
+    fn neighbours(&self, sequence: u64) -> Result<(u64, u64), Error> {
         let before = self.commits.range(..sequence).next_back().copied().unwrap_or(0);
-        let after = self
-            .commits
-            .range(sequence + 1..)
-            .next()
-            .copied()
-            .ok_or(Error::Pinned)?;
-        let low = key(table::DEAD, &[VOLUME, sequence + 1], &[]);
+        let after = self.commits.range(sequence + 1..).next().copied().ok_or(Error::Pinned)?;
+        Ok((before, after))
+    }
+
+    /// The first key of the dead list that dropping `sequence` looks at.
+    fn dead_from(sequence: u64) -> Vec<u8> {
+        key(table::DEAD, &[VOLUME, sequence + 1], &[])
+    }
+
+    /// The next of the dead-list items that dropping `sequence` would free
+    /// (format note, section 9), from the key `from` on: their keys and their
+    /// blocks, [`DEAD_SLICE`] at most. There can be one for every block of a
+    /// file, so they are not held all at once.
+    fn only_held_by(&mut self, sequence: u64, from: &[u8]) -> Result<Vec<(Vec<u8>, u64, u64)>, Error> {
+        let (before, after) = self.neighbours(sequence)?;
         let high = key(table::DEAD, &[VOLUME, after + 1], &[]);
         let mut out = Vec::new();
-        for (k, v) in self.pool.range(&mut self.st, &low, Some(&high))? {
-            let ([_, _death, birth, address], rest) = key_numbers::<4>(&k)?;
-            let count = <[u8; 4]>::try_from(&v[..]).map_err(|_| Error::Corrupt("dead list"))?;
-            if !rest.is_empty() {
-                return Err(Error::Corrupt("dead list"));
+        let mut bad = false;
+        self.pool.scan(&mut self.st, from, Some(&high), &mut |k, v| {
+            match (key_numbers::<4>(k), <[u8; 4]>::try_from(v)) {
+                (Ok(([_, _death, birth, address], [])), Ok(count)) => {
+                    if before < birth && birth <= sequence {
+                        out.push((k.to_vec(), address, u64::from(u32::from_le_bytes(count))));
+                    }
+                }
+                _ => bad = true,
             }
-            if before < birth && birth <= sequence {
-                out.push((k, address, u64::from(u32::from_le_bytes(count))));
-            }
+            out.len() < DEAD_SLICE
+        })?;
+        if bad {
+            return Err(Error::Corrupt("dead list"));
         }
         Ok(out)
+    }
+
+    /// What dropping `sequence` takes from the dead list: the blocks, how
+    /// many runs of adjoining blocks they make (no fewer), and the ranges of
+    /// keys, items that follow one another in one.
+    #[allow(clippy::type_complexity)]
+    fn dead_ranges(&mut self, sequence: u64) -> Result<Dead, Error> {
+        let (before, after) = self.neighbours(sequence)?;
+        let high = key(table::DEAD, &[VOLUME, after + 1], &[]);
+        let (mut blocks, mut runs, mut at_end) = (0, 0, u64::MAX);
+        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let (mut adjoins, mut bad) = (false, false);
+        self.pool.scan(&mut self.st, &Self::dead_from(sequence), Some(&high), &mut |k, v| {
+            match (key_numbers::<4>(k), <[u8; 4]>::try_from(v)) {
+                (Ok(([_, _death, birth, address], [])), Ok(count)) => {
+                    let goes = before < birth && birth <= sequence;
+                    if goes {
+                        let count = u64::from(u32::from_le_bytes(count));
+                        blocks += count;
+                        runs += u64::from(address != at_end);
+                        at_end = address.saturating_add(count);
+                        let end = [k, &[0]].concat();
+                        match ranges.last_mut().filter(|_| adjoins) {
+                            Some(range) => range.1 = end,
+                            None => ranges.push((k.to_vec(), end)),
+                        }
+                    }
+                    adjoins = goes;
+                }
+                _ => bad = true,
+            }
+            true
+        })?;
+        if bad {
+            return Err(Error::Corrupt("dead list"));
+        }
+        Ok(Dead { blocks, runs, ranges })
     }
 
     fn droppable(&mut self, sequence: u64) -> Result<(), Error> {
@@ -289,11 +424,14 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
-    /// Whether the kept commit `sequence` holds a version of a never-purge
-    /// file that no other kept commit holds: one that came after the kept
-    /// commit before it and is not the one in the kept commit after it.
-    /// Such a commit is not dropped (`docs/review-2026-12-15.md` 12q). The
-    /// cost is that of the difference between it and the commit after it.
+    /// Whether the kept commit `sequence` holds a version of a kept
+    /// (never-purge) file that no other kept commit holds: one that came after
+    /// the kept commit before it and is not the one in the kept commit after
+    /// it. Such a commit is not dropped (`docs/review-2026-12-15.md` 12q).
+    /// Whether the file is kept is asked of the file as it is now, so that the
+    /// versions from before the mark are held too, and none once it is taken
+    /// away. The cost is that of the difference between the commit and the
+    /// commit after it, and of looking up each file that differs.
     pub(crate) fn holds_never_purge(&mut self, sequence: u64) -> Result<bool, Error> {
         // Version 2 keeps the file's version, not the snapshot that named it.
         if self.version == VERSION_2 {
@@ -309,25 +447,35 @@ impl<D: BlockDevice> Fs<D> {
         let mine = self.commit_record(sequence)?.tree;
         let next = self.commit_record(after)?.tree;
         // The records of this commit that the next one lacks or has changed.
-        let mut changed: Vec<Vec<u8>> = Vec::new();
+        let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
         tree::diff(&mut self.st, TREE_VOLUME, mine, next, &mut |k, old, _| {
-            if let (Some(old), Ok((_, item::RECORD, _))) = (old, object_key_parts(k)) {
-                changed.push(old.to_vec());
+            if let (Some(old), Ok((object, item::RECORD, _))) = (old, object_key_parts(k)) {
+                changed.push((object, old.to_vec()));
             }
         })?;
-        for bytes in changed {
+        for (object, bytes) in changed {
             let record = crate::format::ObjectRecord::decode(&bytes)?;
-            if record.never_purge() && record.changed > before {
+            if record.kind == Kind::File && record.changed > before && self.kept_now(object)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Whether the file `object` is kept, as it is now. A file that is gone
+    /// is not: a kept one is not removed, so its mark was taken away first.
+    fn kept_now(&mut self, object: u64) -> Result<bool, Error> {
+        let key = object_key(object, item::RECORD, &[]);
+        match self.item(&mut Src::Head, &key)? {
+            Some(bytes) => Ok(crate::format::ObjectRecord::decode(&bytes)?.never_purge()),
+            None => Ok(false),
+        }
+    }
+
     /// The blocks that dropping the commit `sequence` would free.
     pub fn would_free(&mut self, sequence: u64) -> Result<u64, Error> {
         self.droppable(sequence)?;
-        Ok(self.only_held_by(sequence)?.iter().map(|(_, _, count)| count).sum())
+        Ok(self.dead_ranges(sequence)?.blocks)
     }
 
     /// Drops the kept commit `sequence` and frees the blocks only it held.
@@ -341,21 +489,38 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.writable()?;
         self.droppable(sequence)?;
-        let dead = self.only_held_by(sequence)?;
+        // Judged before anything is changed. A commit found too large stays
+        // so: what it alone holds grows as its neighbours go, never shrinks.
+        if self.too_many.contains(&sequence) {
+            return Err(Error::TooManyPieces);
+        }
+        let Dead { runs, ranges: mut going, .. } = self.dead_ranges(sequence)?;
+        if runs > self.give_up_runs {
+            self.too_many.insert(sequence);
+            self.left_unsaid += 1;
+            return Err(Error::TooManyPieces);
+        }
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
-        self.room_to_drop(dead.iter().map(|d| &d.0[..]).chain([&commit[..]]), &[])?;
+        going.push((commit.clone(), [&commit[..], &[0]].concat()));
+        self.room_to_drop(going, &[])?;
         self.mutate(|fs| {
             let k = fs.next();
             let mut freed = 0;
-            for (at, address, count) in dead {
-                fs.pool.delete(&mut fs.st, &at)?;
-                fs.st.space.defer(k, address, count)?;
-                fs.vol.dead_blocks = fs
-                    .vol
-                    .dead_blocks
-                    .checked_sub(count)
-                    .ok_or(Error::Corrupt("the dead list's block count"))?;
-                freed += count;
+            let mut from = Self::dead_from(sequence);
+            loop {
+                let dead = fs.only_held_by(sequence, &from)?;
+                let Some(last) = dead.last() else { break };
+                from = [&last.0[..], &[0]].concat();
+                for (at, address, count) in dead {
+                    fs.pool.delete(&mut fs.st, &at)?;
+                    fs.st.space.defer(k, address, count)?;
+                    fs.vol.dead_blocks = fs
+                        .vol
+                        .dead_blocks
+                        .checked_sub(count)
+                        .ok_or(Error::Corrupt("the dead list's block count"))?;
+                    freed += count;
+                }
             }
             fs.pool.delete(&mut fs.st, &key(table::COMMIT, &[VOLUME, sequence], &[]))?;
             fs.commits.remove(&sequence);
@@ -422,12 +587,15 @@ impl<D: BlockDevice> Fs<D> {
             usize::MAX
         };
         for &sequence in &drops {
-            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? {
+            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? || !self.write_runs()? {
                 pass.left += 1;
                 continue;
             }
-            self.drop_commit(sequence)?;
-            pass.dropped.push(sequence);
+            match self.drop_commit(sequence) {
+                Ok(_) => pass.dropped.push(sequence),
+                Err(Error::TooManyPieces) => pass.left += 1,
+                Err(error) => return Err(error),
+            }
         }
         Ok(pass)
     }
@@ -561,5 +729,44 @@ impl<D: BlockDevice> Fs<D> {
             change.chunks.dedup();
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::fs::UNWRITTEN_RUNS;
+    use crate::{Durability, FormatOptions, Tier};
+
+    #[test]
+    fn a_retention_pass_over_scattered_chunks_holds_few_runs_at_once() {
+        const CHUNKS: u64 = 40 << 10;
+        let mut fs = Fs::format(MemDevice::new(96 << 10), FormatOptions::default()).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_with(&mut txn, &root, "f", 12).unwrap();
+        for n in 0..CHUNKS {
+            fs.write(&mut txn, &file, n * 4096, &[1; 4096]).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        // Every second chunk again, so that what each commit held lies apart.
+        for part in 0..CHUNKS / 2000 {
+            let mut txn = fs.begin();
+            for n in 0..1000 {
+                fs.write(&mut txn, &file, (part * 2000 + 2 * n) * 4096, &[2; 4096]).unwrap();
+            }
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+        // No tiers: all but the head goes, in one pass.
+        fs.set_retention(Retention([Tier { age: 0, interval: 0 }; 4])).unwrap();
+        fs.checkpoint().unwrap();
+        let kept = fs.commits().unwrap().len();
+        let pass = fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+        assert_eq!((pass.dropped.len(), pass.left), (kept - 1, 0));
+        let held = fs.st.space.unwritten_runs();
+        assert!(held <= UNWRITTEN_RUNS + 2000, "{held}");
+        fs.checkpoint().unwrap();
+        assert!(fs.check().unwrap().ok());
     }
 }

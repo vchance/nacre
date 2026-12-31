@@ -119,7 +119,13 @@ fn put_out(s: &str) {
         // SAFETY: the device tree says a PL011 is here, and the MMU maps
         // its page as device memory, in the boot tables or the kernel's.
         unsafe {
-            while ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_TXFF != 0 {}
+            // Bounded as on a PC (`serial::put_raw`): a port that stops
+            // draining loses bytes and does not hang the core.
+            for _ in 0..100_000 {
+                if ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_TXFF == 0 {
+                    break;
+                }
+            }
             (uart as *mut u32).write_volatile(u32::from(byte));
         }
     }

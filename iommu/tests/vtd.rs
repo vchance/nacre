@@ -112,6 +112,22 @@ fn a_unit_the_kernel_cannot_drive_is_refused() {
     assert_eq!(caps(c & !7, e, 0x10).usable(16), Err(Refusal::Domains));
     assert_eq!(caps(c, e & !2, 0x60).usable(8), Err(Refusal::Invalidation));
     assert_eq!(caps(c, e & !2, 0x50).usable(8), Ok(()));
+    // Fault records and IOTLB registers must be in the registers it has.
+    let with = |records: u64, at: u64, extended| {
+        caps(c & !(0x3ff << 24 | 0xff << 40) | at / 16 << 24 | (records - 1) << 40, extended, 0x10)
+    };
+    assert_eq!(with(1, 0x220, e).within(4096), Ok(()));
+    assert_eq!(with(1, 0xff0, e).within(4096), Ok(()));
+    assert_eq!(with(2, 0xff0, e).within(4096), Err(Refusal::Registers));
+    assert_eq!(with(2, 0xff0, e).within(8192), Ok(()));
+    assert_eq!(with(256, 0x1000, e).within(0x1fff), Err(Refusal::Registers));
+    // Without a queue the IOTLB registers count too: bits 17:8 of the extended word.
+    let at = |offset: u64| e & !2 & !(0x3ff << 8) | offset / 16 << 8;
+    assert_eq!(with(1, 0x220, at(0x108)).within(4096), Ok(()));
+    assert_eq!(with(1, 0x220, at(0x1000)).within(4096), Err(Refusal::Registers));
+    assert_eq!(with(1, 0x220, at(0x1000)).within(8192), Ok(()));
+    // With a queue they are not used.
+    assert_eq!(with(1, 0x220, e & !(0x3ff << 8) | 0x1000 / 16 << 8).within(4096), Ok(()));
     assert_eq!(caps(c, e, 0x60).usable(8), Ok(()));
 }
 

@@ -139,9 +139,10 @@ pub trait DmaHost: Arch {
         None
     }
     /// Arms one message interrupt of the claimed function at `address` and
-    /// returns the line it raises. `None` when the machine does not remap
-    /// interrupts or the function has no message capability.
-    fn pci_message(_address: u32) -> Option<u32> {
+    /// returns the line it raises. `msi` asks for MSI and nothing else (see
+    /// `abi::message`). `None` when the machine does not remap interrupts or
+    /// the function has no message capability of the asked kind.
+    fn pci_message(_address: u32, _msi: bool) -> Option<u32> {
         None
     }
     /// The message on `line` is gone: the table entry is cleared and the
@@ -497,6 +498,15 @@ impl<H: DmaHost> Space<H> {
                         H::dma_sync(last);
                     }
                     self.clear(window.address, page);
+                    // The entries were written while a device may be
+                    // attached: the unit may have read them, and says
+                    // that it has let them go before the frames are.
+                    if page != 0
+                        && self.device.is_some()
+                        && !H::dma_unmapped(self.domain, window.address, page)
+                    {
+                        refused("an invalidation");
+                    }
                     return Err(error);
                 }
             };

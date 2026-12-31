@@ -4265,6 +4265,41 @@ def build_nvmesave():
 # measurement before them, which is what is saved (the kernel `rt-report`). A
 # release kernel, as the stick's is.
 RTREPORT_TARGET = os.path.join(ROOT, "target", "rtreport")
+
+# The kernel that embeds `msitest` alone (ABI 5.2, `MESSAGE` by MSI or MSI-X).
+MESSAGE_TARGET = os.path.join(ROOT, "target", "message")
+MESSAGE_STICK = os.path.join(OUT, "x86-message-stick.img")
+
+
+def build_message():
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", "message-test",
+                    "--target-dir", MESSAGE_TARGET], cwd=ROOT, check=True)
+    os.makedirs(OUT, exist_ok=True)
+    make_stick(os.path.join(MESSAGE_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))), MESSAGE_STICK)
+
+
+def message_machine():
+    """An Intel 82574 (`e1000e`: both MSI and MSI-X) behind a root port with
+    interrupt remapping. `msitest` takes one interrupt by the default `MESSAGE`
+    (MSI-X; the card says by bit 24 of its cause that it came that way) and one
+    by `MESSAGE` for MSI (no such bit)."""
+    machine = x86("x86-message-msi", 1, cpu="max", note="MESSAGE by MSI-X (the default) and by MSI, from a card that has both",
+                  devices=("intel-iommu,intremap=on", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off",
+                           f"e1000e,bus=rp,romfile=,mac={NET_MAC}"))
+    command = [MESSAGE_STICK if a == STICK else a.replace(STICK, MESSAGE_STICK) for a in machine["command"]]
+    return dict(machine, command=command, runner=run_message, variants=False, message_test=True)
+
+
+def run_message(machine, name, log, timeout):
+    text = boot_once(machine["command"], log, timeout)
+    problems = expect_lines(text, (
+        "msitest: msix (default): interrupt taken (cause 0x81",
+        "msitest: msi: interrupt taken (cause 0x80",
+        "msitest: both taken",
+        "root: msitest ended",
+    ))
+    return text, problems
+
 RTREPORT_KERNEL = os.path.join(RTREPORT_TARGET, "x86_64-unknown-uefi", "release", "kernel.efi")
 RTREPORT_LAST = r"^rtsave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
 # Drivers of drives, by what each says of its build: in no report kernel.
@@ -7473,6 +7508,17 @@ assert(os.remove("/out/bulk"))
 """
 
 
+# A program that removes a file it holds open and is then ended: the shell
+# removes what it left, and not the user's file of such a name.
+GONE_SCRIPT = b"""local f = assert(io.open("/out/held", "w"))
+f:write("held by a program\\n")
+f:flush()
+assert(os.remove("/out/held"))
+print("held: gone")
+while true do end
+"""
+
+
 def write_steps():
     """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
     grants = "--write /out --write /also --read /in"
@@ -7500,7 +7546,19 @@ def write_steps():
              (["bulk: 6291456 true", "> "], refused[0][0])]
     for (_, answer), (command, _) in zip(refused, refused[1:]):
         steps.append(([answer, "> "], command))
-    steps.append(([refused[-1][1], "> "], None))
+    # What is noted in the page of hidden files is not believed.
+    steps.append(([refused[-1][1], "> "], "run --write /out --read /ro /bin/check notes\r"))
+    steps.append((["startcheck: noted", posix_said(26, "check", 0), "> "], "show /out/.unlinked-5\r"))
+    steps.append((["no such file", "> "], "show /out/keep\r"))
+    steps.append((["kept by the shell", "> "], "show /ro/.unlinked-8\r"))
+    steps.append((["handed to be read", "> "], "show /secret/.unlinked-9\r"))
+    steps.append((["not handed over", "> "], "run --write /out --mem 4M --read /gone.lua /bin/lua /gone.lua\r"))
+    steps.append((["held: gone"], "\x1d"))
+    steps.append((["console taken back: 27 is still running", "> "], "show /out/.unlinked-0\r"))
+    steps.append((["held by a program", "> "], "end 27\r"))
+    steps.append((["> "], "show /out/.unlinked-0\r"))
+    steps.append((["no such file", "> "], "show /out/.unlinked-7\r"))
+    steps.append((["the user's own", "> "], None))
     return f"run --mem 8M {grants} --lib /lib/dir.so --read /write.lua /bin/lua /write.lua\r", steps
 
 
@@ -7532,7 +7590,9 @@ def posix_files_case(elf):
         script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else first))
     script += writing
     files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
-             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "gone.lua": GONE_SCRIPT,
+             "out/.unlinked-7": b"the user's own\n", "out/.unlinked-5": b"noted\n", "out/keep": b"kept by the shell\n",
+             "ro/.unlinked-8": b"handed to be read\n", "secret/.unlinked-9": b"not handed over\n", "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
              "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
              **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
     return files, script
@@ -7586,7 +7646,12 @@ def posix_stick_case(elf):
     # A grant that is not taken back would be the reader's last by the fifth.
     script = [(said, again)]
     for number in range(3, 8):
-        script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000: /bin/check exit 0\r"))
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000:IN /bin/check nap\r"))
+    # What `access` says of a stick's folder, of a program that still runs.
+    script += [(["startcheck: napping"], "\x1d"),
+               (["console taken back: 8 is still running", "> "], "access\r"),
+               (["  read  /vol/VOLUME-0000/IN", "> "], "end 8\r"),
+               (["> "], "run --read VOLUME-0000: /bin/check exit 0\r")]
     script += [# The shell's parser takes no `NAME:` for --read.
                (["--read and --write take the path of a file or folder", "> "], "run --write VOLUME-0000:IN /bin/check exit 0\r"),
                (["is read-only: Nacre does not write FAT", "> "], None)]
@@ -12571,6 +12636,152 @@ def run_full_folders(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def full_versions_machine():
+    return dict(full_nvme_machine("x86-full-shell-versions", "full", "versions",
+                                  "earlier versions at the shell, on a virtio disk: `versions`, `show` and `restore` of "
+                                  "a changed, a replaced and a removed file, `info`, `access`, the mark in `files`, "
+                                  "the refusals, and the same numbers after a restart"), runner=run_full_versions)
+
+
+def run_full_versions(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, on what files held before."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    small = COPY_SMALL
+    kept = {}
+    program = startcheck_elf()
+
+    def numbers(said):
+        """The number of the newest version of each size that `versions` said."""
+        found = {}
+        for number, size in re.findall(r"^  (\d+) +(\d+) bytes", said, re.MULTILINE):
+            found.setdefault(int(size), int(number))
+        return found
+
+    def first(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("help", "show <file> [n]", "versions <file>", "restore <file> [n]", "info <file>", "access")
+        for line, answer in (("write note one", "wrote 4 bytes"), ("write note second", "wrote 7 bytes"),
+                             ("write note the-third", "wrote 10 bytes"), ("folder docs", "made the folder docs"),
+                             ("write docs/a letter", "wrote 7 bytes")):
+            b.answered(line, answer)
+        # Changed since it was made, and not.
+        b.answered("files", "note  10 bytes *")
+        said = b.answered("files docs", "a  7 bytes")
+        if "a  7 bytes *" in said:
+            raise OSError(f"a file that was not changed is marked: {said!r}")
+        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "not confirmed")
+        kept.update(numbers(said))
+        if not {4, 7} <= set(kept):
+            raise OSError(f"no numbers of the versions: {said!r}")
+        b.answered(f"show note {kept[4]}", "\none")
+        b.answered("show note", "the-third")
+        b.answered(f"restore note {kept[4]}", f"restored", f"note as it was in {kept[4]}, 4 bytes")
+        b.answered("show note", "\none")
+        # What it replaced is among the versions.
+        b.answered("versions note", "now     4 bytes", "10 bytes", "7 bytes")
+        b.answered(f"copy VOLUME-0000:SMALL.TXT docs/a", f"copied {len(small)} bytes")
+        b.answered("versions docs/a", f"now     {len(small)} bytes", "7 bytes")
+        b.answered("info note", "  4 bytes", "this version: ", "the oldest kept: ", "earlier versions kept: ")
+        b.answered("info docs", "a folder")
+        # Removed, found and brought back.
+        b.answered("remove note", "removed")
+        b.answered("versions note", "it is not there now", "4 bytes", "10 bytes")
+        b.answered("versions", "no longer there", "note  4 bytes, last in ")
+        b.answered("restore note", "note as it was in ", "4 bytes")
+        b.answered("show note", "\none")
+        b.answered("restore note", "it is there: say which version")
+        b.answered("remove docs/a", "removed")
+        b.answered("versions docs", "a  ", "last in ")
+        b.answered("remove docs", "removed")
+        b.answered("restore docs/a", "no such file or folder")
+        b.answered("versions", "docs/  a folder, last in ", "kept but not listed")
+        b.answered("versions docs", "it is not there now", "a folder", "kept but not listed")
+        b.answered("folder docs", "made the folder docs")
+        b.answered("restore docs/a", f"docs/a as it was in ", f"{len(small)} bytes")
+        for line, answer in (
+                ("versions .nacre", "what is in .nacre is the shell's"),
+                ("versions .nacre/volumes", "what is in .nacre is the shell's"),
+                ("show .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("restore .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("info .nacre/volumes", "what is in .nacre is the shell's"),
+                ("versions docs/../.nacre", "not a name"),
+                ("versions never", "no such file, now or in any kept version"),
+                ("restore never", "no kept version of it"),
+                ("show note 999999", "that version is not kept any more"),
+                ("show docs/a 1", "there was no such file in that version"),
+                ("show note x", "not a version number"),
+                ("versions VOLUME-0000:SMALL.TXT", "a stick keeps no versions")):
+            b.answered(line, answer)
+        # A kept file is changed in place, and not removed or replaced.
+        b.answered("keep note", "note is kept")
+        b.answered("remove note", "note is kept: `keep off ", "note` first")
+        b.answered("write note in-place", "wrote 9 bytes")
+        b.answered("info note", "kept: not removed or replaced")
+        b.answered(f"copy VOLUME-0000:SMALL.TXT note", "note is kept: `keep off ")
+        b.answered(f"restore note {kept[4]}", "note is kept: `keep off ")
+        b.answered("show note", "in-place")
+        b.answered("keep docs", "only a file can be kept")
+        b.answered("keep .nacre/volumes", "what is in .nacre is the shell's")
+        b.answered("keep off note", "note is no longer kept")
+        b.answered(f"restore note {kept[4]}", f"note as it was in {kept[4]}, 4 bytes")
+        b.answered("keep docs/a", "docs/a is kept")
+        # What a running program was given.
+        b.answered("access", "no running program was given any file")
+        b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+        b.answered("folder out", "made the folder out")
+        mark = len(b.output())
+        # One that stays when the console is taken from it.
+        b.serial("run --read docs --read note --write out /check nap\r")
+        b.until(r"startcheck: napping.*$")
+        time.sleep(1)
+        b.serial("\x1d")
+        # What is typed before the shell has the console again is its.
+        b.until(r"console taken back: \d+ is still running$")
+        number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
+        said = b.answered("access", f"{number} check")
+        # Each line whole: what may be written must not be said to be read only.
+        for held in ("read  docs", "read  note", "read and write  out"):
+            if not re.search(rf"^  {held}\r*$", said, re.MULTILINE):
+                raise OSError(f"'access' has no line '  {held}': {said[-600:]!r}")
+        # It ends by itself, and nothing but `access` is typed after that.
+        time.sleep(40)
+        b.answered("access", "no running program was given any file")
+
+    def second(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered(f"show note {kept[4]}", "\none")
+        b.answered(f"show note {kept[7]}", "second")
+        b.answered("versions note", "now     4 bytes")
+        # Still kept after the restart.
+        b.answered("remove docs/a", "docs/a is kept: `keep off ")
+        b.answered("keep off docs/a", "docs/a is no longer kept")
+        b.answered("remove docs/a", "removed")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("made", first), ("after a restart", second)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script,
+                                      more_files={"STARTCHK": program})
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -13212,6 +13423,7 @@ def full_machines():
         *full_nvme_machines(),
         *full_off_machines(),
         full_folders_machine(),
+        full_versions_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
@@ -15843,7 +16055,7 @@ def main():
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
         lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
-                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
+                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
                   usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
                   usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False),
@@ -15961,7 +16173,7 @@ def main():
     usb = any(m.get("usbfat") for m in chosen)
     # The `log` lines and those that save a report build their own kernels, and
     # make their own sticks.
-    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave"))]
+    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave", "message_test"))]
     block_only = bool(others) and all(m.get("block") for m in others)
     net_only = bool(others) and all(m.get("net") for m in others)
     x86_only = all(m.get("block") or m.get("net") for m in others)
@@ -15995,6 +16207,8 @@ def main():
             build_nvmesave()
         if any(m.get("rtreport") for m in chosen):
             build_rtreport()
+        if any(m.get("message_test") for m in chosen):
+            build_message()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:

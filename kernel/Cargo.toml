@@ -100,6 +100,9 @@ ramdisk-test = ["block"]
 # (docs/design-network.md stage N2). Not combined with `shell`, `scale`,
 # `block` or `nvme-report`.
 net = []
+# Test only, x86-64: embeds `msitest` alone; the root task hands it a QEMU
+# `e1000e` and it takes an interrupt by MSI-X and by MSI (abi 5.2).
+message-test = []
 # `net` with the network service and its test client beside the driver
 # (docs/design-network.md stage N3): `vnet` serves `net` instead of running
 # its own test. Not combined with `shell`, `scale`, `block`, `nvme-report`
