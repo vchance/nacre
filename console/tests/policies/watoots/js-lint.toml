@@ -1,0 +1,28 @@
+# Policy for examples/plugins/js-lint.
+#
+# The same linter in JavaScript costs more, and the difference is visible before
+# a line of it runs. StarlingMonkey -- the JS engine inside the component --
+# needs the wall clock (Date), and the filesystem for module resolution, on top
+# of everything the Rust guest needed.
+#
+# ComponentizeJS's `--disable http --disable random --disable fetch-event`
+# removes three more that were there by default. What is left is what the engine
+# genuinely requires, and this file is where a reviewer sees the bill.
+
+[permissions]
+clocks  = "wall"
+env     = {}
+fs.read = ["${plugin_dir}"]
+
+[limits]
+memory  = "128MiB"   # a JS engine needs more room than a Rust binary
+fuel    = 2_000_000_000
+timeout = "10s"
+
+# These samples are built from source by `tools/build-plugins.sh`, not shipped
+# by a publisher, so there is nobody to verify against and no key to list. A
+# real deployment lists `keys` here instead; this file has to say which it is,
+# because "nobody thought about signing" and "we decided not to" must not look
+# the same to whoever reviews the policy.
+[signature]
+required = false

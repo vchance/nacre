@@ -2467,7 +2467,7 @@ In picolibc/libm/math/s_atan.c, picolibc/libm/math/s_atan2.c, picolibc/libm/math
  */
 
 ==============================================================================
-Files with no licence text of their own, under picolibc's: picolibc/libc/ctype/ctype_.h, picolibc/libc/include/alloca.h, picolibc/libc/include/limits.h, picolibc/libc/include/machine/_default_types.h, picolibc/libc/include/machine/_endian.h, picolibc/libc/include/machine/_types.h, picolibc/libc/include/machine/endian.h, picolibc/libc/include/machine/stdlib.h, picolibc/libc/include/sys/_locale.h, picolibc/libc/include/sys/lock.h, picolibc/libc/include/sys/string.h, picolibc/libc/include/wctype.h, picolibc/libc/stdlib/abs.c, picolibc/libc/stdlib/local.h, picolibc/libc/string/local.h
+Files with no licence text of their own, under picolibc's: picolibc/libc/ctype/ctype_.h, picolibc/libc/include/alloca.h, picolibc/libc/include/limits.h, picolibc/libc/include/machine/_default_types.h, picolibc/libc/include/machine/_endian.h, picolibc/libc/include/machine/_types.h, picolibc/libc/include/machine/endian.h, picolibc/libc/include/machine/stdlib.h, picolibc/libc/include/sys/_locale.h, picolibc/libc/include/sys/lock.h, picolibc/libc/include/sys/string.h, picolibc/libc/include/wctype.h, picolibc/libc/stdlib/abs.c, picolibc/libc/stdlib/local.h, picolibc/libc/stdlib/mul_overflow.h, picolibc/libc/string/local.h
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions

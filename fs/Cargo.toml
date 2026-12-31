@@ -7,6 +7,8 @@ description = "The file system's core (docs/filesystem.md, stage F1): a versione
 
 [features]
 default = ["std"]
+# For tests: a checkpoint writes its changed nodes early after every entry and not past 256 nodes.
+small-spill = []
 # The file-backed device, the host tool, and `std::error::Error`. Without it
 # the crate is `no_std` with `alloc`, as the file service will use it.
 std = []

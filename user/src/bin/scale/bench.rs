@@ -91,6 +91,7 @@ fn start_child(
             rights: ALL,
             badge: 0,
         },
+        Give { from: abi::PRINT_SLOT as u64, to: abi::PRINT_SLOT as u64, rights: user::rights::WRITE, badge: 0 },
     ];
     let program = Program {
         name: "scale",

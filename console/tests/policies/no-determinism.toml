@@ -1,0 +1,4 @@
+[permissions]
+fs.read = []
+[signature]
+required = false

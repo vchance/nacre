@@ -570,8 +570,9 @@ impl Stack {
         }
         let len = self.cfg.prefix;
         if len < 31 && self.in_subnet(ip) {
-            let host = !(u32::MAX << (32 - u32::from(len.min(32)))) & u32::from_be_bytes(ip.0);
-            let all = !(u32::MAX << (32 - u32::from(len.min(32))));
+            // A prefix of 0 leaves all 32 bits to the host: a shift by 32 is not defined.
+            let all = u32::MAX.checked_shr(u32::from(len.min(32))).unwrap_or(0);
+            let host = all & u32::from_be_bytes(ip.0);
             if host == 0 || host == all {
                 return false;
             }

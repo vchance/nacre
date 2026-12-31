@@ -108,6 +108,12 @@ pub fn serial_break(bytes: &[u8]) {
     bytes.iter().for_each(|&byte| serial::put_raw(byte));
 }
 
+/// Before a line of the kernel's or a program's under its name: the screen's
+/// row is ended if something is on it, whatever the serial line was told.
+pub fn screen_break() {
+    screen::end_row();
+}
+
 /// Writes to both the first serial port and the screen: QEMU shows the former,
 /// a PC without a serial port shows the latter.
 pub struct Console;

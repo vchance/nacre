@@ -4,6 +4,8 @@
 
 use core::fmt::Write;
 
+use crate::policy::{Asked, VARS, is_var};
+
 /// The longest command line, the longest a console line can be.
 pub const LINE: usize = crate::LINE;
 /// The longest program name.
@@ -31,7 +33,14 @@ show <file> [n]      what is in a file, or was in its version n
 versions <file>      its earlier versions; of a folder, the names gone from it
 restore <file> [n]   bring a version back; without n, a removed file
 info <file>          its size, times, versions and marks
-access               what running programs were given to read
+keep <file>          it cannot be removed or replaced, and no version of it
+                     is given up, until `keep off <file>`. Changing it in
+                     place works; a program that saves by writing a new file
+                     and renaming it over the old one gets an error. One that
+                     may write above its folder can still rename the folder
+                     and put another file at the old path; the kept one stays
+                     whole under the new
+access               what running programs were given, and how
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none
                      files of a removed folder are not listed, but kept
@@ -50,7 +59,25 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
 run --mem 8M </path> with that much memory, not 2 MiB
 run --read <path> </path>  and that file or folder to read
+run --write <path> </path> or to read and change
+run --space 128M ... </path>  and each run may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
+run --policy <file> </path> [args]  what it gets is in a policy file, and in no
+                     other option: it is shown, and asked about each time
+    --var name=value goes with it, for ${name} in the file
+inspect --policy <file> </path>  the same, shown only
+a --lib file, like the program's own, is taken as it is at the start; a library
+on the list is Nacre's own checked copy
+";
+
+/// And with files too: the list of who may use which shared library
+/// (`docs/design-shared-libraries.md`, stage 3).
+const LIBRARY_HELP: &str = "library              the shared libraries, and the programs that may use each
+library add <file>   keep a copy of a library; no program may use it yet
+library allow <name> </path>|any   let that program, or any, use it
+library deny <name> </path>|any    and not any more
+library remove <name>|all          drop it, and who may use it
+library needs <file> what a program or library needs
 ";
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
@@ -111,6 +138,8 @@ pub enum Command<'a> {
     Run(&'a str),
     /// `run` with a file, arguments or `--mem`.
     Launch(Launch<'a>),
+    /// `run --policy` and `inspect`.
+    Policy(Asked<'a>),
     End(u32),
     Stats,
     /// Finish the files, before the power goes.
@@ -128,6 +157,7 @@ pub enum Command<'a> {
     /// The volumes there are.
     Volumes,
     Alias(AliasCommand<'a>),
+    Library(LibraryCommand<'a>),
     /// The volume a path with no name is on from here; with none, the usual
     /// one.
     Default(Option<&'a str>),
@@ -141,6 +171,40 @@ pub enum AliasCommand<'a> {
     Make(&'a str, &'a str),
     Drop(&'a str),
     DropAll,
+}
+
+/// `library` (`docs/design-shared-libraries.md`, stage 3). A library is
+/// called by its name, or `name@digits` where two builds have it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryCommand<'a> {
+    List,
+    /// The program or library whose needs are asked for, as typed.
+    Needs(&'a str),
+    Add(&'a str),
+    /// The library, and the program's path, or `any`.
+    Allow(&'a str, &'a str),
+    /// The library, and the program's path, `any` or `@digits` of its hash.
+    Deny(&'a str, &'a str),
+    /// The library, or `all`.
+    Remove(&'a str),
+}
+
+/// What comes after `library`.
+fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> {
+    let file = |words: &mut Words<'a>| {
+        let path = words.needed()?;
+        a_file(path).map(|_| path)
+    };
+    let word = |words: &mut Words<'a>| words.next().ok_or(ParseError::Missing);
+    Ok(match words.next() {
+        None | Some("list") => LibraryCommand::List,
+        Some("needs") => LibraryCommand::Needs(file(words)?),
+        Some("add") => LibraryCommand::Add(file(words)?),
+        Some("allow") => LibraryCommand::Allow(word(words)?, words.needed()?),
+        Some("deny") => LibraryCommand::Deny(word(words)?, words.needed()?),
+        Some("remove") => LibraryCommand::Remove(word(words)?),
+        Some(_) => return Err(ParseError::Unknown),
+    })
 }
 
 /// The least and the most `--mem` may ask for.
@@ -158,8 +222,13 @@ pub struct Launch<'a> {
     pub arguments: &'a str,
     /// `--mem`, in bytes.
     pub mem: Option<u64>,
-    /// `--read`: the files handed to the program, filled from the front.
+    /// `--read` and `--write`: the files and folders handed to the program,
+    /// filled from the front.
     pub reads: [Option<&'a str>; READS],
+    /// Those of `reads` that `--write` gave: bit `n` for the `n`-th.
+    pub writes: u8,
+    /// `--space`: the most the program may store through them, in MiB.
+    pub space: Option<u64>,
     /// `--lib`: the shared libraries it is handed, filled from the front.
     pub libs: [Option<&'a str>; LIBS],
 }
@@ -217,52 +286,155 @@ fn under_vol(path: &str) -> bool {
     names > 1 && first == "vol"
 }
 
-/// The most files `run` hands over.
+/// The most files and folders `run` hands over.
 pub const READS: usize = 4;
+/// The most `--space` takes, in MiB.
+pub const SPACE_MOST: u64 = 4096;
+
+/// `--space`'s `128M` or `1G`, in MiB.
+fn space(word: &str) -> Option<u64> {
+    let (digits, unit) = match word.as_bytes().last()? {
+        b'M' | b'm' => (&word[..word.len() - 1], 1),
+        b'G' | b'g' => (&word[..word.len() - 1], 1024),
+        _ => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mebibytes = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+    (1..=SPACE_MOST).contains(&mebibytes).then_some(mebibytes)
+}
+
+/// Why `--write` is refused in a build, if it is. Whether programs from files
+/// change anything in the laptop's writing build is the owner's to say, and
+/// may be said again: `opened` is that answer.
+pub fn write_refusal(writing_build: bool, opened: bool) -> Option<&'static str> {
+    (writing_build && !opened).then_some("--write is not open in the laptop's writing build: a program there changes no file. --read works")
+}
+/// What `run --write` may let a program store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// That many MiB: what was asked, or the default.
+    Give(u64),
+    /// The default does not fit: that many MiB, which is to be said.
+    Lowered(u64),
+    /// What was asked does not fit, or nothing does: the MiB that would.
+    Refused(u64),
+}
+
+/// The default of `--space`, in MiB.
+pub const SPACE: u64 = 64;
+
+/// What a program may store, from what `--space` asked and the blocks of
+/// 4 KiB that are free. A program's space grows to about twice its limit where
+/// it also removes, and past what is free the history is what gives way: so
+/// twice the limit must be free.
+pub fn space_for(asked: Option<u64>, free_blocks: u64) -> Space {
+    let fits = free_blocks / 256 / 2;
+    match asked {
+        Some(asked) if asked <= fits => Space::Give(asked),
+        Some(_) => Space::Refused(fits),
+        None if SPACE <= fits => Space::Give(SPACE),
+        None if fits > 0 => Space::Lowered(fits),
+        None => Space::Refused(0),
+    }
+}
 /// The most libraries `run` hands over.
 pub const LIBS: usize = 4;
+
+/// Whether `--read` and `--write` take `path`.
+pub(crate) fn handed(path: &str) -> Result<(), ParseError> {
+    // With a volume's name, the path there is what is looked at; the program
+    // is given `/vol/<name>/<path>`.
+    let at = At::typed(path);
+    let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+    if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
+        return Err(ParseError::Read);
+    }
+    if at.volume.is_none() && under_vol(path) {
+        return Err(ParseError::Vol);
+    }
+    Ok(())
+}
+
+/// Whether `--lib` takes `path`.
+pub(crate) fn library_path(path: &str) -> Result<(), ParseError> {
+    // As for `--read`.
+    let at = At::typed(path);
+    let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+    if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
+        return Err(ParseError::Lib);
+    }
+    Ok(())
+}
+
+/// What comes after `inspect`: as after `run`, with a policy.
+fn inspect<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
+    match run(words)? {
+        Command::Policy(asked) => Ok(Command::Policy(Asked { look: true, ..asked })),
+        _ => Err(ParseError::Inspect),
+    }
+}
 
 /// What comes after `run`.
 fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let mut mem = None;
     let mut reads = [None; READS];
     let mut libs = [None; LIBS];
+    let (mut writes, mut mebibytes) = (0u8, None);
+    let (mut policy, mut vars) = (None, [None; VARS]);
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
             "--mem" if mem.is_none() => {
                 mem = Some(size(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Size)?);
             }
-            "--read" => {
-                let free = reads.iter_mut().find(|r| r.is_none()).ok_or(ParseError::Option)?;
+            "--space" if mebibytes.is_none() => {
+                mebibytes = Some(space(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Space)?);
+            }
+            "--read" | "--write" => {
+                let n = reads.iter().position(Option::is_none).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
-                // With a volume's name, the path there is what is looked at;
-                // the program is given `/vol/<name>/<path>`.
-                let at = At::typed(path);
-                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
-                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
-                    return Err(ParseError::Read);
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
                 }
-                if at.volume.is_none() && under_vol(path) {
-                    return Err(ParseError::Vol);
+                handed(path)?;
+                reads[n] = Some(path);
+                if program == "--write" {
+                    writes |= 1 << n;
                 }
-                *free = Some(path);
             }
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
-                // As for `--read`: with a volume's name, the path there is
-                // what is looked at.
-                let at = At::typed(path);
-                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
-                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
-                    return Err(ParseError::Lib);
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
                 }
+                library_path(path)?;
                 *free = Some(path);
+            }
+            "--policy" if policy.is_none() => {
+                let path = words.needed()?;
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
+                }
+                a_file(path)?;
+                policy = Some(path);
+            }
+            "--var" => {
+                let (name, value) = words.needed()?.split_once('=').ok_or(ParseError::Var)?;
+                let free = vars.iter().position(Option::is_none).ok_or(ParseError::Var)?;
+                if !is_var(name) || vars.iter().flatten().any(|(before, _)| *before == name) {
+                    return Err(ParseError::Var);
+                }
+                vars[free] = Some((name, value));
             }
             _ => return Err(ParseError::Option),
         }
         program = words.needed()?;
+    }
+    if mebibytes.is_some() && writes == 0 && policy.is_none() {
+        return Err(ParseError::Space);
     }
     if !is_path(program) && program.len() > NAME {
         return Err(ParseError::Name);
@@ -270,8 +442,14 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let arguments = words.0.trim_start_matches(BLANK);
     // A quote that is not closed is refused here, not met half way.
     while words.name()?.is_some() {}
+    if policy.is_some() || vars[0].is_some() {
+        // What was accepted would not be what is in the file.
+        let alone = mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && is_path(program);
+        let policy = policy.filter(|_| alone).ok_or(ParseError::Policy)?;
+        return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false }));
+    }
     Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
-        Command::Launch(Launch { program, arguments, mem, reads, libs })
+        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs })
     } else {
         Command::Run(program)
     })
@@ -368,9 +546,9 @@ pub const INCOMING: &str = ".incoming-";
 pub const RESERVED_NAME: &str = "names that begin with .incoming- are for files on their way";
 
 /// The folder at the top of the pool that is the shell's own: no command
-/// writes there but `alias` and `unalias`.
+/// writes there but `alias`, `unalias` and `library`.
 pub const SHELLS: &str = ".nacre";
-pub const SHELLS_NAME: &str = "what is in .nacre is the shell's; alias and unalias change it";
+pub const SHELLS_NAME: &str = "what is in .nacre is the shell's; alias, unalias and library change it";
 
 /// Whether `name` in the folder at `folder` is the shell's.
 pub fn in_shells(folder: &str, name: &str) -> bool {
@@ -389,6 +567,8 @@ pub enum FileCommand<'a> {
     /// The version to bring back; none for the newest of a file not there.
     Restore(At<'a>, Option<u64>),
     Info(At<'a>),
+    /// The file, and whether it is to be kept or no longer.
+    Keep(At<'a>, bool),
     /// The path, and the line that becomes all the file holds.
     Write(At<'a>, &'a str),
     /// The path, and whether a `/` ended it: it is then to be a folder.
@@ -437,6 +617,17 @@ pub enum ParseError {
     Lib,
     /// Not a size `--mem` takes.
     Size,
+    /// Not a size `--space` takes, or no `--write` with it.
+    Space,
+    /// An option where `--read`, `--write` or `--lib` take a path.
+    Dashes,
+    /// `--policy` with another option, `--var` without it, or a program that
+    /// is no file.
+    Policy,
+    /// Not what `--var` takes.
+    Var,
+    /// `inspect` without a policy.
+    Inspect,
 }
 
 impl ParseError {
@@ -456,8 +647,13 @@ impl ParseError {
             ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
-            ParseError::Option => "run has --mem, once, and --read and --lib, 4 times each at most",
-            ParseError::Read => "--read takes the path of a file or folder: no / at its end, 32 names at most",
+            ParseError::Option => "run has --mem and --space, once, --read and --write, 4 together, and --lib, 4 times",
+            ParseError::Space => "--space goes with --write and is 1M to 4G",
+            ParseError::Policy => "--policy says all a program gets: only --var goes with it, and the program is a file, /path",
+            ParseError::Var => "--var takes name=value, 4 times, each name once; ${plugin_dir} is always the program's folder",
+            ParseError::Inspect => "inspect --policy <file> </path> [args]",
+            ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
+            ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
@@ -595,6 +791,13 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         }
         "info" => Command::File(FileCommand::Info(ours(file(words.needed()?)?)?)),
         "access" => Command::Access,
+        "keep" => {
+            // `keep off` by itself keeps a file called off.
+            let first = words.there()?;
+            let off = first == "off" && !words.0.trim_start_matches(BLANK).is_empty();
+            let word = if off { words.there()? } else { first };
+            Command::File(FileCommand::Keep(ours(file(word)?)?, !off))
+        }
         "remove" => {
             let word = words.there()?;
             Command::File(FileCommand::Remove(ours(file(word)?)?, word.ends_with('/')))
@@ -613,6 +816,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             "all" => AliasCommand::DropAll,
             alias => AliasCommand::Drop(alias),
         }),
+        "library" => Command::Library(library(&mut words)?),
         "folder" => Command::File(FileCommand::Folder(ours(named(&mut words)?)?)),
         "rename" => {
             let word = words.there()?;
@@ -640,6 +844,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
         "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, ours(made(words.needed()?)?)?)),
         "run" => run(&mut words)?,
+        "inspect" => inspect(&mut words)?,
         "end" => {
             let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -833,6 +1038,9 @@ pub enum Failure {
     /// The terminal is gone.
     Print,
     Said(&'static str),
+    /// A file that is kept was to be removed or replaced. A command that
+    /// knows its name says it instead.
+    Kept,
     /// The same, with a number after it.
     Number(&'static str, u32),
     /// No USB network adapter on the port the owner named, as the one number
@@ -882,6 +1090,12 @@ pub trait System: Write {
     fn launch(&mut self, _launch: Launch<'_>) -> Result<u32, Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Starts a program with what a policy file gives, if that is wanted when
+    /// it has been shown, and returns its number. One that is not wanted, or
+    /// was only to be shown, is [`Failure::Reported`].
+    fn policy(&mut self, _asked: Asked<'_>) -> Result<u32, Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Reports the start of program `number`, after `run`. A system whose
     /// programs may write as soon as they run reports it itself, before they
     /// do, and does nothing here.
@@ -926,6 +1140,10 @@ pub trait System: Write {
     fn has_stick(&self) -> bool {
         false
     }
+    /// What `help` says of saving to a stick, where that can be done.
+    fn stick_help(&self) -> &'static str {
+        ""
+    }
     /// Copies the file `from`, which names its volume, to `to`.
     fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
@@ -943,6 +1161,10 @@ pub trait System: Write {
     /// Lists, makes or drops aliases.
     fn alias(&mut self, _command: AliasCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
+    }
+    /// `library`, where there are files.
+    fn library(&mut self, _command: LibraryCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
     }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
@@ -982,10 +1204,12 @@ pub fn execute(
             if system.has_files() {
                 system.write_str(FILE_HELP)?;
                 system.write_str(RUN_HELP)?;
+                system.write_str(LIBRARY_HELP)?;
             }
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
             }
+            system.write_str(system.stick_help())?;
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
@@ -1008,6 +1232,10 @@ pub fn execute(
         Ok(Command::Stick) => complain(system, format_args!("type volumes, then files NAME:")),
         Ok(Command::Alias(command)) => {
             let done = system.alias(command);
+            outcome(system, done)
+        }
+        Ok(Command::Library(command)) => {
+            let done = system.library(command);
             outcome(system, done)
         }
         Ok(Command::Default(volume)) => {
@@ -1041,6 +1269,13 @@ pub fn execute(
             Err(RunError::Failed) => complain(system, format_args!("could not start it")),
         },
         Ok(Command::Launch(launch)) => match system.launch(launch) {
+            Ok(number) => {
+                system.announce(number)?;
+                system.foreground(number)
+            }
+            Err(failed) => outcome(system, Err(failed)),
+        },
+        Ok(Command::Policy(asked)) => match system.policy(asked) {
             Ok(number) => {
                 system.announce(number)?;
                 system.foreground(number)
@@ -1091,6 +1326,7 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Ok(()) => Ok(()),
         Err(Failure::Print) => Err(core::fmt::Error),
         Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
+        Err(Failure::Kept) => complain(system, format_args!("it is kept: `keep off` it first")),
         Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
         Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
         Err(Failure::Reported) => Ok(()),

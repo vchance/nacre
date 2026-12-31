@@ -243,7 +243,7 @@ When the policy is applied (owner's decisions 12q and 12r of
   that is confirmed and wrong then costs a part of the history each pass and
   not all of it at once.
 - **Oldest first**, never the head commit, never a pinned commit, never a
-  commit that alone holds a version of a never-purge file (section 6.1).
+  commit that alone holds a version of a never-purge (kept) file (section 6.1).
 - A policy of no tiers ("no history") has no age in it: it asks no clock and
   has no share.
 
@@ -345,23 +345,29 @@ current content exists.
   commits, and for as long as the reuse delay, the bytes on the device.
   This is a way to spend no space on history, not a way to erase.
 
-**`NEVER_PURGE`** (data that must survive the dropping of history, and
-later a purge of its folder or volume): a commit that **alone holds a
-version** of such a file is never dropped, neither to make room (section 8)
-nor by retention (5.1), and `drop` of it by name answers `NEVER_PURGE`.
+**`NEVER_PURGE`** (a *kept* file): it is not removed, and a commit that
+**alone holds a version** of it is never dropped, neither to make room
+(section 8) nor by retention (5.1); `drop` of it by name answers `NEVER_PURGE`.
 
 - Commit `r`, with `p` the kept commit before it (0 if none) and `n` the
   kept commit after it, alone holds a version when some file's record in
-  `r` has the mark, has a changed-at sequence greater than `p`, and is not
-  the record `n` has for that file (which includes `n` not having the
-  file). A record's changed-at moves with content, attributes, link count
-  and the mark itself, so this is the file's version in every sense the
-  store has.
-- The mark can be set (with the right to write) and cleared (with `ADMIN`)
-  after the file is made. Either is a change to the file. Versions made
-  before keep, in their commits, the mark they had: clearing the mark does
-  not release the versions made under it, and setting it does not reach
-  back.
+  `r` has a changed-at sequence greater than `p`, is not the record `n` has
+  for that file (which includes `n` not having the file), and the file is
+  kept. A record's changed-at moves with content, attributes, link count and
+  the mark itself, so this is the file's version in every sense the store
+  has.
+- **The file as it is now says whether it is kept**, not the version: the
+  versions from before the mark are held too, and clearing the mark releases
+  all of them. A file that is gone holds nothing: a kept one is not removed,
+  so its mark was cleared first.
+- **Removing** the last name of a kept file is refused (`NEVER_PURGE`), inside
+  a transaction too; `RENAME` replaces nothing, so nothing takes its name. It
+  can be written, truncated, renamed and given another name. `NO_HISTORY` is
+  not set on it.
+- (Owner, 2026-12-31, in place of `ADMIN`: the shell holds both and is not
+  given `ADMIN`.) The mark is set with the right to write and cleared with the rights to write
+  **and to the history**, after the file is made too. Either is a change to
+  the file.
 - Cost, stated plainly: a commit is the whole volume. A commit kept for one
   marked file keeps every other file's blocks that only it reaches. Marking
   a file that changes often pins much of the history; the mark is for data
@@ -394,9 +400,13 @@ policy) writes no commit record; the sequence number still advances. A
 checkpoint with nothing at all to write does nothing, except the first after
 an opening (below, "The root an opening reads is in doubt").
 
+A checkpoint may write pool-tree nodes and `FLUSH` before step 2 is done, so as
+not to hold them all, and write one of them again **at the same place**: no root
+names that place yet (`design-checkpoint-memory.md`).
+
 The writer never issues two writes to the same block without a completed
 flush between them: every block it has written is reused only through table 6
-(section 8). So between two flushes the writes are a set, and the device may
+(section 8), but for a pool-tree node of the checkpoint being made, above. So between two flushes the writes are a set, and the device may
 keep any subset of it, whole or torn, in any order.
 
 **Opening.** Read the label. (When neither block 0 nor the device's last
@@ -1128,20 +1138,28 @@ stay.
 - Every past version a kept snapshot names. The snapshot's sequence lies in
   `[changed-at, death)`, death being the sequence of the checkpoint that
   replaced or removed the file.
-- Every past version whose **own** record has `NEVER_PURGE`. Clearing the
-  mark still does not release a version written while the mark was set, and
-  setting it still does not reach back to a version already dropped (6.1).
-  The current record's mark is not the older record's mark.
+- Every past version of a file that is kept **now** (its current record has
+  `NEVER_PURGE`), as in 6.1: versions from before the mark too, and none once
+  the mark is cleared. Setting it does not bring back a version already
+  dropped. Until 2026-12-31 this line asked each past record's own mark, so
+  that clearing released nothing. Format 1's rule (6.1) is the owner's
+  decision; format 2 follows it so that `keep` means one thing.
 - The content owner of any version already in the set, repeating. A content
   sequence that names the version itself adds nothing. The chain runs only
   backward, so it ends.
 
-A past version in the set is present under `06`. One that is not is absent,
+A past version in the set is present under `06`. One that is not goes at the next drop of a commit,
+and until then may still be there; after it it is absent,
 except the record and the attributes 14.6 keeps when it sets `NO_HISTORY`.
-The checkpoint that stops holding it removes it, and removes a content
+That drop's checkpoint removes it, and removes a content
 owner that the set no longer reaches. The chunk runs that owner stored, and
 that no remaining version stores, go to table 6 under that checkpoint's
-sequence. Section 8's delay is unchanged. Inline bytes of a dropped version
+sequence. Record, attributes and content go in the same checkpoint. A
+version held only by the mark, or only as another's content, has no row
+left in the held table once the commit that named it is gone, so a drop
+also removes every past version that nothing holds. The past records and
+attributes of a removed file that was converted with `NO_HISTORY` (14.6) stay,
+also once no commit names them. Section 8's delay is unchanged. Inline bytes of a dropped version
 sit in an object-tree leaf; the leaf is rewritten without them and the old
 leaf goes to table 6. Snapshot nodes follow section 9, and only snapshot
 nodes do. A dead-list item is a record of a snapshot node an older snapshot

@@ -1,16 +1,17 @@
 //! The calls on the stick endpoint (`docs/design-one-kernel.md` 3.2): their
 //! labels, their encoding and limits, what `usbread` does with one
-//! ([`server`]), what the shell does ([`client`]), and `usbread`'s session on
-//! its disk ([`disk`]). Everything is pure: the programs bring the system
-//! calls.
+//! ([`server`]), what the shell does ([`client`], and [`save`] for a file it
+//! puts on the stick), and `usbread`'s session on its disk ([`disk`]).
+//! Everything is pure: the programs bring the system calls.
 //!
 //! Both sides are hostile to each other's eyes: `usbread` parses a hostile
 //! stick, so the shell checks every answer.
 //!
 //! # The messages
 //!
-//! One `CALL` each, on an endpoint that one program, the shell, holds. The
-//! answer's label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
+//! One `CALL` each, on an endpoint that the shell holds with badge 0, and on
+//! which a program holds what the shell made for it (below). The answer's
+//! label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
 //! but for the fourth of `OPEN`'s, the USB port of the stick (0: not known).
 //!
 //! | Label | Words | The buffer before | Answer's words | The buffer after |
@@ -20,9 +21,64 @@
 //! | [`op::FILE`] | session, length of the path | the path | size | |
 //! | [`op::READ`] | session, offset, bytes wanted | | bytes | the bytes |
 //! | [`op::CLOSE`] | session | | | |
+//! | [`op::GRANT`] | session, bytes of the paths, how many, the grant's number | the folders | the grant's number | |
+//! | [`op::UNGRANT`] | the grant's number | | | |
+//! | [`op::ATTACH`] | [`VERSION`]; with the buffer's capability | | session | |
+//! | [`op::SAVE`] | session | | | |
+//! | [`op::BEGIN`] | [`VERSION`], bytes of the file, of its name, of the facts; with the buffer's capability | the name, the [`Facts`] | the save's number | |
+//! | [`op::PUT`] | number, offset, bytes | the bytes | where to go on | |
+//! | [`op::COMMIT`] | number, bytes of the file | | the same bytes | |
+//! | [`op::QUIT`] | | | | |
+//!
+//! # Saving a file (`docs/design-stick-write.md`)
+//!
+//! In the one kernel that saves to a stick. `usbread` writes nothing: `SAVE`
+//! asks it to make way for `usbput`, which alone answers `BEGIN`, `PUT`,
+//! `COMMIT` and `QUIT` (its side is in `nacre-report`, so that nothing
+//! `usbread` is built from can write). While the two change places every call
+//! of the shell's is answered [`Status::Switching`]. All five are badge 0's.
+//! The shell sends the whole file before `COMMIT`, and nothing on the stick
+//! is changed before that. One `usbput` takes one save: after an answer that is
+//! not `Ok`, and after `COMMIT` or `QUIT`, it makes way for a new `usbread`.
+//! A kernel that does not save answers all of it [`Status::Invalid`].
+//!
+//! # A program's folders
+//!
+//! **Badge 0, the shell's, alone may `OPEN`, `GRANT` and `UNGRANT`.** `GRANT`
+//! names up to [`ROOTS`] folders of the volume that the shell's session has
+//! open, each a path below the root (never the root itself), written one after
+//! another as its length in 2 bytes, little end first, and its bytes. Its
+//! number is the badge the shell puts on the capability it hands the program,
+//! and **the shell chooses it**, above every one used before (it takes the
+//! time): so it can take back a grant whose answer never came.
+//! With that badge a program may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`,
+//! and a path is read **below one of its folders**: the third word of `FILE`
+//! says which, and the fourth of `LIST`. Every request walks from the root of
+//! the volume through that folder's path, so a folder chain that leads back up
+//! is refused as any cross-linked one is. **A damaged or crafted stick can
+//! still lead below a granted folder to clusters that belong elsewhere on the
+//! same volume**; nothing past the volume is read, as every cluster number is
+//! checked against it.
+//!
+//! A grant is its `usbread`'s: the next one, on the same stick or another,
+//! does not know it. Every request of a badge that is not one of the grants is
+//! answered [`Status::NoGrant`]. There are [`GRANTS`] at most, beside the
+//! shell's session, which no program can take.
+//!
+//! A program's request reads the disk [`PROGRAM_READS`] times at most and for
+//! [`PROGRAM_NS`] at most. After one that read, **that grant's** next are
+//! answered [`Status::Later`], with nothing read, until as long again has
+//! passed, whatever others ask. So a program has half of `usbread`'s time at
+//! most and another is not held up by it. Beside that, **no program's request
+//! begins** for [`PAUSE_NS`] after any program's, nor for [`SHELL_TURN_NS`]
+//! after any of the shell's: a series of the shell's requests, a copy, is not
+//! broken into, and the shell waits for one program's request at most. A
+//! program asks again for [`LATER_WAIT_NS`] before it gives up, so one that
+//! waits through a longer series gets an error.
 //!
 //! The buffer is [`BUFFER`] bytes of the **caller's** memory. A session number
-//! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]).
+//! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]). A
+//! client of another [`VERSION`] is answered [`Status::Invalid`] at `OPEN`.
 //! While no `usbread` runs, whoever stands for it answers **every** call
 //! [`Status::NoStick`].
 //!
@@ -49,13 +105,34 @@ extern crate alloc;
 
 pub mod client;
 pub mod disk;
+pub mod save;
 pub mod server;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The version `OPEN` names.
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
+/// The most grants there are at once.
+pub const GRANTS: usize = 4;
+/// The most folders of one grant.
+pub const ROOTS: usize = 4;
+/// The most calls to the disk that one request of a program makes.
+pub const PROGRAM_READS: u32 = 8192;
+/// The longest one request of a program may go on beginning calls to the disk.
+pub const PROGRAM_NS: u64 = 10_000_000_000;
+/// The least time after a program's request that the next one waits.
+pub const PAUSE_NS: u64 = 1_000_000;
+/// How long after a request of the shell's no program's begins: its next one
+/// is on the way.
+pub const SHELL_TURN_NS: u64 = 100_000_000;
+/// How long a request that is answered [`Status::Later`] is made again:
+/// longer than the longest pause, which is as long as a request can take,
+/// [`PROGRAM_NS`] and the one call to the disk that may be running then.
+pub const LATER_WAIT_NS: u64 = PROGRAM_NS + nacre_blk::DRIVER_CALL_WAIT_NS + 10_000_000_000;
+/// The longest the shell waits for the answer to `UNGRANT`, which it asks
+/// again at its next command: it is not to stand still behind a program.
+pub const UNGRANT_WAIT_NS: u64 = 2_000_000_000;
 /// Bytes of the caller's buffer: what one `READ` gives at most.
 pub const BUFFER: usize = 64 << 10;
 /// The same in pages of 4 KiB.
@@ -85,6 +162,34 @@ pub const REQUEST_NS: u64 = 45_000_000_000;
 pub const ANSWER_WAIT_NS: u64 = 100_000_000_000;
 const _: () = assert!(ANSWER_WAIT_NS > REQUEST_NS + nacre_blk::DRIVER_CALL_WAIT_NS);
 
+/// The file in a volume's root that says Nacre may add files there. Nacre
+/// never makes it.
+pub const MARKER: &str = "NACRE.RPT";
+/// The largest file that is saved to a stick: `usbput` holds it whole.
+pub const MAX_SAVE: usize = 4 << 20;
+/// `usbput` ends when the shell has not gone on with a save for this long.
+pub const SAVE_IDLE_NS: u64 = 30_000_000_000;
+/// The longest `usbput` may be at one request before it is ended.
+pub const SAVE_SILENT_NS: u64 = 150_000_000_000;
+/// The longest the shell waits for the answer to `BEGIN` or `COMMIT`: until a
+/// `usbput` that does not finish has been ended.
+pub const SAVE_WAIT_NS: u64 = SAVE_SILENT_NS + 20_000_000_000;
+
+/// How long the shell waits for the answer to a call.
+pub const fn answer_wait_ns(label: u32) -> u64 {
+    match label {
+        op::BEGIN | op::COMMIT => SAVE_WAIT_NS,
+        _ => ANSWER_WAIT_NS,
+    }
+}
+
+/// `name` as a new file on a stick has it, in capitals; `None` if it is not
+/// 8.3 of letters and digits, or one Windows keeps for a device.
+pub fn save_name(name: &str) -> Option<String> {
+    // `A.` would be stored as `A`, which is not what the shell then says.
+    (name.len() <= NAME_MAX && !name.ends_with('.') && nacre_fat::new_name_ok(name)).then(|| name.to_ascii_uppercase())
+}
+
 /// The labels of the calls.
 pub mod op {
     /// Brings the buffer and opens the volume.
@@ -97,12 +202,31 @@ pub mod op {
     pub const READ: u32 = 4;
     /// Gives the session up: the buffer is not touched any more.
     pub const CLOSE: u32 = 5;
+    /// The shell hands folders to a program.
+    pub const GRANT: u32 = 6;
+    /// And takes them back.
+    pub const UNGRANT: u32 = 7;
+    /// A program brings its buffer.
+    pub const ATTACH: u32 = 8;
+    /// The shell has a file for the stick: `usbread` is to make way.
+    pub const SAVE: u32 = 9;
+    /// Brings the buffer and says what is to be saved, and where.
+    pub const BEGIN: u32 = 10;
+    /// Bytes of the file.
+    pub const PUT: u32 = 11;
+    /// Writes the file: the one call that changes the stick.
+    pub const COMMIT: u32 = 12;
+    /// Gives the save up.
+    pub const QUIT: u32 = 13;
 }
 
 /// Bits of `OPEN`'s second word.
 pub mod flag {
     /// The volume was put away cleanly, and says it had no errors.
     pub const CLEAN: u64 = 1;
+    /// The volume has the mark that lets a file be saved to it. Said only by a
+    /// kernel that saves.
+    pub const MARKED: u64 = 2;
 }
 
 /// Bits of a listed entry's first byte.
@@ -183,7 +307,44 @@ statuses! {
     TooLarge = 19, "the file is larger than 64 MiB";
     /// `READ` before a `FILE` that was answered [`Status::Ok`].
     NoFile = 20, "no file of the stick is open";
+    /// A program's request came while the reader had another's to make up for.
+    Later = 21, "the stick is busy";
+    /// The badge is not one of this `usbread`'s grants.
+    NoGrant = 22, "that folder is not handed over any more";
+    /// There are [`GRANTS`] already.
+    NoRoom = 23, "too many programs hold folders of the stick";
+    /// `usbread` and `usbput` are changing places.
+    Switching = 24, "the stick is being switched between reading and writing";
+    /// No [`MARKER`]. The file is not named here: these words are in kernels
+    /// that must not hold its name.
+    NotMarked = 25, "the stick is not marked for files to be saved to it";
+    /// A program holds folders of the stick, which a save would take away.
+    InUse = 26, "a program holds folders of this stick: end it first";
+    /// The volume or the drive takes no writes.
+    WriteProtected = 27, "the stick takes no writes: is it write-protected?";
+    /// It was not put away cleanly, or its FAT copies differ.
+    NeedsCheck = 28, "the stick needs a check on another computer before it is written";
+    /// No room for the file.
+    Full = 29, "the stick is full";
+    /// Something has the name, as its short or its long one.
+    Exists = 30, "that name is taken on the stick, and nothing there is replaced";
+    /// The drive has no flush.
+    NoFlush = 31, "this stick cannot confirm that data is stored: use another";
+    /// Over [`MAX_SAVE`].
+    TooLong = 32, "the file is larger than 4 MiB, the most that is saved to a stick";
+    /// The volume is not the one the shell named.
+    Changed = 33, "the stick is not the one that was named";
+    /// The stick failed after a write was asked for.
+    Broken = 34, "the stick failed while it was written";
+    /// What was read back differs.
+    Mismatch = 35, "what the stick gave back is not what was written: do not trust this stick";
+    /// Another save now could turn the stick's port off. The answer's first
+    /// word is the minutes until one may be asked for.
+    TooOften = 36, "too many saves in a short time: try again later";
 }
+
+/// The most minutes [`Status::TooOften`] speaks of.
+pub const LATER_MAX: u64 = 11;
 
 /// The most bytes of the label a volume has of its own.
 pub const LABEL_MAX: usize = 11;

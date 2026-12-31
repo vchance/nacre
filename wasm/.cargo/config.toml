@@ -1,0 +1,19 @@
+# Found by cargo when it runs in wasm/ (or below); builds from the vendored tree alone (as tls/.cargo/config.toml).
+# docs/third-party.md.
+
+[source.crates-io]
+replace-with = "nacre-third-party"
+
+[source.nacre-third-party]
+# Relative to the folder that holds `.cargo`.
+directory = "../third_party/crates"
+
+[net]
+offline = true
+
+# The flags `kernel/build.rs` gives programs: position independent, no dynamic linker.
+[target.x86_64-unknown-none]
+rustflags = ["-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker", "-Clink-arg=--apply-dynamic-relocs"]
+
+[target.aarch64-unknown-none]
+rustflags = ["-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker", "-Clink-arg=--apply-dynamic-relocs"]

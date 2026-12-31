@@ -119,6 +119,13 @@ jobs:
         env:
           NACRE_SHORT: ${{ github.event_name == 'pull_request' && '1' || '' }}
         run: python3 scripts/ci-parts.py host ${{ matrix.part }}
+      # The same suites with a checkpoint that writes its changed nodes early
+      # after every entry, so that every checkpoint of theirs goes through it. With the daily run, for its time.
+      - name: The crash and model suites, nodes written early
+        if: matrix.part == 'fs' && needs.placement.outputs.daily == 'true'
+        run: |
+          cargo test --locked --release -p nacre-fs --features small-spill --test checkpoint_memory the_feature
+          cargo test --locked --release -p nacre-fs --features small-spill --test crash --test model
       # The store's suites once more on format version 2, which no other test
       # runs them on. With the daily run: they add minutes to a pull request.
       - name: The crash and model suites on format 2
@@ -285,6 +292,8 @@ jobs:
         run: cd tls && rustup toolchain install
       # The compiler of `tls/` (tls/rust-toolchain.toml, with the three bare targets) is
       # installed by rustup on the first cargo call, as the repository's own is.
+      - name: The compiler wasm/ is built with
+        run: cd wasm && rustup toolchain install
       - name: Every file is the one crates.io has, and the notices are current
         run: |
           python3 -I scripts/third-party.py --self-test
@@ -301,7 +310,9 @@ jobs:
           tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
           echo "$dir" >> "$GITHUB_PATH"
       - name: Licences, bans and sources
-        run: cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
+        run: |
+          cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
+          cargo-deny --manifest-path wasm/Cargo.toml check bans licenses sources
       - name: Advisories, when the change is to the tree (otherwise daily.yml has them)
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -310,12 +321,13 @@ jobs:
           if [ -n "$BASE" ]; then
             files=$(git diff --name-only "$BASE" HEAD)
             case "$files" in
-              *third_party/*|*tls/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
+              *third_party/*|*tls/*|*wasm/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
               *) changed=no ;;
             esac
           fi
           if [ "$changed" = yes ]; then
             cargo-deny --manifest-path tls/Cargo.toml check advisories
+            cargo-deny --manifest-path wasm/Cargo.toml check advisories
           else
             echo "the change does not touch third_party/ or deny.toml: advisories are daily"
           fi
@@ -326,6 +338,24 @@ jobs:
           command -v llvm-objdump
       - name: The program links for the bare targets, from the tree alone, with no vector code
         run: python3 -I scripts/third-party.py build-check
+      # The engine of the runner builds, and is linted, for the two bare targets from the tree alone. `cc` is compiled and its
+      # `Build::new` is called by Wasmtime's build scripts (no C is compiled, and with CC and CXX set to /bin/false a build
+      # script that tried would fail). The program that links the engine is part 2 of the runner: only then is anything linked.
+      - name: The wasm/ engine builds and is linted for the bare targets, from the tree alone, with no C compiler
+        env:
+          CC: /bin/false
+          CXX: /bin/false
+        run: |
+          cd wasm
+          for t in x86_64-unknown-none aarch64-unknown-none; do
+            cargo build --locked --offline --release --target "$t" -p nacre-wasm-engine >"$RUNNER_TEMP/wasm-$t.log" 2>&1 || { cat "$RUNNER_TEMP/wasm-$t.log"; exit 1; }
+            cat "$RUNNER_TEMP/wasm-$t.log"
+            if grep -E "Downloading|Downloaded|Updating (crates\.io|git)" "$RUNNER_TEMP/wasm-$t.log"; then
+              echo "::error::the build of wasm/ fetched something" >&2
+              exit 1
+            fi
+            cargo clippy --locked --offline --target "$t" -p nacre-wasm-engine -- -D clippy::undocumented_unsafe_blocks -D warnings
+          done
       - name: The existing checks do not see third_party/
         run: |
           # Not a workspace member, so no -p list, clippy part or test run names it.

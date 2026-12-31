@@ -3,3 +3,6 @@
 __pycache__/
 *.pyc
 **/target/
+
+# A vendored crate may have a folder called target in its source (cc has src/target/): it is part of the crate.
+!/third_party/crates/**/target/

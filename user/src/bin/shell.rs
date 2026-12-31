@@ -11,20 +11,22 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
+use console::policy::Asked;
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
     CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
-use nacre_linker::Library;
-use user::spawn::{Failure, Give, Program, spawn_prepared};
+use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
+use user::spawn::{Failure, Give, Program, spawn_linked, spawn_prepared};
 use user::start;
 use user::stream;
 use user::terminal::{Client, Input, LENT};
@@ -36,6 +38,8 @@ use user::{
 
 #[path = "shell/storage.rs"]
 mod storage;
+#[path = "shell/library.rs"]
+mod library;
 #[path = "shell/date.rs"]
 mod date;
 #[path = "shell/network.rs"]
@@ -46,6 +50,8 @@ mod stick;
 mod alias;
 #[path = "shell/volumes.rs"]
 mod volumes;
+#[path = "shell/policy.rs"]
+mod policy;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -81,6 +87,8 @@ const FIRST_FILE: u64 = 1;
 /// Where the status pages of the programs that have one are read, a page for
 /// each job, and where a program file is while it is loaded.
 const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
+/// Where an ended program's page of hidden files is read.
+const NOTED: Spot = user::spot!(0x2300_0000, nacre_posix::notes::BYTES);
 // A handed file is read here too, after its length: a page more.
 const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
@@ -192,6 +200,29 @@ struct Job {
     budget: u64,
     /// The number of its derived grant of folders, taken away when it ends.
     folders: Option<u64>,
+    /// And of its grant of the stick's.
+    on_stick: Option<u64>,
+    /// What is kept to remove the hidden files it may leave.
+    notes: Option<Notes>,
+}
+
+/// The page a program that may write notes its hidden files in, and what
+/// they are removed with when it has ended (`docs/design-posix.md` 8.1).
+#[derive(Clone, Copy)]
+struct Notes {
+    /// The shell's own capability of the page.
+    page: u64,
+    /// A copy of the capability of the program's grant of folders.
+    grant: u64,
+    /// Which folders of the grant may be written, the first lowest.
+    writable: u8,
+}
+
+impl Notes {
+    fn drop_both(self) {
+        let _ = delete(self.page);
+        let _ = delete(self.grant);
+    }
 }
 
 /// What a job is called: the image's name, or the last part of the file's
@@ -236,11 +267,23 @@ struct Start<'a> {
     said: Option<&'a str>,
     /// What `--read` hands it: (the path as typed, the object).
     files: &'a [(&'a str, u64)],
-    /// What `--lib` names, read and checked.
+    /// What `--lib` names, and the system's that are needed, read and checked.
     libraries: &'a [Joined<'a>],
-    /// What `--read` names of the pool.
+    /// The path each of `libraries` was read from, as `--lib` had it typed; of
+    /// one that the system ships and was not given, its name.
+    library_paths: &'a [(Cow<'a, str>, storage::ProgramFile)],
+    /// The program itself, if it needs libraries.
+    needing: Option<&'a Library<'a>>,
+    /// What `--read` and `--write` name of the pool.
     folders: Option<&'a Folders>,
+    /// The folders `--read` names of the stick.
+    on_stick: Option<&'a OnStick>,
 }
+
+/// Whether `--write` works in the laptop's writing build. The owner decided
+/// that it does, on 2026-12-30 (docs/design-posix.md 9.1). Nowhere else is
+/// this said.
+const WRITE_IN_THE_WRITING_BUILD: bool = true;
 
 /// The folders and files of the pool that a program is handed: one derived
 /// grant of them all.
@@ -248,22 +291,57 @@ struct Folders {
     /// The capability the program opens its session with.
     capability: u64,
     number: u64,
-    /// What the program opens each as, in the order of the grant's handles.
+    /// What the program opens each as, and whether `--write` gave it, in the
+    /// order of the grant's handles.
+    paths: alloc::vec::Vec<(alloc::string::String, bool)>,
+}
+
+/// The folders of the stick that a program is handed to read: one grant of its
+/// reader's (`docs/design-posix.md` 8.2).
+struct OnStick {
+    /// The stick endpoint, badged with the grant's number.
+    capability: u64,
+    number: u64,
+    /// What the program opens each as, in the order of the grant.
     paths: alloc::vec::Vec<alloc::string::String>,
 }
 
-/// What a running program was handed: the paths it may read, as it opens
-/// them, and the libraries mapped into it.
-struct Handed {
-    read: alloc::vec::Vec<alloc::string::String>,
-    libraries: alloc::vec::Vec<alloc::string::String>,
+/// What is said when the shell cannot pay for a start.
+const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's 16 MiB), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+
+/// Whether the shell can still have `heap` pages for itself beside the `pages`
+/// of a program: both are taken and given back at once.
+fn room_for(heap: usize, pages: usize) -> bool {
+    // And what the heap's objects take beside their pages.
+    let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
+    let theirs = user::allocate(pages);
+    let _ = user::delete(ours);
+    theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
 }
 
-/// A shared library to be joined to a program.
-struct Joined<'a> {
-    /// What `dlopen` finds it by: its soname, or the name of its file.
-    name: &'a [u8],
-    library: Library<'a>,
+/// What is said when no address is found for a library.
+const NO_PLACE: &str = "no free place for a library";
+
+/// The libraries the system ships, those that need others first, each with
+/// the SHA-256 of its content where this build was told it
+/// (`scripts/posix-sysroot.py`): their files are on a volume, and what is there
+/// is taken only if it is what was shipped.
+const SHIPPED: [(&str, Option<&str>); 2] =
+    [("libm.so.1", option_env!("NACRE_LIBM_SHA256")), ("libc.so.1", option_env!("NACRE_LIBC_SHA256"))];
+
+/// Whether `digest`, a SHA-256, is the one that `hex` says, all of it.
+fn is_hex(digest: &[u8; 32], hex: &str) -> bool {
+    hex.len() == 2 * digest.len()
+        && hex.as_bytes().chunks_exact(2).zip(digest.iter().copied()).all(|(pair, byte)| {
+            core::str::from_utf8(pair).is_ok_and(|pair| u8::from_str_radix(pair, 16) == Ok(byte))
+        })
+}
+
+/// What a running program was handed: the paths, as it opens them, each with
+/// whether it may write there too, and the libraries mapped into it.
+struct Handed {
+    paths: alloc::vec::Vec<(alloc::string::String, bool)>,
+    libraries: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// The bytes of addresses a program's image and its libraries take.
@@ -287,51 +365,24 @@ fn somewhere(n: usize, span: u64, taken: &[Taken]) -> Option<u64> {
     }
 }
 
-/// Why the libraries could not be mapped.
-enum Unjoined {
-    /// No address was found for one.
-    NoPlace,
-    Call(Error),
-}
-
-impl From<Error> for Unjoined {
-    fn from(error: Error) -> Self {
-        Unjoined::Call(error)
-    }
-}
-
-/// Maps `libraries` into `child`, out of `budget`, joined to `image`, which is
-/// loaded at `slide` from where it was linked: what the start block says of
-/// each, and the functions to run before `main`.
-#[allow(clippy::type_complexity)]
-fn join<'a>(
-    child: u64,
-    budget: u64,
+/// [`wire`] where the program and the libraries are to be: the libraries at
+/// random, on none of each other and not on the program.
+fn wire_at<'a>(
     image: &'a [u8],
     slide: u64,
+    needing: Option<&Library<'a>>,
     libraries: &[Joined<'a>],
-) -> Result<(alloc::vec::Vec<alloc::vec::Vec<(&'a [u8], u64)>>, alloc::vec::Vec<u64>), Unjoined> {
-    let machine = user::spawn::MACHINE;
-    // All of this was done once before the program was made, and said.
-    let lent = nacre_linker::exports(image, machine, slide).map_err(|_| Error::Invalid)?;
-    let parsed = loader::parse(image, machine, &loader::Limits::NACRE).map_err(|_| Error::Invalid)?;
+) -> Result<Wiring<'a>, Unjoined<'a>> {
+    let read = if needing.is_some() { loader::parse_needing } else { loader::parse };
+    let parsed = read(image, user::spawn::MACHINE, &loader::Limits::NACRE)
+        .map_err(|why| Unjoined::Refused(None, nacre_linker::Refusal::Image(why), alloc::vec::Vec::new()))?;
     let (low, high) = parsed.span();
     let mut taken = alloc::vec![(low + slide, high + slide)];
-    let (mut exports, mut starts) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-    for (n, joined) in libraries.iter().enumerate() {
-        let span = joined.library.span();
-        let base = somewhere(n, span, &taken).ok_or(Unjoined::NoPlace)?;
+    wire(image, user::spawn::MACHINE, slide, needing, libraries, |n, span| {
+        let base = somewhere(n, span, &taken)?;
         taken.push((base, base + span));
-        let linked = joined.library.link(base, &lent).map_err(|_| Error::Invalid)?;
-        for piece in &linked.pieces {
-            user::spawn::map_segment(
-                child, budget, piece.address, piece.pages, piece.offset, piece.data, &piece.writes, piece.access,
-            )?;
-        }
-        exports.push(linked.exports);
-        starts.extend(linked.starts);
-    }
-    Ok((exports, starts))
+        Some(base)
+    })
 }
 
 struct Jobs {
@@ -349,6 +400,8 @@ struct Jobs {
     /// Derived grants that are to be taken away and have not been: asked again
     /// at the next `reap`, since the service keeps only so many.
     stale: alloc::vec::Vec<u64>,
+    /// As `stale`, of the stick's reader.
+    stale_on_stick: alloc::vec::Vec<u64>,
     /// How many of `jobs` are used.
     running_most: usize,
     /// The last number given.
@@ -375,8 +428,13 @@ struct Jobs {
     names: alias::Held,
     /// The default volume where `default` has changed it.
     default: Option<volumes::Chosen>,
+    /// What `library remove` was told and has not been told again.
+    library_pending: Option<nacre_linker::list::Hash>,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
+    /// What a policy gives the program that `launch` is to start: with it, that
+    /// is shown and asked about first.
+    showing: Option<policy::Showing>,
 }
 
 impl Write for Jobs {
@@ -422,12 +480,31 @@ impl Jobs {
             let code = unsafe { start::exit_code(STATUSES.here() + place * 4096) };
             let (number, name) = (job.number, job.name.text());
             let _ = match code {
+                Some(start::VERSION_MISMATCH) => writeln!(
+                    self,
+                    "{number} {name} ended at its start; it may be built for another kernel version"
+                ),
                 Some(code) => writeln!(self, "{number} {name} exited with code {code}"),
                 None => writeln!(self, "{number} {name} ended without an exit code"),
             };
         }
         // Gone already with its budget, if that was destroyed.
         let _ = delete(page);
+    }
+
+    /// Removes what an ended program held open under a hidden name and did
+    /// not remove itself. Its grant of folders must still be there.
+    fn sweep(&mut self, notes: Notes) {
+        if !self.off.files_off() && user::map(notes.page, NOTED.part(0, nacre_posix::notes::BYTES)).is_ok() {
+            let mut page = alloc::vec![0_u8; nacre_posix::notes::BYTES];
+            // SAFETY: the page is mapped there, and the program that could
+            // write it has ended.
+            unsafe { core::ptr::copy_nonoverlapping(NOTED.here() as *const u8, page.as_mut_ptr(), page.len()) };
+            let writable: [bool; user::files::proto::ROOTS] = core::array::from_fn(|n| notes.writable & (1 << n) != 0);
+            storage::sweep(notes.grant, &page, &writable);
+        }
+        // Its mapping goes with it.
+        notes.drop_both();
     }
 
     /// Forgets the programs that have ended.
@@ -440,7 +517,11 @@ impl Jobs {
                 if let Err(error) = reclaim(job) {
                     println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
                 }
+                if let Some(notes) = job.notes {
+                    self.sweep(notes);
+                }
                 self.stale.extend(job.folders);
+                self.stale_on_stick.extend(job.on_stick);
                 self.jobs[place] = None;
                 self.ended += 1;
             }
@@ -453,6 +534,19 @@ impl Jobs {
         if !self.off.files_off() {
             self.stale.retain(|&number| !storage::ungrant(number, FILES));
         }
+        // A reader that does not know one, or that is gone, holds nothing.
+        // One that does not answer in a moment is not asked about the rest:
+        // the next command asks again.
+        let mut silent = false;
+        self.stale_on_stick.retain(|&number| {
+            use user::stick::{Error, Failed, Status};
+            if silent {
+                return true;
+            }
+            let answer = user::stick::ungrant(STICK, number);
+            silent = matches!(answer, Err(Error::Call(Failed::TimedOut)));
+            !matches!(answer, Ok(()) | Err(Error::Status(Status::NoGrant | Status::NoStick)))
+        });
     }
 
     fn find(&self, number: u32) -> Option<Job> {
@@ -583,7 +677,7 @@ impl Jobs {
 
     /// Starts a program: returns the capabilities to its domain, its budget
     /// and, if it has one, its status page.
-    fn start(&mut self, start: &Start<'_>) -> Result<(u64, u64, Option<u64>), RunError> {
+    fn start(&mut self, start: &Start<'_>, notes: Option<Notes>) -> Result<(u64, u64, Option<u64>), RunError> {
         let _ = self.out.flush();
         let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
@@ -617,6 +711,12 @@ impl Jobs {
         if let Some(folders) = start.folders {
             capabilities.push(Give { from: folders.capability, to: granted, rights: SEND | GRANT, badge: 0 });
         }
+        if let Some(stick) = start.on_stick {
+            capabilities.push(Give { from: stick.capability, to: granted + 1, rights: SEND | GRANT, badge: 0 });
+        }
+        if let Some(notes) = notes {
+            capabilities.push(Give { from: notes.page, to: granted + 2, rights: rights::READ | rights::WRITE, badge: 0 });
+        }
         let program = Program {
             name,
             image: start.image,
@@ -638,9 +738,12 @@ impl Jobs {
         };
         keep_name(start.index, name.as_bytes());
         let (arguments, index, place, files) = (start.arguments, start.index, start.place, start.files);
-        let (image, libraries) = (start.image, start.libraries);
+        let (image, libraries, needing) = (start.image, start.libraries, start.needing);
         let mut status = None;
-        let started = spawn_prepared(&program, budget, stack, &mut |child| {
+        // Of a program that needs libraries, made before anything is for it,
+        // since its own words say where they are.
+        let wired = core::cell::RefCell::new(None);
+        let mut ready = |child| {
             let badge = u64::from(number) << 8 | index as u64;
             if let Err(error) = fault_handler(child, faults, badge) {
                 println!("shell: WRONG, could not handle its faults: {error:?}");
@@ -655,21 +758,44 @@ impl Jobs {
                     let slot = FIRST_FILE + i as u64;
                     handles.push(start::Handle { name: path, kind: start::kind::FILE, slot, rights: rights::READ as u32 });
                 }
-                for path in start.folders.iter().flat_map(|f| &f.paths) {
-                    handles.push(start::Handle { name: path, kind: start::kind::PATH, slot: granted, rights: storage::READING as u32 });
+                for (path, write) in start.folders.iter().flat_map(|f| &f.paths) {
+                    let (kind, rights) = match write {
+                        true => (start::kind::PATH_WRITE, storage::WRITING),
+                        false => (start::kind::PATH, storage::READING),
+                    };
+                    handles.push(start::Handle { name: path, kind, slot: granted, rights: rights as u32 });
+                }
+                if notes.is_some() {
+                    let both = (rights::READ | rights::WRITE) as u32;
+                    handles.push(start::Handle { name: "notes", kind: start::kind::NOTES, slot: granted + 2, rights: both });
+                }
+                for path in start.on_stick.iter().flat_map(|s| &s.paths) {
+                    let kind = start::kind::STICK_PATH;
+                    handles.push(start::Handle { name: path, kind, slot: granted + 1, rights: storage::READING as u32 });
                 }
                 let page = STATUSES.part(place * 4096, 4096);
                 let (exports, starts) = if libraries.is_empty() {
                     Default::default()
                 } else {
-                    match join(child, budget, image, user::spawn::child_slide(), libraries) {
-                        Ok(joined) => joined,
-                        Err(Unjoined::NoPlace) => {
-                            let _ = writeln!(console, "{ERROR}no free place for a library{PLAIN}");
-                            return Err(Error::Invalid);
-                        }
-                        Err(Unjoined::Call(error)) => return Err(error),
+                    let wiring = match wired.borrow_mut().take() {
+                        Some(wiring) => wiring,
+                        None => match wire_at(image, user::spawn::child_slide(), None, libraries) {
+                            Ok(wiring) => wiring,
+                            Err(Unjoined::NoPlace) => {
+                                let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
+                                return Err(Error::Invalid);
+                            }
+                            // All of this was done once, and said.
+                            Err(Unjoined::Refused(..)) => return Err(Error::Invalid),
+                        },
+                    };
+                    for piece in &wiring.pieces {
+                        user::spawn::map_segment(
+                            child, budget, piece.address, piece.pages, piece.offset, piece.data, &piece.writes,
+                            piece.access,
+                        )?;
                     }
+                    (wiring.exports, wiring.starts)
                 };
                 let mapped: alloc::vec::Vec<start::Library<'_>> = libraries
                     .iter()
@@ -686,7 +812,24 @@ impl Jobs {
                 let _ = writeln!(console, "{line}");
             }
             Ok(argument)
-        });
+        };
+        // Set by `link`, which cannot write while `ready` holds the console.
+        let no_place = core::cell::Cell::new(false);
+        let started = match needing {
+            None => spawn_prepared(&program, budget, stack, &mut ready),
+            Some(needing) => {
+                let mut link = |slide| {
+                    let mut wiring = wire_at(image, slide, Some(needing), libraries).map_err(|why| {
+                        no_place.set(matches!(why, Unjoined::NoPlace));
+                        Error::Invalid
+                    })?;
+                    let table = core::mem::take(&mut wiring.program);
+                    *wired.borrow_mut() = Some(wiring);
+                    Ok(table)
+                };
+                spawn_linked(&program, budget, stack, &mut link, &mut ready)
+            }
+        };
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
@@ -694,6 +837,9 @@ impl Jobs {
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
+                if no_place.get() {
+                    let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
+                }
                 // Whatever was made of it goes too.
                 let _ = destroy(budget);
                 let _ = delete(budget);
@@ -715,21 +861,49 @@ impl Jobs {
         self.jobs[..self.running_most].iter().position(Option::is_none)
     }
 
+    /// The page for the hidden files of a program that may write, if this
+    /// one may. It is the shell's, so that it outlives the program.
+    fn notes(&mut self, start: &Start<'_>) -> Result<Option<Notes>, RunError> {
+        let Some(folders) = start.folders else { return Ok(None) };
+        let writable = folders.paths.iter().enumerate().fold(0_u8, |bits, (n, &(_, write))| bits | u8::from(write) << n);
+        if writable == 0 {
+            return Ok(None);
+        }
+        let page = user::allocate(1).map_err(|_| RunError::NoRoom)?;
+        let Ok(grant) = derive(folders.capability, SEND | GRANT, 0) else {
+            let _ = delete(page);
+            return Err(RunError::NoRoom);
+        };
+        Ok(Some(Notes { page, grant, writable }))
+    }
+
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
-        let (domain, budget, status) = self.start(start).inspect_err(|_| self.failed += 1)?;
+        let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
+        let (domain, budget, status) = self.start(start, notes).inspect_err(|_| {
+            self.failed += 1;
+            if let Some(notes) = notes {
+                notes.drop_both();
+            }
+        })?;
         self.number += 1;
         self.started += 1;
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
-        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|path| path.as_str()));
-        let read = read.chain(start.files.iter().map(|(path, _)| *path));
-        let handed: alloc::vec::Vec<alloc::string::String> = read.map(Into::into).collect();
+        // The same record as the program's handles are made from: a handed
+        // folder says whether it may be written, a file that was read may not.
+        let folders = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
+        let files = start.files.iter().map(|(path, _)| (*path, false));
+        // A stick's folder is handed over to be read and no more.
+        let sticks = start.on_stick.iter().flat_map(|s| &s.paths).map(|path| (path.as_str(), false));
+        let handed: alloc::vec::Vec<(alloc::string::String, bool)> =
+            folders.chain(files).chain(sticks).map(|(path, write)| (path.into(), write)).collect();
+        // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
-            start.libraries.iter().map(|l| alloc::string::String::from_utf8_lossy(l.name).into_owned()).collect();
+            start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
         if !handed.is_empty() || !libraries.is_empty() {
-            self.handed.push((self.number, Handed { read: handed, libraries }));
+            self.handed.push((self.number, Handed { paths: handed, libraries }));
         }
         self.jobs[start.place] = Some(Job {
             number: self.number,
@@ -738,6 +912,8 @@ impl Jobs {
             domain,
             budget,
             folders: start.folders.map(|f| f.number),
+            on_stick: start.on_stick.map(|s| s.number),
+            notes,
         });
         Ok(self.number)
     }
@@ -757,8 +933,8 @@ impl Jobs {
         }
     }
 
-    /// Gathers what `--read` names: a stick's files are read, one object
-    /// each, into `files`; the pool's folders and files become one derived
+    /// Gathers what `--read` and `--write` name: a stick's files are read, one
+    /// object each, into `files`; the pool's folders and files become one derived
     /// grant in `folders`. Both with what the program opens them as. The IMAGE
     /// spot is free again when this returns.
     fn hand_over(
@@ -766,12 +942,23 @@ impl Jobs {
         launch: &Launch<'_>,
         files: &mut alloc::vec::Vec<(alloc::string::String, u64)>,
         folders: &mut Option<Folders>,
+        on_stick: &mut Option<OnStick>,
     ) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
         let mut left = storage::PROGRAM_MOST;
+        // Said before anything is looked at.
+        if launch.writes != 0
+            && let Some(why) = console::shell::write_refusal(cfg!(feature = "never-format"), WRITE_IN_THE_WRITING_BUILD)
+        {
+            return Err(Refusal::Said(why));
+        }
         // The pool's: their paths there, and what the program opens them as.
         let (mut there, mut opened_as) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-        for path in launch.reads.iter().copied().flatten() {
+        // The stick's folders: the volume as it was named, the path there,
+        // and what the program opens it as; and the reader they were seen by.
+        let (mut stick_folders, mut reader) = (alloc::vec::Vec::new(), None);
+        for (n, path) in launch.reads.iter().copied().flatten().enumerate() {
+            let write = launch.writes & (1 << n) != 0;
             let at = At::typed(path);
             let place = match at.volume {
                 Some(name) => self.place(name, at.path)?,
@@ -796,13 +983,39 @@ impl Jobs {
                 // As typed: the program reads it from the top.
                 None => path.into(),
             };
+            if let Some(showing) = &mut self.showing {
+                showing.path(&place, resolved, write, &opened);
+            }
             match place {
                 Place::Pool => {
                     self.files_there()?;
-                    there.push(alloc::string::String::from(resolved));
-                    opened_as.push(opened);
+                    if write && resolved.is_empty() {
+                        return Err(Refusal::Said("the top folder is not handed over to be written: name a folder in it"));
+                    }
+                    if write && console::shell::in_shells(resolved, "") {
+                        return Err(Refusal::Said(console::shell::SHELLS_NAME));
+                    }
+                    there.push((alloc::string::String::from(resolved), write));
+                    opened_as.push((opened, write));
                 }
-                Place::Stick { called, session } => {
+                Place::Stick { called, .. } if write => return Err(self.stick_not_for_programs(&called)),
+                Place::Stick { called, mut session } => {
+                    let folder = stick::is_folder(&mut session, at.path);
+                    let folder = folder.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
+                    if folder {
+                        if stick::is_root(at.path) {
+                            return Err(Refusal::Said("a whole stick is not handed over: name a folder on it"));
+                        }
+                        if stick_folders.len() == stick::FOLDERS {
+                            return Err(Refusal::Said("too many folders of a stick: 4 at most"));
+                        }
+                        if reader.is_some_and(|number| number != session.number()) {
+                            return Err(Refusal::Said("the stick was changed: try again"));
+                        }
+                        reader = Some(session.number());
+                        stick_folders.push((at.volume, at.path, opened));
+                        continue;
+                    }
                     let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
                     let file = file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
                     left -= file.bytes as u64;
@@ -810,13 +1023,85 @@ impl Jobs {
                 }
             }
         }
+        // By what each path is there, not by how it was typed: an alias and
+        // the volume's own name are one folder.
+        let pairs = there.iter().map(|(path, write)| (path.as_bytes(), *write));
+        if nacre_posix::path::twice(there.iter().map(|(path, _)| path.as_bytes())) {
+            return Err(Refusal::Said("one file or folder is named twice: name it once"));
+        }
+        if nacre_posix::path::kept_inside(pairs).is_some() {
+            return Err(Refusal::Said("what --read names is inside what --write names, where it could not be kept from being changed: leave one out"));
+        }
         if !there.is_empty() {
             // Those that wait to be taken away may be what has no room.
             self.ungrant();
-            let (capability, number) = self.attended(|_| storage::grant(&there, FILES))?;
+            let space = match launch.writes {
+                0 => 0,
+                _ => self.space(launch.space)?,
+            };
+            if let Some(showing) = &mut self.showing {
+                showing.store = (launch.writes != 0).then_some(space);
+            }
+            let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
             *folders = Some(Folders { capability, number, paths: opened_as });
         }
+        if let Some(&(volume, path, _)) = stick_folders.first() {
+            // The session of the last look was replaced by the reading of any
+            // file after it: a new one, which must be of the same reader.
+            let place = match volume {
+                Some(name) => self.place(name, path)?,
+                None => self.unnamed()?,
+            };
+            let Place::Stick { called, session } = place else {
+                return Err(Refusal::Said("the stick was changed: try again"));
+            };
+            if reader != Some(session.number()) {
+                return Err(Refusal::Said("the stick was changed: try again"));
+            }
+            self.ungrant();
+            let paths = stick_folders.iter().map(|&(_, path, _)| path).collect::<alloc::vec::Vec<_>>();
+            if nacre_posix::path::twice(paths.iter().map(|path| path.as_bytes())) {
+                return Err(Refusal::Said("one file or folder is named twice: name it once"));
+            }
+            // Named here: a grant whose answer does not come is taken back.
+            let number = user::clock();
+            if let Err(failure) = stick::grant(session, &paths, number) {
+                self.stale_on_stick.push(number);
+                return Err(stick::said_on(self, &alloc::format!("{called}:"), failure).into());
+            }
+            let Ok(capability) = derive(STICK, SEND | GRANT, number) else {
+                self.stale_on_stick.push(number);
+                self.ungrant();
+                return Err(Refusal::Said("no room to hand the folders over"));
+            };
+            let paths = stick_folders.into_iter().map(|(_, _, opened)| opened).collect();
+            *on_stick = Some(OnStick { capability, number, paths });
+        }
         Ok(())
+    }
+
+    /// What a program may store this run: what `--space` asked or the
+    /// default, as far as it fits in what is free.
+    fn space(&mut self, asked: Option<u64>) -> Result<u64, Refusal> {
+        use console::shell::{SPACE, Space, space_for};
+        let free = self.attended(|_| storage::free_blocks(FILES))?;
+        let mebibytes = free / 256;
+        let said = match space_for(asked, free) {
+            Space::Give(space) => return Ok(space),
+            Space::Lowered(space) => {
+                writeln!(self, "{mebibytes} MiB are free: the program may store {space} MiB this run, not {SPACE}").map_err(|_| Refusal::Print)?;
+                return Ok(space);
+            }
+            Space::Refused(0) => writeln!(self, "{ERROR}{mebibytes} MiB are free: too little to let a program write{PLAIN}"),
+            Space::Refused(fits) => {
+                writeln!(self, "{ERROR}{mebibytes} MiB are free, and twice what a program may store must be: --space {fits}M or less fits{PLAIN}")
+            }
+        };
+        self.failed += 1;
+        Err(match said {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        })
     }
 
     /// Reads what `--lib` names into its part of `LIBRARIES`, where each
@@ -824,30 +1109,128 @@ impl Jobs {
     fn read_libraries<'a>(
         &mut self,
         launch: &Launch<'a>,
-        libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
+        libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
-        let interrupt = self.interrupt;
         let mut left = storage::PROGRAM_MOST;
         for (n, path) in launch.libs.iter().copied().flatten().enumerate() {
-            // Where the file is, as `--read` finds it.
-            let at = At::typed(path);
-            let place = match at.volume {
-                Some(name) => self.place(name, at.path)?,
-                None => self.unnamed()?,
-            };
-            let file = match place {
-                Place::Pool => {
-                    self.files_there()?;
-                    let pool = if at.volume.is_some() { at.path } else { path };
-                    self.attended(|_| storage::read_library(pool, FILES, interrupt, LIBRARIES[n], left))?
-                }
-                Place::Stick { called, session } => {
-                    let file = self.attended(|shell| stick::read_library(session, at.path, interrupt, LIBRARIES[n], left, shell));
-                    file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?
-                }
-            };
+            let file = self
+                .read_one(path, n, left, &storage::LIBRARY)?
+                .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))?;
             left -= file.bytes as u64;
-            libraries.push((path, file));
+            libraries.push((path.into(), file));
+        }
+        Ok(())
+    }
+
+    /// Reads the library at `path`, of at most `most` bytes, as the `n`th.
+    /// What went wrong with the file is answered and not said: with it, what
+    /// its volume is said as, empty for the pool that has no name typed.
+    #[allow(clippy::type_complexity)]
+    fn read_one(
+        &mut self,
+        path: &str,
+        n: usize,
+        most: u64,
+        words: &'static storage::Words,
+    ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
+        // Where the file is, as `--read` finds it.
+        let at = At::typed(path);
+        let place = match at.volume {
+            Some(name) => self.place(name, at.path)?,
+            None => self.unnamed()?,
+        };
+        if let Some(showing) = &mut self.showing {
+            showing.library(n, &place, at.path);
+        }
+        self.read_in(place, path, n, most, words)
+    }
+
+    /// [`Self::read_one`], where `place` is where `path` is.
+    #[allow(clippy::type_complexity)]
+    fn read_in(
+        &mut self,
+        place: Place,
+        path: &str,
+        n: usize,
+        most: u64,
+        words: &'static storage::Words,
+    ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
+        let interrupt = self.interrupt;
+        let at = At::typed(path);
+        Ok(match place {
+            Place::Pool => {
+                self.files_there()?;
+                let pool = if at.volume.is_some() { at.path } else { path };
+                self.attended(|_| storage::read_library(pool, FILES, interrupt, LIBRARIES[n], most, words))
+                    .map_err(|failure| (alloc::string::String::new(), failure))
+            }
+            Place::Stick { called, session } => self
+                .attended(|shell| stick::read_library(session, at.path, interrupt, LIBRARIES[n], most, words, shell))
+                .map_err(|failure| (alloc::format!("{called}:"), failure)),
+        })
+    }
+
+    /// Reads, from `lib/` of the program's volume, each library of the
+    /// system's that the program, or a library it was given, needs and was not
+    /// given.
+    fn read_shipped<'a>(
+        &mut self,
+        launch: &Launch<'a>,
+        image: &[u8],
+        libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
+    ) -> Result<(), Refusal> {
+        let machine = user::spawn::MACHINE;
+        // Before the files are parsed and held together, here and for the
+        // start: a shell that runs out of heap ends. `read_listed` has parsed
+        // them one at a time, under room of its own.
+        if !room_for(nacre_linker::PARSE_ROOM.div_ceil(4096), 1) {
+            return Err(Refusal::Said(NO_ROOM));
+        }
+        for (name, hash) in SHIPPED {
+            // What is wrong with a file is said when all are checked.
+            let needs = |found: Result<Library<'_>, _>| {
+                found.is_ok_and(|file| file.needs().contains(&name.as_bytes()))
+            };
+            let mut needed = needs(Library::program(image, machine));
+            let mut given = false;
+            for (n, (path, file)) in libraries.iter().enumerate() {
+                // SAFETY: `read_library` left `bytes` bytes mapped there,
+                // which nothing writes while this looks at them.
+                let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
+                needed |= needs(Library::needing(bytes, machine).or_else(|_| Library::shipped(bytes, machine)));
+                given |= nacre_posix::path::last(path.as_bytes()) == name.as_bytes();
+            }
+            if !needed || given {
+                continue;
+            }
+            if hash.is_none() {
+                return Err(self.cannot(format_args!("{name} is needed, and this system ships none")));
+            }
+            let n = libraries.len();
+            if n == LIBRARIES.len() {
+                return Err(self.cannot(format_args!("too many libraries")));
+            }
+            let taken: u64 = libraries.iter().map(|(_, file)| file.bytes as u64).sum();
+            let path = match At::typed(launch.program).volume {
+                Some(volume) => alloc::format!("{volume}:/lib/{name}"),
+                None => alloc::format!("/lib/{name}"),
+            };
+            let file = match self.read_one(&path, n, storage::PROGRAM_MOST - taken, &storage::SHIPPED_LIBRARY)? {
+                Ok(file) => file,
+                Err((_, console::shell::Failure::Said(why))) if why == storage::NOT_THERE => {
+                    return Err(self.cannot(format_args!("{name} is needed: it belongs at {path}")));
+                }
+                Err((_, console::shell::Failure::Said(why))) => return Err(self.cannot(format_args!("{path}: {why}"))),
+                Err((prefix, failure)) => return Err(stick::said_on(self, &prefix, failure).into()),
+            };
+            let ours = hash.is_some_and(|hash| is_hex(&library::digest(n, &file), hash));
+            // Kept with the others, to be deleted whatever follows.
+            libraries.push((name.into(), file));
+            if !ours {
+                return Err(self.cannot(format_args!(
+                    "{path} is not from the version of Nacre that is running: copy this version's {name} there"
+                )));
+            }
         }
         Ok(())
     }
@@ -868,46 +1251,91 @@ impl Jobs {
 
     /// Checks each library that was read against the program in `image`, which
     /// is called `program`, and says what is wrong with one before anything is
-    /// made for the program.
+    /// made for the program. `needing` is the program if it needs libraries.
     fn check_libraries<'a>(
         &mut self,
-        read: &[(&'a str, storage::ProgramFile)],
+        read: &'a [(Cow<'_, str>, storage::ProgramFile)],
         image: &'a [u8],
+        needing: Option<&Library<'a>>,
         program: &str,
+        pages: usize,
     ) -> Result<alloc::vec::Vec<Joined<'a>>, Refusal> {
         let mut joined: alloc::vec::Vec<Joined<'a>> = alloc::vec::Vec::new();
-        if read.is_empty() {
+        if read.is_empty() && needing.is_none() {
             return Ok(joined);
-        }
-        let lent = nacre_linker::exports(image, user::spawn::MACHINE, 0)
-            .map_err(|why| self.not_joined(program.as_bytes(), why, program))?;
-        if lent.is_empty() {
-            return Err(self.cannot(format_args!("{program} takes no libraries: it was not linked to lend them its names")));
         }
         // What the start block holds of their names, and leaves room for.
         let mut listed = 0;
-        for (n, &(path, ref file)) in read.iter().enumerate() {
+        for (n, (path, file)) in read.iter().enumerate() {
             // SAFETY: `read_library` left `bytes` bytes mapped there, which
             // nothing writes until the capability is deleted, after the
             // program has started.
             let bytes: &'a [u8] =
                 unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
             let by_path = nacre_posix::path::last(At::typed(path).path.as_bytes());
-            let library = Library::parse(bytes, user::spawn::MACHINE).map_err(|why| self.not_joined(by_path, why, program))?;
-            // At no address in particular: what would refuse it at any.
-            let linked = library.link(1 << 40, &lent).map_err(|why| self.not_joined(by_path, why, program))?;
-            listed += linked.exports.iter().map(|(name, _)| name.len() + 17).sum::<usize>() + linked.starts.len() * 8;
-            if listed > nacre_start::MOST / 2 {
-                return Err(self.cannot(format_args!("the libraries have too many names, or start functions")));
-            }
+            let ours = SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| is_hex(&library::digest(n, file), hash)));
+            let library = match ours {
+                true => Library::shipped(bytes, user::spawn::MACHINE),
+                false => Library::needing(bytes, user::spawn::MACHINE),
+            };
+            let library = library.map_err(|why| self.not_joined(by_path, why, program))?;
             // The name a soname says, which is the file's, and so anyone's.
             let name = library.name().unwrap_or(by_path);
+            // A name of the system's is its own libraries' alone.
+            if !ours && SHIPPED.iter().any(|(shipped, _)| [name, by_path].contains(&shipped.as_bytes())) {
+                return Err(self.cannot(format_args!("a library has the name of one the system ships, and is not it")));
+            }
             if joined.iter().any(|j| j.name == name) {
                 return Err(self.cannot(format_args!("two of the libraries have one name")));
             }
-            joined.push(Joined { name, library });
+            joined.push(Joined { name, library, shipped: ours });
+        }
+        // Before the names are collected: a shell that runs out of heap ends.
+        // With the program's own pages, which are split off before the second
+        // wiring.
+        let need = match nacre_linker::room(image, user::spawn::MACHINE, needing, &joined) {
+            Ok(bytes) => bytes,
+            Err(why) => return Err(self.not_wired(&why, &joined, program)),
+        };
+        if !room_for(need.div_ceil(4096), pages) {
+            return Err(Refusal::Said(NO_ROOM));
+        }
+        if needing.is_none() {
+            let lent = nacre_linker::exports(image, user::spawn::MACHINE, 0)
+                .map_err(|why| self.not_joined(program.as_bytes(), why, program))?;
+            if lent.is_empty() {
+                return Err(self.cannot(format_args!("{program} takes no libraries: it was not linked to lend them its names")));
+            }
+        }
+        // At no address in particular: what would refuse them at any.
+        let mut at = 0;
+        let wiring = wire(image, user::spawn::MACHINE, 0, needing, &joined, |_, span| {
+            at += 2 * nacre_linker::SPAN_MOST;
+            Some(at).filter(|_| span <= nacre_linker::SPAN_MOST)
+        });
+        match wiring {
+            Ok(wiring) => {
+                listed += wiring.exports.iter().flatten().map(|(name, _)| name.len() + 17).sum::<usize>();
+                listed += wiring.starts.len() * 8;
+            }
+            Err(why) => return Err(self.not_wired(&why, &joined, program)),
+        }
+        if listed > nacre_start::MOST / 2 {
+            return Err(self.cannot(format_args!("the libraries have too many names, or start functions")));
         }
         Ok(joined)
+    }
+
+    /// Prints why the program and its libraries are not joined.
+    fn not_wired(&mut self, why: &Unjoined<'_>, joined: &[Joined<'_>], program: &str) -> Refusal {
+        self.failed += 1;
+        let said = write!(self, "{ERROR}")
+            .and_then(|()| why.say(self, joined, program))
+            .and_then(|()| writeln!(self, "{PLAIN}"));
+        match said {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        }
     }
 
     /// Prints why the program is not started with what it was to have.
@@ -926,16 +1354,34 @@ impl Jobs {
         launch: &Launch<'_>,
         image: &[u8],
         files: &[(&str, u64)],
-        read: &[(&str, storage::ProgramFile)],
+        read: &[(Cow<'_, str>, storage::ProgramFile)],
         arguments: &[&[u8]],
         pages: usize,
         place: usize,
         said: Option<&str>,
         folders: Option<&Folders>,
+        on_stick: Option<&OnStick>,
     ) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
-        match loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE) {
+        let name = At::typed(launch.program).path.rsplit('/').next().unwrap_or("?");
+        let mut needing = None;
+        let mut parsed = loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE);
+        // One that needs libraries is the loader's to check but for what they
+        // are joined by, which is the linker's.
+        if let Err(error) = parsed {
+            match Library::program(image, user::spawn::MACHINE) {
+                Ok(found) if !found.needs().is_empty() => {
+                    needing = Some(found);
+                    parsed = loader::parse_needing(image, user::spawn::MACHINE, &loader::Limits::NACRE);
+                }
+                Err(why) if error == loader::ElfError::Needs => {
+                    return Err(self.not_joined(name.as_bytes(), why, name));
+                }
+                _ => {}
+            }
+        }
+        match parsed {
             Err(error) => return Err(self.not_a_program(format_args!("{error:?}"))),
             // Its addresses are random, as other programs' are.
             Ok(parsed) if !parsed.position_independent() => {
@@ -959,12 +1405,15 @@ impl Jobs {
                 }
             }
         }
-        let name = At::typed(launch.program).path.rsplit('/').next().unwrap_or("?");
-        let libraries = self.check_libraries(read, image, name)?;
+        let libraries = self.check_libraries(read, image, needing.as_ref(), name, pages)?;
         // Their pages come out of the program's budget too.
         let theirs: u64 = libraries.iter().map(|l| l.library.pages()).sum();
         if theirs >= pages as u64 {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
+        }
+        // Everything is read and checked, and what is handed over is there.
+        if let Some(showing) = self.showing.take() {
+            self.wanted(showing, read, pages)?;
         }
         let start = Start {
             name: Name::new(name),
@@ -976,10 +1425,13 @@ impl Jobs {
             said,
             files,
             libraries: &libraries,
+            library_paths: read,
+            needing: needing.as_ref(),
             folders,
+            on_stick,
         };
         self.take_on(&start).map_err(|error| match error {
-            RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
+            RunError::NoRoom => Refusal::Said(NO_ROOM),
             other => run_said(other),
         })
     }
@@ -1061,10 +1513,74 @@ impl Jobs {
     }
 
     fn stick_read_only(&mut self, called: &str) -> Refusal {
-        match writeln!(self, "{ERROR}{called} is read-only: Nacre does not write FAT{PLAIN}") {
+        #[cfg(not(feature = "stick-save"))]
+        let why = "is read-only: Nacre does not write FAT";
+        #[cfg(feature = "stick-save")]
+        let why = "takes new files alone, and only with copy";
+        match writeln!(self, "{ERROR}{called} {why}{PLAIN}") {
             Ok(()) => Refusal::Reported,
             Err(_) => Refusal::Print,
         }
+    }
+
+    /// No program is handed a stick to write, in any kernel.
+    fn stick_not_for_programs(&mut self, called: &str) -> Refusal {
+        #[cfg(not(feature = "stick-save"))]
+        return self.stick_read_only(called);
+        #[cfg(feature = "stick-save")]
+        match writeln!(self, "{ERROR}{called} is read-only for programs{PLAIN}") {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        }
+    }
+
+    /// `copy` to the stick called `called`, which `volume` names: a new file in
+    /// its top folder, from the pool (`docs/design-stick-write.md` 2).
+    #[cfg(feature = "stick-save")]
+    fn save_to_stick(&mut self, from: At<'_>, volume: &str, to: Destination<'_>, called: alloc::string::String, session: user::stick::Session) -> Result<(), Refusal> {
+        const FROM_STICK: Refusal = Refusal::Said("a file of a stick is not copied to a stick: copy it to Nacre first");
+        if self.names.refuse_once() {
+            return Err(Refusal::Said("nothing was copied: type it again if this is the stick you mean"));
+        }
+        let (folder, name) = to.place(from.path);
+        if !folder.is_empty() {
+            return Err(Refusal::Said("a file is saved to the top folder of a stick alone: copy <file> NAME:<FILE.TXT>"));
+        }
+        let Some(name) = user::stick::save_name(name) else {
+            return Err(Refusal::Said(
+                "a new file on a stick is called by at most 8 letters and digits, a dot and 3 more: copy <file> NAME:<FILE.TXT>",
+            ));
+        };
+        let session = match from.volume {
+            // The default volume, where it is not the pool, is a stick.
+            None if self.default.is_some() => return Err(FROM_STICK),
+            None => session,
+            // To ask what this is called takes the stick's session: another is
+            // opened then, on the same stick as it was put in.
+            Some(name) => {
+                let number = session.number();
+                drop(session);
+                let Place::Pool = self.place(name, from.path)? else {
+                    return Err(FROM_STICK);
+                };
+                match self.place(volume, to.path)? {
+                    Place::Stick { session, .. } if session.number() == number => session,
+                    _ => return Err(Refusal::Said("the stick was changed: try again")),
+                }
+            }
+        };
+        self.files_there()?;
+        self.read_names()?;
+        self.unstopped()?;
+        let (sources, interrupt) = (self.sources(), self.interrupt);
+        let was = volumes::known_by(&session);
+        self.attended(|shell| {
+            let (done, switched) = stick::save(session, &called, from.path, &name, FILES, interrupt, shell);
+            if switched {
+                volumes::back(sources, &mut shell.names, shell.default.as_mut(), was, interrupt);
+            }
+            done
+        })
     }
 }
 
@@ -1081,7 +1597,8 @@ impl Jobs {
             | FileCommand::ShowVersion(at, _)
             | FileCommand::Versions(at)
             | FileCommand::Restore(at, _)
-            | FileCommand::Info(at) => (at, None),
+            | FileCommand::Info(at)
+            | FileCommand::Keep(at, _) => (at, None),
         };
         let changes = command.changes();
         // The second name first: the session that is kept is then `at`'s.
@@ -1128,8 +1645,13 @@ impl Jobs {
     fn copy_watched(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
         match to.volume {
             Some(name) => {
+                #[cfg(not(feature = "stick-save"))]
                 if let Place::Stick { called, .. } = self.place(name, to.path)? {
                     return Err(self.stick_read_only(&called));
+                }
+                #[cfg(feature = "stick-save")]
+                if let Place::Stick { called, session } = self.place(name, to.path)? {
+                    return self.save_to_stick(from, name, to, called, session);
                 }
             }
             // What changes files needs a name while the default is another.
@@ -1263,7 +1785,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], folders: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -1273,6 +1795,10 @@ impl System for Jobs {
         } else {
             Some(self.embedded(launch.program).ok_or(Refusal::Said("no such program"))?)
         };
+        // What asks about a policy is on the way of a file.
+        if embedded.is_some() && self.showing.is_some() {
+            return Err(Refusal::Said("--policy takes a program that is a file"));
+        }
         let Some(place) = self.free_place() else {
             self.failed += 1;
             return Err(run_said(RunError::NoRoom));
@@ -1284,6 +1810,7 @@ impl System for Jobs {
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         let mut files = alloc::vec::Vec::new();
         let mut folders = None;
+        let mut on_stick = None;
         let mut libraries = alloc::vec::Vec::new();
         let is_file = embedded.is_none();
         if !is_file && launch.libs[0].is_some() {
@@ -1294,7 +1821,7 @@ impl System for Jobs {
         // The program's file, once it is read.
         let mut program = None;
         let reading = |shell: &mut Self| {
-            shell.hand_over(&launch, &mut files, &mut folders)?;
+            shell.hand_over(&launch, &mut files, &mut folders, &mut on_stick)?;
             shell.read_libraries(&launch, &mut libraries)?;
             let file = match is_file {
                 true => {
@@ -1304,6 +1831,9 @@ impl System for Jobs {
                         Some(name) => shell.place(name, at.path)?,
                         None => shell.unnamed()?,
                     };
+                    if let Some(showing) = &mut shell.showing {
+                        showing.program(&from, at.path);
+                    }
                     let interrupt = shell.interrupt;
                     let file = match from {
                         Place::Stick { called, session } => {
@@ -1323,6 +1853,15 @@ impl System for Jobs {
             };
             // Kept where it is deleted whatever follows.
             program = file;
+            if let Some(file) = &program {
+                // SAFETY: the program's file was just read there, `bytes`
+                // bytes of it, which nothing writes until it has started.
+                let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+                // Those of the owner's list first: they may need the system's.
+                let from = elsewhere.as_ref().map(|(called, _)| called.as_str());
+                shell.read_listed(&launch, from, image, pages, &mut libraries)?;
+                shell.read_shipped(&launch, image, &mut libraries)?;
+            }
             shell.unstopped()
         };
         // A program that is in the kernel, with no file to read, needs no
@@ -1335,13 +1874,17 @@ impl System for Jobs {
         let started = read.and_then(|()| {
             // Said before the program can write: what it opens a volume's
             // file as.
-            for opened in held.iter().map(|(name, _)| *name).chain(folders.iter().flat_map(|f: &Folders| f.paths.iter().map(alloc::string::String::as_str))) {
-                if opened.starts_with("/vol/") {
-                    writeln!(self, "--read: it opens that as {opened}").map_err(|_| Refusal::Print)?;
+            let handed = folders.iter().flat_map(|f: &Folders| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
+            let of_stick = on_stick.iter().flat_map(|s: &OnStick| s.paths.iter().map(|path| (path.as_str(), false)));
+            for (opened, write) in held.iter().map(|(name, _)| (*name, false)).chain(handed).chain(of_stick) {
+                // With a policy it is in what is shown.
+                if opened.starts_with("/vol/") && self.showing.is_none() {
+                    let option = if write { "--write" } else { "--read" };
+                    writeln!(self, "{option}: it opens that as {opened}").map_err(|_| Refusal::Print)?;
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], folders: folders.as_ref() };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref() };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = &program else {
@@ -1354,7 +1897,7 @@ impl System for Jobs {
                 let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
-            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref(), folders.as_ref())
+            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref())
         });
         // The program, if there is one, has its own copy of its file and of
         // the libraries, and holds what was handed to it. What was read goes
@@ -1369,6 +1912,13 @@ impl System for Jobs {
         for (_, memory) in files {
             let _ = delete(memory);
         }
+        if let Some(stick) = on_stick {
+            let _ = delete(stick.capability);
+            if started.is_err() {
+                self.stale_on_stick.push(stick.number);
+                self.ungrant();
+            }
+        }
         if let Some(folders) = folders {
             // The program has its own capability. One that was not started
             // leaves no grant.
@@ -1379,6 +1929,10 @@ impl System for Jobs {
             }
         }
         started
+    }
+
+    fn policy(&mut self, asked: Asked<'_>) -> Result<u32, Refusal> {
+        self.run_policy(asked)
     }
 
     /// `start` has said it, before the program could write.
@@ -1449,15 +2003,14 @@ impl System for Jobs {
         for n in 0..self.handed.len() {
             let number = self.handed[n].0;
             let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
-            let handed = core::mem::replace(&mut self.handed[n].1, Handed { read: Default::default(), libraries: Default::default() });
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { paths: Default::default(), libraries: Default::default() });
             let said = (|| {
                 writeln!(self, "{number} {}", job.name.text())?;
-                for (paths, how) in [(&handed.read, "read"), (&handed.libraries, "library")] {
-                    for path in paths {
-                        write!(self, "  {how}  ")?;
-                        print_bytes(self, path.as_bytes(), false)?;
-                        writeln!(self)?;
-                    }
+                let paths = handed.paths.iter().map(|(path, write)| (path, if *write { "read and write" } else { "read" }));
+                for (path, how) in paths.chain(handed.libraries.iter().map(|path| (path, "library"))) {
+                    write!(self, "  {how}  ")?;
+                    print_bytes(self, path.as_bytes(), false)?;
+                    writeln!(self)?;
                 }
                 Ok::<_, core::fmt::Error>(())
             })();
@@ -1473,6 +2026,18 @@ impl System for Jobs {
 
     fn has_stick(&self) -> bool {
         self.stick
+    }
+
+    #[cfg(feature = "stick-save")]
+    fn stick_help(&self) -> &'static str {
+        if !self.stick {
+            return "";
+        }
+        "copy <file> NAME:<FILE.TXT>  save a file to the USB stick NAME, as a new one
+                     in its top folder, up to 4 MiB; nothing there is replaced
+                     the stick needs a mark: on another computer, make an empty
+                     file NACRE.RPT in its top folder
+"
     }
 
     fn copy(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
@@ -1502,6 +2067,10 @@ impl System for Jobs {
     fn alias(&mut self, command: AliasCommand<'_>) -> Result<(), Refusal> {
         let (sources, interrupt) = (self.sources(), self.interrupt);
         self.with_names(|shell, names| alias::run(command, sources, names, interrupt, shell))
+    }
+
+    fn library(&mut self, command: LibraryCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.library_watched(command))
     }
 
     fn volumes(&mut self) -> Result<(), Refusal> {
@@ -1581,7 +2150,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -1609,6 +2178,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         jobs: [None; RUNNING],
         handed: alloc::vec::Vec::new(),
         stale: alloc::vec::Vec::new(),
+        stale_on_stick: alloc::vec::Vec::new(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
         faults,
@@ -1623,6 +2193,8 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,
+        showing: None,
+        library_pending: None,
     })
 }
 
@@ -1693,7 +2265,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE],
+    &[STACK, STATUSES, IMAGE, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,

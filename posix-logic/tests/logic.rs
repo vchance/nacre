@@ -1,4 +1,4 @@
-use nacre_posix::path::same;
+use nacre_posix::path::{self, same};
 use nacre_posix::time::{Tm, format, join, split};
 
 fn text(f: &str, seconds: i64) -> String {
@@ -106,4 +106,25 @@ mod folders {
         assert_eq!(found(b"a/bx"), Some((0, &b"bx"[..])));
         assert_eq!(found(b"d"), None);
     }
+}
+
+#[test]
+fn one_path_handed_over_twice_is_seen() {
+    let of = |paths: &[&str]| path::twice(paths.iter().map(|p| p.as_bytes()));
+    assert!(of(&["a", "b", "a"]));
+    assert!(of(&["a/b", "a/b"]));
+    assert!(!of(&["a", "a/b", "ab"]));
+    assert!(!of(&[]));
+}
+
+/// An inner permission may add to the outer one and never take away.
+#[test]
+fn what_is_written_keeps_nothing_in_it_from_writing() {
+    let of = |paths: &[(&'static str, bool)]| path::kept_inside(paths.iter().map(|&(p, w)| (p.as_bytes(), w)));
+    assert_eq!(of(&[("a/b", false), ("a", true)]), Some((0, 1)));
+    assert_eq!(of(&[("a", true), ("a", false)]), Some((1, 0)));
+    assert_eq!(of(&[("a", false), ("a/b", true)]), None);
+    assert_eq!(of(&[("ab", false), ("a", true)]), None);
+    assert_eq!(of(&[("a", false), ("b", false)]), None);
+    assert_eq!(of(&[("a", true), ("a/b", true)]), None);
 }

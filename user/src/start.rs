@@ -95,6 +95,10 @@ pub unsafe fn exit_code(status: usize) -> Option<u32> {
     nacre_start::code(unsafe { core::ptr::read_volatile(status as *const u64) })
 }
 
+/// The exit code of a program whose version check failed (`rt::check_version`):
+/// its parent can say it may be built for another kernel version.
+pub const VERSION_MISMATCH: u32 = 0x7fff_fe00;
+
 /// The block this program was started with: `argument` is what its `main` was
 /// given. `None` if there is none, or what is there is not one.
 ///

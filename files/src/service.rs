@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
+use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -263,6 +263,7 @@ fn harmless(error: Error) -> bool {
             | Error::TooLarge
             | Error::Denied
             | Error::NoHistory
+            | Error::NeverPurge
             | Error::ReadOnly
     )
 }
@@ -539,8 +540,12 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
         while let Some(then) = then.as_ref() {
             // The comparing has `reads` of its own, so that what it answers is
             // looked at before the request ends for it.
-            let (names, reached) = fs.names_changed(older, newer, folder, &after, GONE_NAMES, reads)?;
-            let more = names.len() == GONE_NAMES || reached.is_some();
+            let (names, listed) = fs.names_changed(older, newer, folder, &after, GONE_NAMES, reads)?;
+            let more = listed != Listed::All;
+            let reached = match listed {
+                Listed::Reached(name) => Some(name),
+                Listed::All | Listed::Full => None,
+            };
             let ends = reached.is_some();
             for (name, was) in names {
                 let mut had = None;
@@ -979,6 +984,13 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Err(RewireError::Open(error))
             }
         }
+    }
+
+    /// The bytes of the heap the open transactions of a session hold, for the
+    /// test of the budget.
+    #[doc(hidden)]
+    pub fn transactions_hold(&self, slot: usize) -> u64 {
+        self.sessions[slot].as_ref().map_or(0, |session| session.txns.iter().map(|open| open.txn.held()).sum())
     }
 
     /// Whether a request was resolved against a pool older than the one it
@@ -1566,7 +1578,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 out[..16].copy_from_slice(&fs.info().pool);
                 out[16..].copy_from_slice(name);
                 // A pool holds one volume today, and it is number 0.
-                Ok(([end as u64, 0, 0, generation], end))
+                Ok(([end as u64, 0, fs.given_up_for_room(), generation], end))
             }
             op::LOOKUP => {
                 if input > PATH_MAX {
@@ -1635,9 +1647,25 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let name = String::from(text(&buffer[..first])?);
                 let new_name = String::from(text(&buffer[first..input])?);
                 let (from, to) = (session.handle(a)?, session.handle(c)?);
+                let derived = session.grant & DERIVED_BADGE != 0;
+                // Whether what it moves is kept cannot be looked at without
+                // the right to look up.
+                if derived && !from.rights().has(Rights::LOOKUP) {
+                    return refuse(status::DENIED);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &from)?;
                     alive(fs, Some(&mut *txn), &to)?;
+                    // A program does not move a kept file: what it could not
+                    // remove would go to another name, and one of its own take
+                    // its place (the POSIX layer does so for a file that is
+                    // removed or replaced while open).
+                    if derived
+                        && let Ok(moved) = fs.lookup(Some(&mut *txn), &from, &name)
+                        && fs.stat(Some(&mut *txn), &moved)?.flags.has(FileFlags::NEVER_PURGE)
+                    {
+                        return Err(nacre_fs::Error::NeverPurge.into());
+                    }
                     Ok(fs.rename(txn, &from, &name, &to, &new_name)?)
                 });
                 done(0, sequence)
@@ -1889,7 +1917,17 @@ impl<D: BlockDevice + Clone> Service<D> {
                         return refuse(status::DENIED);
                     }
                     alive(fs, None, &handle)?;
-                    roots.push(handle.derive(Rights(rights as u16)));
+                    // What is written to a never-purge file is kept for
+                    // good: not by a program it is named to.
+                    let handed = handle.derive(Rights(rights as u16));
+                    let stat = fs.stat(None, &handle)?;
+                    if handed.rights().has(Rights::WRITE)
+                        && handle.kind() != Kind::Dir
+                        && u64::from(stat.flags.0) & mark::NEVER_PURGE != 0
+                    {
+                        return refuse(status::NEVER_PURGE);
+                    }
+                    roots.push(handed);
                 }
                 let badge = proto::derived(instance, *derived_made, d);
                 *derived_made += 1;

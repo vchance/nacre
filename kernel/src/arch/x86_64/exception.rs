@@ -408,6 +408,12 @@ pub fn init(core: usize) {
             tmp = out(reg) _,
         );
         asm!("ltr {0:x}", in(reg) TASK_SELECTOR, options(nostack));
+        // No hardware breakpoint is set on this core, whatever firmware left:
+        // a debug exception in ring 0 on a program's stack, after `SYSCALL`,
+        // needs one, and no call lets a program set one.
+        // SAFETY: writing zero to DR7 only disables breakpoints; this runs
+        // in ring 0 and touches no memory.
+        asm!("mov dr7, {0}", in(reg) 0_u64, options(nostack, nomem, preserves_flags));
         enable_system_calls(tables);
 
         if core == 0 {

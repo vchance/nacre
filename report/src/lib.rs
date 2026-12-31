@@ -33,6 +33,7 @@ mod inbox;
 mod look;
 mod name;
 mod nvme;
+pub mod put;
 mod rt;
 mod save;
 mod session;

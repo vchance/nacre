@@ -156,7 +156,14 @@ ended; `INVALID` says it is not stopped, or is another domain's.
 is taken (`alive`), its generation is counted, it has no context and is on no
 queue. It is a thread of its domain but not a live one: the domain ends when
 the last *started* thread ends (`THREAD_EXIT`), as nothing could start the
-rest. `THREAD_STOP` of it frees the slot at once.
+rest. `THREAD_STOP` of it frees the slot at once, and so does the end of its
+domain. **`DELETE` of the capability to it does not**: the slot stays taken,
+though nothing can start the thread any more, until one of those two. What a
+program that makes threads and drops them unstarted can take is bounded by its
+budget's share of the thread table (`LIMITS`: `NO_MEMORY` past it), and the
+table of 64 is shared by every program, so that share is what keeps one from
+taking the rest. A program that means to give such a slot back stops the
+thread before it deletes the capability.
 
 **Two flags on a thread's record**, both under its lock: `running` (a core
 holds it, from `admit` or the start of `finish` to the `park` or `let_go`
