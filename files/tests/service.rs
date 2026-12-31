@@ -2518,6 +2518,8 @@ fn a_drive_in_too_many_pieces_takes_no_more_small_ones() {
     let large = rig.create(capped, ROOT_HANDLE, "large", kind::FILE | 17 << 16);
     let data = vec![3; BUFFER];
     rig.ok(capped, op::WRITE | DURABLE, [large, 0, 0, BUFFER as u64], &data);
+    // And a cut within a chunk, though what is left of it is small.
+    rig.ok(capped, op::TRUNCATE | DURABLE, [large, 0, 5000, 0], &[]);
     rig.ok(capped, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 6, 0], b"before");
     // Past the level for everybody nobody stores a small chunk, and removing
     // and giving up history still go through: they are what makes room.
@@ -2532,6 +2534,8 @@ fn a_drive_in_too_many_pieces_takes_no_more_small_ones() {
     }
     assert!(rig.service.fs().unwrap().free_pieces() >= 60);
     assert_eq!(small(&mut rig, s, "nobody"), status::NO_SPACE);
+    let cut = rig.lookup(s, ROOT_HANDLE, "f1").unwrap();
+    rig.ok(s, op::TRUNCATE | DURABLE, [cut, 0, 100, 0], &[]);
     for name in &files[n..n + 2] {
         rig.call(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
     }

@@ -190,6 +190,9 @@ pub struct Txn {
     ranges: Paged,
     /// Whether anything it did needs space.
     pub(crate) grows: bool,
+    /// Whether it wrote data shorter than [`SMALL_CHUNK`]; what a cut keeps
+    /// of a chunk is not counted ([`Fs::stores_small`]).
+    small: bool,
     /// Objects whose change stamp this transaction set, and whether it
     /// created them: the stamps are set again at commit, to the checkpoint
     /// the transaction really lands in.
@@ -210,6 +213,7 @@ impl Txn {
             reads: Paged::default(),
             ranges: Paged::default(),
             grows: false,
+            small: false,
             stamps: BTreeMap::new(),
             flagged: false,
             forget: BTreeSet::new(),
@@ -291,6 +295,11 @@ impl Txn {
         self.over.insert(&key, PUT, value);
     }
     pub(crate) fn data(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
+        self.small |= !bytes.is_empty() && bytes.len() < SMALL_CHUNK;
+        self.cut_data(key, bytes);
+    }
+    /// What a file cut short keeps of its last chunk.
+    pub(crate) fn cut_data(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
         self.grows = true;
         self.over.insert(&key, DATA, bytes);
     }
@@ -1635,10 +1644,11 @@ impl<D: BlockDevice> Fs<D> {
         (content, items)
     }
 
-    /// Whether `txn` stores data shorter than [`SMALL_CHUNK`], which takes a
-    /// small run of blocks of its own.
+    /// Whether `txn` wrote data shorter than [`SMALL_CHUNK`], which takes a
+    /// small run of blocks of its own. Cutting a file short does not count,
+    /// though it may store the rest of a chunk: it takes away.
     pub fn stores_small(&self, txn: &Txn) -> bool {
-        txn.changes().any(|(_, over)| matches!(over, Change::Data(v) if !v.is_empty() && v.len() < SMALL_CHUNK))
+        txn.small
     }
 
     /// The runs of adjoining blocks that are free or waiting for reuse: each

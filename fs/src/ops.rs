@@ -771,7 +771,7 @@ impl<D: BlockDevice> Fs<D> {
                 if let Some(mut bytes) = self.chunk(&mut src, object, base, chunk)? {
                     if bytes.len() as u64 > size - base {
                         bytes.truncate((size - base) as usize);
-                        src.txn()?.data(chunk_key(object, base), bytes);
+                        src.txn()?.cut_data(chunk_key(object, base), bytes);
                     }
                 }
             }
