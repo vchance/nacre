@@ -394,9 +394,13 @@ policy) writes no commit record; the sequence number still advances. A
 checkpoint with nothing at all to write does nothing, except the first after
 an opening (below, "The root an opening reads is in doubt").
 
+A checkpoint may write pool-tree nodes and `FLUSH` before step 2 is done, so as
+not to hold them all, and write one of them again **at the same place**: no root
+names that place yet (`design-checkpoint-memory.md`).
+
 The writer never issues two writes to the same block without a completed
 flush between them: every block it has written is reused only through table 6
-(section 8). So between two flushes the writes are a set, and the device may
+(section 8), but for a pool-tree node of the checkpoint being made, above. So between two flushes the writes are a set, and the device may
 keep any subset of it, whole or torn, in any order.
 
 **Opening.** Read the label. Read all 128 slots. A slot holds a candidate if

@@ -358,6 +358,8 @@ pub(crate) struct Store<D> {
     /// Nodes of the pool's tree changed and held, while a checkpoint counts
     /// them ([`Store::writing`]).
     pub held: usize,
+    /// The most [`Store::held`] was after an entry, for the tests.
+    pub held_peak: usize,
     /// The number of the checkpoint whose pool tree is being written early: a
     /// node born in it keeps its place when it is changed again.
     pub writing: Option<u64>,
@@ -524,6 +526,7 @@ impl<D: BlockDevice> Store<D> {
             behind_bytes: 0,
             verify: true,
             held: 0,
+            held_peak: 0,
             writing: None,
             key_max: KEY_MAX,
         }
