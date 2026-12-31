@@ -248,11 +248,10 @@ fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
         }
     }
     fn write(console: &Console, turn: &Turn) {
-        // Bounded: two lines cannot call for more turns than these.
-        for _ in 0..3 {
-            if !turn.take() {
-                break;
-            }
+        while {
+            let _line = console.lock();
+            turn.take()
+        } {
             {
                 let mut line = console.lock();
                 while let Some(piece) = line.next_piece(&Nothing) {
@@ -261,6 +260,7 @@ fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
                 }
                 turn.drained();
             }
+            let _line = console.lock();
             if !turn.give_up() {
                 break;
             }
@@ -268,18 +268,20 @@ fn loom_nothing_appended_is_left_with_nobody_to_write_it() {
     }
     loom::model(|| {
         let shared = Arc::new((crate::sync::blocking_locks(Console::new), Turn::new()));
-        shared.0.lock().out.push(0, 0, b"a\n");
-        shared.1.appended();
+        let append = |console: &Console, turn: &Turn, text: &[u8]| {
+            let mut line = console.lock();
+            line.out.push(0, 0, text);
+            turn.appended();
+        };
+        append(&shared.0, &shared.1, b"a\n");
         let other = {
             let shared = shared.clone();
             thread::spawn(move || write(&shared.0, &shared.1))
         };
-        shared.0.lock().out.push(0, 0, b"b\n");
-        shared.1.appended();
+        append(&shared.0, &shared.1, b"b\n");
         write(&shared.0, &shared.1);
         other.join().expect("writer");
         assert!(!shared.0.lock().pending(&Nothing));
-        // That something waits may still be said, when a line was written before
-        // it was said so: that costs a look and no line.
+        assert!(!shared.1.waits());
     });
 }

@@ -10,7 +10,7 @@ use core::fmt::{self, Write};
 
 use crate::serial::{Break, SerialLine};
 use crate::sync::atomic::AtomicBool;
-use crate::sync::atomic::Ordering::SeqCst;
+use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 /// Bytes of the queue of what programs print, headers included.
 pub const QUEUE: usize = 4096;
@@ -53,11 +53,12 @@ pub enum Pushed {
 
 /// Whose turn it is to write, and whether there is anything to.
 ///
-/// Nothing appended is left with nobody to look: an append says so after it
-/// has let the console lock go, the writer says there is nothing more under
-/// that lock, and looks once more after it has given up its turn.
+/// All of it changes only under the console lock, so that there is one order
+/// of appends and turns: nothing appended is left with nobody to look. What
+/// [`Turn::waits`] says without the lock is a hint, good enough to decide
+/// whether to take it.
 pub struct Turn {
-    /// Something may wait to be written.
+    /// Something waits to be written.
     unwritten: AtomicBool,
     /// A core was woken to write and has not looked yet.
     woken: AtomicBool,
@@ -77,42 +78,45 @@ impl Turn {
     }
 
     pub fn waits(&self) -> bool {
-        self.unwritten.load(SeqCst)
+        self.unwritten.load(Acquire)
     }
 
-    /// After an append, the console lock let go: whether to wake a core. One
-    /// is woken for however many lines come before it looks.
+    /// With the console lock, at an append: whether to wake a core once it is
+    /// let go. One is woken for however many lines come before it looks.
     pub fn appended(&self) -> bool {
-        self.unwritten.store(true, SeqCst);
-        !self.woken.swap(true, SeqCst)
+        self.unwritten.store(true, Release);
+        let wake = !self.woken.load(Relaxed);
+        self.woken.store(true, Relaxed);
+        wake
     }
 
-    /// Takes the turn, if there is something to write and nobody is at it.
+    /// With the console lock: takes the turn, if there is something to write
+    /// and nobody is at it.
     pub fn take(&self) -> bool {
-        if !self.waits() || self.writing.swap(true, SeqCst) {
+        if !self.unwritten.load(Relaxed) || self.writing.load(Relaxed) {
             return false;
         }
+        self.writing.store(true, Relaxed);
         // From here an append wakes again.
-        self.woken.store(false, SeqCst);
+        self.woken.store(false, Relaxed);
         true
     }
 
-    /// Nothing is left. Only under the console lock, which every append holds.
+    /// With the console lock: nothing is left.
     pub fn drained(&self) {
-        self.unwritten.store(false, SeqCst);
+        self.unwritten.store(false, Release);
     }
 
-    /// Something is left that is not under the lock: the screen's.
+    /// With the console lock: something is left that is not in the queues,
+    /// the screen's.
     pub fn more(&self) {
-        self.unwritten.store(true, SeqCst);
+        self.unwritten.store(true, Release);
     }
 
-    /// Gives the turn up; whether something waits.
+    /// With the console lock: gives the turn up; whether something waits.
     pub fn give_up(&self) -> bool {
-        // Both are read-modify-writes, so that a core whose `take` found the
-        // turn held came before this, and what it said is seen here.
-        self.writing.swap(false, SeqCst);
-        self.unwritten.fetch_or(false, SeqCst)
+        self.writing.store(false, Relaxed);
+        self.unwritten.load(Relaxed)
     }
 }
 

@@ -158,8 +158,11 @@ impl<H: Host> Scheduler<H> {
         }
         self.console_write();
         if self.deferred.load(Acquire) {
-            let pushed = self.console.lock().out.push(badge, H::log_head(), text);
-            self.output_queued();
+            let mut console = self.console.lock();
+            let pushed = console.out.push(badge, H::log_head(), text);
+            let wake = self.turn.appended();
+            drop(console);
+            self.output_queued(wake);
             return Ok((pushed != Pushed::Full).then_some(taken));
         }
         let mut console = self.console.lock();

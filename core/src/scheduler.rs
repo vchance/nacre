@@ -2369,10 +2369,9 @@ impl<H: Host> Scheduler<H> {
             H::screen_break();
         }
         H::log(message);
+        let wake = deferred && self.turn.appended();
         drop(console);
-        if deferred {
-            self.output_queued();
-        }
+        self.output_queued(wake);
     }
 
     /// Gives thread `i` the results of a call that has them, or notes that it

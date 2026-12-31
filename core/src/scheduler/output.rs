@@ -51,9 +51,13 @@ impl<H: Host> Scheduler<H> {
         self.turn.waits()
     }
 
-    /// Something was appended, the console lock let go.
-    pub(super) fn output_queued(&self) {
-        if self.turn.appended() {
+    /// Wakes a core to write, if `Turn::appended` said so: the console lock
+    /// let go.
+    pub(super) fn output_queued(&self, wake: bool) {
+        if wake {
+            // The append is seen by a core that says it sleeps after this
+            // looks whether it does.
+            crate::sync::atomic::fence(SeqCst);
             H::wake_writer();
         }
     }
@@ -61,7 +65,10 @@ impl<H: Host> Scheduler<H> {
     /// Writes one piece to the port and one to the screen, unless another
     /// core is writing; whether this core should go on.
     pub fn write_piece(&self) -> bool {
-        if !self.turn.take() {
+        if !self.turn.waits() || !{
+            let _console = self.console.lock();
+            self.turn.take()
+        } {
             return false;
         }
         let from = H::now();
@@ -80,14 +87,16 @@ impl<H: Host> Scheduler<H> {
                 self.turn.drained();
             }
         }
-        if H::screen_piece() {
-            self.turn.more();
-        }
+        let screen = H::screen_piece();
         let now = H::now();
         self.written_at.store(now, Relaxed);
         // Only the writer adds to these.
         self.pieces.fetch_add(1, Relaxed);
         self.longest_piece.fetch_max(now.saturating_sub(from), Relaxed);
+        let _console = self.console.lock();
+        if screen {
+            self.turn.more();
+        }
         self.turn.give_up()
     }
 
