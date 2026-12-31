@@ -102,3 +102,5 @@ fn main(pages: usize) {
     let both = take("msix (default)", message(FUNCTION), true) & take("msi", message_msi(FUNCTION), false);
     println!("msitest: {}", if both { "both taken" } else { "FAILED" });
 }
+
+const _: () = assert!(user::mapping::apart(&[&[BAR_AT]]));
