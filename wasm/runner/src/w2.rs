@@ -19,12 +19,8 @@ const _: () = assert!(nacre_rt::mapping::apart(&[pool::SPOTS, start::SPOTS, file
 fn main(argument: usize) {
     // SAFETY: the shell starts this program with a start block or with 0.
     let start = unsafe { start::adopt(argument) };
-<<<<<<< HEAD
-    let code = match (setup(), arguments(start.as_ref(), "w2"), folders_but(start.as_ref(), &["component"])) {
-=======
     nacre_wasm_runner::console::probe();
-    let code = match (setup(), arguments(start.as_ref(), "w2"), folders(start.as_ref())) {
->>>>>>> wasm-fs
+    let code = match (setup(), arguments(start.as_ref(), "w2"), folders_but(start.as_ref(), &["component"])) {
         // SAFETY: CLI is the component this build was made with, compiled by our own tool (scripts/wasm-build.sh).
         (Ok(engine), Ok(args), Ok(fs)) => unsafe { command(&engine, "w2", CLI, args, &fs) },
         (Err(e), _, _) => refuse("w2", &alloc::format!("no engine: {e:#}")),
