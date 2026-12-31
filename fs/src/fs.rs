@@ -2142,6 +2142,11 @@ impl<D: BlockDevice> Fs<D> {
     /// held, and flushes: they are written again, in the same places, if they
     /// change again, and no block is written twice between flushes.
     fn spill(&mut self, k: u64) -> Result<(), Error> {
+        // A node written early keeps its place and must never be released,
+        // which would make the place free at once: only a frozen tree does
+        // not merge, remove or give up its root.
+        debug_assert!(self.pool.frozen, "nodes written early from a tree that may release them");
+        self.st.held_peak = self.st.held_peak.max(self.st.held);
         if self.st.held <= self.spill_nodes {
             return Ok(());
         }
@@ -2157,6 +2162,12 @@ impl<D: BlockDevice> Fs<D> {
     #[doc(hidden)]
     pub fn set_spill_nodes(&mut self, most: usize) {
         self.spill_nodes = most;
+    }
+
+    /// For a test: the most changed nodes a checkpoint held after an entry.
+    #[doc(hidden)]
+    pub fn held_peak(&self) -> usize {
+        self.st.held_peak
     }
 
     fn checkpoint_now(&mut self) -> Result<u64, Error> {
