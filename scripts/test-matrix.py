@@ -4929,7 +4929,8 @@ TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
-FULL_USB_PLACES = 31  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
+# 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
+FULL_USB_PLACES = 29  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
 USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
@@ -6670,7 +6671,7 @@ SHELL_FREE = 41
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((31, SHELL_FREE), (31, SHELL_FREE))
+FULL_PLACES = ((29, SHELL_FREE), (29, SHELL_FREE))
 
 
 def shell_files_machine():
