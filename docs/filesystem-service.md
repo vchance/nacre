@@ -615,8 +615,16 @@ several requests of the service's own loop, with others served between them, is
 work for later.
 
 Not bounded by any of this: **a pool with its free space in very many pieces**.
-The map of it is in memory, 8 bytes a free or waiting run just after opening
-and 12 to 16 in use (21 where it has thinned out badly; calculated), and it
+The map of it is in memory, in sorted slices kept full (`fs/src/runs.rs`):
+about 8 bytes a free or waiting run just after opening, 9.6 to 12 as it
+changes (measured on the map alone at 75,000 to 600,000 runs taken and given
+back at random, run 52985661911, with what the heap gives each block counted
+and about 48 bytes a slice for the tree of slices, which may be twice that:
+0.3 bytes a run more at most), and at most about 16 (calculated: a slice that
+loses an entry below 159 takes from its neighbours or goes into them, so it
+costs at most its 2 KiB block for 129 entries or more; not so the two slices at
+a map's ends, neighbours more than 16 TiB apart, or a map of a few runs). Before the slices were kept full it was 13
+to 16 in use (run 52985165267), and each operation took about as long or longer. It
 grows with the runs. A checkpoint writes the changed nodes of the pool's tree
 early past 32 of them (`docs/design-checkpoint-memory.md`), so what it holds
 no longer grows with them.
@@ -633,15 +641,17 @@ reach the end of either budget, which only `heap/tests/blocks.rs` covers; `bound
 
 | Budget | Runs, about (calculated) |
 | --- | --- |
-| 32 MiB | 130,000 to 210,000 |
-| 48 MiB | 930,000 to 1,500,000 |
-| 64 MiB | 1,700,000 to 2,800,000 |
+| 32 MiB | 170,000 to 210,000 |
+| 48 MiB | 1,200,000 to 1,500,000 |
+| 64 MiB | 2,300,000 to 2,800,000 |
 
-The larger figure takes 12.7 bytes a run, the smaller 21, the worst the map
-comes to where it has thinned out; both take 23,400 KiB for the rest. 12.7 and
+The larger figure takes 12.7 bytes a run, the smaller 16, the most the map
+comes to; both take 23,400 KiB for the rest. 12.7 and
 23,400 are from two measurements of this load in a larger budget: 27,376 KiB
 at 315,000 runs (run 52959206758, the test's `RUNS` at 320,000 on a branch
-since deleted) and 30,840 at 591,000 (run 52959203809). Nothing has been run
+since deleted) and 30,840 at 591,000 (run 52959203809), made before the slices
+were kept full; the same load at 591,000 now takes 30,648 (run 52985665241):
+its runs are mostly made in order, where nothing was to be had. Nothing has been run
 near the figures of the table. In a simulated year about 200
 runs came of each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
