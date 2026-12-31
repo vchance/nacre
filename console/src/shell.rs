@@ -27,7 +27,14 @@ Ctrl-]      take the terminal back
 
 /// The rest of it, where there is a file system.
 const FILE_HELP: &str = "files [folder]       the files of a folder
-show <file>          what is in a file
+show <file> [n]      what is in a file, or was in its version n
+versions <file>      its earlier versions; of a folder, the names gone from it
+restore <file> [n]   bring a version back; without n, a removed file
+info <file>          its size, times, versions and marks
+access               what running programs were given to read
+                     in `files`, * is a file changed since it was made; one
+                     that `copy`, `fetch` or `restore` replaced has none
+                     files of a removed folder are not listed, but kept
 write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 folder <path>        make a folder
@@ -110,6 +117,8 @@ pub enum Command<'a> {
     Off,
     Log,
     File(FileCommand<'a>),
+    /// What running programs were handed of the files.
+    Access,
     Net(NetCommand<'a>),
     Date(DateCommand),
     /// `stick`, which is gone.
@@ -373,6 +382,13 @@ pub fn in_shells(folder: &str, name: &str) -> bool {
 pub enum FileCommand<'a> {
     List(At<'a>),
     Show(At<'a>),
+    /// The file as the version of that number has it.
+    ShowVersion(At<'a>, u64),
+    /// The versions of a file, or the names gone from a folder.
+    Versions(At<'a>),
+    /// The version to bring back; none for the newest of a file not there.
+    Restore(At<'a>, Option<u64>),
+    Info(At<'a>),
     /// The path, and the line that becomes all the file holds.
     Write(At<'a>, &'a str),
     /// The path, and whether a `/` ended it: it is then to be a folder.
@@ -395,6 +411,8 @@ pub enum ParseError {
     Extra,
     /// Not a program number.
     Number,
+    /// Not the number of a version.
+    Version,
     /// A program name longer than [`NAME`].
     Name,
     /// Not a day and a time in the form `date set` takes.
@@ -430,6 +448,7 @@ impl ParseError {
             ParseError::Missing => "argument missing",
             ParseError::Extra => "too many arguments",
             ParseError::Number => "not a program number",
+            ParseError::Version => "not a version number",
             ParseError::Name => "name too long",
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
@@ -507,6 +526,24 @@ impl<'a> Words<'a> {
     }
 }
 
+impl FileCommand<'_> {
+    /// Whether it may change anything.
+    pub fn changes(&self) -> bool {
+        !matches!(self, Self::List(_) | Self::Show(_) | Self::ShowVersion(..) | Self::Versions(_) | Self::Info(_))
+    }
+}
+
+/// The number of a version, if the line has another word.
+fn version(words: &mut Words<'_>) -> Result<Option<u64>, ParseError> {
+    let Some(word) = words.next() else {
+        return Ok(None);
+    };
+    match word.parse() {
+        Ok(number) if number != 0 && word.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(number)),
+        _ => Err(ParseError::Version),
+    }
+}
+
 /// Parses one line, without its `\n`. Words are separated by spaces or tabs;
 /// a name with blanks goes in quotes ([`Words::name`]).
 pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
@@ -543,7 +580,21 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "off" => Command::Off,
         "log" => Command::Log,
         "files" => Command::File(FileCommand::List(At::typed(words.path()?.unwrap_or("")))),
-        "show" => Command::File(FileCommand::Show(a_file(words.needed()?)?)),
+        "show" => {
+            let at = a_file(words.needed()?)?;
+            match version(&mut words)? {
+                // Nothing of the shell's own is shown as it was.
+                Some(number) => Command::File(FileCommand::ShowVersion(ours(at)?, number)),
+                None => Command::File(FileCommand::Show(at)),
+            }
+        }
+        "versions" => Command::File(FileCommand::Versions(ours(At::typed(words.path()?.unwrap_or("")))?)),
+        "restore" => {
+            let at = ours(made(words.needed()?)?)?;
+            Command::File(FileCommand::Restore(at, version(&mut words)?))
+        }
+        "info" => Command::File(FileCommand::Info(ours(file(words.needed()?)?)?)),
+        "access" => Command::Access,
         "remove" => {
             let word = words.there()?;
             Command::File(FileCommand::Remove(ours(file(word)?)?, word.ends_with('/')))
@@ -867,6 +918,10 @@ pub trait System: Write {
     fn file(&mut self, _command: FileCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Says which running program was handed which files.
+    fn access(&mut self) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Whether there is USB to ask for a stick.
     fn has_stick(&self) -> bool {
         false
@@ -941,6 +996,10 @@ pub fn execute(
                 system.write_str(LOG_HELP)?;
             }
             system.after_help()
+        }
+        Ok(Command::Access) => {
+            let done = system.access();
+            outcome(system, done)
         }
         Ok(Command::File(command)) => {
             let done = system.file(command);

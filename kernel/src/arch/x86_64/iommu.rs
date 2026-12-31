@@ -1406,7 +1406,7 @@ pub fn route_message(line: u32, apic: u32) {
 
 impl State {
     /// One message for the claimed function `address`. The line it raises.
-    fn arm_message(&mut self, address: u32) -> Option<u32> {
+    fn arm_message(&mut self, address: u32, msi: bool) -> Option<u32> {
         if !self.remapping {
             return None;
         }
@@ -1447,7 +1447,7 @@ impl State {
         ).is_err() {
             return None;
         }
-        if !program_message(self, index, line) {
+        if !program_message(self, index, line, msi) {
             let _ = self.units[unit].as_mut()?.unit.interrupt(
                 &Mmio(registers),
                 &Frames,
@@ -1504,7 +1504,7 @@ impl State {
 }
 
 /// Writes the message address into the function's MSI or MSI-X capability.
-fn program_message(state: &mut State, index: usize, line: u32) -> bool {
+fn program_message(state: &mut State, index: usize, line: u32, msi: bool) -> bool {
     let Some(found) = state.functions[index] else {
         return false;
     };
@@ -1512,7 +1512,13 @@ fn program_message(state: &mut State, index: usize, line: u32) -> bool {
     let Some(space) = state.ecam.as_mut() else {
         return false;
     };
-    let place = pci::arm_message(space, &found.function, programmed, 0);
+    let place = pci::arm_message(
+        space,
+        &found.function,
+        programmed,
+        0,
+        if msi { pci::MessageKind::Msi } else { pci::MessageKind::MsixFirst },
+    );
     let (trace, enabled) = match place {
         Some(pci::MessagePlace::Config) => (Some(MessageTrace { offset: 0, base: 0 }), true),
         Some(pci::MessagePlace::Table { bar, offset }) => {
@@ -2017,9 +2023,9 @@ impl DmaHost for Hw {
         })
     }
 
-    fn pci_message(address: u32) -> Option<u32> {
+    fn pci_message(address: u32, msi: bool) -> Option<u32> {
         let mut state = STATE.lock();
-        state.arm_message(address)
+        state.arm_message(address, msi)
     }
 
     fn pci_message_drop(line: u32) {

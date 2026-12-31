@@ -16,7 +16,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -252,6 +252,13 @@ struct Folders {
     paths: alloc::vec::Vec<alloc::string::String>,
 }
 
+/// What a running program was handed: the paths it may read, as it opens
+/// them, and the libraries mapped into it.
+struct Handed {
+    read: alloc::vec::Vec<alloc::string::String>,
+    libraries: alloc::vec::Vec<alloc::string::String>,
+}
+
 /// A shared library to be joined to a program.
 struct Joined<'a> {
     /// What `dlopen` finds it by: its soname, or the name of its file.
@@ -337,6 +344,8 @@ struct Jobs {
     /// A command of the shell\'s own is being watched for it.
     watched: bool,
     jobs: [Option<Job>; RUNNING],
+    /// By job number, what a job was handed of the files.
+    handed: alloc::vec::Vec<(u32, Handed)>,
     /// Derived grants that are to be taken away and have not been: asked again
     /// at the next `reap`, since the service keeps only so many.
     stale: alloc::vec::Vec<u64>,
@@ -711,6 +720,17 @@ impl Jobs {
         let (domain, budget, status) = self.start(start).inspect_err(|_| self.failed += 1)?;
         self.number += 1;
         self.started += 1;
+        // What it was handed, for `access`; those of ended jobs go.
+        let jobs = &self.jobs;
+        self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
+        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|path| path.as_str()));
+        let read = read.chain(start.files.iter().map(|(path, _)| *path));
+        let handed: alloc::vec::Vec<alloc::string::String> = read.map(Into::into).collect();
+        let libraries: alloc::vec::Vec<alloc::string::String> =
+            start.libraries.iter().map(|l| alloc::string::String::from_utf8_lossy(l.name).into_owned()).collect();
+        if !handed.is_empty() || !libraries.is_empty() {
+            self.handed.push((self.number, Handed { read: handed, libraries }));
+        }
         self.jobs[start.place] = Some(Job {
             number: self.number,
             name: start.name,
@@ -1057,9 +1077,13 @@ impl Jobs {
             | FileCommand::Show(at)
             | FileCommand::Write(at, _)
             | FileCommand::Remove(at, _)
-            | FileCommand::Folder(at) => (at, None),
+            | FileCommand::Folder(at)
+            | FileCommand::ShowVersion(at, _)
+            | FileCommand::Versions(at)
+            | FileCommand::Restore(at, _)
+            | FileCommand::Info(at) => (at, None),
         };
-        let changes = !matches!(command, FileCommand::List(_) | FileCommand::Show(_));
+        let changes = command.changes();
         // The second name first: the session that is kept is then `at`'s.
         let to_stick = match to {
             Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
@@ -1091,6 +1115,9 @@ impl Jobs {
                     FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
                     FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
                     FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
+                    FileCommand::ShowVersion(..) | FileCommand::Versions(_) | FileCommand::Info(_) => {
+                        Err(Refusal::Said("a stick keeps no versions"))
+                    }
                     _ => Err(self.stick_read_only(&called)),
                 };
                 done.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))
@@ -1415,6 +1442,35 @@ impl System for Jobs {
         self.attended(|shell| shell.file_watched(command))
     }
 
+    fn access(&mut self) -> Result<(), Refusal> {
+        // One that ended by itself is not running.
+        self.reap();
+        let mut any = false;
+        for n in 0..self.handed.len() {
+            let number = self.handed[n].0;
+            let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { read: Default::default(), libraries: Default::default() });
+            let said = (|| {
+                writeln!(self, "{number} {}", job.name.text())?;
+                for (paths, how) in [(&handed.read, "read"), (&handed.libraries, "library")] {
+                    for path in paths {
+                        write!(self, "  {how}  ")?;
+                        print_bytes(self, path.as_bytes(), false)?;
+                        writeln!(self)?;
+                    }
+                }
+                Ok::<_, core::fmt::Error>(())
+            })();
+            self.handed[n].1 = handed;
+            said.map_err(|_| Refusal::Print)?;
+            any = true;
+        }
+        if !any {
+            writeln!(self, "no running program was given any file").map_err(|_| Refusal::Print)?;
+        }
+        Ok(())
+    }
+
     fn has_stick(&self) -> bool {
         self.stick
     }
@@ -1551,6 +1607,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         interrupt,
         watched: false,
         jobs: [None; RUNNING],
+        handed: alloc::vec::Vec::new(),
         stale: alloc::vec::Vec::new(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,

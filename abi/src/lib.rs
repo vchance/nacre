@@ -618,8 +618,14 @@ pub mod call {
     /// the root this range was derived from, or this object's own packed id
     /// when it is a root. Needs `rights::READ`.
     pub const RANGE_INFO: u64 = 59;
-    /// (function, destination): an interrupt the function raises by a
+    /// (function, destination, how): an interrupt the function raises by a
     /// message, in slot `destination` (version 3.9, `feature::MESSAGE`).
+    /// `how` (version 5.2) is `message::DEFAULT` (0: MSI-X if the function has
+    /// it, else MSI) or `message::MSI` (1: MSI only; a function without it is
+    /// `NOT_PERMITTED`, nothing programmed). Any other value is `INVALID`.
+    /// A function has one message at a time: delete the interrupt of the first
+    /// `MESSAGE` before asking again (dropping either turns off the function's
+    /// MSI and MSI-X both).
     /// The kernel writes one interrupt-table entry that accepts only that
     /// function's requester ID, and programs the function's MSI or MSI-X
     /// capability. `INTERRUPT_BIND` and `INTERRUPT_ACK` are the same as for
@@ -1021,10 +1027,18 @@ pub mod sched {
     pub const RESERVE: u64 = 50_000;
 }
 
+/// The third word of `call::MESSAGE` (version 5.2).
+pub mod message {
+    /// MSI-X if the function has it, else MSI: what the call did before 5.2.
+    pub const DEFAULT: u64 = 0;
+    /// MSI only.
+    pub const MSI: u64 = 1;
+}
+
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 5;
-pub const VERSION_MINOR: u64 = 1;
+pub const VERSION_MINOR: u64 = 2;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
