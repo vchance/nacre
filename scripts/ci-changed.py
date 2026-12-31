@@ -86,7 +86,7 @@ def self_test():
     assert on("core/src/elf.rs") == set()
     assert on("kernel/src/arch/x86_64/options.rs") == {"secureboot"}
     assert on("kernel/src/arch/x86_64/nvmesave.rs") == on("report/src/nvme.rs") == {"sticks"}
-    assert on("kernel/src/arch/x86_64/iommu.rs") == on("pci/src/placement.rs") == {"sticks"}
+    assert on("kernel/src/arch/x86_64/iommu.rs") == on("pci/src/placement.rs") == on("iommu/src/share.rs") == {"sticks"}
     assert on("kernel/src/arch/x86_64/user.s") == {"kvm"}
     assert on("docs/a.md", "ring/src/lib.rs", "tls/src/lib.rs") == {"loom", "outside"}
     # A name that only holds one of these is another file.

@@ -618,8 +618,9 @@ shared. As built:
   it. The kernel writes nothing to `USBLEGCTLSTS`. An owner that is the
   operating system does not count, so our own driver having had it refuses
   nothing. Of class `0c03` only an xHCI may be held off at all.
-  Each page of it that is read is judged first (`pci::judge`): the size of the
-  BAR is not known by then, and the next controller's may begin 16 KiB on.
+  What is read is judged first (`pci::judge`), from the base to the end of the
+  page read and no further: the size of the BAR is not known by then, and the
+  next controller's may begin 16 KiB on.
 - **Nothing measures a USB controller before its claim**: `PCI_INFO` with a
   `which` other than zero gives nothing for class `0c03`, since measuring
   writes it. Before a claim it measures only a virtio endpoint that may be
