@@ -481,41 +481,6 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
-
-/// The second label of a pool that ends before its device does, when the
-/// first does not read: a label that names the block it lies in as its pool's
-/// last, and the pool whose root is in ring A, which begins where it does on a
-/// device of any size. Without such a root nothing is searched, so a disk that
-/// is not ours is not read through. Looks from the device's end down.
-#[inline(never)]
-fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label> {
-    /// Blocks read at once, no more than a ring has.
-    const STEP: u64 = 64;
-    let blocks = dev.info().blocks;
-    let geo = Geometry::new(blocks)?;
-    let mut buf = alloc::vec![0u8; STEP as usize * BLOCK];
-    dev.read(geo.slot(0, 0), &mut buf).ok()?;
-    let pool = buf.chunks_exact(BLOCK).find_map(|slot| RootRecord::decode(slot, verify).ok().flatten())?.pool;
-    let mut end = blocks;
-    while end > 0 {
-        let from = end.saturating_sub(STEP);
-        let whole = dev.read(from, &mut buf[..(end - from) as usize * BLOCK]).is_ok();
-        for at in (from..end).rev() {
-            let block = &mut buf[(at - from) as usize * BLOCK..][..BLOCK];
-            // One block that does not read does not hide its neighbours.
-            if !whole && dev.read(at, block).is_err() {
-                continue;
-            }
-            if let Ok(label) = Label::decode(block) {
-                if label.pool == pool && label.blocks == at + 1 {
-                    return Some(label);
-                }
-            }
-        }
-        end = from;
-    }
-    None
-}
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;
@@ -697,12 +662,7 @@ impl<D: BlockDevice> Fs<D> {
                 Err(_) => {}
             }
         }
-        // A pool smaller than its device (the partition grew, or an image was
-        // copied to a larger one) has its second label inside the device.
-        let label = match label {
-            Ok(label) => label,
-            Err(error) => find_second_label(&mut dev, verify).ok_or(error)?,
-        };
+        let label = label?;
         if label.blocks > info.blocks {
             return Err(Error::Corrupt("the device is smaller than its label says"));
         }
@@ -975,6 +935,11 @@ impl<D: BlockDevice> Fs<D> {
     /// give up ([`Error::TooManyPieces`]), for a log. Each is counted once.
     pub fn take_kept_commits(&mut self) -> usize {
         core::mem::take(&mut self.left_unsaid)
+    }
+
+    /// [`PoolInfo::given_up_for_room`] alone, which costs nothing.
+    pub fn given_up_for_room(&self) -> u64 {
+        self.given_up_for_room
     }
 
     /// What the pool is.

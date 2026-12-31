@@ -1280,7 +1280,7 @@ fn run_service<D: Rewirable>(
             if kept > 0 {
                 println!("files: {kept} more of the kept commits hold too many pieces of the drive to be given up here");
             }
-            if !told_room && server.service.fs().is_some_and(|fs| fs.info().given_up_for_room > 0) {
+            if !told_room && server.service.fs().is_some_and(|fs| fs.given_up_for_room() > 0) {
                 told_room = true;
                 println!("files: the drive is short of room; the oldest history is being given up to make it");
             }
