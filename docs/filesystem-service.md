@@ -549,7 +549,7 @@ commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
 deleting files nor time brings that space back; a host that opens the pool
 without the bound can give the commit up, and should then
 make checkpoints until nothing waits: the runs it frees are otherwise the
-service's to take up, 8,192 a checkpoint. It happens to a file of very many
+service's to take up, 16,384 a checkpoint (tried with 150,000). It happens to a file of very many
 pieces that was removed, once retention has thinned the commits of the
 removal's pieces. Format 2, which no program makes, is not bounded so.
 
@@ -559,12 +559,12 @@ each:
 
 | Road | Bound |
 | --- | --- |
-| Chunks no kept commit holds (of a file without history, or written since the last kept commit), removed, cut off or written over by a change | A change brings at most 4,096 items (a transaction) or 2,048 chunks (a piece of a removal or truncation); a checkpoint is made first when more than 8,192 runs wait to be written |
+| Chunks no kept commit holds (of a file without history, or written since the last kept commit), removed, cut off or written over by a change | A change brings at most 4,096 items (a transaction) or 2,048 chunks (a piece of a removal or truncation); after the change that takes what was given up and not written past 8,192, a checkpoint is made before the next |
 | Chunks written over, found as a checkpoint writes the new data | The data not yet written: 2 MiB, and one transaction's 2 MiB |
 | Nodes of the trees replaced | The changed nodes held: 2 MiB, then a checkpoint |
 | History given up, for space or by retention | A checkpoint between commits when more than 8,192 runs wait |
 | One commit given up | 16,384 runs, or it is kept |
-| Runs whose wait is over, made free | 8,192 a checkpoint; the rest wait for the next |
+| Runs whose wait is over, made free | 16,384 a checkpoint; the rest wait for the next |
 
 Nothing else frees blocks: a rename replaces nothing, the end of a grant or
 session drops transactions that have written nothing to the pool, a name of a
@@ -580,9 +580,13 @@ real one. Cutting such a change into
 several requests of the service's own loop, with others served between them, is
 work for later.
 
-Not bounded by any of this: the pool's map of its free space (more the more
-pieces it is in), the list of kept commits (8 bytes and its place each), and
-each grant's count of what it stored. A format 2 pool, which no program makes,
+Not bounded by any of this: the pool's map of its free space, 8 bytes a free
+or waiting run just after opening and, as the drive is used, 12 to 16 (21 where
+it has thinned out badly; calculated). The service opens some 2 million runs
+and has room to work with about 1 million; a drive can have that many only with
+more than 8 GiB in pieces of one block. Nor the
+list of kept commits (8 bytes and its place each) or each grant's count of what
+it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
 gets format 2:** giving up history there walks more than the 2 MiB of cached
 nodes hold, and reads them again each time: a history of a file of 10,000

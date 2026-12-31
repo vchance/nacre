@@ -18,6 +18,7 @@ mod bar;
 mod cap;
 mod dt;
 mod ecam;
+mod placement;
 mod scan;
 
 pub use bar::{Bar, BarKind, Bars, read_bars, size_bars};
@@ -28,6 +29,7 @@ pub use cap::{
 };
 pub use dt::{Host, Space, WINDOWS, Window, device_tree_hosts};
 pub use ecam::{Ecam, mcfg};
+pub use placement::{Refusal, Span, at_most, command_after, judge, ram_like};
 pub use scan::{Below, Function, Header, enumerate, enumerate_every_bus};
 
 /// A function's address: segment (domain), bus, device and function.
