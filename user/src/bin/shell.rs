@@ -740,7 +740,12 @@ impl Jobs {
                 }
                 Err(error) => {
                     let _ = delete(lent);
-                    self.kept_back = true;
+                    // "With --mem it may have more" is true only if this program alone would have fitted: the rest of the
+                    // shell's memory is what is kept for programs that were asked for.
+                    if let Ok(alone) = split(BUDGET, start.pages) {
+                        let _ = delete(alone);
+                        self.kept_back = true;
+                    }
                     return Err(why(error));
                 }
             }
@@ -1961,8 +1966,10 @@ impl System for Jobs {
             return Err(Refusal::Said("--policy takes a program that is a file"));
         }
         let Some(place) = self.free_place() else {
-            self.failed += 1;
-            return Err(run_said(RunError::NoRoom));
+            return Err(self.cannot(format_args!(
+                "no room to start it: {} programs run already, the most this shell has places for (end one, or wait for one to end)",
+                self.running_most
+            )));
         };
         // The path as typed, then the words after it.
         let mut arguments = alloc::vec::Vec::new();
@@ -2027,8 +2034,10 @@ impl System for Jobs {
                     nacre_start::wasm::File::Compiled(made) => {
                         shell.component_fits(&launch, &made)?;
                         if pages < COMPONENT_LEAST / 4096 {
+                            // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
+                            let how = if shell.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
                             return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly component needs more memory than this run has ({} KiB): give it --mem 8M or more (the runner, its stacks and its heap do not fit in less; a larger component needs more)",
+                                "a compiled WebAssembly component needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger component needs more)",
                                 pages * 4
                             )));
                         }
