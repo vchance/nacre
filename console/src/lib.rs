@@ -12,6 +12,7 @@
 //! - [`stream`]: text through memory a program shares.
 //! - [`shell`]: a command parser and the shell's built-ins over a
 //!   [`shell::System`].
+//! - [`policy`]: what a policy file lets a program reach; [`toml`] reads it.
 //!
 //! No heap, no `unsafe`, no system calls. Messages and typed input are
 //! untrusted: nothing here panics on any of them.
@@ -22,6 +23,7 @@ pub mod date;
 pub mod keyboard;
 mod line;
 pub mod pace;
+pub mod policy;
 pub mod protocol;
 pub mod render;
 mod ring;
@@ -30,6 +32,7 @@ mod settle;
 pub mod shell;
 pub mod stream;
 pub mod terminal;
+pub mod toml;
 mod transmit;
 pub mod uart;
 pub mod alias;

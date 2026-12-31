@@ -1,0 +1,8 @@
+[permissions]
+fs.read = [
+"/a",
+"${nope}/x"]
+[determinism]
+enabled = false
+[signature]
+required = false
