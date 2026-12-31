@@ -410,13 +410,15 @@ fn options() -> FormatOptions {
     FormatOptions { pool: *b"file fuzz pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() }
 }
 
-/// A pool as it was formatted, one of each size; the damage target has each
-/// in format version 2 as well.
+/// A pool as it was formatted, one of each size, in format version 1: the file
+/// service does not serve version 2 (`refuse_version_2`, `open_pool` says
+/// `Version(2)`), so an image of it fuzzed nothing and ended the run at its
+/// first input (`files_damage`, from 2026-12-30).
 fn image(size: usize) -> &'static [u8] {
-    static IMAGES: [OnceLock<Vec<u8>>; 6] = [const { OnceLock::new() }; 6];
+    static IMAGES: [OnceLock<Vec<u8>>; 3] = [const { OnceLock::new() }; 3];
     IMAGES[size].get_or_init(|| {
-        let options = FormatOptions { version: 1 + size as u32 / 3, ..options() };
-        let blocks = [256, 384, 1024][size % 3];
+        let options = FormatOptions { version: 1, ..options() };
+        let blocks = [256, 384, 1024][size];
         let fs = Fs::format(MemDevice::new(blocks), options).unwrap();
         fs.into_device().into_image()
     })
@@ -2322,7 +2324,7 @@ fn call(rig: &Rig, input: &mut Input, slot: usize) -> Call {
 
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
-    let mut rig = Rig::new(input.below(if DAMAGE { 6 } else { 3 }));
+    let mut rig = Rig::new(input.below(3));
     let first = input.byte();
     rig.open(Rights::ALL.0, 0);
     let second = if first & 1 == 0 { Rights::ALL.0 } else { rights(&mut input) };
