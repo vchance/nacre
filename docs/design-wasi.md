@@ -57,13 +57,18 @@ such a policy.
 | An engine of our own | Small | Years, and the component model is the hard part | No |
 
 **What the engine asks of a system.** With `signals_based_traps` off and no `custom-virtual-memory`, the platform file
-of 48.0.6 leaves two functions: read and write a thread-local pointer, with two slots when async components are on. Its
+of 48.0.6 leaves two functions: read and write a thread-local pointer, with two slots when async components are on
+(the platform header of 48.0.12 agrees; **unverified:** whether loading a Pulley file needs virtual memory, which would add more). Its
 locks panic when two threads meet unless we supply our own, so **the runner uses one thread for the engine**. The
 feature `component-model-async` does not switch `std` on. The features `cranelift`, `wave`, `threads` and `cache` do, so
 the runner has none of them.
 
-**Version.** 48, the long-term line that watoots already pins, so both projects follow one set of security fixes.
-Async components stand in Wasmtime's top support tier on its main branch; whether that holds for 48 was not checked.
+**Version.** 48, the long-term line that watoots already pins (every multiple of 12 is one, with 24 months of support:
+<https://docs.wasmtime.dev/stability-release.html>), so both projects follow one set of security fixes. The newest 48
+patch on 2026-12-31 is 48.0.12 (security fixes, 2026-12-17; <https://github.com/bytecodealliance/wasmtime/releases>);
+the latest line is 52. The text below was read at 48.0.6; use the newest 48 patch. **Support tier of async: unverified.**
+`docs/stability-tiers.md` at v48.0.12 does not mention async or WASIp3 (only the component model, tier 1), so the claim
+that they stand in the top tier is not confirmed for 48.
 `no_std` is tier 2 as a feature, the bare x86-64 target tier 3.
 
 **Not used: `wasmtime-wasi`.** Its 0.3 module needs tokio, and says of itself that it is experimental and that fixes
@@ -233,7 +238,7 @@ the one with other users, and Nacre already vendors.
 
 | Program | State |
 |---|---|
-| Rust, target `wasm32-wasip3` | Tier 2, so installable. The first guest |
+| Rust, target `wasm32-wasip3` | Tier 2, stable since Rust 1.100 (2026-11-12), so no nightly is needed (<https://doc.rust-lang.org/stable/rustc/platform-support/wasm32-wasip3.html>, <https://component-model.bytecodealliance.org/design/migrating-to-p3.html>). Whether the `wasm-component-ld` that stable bundles suits the newest `wit-bindgen` is unverified. The first guest |
 | C and C++ | wasi-sdk 34 has the 0.3 system files, by watoots' notes |
 | Python | CPython 3.14 supports WASI 0.1 officially and has skipped 0.2 to go to 0.3. No confirmation was found that 0.3 works. `componentize-py` is reported to support it through generated bindings |
 | JavaScript | watoots runs it as a 0.2 component. 0.3 not checked |
@@ -256,7 +261,8 @@ one command more: the same for each changed file, in transactions. Two limits: h
 
 | Limit | Today | Needed |
 |---|---|---|
-| Memory of a `run` program | 2 MiB | An option. 64 MiB and more for an interpreter |
+| Memory of a `run` program | 2 MiB by default; `run --mem` already sets it on master (`shell.rs`), out of the shell's 16 MiB | 64 MiB and more for an interpreter does not fit the shell's 16 MiB: the shell's share must grow |
+| Size of a program file | 4 MiB (`user/src/bin/shell/storage.rs`) | The runner must fit, or the limit is raised |
 | Domains | 16; the shell's share is planned as itself and 2 programs | Runner and gate fill it: **one agent at a time** |
 | Threads in a budget by default | 4 | Enough |
 | File sessions | 8, whole machine | One for each run |
