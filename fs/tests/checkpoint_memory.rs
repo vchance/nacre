@@ -211,7 +211,7 @@ fn measure() {
             for n in (round * 8 + 1..CHUNKS).step_by(128) {
                 fs.write(&mut txn, &handle, n << 12, &[3; 4096]).unwrap();
             }
-            fs.commit(txn, Durability::Memory).unwrap();
+            fs.commit(txn, Durability::Atomic).unwrap();
             let start = std::time::Instant::now();
             fs.checkpoint().unwrap();
             let took = start.elapsed().as_secs_f64();
