@@ -291,6 +291,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "liblist"
+path = "fuzz_targets/liblist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "linker"
 path = "fuzz_targets/linker.rs"
 test = false

@@ -104,13 +104,61 @@ pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(),
     let _ = session.close();
     made?;
     let mut incoming = Incoming::start_in(parent, name, grant)?;
-    for piece in bytes.chunks(PIECE) {
+    for piece in bytes.chunks(COPY_PIECE) {
         if let Err(failure) = incoming.write(piece) {
             incoming.abandon();
             return Err(failure);
         }
     }
     incoming.finish()
+}
+
+/// Removes `name` from the folder `parent` of the top one, if it is there.
+pub fn discard(grant: u64, parent: &str, name: &str) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = folder(&mut session, 0, parent)
+        .and_then(|dir| remove_if_there(&mut session, dir, 0, name))
+        .map_err(said);
+    let _ = session.close();
+    done
+}
+
+/// Removes every file of the folder `parent` of the top one whose name `mine`
+/// takes.
+pub fn discard_all(grant: u64, parent: &str, mine: fn(&str) -> bool) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = (|| {
+        let dir = match folder(&mut session, 0, parent) {
+            Ok(dir) => dir,
+            Err(Error::Status(status::NOT_FOUND)) => return Ok(()),
+            Err(error) => return Err(said(error)),
+        };
+        let mut last = [0u8; 255];
+        let mut last_len = 0;
+        // Not on the stack, which is small.
+        let mut entries = vec![0; PIECE];
+        loop {
+            let (bytes, more) = session.list_stat(dir, 0, &last[..last_len], &mut entries).map_err(said)?;
+            let mut rest = &entries[..bytes];
+            let mut found: Vec<String> = Vec::new();
+            let mut seen = false;
+            while let Some((entry, next)) = proto::listed(rest) {
+                found.extend(core::str::from_utf8(entry.name).ok().filter(|name| mine(name)).map(String::from));
+                last[..entry.name.len()].copy_from_slice(entry.name);
+                last_len = entry.name.len();
+                seen = true;
+                rest = next;
+            }
+            for name in found {
+                remove_if_there(&mut session, dir, 0, &name).map_err(said)?;
+            }
+            if !more || !seen {
+                return Ok(());
+            }
+        }
+    })();
+    let _ = session.close();
+    done
 }
 
 const IN_THE_WAY: &str = "a file is called .nacre: rename it";
@@ -753,6 +801,9 @@ pub struct ProgramFile {
     /// To be deleted when the program has been started.
     pub memory: u64,
     pub bytes: usize,
+    /// The SHA-256 of a library, once somebody has asked: hashed once a
+    /// start (`super::library::digest`).
+    pub digest: core::cell::OnceCell<[u8; 32]>,
 }
 
 /// A memory object for a program file of `bytes` bytes, mapped at `at`: the
@@ -898,6 +949,20 @@ pub(super) const LIBRARY: Words = Words {
     large: "too much for --lib: 4 MiB at most, all libraries together",
 };
 
+/// Of a file `library` is given.
+pub(super) const ADDED: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "not a shared library: the file is empty",
+    large: "too large a library: 4 MiB at most",
+};
+
+/// Of one the list hands a program.
+pub(super) const LISTED: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "the file is empty",
+    large: "too much for the libraries: 4 MiB at most, all together",
+};
+
 /// A derived grant of the folders and files at `paths`, each to be read or,
 /// where it says so, written too, in their order, storing `mebibytes` at most
 /// (`docs/filesystem-service.md` 3.1): the capability a program opens its
@@ -1005,7 +1070,7 @@ pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(),
     // The mapping goes with the capability it was made through.
     let _ = user::delete(through);
     match filled {
-        Ok(()) => Ok(ProgramFile { memory, bytes }),
+        Ok(()) => Ok(ProgramFile { memory, bytes, digest: Default::default() }),
         Err(failure) => {
             let _ = user::delete(memory);
             Err(failure)
@@ -1055,5 +1120,5 @@ fn take_program(
         let _ = user::delete(memory);
         return Err(failure);
     }
-    Ok(ProgramFile { memory, bytes })
+    Ok(ProgramFile { memory, bytes, digest: Default::default() })
 }

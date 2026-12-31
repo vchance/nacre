@@ -11,12 +11,13 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -36,6 +37,8 @@ use user::{
 
 #[path = "shell/storage.rs"]
 mod storage;
+#[path = "shell/library.rs"]
+mod library;
 #[path = "shell/date.rs"]
 mod date;
 #[path = "shell/network.rs"]
@@ -265,7 +268,7 @@ struct Start<'a> {
     libraries: &'a [Joined<'a>],
     /// The path each of `libraries` was read from, as `--lib` had it typed; of
     /// one that the system ships and was not given, its name.
-    library_paths: &'a [(&'a str, storage::ProgramFile)],
+    library_paths: &'a [(Cow<'a, str>, storage::ProgramFile)],
     /// The program itself, if it needs libraries.
     needing: Option<&'a Library<'a>>,
     /// What `--read` and `--write` name of the pool.
@@ -323,13 +326,10 @@ const NO_PLACE: &str = "no free place for a library";
 const SHIPPED: [(&str, Option<&str>); 2] =
     [("libm.so.1", option_env!("NACRE_LIBM_SHA256")), ("libc.so.1", option_env!("NACRE_LIBC_SHA256"))];
 
-/// Whether `bytes` have the SHA-256 that `hex` says.
-fn hashes_to(bytes: &[u8], hex: &str) -> bool {
-    let mut hash = nacre_sha256::Sha256::default();
-    hash.update(bytes);
-    let digest = hash.finish();
+/// Whether `digest`, a SHA-256, is the one that `hex` says, all of it.
+fn is_hex(digest: &[u8; 32], hex: &str) -> bool {
     hex.len() == 2 * digest.len()
-        && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, byte)| {
+        && hex.as_bytes().chunks_exact(2).zip(digest.iter().copied()).all(|(pair, byte)| {
             core::str::from_utf8(pair).is_ok_and(|pair| u8::from_str_radix(pair, 16) == Ok(byte))
         })
 }
@@ -425,6 +425,8 @@ struct Jobs {
     names: alias::Held,
     /// The default volume where `default` has changed it.
     default: Option<volumes::Chosen>,
+    /// What `library remove` was told and has not been told again.
+    library_pending: Option<nacre_linker::list::Hash>,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
 }
@@ -889,7 +891,7 @@ impl Jobs {
             folders.chain(files).chain(sticks).map(|(path, write)| (path.into(), write)).collect();
         // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
-            start.library_paths.iter().map(|&(path, _)| path.into()).collect();
+            start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
         if !handed.is_empty() || !libraries.is_empty() {
             self.handed.push((self.number, Handed { paths: handed, libraries }));
         }
@@ -1091,7 +1093,7 @@ impl Jobs {
     fn read_libraries<'a>(
         &mut self,
         launch: &Launch<'a>,
-        libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
+        libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let mut left = storage::PROGRAM_MOST;
         for (n, path) in launch.libs.iter().copied().flatten().enumerate() {
@@ -1099,7 +1101,7 @@ impl Jobs {
                 .read_one(path, n, left, &storage::LIBRARY)?
                 .map_err(|(prefix, failure)| stick::said_on(self, &prefix, failure))?;
             left -= file.bytes as u64;
-            libraries.push((path, file));
+            libraries.push((path.into(), file));
         }
         Ok(())
     }
@@ -1115,13 +1117,27 @@ impl Jobs {
         most: u64,
         words: &'static storage::Words,
     ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
-        let interrupt = self.interrupt;
         // Where the file is, as `--read` finds it.
         let at = At::typed(path);
         let place = match at.volume {
             Some(name) => self.place(name, at.path)?,
             None => self.unnamed()?,
         };
+        self.read_in(place, path, n, most, words)
+    }
+
+    /// [`Self::read_one`], where `place` is where `path` is.
+    #[allow(clippy::type_complexity)]
+    fn read_in(
+        &mut self,
+        place: Place,
+        path: &str,
+        n: usize,
+        most: u64,
+        words: &'static storage::Words,
+    ) -> Result<Result<storage::ProgramFile, (alloc::string::String, console::shell::Failure)>, Refusal> {
+        let interrupt = self.interrupt;
+        let at = At::typed(path);
         Ok(match place {
             Place::Pool => {
                 self.files_there()?;
@@ -1142,11 +1158,12 @@ impl Jobs {
         &mut self,
         launch: &Launch<'a>,
         image: &[u8],
-        libraries: &mut alloc::vec::Vec<(&'a str, storage::ProgramFile)>,
+        libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let machine = user::spawn::MACHINE;
-        // Before the first file is parsed, here and for the start: what that
-        // collects is small, and a shell that runs out of heap ends.
+        // Before the files are parsed and held together, here and for the
+        // start: a shell that runs out of heap ends. `read_listed` has parsed
+        // them one at a time, under room of its own.
         if !room_for(nacre_linker::PARSE_ROOM.div_ceil(4096), 1) {
             return Err(Refusal::Said(NO_ROOM));
         }
@@ -1157,7 +1174,7 @@ impl Jobs {
             };
             let mut needed = needs(Library::program(image, machine));
             let mut given = false;
-            for (n, &(path, ref file)) in libraries.iter().enumerate() {
+            for (n, (path, file)) in libraries.iter().enumerate() {
                 // SAFETY: `read_library` left `bytes` bytes mapped there,
                 // which nothing writes while this looks at them.
                 let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
@@ -1187,11 +1204,9 @@ impl Jobs {
                 Err((_, console::shell::Failure::Said(why))) => return Err(self.cannot(format_args!("{path}: {why}"))),
                 Err((prefix, failure)) => return Err(stick::said_on(self, &prefix, failure).into()),
             };
-            // SAFETY: as above, of what was just read.
-            let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
-            let ours = hash.is_some_and(|hash| hashes_to(bytes, hash));
+            let ours = hash.is_some_and(|hash| is_hex(&library::digest(n, &file), hash));
             // Kept with the others, to be deleted whatever follows.
-            libraries.push((name, file));
+            libraries.push((name.into(), file));
             if !ours {
                 return Err(self.cannot(format_args!(
                     "{path} is not from the version of Nacre that is running: copy this version's {name} there"
@@ -1220,7 +1235,7 @@ impl Jobs {
     /// made for the program. `needing` is the program if it needs libraries.
     fn check_libraries<'a>(
         &mut self,
-        read: &[(&'a str, storage::ProgramFile)],
+        read: &'a [(Cow<'_, str>, storage::ProgramFile)],
         image: &'a [u8],
         needing: Option<&Library<'a>>,
         program: &str,
@@ -1232,14 +1247,14 @@ impl Jobs {
         }
         // What the start block holds of their names, and leaves room for.
         let mut listed = 0;
-        for (n, &(path, ref file)) in read.iter().enumerate() {
+        for (n, (path, file)) in read.iter().enumerate() {
             // SAFETY: `read_library` left `bytes` bytes mapped there, which
             // nothing writes until the capability is deleted, after the
             // program has started.
             let bytes: &'a [u8] =
                 unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
             let by_path = nacre_posix::path::last(At::typed(path).path.as_bytes());
-            let ours = SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| hashes_to(bytes, hash)));
+            let ours = SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| is_hex(&library::digest(n, file), hash)));
             let library = match ours {
                 true => Library::shipped(bytes, user::spawn::MACHINE),
                 false => Library::needing(bytes, user::spawn::MACHINE),
@@ -1320,7 +1335,7 @@ impl Jobs {
         launch: &Launch<'_>,
         image: &[u8],
         files: &[(&str, u64)],
-        read: &[(&str, storage::ProgramFile)],
+        read: &[(Cow<'_, str>, storage::ProgramFile)],
         arguments: &[&[u8]],
         pages: usize,
         place: usize,
@@ -1743,6 +1758,9 @@ impl System for Jobs {
                 // SAFETY: the program's file was just read there, `bytes`
                 // bytes of it, which nothing writes until it has started.
                 let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+                // Those of the owner's list first: they may need the system's.
+                let from = elsewhere.as_ref().map(|(called, _)| called.as_str());
+                shell.read_listed(&launch, from, image, pages, &mut libraries)?;
                 shell.read_shipped(&launch, image, &mut libraries)?;
             }
             shell.unstopped()
@@ -1935,6 +1953,10 @@ impl System for Jobs {
         self.with_names(|shell, names| alias::run(command, sources, names, interrupt, shell))
     }
 
+    fn library(&mut self, command: LibraryCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.library_watched(command))
+    }
+
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;
@@ -2055,6 +2077,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,
+        library_pending: None,
     })
 }
 

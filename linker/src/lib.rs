@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+pub mod list;
 mod wire;
 pub use wire::{Joined, PARSE_ROOM, Unjoined, Wiring, room, wire};
 
@@ -678,6 +679,19 @@ pub fn exports<'a>(image: &'a [u8], machine: u16, slide: u64) -> Result<Exports<
         }
     }
     Ok(names)
+}
+
+/// The bytes of heap that looking at what a program needs ([`Library::program`])
+/// and whether it lends ([`lends`]) takes at the most, to be asked for first.
+pub const LOOK_ROOM: usize = 64 << 10;
+
+/// Whether `image`, a program, lends libraries a name at all: [`exports`]
+/// without what it collects, which ends at the first.
+pub fn lends(image: &[u8], machine: u16) -> bool {
+    let Ok((_, table)) = headers(image, machine) else { return false };
+    let Ok(file) = file(image, table, &Limits::NACRE) else { return false };
+    let Ok(Some(symbols)) = Symbols::read(&file.dynamic, &file.segments) else { return false };
+    (1..symbols.count()).any(|index| symbols.get(index).is_ok_and(|s| s.lent() && s.index & HIDDEN == 0))
 }
 
 /// What a file is to the program that is started.
