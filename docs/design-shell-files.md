@@ -150,7 +150,7 @@ library are, `docs/restart-r3.md`).
 | `show <file> <n>` | the file as version `n` has it |
 | `restore <file> [n]` | brings version `n` back; without `n`, a file that is not there |
 | `info <file>` | size, times, how many earlier versions, marks |
-| `access` | which running program was given which paths, to read, and which libraries |
+| `access` | which running program was given which paths, each to read or to read and write, and which libraries |
 
 **A version is what a path named in a kept commit**, and its number is that of
 the oldest commit that has it so. A number never comes to mean something else:
