@@ -496,9 +496,14 @@ const REFUSALS: usize = 8;
 /// one of those records in the same slot (every root is written to both, and a
 /// file's content that looks like a label has no such ring). Without a root in
 /// ring A nothing is searched. Looks from the device's end down, and gives up
-/// when the device stops answering.
+/// when the device is gone or [`MOST_UNREAD`] blocks in a row do not read: a
+/// drive pulled out may answer as a bad block for every one.
+///
+/// A label of a version not known here, or no root of a known one in ring
+/// A and a newer one there, is the answer as the error it is: the pool has moved on, and
+/// nothing older is taken for it.
 #[inline(never)]
-fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label> {
+fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Result<Label, Error>> {
     /// Blocks read at once.
     const STEP: u64 = 64;
     let blocks = dev.info().blocks;
@@ -507,10 +512,23 @@ fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label>
     for slot in 0..SLOTS {
         read_block(dev, geo.slot(0, slot), &mut ring[slot as usize * BLOCK..][..BLOCK])?;
     }
-    let pool = ring.chunks_exact(BLOCK).find_map(|slot| RootRecord::decode(slot, verify).ok().flatten())?.pool;
+    let mut newer = None;
+    let pool = ring.chunks_exact(BLOCK).find_map(|slot| match RootRecord::decode(slot, verify) {
+        Ok(record) => record.map(|record| record.pool),
+        Err(error) => {
+            if matches!(error, Error::Version(_)) {
+                newer = Some(error);
+            }
+            None
+        }
+    });
+    let Some(pool) = pool else {
+        return newer.map(Err);
+    };
     let mut buf = alloc::vec![0u8; STEP as usize * BLOCK];
     let mut slot_b = alloc::vec![0u8; BLOCK];
     let mut end = blocks;
+    let mut unread = 0;
     while end > 0 {
         let from = end.saturating_sub(STEP);
         let whole = match dev.read(from, &mut buf[..(end - from) as usize * BLOCK]) {
@@ -522,9 +540,18 @@ fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label>
             let block = &mut buf[(at - from) as usize * BLOCK..][..BLOCK];
             // One block that does not read does not hide its neighbours.
             if !whole && !read_block(dev, at, block)? {
+                unread += 1;
+                if unread == MOST_UNREAD {
+                    return None;
+                }
                 continue;
             }
-            let Ok(label) = Label::decode(block) else { continue };
+            unread = 0;
+            let label = match Label::decode(block) {
+                Ok(label) => label,
+                Err(error @ Error::Version(_)) => return Some(Err(error)),
+                Err(_) => continue,
+            };
             let Some(geo) = Geometry::new(label.blocks).filter(|_| label.pool == pool && label.blocks == at + 1) else {
                 continue;
             };
@@ -534,7 +561,7 @@ fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label>
                     && read_block(dev, geo.slot(1, slot), &mut slot_b)?
                     && slot_b == a
                 {
-                    return Some(label);
+                    return Some(Ok(label));
                 }
             }
         }
@@ -542,6 +569,9 @@ fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Label>
     }
     None
 }
+
+/// Blocks in a row that do not read before the search gives up: 512 KiB.
+const MOST_UNREAD: u32 = 128;
 
 /// Reads one block for a search: whether it did, and `None` when the device no
 /// longer answers, which ends the search.
@@ -738,6 +768,12 @@ impl<D: BlockDevice> Fs<D> {
                     label = Ok(found);
                     break;
                 }
+                // A version not known here, in either place that is looked at:
+                // the pool has moved on, and an older label is not taken.
+                Err(error @ Error::Version(_)) => {
+                    label = Err(error);
+                    break;
+                }
                 // The first copy's reason is the one reported, unless the
                 // second is better news.
                 Err(error) if at == 0 => label = Err(error),
@@ -745,12 +781,10 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         // A pool smaller than its device (the partition grew, or an image was
-        // copied to a larger one) has its second label inside the device. A
-        // label that reads and says it is of a kind not known here is not
-        // passed over.
+        // copied to a larger one) has its second label inside the device.
         let label = match label {
             Err(error @ (Error::NotFormatted | Error::Device(_))) if options.search_for_label => {
-                find_second_label(&mut dev, verify).ok_or(error)?
+                find_second_label(&mut dev, verify).unwrap_or(Err(error))?
             }
             other => other?,
         };

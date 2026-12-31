@@ -78,14 +78,23 @@ fn content_that_looks_like_a_label_is_not_taken_for_one() {
     assert_eq!(fs.info().blocks, 1024);
 }
 
-/// A label of a version not known here says the pool has moved on.
+/// A label of a version not known here says the pool has moved on, wherever it
+/// is found.
 #[test]
 fn a_label_of_an_unknown_version_is_not_passed_over() {
-    let mut image = grown();
-    let mut newer = image[1023 * BLOCK..1024 * BLOCK].to_vec();
+    let mut newer = grown()[1023 * BLOCK..1024 * BLOCK].to_vec();
     relabel(&mut newer, 8, &9u32.to_le_bytes());
+    let version = |image: Vec<u8>| matches!(refused(Fs::open(MemDevice::from_image(image), searching())), Error::Version(9));
+    // In the first place, in the last, and where only the search looks.
+    for at in [0, 2999, 1023] {
+        let mut image = grown();
+        image[at * BLOCK..(at + 1) * BLOCK].copy_from_slice(&newer);
+        assert!(version(image), "at {at}");
+    }
+    // Not passed over for an older one at the end.
+    let mut image = pool(1, 1024);
     image[..BLOCK].copy_from_slice(&newer);
-    assert!(matches!(refused(Fs::open(MemDevice::from_image(image), searching())), Error::Version(9)));
+    assert!(version(image));
 }
 
 /// Answers `left` reads and then is gone; block `bad` does not read at all.
@@ -94,6 +103,8 @@ struct Faulty {
     left: u32,
     bad: u64,
     gone: Rc<Cell<u32>>,
+    /// Once gone, a bad block and not an absent device.
+    medium: bool,
 }
 
 impl BlockDevice for Faulty {
@@ -103,7 +114,7 @@ impl BlockDevice for Faulty {
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         if self.left == 0 {
             self.gone.set(self.gone.get() + 1);
-            return Err(DeviceError::Gone);
+            return Err(if self.medium { DeviceError::Medium(block) } else { DeviceError::Gone });
         }
         self.left -= 1;
         if (block..block + (buffer.len() / BLOCK) as u64).contains(&self.bad) {
@@ -122,15 +133,25 @@ impl BlockDevice for Faulty {
 #[test]
 fn the_search_ends_when_the_device_is_gone() {
     let gone = Rc::new(Cell::new(0));
-    let device = Faulty { device: MemDevice::from_image(grown()), left: 80, bad: u64::MAX, gone: gone.clone() };
+    let device = Faulty { device: MemDevice::from_image(grown()), left: 80, bad: u64::MAX, gone: gone.clone(), medium: false };
     assert!(Fs::open(device, searching()).is_err());
     assert_eq!(gone.get(), 1);
+}
+
+/// A drive pulled out, as the host tool's device tells it: a bad block, every
+/// time.
+#[test]
+fn the_search_ends_when_nothing_reads_any_more() {
+    let gone = Rc::new(Cell::new(0));
+    let device = Faulty { device: MemDevice::from_image(grown()), left: 80, bad: u64::MAX, gone: gone.clone(), medium: true };
+    assert!(Fs::open(device, searching()).is_err());
+    assert!((128..150).contains(&gone.get()), "{} reads after the end", gone.get());
 }
 
 /// An unreadable block of ring A, which holds no root that is needed, ends
 /// nothing.
 #[test]
 fn a_bad_block_in_the_first_ring_does_not_end_the_search() {
-    let device = Faulty { device: MemDevice::from_image(grown()), left: u32::MAX, bad: 40, gone: Rc::default() };
+    let device = Faulty { device: MemDevice::from_image(grown()), left: u32::MAX, bad: 40, gone: Rc::default(), medium: false };
     assert_eq!(Fs::open(device, searching()).unwrap().info().blocks, 1024);
 }

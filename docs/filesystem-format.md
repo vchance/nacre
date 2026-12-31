@@ -414,7 +414,12 @@ block holds one, the pool may end before the device does. A host tool, never
 the file service, then searches for the second copy from the end down: the
 label that names the block it lies in as the pool's last, carries the pool
 identifier of ring A's roots, and has behind it a ring B holding one of them
-in the same slot.) Read all 128 slots. A slot holds a candidate if
+in the same slot. It gives up where the device is gone or 128 blocks in a row
+do not read, and a label or a ring A root of a newer version is reported and
+nothing older taken. Two limits: where ring A is gone too, as with the start
+of the partition wiped, nothing is searched; and `nacre-fs put` does not
+search, so `info` may open a pool that `put` calls not formatted. The tool's
+`rollback --allow-rollback` does search, and so writes to such a pool.) Read all 128 slots. A slot holds a candidate if
 its magic, hash, version, pool identifier and slot position
 (`sequence mod 64`) are right. Take candidates by falling sequence number;
 the first whose pool tree root reads and verifies, and whose volume, commit,
