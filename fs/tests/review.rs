@@ -122,7 +122,7 @@ impl BlockDevice for Faulty {
 #[test]
 fn the_search_ends_when_the_device_is_gone() {
     let gone = Rc::new(Cell::new(0));
-    let device = Faulty { device: MemDevice::from_image(grown()), left: 140, bad: u64::MAX, gone: gone.clone() };
+    let device = Faulty { device: MemDevice::from_image(grown()), left: 80, bad: u64::MAX, gone: gone.clone() };
     assert!(Fs::open(device, searching()).is_err());
     assert_eq!(gone.get(), 1);
 }
@@ -131,6 +131,6 @@ fn the_search_ends_when_the_device_is_gone() {
 /// nothing.
 #[test]
 fn a_bad_block_in_the_first_ring_does_not_end_the_search() {
-    let device = Faulty { device: MemDevice::from_image(grown()), left: u32::MAX, bad: 100, gone: Rc::default() };
+    let device = Faulty { device: MemDevice::from_image(grown()), left: u32::MAX, bad: 40, gone: Rc::default() };
     assert_eq!(Fs::open(device, searching()).unwrap().info().blocks, 1024);
 }
