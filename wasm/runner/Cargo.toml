@@ -21,6 +21,11 @@ path = "src/smash.rs"
 name = "w2"
 path = "src/w2.rs"
 
+# `wasm-run` is the runner `run` starts for a compiled component (part 3): installed as `/bin/wasm-run`.
+[[bin]]
+name = "wasm-run"
+path = "src/run.rs"
+
 [dependencies]
 nacre-wasm-engine.workspace = true
 nacre-rt.workspace = true
