@@ -84,8 +84,10 @@ pub fn move_up(offset: usize) {
 /// anything more is drawn or mapped.
 pub fn keep_off_ram() {
     let Some(screen) = extent() else { return };
-    let mut in_ram = false;
-    efi::free_ram(|start, end| in_ram |= overlaps(screen, (start, end)));
+    // RAM of any kind the map lists (loader, boot and runtime services, ACPI as
+    // well as free), not only what is free; a range listed as reserved or as
+    // memory-mapped I/O, where a real frame buffer is, is not RAM here.
+    let in_ram = efi::ram_spans(false).any(|(start, bytes)| overlaps(screen, (start as usize, start.saturating_add(bytes) as usize)));
     if in_ram {
         BASE.store(core::ptr::null_mut(), Relaxed);
         PHYSICAL.store(0, Relaxed);

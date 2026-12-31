@@ -356,7 +356,7 @@ impl<H: Host> Locked<'_, '_, H> {
             self.cut_marked();
             let a = held.address;
             self.s.log(format_args!(
-                "pci {:04x}:{:02x}:{:02x}.{}: attach refused: it or its root port changed since the claim",
+                "pci {:04x}:{:02x}:{:02x}.{}: attach refused: it or its root port changed since the claim, or a BAR of it was refused",
                 a >> 16,
                 (a >> 8) & 0xff,
                 (a >> 3) & 0x1f,
