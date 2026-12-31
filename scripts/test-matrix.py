@@ -7782,7 +7782,7 @@ def run_wasm1(machine, name, log, timeout):
                   (["w1-smash: about to overflow a host frame", "> "], None)]
     else:
         script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w1\r"),
-                  (["w1 start", "w1 clocks ok", "w1 random ok", "w1 depth ok", "w1 refusal ok", "w1 all done in", "> "], None)]
+                  (["w1 start", "w1 clocks ok", "w1 random ok", "w1 depth ok", "w1 refusal ok", "w1 overflow ok", "w1 all done in", "> "], None)]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:

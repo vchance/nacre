@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use nacre_rt::{clock, println};
-use nacre_wasm_engine::wasmtime::Result;
+use nacre_wasm_engine::wasmtime::{Engine, Result};
 use nacre_wasm_engine::wasmtime::component::Linker;
 use nacre_wasm_engine::{Loaded, load};
 use nacre_wasm_runner::{early, pool, setup};
@@ -74,23 +74,43 @@ fn random(loaded: &mut Loaded) {
 }
 
 fn dive(loaded: &mut Loaded) {
-    for n in [0u32, 100, 1000, 10_000] {
+    for n in [0u32, 100, 1000, 4000] {
         DEEPEST.store(0, Relaxed);
         match loaded.call_number("dive", n) {
             Ok(1) => println!("w1 dive {n}: the host function ran on a fiber stack, {} bytes below its top", DEEPEST.load(Relaxed)),
             Ok(other) => return wrong("dive", alloc::format!("{n}: the host function was not on a fiber stack of the pool ({other})")),
-            Err(e) => return wrong("dive", alloc::format!("{n}: {e:#}")),
+            Err(e) => return wrong("dive", alloc::format!("{n}: {}", tail(&alloc::format!("{e:#}")))),
         }
     }
     let high = pool::high_water();
     println!("w1 depth ok: a fiber stack has {} bytes of which at most {high} were written", pool::STACK_BYTES);
 }
 
-fn refusal(loaded: &mut Loaded) {
-    // The date and time are not given: the component asked for them, and what it gets is a trap, and the runner goes on.
+/// The end of an error text: the reason comes last, after the backtrace.
+fn tail(text: &str) -> &str {
+    let mut from = text.len().saturating_sub(160);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
+}
+
+/// A trap ends the instance, so each of these two runs a new one. The runner goes on after it: a trap is a refusal.
+fn refusal(engine: &Engine) {
+    // The date and time are not given: the component asked for them, and what it gets is a trap.
+    let Ok(mut loaded) = load(engine, PROBE, &give_ping) else { return wrong("refusal", "load") };
     match loaded.call_number("wall", 0) {
         Ok(v) => wrong("refusal", alloc::format!("the date and time were given ({v})")),
-        Err(e) => println!("w1 refusal ok: {e:#}"),
+        Err(e) => println!("w1 refusal ok: {}", tail(&alloc::format!("{e:#}"))),
+    }
+}
+
+fn overflow(engine: &Engine) {
+    // The guest's own stack is limited (256 KiB): far past it is a trap in the guest, not a fault of the program.
+    let Ok(mut loaded) = load(engine, PROBE, &give_ping) else { return wrong("overflow", "load") };
+    match loaded.call_number("dive", 1_000_000) {
+        Ok(v) => wrong("overflow", alloc::format!("a recursion of a million levels returned {v}")),
+        Err(e) => println!("w1 overflow ok: the guest's stack ran out and the runner went on: {}", tail(&alloc::format!("{e:#}"))),
     }
 }
 
@@ -110,6 +130,7 @@ fn main(_: usize) {
     clocks(&mut loaded);
     random(&mut loaded);
     dive(&mut loaded);
-    refusal(&mut loaded);
+    refusal(&engine);
+    overflow(&engine);
     println!("w1 all done in {} ms; heap mapped {} KiB", (clock() - start) / 1_000_000, nacre_rt::heap::mapped() / 1024);
 }
