@@ -6,35 +6,10 @@ on:
 permissions:
   contents: read
 jobs:
-  trial-nacre:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Build the compiler for nacre
-        run: |
-          (cd rust-std-trial && cargo +stable generate-lockfile -q) || (rustup toolchain install stable --profile minimal && cd rust-std-trial && cargo +stable generate-lockfile)
-          echo "=== the plain name"
-          python3 scripts/rust-std.py build rust-std-trial --keep-going 2>&1 | grep -E "^error|Invalid target|panicked" | head -20 || true
-          # A name `target-lexicon` reads: an unknown vendor, no OS. `target_os` still comes from the file.
-          cp rust-std/x86_64-unknown-nacre.json rust-std/x86_64-nacre-none.json
-          sed -i "s/x86_64-unknown-nacre.json/x86_64-nacre-none.json/" scripts/rust-std.py
-          for variant in "custom-virtual-memory 2" "runtime,custom-virtual-memory 2" "custom-virtual-memory s"; do
-            export CARGO_PROFILE_RELEASE_OPT_LEVEL=${variant#* }
-            features=${variant% *}
-            echo "=== opt=$CARGO_PROFILE_RELEASE_OPT_LEVEL features: [$features]"
-            d=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release
-            if CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going > build.log 2>&1; then
-              echo BUILT
-              ls -l $d/w0-compile; size $d/w0-compile; strip -o stripped $d/w0-compile; ls -l stripped
-              echo "--- std functions in it"
-              nm -C --defined-only $d/w0-compile | grep -E " [tTwWdDbB] .*std::" | cut -d" " -f3- | sort > std.txt
-              wc -l < std.txt
-              grep -E "std::(sys::)?(fs|net|thread|process|time|sync|env|random|pipe|io::stdio|stdio)" std.txt | cut -c1-200 | head -150
-              echo "--- time and parallelism"
-              nm -C $d/w0-compile | grep -E "Instant|SystemTime|available_parallelism" | cut -c1-200 | head -20
-            else
-              grep -v "Compiling\|Downloaded\|Downloading\|^info" build.log | cut -c1-200 | grep -v "^ *|\|^$" | grep -v "process didn.t exit" | head -120
-              grep -o "crate-name [a-z0-9_]*" build.log | head -5
-            fi
-          done
+      - name: The outside crates of std's build
+        run: python3 scripts/rust-std.py verify
