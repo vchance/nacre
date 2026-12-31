@@ -194,8 +194,19 @@ impl<D: BlockDevice> Fs<D> {
     /// The names of the folder with the object number `folder` that differ
     /// between the kept commits `old` and `new`, in byte order: those after
     /// `after`, `limit` at most, each with whether `old` has it. Only that
-    /// folder's part of the two trees is read, and of it what differs.
-    pub fn names_changed(&mut self, old: u64, new: u64, folder: u64, after: &str, limit: usize) -> Result<Vec<(String, bool)>, Error> {
+    /// folder's part of the two trees is read, and of it what differs. After
+    /// `reads` reads of the drive it stops, and answers also the name it got
+    /// to: the ones up to that name have all been looked at.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn names_changed(
+        &mut self,
+        old: u64,
+        new: u64,
+        folder: u64,
+        after: &str,
+        limit: usize,
+        reads: u64,
+    ) -> Result<(Vec<(String, bool)>, Option<String>), Error> {
         let a = self.commit_record(old)?.tree;
         let b = self.commit_record(new)?.tree;
         let mut low = object_key(folder, item::ENTRY, after.as_bytes());
@@ -206,17 +217,22 @@ impl<D: BlockDevice> Fs<D> {
         let high = object_key(folder, item::ENTRY + 1, &[]);
         let kind = if self.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
         let (mut names, mut bad) = (Vec::new(), false);
-        tree::diff_within(&mut self.st, kind, a, b, &low, Some(&high), &mut |k, before, _| {
-            match object_key_parts(k).ok().and_then(|(_, _, rest)| core::str::from_utf8(rest).ok()) {
-                Some(name) => names.push((String::from(name), before.is_some())),
+        let name_of = |k: &[u8]| object_key_parts(k).ok().and_then(|(_, _, rest)| core::str::from_utf8(rest).ok()).map(String::from);
+        let reached = tree::diff_within(&mut self.st, kind, a, b, &low, Some(&high), reads, &mut |k, before, _| {
+            match name_of(k) {
+                Some(name) => names.push((name, before.is_some())),
                 None => bad = true,
             }
             names.len() < limit
         })?;
+        let reached = match reached {
+            Some(key) => Some(name_of(&key).ok_or(Error::Corrupt("volume tree key"))?),
+            None => None,
+        };
         if bad {
             return Err(Error::Corrupt("volume tree key"));
         }
-        Ok(names)
+        Ok((names, reached))
     }
 
     /// One kept commit.

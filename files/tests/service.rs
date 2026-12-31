@@ -2361,3 +2361,69 @@ fn the_past_is_read_where_nothing_can_be_saved() {
     let saved = rig.call(shell, op::SYNC, [0; 4], &[]).0;
     assert!(matches!(saved, status::OK | status::READ_ONLY), "{saved}");
 }
+
+/// Kept commits `between` the first and the last given up.
+fn thin(rig: &mut Rig<MemDevice>, before: u64) {
+    let fs = rig.service.fs().unwrap();
+    let all: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+    for &between in &all[..all.len() - 1] {
+        if between != before {
+            fs.drop_commit(between).unwrap();
+        }
+    }
+}
+
+/// The answer is full just as a pair of commits ends, and the next begins: the
+/// pair is then asked from its start, and no name of it is passed over.
+#[test]
+fn an_answer_full_at_a_pairs_end_loses_no_name() {
+    let mut rig = Rig::new(MemDevice::new(32 << 10));
+    rig.confirmed = false;
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let long = |n: usize| format!("{}-{n:03}", "n".repeat(233));
+    for n in 0..300 {
+        let made = rig.create(shell, dir, &long(n), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    for ten in 0..30 {
+        let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
+        for n in ten * 10..ten * 10 + 10 {
+            rig.ok(shell, op::REMOVE, [dir, txn, long(n).len() as u64, 0], long(n).as_bytes());
+        }
+        rig.ok(shell, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+    }
+    assert_eq!(gone(&mut rig, shell, dir), (0..300).map(long).collect::<Vec<_>>());
+}
+
+/// Much rewritten between two commits and no name different in the end: what
+/// the comparing alone reads is bounded too.
+#[test]
+fn comparing_one_pair_ends_after_enough_reads() {
+    // A request that is to end after few reads, so that few names show it.
+    let device = MemDevice::new(256 << 10);
+    let options = FormatOptions { pool: *b"file service pl!", ..FormatOptions::default() };
+    let service = Service::new(Fs::format(device, options).unwrap(), Config { list_reads: 4, ..Config::F3 });
+    let mut rig = Rig { service, confirmed: false, ..Rig::new(MemDevice::new(1024)) };
+    let shell = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(shell, ROOT_HANDLE, "d", kind::DIR);
+    let name = |n: usize| format!("name-{n:05}");
+    for n in 0..12_000 {
+        let made = rig.create(shell, dir, &name(n), kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    let before = rig.service.fs().unwrap().commits().unwrap().last().unwrap().sequence;
+    for n in (0..12_000).step_by(8) {
+        let temporary = format!("{}x", name(n));
+        let made = rig.create(shell, dir, &temporary, kind::FILE);
+        rig.ok(shell, op::RELEASE, [made, 0, 0, 0], &[]);
+        rig.ok(shell, op::REMOVE, [dir, 0, temporary.len() as u64, 0], temporary.as_bytes());
+    }
+    rig.ok(shell, op::SYNC, [0; 4], &[]);
+    thin(&mut rig, before);
+    let (reads, words) = reads_of(&mut rig, shell, op::GONE, [dir, 0, 0, 0], &[]);
+    assert!(reads < 40, "{reads}");
+    assert_ne!(words[2] & proto::GONE_CUT, 0);
+    assert_eq!(gone(&mut rig, shell, dir), Vec::<String>::new());
+}

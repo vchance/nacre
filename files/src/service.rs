@@ -488,10 +488,27 @@ fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, nam
     end
 }
 
+/// The answer of a `GONE` that ends inside the pair whose newer commit is
+/// `newer`, having looked at the names up to `after`, the last it said of them
+/// being `said`. With nothing looked at yet, it is to start the pair.
+fn cut(buffer: &mut [u8], mut count: u64, mut out: usize, said: &str, after: &str, newer: u64) -> (u64, usize, u64) {
+    if after.is_empty() {
+        return (count, out, newer);
+    }
+    // An entry of commit 0 is no name, only where to go on.
+    if said != after {
+        out = put_gone(buffer, out, 0, 0, 0, after);
+        count += 1;
+    }
+    (count, out, newer | proto::GONE_CUT)
+}
+
 /// `GONE`: what the commits, each against the one after it, had in the folder
 /// `dir` that it has not now. Of a pair only the folder's own names are
 /// compared, a few at a time, and the request ends inside one when it has read
-/// enough.
+/// enough. It goes on by the pair's newer commit and a name; should the older
+/// one be given up in between, a name before that one which only the commit
+/// before it had is not said.
 fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, reads: u64, buffer: &mut [u8]) -> Result<(u64, usize, u64), Stop> {
     // Room for where to go on, past the last entry.
     const MARKER: usize = proto::GONE_BYTES + nacre_fs::format::NAME_MAX;
@@ -520,8 +537,11 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
         // The last name of this pair that was said, or "".
         let mut said = after.clone();
         while let Some(then) = then.as_ref() {
-            let names = fs.names_changed(older, newer, folder, &after, GONE_NAMES)?;
-            let more = names.len() == GONE_NAMES;
+            // The comparing has `reads` of its own, so that what it answers is
+            // looked at before the request ends for it.
+            let (names, reached) = fs.names_changed(older, newer, folder, &after, GONE_NAMES, reads)?;
+            let more = names.len() == GONE_NAMES || reached.is_some();
+            let ends = reached.is_some();
             for (name, was) in names {
                 let mut had = None;
                 if was && named(fs, dir, &name)?.is_none() {
@@ -536,14 +556,13 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
                     }
                     after = name;
                 }
-                if full || fs.device_reads() - read >= reads {
-                    // An entry of commit 0 is no name, only where to go on.
-                    if said != after {
-                        out = put_gone(buffer, out, 0, 0, 0, &after);
-                        count += 1;
-                    }
-                    return Ok((count, out, newer | proto::GONE_CUT));
+                if full || !ends && fs.device_reads() - read >= reads {
+                    return Ok(cut(buffer, count, out, &said, &after, newer));
                 }
+            }
+            if let Some(reached) = reached {
+                after = reached;
+                return Ok(cut(buffer, count, out, &said, &after, newer));
             }
             if !more {
                 break;

@@ -167,7 +167,10 @@ heard and others are served in between. The shell gets `HISTORY` and no
 `ADMIN`; no program it starts is given `HISTORY` (`DERIVE` refuses it).
 `GONE` compares only the folder's own entries of two commits, a few names at a
 time, and may end inside a pair: commits that lay far apart, because those
-between were given up, are no more work for one request. Where the volume takes
+between were given up, are no more work for one request. One gap: an answer that
+ends inside a pair goes on by the newer commit and a name, so if the older one is
+given up before the next request, a removed name that only the commit before it
+had, earlier in byte order, is missed by that listing. Where the volume takes
 no writes, `versions` and `info` answer from what is saved and say so.
 
 **`.nacre` is closed in the past too.** A path is walked down from the top of a
