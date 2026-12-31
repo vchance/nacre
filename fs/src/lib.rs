@@ -21,6 +21,9 @@
 extern crate alloc;
 
 pub mod blake3;
+
+/// Temporary: the most nodes of the pool's tree a checkpoint held in memory.
+pub static PEAK_DIRTY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 mod check;
 mod conflict;
 pub mod device;

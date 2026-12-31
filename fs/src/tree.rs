@@ -572,7 +572,6 @@ impl Tree {
     }
 
     /// Nodes in memory: what a flush would write.
-    #[cfg(test)]
     pub fn dirty_nodes(&self) -> u64 {
         fn count(link: &Link) -> u64 {
             match link {

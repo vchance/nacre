@@ -2219,6 +2219,7 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         self.pool.frozen = false;
+        crate::PEAK_DIRTY.fetch_max(self.pool.dirty_nodes() as usize, core::sync::atomic::Ordering::Relaxed);
         let (root, nodes) = self.pool.flush(&mut self.st, k)?;
         self.st.written.pool_node_bytes += nodes * NODE as u64;
 

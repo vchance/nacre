@@ -116,6 +116,11 @@ unsafe impl GlobalAlloc for Heap {
             return unsafe { System.alloc(layout) };
         }
         LIVE.fetch_add(rounded(layout), Relaxed);
+        if layout.size() >= 1 << 20 {
+            BOUND.store(false, Relaxed);
+            eprintln!("BIG {} KiB\n{}", layout.size() >> 10, std::backtrace::Backtrace::force_capture());
+            BOUND.store(true, Relaxed);
+        }
         self.with(|State { blocks, growth, used, mapped }| {
             blocks.allocate(layout, &mut |blocks, bytes| grow(growth, used, mapped, blocks, bytes))
         })

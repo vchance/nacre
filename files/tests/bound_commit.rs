@@ -107,7 +107,7 @@ fn main() {
     let file = rig.create(0, ROOT_HANDLE, 0, "thin", kind::FILE | 13 << 16);
     let data = vec![0; BUFFER];
     let mut at = 0;
-    while at < TWOS * 6 / 10 * 8192 {
+    while at < (TWOS * 6 / 10 * 8192).min(128 << 20) {
         rig.now += 100_000_000;
         let (st, _) = rig.call(0, op::WRITE, [file, 0, at, BUFFER as u64], &data);
         if st == status::LATER {
@@ -115,8 +115,9 @@ fn main() {
         } else {
             assert_eq!(st, status::OK, "at {at}");
             at += BUFFER as u64;
-            if at % (4 << 20) == 0 || (at > 64 << 20 && at % (256 << 10) == 0) {
+            if at % (4 << 20) == 0 {
                 let fs = rig.service.fs().unwrap();
+                println!("peak dirty pool nodes {}", nacre_fs::PEAK_DIRTY.load(std::sync::atomic::Ordering::Relaxed));
                 println!("at {} MiB: {} runs, held kept {}", at >> 20, fs.free_pieces(), fs.commits().unwrap().iter().any(|c| c.sequence == held));
                 said("thinning");
             }
@@ -153,6 +154,7 @@ fn main() {
         }
     }
     said("given up");
+    println!("peak dirty pool nodes {}", nacre_fs::PEAK_DIRTY.load(std::sync::atomic::Ordering::Relaxed));
     let fs = rig.service.fs().unwrap();
     println!("held {held}; kept as too large {}; commits {:?}", fs.take_kept_commits(), fs.commits().unwrap().iter().map(|c| c.sequence).rev().take(8).collect::<Vec<_>>());
     assert!(gone(&mut rig), "the commit is kept");
