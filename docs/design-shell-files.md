@@ -208,7 +208,8 @@ was; nor does a program rename a kept file. A folder that holds one can still be
 renamed, and the kept file goes with it: a program that may write above it can
 put a folder and a file of its own at the old path, with the kept file and its
 versions whole under the new one
-(owner, 2026-12-31: the simple way). Every version is held, so a kept file that
+(owner, 2026-12-31: the simple way; and that `keep off` needs `WRITE` and
+`HISTORY` where clearing the mark needed `ADMIN`, which the shell is not given). Every version is held, so a kept file that
 is written often fills the drive; then writes say the disk is full, and `keep
 off` and `remove` still work. A copy of a kept file is not kept. `keep` needs
 `WRITE`; `keep off` needs `HISTORY` too, which no program is given.

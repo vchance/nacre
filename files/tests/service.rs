@@ -1369,6 +1369,10 @@ fn a_derived_grant_that_cannot_look_up_renames_nothing() {
     let badge = derive(&mut rig, shell, &[(out, WRITING)], 0).unwrap();
     let program = opened(&mut rig, badge).unwrap();
     assert_eq!(rig.call(program, op::RENAME, [1, 0, 1, 1 | 1 << 32], b"fg").0, status::NEVER_PURGE);
+    // Nor does a program take the mark away, whatever it may write.
+    let kept = rig.lookup(program, 1, "f").unwrap();
+    assert_eq!(rig.call(program, op::SET_NEVER_PURGE, [kept, 0, 0, 0], &[]).0, status::DENIED);
+    assert_eq!(rig.ok(program, op::STAT, [kept, 0, 0, 0], &[]).0[1] >> 8 & 0xff, mark::NEVER_PURGE);
 }
 
 #[test]

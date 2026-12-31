@@ -364,7 +364,8 @@ current content exists.
   a transaction too; `RENAME` replaces nothing, so nothing takes its name. It
   can be written, truncated, renamed and given another name. `NO_HISTORY` is
   not set on it.
-- The mark is set with the right to write and cleared with the rights to write
+- (Owner, 2026-12-31, in place of `ADMIN`: the shell holds both and is not
+  given `ADMIN`.) The mark is set with the right to write and cleared with the rights to write
   **and to the history**, after the file is made too. Either is a change to
   the file.
 - Cost, stated plainly: a commit is the whole volume. A commit kept for one

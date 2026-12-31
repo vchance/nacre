@@ -310,7 +310,8 @@ Rules, each of which the engine's tests hold it to:
   copy the file until per-file versions exist. That copy is not in this
   spike.
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
-  later: setting needs `WRITE`, clearing `WRITE` and `HISTORY`, and a derived
+  later: setting needs `WRITE`, clearing `WRITE` and `HISTORY` (owner,
+  2026-12-31, in place of `ADMIN`; the shell is not given `ADMIN`), and a derived
   grant does neither. Such a file is **kept**: `REMOVE` of its last name
   answers `NEVER_PURGE`, a derived grant cannot `RENAME` it either (a folder that holds it can still be
   renamed, and the file goes with it), and no
