@@ -1,9 +1,11 @@
 # A Rust `std` for Nacre
 
-Status: **a plan on paper; nothing here is built.** Written 2026-12-31. Its first user is Wasmtime's compiler (Cranelift)
+Status: **S0 approved 2026-12-31** and built (section 8); S1 and later are a plan, not approved. Written 2026-12-31. Its
+first user is Wasmtime's compiler (Cranelift)
 as a program on Nacre with no rights, so that a plain `.wasm` runs like any other program
 (`docs/design-wasm-programs.md` sections 2 and 3, on the branch `wasi-design`). It follows `docs/design-posix.md` 3.2,
-which put a Rust `std` target second, after C.
+which put a Rust `std` target second, after C. Sections 1 to 7 are as written before anything was compiled; where
+section 8 says otherwise, section 8 holds.
 
 Marks:
 
@@ -12,7 +14,7 @@ Marks:
 - **[M]** measured: a count made while writing, or a figure of the W0 trial as `design-wasm-programs.md` gives it.
 - **[G]** a guess, an estimate, or a thing remembered and not checked.
 
-Nothing was compiled or run.
+Nothing was compiled or run for sections 1 to 7.
 
 ## 1. Which way
 
@@ -199,3 +201,60 @@ wanted. No kernel or ABI change.
 
 **Largest risks**, all for S0 to settle: that Wasmtime with `std` does not build for an unknown system; that cargo cannot
 be pointed at a patched library cleanly; that the translator's size and memory are worse than guessed.
+
+## 8. What S0 found (2026-12-31)
+
+**Built.** `rust-std/` (the compiler's pin, the target, the platform layer's new files, `hello`) and `scripts/rust-std.py`.
+`std` has the heap, arguments, output to the lent console, the exit code and panic messages; files, threads, the network,
+the clock and input say they are not there (the clock by panicking, `env::vars` too). `HashMap`'s keys come from addresses.
+`hello` is 62,576 bytes. Boot `x86-full-std-hello` runs it: in `daily.yml`, not in a pull request's checks.
+
+Unlike sections 1 and 3:
+
+- cargo is pointed at the copy by `__CARGO_TESTS_ONLY_SRC_ROOT`, a variable it keeps for its own tests; with a pinned
+  compiler it stays. No private sysroot.
+- There is no `nacre-sys` crate and no new dependency of `std`: the script copies `abi`, `start` and `rt/src/blocks.rs`
+  in as modules, and reads the placement block's mark from `loader/src/place.rs`. So `library/Cargo.lock` is unchanged.
+- The target is `x86_64-nacre-none` (`target_os = "nacre"`): `target-lexicon` refuses an unknown system.
+- `std` built for one thread on a target with atomics needs five more one-line edits, as for VEXos.
+- The heap starts where the parent placed it, as other programs' does.
+
+### The trial: Wasmtime's compiler
+
+W0's `w0-compile` (Wasmtime 48.0.12 with `std`, `cranelift`, the component model; target `pulley64`), on a try branch that
+is not merged. **It compiles and links, with no patch**, given:
+
+1. the target's name, above;
+2. `sha2` 0.10 with its feature `force-soft` (its SHA-NI code stops LLVM on a soft-float target);
+3. Wasmtime's feature `custom-virtual-memory`: without it, `std` on an unknown system does not compile
+   (`runtime/vm/mmap_vec.rs` names a mapping that is not there);
+4. eight C functions the program then has to supply: `wasmtime_tls_get` and `_set` (one thread: a static),
+   `wasmtime_page_size`, `_mmap_new`, `_munmap`, `_mprotect`, `_memory_image_new`, `_map_at`, `_free` (the trial's fail or
+   do nothing; `tls_set` and `mmap_remap` were not asked for by the link).
+
+**It was not run on Nacre**: it is over the 4 MiB a program file may be, and S0 reads no files.
+
+| Stripped size | bytes | MiB |
+|---|---|---|
+| `opt-level = 2`, LTO | 8,123,560 | 7.7 |
+| `opt-level = "s"`, LTO | 5,088,424 | 4.9 |
+
+**What it reaches of `std` that S0 does not have** (by the symbols left in the linked program; calls that were inlined do
+not show): `Instant::now` (`cranelift-codegen`'s pass timing, which Wasmtime's glue switches on, so **every compilation
+would panic**), `fs::File::create` (writing CLIF when asked), and the input and output files of the program itself. No
+thread is started, and no network, process, environment or wall-clock symbol is there.
+
+**Memory, on Linux**, the same source, `opt-level = 2`, one thread; heap is the most bytes asked for at once, which leaves
+out the program's image, its stack and the allocator's rounding. The two large inputs are **synthetic** (many generated
+functions, about 500 bytes each), not real programs.
+
+| Component | Input bytes | Peak heap | Peak RSS (Linux) | Compiled | Time |
+|---|---|---|---|---|---|
+| W0 `calc` | 74,816 | 4.3 MB | 13.7 MB | 172,592 | 0.05 s |
+| W0 `wait` | 97,845 | 4.9 MB | 14.2 MB | 215,816 | 0.06 s |
+| synthetic, 1 MB | 1,048,654 | 31.7 MB | 43.7 MB | 2,472,424 | 1.0 s |
+| synthetic, 5 MB | 5,238,152 | 161 MB | 174 MB | 12,406,728 | 5.3 s |
+
+**For D1 and D2** (estimates from these): a program file of at least 8 MiB (5 MiB suffices only for `opt-level = "s"`);
+a budget of about 16 MiB for a component of 100 KB, 48 MiB for 1 MB, 256 MiB for 5 MB. Today's 16 MiB holds only the
+smallest. The compiler's stack is still not measured (512 KiB today).
