@@ -101,7 +101,7 @@ fn main(argument: usize) {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
         },
-        wiring::ROLE_CALLBENCH => match callbench((argument >> 16) & 0xff) {
+        wiring::ROLE_CALLBENCH => match callbench(((argument >> 16) & 0xff) as u64) {
             Ok(()) => {}
             Err(error) => println!("callbench: WRONG, {error}"),
         },
