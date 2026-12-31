@@ -413,25 +413,27 @@ pub fn back(sources: Sources, held: &mut Held, usual: Option<&mut Chosen>, was: 
         return;
     };
     let until = user::clock().saturating_add(super::stick::SWITCH_NS);
-    loop {
-        match look(endpoint) {
-            Ok(session) => {
-                let number = session.number();
-                if was.0.known() && named_stick(&session).identity == was.0 {
-                    held.attached(was.0, number);
-                    if let Some(chosen) = usual
-                        && (chosen.identity, chosen.attachment) == was
-                    {
-                        chosen.attachment = number;
-                    }
-                }
-                let _ = session.close();
-                return;
+    let found = waiting::for_answer(What::Switch, || {
+        loop {
+            match user::stick::look(endpoint) {
+                Err((Error::Status(Status::Switching) | Error::Call(Failed::Gone), _)) if super::stick::pause(interrupt, until) => {}
+                found => break found,
             }
-            Err((Error::Status(Status::Switching) | Error::Call(Failed::Gone), _)) if super::stick::pause(interrupt, until) => {}
-            Err(_) => return,
+        }
+    });
+    let Ok(session) = found else {
+        return;
+    };
+    let number = session.number();
+    if was.0.known() && named_stick(&session).identity == was.0 {
+        held.attached(was.0, number);
+        if let Some(chosen) = usual
+            && (chosen.identity, chosen.attachment) == was
+        {
+            chosen.attachment = number;
         }
     }
+    let _ = session.close();
 }
 
 /// What a save's volume is known by, for [`back`].

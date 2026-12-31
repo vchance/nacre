@@ -303,9 +303,10 @@ impl Held<'_> {
     fn chosen(&self, records: &[[u64; 4]], driven: bool) -> Option<Record> {
         let (list, count) = self.drivable(records);
         let current = Some((self.place, self.connection));
-        // A save is of the stick that was asked, whatever else waits.
+        // A save is of the stick that was asked, whatever else waits, and that
+        // one is read after it.
         #[cfg(feature = "stick-save")]
-        if !driven && let Some((place, connection)) = self.reports.as_ref().and_then(|r| r.switch.only()) {
+        if !driven && let Some((place, connection)) = self.reports.as_ref().and_then(|r| r.switch.awaited()) {
             return sticks(records).find(|r| r.place() == place && r.connection == connection);
         }
         let (place, connection) = if driven {

@@ -69,6 +69,7 @@ answered `NoGrant` or `NoStick`, as today. It never reaches another stick, as no
   ends when none comes in 30 s. It can also say yes to `SAVE` and stay: the shell's `BEGIN` then finds nobody, and
   nothing is saved, which is said. **It sees neither the file nor its name, and cannot say "saved"**: it has no
   capability for the save endpoint, and its copy of the shell's buffer is taken back before the new one is made.
+- One that says yes and then tells `usbroot` nothing leaves the shell waiting, which it says, for up to three minutes.
 - **What stays:** a stick may capture `usbput` too, as it reads the same FAT with the same code. Then it can lie about
   that one save, and see that one file. It reaches nothing else.
 - A `usbput` broken by the stick's contents can write **anything to that stick**, over every partition: the
@@ -140,19 +141,27 @@ In every case the other files are as they were. A dirty stick is refused from th
 checked it. Two things `fat` cannot promise: that a sector is written whole, and that the stick's flush means it. A
 torn directory sector can damage other files' entries.
 
-**Some 12 saves in 10 minutes, and no more.** `xhci` lists a stick anew when its driver changes, so twice for a save,
-and turns off a port that lists more than 30 in 10 minutes (`xhci/src/bus/mod.rs`, `LISTINGS`). So that nobody loses
-the port by saving, `usbroot` counts too, and tells each `usbread` as it starts until when `SAVE` is to be refused:
-"too many saves in a short time: try again in N minutes", before anything is switched. Four listings are left for a
-stick put in anew. An exchange is not hidden by the new listing: a stick that left has another connection.
+**Two saves in a minute, some 12 in 10 minutes.** `xhci` resets a stick and lists it anew when its driver changes, so
+twice for a save, and has two limits (`xhci/src/bus/mod.rs`): 5 such resets at a port in a minute (`REOPENS`), after
+which a driver has to wait, and 30 listings in 10 minutes (`LISTINGS`), after which the port is turned off. So that
+nobody loses the port by saving, or waits without a word in the middle of a save, `usbroot` counts too, and tells each
+`usbread` as it starts until when `SAVE` is to be refused, before anything is switched. If that is within a minute the
+shell says so, waits and asks again, and Ctrl-C stops it; else it says "too many saves in a short time: try again in N
+minutes". Four listings are left for a stick put in anew. An exchange is not hidden by the new listing: a stick that
+left has another connection.
 
-**For the owner, before this is folded into `full`: do planned changes of driver count?**
+**For the owner, before this is folded into `full`: do planned changes of driver count, for both limits?**
 
-- **They count, as now.** One rule in `xhci`, which believes nobody: whatever makes a port list again and again, a
-  stick, a cable or a fault in `usbroot`, is stopped. The price is 12 saves in 10 minutes.
-- **They do not.** `usbroot` says "planned" as it ends a driver, and any number may be saved. The rule still stops a
+- **They count, as now.** One rule in `xhci`, which believes nobody: whatever makes a port reset or list again and
+  again, a stick, a cable or a fault in `usbroot`, is stopped. The price is two saves in a minute, 12 in 10 minutes.
+- **They do not.** `usbroot` says "planned" as it ends a driver, and any number may be saved. The rules still stop a
   stick that comes and goes by itself, but no longer a `usbroot` that switches without end, or one that a captured
   `usbread` makes switch: that one needs a limit of its own then.
+
+**The stick that was saved to is the one read afterwards**, while it is there: `usbroot` waits for it also when another
+one is in. It may be out of the list for 10 s after a reset, as long as one try of `xhci`. After that a save that has
+not begun ends as "no stick", with nothing written, and another stick may be served. How long real sticks take is for
+stage 4 to measure. After a save that **failed** the other stick may come first, as after any failure of a driver.
 
 `usbput` that says nothing for 150 s is ended, as `usbfat` is, and the shell waits a little longer than that for
 `COMMIT`. A stick so slow that 4 MiB take longer ends as "may be saved".
@@ -193,10 +202,12 @@ its own (`full-save-crash`), or `usb-write` (`usbfat`). `kmain.rs` goes on refus
   another stick exchanged between `SAVE` and the switch (**never written**, marked or not); a program that holds a
   folder of the stick (refused, and the program reads on); keyboard typing throughout.
 
-They are four: `x86-full-save`, `-refused`, `-pull` and `-crash` (`scripts/test-matrix.py`). In `full-save-crash` the
+They are five: `x86-full-save`, `-refused`, `-pull`, `-two` (another marked stick waits) and `-crash`
+(`scripts/test-matrix.py`). In `full-save-crash` the
 name of the file says what is to fail (`user/src/bin/usbput.rs`, `harm`). Not tested there: that the program which
 holds a folder reads on after the refusal (it runs on, and keeps its grant), a stick that cannot flush (host test
-only), and a real stick.
+only), `usbdisk` or `xhci` hung rather than ended, an exchanged stick without the mark (the one there is has it), and
+a real stick.
 
 ## 6. Stages
 

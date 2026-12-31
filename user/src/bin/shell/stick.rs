@@ -338,6 +338,11 @@ pub const SWITCH_NS: u64 = 75_000_000_000;
 #[cfg(feature = "stick-save")]
 const HEARD_NS: u64 = 5_000_000_000;
 
+/// How long a save waits that comes too soon after others: a little longer than
+/// the minute it is told.
+#[cfg(feature = "stick-save")]
+const SOON_NS: u64 = 65_000_000_000;
+
 /// Waits a moment before the stick is asked again: `false` once it is `until`,
 /// or after a Ctrl-C.
 #[cfg(feature = "stick-save")]
@@ -395,7 +400,7 @@ pub fn save(
 
 #[cfg(feature = "stick-save")]
 fn send(
-    session: Session,
+    mut session: Session,
     stick: &str,
     source: &mut super::storage::Source,
     name: &str,
@@ -413,24 +418,41 @@ fn send(
     if wait_until(interrupt, 0, 0).is_ok() {
         return Err(Failure::Said("interrupted"));
     }
-    let facts = match for_answer(What::Stick, || session.save()) {
-        Ok(facts) => facts,
-        Err((Error::Status(Status::TooOften), minutes)) => {
-            let s = if minutes == 1 { "" } else { "s" };
-            writeln!(out, "{ERROR}{stick} too many saves in a short time: try again in {minutes} minute{s}{PLAIN}")?;
-            return Err(Failure::Reported);
+    // A stick can be saved to twice in a minute. The next save waits here, with
+    // the reader where it is.
+    let mut soon = None;
+    let facts = loop {
+        match for_answer(What::Stick, || session.save()) {
+            Ok(facts) => break facts,
+            Err((Error::Status(Status::TooOften), minutes)) => {
+                if minutes == 1 && soon.is_none() {
+                    writeln!(out, "{stick} was just saved to: waiting up to a minute before it is again; Ctrl-C stops")?;
+                }
+                let until = *soon.get_or_insert(clock().saturating_add(SOON_NS));
+                if minutes == 1 && pause(interrupt, until) {
+                    continue;
+                }
+                if wait_until(interrupt, 0, 0).is_ok() {
+                    return Err(Failure::Said("interrupted; nothing was written to the stick"));
+                }
+                let s = if minutes == 1 { "" } else { "s" };
+                writeln!(out, "{ERROR}{stick} too many saves in a short time: try again in {minutes} minute{s}{PLAIN}")?;
+                return Err(Failure::Reported);
+            }
+            Err((Error::Status(Status::NotMarked), _)) => return Err(said_on(out, stick, Failure::Said(UNMARKED))),
+            Err((error, _)) => return Err(said_on(out, stick, said(error))),
         }
-        Err((Error::Status(Status::NotMarked), _)) => return Err(said_on(out, stick, Failure::Said(UNMARKED))),
-        Err((error, _)) => return Err(said_on(out, stick, said(error))),
     };
     *switched = true;
+    // `usbread` loses its copy of the buffer before there is another.
+    drop(session);
     // Its own endpoint and memory: the reader has neither.
     let link = user::stick::link(user::stick::wiring::SHELL_SAVE)
         .map_err(|_| Failure::Said("no memory to send the file with; nothing was written to the stick"))?;
     let began = clock();
     let until = began.saturating_add(SWITCH_NS);
     let (mut stopped, mut heard) = (false, false);
-    let begun = for_answer(What::Stick, || {
+    let begun = for_answer(What::Switch, || {
         Saving::begin(link, name, size, &facts, &mut |why| {
             // `usbread` answers first and tells the root task then. Once that
             // has heard, "no stick" is said of a stick that is gone.

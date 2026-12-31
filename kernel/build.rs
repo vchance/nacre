@@ -587,7 +587,8 @@ fn check_loads(program: &std::path::Path, arch: &str) {
 /// Fails the build unless the programs that can write a disk or a stick are
 /// the ones the kernel's features call for, by the lines they hold: `nvme`
 /// exactly its build's line and no other, `usbdisk` the mark of the code that
-/// sends `WRITE` to a stick in a `usb-write` kernel and in no other.
+/// sends `WRITE` to a stick in a `usb-write` or `full-save` kernel and in no
+/// other.
 fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, writes_sticks: bool) {
     let held = |program: &str, line: &str| {
         let data = std::fs::read(built.join(program)).expect("missing user program");

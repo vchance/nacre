@@ -90,8 +90,8 @@ pub const LISTINGS: u8 = 30;
 pub const LISTINGS_NS: u64 = 600_000_000_000;
 /// Resets that [`Bus::open`] starts at one port, at most, and the time in
 /// which.
-const REOPENS: usize = 5;
-const REOPEN_NS: u64 = FAILURE_NS;
+pub const REOPENS: usize = 5;
+pub const REOPEN_NS: u64 = FAILURE_NS;
 
 /// A device: where it is, and which of the devices that were there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

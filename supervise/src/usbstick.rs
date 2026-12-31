@@ -307,18 +307,20 @@ impl Choice {
     }
 }
 
-/// How often a stick may be listed anew, by the controller's driver: at a port
-/// that lists more often than `most` times in `within` it turns the port off.
+/// How often a stick may be listed anew, by a rule of the controller's driver:
+/// `most` times in `within`. It turns off a port that lists more, and resets
+/// no stick more often: whoever wants it is told to wait.
 #[derive(Clone, Copy)]
 pub struct Often {
     pub most: usize,
     pub within: u64,
+    /// What is kept free after a save, for a stick put in anew and for drivers
+    /// that fail.
+    pub spare: usize,
 }
 
 /// A save lists its stick anew twice: for `usbput`, and for `usbread` again.
 const PER_SAVE: usize = 2;
-/// What is kept free after a save: a stick put in anew, and drivers that fail.
-const SPARE: usize = 4;
 /// Of all ports together. With more ports in turn the oldest are forgotten,
 /// and only the driver's own rule is left.
 const KEPT: usize = 64;
@@ -355,12 +357,13 @@ impl Listings {
     }
 
     /// Until when no save may be begun at `place`; 0 if one may. The driver
-    /// counts from a first listing on, this from now back, which is never less.
+    /// counts from a first listing on, this from now back, which is never less;
+    /// and a stick is reset before it is listed for that.
     pub fn no_saves_before(&self, place: u32, often: Often, now: u64) -> u64 {
         let (newer, older) = self.kept.split_at(self.next);
         let counts = |&&(at, time): &&(u32, u64)| at == place && now.saturating_sub(time) < often.within;
         let count = older.iter().chain(newer).filter(counts).count();
-        match (count + PER_SAVE + SPARE).checked_sub(often.most) {
+        match (count + PER_SAVE + often.spare).checked_sub(often.most) {
             None | Some(0) => 0,
             // Once so many of the oldest count no more.
             Some(over) => {
@@ -394,8 +397,10 @@ enum Way {
 
 /// How long the two may take to change places. A caller waits as long.
 pub const SWITCH_NS: u64 = 60_000_000_000;
-/// A stick that is reset may be out of the list for a moment.
-const MISSING_NS: u64 = 2_000_000_000;
+/// A stick that is reset is out of the list until it answers again. As long as
+/// one try of `xhci` takes: nothing is started meanwhile, and whatever comes in
+/// its place has another connection.
+const MISSING_NS: u64 = 10_000_000_000;
 
 impl Switch {
     /// The `usbread` of `stick` makes way.
@@ -432,6 +437,16 @@ impl Switch {
         match self.state {
             Way::Writing { stick, .. } => Some(stick),
             _ => None,
+        }
+    }
+
+    /// The stick that is waited for, there and back, whatever else is put in:
+    /// after a save it is the one that is read, though it leaves the list for
+    /// a moment.
+    pub fn awaited(&self) -> Option<Listed> {
+        match self.state {
+            Way::Reading => None,
+            Way::Writing { stick, .. } | Way::Back { stick, .. } => Some(stick),
         }
     }
 
@@ -508,7 +523,8 @@ mod tests {
         assert!(stick.listed(2));
     }
 
-    const OFTEN: Often = Often { most: 30, within: 600_000 * MS };
+    const OFTEN: Often = Often { most: 30, within: 600_000 * MS, spare: 4 };
+    const RESETS: Often = Often { most: 5, within: 60_000 * MS, spare: 0 };
 
     /// The rule of `xhci/src/bus/mod.rs`, `listing`: whether the port is off.
     #[derive(Default)]
@@ -557,7 +573,39 @@ mod tests {
             assert!(pause > 0 || first == 12, "{first}");
             // Whenever a save was begun, so many more would have been taken.
             let end = now;
-            assert!((0..SPARE).all(|_| !list(&mut listings, end)), "pause {pause}");
+            assert!((0..OFTEN.spare).all(|_| !list(&mut listings, end)), "pause {pause}");
+        }
+    }
+
+    /// The other rule there, `open`: a reset is refused while the last five are
+    /// all of the last minute. A stick is reset first and listed some time after.
+    #[test]
+    fn no_save_waits_for_a_reset() {
+        for (pause, late) in [(0, 0), (0, 900), (1, 3_000), (9_000, 200), (14_000, 0), (29_999, 1), (31_000, 1)] {
+            let (mut listings, mut resets, mut now) = (Listings::default(), [0u64; 5], 5);
+            let mut generation = 1;
+            listings.listed(2, generation, now);
+            let mut quick = 0;
+            for save in 0..50 {
+                let closed = listings.no_saves_before(2, RESETS, now);
+                assert!(closed <= now + RESETS.within);
+                if closed > 0 {
+                    quick = if quick == 0 { save } else { quick };
+                    now = closed;
+                    assert_eq!(listings.no_saves_before(2, RESETS, now), 0);
+                }
+                for _ in 0..PER_SAVE {
+                    assert!(resets[0] == 0 || now - resets[0] >= RESETS.within, "pause {pause}: save {save} waits");
+                    resets.rotate_left(1);
+                    resets[4] = now;
+                    now += late * MS;
+                    generation += 1;
+                    listings.listed(2, generation, now);
+                }
+                now += pause * MS;
+            }
+            // Two at once, also right after the stick was put in.
+            assert!(pause > 0 || quick == 2, "{quick}");
         }
     }
 
@@ -780,11 +828,23 @@ mod tests {
         switch.served();
         // It may write as long as it runs: the time limit is not this one's.
         switch.look(&[MINE], 10 + 100 * SWITCH_NS);
-        assert_eq!(switch.only(), Some(MINE));
+        assert_eq!((switch.only(), switch.awaited()), (Some(MINE), Some(MINE)));
         switch.done(20);
-        assert!(switch.only().is_none() && switch.switching());
+        // It is waited for while it is reset, whoever else is there, and not
+        // written.
+        switch.look(&[(1, 1)], 21);
+        assert!(switch.only().is_none() && switch.awaited() == Some(MINE) && switch.switching());
+        switch.look(&[(1, 1), MINE], 22);
         switch.served();
-        assert!(!switch.switching());
+        assert!(switch.awaited().is_none() && !switch.switching());
+        // But not for ever.
+        switch.begin(MINE, 30);
+        switch.done(40);
+        switch.look(&[(1, 1)], 41);
+        switch.look(&[(1, 1)], 40 + MISSING_NS);
+        assert_eq!(switch.awaited(), Some(MINE));
+        switch.look(&[(1, 1)], 41 + MISSING_NS);
+        assert!(switch.awaited().is_none() && !switch.switching());
     }
 
     #[test]

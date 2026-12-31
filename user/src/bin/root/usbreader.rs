@@ -62,10 +62,13 @@ const PUT_NS: u64 = 300_000_000_000;
 /// one look.
 const LOOK_NS: u64 = 500_000_000;
 const LOOKS: usize = 8;
-/// The rule by which `xhci` turns off a port that lists its stick too often.
+/// The rules by which `xhci` turns off a port that lists its stick too often,
+/// and resets no stick for now that it has reset often.
 #[cfg(feature = "stick-save")]
-const OFTEN: nacre_supervise::usbstick::Often =
-    nacre_supervise::usbstick::Often { most: nacre_xhci::LISTINGS as usize, within: nacre_xhci::LISTINGS_NS };
+const OFTEN: [nacre_supervise::usbstick::Often; 2] = [
+    nacre_supervise::usbstick::Often { most: nacre_xhci::LISTINGS as usize, within: nacre_xhci::LISTINGS_NS, spare: 4 },
+    nacre_supervise::usbstick::Often { most: nacre_xhci::REOPENS, within: nacre_xhci::REOPEN_NS, spare: 0 },
+];
 /// How long after a save the shell's calls to a `usbput` that is not there are
 /// answered: longer than it goes on asking for one (`shell/stick.rs`).
 #[cfg(feature = "stick-save")]
@@ -198,7 +201,11 @@ impl Reports {
         let argument = u64::from(running.place);
         // In seconds, above the port. Between two drivers nothing is listed.
         #[cfg(feature = "stick-save")]
-        let argument = argument | self.listings.no_saves_before(running.place, OFTEN, clock()).div_ceil(1_000_000_000) << 32;
+        let argument = {
+            let now = clock();
+            let closed = OFTEN.map(|often| self.listings.no_saves_before(running.place, often, now));
+            argument | closed[0].max(closed[1]).div_ceil(1_000_000_000) << 32
+        };
         let started = start_on_kept(boot, "usbread", argument, gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // `usbread` has the only one now.
         delete(disk).map_err(|_| "could not delete")?;

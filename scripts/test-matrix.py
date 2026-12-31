@@ -13525,10 +13525,12 @@ def full_save_machines():
                                   "full: refused, and no byte changes"),
         "x86-full-save-pull": ("fullsave", "the stick pulled before and while it is written; another of the same identity "
                                "put in its place as the reader makes way, which is never written"),
+        "x86-full-save-two": ("fullsave", "two marked sticks: the one that is saved to is read again after each save, while the other "
+                              "waits and is not written"),
         "x86-full-save-crash": ("fullsavecrash", "usbput ended while it takes the file and while it writes, and hung; "
                                 "usbdisk and xhci ended while it writes: never `copied`, and the stick is read again"),
     }
-    return [dict(full_nvme_machine(name, kind, "save", note), runner=run_full_save, timeout=1500 if name.endswith("crash") else 900)
+    return [dict(full_nvme_machine(name, kind, "save", note), runner=run_full_save, timeout=1500 if name.endswith(("crash", "save")) else 900)
             for name, (kind, note) in notes.items()]
 
 
@@ -13645,7 +13647,7 @@ def run_full_save(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
     what = name.removeprefix("x86-full-save").lstrip("-") or "works"
-    script = {"works": save_works, "refused": save_refused, "pull": save_pulled, "crash": save_crashes}[what]
+    script = {"works": save_works, "refused": save_refused, "pull": save_pulled, "two": save_beside, "crash": save_crashes}[what]
     # Of each stick: its disk, its name, what QEMU is told of it.
     sticks = {}
     unmarked_files = {path: data for path, data in usb_files().items() if path != "NACRE.RPT"}
@@ -13661,6 +13663,9 @@ def run_full_save(machine, name, log, timeout):
         sticks["locked"] = (*save_stick("Locked", 0x600D0004), ",read-only=on")
         sticks["dirty"] = (*save_stick("Dirty", 0x600D0005, dirty=True), "")
         sticks["full"] = (*save_stick("Full", 0x600D0006, leave=100), "")
+    elif what == "two":
+        sticks["mine"] = (*save_stick("Mine", 0x600D000B), "")
+        sticks["other"] = (*save_stick("Other", 0x600D000C, taken=dict(usb_files(), **{"OTHER.TXT": b"another stick\n"})), "")
     elif what == "pull":
         sticks["early"] = (*save_stick("Early", 0x600D0007), "")
         sticks["late"] = (*save_stick("Late", 0x600D0008), "slow")
@@ -13793,6 +13798,9 @@ def save_works(s, wanted):
     save("odd", "LAST.BIN")
     s.once(f"copy {called}:FOUR.BIN four-back", f"copied {4 << 20} bytes", wait=120)
     s.once(f"show {called}:KEEP.TXT", "somebody's file")
+    # So many within a few minutes waited for the driver's limit of resets, and said so.
+    if not said_in("was just saved to: waiting up to a minute", b.output()):
+        raise OSError("no save was said to wait after the ones before it")
     # More of them than the port may list the stick for: refused in time, and the stick is still there and read.
     for n in range(9):
         away, line = len(b.lines(SAVE_AWAY)), f"copy none {called}:N{n}.BIN"
@@ -13813,6 +13821,28 @@ def save_works(s, wanted):
     s.plug("good", called)
     if not b.lines(SAVE_BACK):
         raise OSError("the root task does not say that the stick is read again")
+
+
+def save_beside(s, wanted):
+    """The stick that is saved to is reset, and out of the list for a moment: the other one, which waits, does not take
+    its place."""
+    b, (mine, other) = s.b, (s.sticks[one][1] for one in ("mine", "other"))
+    s.plug("mine", mine)
+    b.monitor.command("device_add usb-storage,id=other,drive=other,bus=usb.0,port=3,removable=on")
+    time.sleep(5)
+    b.idle()
+    third = FULL_NVME_SERVED.replace("port 1", "port 3")
+    for n in range(3):
+        s.once(f"copy odd {mine}:ODD{n}.BIN", f"copied {len(SAVE_FILES['odd'])} bytes", f"to {mine}:ODD{n}.BIN", wait=180)
+        wanted["mine"][0][f"ODD{n}.BIN"] = SAVE_FILES["odd"]
+        s.listed(mine, f"ODD{n}.BIN", wait=0)
+    if b.lines(third):
+        raise OSError("the other stick was served while the first was there")
+    # It waited all the time, and has its turn now.
+    s.unplug()
+    b.until(third)
+    s.held = "other"
+    s.listed(other, "OTHER.TXT")
 
 
 def save_refused(s, wanted):

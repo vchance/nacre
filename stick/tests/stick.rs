@@ -1266,7 +1266,7 @@ fn to_save<'s, 'a>(server: &'s Reader<'a>) -> Client<Line<'s, 'a>> {
 #[test]
 fn usbread_makes_way_for_a_save_and_answers_no_more() {
     serve(marked().finish(), |server, _| {
-        let client = to_save(server);
+        let mut client = to_save(server);
         assert!(client.marked() && client.clean());
         let facts = client.facts().clone();
         assert!(!server.borrow().leaving());
@@ -1284,7 +1284,7 @@ fn usbread_makes_way_for_a_save_and_answers_no_more() {
 fn a_save_that_is_refused_changes_nothing_for_the_reader() {
     // No program loses its folders to one.
     serve(marked().finish(), |server, drive| {
-        let client = to_save(server);
+        let mut client = to_save(server);
         let number = client.number();
         let (shell, program) = (Memory::new(), Memory::new());
         assert_eq!(open(server, &shell).0, Status::Ok);
@@ -1306,7 +1306,7 @@ fn a_save_that_is_refused_changes_nothing_for_the_reader() {
     folder.dir(2, b"NACRE   RPT");
     for image in [two_folders().finish(), folder.finish()] {
         serve(image, |server, _| {
-            let client = to_save(server);
+            let mut client = to_save(server);
             assert!(!client.marked());
             assert_eq!(client.save().err(), Some((Error::Status(Status::NotMarked), 0)));
             assert!(!server.borrow().leaving());
@@ -1332,15 +1332,16 @@ fn a_save_that_comes_too_soon_is_told_when() {
     serve(marked().finish(), |server, drive| {
         let now = drive.borrow().now.clone();
         server.borrow_mut().no_saves_before(3 * MINUTE);
+        let mut client = to_save(server);
         for (at, minutes) in [(0, 3), (1, 3), (MINUTE, 2), (2 * MINUTE + 1, 1), (3 * MINUTE - 1, 1)] {
-            let client = to_save(server);
             now.set(at);
             assert_eq!(client.save().err(), Some((Error::Status(Status::TooOften), minutes)), "{at}");
             assert!(!server.borrow().leaving());
         }
-        let client = to_save(server);
+        // The same session, which has gone on; then it is over.
         now.set(3 * MINUTE);
         assert!(client.save().is_ok() && server.borrow().leaving());
+        assert_eq!(client.save().err(), Some((Error::Call(Failed::Gone), 0)));
     });
 }
 
