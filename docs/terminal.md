@@ -311,7 +311,7 @@ fs.read  = ["/src", "${plugin_dir}/data"]
 fs.write = ["/out"]
 
 [limits]
-memory = "8MiB"            # 64 KiB to 16 MiB; without it, 2 MiB
+memory = "8MiB"            # 64 KiB to 16 MiB; without it, 2 MiB. More: `run --mem`
 
 [determinism]
 enabled = false            # must be there

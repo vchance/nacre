@@ -10,7 +10,7 @@ use core::fmt::{self, Write};
 
 use nacre_posix::path::{Full, PATH_MOST, below};
 
-use crate::shell::{At, LIBS, Launch, MEM_LEAST, MEM_MOST, READS, SPACE_MOST, handed, library_path, print_bytes};
+use crate::shell::{At, LIBS, Launch, MEM_LEAST, POLICY_MEM_MOST, READS, SPACE_MOST, handed, library_path, print_bytes};
 use crate::toml::{Document, Entry, List, NAME, Refused, Value, whole};
 
 /// The most `--var` of one command.
@@ -95,8 +95,8 @@ impl<'a> Policy<'a> {
                 ("permissions", key) if key.starts_with("env.") => return refused(NOT_YET),
                 ("limits", "memory") => match bytes(entry.value) {
                     // Never more than it says: less than a page is left out.
-                    Some(bytes) if (MEM_LEAST..=MEM_MOST).contains(&bytes) => policy.memory = Some(bytes & !4095),
-                    Some(_) => return refused("a program here has 64 KiB to 16 MiB"),
+                    Some(bytes) if (MEM_LEAST..=POLICY_MEM_MOST).contains(&bytes) => policy.memory = Some(bytes & !4095),
+                    Some(_) => return refused("a policy file gives 64 KiB to 16 MiB; only run --mem, without the file, gives more"),
                     None => return refused(SIZE),
                 },
                 ("limits", "fuel" | "log_bytes" | "log_messages" | "transfer") => return refused(NO_COUNT),

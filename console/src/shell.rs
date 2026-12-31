@@ -211,8 +211,12 @@ fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> 
 
 /// The least and the most `--mem` may ask for.
 pub const MEM_LEAST: u64 = 64 << 10;
-/// The shell's own budget, which a program's comes out of, is 16 MiB.
-pub const MEM_MOST: u64 = 16 << 20;
+/// The shell's own budget, which a program's comes out of, is 16 MiB, or 64 on
+/// a machine with much memory: what a smaller one cannot give, the start says.
+pub const MEM_MOST: u64 = 64 << 20;
+/// The most a policy file's `memory` gives: more is asked for by the person,
+/// with `--mem`.
+pub const POLICY_MEM_MOST: u64 = 16 << 20;
 
 /// What `run` was asked for beyond a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,7 +693,7 @@ impl ParseError {
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
-            ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
+            ParseError::Size => "not a size; --mem 8M, from 64K to 64M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }
     }
