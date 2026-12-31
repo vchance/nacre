@@ -1752,12 +1752,17 @@ impl<A: Arch> Objects<A> {
     /// words of counts (`slots`).
     #[cfg(feature = "slots-report")]
     pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, u32, u32)) {
-        let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
-        for row in rows.iter_mut().flatten() {
-            if row.said != row.most {
+        // Said with the lock let go: saying takes locks of lower rank.
+        let mut changed = [None; 32];
+        {
+            let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
+            for (row, slot) in rows.iter_mut().flatten().filter(|row| row.said != row.most).zip(changed.iter_mut()) {
                 row.said = row.most;
-                say(row.name, row.id.index(), row.most, row.total);
+                *slot = Some((row.name, row.id.index(), row.most, row.total));
             }
+        }
+        for (name, index, most, total) in changed.into_iter().flatten() {
+            say(name, index, most, total);
         }
     }
 
