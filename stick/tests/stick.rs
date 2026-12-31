@@ -1266,15 +1266,12 @@ fn to_save<'s, 'a>(server: &'s Reader<'a>) -> Client<Line<'s, 'a>> {
 #[test]
 fn usbread_makes_way_for_a_save_and_answers_no_more() {
     serve(marked().finish(), |server, _| {
-        let client = to_save(server);
+        let mut client = to_save(server);
         assert!(client.marked() && client.clean());
         let facts = client.facts().clone();
         assert!(!server.borrow().leaving());
-        let (line, told) = client.save().ok().unwrap();
-        assert_eq!(told, facts);
+        assert_eq!(client.save(), Ok(facts));
         assert!(server.borrow().leaving());
-        // The buffer was given back.
-        assert_eq!(Rc::strong_count(&line.memory.0), 1);
         for label in 0..15 {
             assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::Switching, "{label}");
             assert_eq!(ask(server, 5000, label, [77, 0, 0, 0]), Status::NoGrant, "{label}");
@@ -1287,13 +1284,13 @@ fn usbread_makes_way_for_a_save_and_answers_no_more() {
 fn a_save_that_is_refused_changes_nothing_for_the_reader() {
     // No program loses its folders to one.
     serve(marked().finish(), |server, drive| {
-        let client = to_save(server);
+        let mut client = to_save(server);
         let number = client.number();
         let (shell, program) = (Memory::new(), Memory::new());
         assert_eq!(open(server, &shell).0, Status::Ok);
         let badge = grant(server, &shell, &["IN"]).1;
         assert_eq!(attach(server, badge, &program), Status::Ok);
-        assert_eq!(client.save().err(), Some(Error::Status(Status::InUse)));
+        assert_eq!(client.save().err(), Some((Error::Status(Status::InUse), 0)));
         assert!(!server.borrow().leaving());
         assert_eq!(later(server, drive, badge, &program, 0, b"A.TXT").unwrap(), b"inside a");
         // A program cannot ask for one, nor another session.
@@ -1309,9 +1306,9 @@ fn a_save_that_is_refused_changes_nothing_for_the_reader() {
     folder.dir(2, b"NACRE   RPT");
     for image in [two_folders().finish(), folder.finish()] {
         serve(image, |server, _| {
-            let client = to_save(server);
+            let mut client = to_save(server);
             assert!(!client.marked());
-            assert_eq!(client.save().err(), Some(Error::Status(Status::NotMarked)));
+            assert_eq!(client.save().err(), Some((Error::Status(Status::NotMarked), 0)));
             assert!(!server.borrow().leaving());
         });
     }
@@ -1322,10 +1319,29 @@ fn a_save_that_is_refused_changes_nothing_for_the_reader() {
         dirty[shape.entry_at(copy, 1) + 3] &= !0x08;
     }
     serve(dirty, |server, _| {
-        assert_eq!(to_save(server).save().err(), Some(Error::Status(Status::NeedsCheck)));
+        assert_eq!(to_save(server).save().err(), Some((Error::Status(Status::NeedsCheck), 0)));
     });
     serve(gpt_named(&marked().finish(), 1 << 60, "X"), |server, _| {
-        assert_eq!(to_save(server).save().err(), Some(Error::Status(Status::WriteProtected)));
+        assert_eq!(to_save(server).save().err(), Some((Error::Status(Status::WriteProtected), 0)));
+    });
+}
+
+#[test]
+fn a_save_that_comes_too_soon_is_told_when() {
+    const MINUTE: u64 = 60_000_000_000;
+    serve(marked().finish(), |server, drive| {
+        let now = drive.borrow().now.clone();
+        server.borrow_mut().no_saves_before(3 * MINUTE);
+        let mut client = to_save(server);
+        for (at, minutes) in [(0, 3), (1, 3), (MINUTE, 2), (2 * MINUTE + 1, 1), (3 * MINUTE - 1, 1)] {
+            now.set(at);
+            assert_eq!(client.save().err(), Some((Error::Status(Status::TooOften), minutes)), "{at}");
+            assert!(!server.borrow().leaving());
+        }
+        // The same session, which has gone on; then it is over.
+        now.set(3 * MINUTE);
+        assert!(client.save().is_ok() && server.borrow().leaving());
+        assert_eq!(client.save().err(), Some((Error::Call(Failed::Gone), 0)));
     });
 }
 
@@ -1350,7 +1366,7 @@ fn a_kernel_that_does_not_save_knows_nothing_of_it() {
 /// A save of 100 bytes with a `usbput` that answers `answers` after `BEGIN`.
 fn saving(answers: Vec<Result<(u32, [u64; 4]), Failed>>) -> Saving<Liar> {
     let answers = std::iter::once(Ok((0, [9, 0, 0, 0]))).chain(answers).collect();
-    Saving::begin(Liar { answers, ..Liar::default() }, "A.TXT", 100, &PLAIN, &mut || false).ok().unwrap()
+    Saving::begin(Liar { answers, ..Liar::default() }, &[("A.TXT", 100)], &PLAIN, &mut |_| false).ok().unwrap()
 }
 
 fn said(status: Status) -> Result<(u32, [u64; 4]), Failed> {
@@ -1363,19 +1379,22 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
         let calls = Rc::new(Cell::new(0));
         let link = Liar { answers, calls: calls.clone(), ..Liar::default() };
         let mut left = tries;
-        let begun = Saving::begin(link, "A.TXT", 100, &PLAIN, &mut || {
+        let begun = Saving::begin(link, &[("A.TXT", 100)], &PLAIN, &mut |_| {
             left = left.saturating_sub(1);
             left > 0
         });
-        (begun.err(), calls.get())
+        (begun.err().map(|(error, _)| error), calls.get())
     };
     let ok = Ok((0, [9, 0, 0, 0]));
     let (switching, gone) = (said(Status::Switching), Err(Failed::Gone));
     assert_eq!(begin(vec![switching, gone, switching, ok], 9), (None, 4));
     assert_eq!(begin(vec![switching; 9], 3), (Some(Error::Status(Status::Switching)), 3));
     assert_eq!(begin(vec![gone; 9], 3), (Some(Error::Call(Failed::Gone)), 3));
+    // Said before the root task has heard of the save; and said of one.
+    let none = said(Status::NoStick);
+    assert_eq!(begin(vec![none, switching, ok], 9), (None, 3));
+    assert_eq!(begin(vec![none; 9], 3), (Some(Error::Status(Status::NoStick)), 3));
     for (answer, error) in [
-        (said(Status::NoStick), Error::Status(Status::NoStick)),
         (said(Status::NoSession), Error::Status(Status::NoSession)),
         (said(Status::Changed), Error::Status(Status::Changed)),
         (Err(Failed::TimedOut), Error::Call(Failed::TimedOut)),
@@ -1386,8 +1405,21 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
     }
     // Not even asked.
     for (name, size, status) in [("a b", 1, Status::BadName), ("A.TXT", MAX_SAVE as u32 + 1, Status::TooLong)] {
-        let begun = Saving::begin(Liar::default(), name, size, &PLAIN, &mut || true);
-        assert_eq!(begun.err(), Some(Error::Status(status)));
+        let begun = Saving::begin(Liar::default(), &[("B", 1), (name, size)], &PLAIN, &mut |_| true);
+        assert_eq!(begun.err(), Some((Error::Status(status), Some(1))));
+    }
+    let begun = Saving::begin(Liar::default(), &[("A.B", 1), ("C", 1), ("a.b", 1)], &PLAIN, &mut |_| true);
+    assert_eq!(begun.err(), Some((Error::Status(Status::Twice), Some(2))));
+    let names: Vec<String> = (0..17).map(|n| format!("F{n}")).collect();
+    let files: Vec<(&str, u32)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+    for files in [&files[..], &[]] {
+        assert_eq!(Saving::begin(Liar::default(), files, &PLAIN, &mut |_| true).err(), Some((Error::Status(Status::Invalid), None)));
+    }
+    // Which file a refusal is of; one that was not named is none.
+    for (which, wanted) in [(0, None), (1, Some(0)), (2, Some(1)), (3, None), (u64::MAX, None)] {
+        let link = Liar { answers: vec![Ok((Status::Exists as u32, [which, 0, 0, 0]))], ..Liar::default() };
+        let begun = Saving::begin(link, &[("A", 1), ("B", 1)], &PLAIN, &mut |_| true);
+        assert_eq!(begun.err(), Some((Error::Status(Status::Exists), wanted)));
     }
 }
 
@@ -1416,5 +1448,30 @@ fn saved_is_said_only_for_an_answer_that_says_so() {
         let mut save = saving(vec![sent, answer]);
         save.put(&[1; 100]).unwrap();
         assert_eq!(save.commit(), wanted, "{answer:?}");
+        // The one file is through, or the save is over.
+        assert_eq!(save.put(&[1]), Err(Error::Status(Status::Invalid)));
+        assert!(matches!(save.commit(), Err(NotSaved::No(_))));
     }
+}
+
+#[test]
+fn a_list_of_files_is_read_as_it_was_written() {
+    use nacre_stick::{decode_files, encode_files, FILES_MAX, MAX_SAVES};
+    let files: Vec<(String, u32)> = (0..MAX_SAVES as u32).map(|n| (format!("ABCDEF{n:02}.TXT"), n * 0x0101_0101)).collect();
+    for count in 1..=MAX_SAVES {
+        let bytes = encode_files(&files[..count]).unwrap();
+        assert!(bytes.len() <= FILES_MAX);
+        let read = decode_files(&bytes, count as u64).unwrap();
+        assert!(read.iter().zip(&files).all(|(read, file)| *read == (file.0.as_bytes(), file.1)));
+        // Neither more nor fewer, and nothing left out or added.
+        for other in [0, count as u64 - 1, count as u64 + 1, u64::MAX] {
+            assert!(decode_files(&bytes, other).is_none());
+        }
+        for end in 0..bytes.len() {
+            assert!(decode_files(&bytes[..end], count as u64).is_none());
+        }
+        assert!(decode_files(&[&bytes[..], &[0]].concat(), count as u64).is_none());
+    }
+    assert!(encode_files(&[]).is_none() && encode_files(&[("ABCDEFGH.TXTX".into(), 1)]).is_none());
+    assert!(decode_files(&[1, 0, 0, 0, 13, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65], 1).is_none());
 }

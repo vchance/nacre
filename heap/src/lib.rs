@@ -6,4 +6,4 @@
 #[path = "../../rt/src/blocks.rs"]
 mod blocks;
 
-pub use blocks::{Blocks, PAGE, RUN};
+pub use blocks::{Blocks, PAGE, RUN, largest_object};

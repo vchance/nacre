@@ -6,7 +6,7 @@
 //! with `ATTACH`, two pools that `xhci` lends back, the endpoint of its service
 //! and a doorbell
 //! (`user::link::usb::disk`). **It reads only**, unless it is of the write
-//! build (the feature `usb-write`): without it the crate is built without its
+//! build (the feature `stick-writes`): without it the crate is built without its
 //! `write` feature, so no write command exists in it, and the service refuses
 //! every write.
 //!
@@ -28,7 +28,7 @@ use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 use nacre_blk::{Info, Mark, ID_BYTES};
 use nacre_usb::request::Setup;
 use nacre_blk::MAX_TRANSFER;
-#[cfg(feature = "usb-write")]
+#[cfg(feature = "stick-writes")]
 use nacre_usbstor::{Flushed, FromError, Protect};
 use nacre_usbstor::{
     Dir, Disk, Error as DiskError, Pipe, PipeError, CALL_BUDGET_NS, COMMAND_PATIENCE_NS, OVERRUN_NS,
@@ -305,7 +305,7 @@ struct Stick {
     given_up: bool,
     /// The stick was given a write or a flush that it did not report as done, or
     /// may have lost writes that it did (`CopyDevice::doubts`): how often.
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "stick-writes")]
     doubts: u64,
     /// Reads until this driver hangs, for the test; `None`: never.
     #[cfg(feature = "usb-crash-test")]
@@ -350,7 +350,7 @@ impl Stick {
             let read = self.disk.read_within(block, bounce, left);
             // A reset that a read needed can lose writes that no flush has
             // confirmed. What the read brought may then be the old data.
-            #[cfg(feature = "usb-write")]
+            #[cfg(feature = "stick-writes")]
             if self.note_lost() {
                 return Outcome::Gone;
             }
@@ -376,7 +376,7 @@ impl Stick {
     }
 }
 
-#[cfg(feature = "usb-write")]
+#[cfg(feature = "stick-writes")]
 impl Stick {
     /// `bytes` of the client's buffer at `offset` to blocks `block` on, for a
     /// call that must be answered by `deadline`. No piece is sent twice.
@@ -435,24 +435,24 @@ impl CopyDevice for Stick {
         self.copy(buffer, 0, block, bytes, clock().saturating_add(CALL_BUDGET_NS))
     }
 
-    #[cfg(not(feature = "usb-write"))]
+    #[cfg(not(feature = "stick-writes"))]
     fn write(&mut self, _buffer: &mut ClientBuffer, _block: u64, _bytes: u32) -> Outcome {
         Outcome::ReadOnly
     }
 
-    #[cfg(not(feature = "usb-write"))]
+    #[cfg(not(feature = "stick-writes"))]
     fn flush(&mut self) -> Outcome {
         Outcome::Unsupported
     }
 
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "stick-writes")]
     fn write(&mut self, buffer: &mut ClientBuffer, block: u64, bytes: u32) -> Outcome {
         self.put(buffer, 0, block, bytes, clock().saturating_add(CALL_BUDGET_NS))
     }
 
     /// `OK` only for a `SYNCHRONIZE CACHE` that passed: a stick without it,
     /// or one that failed it, gets an error.
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "stick-writes")]
     fn flush(&mut self) -> Outcome {
         let done = match self.disk.flush() {
             Ok(Flushed::Done) => Outcome::Ok,
@@ -464,7 +464,7 @@ impl CopyDevice for Stick {
         done
     }
 
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "stick-writes")]
     fn may_write(&self, badge: u64) -> bool {
         badge == nacre_blk::WRITER_BADGE
     }
@@ -472,20 +472,20 @@ impl CopyDevice for Stick {
     fn many(&mut self, buffer: &mut ClientBuffer, write: bool, extents: &[Extent]) -> Batch {
         let deadline = clock().saturating_add(CALL_BUDGET_NS);
         for (index, e) in extents.iter().enumerate() {
-            #[cfg(not(feature = "usb-write"))]
+            #[cfg(not(feature = "stick-writes"))]
             if write {
                 return Batch::Failed(index, Outcome::ReadOnly);
             }
             if index > 0 && deadline.saturating_sub(clock()) < EXTENT_LEAST_NS {
                 return Batch::Stopped(index);
             }
-            #[cfg(feature = "usb-write")]
+            #[cfg(feature = "stick-writes")]
             let outcome = if write {
                 self.put(buffer, e.offset, e.block, e.bytes, deadline)
             } else {
                 self.copy(buffer, e.offset, e.block, e.bytes, deadline)
             };
-            #[cfg(not(feature = "usb-write"))]
+            #[cfg(not(feature = "stick-writes"))]
             let outcome = self.copy(buffer, e.offset, e.block, e.bytes, deadline);
             if outcome != Outcome::Ok {
                 return Batch::Failed(index, outcome);
@@ -494,13 +494,13 @@ impl CopyDevice for Stick {
         Batch::Done
     }
 
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "stick-writes")]
     fn doubts(&self) -> u64 {
         self.doubts
     }
 
     /// This build has no write command, and sends no flush.
-    #[cfg(not(feature = "usb-write"))]
+    #[cfg(not(feature = "stick-writes"))]
     fn doubts(&self) -> u64 {
         0
     }
@@ -620,9 +620,9 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
     let origin = range_info(root).map_err(|_| Stop::Failed("the range could not be read"))?.origin;
     // What a client that may write is served; in the read-only build, every
     // client.
-    #[cfg(not(feature = "usb-write"))]
+    #[cfg(not(feature = "stick-writes"))]
     let (read_only, how) = (true, "read only");
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "stick-writes")]
     let (read_only, how) = match info.protect {
         Protect::Yes => (true, "write protected"),
         Protect::No | Protect::Unknown => (false, "one client may write"),
@@ -651,7 +651,7 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
         disk,
         block_size: info.block_size,
         given_up: false,
-        #[cfg(feature = "usb-write")]
+        #[cfg(feature = "stick-writes")]
         doubts: 0,
         #[cfg(feature = "usb-crash-test")]
         hang_in: hang.then_some(HANG_AFTER),

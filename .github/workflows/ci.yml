@@ -292,6 +292,8 @@ jobs:
         run: cd tls && rustup toolchain install
       # The compiler of `tls/` (tls/rust-toolchain.toml, with the three bare targets) is
       # installed by rustup on the first cargo call, as the repository's own is.
+      - name: The compiler wasm/ is built with
+        run: cd wasm && rustup toolchain install
       - name: Every file is the one crates.io has, and the notices are current
         run: |
           python3 -I scripts/third-party.py --self-test
@@ -308,7 +310,9 @@ jobs:
           tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
           echo "$dir" >> "$GITHUB_PATH"
       - name: Licences, bans and sources
-        run: cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
+        run: |
+          cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
+          cargo-deny --manifest-path wasm/Cargo.toml check bans licenses sources
       - name: Advisories, when the change is to the tree (otherwise daily.yml has them)
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -317,12 +321,13 @@ jobs:
           if [ -n "$BASE" ]; then
             files=$(git diff --name-only "$BASE" HEAD)
             case "$files" in
-              *third_party/*|*tls/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
+              *third_party/*|*tls/*|*wasm/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
               *) changed=no ;;
             esac
           fi
           if [ "$changed" = yes ]; then
             cargo-deny --manifest-path tls/Cargo.toml check advisories
+            cargo-deny --manifest-path wasm/Cargo.toml check advisories
           else
             echo "the change does not touch third_party/ or deny.toml: advisories are daily"
           fi
@@ -333,6 +338,40 @@ jobs:
           command -v llvm-objdump
       - name: The program links for the bare targets, from the tree alone, with no vector code
         run: python3 -I scripts/third-party.py build-check
+      # The engine and the runner's library build, and are linted, for the two bare targets from the tree alone. `cc` is compiled and
+      # its `Build::new` is called by Wasmtime's build scripts (no C is compiled, and with CC and CXX set to /bin/false a build
+      # script that tried would fail). The programs `w1` and `w1-smash` need a compiled component (`W1_PROBE`) and are built and
+      # linked by scripts/wasm-build.sh in the boot tests (daily.yml), not here.
+      - name: The wasm/ engine and runner library build and are linted for the bare targets, from the tree alone, with no C compiler
+        env:
+          CC: /bin/false
+          CXX: /bin/false
+        run: |
+          cd wasm
+          for t in x86_64-unknown-none aarch64-unknown-none; do
+            cargo build --locked --offline --release --target "$t" -p nacre-wasm-engine -p nacre-wasm-runner --lib >"$RUNNER_TEMP/wasm-$t.log" 2>&1 || { cat "$RUNNER_TEMP/wasm-$t.log"; exit 1; }
+            cat "$RUNNER_TEMP/wasm-$t.log"
+            if grep -E "Downloading|Downloaded|Updating (crates\.io|git)" "$RUNNER_TEMP/wasm-$t.log"; then
+              echo "::error::the build of wasm/ fetched something" >&2
+              exit 1
+            fi
+            cargo clippy --locked --offline --target "$t" -p nacre-wasm-engine -p nacre-wasm-runner --lib -- -D clippy::undocumented_unsafe_blocks -D warnings
+          done
+      # A full run of the matrix is in six parts; the part that has the machines of the wasm runner must build their programs.
+      - name: A full run's parts ask for the wasm test programs exactly where they have the machines
+        run: |
+          set -euo pipefail
+          yes=0
+          for part in 1/6 2/6 3/6 4/6 5/6 6/6; do
+            answer=$(python3 scripts/test-matrix.py --ci --max-cores 4 --needs-wasm --shard "$part" | grep '^wasm=')
+            listed=$(python3 scripts/test-matrix.py --ci --max-cores 4 --list --shard "$part" | grep -c '^x86-full-wasm1' || true)
+            echo "part $part: $answer, machines of the runner: $listed"
+            case "$answer:$listed" in
+              wasm=true:0|wasm=false:[1-9]*) echo "::error::part $part: the answer does not match its machines" >&2; exit 1 ;;
+              wasm=true:*) yes=$((yes + 1)) ;;
+            esac
+          done
+          test "$yes" -ge 1
       - name: The existing checks do not see third_party/
         run: |
           # Not a workspace member, so no -p list, clippy part or test run names it.

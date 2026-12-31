@@ -69,6 +69,14 @@ full-nvme-mute-test = ["full-nvme-write"]
 # when keys ask. Never in a kernel that is used, nor in a build that writes a
 # drive.
 full-crash = ["full", "slots-report"]
+# `full` that saves files to a USB stick with NACRE.RPT in its root
+# (docs/design-stick-write.md): the program `usbput`, and `usbdisk` able to
+# write for it alone. Never with a build that writes an NVMe drive, nor with
+# `usb-write`, whose reports are another thing.
+full-save = ["full"]
+# Test only: `full-save` whose USB programs end and hang when a file's name
+# asks for it (`x86-full-save-crash`).
+full-save-crash = ["full-save", "slots-report"]
 # Test only (docs/design-tls.md 10; matrix lines `x86-full-shell-tls*`, `x86-full-tls-crash`): `full` whose `tls`
 # program trusts the test authority of `tls/program/test-root.der` and nothing else, says so when it starts, and
 # faults when asked for `crash.test`. `build.rs` looks for its marker text in every kernel: only this one has it.

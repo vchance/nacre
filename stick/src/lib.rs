@@ -12,7 +12,9 @@
 //! One `CALL` each, on an endpoint that the shell holds with badge 0, and on
 //! which a program holds what the shell made for it (below). The answer's
 //! label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
-//! but for the fourth of `OPEN`'s, the USB port of the stick (0: not known).
+//! but for the fourth of `OPEN`'s, the USB port of the stick (0: not known),
+//! and the first of `SAVE`'s ([`Status::TooOften`]) and of `BEGIN`'s: which
+//! file it is said of, from 1 (0: of none).
 //!
 //! | Label | Words | The buffer before | Answer's words | The buffer after |
 //! |---|---|---|---|---|
@@ -25,21 +27,23 @@
 //! | [`op::UNGRANT`] | the grant's number | | | |
 //! | [`op::ATTACH`] | [`VERSION`]; with the buffer's capability | | session | |
 //! | [`op::SAVE`] | session | | | |
-//! | [`op::BEGIN`] | [`VERSION`], bytes of the file, of its name, of the facts; with the buffer's capability | the name, the [`Facts`] | the save's number | |
-//! | [`op::PUT`] | number, offset, bytes | the bytes | where to go on | |
-//! | [`op::COMMIT`] | number, bytes of the file | | the same bytes | |
+//! | [`op::BEGIN`] | [`VERSION`], how many files, bytes of the list, of the facts; with the buffer's capability | the list ([`encode_files`]), the [`Facts`] | the save's number | |
+//! | [`op::PUT`] | number, offset, bytes, which file, from 0 | the bytes | where to go on | |
+//! | [`op::COMMIT`] | number, bytes of the file, which file | | the same bytes | |
 //! | [`op::QUIT`] | | | | |
 //!
-//! # Saving a file (`docs/design-stick-write.md`)
+//! # Saving files (`docs/design-stick-write.md`)
 //!
 //! In the one kernel that saves to a stick. `usbread` writes nothing: `SAVE`
 //! asks it to make way for `usbput`, which alone answers `BEGIN`, `PUT`,
 //! `COMMIT` and `QUIT` (its side is in `nacre-report`, so that nothing
 //! `usbread` is built from can write). While the two change places every call
 //! of the shell's is answered [`Status::Switching`]. All five are badge 0's.
-//! The shell sends the whole file before `COMMIT`, and nothing on the stick
-//! is changed before that. One `usbput` takes one save: after an answer that is
-//! not `Ok`, and after `COMMIT` or `QUIT`, it makes way for a new `usbread`.
+//! `BEGIN` names up to [`MAX_SAVES`] files, which come one after another. The
+//! shell sends the whole of one before its `COMMIT`, and nothing on the stick
+//! is changed before the first. One `usbput` takes one save: after an answer
+//! that is not `Ok`, after the last file's `COMMIT` and after `QUIT` it makes
+//! way for a new `usbread`.
 //! A kernel that does not save answers all of it [`Status::Invalid`].
 //!
 //! # A program's folders
@@ -167,10 +171,18 @@ const _: () = assert!(ANSWER_WAIT_NS > REQUEST_NS + nacre_blk::DRIVER_CALL_WAIT_
 pub const MARKER: &str = "NACRE.RPT";
 /// The largest file that is saved to a stick: `usbput` holds it whole.
 pub const MAX_SAVE: usize = 4 << 20;
+/// The most files of one save.
+pub const MAX_SAVES: usize = 16;
 /// `usbput` ends when the shell has not gone on with a save for this long.
 pub const SAVE_IDLE_NS: u64 = 30_000_000_000;
 /// The longest `usbput` may be at one request before it is ended.
 pub const SAVE_SILENT_NS: u64 = 150_000_000_000;
+/// The longest a `usbput` may run, for all files of a save.
+pub const SAVE_TOTAL_NS: u64 = 300_000_000_000;
+/// No file is begun or written later than this after `usbput` started: what is
+/// written then has all of [`SAVE_SILENT_NS`] before the time is over, and 10 s
+/// are for the start. So no write is cut off for the time.
+pub const SAVE_LAST_NS: u64 = SAVE_TOTAL_NS - SAVE_SILENT_NS - 10_000_000_000;
 /// The longest the shell waits for the answer to `BEGIN` or `COMMIT`: until a
 /// `usbput` that does not finish has been ended.
 pub const SAVE_WAIT_NS: u64 = SAVE_SILENT_NS + 20_000_000_000;
@@ -188,6 +200,43 @@ pub const fn answer_wait_ns(label: u32) -> u64 {
 pub fn save_name(name: &str) -> Option<String> {
     // `A.` would be stored as `A`, which is not what the shell then says.
     (name.len() <= NAME_MAX && !name.ends_with('.') && nacre_fat::new_name_ok(name)).then(|| name.to_ascii_uppercase())
+}
+
+/// The bytes of a listed file before its name: its size (4 bytes, little end
+/// first) and the length of its name.
+const FILE_HEAD: usize = 5;
+/// The most bytes of the list `BEGIN` brings.
+pub const FILES_MAX: usize = MAX_SAVES * (FILE_HEAD + NAME_MAX);
+
+/// The list of the files of a save, each its name and its size. `None` if there
+/// is none, there are over [`MAX_SAVES`], or a name is over [`NAME_MAX`] bytes.
+pub fn encode_files(files: &[(String, u32)]) -> Option<Vec<u8>> {
+    if files.is_empty() || files.len() > MAX_SAVES {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (name, size) in files {
+        out.extend_from_slice(&size.to_le_bytes());
+        out.push(u8::try_from(name.len()).ok().filter(|&length| usize::from(length) <= NAME_MAX)?);
+        out.extend_from_slice(name.as_bytes());
+    }
+    Some(out)
+}
+
+/// The `count` files that are exactly `bytes`, or `None`. Their names are any
+/// bytes: [`save_name`] is for the caller to ask.
+pub fn decode_files(mut bytes: &[u8], count: u64) -> Option<Vec<(&[u8], u32)>> {
+    if count == 0 || count > MAX_SAVES as u64 {
+        return None;
+    }
+    let mut files = Vec::new();
+    for _ in 0..count {
+        let (&[a, b, c, d, length], rest) = bytes.split_first_chunk::<FILE_HEAD>()?;
+        let (name, rest) = rest.split_at_checked(usize::from(length)).filter(|(name, _)| name.len() <= NAME_MAX)?;
+        files.push((name, u32::from_le_bytes([a, b, c, d])));
+        bytes = rest;
+    }
+    bytes.is_empty().then_some(files)
 }
 
 /// The labels of the calls.
@@ -212,9 +261,9 @@ pub mod op {
     pub const SAVE: u32 = 9;
     /// Brings the buffer and says what is to be saved, and where.
     pub const BEGIN: u32 = 10;
-    /// Bytes of the file.
+    /// Bytes of the file whose turn it is.
     pub const PUT: u32 = 11;
-    /// Writes the file: the one call that changes the stick.
+    /// Writes that file: the one call that changes the stick.
     pub const COMMIT: u32 = 12;
     /// Gives the save up.
     pub const QUIT: u32 = 13;
@@ -338,7 +387,17 @@ statuses! {
     Broken = 34, "the stick failed while it was written";
     /// What was read back differs.
     Mismatch = 35, "what the stick gave back is not what was written: do not trust this stick";
+    /// Another save now could turn the stick's port off. The answer's first
+    /// word is the minutes until one may be asked for.
+    TooOften = 36, "too many saves in a short time: try again later";
+    /// Two files of one save have the same name on a stick.
+    Twice = 37, "two of the files would have that name on the stick";
+    /// It is later than [`SAVE_LAST_NS`].
+    OutOfTime = 38, "no time is left: one copy to a stick may take 5 minutes in all";
 }
+
+/// The most minutes [`Status::TooOften`] speaks of.
+pub const LATER_MAX: u64 = 11;
 
 /// The most bytes of the label a volume has of its own.
 pub const LABEL_MAX: usize = 11;

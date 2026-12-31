@@ -38,6 +38,10 @@ compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options 
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
 #[cfg(all(feature = "full", any(not(target_arch = "x86_64"), feature = "usb", feature = "usb-write", feature = "nvme-write", feature = "nvme-zero", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "igb", feature = "block", feature = "scale", feature = "nvme-report", feature = "net", feature = "net-service")))]
 compile_error!("full is the x86-64 kernel that is used: not with usb, usb-write, nvme-write, nvme-zero, nvme-report, a restart test, block, scale or net; it carries igb already");
+// `full-save` can write a stick: no other writer, no test's trust or fault but
+// the one test build of its own.
+#[cfg(all(feature = "full-save", any(feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
+compile_error!("full-save saves files to a stick: not with a build that writes a drive, another that writes a stick, or a test kernel");
 #[cfg(all(feature = "usb-report", any(feature = "usb-write", feature = "usb-restart-test")))]
 compile_error!("usb-report only reads: not with usb-write, nor with usb-restart-test");
 #[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
@@ -226,7 +230,7 @@ mod programs {
     /// both network drivers, both disk drivers, and the USB keyboard's, stick's
     /// and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 17] = [
+    pub const IMAGES: [(&str, &[u8]); 17 + cfg!(feature = "full-save") as usize] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
@@ -248,6 +252,9 @@ mod programs {
         ("usbkbd", program!("usbkbd")),
         ("usbdisk", program!("usbdisk")),
         ("usbread", program!("usbread")),
+        // Writes one file to a stick, in `usbread`'s place.
+        #[cfg(feature = "full-save")]
+        ("usbput", program!("usbput")),
         // The driver of a USB network adapter, in place of the card's.
         ("usbnet", program!("usbnet")),
     ];

@@ -30,6 +30,13 @@ pub struct Held {
     state: State,
     /// The attachment each volume was last asked for on.
     seen: Vec<(Identity, u64)>,
+    /// The volume that was named last, and its attachment, if it was put in
+    /// again since it was last asked for or its alias's label has changed.
+    #[cfg(feature = "stick-save")]
+    pub doubtful: Option<(Identity, u64)>,
+    /// The one of those a change was last refused for.
+    #[cfg(feature = "stick-save")]
+    refused: Option<(Identity, u64)>,
 }
 
 impl Held {
@@ -56,6 +63,16 @@ impl Held {
                 false
             }
         }
+    }
+
+    /// Whether a change of the volume that was just named is refused, which is
+    /// once for each reason to doubt it (`docs/design-volumes.md` 5.4).
+    #[cfg(feature = "stick-save")]
+    pub fn refuse_once(&mut self) -> bool {
+        let Some(doubtful) = self.doubtful.take() else {
+            return false;
+        };
+        self.refused.replace(doubtful) != Some(doubtful)
     }
 
     /// Reads the file, once: the first time the file service answers.

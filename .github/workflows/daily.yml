@@ -106,6 +106,26 @@ jobs:
           if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
           if [ "$PART" != 1/1 ] || [ "$LARGE" != true ]; then extra+=(--shard "$PART"); fi
           python3 scripts/test-matrix.py --ci --max-cores 4 --needs-c "${extra[@]}" | tee -a "$GITHUB_OUTPUT"
+      # The WebAssembly runner (docs/design-wasm-programs.md): built in the part that has a machine that needs its programs, as
+      # the C programs are (`--needs-wasm` is asked of the same machines as this part runs).
+      - name: Does this part need the wasm runner's test programs
+        id: wasm
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+          PART: ${{ matrix.part }}
+          LARGE: ${{ inputs.large }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
+          if [ "$PART" != 1/1 ] || [ "$LARGE" != true ]; then extra+=(--shard "$PART"); fi
+          python3 scripts/test-matrix.py --ci --max-cores 4 --needs-wasm "${extra[@]}" | tee -a "$GITHUB_OUTPUT"
+      - name: The wasm runner's test programs
+        if: steps.wasm.outputs.wasm == 'true'
+        run: |
+          set -euo pipefail
+          scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
+          echo "W1_DIR=$(tail -1 "$RUNNER_TEMP/w1-build.log")" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         if: steps.c.outputs.needed == 'true'
         with:
@@ -226,7 +246,7 @@ jobs:
           retention-days: 7
 
   # docs/third-party.md: the newest advisory database against the crates of the `tls`
-  # program, and the age of the trusted roots. A failure here is looked into the next day.
+  # program and of the `wasm` runner, and the age of the trusted roots. A failure here is looked into the next day.
   third-party:
     name: Outside code, advisories and roots
     # A run of chosen machines is the matrix's.
@@ -256,7 +276,9 @@ jobs:
           tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
           echo "$dir" >> "$GITHUB_PATH"
       - name: Advisories (a fresh database; nothing is ignored but what deny.toml says)
-        run: cargo-deny --manifest-path tls/Cargo.toml check advisories
+        run: |
+          cargo-deny --manifest-path tls/Cargo.toml check advisories
+          cargo-deny --manifest-path wasm/Cargo.toml check advisories
       - name: The roots were looked at in the last 90 days
         run: |
           version=$(sed -n 's/^version=//p' third_party/ROOTS_DATE)
