@@ -61,7 +61,7 @@ jobs:
           read -r -a words <<< "$ARGS"
           if [ "$LOOM" = true ]; then export RUSTFLAGS="--cfg loom"; fi
           if [ "$MIRI" = true ]; then
-            export MIRIFLAGS="-Zmiri-ignore-leaks" PROPTEST_CASES=2
+            export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" PROPTEST_CASES=2
             cargo +nightly miri "${words[@]}"
           else
             cargo "${words[@]}"
