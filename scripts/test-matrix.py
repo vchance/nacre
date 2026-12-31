@@ -8413,11 +8413,14 @@ def run_wasm4(machine, name, log, timeout):
         return "", [f"the test programs are not there: {why}"]
     # A component made by another Wasmtime: the engine section holds a zero, the length of the version (2) and the version, `48` (the major
     # version only), and then the engine's flags; the same length, with another number.
-    assert component.count(b"\x00\x0248") >= 1, "the engine section is not where it was"
+    if component.count(b"\x00\x0248") < 1:
+        return "", ["the engine section of the component is not where it was: the test cannot make an old one"]
     old = component.replace(b"\x00\x0248", b"\x00\x0247", 1)
     files = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "bin/tool": component, "bin/old.cwasm": old, "bin/other": other,
              "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
              "bin/fake.cwasm": b"this is text, whatever its name says\n",
+             # A policy that lets the component write over /bin, where the runner is: refused, as for its own file and libraries.
+             "etc/own.toml": ("[permissions]\nfs.write = [\"/bin/../bin\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode(),
              # A compiled component of 4 MiB and a little: more than the runner maps, less than a program may be (8 MiB).
              "bin/huge.cwasm": component + bytes((4 << 20) + 100_000 - len(component))}
     files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
@@ -8441,7 +8444,11 @@ def run_wasm4(machine, name, log, timeout):
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
         # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
-        (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /bin/cli.cwasm\r"),
+        (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
+        # No --mem: 2 MiB cannot hold the runner, its stacks and the heap (8M was the least that ran in the sweep of 2026-12-31).
+        (["needs more memory than this run has (2048 KiB)", "--mem 8M or more", "> "], "run --mem 8M /bin/cli.cwasm hello\r"),
+        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
         (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),
@@ -8477,6 +8484,9 @@ def run_wasm4(machine, name, log, timeout):
     if re.search(r"(?i)sandbox", "\n".join(line for line in text.splitlines() if "cli" in line or "wasm" in line or "component" in line)):
         problems.append("the shell calls a component sandboxed")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    # Said once, for the one run that came after the runner was replaced (and not again at the next, the runner being the same).
+    if text.count("is not the runner that was started before in this boot") != 1:
+        problems.append("the notice of another runner was not said exactly once")
     problems += host_check(disk)
     os.remove(disk)
     return text, problems

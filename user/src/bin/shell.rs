@@ -101,6 +101,9 @@ const RUNNER_PATH: &str = "/bin/wasm-run";
 /// The name a compiled component is handed to the runner under (`start::kind::FILE`): the first of the files, and not a path, so that
 /// the runner takes no file given with `--read` for it (the shell itself knows a component by `Start::component`, not by this name).
 const COMPONENT: &str = "component";
+/// The least `--mem` the runner has been seen to run a component in (hello world and the benchmark of `wasm-guests/cli`: 8 MiB ran,
+/// 7 MiB did not: the runner's 1.4 MiB, a fiber stack of 512 KiB, and about 4.4 MiB of heap). A run with less is refused before it starts.
+const COMPONENT_LEAST: usize = 8 << 20;
 /// The most of a compiled component the runner maps (`wasm/runner/src/run.rs`, `AT`): less than a program may be (`storage::PROGRAM_MOST`).
 const COMPONENT_MOST: usize = 4 << 20;
 /// Where the libraries of a program are while it is loaded, one after another.
@@ -2023,6 +2026,12 @@ impl System for Jobs {
                 match nacre_start::wasm::classify(image) {
                     nacre_start::wasm::File::Compiled(made) => {
                         shell.component_fits(&launch, &made)?;
+                        if pages < COMPONENT_LEAST / 4096 {
+                            return Err(shell.cannot(format_args!(
+                                "a compiled WebAssembly component needs more memory than this run has ({} KiB): give it --mem 8M or more (the runner, its stacks and its heap do not fit in less; a larger component needs more)",
+                                pages * 4
+                            )));
+                        }
                         if file.bytes > COMPONENT_MOST {
                             return Err(shell.cannot(format_args!(
                                 "this compiled WebAssembly component is {} bytes; the runner takes at most {COMPONENT_MOST} (4 MiB), though a program may be {} bytes",
