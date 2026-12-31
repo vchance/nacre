@@ -60,6 +60,18 @@ pub fn v3() -> bool {
 
 /// Records where the controller is. Core 0, before the kernel's tables exist.
 pub fn detect(gic: Gic) {
+    // The tree's words: the controller is nowhere else, so a tree that puts it
+    // on RAM or past the end of the address space stops the machine.
+    let ranges: [(usize, usize); 2] = match gic {
+        Gic::V2 { distributor, cpu_interface } => [(distributor, 0x1000), (cpu_interface, 0x2000)],
+        Gic::V3 { distributor, redistributors } => [(distributor, 0x1_0000), redistributors],
+    };
+    for (start, size) in ranges {
+        assert!(
+            start.checked_add(DIRECT).is_some() && !super::devices::on_ram(start, size.max(1)),
+            "the interrupt controller is on RAM or past the end of the address space"
+        );
+    }
     let gic = match gic {
         Gic::V2 {
             distributor,
@@ -102,7 +114,7 @@ pub fn detect(gic: Gic) {
 /// physical address.
 pub fn regions(mut map: impl FnMut(usize, usize)) {
     let mut range = |start: usize, size: usize| {
-        map(start & !0xfff, (start + size).next_multiple_of(0x1000));
+        map(start & !0xfff, start.saturating_add(size).checked_next_multiple_of(0x1000).unwrap_or(usize::MAX & !0xfff));
     };
     let distributor = DISTRIBUTOR.load(Relaxed) - DIRECT;
     if v3() {
@@ -209,7 +221,7 @@ fn affinity(mpidr: u64) -> u64 {
 fn redistributor_of(me: u64, start: usize, size: usize) -> Option<usize> {
     // Each redistributor is two 64 KiB frames, or four with virtual LPIs.
     let mut frame = start;
-    while frame < start + size {
+    while frame < start.saturating_add(size) {
         let typer = read64(frame + 0x8);
         if typer >> 32 == me {
             return Some(frame);
