@@ -63,6 +63,11 @@ nvme-zero = ["nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `net` and `vnet` fault
 # when a reserved name is looked up. The kernel's `full-crash` turns it on.
 net-crash-test = ["nacre-supervise/crash-names", "nacre-rt/net-crash-test"]
+# Test only (docs/design-tls.md): the shell lends the `tls` helper the console, so that the test image
+# can say what it measured (a program of the shell has no right to the kernel's log). The kernel's
+# `full-tls-test` turns it on, with the helper's `test-image`, and nothing else does; `kernel/build.rs`
+# checks that the shell holds its marker exactly when the helper is the test image.
+tls-test-console = []
 # Test only (docs/design-usb.md U6): `xhci` and `usbdisk` hang, or take the
 # controller for one that does not halt, when the root task asks. The kernel's
 # `usb-restart-test` turns it on.
