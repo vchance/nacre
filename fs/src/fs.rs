@@ -86,6 +86,11 @@ pub struct OpenOptions {
     /// Has an effect only in a build with `--cfg fuzzing`: hashes are not
     /// compared, so that damaged images reach the code behind them.
     pub skip_verification_for_fuzzing: bool,
+    /// The most memory the cached nodes may hold, from the first one read
+    /// ([`Fs::set_cache_limit`] changes it later). `None` for the store's own
+    /// bound, which suits a host: opening reads the whole map of free space,
+    /// and in a bounded heap that must not stay cached.
+    pub cache_limit: Option<usize>,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -683,6 +688,9 @@ impl<D: BlockDevice> Fs<D> {
 
         let mut st = Store::new(dev, geo);
         st.verify = verify;
+        if let Some(limit) = options.cache_limit {
+            st.cache_limit = limit;
+        }
         let mut first_error = None;
         for record in &candidates {
             st.space = crate::store::Space::new(geo.data_blocks());
