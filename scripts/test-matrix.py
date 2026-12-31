@@ -6785,6 +6785,16 @@ def startcheck_elf(old_abi=False):
 
 
 def std_hello_elf():
+    """`std_hello_built`, built once however many boots ask at once."""
+    with STD_HELLO:
+        return std_hello_built()
+
+
+STD_HELLO = threading.Lock()
+
+
+@functools.cache
+def std_hello_built():
     """rust-std/hello, built with `std` for Nacre by the release it pins
     (scripts/rust-std.py, docs/plan-rust-std.md)."""
     made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build"], cwd=ROOT,
@@ -6965,7 +6975,8 @@ def std_hello_case(elf):
           posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
         (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
-        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run /bin/hello panic\r"),
+        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
+        (["filled: 1273080", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
         (["asked to panic", "hello crashed", "> "], None),
     ]
     return {"bin/hello": elf}, script

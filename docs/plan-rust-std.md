@@ -205,8 +205,14 @@ be pointed at a patched library cleanly; that the translator's size and memory a
 ## 8. What S0 found (2026-12-31)
 
 **Built.** `rust-std/` (the compiler's pin, the target, the platform layer's new files, `hello`) and `scripts/rust-std.py`.
-`std` has the heap, arguments, output to the lent console, the exit code and panic messages; files, threads, the network,
-the clock and input say they are not there (the clock by panicking, `env::vars` too). `HashMap`'s keys come from addresses.
+`std` has the heap, arguments, output to the lent console, the exit code and panic messages; files, threads, the network
+and input answer that they are not there. These **panic** instead: `Instant::now`, `SystemTime::now`, `thread::sleep`,
+`env::vars` and `vars_os`, `env::set_var` and `remove_var`, `env::temp_dir`, `env::split_paths`, `process::id`, and random
+bytes (`fill_bytes`). `HashMap`'s keys come from addresses.
+
+**One thread is a rule `std` cannot enforce.** `thread::spawn` fails, but a program's own `unsafe` code can make a thread
+with the `THREAD_CREATE` system call. `std`'s locks, `Once` and thread locals are plain memory here, so that thread is then
+undefined behaviour. Threads are stage S3.
 `hello` is 62,576 bytes. Boot `x86-full-std-hello` runs it: in `daily.yml`, not in a pull request's checks.
 
 Unlike sections 1 and 3:
@@ -217,7 +223,7 @@ Unlike sections 1 and 3:
   in as modules, and reads the placement block's mark from `loader/src/place.rs`. So `library/Cargo.lock` is unchanged.
 - The target is `x86_64-nacre-none` (`target_os = "nacre"`): `target-lexicon` refuses an unknown system.
 - `std` built for one thread on a target with atomics needs five more one-line edits, as for VEXos.
-- The heap starts where the parent placed it, as other programs' does.
+- The heap starts where the parent placed it, and grows as other programs' does (`blocks::largest_object`).
 
 ### The trial: Wasmtime's compiler
 
