@@ -1,4 +1,4 @@
-use pci::{Refusal, command_after, judge, ram_like};
+use pci::{Refusal, command_after, judge, judge_met, ram_like, unmeasured_beside};
 
 const G: u64 = 1 << 30;
 const RAM: [(u64, u64); 2] = [(0x10_0000, 0x7ff0_0000), (4 * G, 4 * G)];
@@ -132,6 +132,54 @@ fn a_bar_of_no_known_size_is_at_most_what_its_base_allows() {
     assert_eq!(judge((0xc000_1000, 0x1000), RAM, MACHINE, [first]), Ok(()));
     // Taken as a page, the same neighbour was refused.
     assert_eq!(judge((0xc000_1000, 0x1000), RAM, MACHINE, [(0xc000_0f80, 4096)]), Err(Refusal::Neighbour));
+}
+
+#[test]
+fn a_refusal_names_the_range_it_met() {
+    assert_eq!(judge_met((0x20_0000, 0x1000), RAM, MACHINE, []), Err((Refusal::Ram, Some(RAM[0]))));
+    // A reserved range that can be cached write-back is in `RAM` as the
+    // memory map has it, and is named the same way.
+    assert_eq!(judge_met((4 * G, 0x1000), RAM, MACHINE, []), Err((Refusal::Ram, Some(RAM[1]))));
+    assert_eq!(judge_met((0xfee0_1000, 0x1000), RAM, MACHINE, []), Err((Refusal::Machine, Some(MACHINE[0]))));
+    // A configuration window larger than the buses in use: a BAR just above
+    // them is named as on the window, and is still refused.
+    let window = [(0xe000_0000u64, 0x1000_0000u64)];
+    assert_eq!(judge_met((0xe400_0000, 0x1000), RAM, window, []), Err((Refusal::Machine, Some(window[0]))));
+    let other = [(0xc000_0000u64, 0x10000u64)];
+    assert_eq!(judge_met((0xc000_8000, 0x1000), RAM, MACHINE, other), Err((Refusal::Neighbour, Some(other[0]))));
+    assert_eq!(judge_met((0xc000_0000, 0), RAM, MACHINE, []), Err((Refusal::Unsized, None)));
+    assert_eq!(judge_met((u64::MAX, u64::MAX), RAM, MACHINE, []), Err((Refusal::Wraps, None)));
+    assert_eq!(judge_met((0xc000_0000, 0x4000), RAM, MACHINE, []), Ok(()));
+}
+
+#[test]
+fn an_unmeasured_neighbour_at_the_start_of_the_page_does_not_bar_a_small_bar_later_in_it() {
+    // Read and not measured: a page, as far as `at_most` can tell.
+    let unmeasured = (0xc000_0000u64, 4096u64);
+    let small = (0xc000_0100u64, 0x100u64);
+    // Taken as a page, it clashed.
+    assert_eq!(judge(small, RAM, MACHINE, [unmeasured]), Err(Refusal::Neighbour));
+    // By where it begins, it does not; it is judged again at its own claim.
+    assert_eq!(judge(small, RAM, MACHINE, [unmeasured_beside(small, unmeasured)]), Ok(()));
+    // But one that begins inside the small BAR does clash.
+    let inside = (0xc000_0180u64, 4096u64);
+    assert_eq!(judge(small, RAM, MACHINE, [unmeasured_beside(small, inside)]), Err(Refusal::Neighbour));
+    // Beside a BAR of a page or more nothing changes.
+    let page = (0xc000_0000u64, 0x1000u64);
+    assert_eq!(unmeasured_beside(page, unmeasured), unmeasured);
+    assert_eq!(judge(page, RAM, MACHINE, [unmeasured_beside(page, unmeasured)]), Err(Refusal::Neighbour));
+    // An unknown size (0) is not taken as small.
+    assert_eq!(unmeasured_beside((0xc000_0000, 0), unmeasured), unmeasured);
+}
+
+#[test]
+fn measured_at_its_own_claim_the_neighbour_is_judged_against_the_true_size_of_the_small_bar() {
+    // Claimed later and measured: a page BAR over the small one clashes with
+    // what the small one's claim recorded.
+    let small = [(0xc000_0100u64, 0x100u64)];
+    assert_eq!(judge((0xc000_0000, 0x1000), RAM, MACHINE, small), Err(Refusal::Neighbour));
+    // Measured as small too, it does not.
+    assert_eq!(judge((0xc000_0000, 0x80), RAM, MACHINE, small), Ok(()));
 }
 
 #[test]

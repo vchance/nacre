@@ -484,7 +484,7 @@ pub fn secondary(core: usize) -> ! {
 /// (docs/devices.md), and a budget of all the memory that is free.
 fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
-        CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT,
+        CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, ENTRY_WORDS, PRINT_SLOT, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT,
         MAGIC, MAX_IMAGES, SCREEN_WORD, SEED_SLOT,
     };
     use nacre_core::object::Service;
@@ -531,8 +531,10 @@ fn start_root(scheduler: &Scheduler) {
     const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
     // The images' places end below the budget's, whatever the list holds.
     const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES < abi::BUDGET_SLOT);
-    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 5);
-    const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4);
+    // ... and below the slot programs keep their print capability in.
+    const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES <= abi::PRINT_SLOT);
+    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 6);
+    const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4 && PRINT_SLOT == 5);
 
     let mut info = [0u64; HEADER_WORDS + (COUNT + LOG) * ENTRY_WORDS];
     info[..SCREEN_WORD].copy_from_slice(&[MAGIC, kmain as *const () as u64, (count + LOG) as u64]);
@@ -541,8 +543,8 @@ fn start_root(scheduler: &Scheduler) {
     }
     // The information is in slot 0, the device control in slot 1, the random
     // number generator, the wall clock and the boot seed in slots 2 to 4
-    // (docs/entropy-and-time.md), and the images it lists in the slots from 5
-    // upwards.
+    // (docs/entropy-and-time.md), the print service in slot 5, and the images
+    // it lists in the slots from 6 upwards.
     for (i, (name, image)) in images.iter().take(count).enumerate() {
         let [low, high] = abi::pack_name(name);
         let entry = HEADER_WORDS + i * ENTRY_WORDS;
@@ -583,6 +585,9 @@ fn start_root(scheduler: &Scheduler) {
         if slot == CLOCK_SLOT {
             return scheduler.create(Object::Service(Service::WallClock));
         }
+        if slot == PRINT_SLOT {
+            return scheduler.create(Object::Service(Service::Print));
+        }
         if slot == SEED_SLOT {
             // The seed's only other copy is wiped once the page holds it.
             return crate::services::boot_seed(scheduler, |seed| {
@@ -603,11 +608,17 @@ fn start_root(scheduler: &Scheduler) {
             CONTROL_SLOT => rights::CONTROL,
             ENTROPY_SLOT => rights::READ | rights::WRITE | rights::CONTROL,
             CLOCK_SLOT => rights::READ | rights::WRITE,
+            PRINT_SLOT => rights::WRITE,
             _ => rights::READ,
         };
         (handles[slot].id(), rights, 0)
     });
     // After the boot objects, which took their frames from the pool.
+    // A program that is split a budget has a domain and four threads, and no DMA
+    // space, until the root task sets more (`abi::call::LIMITS`). The test
+    // kernels without the shell keep what they had: a copy of the parent's.
+    #[cfg(feature = "shell")]
+    scheduler.set_default_share(Some(abi::limits::DEFAULT as u32));
     let budget = scheduler.create(nacre_core::scheduler::root_budget(frames::free_count()));
     // A USB kernel's root task has no slot to spare for the page of an options
     // file that is not there: the empty entry is last, and is not given. A

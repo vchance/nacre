@@ -31,7 +31,7 @@ const _: () = assert!(abi::SLOTS <= 64, "the bitmap is one word");
 
 /// Bit `s` is set if slot `s` is believed taken. The program's budget starts
 /// there.
-static TAKEN: AtomicU64 = AtomicU64::new(1 << abi::BUDGET_SLOT);
+static TAKEN: AtomicU64 = AtomicU64::new(1 << abi::BUDGET_SLOT | 1 << abi::PRINT_SLOT);
 
 /// The fewest slots that were free after any `take`.
 static LOWEST: AtomicUsize = AtomicUsize::new(abi::SLOTS);
@@ -48,7 +48,7 @@ pub fn reserve(slot: u64) {
 
 /// Marks `slot` free: its capability was deleted or moved away.
 pub fn release(slot: u64) {
-    if slot < abi::SLOTS as u64 && slot != abi::BUDGET_SLOT as u64 {
+    if slot < abi::SLOTS as u64 && slot != abi::BUDGET_SLOT as u64 && slot != abi::PRINT_SLOT as u64 {
         TAKEN.fetch_and(!(1 << slot), Relaxed);
     }
 }

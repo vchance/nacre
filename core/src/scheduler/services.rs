@@ -78,7 +78,14 @@ impl<H: Host> Scheduler<H> {
         // nothing now and signals its interrupt once it is free.
         let (taken, cut) = match self.console.try_lock() {
             Some(mut console) => {
+                let open = console.driver_line_open();
                 let done = console.program(bytes, H::serial_try_write);
+                // A half line of a driver's that this ended is ended on the
+                // screen too, and only then: while it stays open, the same
+                // badge goes on in it, on the row it has.
+                if open && !console.driver_line_open() {
+                    H::screen_break();
+                }
                 // Counted for admission only now that it has written, and
                 // with the console let go, whose rank is above the count's.
                 drop(console);
@@ -88,6 +95,95 @@ impl<H: Host> Scheduler<H> {
             None => (0, false),
         };
         Ok(short([status::OK, taken as u64, u64::from(cut), 0]))
+    }
+
+    /// `PRINT` by thread `i`: the text of its memory, at most `print::MAX`
+    /// bytes, is copied
+    /// as `WRITE` copied it, under the caller's memory lock and the world's,
+    /// and written under the console lock alone. A badged capability's text is
+    /// a line of its own: the tag the badge makes before it, anything but
+    /// printable ASCII as `?` (so that it cannot clear the screen, overwrite
+    /// the tag or pass for the kernel's). A call takes one line at most, and no
+    /// more than an open line has room for up to 256 bytes of text; a line
+    /// that lacks its end stays open for the next call of the same badge.
+    pub(super) fn print(&self, i: usize, slot: u64, address: u64, length: u64) -> Reply {
+        let capability = self.service(i, slot, rights::WRITE, Service::Print)?;
+        let badge = capability.badge;
+        let most = abi::print::MAX;
+        let mut buffer = [0; abi::print::MAX];
+        let text = usize::try_from(length)
+            .ok()
+            .filter(|&n| n <= most)
+            .and_then(|n| buffer.get_mut(..n))
+            .ok_or(status::BAD_ADDRESS)?;
+        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+        {
+            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::PRINT));
+            let mut locked = slow.view();
+            let d = self.domain_of(i);
+            // A kernel copy of program memory holds the domain's memory lock
+            // (`docs/design-fault-locking.md` section 3.1), as this one does
+            // the world too.
+            let mut guard = self.memory(d);
+            let memory = &locked.domain(d).memory;
+            if !guard.get_mut(memory).space.read(address, text) {
+                return Err(status::BAD_ADDRESS);
+            }
+        }
+        // Through a capability with a badge a call takes one line at most: up
+        // to and including the first line break, so that nothing a program
+        // writes can start a line of its own, with no name, in the middle of a
+        // piece. The reply says how many bytes it took, and the caller sends
+        // the rest with the next call. With none it takes all.
+        let taken = if badge == 0 {
+            text.len()
+        } else {
+            text.iter().position(|&byte| byte == b'\n').map_or(text.len(), |at| at + 1)
+        };
+        let text = &text[..taken];
+        if badge != 0 && text.is_empty() {
+            return Ok(Some([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        self.console_write();
+        let mut console = self.console.lock();
+        // And no more than an open line has room for: it ends at 256 bytes of
+        // text, and the rest goes with the next call, on a line of its own.
+        let text = if badge == 0 { text } else { &text[..text.len().min(console.room(badge))] };
+        let done: Reply = Ok(Some([status::OK, text.len() as u64, 0, 0, 0, 0, 0, 0]));
+        if badge == 0 {
+            H::serial_break(console.kernel().bytes());
+            H::screen_break();
+            H::output(text);
+            return done;
+        }
+        // A line is tagged where it starts, whatever the pieces it comes in:
+        // a line that goes on in the next call is not tagged again, and one
+        // that another program or the kernel interrupts is ended first.
+        let (before, tagged) = console.tagged_start(badge);
+        H::serial_break(before.bytes());
+        // A line that goes on keeps its row; one that starts has a row of its own.
+        if tagged {
+            H::screen_break();
+        }
+        let mut line = [0; abi::print::TAG_MAX + 3 + abi::print::MAX];
+        let mut n = 0;
+        if tagged {
+            line[n] = b'[';
+            n += 1;
+            for byte in badge.to_le_bytes().into_iter().take_while(|&byte| byte != 0) {
+                line[n] = if (0x20..0x7f).contains(&byte) { byte } else { b'?' };
+                n += 1;
+            }
+            line[n..n + 2].copy_from_slice(b"] ");
+            n += 2;
+        }
+        for &byte in text.iter() {
+            line[n] = if (0x20..0x7f).contains(&byte) || byte == b'\t' || byte == b'\n' { byte } else { b'?' };
+            n += 1;
+        }
+        H::output(&line[..n]);
+        console.tagged_wrote(badge, line[n - 1] != b'\n', text.len());
+        done
     }
 
     /// `ENTROPY_READ`.

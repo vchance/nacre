@@ -304,7 +304,7 @@ struct OnStick {
 }
 
 /// What is said when the shell cannot pay for a start.
-const NO_ROOM: &str = "no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)";
+const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's 16 MiB), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
 /// of a program: both are taken and given back at once.
@@ -474,6 +474,10 @@ impl Jobs {
             let code = unsafe { start::exit_code(STATUSES.here() + place * 4096) };
             let (number, name) = (job.number, job.name.text());
             let _ = match code {
+                Some(start::VERSION_MISMATCH) => writeln!(
+                    self,
+                    "{number} {name} ended at its start; it may be built for another kernel version"
+                ),
                 Some(code) => writeln!(self, "{number} {name} exited with code {code}"),
                 None => writeln!(self, "{number} {name} ended without an exit code"),
             };

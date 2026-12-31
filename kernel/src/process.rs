@@ -907,6 +907,10 @@ impl Host for Hw {
         arch::serial_break(bytes);
     }
 
+    fn screen_break() {
+        arch::screen_break();
+    }
+
     fn log(message: fmt::Arguments) {
         arch::log(message);
     }

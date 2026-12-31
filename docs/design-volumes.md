@@ -324,10 +324,10 @@ Something in the port that cannot be read is listed too, with no name and the re
 **Nothing gets wider:**
 
 - The shell holds the two capabilities it has today. A name is text.
-- **Writing to a stick stays off** until `docs/design-stick-write.md` is decided.
-  Nothing in `full` holds a way to do it, whatever the shell says. If it is accepted,
-  its `save` becomes `copy`, and its rules (the mark `NACRE.RPT`, new files only, top
-  folder only) become reasons: `read-only: it has no NACRE.RPT`. A copy to the pool
+- **Writing to a stick stays off in `full`.** Nothing in it holds a way to do it,
+  whatever the shell says. `docs/design-stick-write.md`, accepted 2026-12-31, is for a
+  kernel of its own, `full-save`: its command is `copy`, and its rules (the mark
+  `NACRE.RPT`, new files only, top folder only) become reasons: `read-only: it has no NACRE.RPT`. A copy to the pool
   replaces a file of that name, and one to a stick then does not; `help` must say so.
 - The read-only build refuses in the service and the driver as before. The gate of the
   laptop's drive is not touched and no name reaches it.
