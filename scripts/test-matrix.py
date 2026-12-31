@@ -2585,8 +2585,8 @@ class TlsServer:
         self.process.wait()
 
 
-# Of the helper's figure lines, the least a green boot had: `hostile` 9 (the fetches that ended by themselves), `crash` 2 (the one that crashed says none).
-TLS_FIGURES = {"hostile": 9, "crash": 2}
+# Of the helper's figure lines, the least a green boot had: `hostile` 9 (the fetches that ended by themselves), `crash` 2 (the one that crashed says none), `tls` 12, `redirect` 9, `speed` 2, `noclock` 1, `history` 25 (over its three boots).
+TLS_FIGURES = {"hostile": 9, "crash": 2, "tls": 12, "redirect": 9, "speed": 2, "noclock": 1, "history": 25}
 
 
 def tls_stack_problems(text, least=1, self_test=False):
@@ -2732,7 +2732,7 @@ def run_tls_history(machine, name, log, timeout):
     text = "\n".join(texts)
     if "NACRE-TLS-TEST-IMAGE" not in text:
         problems.append("the test image does not say that it is one")
-    problems += tls_stack_problems(text)
+    problems += tls_stack_problems(text, TLS_FIGURES["history"])
     problems += host_check(disk)
     if not problems:
         os.remove(disk)
