@@ -142,33 +142,25 @@ pub fn prefix(grant: u64) -> Result<String, Failure> {
 /// Says that the file `name` in `folder` of the volume `v` (`NAME:`) is kept,
 /// and what to type; answers what is then left of the failure.
 pub fn say_kept(out: &mut impl Write, v: &str, folder: &str, name: &str) -> Failure {
-    let said = (|| {
-        let path = |out: &mut dyn Write| -> core::fmt::Result {
-            out.write_str(v)?;
-            if !folder.is_empty() {
-                print_bytes(&mut Through(out), folder.as_bytes(), false)?;
-                out.write_str("/")?;
-            }
-            print_bytes(&mut Through(out), name.as_bytes(), false)
-        };
-        out.write_str(ERROR)?;
-        path(out)?;
-        out.write_str(" is kept: `keep off ")?;
-        path(out)?;
-        writeln!(out, "` first{PLAIN}")
-    })();
+    let said = out
+        .write_str(ERROR)
+        .and_then(|()| full_name(out, v, folder, name))
+        .and_then(|()| out.write_str(" is kept: `keep off "))
+        .and_then(|()| full_name(out, v, folder, name))
+        .and_then(|()| writeln!(out, "` first{PLAIN}"));
     match said {
         Ok(()) => Failure::Reported,
         Err(_) => Failure::Print,
     }
 }
 
-struct Through<'a>(&'a mut dyn Write);
-
-impl Write for Through<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.write_str(s)
+fn full_name(out: &mut impl Write, v: &str, folder: &str, name: &str) -> core::fmt::Result {
+    out.write_str(v)?;
+    if !folder.is_empty() {
+        print_bytes(out, folder.as_bytes(), false)?;
+        out.write_str("/")?;
     }
+    print_bytes(out, name.as_bytes(), false)
 }
 
 /// Marks the file at `path` as one to keep, or takes the mark away.
