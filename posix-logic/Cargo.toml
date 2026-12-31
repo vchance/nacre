@@ -8,3 +8,11 @@ description = "What the C boundary decides, apart from it: the calendar, `strfti
 
 [lib]
 bench = false
+
+[dependencies]
+# The file service's protocol.
+nacre-files = { path = "../files" }
+
+[dev-dependencies]
+# The engine that the library's requests are tested against.
+nacre-fs = { path = "../fs" }
