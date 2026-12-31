@@ -6,6 +6,8 @@
 
 use core::marker::PhantomData;
 
+use crate::sync::atomic::Ordering::SeqCst;
+
 use super::*;
 use crate::outbox::{Log, PIECE};
 
