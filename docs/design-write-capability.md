@@ -189,3 +189,9 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   about 22 ms at 115200 baud. In the kernels with the shell only the root task holds one.
 - **Metrics.** Number 68 and the retired 0 are counted in bucket 0, now called `print`; no counter layout
   changed.
+- **Boots a change like this one runs before it merges.** What it changes is who may say what, so what a program
+  says is what to look at: one machine of each kind that starts a program from the shell (a `*-shell` of x86 and of
+  AArch64, a `-console`, an `aslr`), every `tls` machine (the helper has no console, and its lines are the test's
+  figures), `x86-full-console` (tagged lines, colours before a tag), and the machines that read a program's
+  `WRONG` or a figure from a line. For a test that reads a line, ask what happens when the line is missing: it must
+  fail, not pass (`tls_stack_problems`).

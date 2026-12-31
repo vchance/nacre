@@ -95,6 +95,11 @@ pub struct OpenOptions {
     /// its trees is read. The file service sets it: nothing makes such a pool
     /// there, and the code for it is not finished.
     pub refuse_version_2: bool,
+    /// When neither of the places a label is looked for holds one, searches
+    /// the device for the second copy of a pool that ends before it
+    /// (`docs/filesystem-format.md` 7). It can read the whole device, so the
+    /// file service does not set it: a tool on a host does.
+    pub search_for_label: bool,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -483,6 +488,104 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+
+/// The second label of a pool that ends before its device does, when the
+/// first does not read: a label that names the block it lies in as its pool's
+/// last, has the identifier of the root records in ring A, which begins where
+/// it does on a device of any size, and has behind it a ring B with at least
+/// one of those records in the same slot (every root is written to both, and a
+/// file's content that looks like a label has no such ring). Without a root in
+/// ring A nothing is searched. Looks from the device's end down, and gives up
+/// when the device is gone or [`MOST_UNREAD`] blocks in a row do not read: a
+/// drive pulled out may answer as a bad block for every one.
+///
+/// A label of a version not known here, or no root of a known one in ring
+/// A and a newer one there, is the answer as the error it is: the pool has moved on, and
+/// nothing older is taken for it.
+#[inline(never)]
+fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Result<Label, Error>> {
+    /// Blocks read at once.
+    const STEP: u64 = 64;
+    let blocks = dev.info().blocks;
+    let geo = Geometry::new(blocks)?;
+    let mut ring = alloc::vec![0u8; SLOTS as usize * BLOCK];
+    for slot in 0..SLOTS {
+        read_block(dev, geo.slot(0, slot), &mut ring[slot as usize * BLOCK..][..BLOCK])?;
+    }
+    let mut newer = None;
+    let pool = ring.chunks_exact(BLOCK).find_map(|slot| match RootRecord::decode(slot, verify) {
+        Ok(record) => record.map(|record| record.pool),
+        Err(error) => {
+            if matches!(error, Error::Version(_)) {
+                newer = Some(error);
+            }
+            None
+        }
+    });
+    let Some(pool) = pool else {
+        return newer.map(Err);
+    };
+    let mut buf = alloc::vec![0u8; STEP as usize * BLOCK];
+    let mut slot_b = alloc::vec![0u8; BLOCK];
+    let mut end = blocks;
+    let mut unread = 0;
+    while end > 0 {
+        let from = end.saturating_sub(STEP);
+        let whole = match dev.read(from, &mut buf[..(end - from) as usize * BLOCK]) {
+            Ok(()) => true,
+            Err(DeviceError::Medium(_)) => false,
+            Err(_) => return None,
+        };
+        for at in (from..end).rev() {
+            let block = &mut buf[(at - from) as usize * BLOCK..][..BLOCK];
+            // One block that does not read does not hide its neighbours.
+            if !whole && !read_block(dev, at, block)? {
+                unread += 1;
+                if unread == MOST_UNREAD {
+                    return None;
+                }
+                continue;
+            }
+            unread = 0;
+            let label = match Label::decode(block) {
+                Ok(label) => label,
+                Err(error @ Error::Version(_)) => return Some(Err(error)),
+                Err(_) => continue,
+            };
+            let Some(geo) = Geometry::new(label.blocks).filter(|_| label.pool == pool && label.blocks == at + 1) else {
+                continue;
+            };
+            for slot in 0..SLOTS {
+                let a = &ring[slot as usize * BLOCK..][..BLOCK];
+                if RootRecord::decode(a, verify).ok().flatten().is_some()
+                    && read_block(dev, geo.slot(1, slot), &mut slot_b)?
+                    && slot_b == a
+                {
+                    return Some(Ok(label));
+                }
+            }
+        }
+        end = from;
+    }
+    None
+}
+
+/// Blocks in a row that do not read before the search gives up: 512 KiB.
+const MOST_UNREAD: u32 = 128;
+
+/// Reads one block for a search: whether it did, and `None` when the device no
+/// longer answers, which ends the search.
+fn read_block<D: BlockDevice>(dev: &mut D, at: u64, block: &mut [u8]) -> Option<bool> {
+    match dev.read(at, block) {
+        Ok(()) => Some(true),
+        Err(DeviceError::Medium(_)) => {
+            block.fill(0);
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
 /// The most changed nodes of the pool's tree a checkpoint holds before it
 /// writes them (`docs/design-checkpoint-memory.md`); none for the suites that
 /// try it, so that every checkpoint of theirs writes early. A node of the free
@@ -665,13 +768,26 @@ impl<D: BlockDevice> Fs<D> {
                     label = Ok(found);
                     break;
                 }
+                // A version not known here, in either place that is looked at:
+                // the pool has moved on, and an older label is not taken.
+                Err(error @ Error::Version(_)) => {
+                    label = Err(error);
+                    break;
+                }
                 // The first copy's reason is the one reported, unless the
                 // second is better news.
                 Err(error) if at == 0 => label = Err(error),
                 Err(_) => {}
             }
         }
-        let label = label?;
+        // A pool smaller than its device (the partition grew, or an image was
+        // copied to a larger one) has its second label inside the device.
+        let label = match label {
+            Err(error @ (Error::NotFormatted | Error::Device(_))) if options.search_for_label => {
+                find_second_label(&mut dev, verify).unwrap_or(Err(error))?
+            }
+            other => other?,
+        };
         if label.blocks > info.blocks {
             return Err(Error::Corrupt("the device is smaller than its label says"));
         }

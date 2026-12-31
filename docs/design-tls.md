@@ -422,6 +422,13 @@ The test image's root list and the test clock are for the test kernels only. If 
 prints a line that says so when it starts, and `build.rs` fails an ordinary kernel whose `tls` holds the test root's
 marker. That is the same device `check_what_writes` uses.
 
+A program of the shell holds no right to the kernel's log (ABI 6.0), so the helper's lines (the marker, the stack and heap
+it used, "crashing on purpose") go to a console. `run tls` is lent the shell's console like any program. The fetching
+helper is lent none, **except in the test image**: the shell's feature `tls-test-console`, which only the kernel's
+`full-tls-test` turns on, lends it the console, and `build.rs` fails a kernel whose shell holds the marker
+`NACRE-SHELL-LENDS-A-CONSOLE-TO-TLS` and is not that one (or the other way round). The matrix fails a test image that
+says nothing of its stack and heap (`tls_stack_problems`): a guard that reads no figure passes nothing.
+
 ## 11. How outside code is held (question 9)
 
 This is the first. `ARCHITECTURE.md` 14 says "few, vendored and audited". Here that means:

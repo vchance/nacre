@@ -9,10 +9,30 @@
 //! the call itself set it. It must be sent home when that budget is used up,
 //! which what the caller's context has used says. The same is then done with
 //! the loan taken back from another core, where there is one: the server must
-//! then be held to its own budget, the smaller of the two.
+//! then be held to its own budget, the smaller of the two. Its core must be
+//! told so, as the server makes no system call that would tell it: the thread
+//! that took the loan back watches, on its own clock, how long the server
+//! still runs.
 //!
-//! The bounds are wide, several times what is owed: a host that runs the
-//! machine late passes, and a timer left as it was does not.
+//! **This boot does not prove that the core is told.** The loan puts the server
+//! on its caller's core, and waking the caller there interrupts that core
+//! anyway: boots pass with the kick to it removed. The kick is proved by the
+//! Loom model `loom_a_loan_taken_back_reaches_the_servers_timer` alone. What
+//! the boot shows is that the server is then held to its own budget.
+//!
+//! The bounds are wide, several times what is owed, so that a host that runs
+//! the machine late passes. A server that runs on for less than `BOUND_NS`
+//! after the loan is taken back is not caught, nor one that does so within a
+//! `DELETE` of up to `DELETE_NS`.
+//!
+//! **What this does not show.** `REPLY_INFO`, and every other call that needs
+//! the capability tables or the world lock, can wait while another core holds
+//! them to print a kernel line, and the wait is charged to the caller of that
+//! call, with a budget or without. It is open, not bounded by this test. In
+//! QEMU (TCG) a domain's end held them for typically 13 to 17 ms, once for
+//! 27 ms, and `REPLY_INFO` was seen to wait 11 to 16 ms. For that reason the
+//! second round does not judge by what the server's context has used after
+//! its calls, only by when the server stopped running.
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -28,8 +48,28 @@ const PERIOD_NS: u64 = 400 * MS;
 /// The budget that must end the server's run, and the one that must not.
 const SMALL_NS: u64 = 5 * MS;
 const LARGE_NS: u64 = 40 * MS;
-/// What may have been used by whoever the small budget is: three times it.
+/// How long the server may still run once its loan is taken back: three times
+/// its own budget.
 const BOUND_NS: u64 = 15 * MS;
+/// A count read between two readings of the clock this close to the one before
+/// says when the server ran. Over a longer one the watching thread was not
+/// running all the time, and a count that moved says nothing of when.
+const CLOSE_NS: u64 = 3 * MS;
+/// How long the server is watched after `DELETE`: past `BOUND_NS`, by which a
+/// server still on the loan is told from one on its own budget.
+const WATCH_NS: u64 = 25 * MS;
+/// A pause of the watcher that ends sooner than this after the loan is taken
+/// back hides nothing: the server may run then.
+const SETTLE_NS: u64 = 5 * MS;
+/// A `DELETE` that takes longer leaves too little seen of what the server did
+/// right after the loan was taken back.
+const DELETE_NS: u64 = 10 * MS;
+/// A take-back that ends later than this after the server began leaves too
+/// little of the loan to tell a server that stays on it from one sent home.
+const LATE_NS: u64 = 20 * MS;
+/// The rounds of a kind that must be judged, and how many are tried for them.
+const JUDGED: u32 = 2;
+const TRIES: u32 = 10;
 /// The first round's caller, and what it may use: less than the 10 ms time
 /// slice, whose end sets a core's timer anew, so that a timer the call left
 /// as it was is not put right in time by that.
@@ -54,8 +94,21 @@ const PAGE: usize = 4096;
 static ENDPOINT: AtomicU64 = AtomicU64::new(0);
 static REPLY: AtomicU64 = AtomicU64::new(0);
 /// The turns of `spin` the server makes with no system call, or zero for it to
-/// watch the clock.
+/// count until told to stop, with no system call either.
 static TURNS: AtomicU64 = AtomicU64::new(0);
+/// What the server counts, what tells it to stop, and for how long it was seen
+/// to count after its loan was taken back.
+static COUNT: AtomicU64 = AtomicU64::new(0);
+static STOP: AtomicU64 = AtomicU64::new(0);
+static RAN: AtomicU64 = AtomicU64::new(0);
+/// The watcher's pauses that could hide the server, and how long the `DELETE`
+/// took.
+static HOLES: AtomicU64 = AtomicU64::new(0);
+static TOOK: AtomicU64 = AtomicU64::new(0);
+/// When the server began on its caller's context, and how long after that the
+/// `DELETE` ended.
+static BEGAN: AtomicU64 = AtomicU64::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
 static CALLERS: AtomicU64 = AtomicU64::new(0);
 static SERVERS: AtomicU64 = AtomicU64::new(0);
 /// Signalled to the server once its call waits, and by the server once it holds
@@ -101,10 +154,10 @@ extern "C" fn server(_: usize) -> ! {
         SEEN[0].store(u64::from(taken.message.flags & flags::LENT), SeqCst);
         match TURNS.load(SeqCst) {
             0 => {
+                BEGAN.store(clock(), SeqCst);
                 let _ = signal(HELD.load(SeqCst));
-                let until = clock() + SPIN_NS;
-                while clock() < until {
-                    core::hint::spin_loop();
+                while STOP.load(SeqCst) == 0 {
+                    COUNT.fetch_add(1, SeqCst);
                 }
             }
             turns => spin(turns),
@@ -127,12 +180,48 @@ extern "C" fn caller(_: usize) -> ! {
     thread_exit()
 }
 
+/// Watches the server's count: how long after now the server was last seen to
+/// run, and how many pauses of this thread could have hidden it. Only `clock`
+/// is called, which waits for no lock that a printing core holds.
+fn watch() -> (u64, u64) {
+    let from = clock();
+    let (mut before, mut count, mut ran, mut holes) = (from, COUNT.load(SeqCst), 0, 0);
+    loop {
+        // The clock on both sides of the count: a pause of this thread between
+        // any two of them is inside the time looked at.
+        let asked = clock();
+        let new = COUNT.load(SeqCst);
+        let after = clock();
+        if after - before > CLOSE_NS {
+            if after - from >= SETTLE_NS {
+                holes += 1;
+            }
+        } else if new != count {
+            ran = after - from;
+        }
+        (before, count) = (asked, new);
+        if after - from >= WATCH_NS {
+            return (ran, holes);
+        }
+    }
+}
+
 /// On another core: deletes the reply object while the server spins.
 extern "C" fn taker(_: usize) -> ! {
     let held = HELD.load(SeqCst);
     let _ = wait(held);
     let _ = wait_until(held, u64::MAX, clock() + 2 * SMALL_NS);
+    let began = clock();
     let _ = delete(REPLY.load(SeqCst));
+    if TURNS.load(SeqCst) == 0 {
+        let ended = clock();
+        TOOK.store(ended - began, SeqCst);
+        LATE.store(ended - BEGAN.load(SeqCst), SeqCst);
+        let (ran, holes) = watch();
+        RAN.store(ran, SeqCst);
+        HOLES.store(holes, SeqCst);
+        STOP.store(1, SeqCst);
+    }
     let _ = signal(DONE[TAKER].load(SeqCst));
     thread_exit()
 }
@@ -143,6 +232,9 @@ extern "C" fn taker(_: usize) -> ! {
 fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error> {
     for seen in &SEEN {
         seen.store(0, SeqCst);
+    }
+    for word in [&COUNT, &STOP, &RAN, &HOLES, &TOOK, &BEGAN, &LATE] {
+        word.store(0, SeqCst);
     }
     TURNS.store(if elsewhere { 0 } else { turns() }, SeqCst);
     let stacks = allocate(3 * STACK_PAGES)?;
@@ -217,6 +309,47 @@ fn second_core() -> Result<bool, Error> {
     Ok(there)
 }
 
+/// Rounds in which the loan is taken back from another core, by a server with
+/// `servers` of its own in each period, until `wanted` of them are judged: whether
+/// each says what `runs_on` does, that the server ran on for longer than
+/// `BOUND_NS` or did not. A round that saw it do so is
+/// judged whatever else; one that did not is judged only if the watcher had no
+/// pause that could have hidden it and the take-back was soon enough. False, and said why, if not.
+fn taken_back(servers: u64, runs_on: bool, wanted: u32) -> Result<bool, Error> {
+    let mut judged = 0;
+    for _ in 0..TRIES {
+        let [lent, after, _, used] = round(LARGE_NS, servers, true)?;
+        let ran = RAN.load(SeqCst);
+        let (holes, took) = (HOLES.load(SeqCst), TOOK.load(SeqCst));
+        let late = LATE.load(SeqCst);
+        let long = ran > BOUND_NS;
+        let seen = long || holes == 0 && took <= DELETE_NS && late <= LATE_NS;
+        // `u64::MAX`: the server could not read what it had used.
+        let sound = lent != 0 && after == 0 && used >= LEAST_NS && used != u64::MAX;
+        println!(
+            "donation: the server was seen to run {} us after its loan was taken back; the watcher paused {holes} times, DELETE took {} us and ended {} us after the server began{}",
+            ran / 1000,
+            took / 1000,
+            late / 1000,
+            if seen { "" } else { ": not judged" }
+        );
+        if !sound || seen && long != runs_on {
+            println!(
+                "donation: WRONG, lent {lent}, the reply object then said {after}, the server ran {} us more and used {} us",
+                ran / 1000,
+                used / 1000
+            );
+            return Ok(false);
+        }
+        judged += u32::from(seen);
+        if judged == wanted {
+            return Ok(true);
+        }
+    }
+    println!("donation: WRONG, only {judged} of {TRIES} rounds could be judged");
+    Ok(false)
+}
+
 fn test() -> Result<(), Error> {
     use abi::reply::WITHDRAWN;
     let [lent, after, used, _] = round(CALLER_NS, LARGE_NS, false)?;
@@ -233,15 +366,17 @@ fn test() -> Result<(), Error> {
         return Ok(());
     }
     // The reply object is deleted by then, so it says nothing of itself; what
-    // the server's home used says it went on there.
-    let [lent, after, _, used] = round(LARGE_NS, SMALL_NS, true)?;
-    if lent != 0 && after == 0 && (LEAST_NS..=BOUND_NS).contains(&used) {
+    // the server's home used says it went on there, and how long it was still
+    // seen to run that it was held to it.
+    //
+    // First the other way round: a server whose own budget is large runs on,
+    // rightly, and must be seen to, or the rounds after it show nothing.
+    if !taken_back(LARGE_NS, true, 1)? {
+        return Ok(());
+    }
+    println!("donation: a server that runs on after its loan is taken back is seen to");
+    if taken_back(SMALL_NS, false, JUDGED)? {
         println!("donation: a loan taken back from another core left the server on its own budget");
-    } else {
-        println!(
-            "donation: WRONG, lent {lent}, the reply object then said {after}, the server used {} us",
-            used / 1000
-        );
     }
     Ok(())
 }
@@ -249,6 +384,8 @@ fn test() -> Result<(), Error> {
 /// Runs the test and prints what it saw.
 pub fn run() {
     if let Err(error) = test() {
+        // The server of the round that failed may still be spinning.
+        STOP.store(1, SeqCst);
         println!("donation: WRONG, {error:?}");
     }
 }
