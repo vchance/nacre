@@ -129,4 +129,4 @@ checkpoint (the dead list, whose keys lie together).
   short and mixed.
 - A node read back damaged fails the checkpoint, and the last root opens.
 - The crash and model suites writing early after every entry (cargo feature
-  `small-spill`), in the pull request's `fs` job.
+  `small-spill`), with the daily run.

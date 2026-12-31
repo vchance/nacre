@@ -120,11 +120,9 @@ jobs:
           NACRE_SHORT: ${{ github.event_name == 'pull_request' && '1' || '' }}
         run: python3 scripts/ci-parts.py host ${{ matrix.part }}
       # The same suites with a checkpoint that writes its changed nodes early
-      # after every entry, so that every checkpoint of theirs goes through it.
+      # after every entry, so that every checkpoint of theirs goes through it. With the daily run, for its time.
       - name: The crash and model suites, nodes written early
-        if: matrix.part == 'fs'
-        env:
-          NACRE_SHORT: ${{ github.event_name == 'pull_request' && '1' || '' }}
+        if: matrix.part == 'fs' && needs.placement.outputs.daily == 'true'
         run: |
           cargo test --locked --release -p nacre-fs --features small-spill --test checkpoint_memory the_feature
           cargo test --locked --release -p nacre-fs --features small-spill --test crash --test model
