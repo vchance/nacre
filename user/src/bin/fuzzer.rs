@@ -286,7 +286,7 @@ fn main(seed: usize) {
         // Its print capability is how it says what it found: random words
         // do not name it (to delete or move it would silence the test).
         for word in &mut args {
-            if *word == u64::from(abi::PRINT_SLOT) {
+            if *word == abi::PRINT_SLOT as u64 {
                 *word = 1;
             }
         }
