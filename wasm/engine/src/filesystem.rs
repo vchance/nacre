@@ -12,8 +12,9 @@
 //! - Nothing given means no preopens: `get-directories` is the empty list, and no descriptor can exist.
 //! - Open descriptors: [`MOST_OPEN`] (of the session's 32 handles); a read or write is [`STEP`] bytes at most at a time.
 //!
-//! **What the service cannot do is refused plainly:** hard links, symbolic links, setting times, and a
-//! rename over a name that exists (`exist`). Times in `stat` are absent. The hash of `metadata-hash` and `is-same-object` are of the
+//! **What the service cannot do is refused plainly:** hard links, symbolic links and setting times. Times in `stat` are absent. A
+//! rename over a file is whole (one transaction: the old file is removed and the new one takes its name); over a folder it is
+//! `exist`. The hash of `metadata-hash` and `is-same-object` are of the
 //! *name* below the folder, not of the object (the service has no number for a file that is the same in two sessions), so two
 //! names of one file differ. The C library asks for it for every `stat` and entry of a folder. Nothing is pretended.
 #![allow(dead_code)]
@@ -120,6 +121,8 @@ pub struct Stat {
     pub folder: bool,
     pub size: u64,
     pub links: u64,
+    /// The commit that made the object: it tells two objects of one name apart, over time (`is-same-object`, `metadata-hash`).
+    pub created: u64,
 }
 
 /// A name in a folder.
@@ -145,9 +148,13 @@ pub trait Volume {
     fn truncate(&mut self, file: u64, size: u64) -> Result<(), Errno>;
     fn remove(&mut self, dir: u64, name: &str) -> Result<(), Errno>;
     fn rename(&mut self, from: u64, name: &str, to: u64, new_name: &str) -> Result<(), Errno>;
-    /// Some entries of `dir` after the name `after` (empty: from the start): the entries it could show, and the name to go on after, or
-    /// `None` at the end. A name that is not text is passed over and not shown.
-    fn list(&mut self, dir: u64, after: &[u8]) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno>;
+    /// As [`Volume::rename`], over a **file** that has the new name: in one transaction, the old one is removed and the new one takes its
+    /// name, whole or not at all. The caller has seen that both are files.
+    fn rename_over(&mut self, from: u64, name: &str, to: u64, new_name: &str) -> Result<(), Errno>;
+    /// Some entries of `dir` after the name `after` (empty: from the start), room for `most` of them: the entries it could show, and the
+    /// name to go on after, or `None` at the end. A name that is not text is passed over and not shown.
+    fn list(&mut self, dir: u64, after: &[u8], most: usize) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno>;
+    /// Returns once every change made through this volume is on the drive, or says (`Errno::Io`) that one may have been lost.
     fn sync(&mut self) -> Result<(), Errno>;
     fn release(&mut self, handle: u64);
 }
@@ -440,6 +447,17 @@ fn ident_of(base: u64, names: &[String]) -> u64 {
     names.iter().fold(base, |h, name| chain(h, name))
 }
 
+/// The identity of a root: its path, name by name.
+fn root_ident(path: &str) -> u64 {
+    path.split('/').filter(|n| !n.is_empty()).fold(0, chain)
+}
+
+/// What names an object over time: the path it was reached by and the commit that made it, so that another object that later has the
+/// same name is another.
+fn mix(path: u64, created: u64) -> u64 {
+    (path ^ created.rotate_left(29)).wrapping_mul(0x0100_0000_01b3).rotate_left(23) ^ created
+}
+
 fn hash_value(ident: u64) -> MetadataHashValue {
     MetadataHashValue { lower: ident, upper: !ident.rotate_left(17) }
 }
@@ -559,19 +577,31 @@ impl Inner {
 pub struct Fs {
     inner: Locked<Inner>,
     roots: Vec<Root>,
+    /// The identity of each root (the name it is under, name by name, and the commit that made it).
+    idents: Vec<u64>,
 }
 
 impl Fs {
-    /// The service's handle of each folder is held for as long as this lives.
-    pub fn new(volume: Box<dyn Volume + Send>, roots: Vec<Root>) -> Arc<Fs> {
+    /// The service's handle of each folder is held for as long as this lives. Each is looked at first: what is not a folder is refused,
+    /// in words for a person (a component is given folders; it finds a file by its name in one).
+    pub fn new(mut volume: Box<dyn Volume + Send>, roots: Vec<Root>) -> Result<Arc<Fs>, String> {
         let mut users = BTreeMap::new();
+        let mut idents = Vec::new();
         for root in &roots {
+            match volume.stat(root.handle) {
+                Ok(stat) if stat.folder => idents.push(mix(root_ident(&root.name), stat.created)),
+                Ok(_) => {
+                    return Err(alloc::format!("{} is a file, not a folder: name the folder it is in (--read or --write)", crate::text::escape(&root.name)));
+                }
+                Err(e) => return Err(alloc::format!("{} could not be looked at ({e:?})", crate::text::escape(&root.name))),
+            }
             users.insert(root.handle, 1);
         }
-        Arc::new(Fs {
+        Ok(Arc::new(Fs {
             inner: Locked::new(Inner { volume, table: BTreeMap::new(), next: 1, open: 0, folders: 0, users }),
             roots,
-        })
+            idents,
+        }))
     }
 
     fn directories(&self) -> Result<Vec<(Resource<Descriptor>, String)>> {
@@ -580,7 +610,7 @@ impl Fs {
                 return Err(Error::msg("the component asked for its folders more often than the runner allows"));
             }
             let mut list = Vec::new();
-            for root in &self.roots {
+            for (root, ident) in self.roots.iter().zip(&self.idents) {
                 i.retain(root.handle);
                 let rep = i.add(Desc {
                     handle: root.handle,
@@ -588,7 +618,7 @@ impl Fs {
                     read: true,
                     write: root.write,
                     read_only: !root.write,
-                    ident: chain(0, &root.name),
+                    ident: *ident,
                     counted: false,
                 });
                 list.push((Resource::new_own(rep), root.name.clone()));
@@ -658,8 +688,8 @@ impl Fs {
             }
             let path = parse(path)?;
             let read = flags.contains(DescriptorFlags::READ) || !(write || mutate);
-            let ident = ident_of(base.ident, &path.names);
-            let made = |handle: u64, folder: bool| Desc {
+            let by_name = ident_of(base.ident, &path.names);
+            let made = |handle: u64, folder: bool, ident: u64| Desc {
                 handle,
                 folder,
                 read,
@@ -680,7 +710,7 @@ impl Fs {
                     return Err(Errno::InsufficientMemory);
                 }
                 i.retain(base.handle);
-                return Ok(i.add(made(base.handle, true)));
+                return Ok(i.add(made(base.handle, true, base.ident)));
             }
             if i.open >= MOST_OPEN {
                 return Err(Errno::InsufficientMemory);
@@ -714,7 +744,7 @@ impl Fs {
                         return Err(e);
                     }
                     i.users.insert(handle, 1);
-                    Ok(i.add(made(handle, found.folder)))
+                    Ok(i.add(made(handle, found.folder, mix(by_name, found.created))))
                 }
                 Err(Errno::NoEntry) if create => {
                     if open.contains(OpenFlags::DIRECTORY) || path.folder {
@@ -724,8 +754,9 @@ impl Fs {
                     let handle = i.volume.create(parent, &name, false);
                     i.done_with(parent, transient);
                     let handle = handle?;
+                    let created = i.volume.stat(handle).map(|s| s.created).unwrap_or(0);
                     i.users.insert(handle, 1);
-                    Ok(i.add(made(handle, false)))
+                    Ok(i.add(made(handle, false, mix(by_name, created))))
                 }
                 Err(e) => Err(e),
             }
@@ -763,6 +794,10 @@ impl Fs {
             let base = i.desc(rep)?;
             Inner::changeable(&base)?;
             let path = parse(path)?;
+            // `.` is the folder itself, which is there.
+            if path.names.is_empty() {
+                return Err(Errno::Exist);
+            }
             let (parent, transient, name) = i.parent(&base, &path)?;
             let made = i.volume.create(parent, &name, true);
             i.done_with(parent, transient);
@@ -804,7 +839,21 @@ impl Fs {
             if old.names.is_empty() || new.names.is_empty() {
                 return Err(Errno::Invalid);
             }
-            // Over a name that is there: the service's rename is not one with a remove, so it is `exist`, and nothing is lost.
+            // What is moved must be there; what it is moved over, if there is one, is a file replaced by a file in one transaction. A folder
+            // is never taken over (`exist`), a file does not take the place of a folder, nor a folder that of a file.
+            let source = i.stat_of(&from, &old)?;
+            let target = match i.stat_of(&into, &new) {
+                Ok(t) => Some(t),
+                Err(Errno::NoEntry) => None,
+                Err(e) => return Err(e),
+            };
+            let over = match target {
+                None => false,
+                Some(t) if source.folder && !t.folder => return Err(Errno::NotDirectory),
+                Some(t) if !source.folder && t.folder => return Err(Errno::IsDirectory),
+                Some(t) if t.folder => return Err(Errno::Exist),
+                Some(_) => true,
+            };
             let (from_dir, from_transient, from_name) = i.parent(&from, &old)?;
             let to_dir = i.parent(&into, &new);
             let (to_dir, to_transient, to_name) = match to_dir {
@@ -814,7 +863,14 @@ impl Fs {
                     return Err(e);
                 }
             };
-            let r = i.volume.rename(from_dir, &from_name, to_dir, &to_name);
+            let r = if from_dir == to_dir && from_name == to_name {
+                // The same name: nothing to do.
+                Ok(())
+            } else if over {
+                i.volume.rename_over(from_dir, &from_name, to_dir, &to_name)
+            } else {
+                i.volume.rename(from_dir, &from_name, to_dir, &to_name)
+            };
             i.done_with(to_dir, to_transient);
             i.done_with(from_dir, from_transient);
             r
@@ -841,8 +897,11 @@ impl Fs {
                 return Err(Errno::NotDirectory);
             }
             let path = parse(path)?;
-            i.stat_of(&d, &path)?;
-            Ok(hash_value(ident_of(d.ident, &path.names)))
+            let found = i.stat_of(&d, &path)?;
+            if path.names.is_empty() {
+                return Ok(hash_value(d.ident));
+            }
+            Ok(hash_value(mix(ident_of(d.ident, &path.names), found.created)))
         });
         (r.map_err(Into::into),)
     }
@@ -1035,7 +1094,7 @@ impl<D> StreamProducer<D> for DirReads {
         let mut out: Vec<DirectoryEntry> = Vec::new();
         while out.len() < most && !this.done {
             let (fs, handle, after) = (this.fs.clone(), this.handle, core::mem::take(&mut this.after));
-            let listed = fs.inner.with(|i| i.volume.list(handle, &after));
+            let listed = fs.inner.with(|i| i.volume.list(handle, &after, most - out.len()));
             match listed {
                 Ok((entries, next)) => {
                     for e in entries {

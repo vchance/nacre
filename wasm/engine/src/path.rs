@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// The most bytes of a whole path, and of one name.
-pub const PATH_MOST: usize = 4096;
+pub const PATH_MOST: usize = 1024;
 pub const NAME_MOST: usize = 255;
 /// The name that is never reached.
 pub const HIDDEN: &str = ".nacre";

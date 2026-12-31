@@ -99,6 +99,14 @@ pub fn run() {
         show("in: metadata hash of a", ro.metadata_hash_at(PathFlags::empty(), "a".to_string()).await);
         show("in: metadata hash of zzz", ro.metadata_hash_at(PathFlags::empty(), "zzz".to_string()).await);
         show("in: metadata hash outside", ro.metadata_hash_at(PathFlags::empty(), "../secret".to_string()).await);
+        show("in: sync", ro.sync().await);
+        // A folder within a folder: the rules go down with it, and `..` still leads nowhere.
+        if let Some(sb) = show("in: open sub", open(ro, "sub", OpenFlags::DIRECTORY, READ).await) {
+            show("in: sub: b", open(&sb, "b", none, READ).await);
+            show("in: sub: dotdot", open(&sb, "../a", none, READ).await);
+            show("in: sub: create", open(&sb, "c", OpenFlags::CREATE, WRITE).await);
+            show("in: sub: unlink b", sb.unlink_file_at("b".to_string()).await);
+        }
         // The number of open files is bounded.
         let mut held = Vec::new();
         let mut why = "none";
@@ -116,6 +124,20 @@ pub fn run() {
         drop(a);
         // A read is bounded, whatever room it is given.
         if let Some(big) = show("in: open big", open(ro, "big", none, READ).await) {
+            // Streams dropped after the first piece give their handle up: thirty of them, and the count of open files is the same.
+            for _ in 0..30 {
+                let (mut stream, _done) = big.read_via_stream(0);
+                let _ = stream.read(Vec::with_capacity(1000)).await;
+            }
+            let mut held = Vec::new();
+            for _ in 0..40 {
+                match open(ro, "a", none, READ).await {
+                    Ok(d) => held.push(d),
+                    Err(_) => break,
+                }
+            }
+            println!("fs: open files after dropped streams: {}", held.len() + 1);
+            drop(held);
             let (mut stream, _done) = big.read_via_stream(0);
             let (_, got) = stream.read(Vec::with_capacity(1 << 20)).await;
             println!("fs: a read into room for 1 MiB gave {} bytes: {}", got.len(), if got.len() > 0 && got.len() <= 64 * 1024 { "bounded" } else { "WRONG" });
@@ -139,10 +161,72 @@ pub fn run() {
         show("out: unlink d/x", rw.unlink_file_at("d/x".to_string()).await);
         show("out: remove d", rw.remove_directory_at("d".to_string()).await);
         show("out: unlink none", rw.unlink_file_at("none".to_string()).await);
+        // A rename over a file is whole: the old one goes, the new name is the new file's.
         show("out: rename n over old", rw.rename_at("n".to_string(), rw, "old".to_string()).await);
-        show("out: rename n to moved", rw.rename_at("n".to_string(), rw, "moved".to_string()).await);
+        if let Some(old) = show("out: open old, now n", open(rw, "old", none, READ).await) {
+            match old.stat().await {
+                Ok(st) => println!("fs: out: old is now n: size {}", st.size),
+                Err(e) => println!("fs: out: old is now n: {}", name(&e)),
+            }
+        }
+        show("out: rename a folder over a file", rw.rename_at("sub".to_string(), rw, "old".to_string()).await);
+        show("out: rename a file over a folder", rw.rename_at("old".to_string(), rw, "sub".to_string()).await);
+        show("out: make e", rw.create_directory_at("e".to_string()).await);
+        show("out: rename e over sub", rw.rename_at("e".to_string(), rw, "sub".to_string()).await);
+        show("out: remove e", rw.remove_directory_at("e".to_string()).await);
+        show("out: make dot", rw.create_directory_at(".".to_string()).await);
+        // A descriptor follows its object through a rename, and is gone with it when it is removed.
+        if let Some(file) = &file {
+            show("out: sync a written file", file.sync().await);
+            show("out: sync data", file.sync_data().await);
+            show("out: rename old to moved", rw.rename_at("old".to_string(), rw, "moved".to_string()).await);
+            show("out: the descriptor after the rename: set the size", file.set_size(7).await);
+            show("out: unlink moved", rw.unlink_file_at("moved".to_string()).await);
+            show("out: the descriptor after the remove: stat", file.stat().await);
+        }
         drop(file);
-        show("out: unlink moved", rw.unlink_file_at("moved".to_string()).await);
+        // A folder within a folder, writable.
+        if let Some(sb) = show("out: open sub", open(rw, "sub", OpenFlags::DIRECTORY, READ).await) {
+            show("out: sub: dotdot", open(&sb, "../old", none, READ).await);
+            show("out: sub: keep", open(&sb, "keep", none, READ).await);
+            show("out: sub: create inside", open(&sb, "fresh", OpenFlags::CREATE, WRITE).await);
+            show("out: sub: unlink fresh", sb.unlink_file_at("fresh".to_string()).await);
+        }
+        // More names than one answer of the service holds, listed and removed again.
+        if show("out: make many", rw.create_directory_at("many".to_string()).await).is_some() {
+            if let Some(m) = show("out: open many", open(rw, "many", OpenFlags::DIRECTORY, READ | WRITE).await) {
+                let mut made = 0;
+                for n in 0..520 {
+                    if open(&m, &format!("f{n:04}"), OpenFlags::CREATE | OpenFlags::EXCLUSIVE, WRITE).await.is_ok() {
+                        made += 1;
+                    }
+                }
+                let (mut stream, _done) = m.read_directory();
+                let mut listed = 0;
+                loop {
+                    let (_, got) = stream.read(Vec::with_capacity(100)).await;
+                    if got.is_empty() {
+                        break;
+                    }
+                    listed += got.len();
+                }
+                drop(stream);
+                println!("fs: out: many: made {made}, listed {listed}: {}", if made == 520 && listed == 520 { "all" } else { "WRONG" });
+                // Dropped after the first piece, thirty times: nothing is left held.
+                for _ in 0..30 {
+                    let (mut stream, _done) = m.read_directory();
+                    let _ = stream.read(Vec::with_capacity(10)).await;
+                }
+                let mut gone = 0;
+                for n in 0..520 {
+                    if m.unlink_file_at(format!("f{n:04}")).await.is_ok() {
+                        gone += 1;
+                    }
+                }
+                println!("fs: out: many: removed {gone}");
+            }
+            show("out: remove many", rw.remove_directory_at("many".to_string()).await);
+        }
     });
     // The same through `std`, which the C library maps: a folder given for reading, and one for writing.
     let say = |what: &str, r: std::io::Result<String>| match r {
@@ -187,11 +271,13 @@ pub fn run() {
     );
     say("metadata /out/w", std::fs::metadata("/out/w").map(|m| format!("{} bytes, file {}", m.len(), m.is_file())));
     say("rename /out/w", std::fs::rename("/out/w", "/out/w2").map(|()| String::new()));
-    say("rename over /out/old", std::fs::rename("/out/w2", "/out/old").map(|()| String::new()));
+    say("make /out/target", std::fs::write("/out/target", b"t").map(|()| String::new()));
+    say("rename over /out/target", std::fs::rename("/out/w2", "/out/target").map(|()| String::new()));
+    say("read /out/target", std::fs::read_to_string("/out/target"));
     say("make /out/dir", std::fs::create_dir("/out/dir").map(|()| String::new()));
     say("remove /out/dir", std::fs::remove_dir("/out/dir").map(|()| String::new()));
-    say("remove /out/w2", std::fs::remove_file("/out/w2").map(|()| String::new()));
-    say("read /out/w2", std::fs::read_to_string("/out/w2"));
+    say("remove /out/target", std::fs::remove_file("/out/target").map(|()| String::new()));
+    say("read /out/target again", std::fs::read_to_string("/out/target"));
     say("list /out", std::fs::read_dir("/out").map(|d| {
         let mut names: Vec<String> = d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();

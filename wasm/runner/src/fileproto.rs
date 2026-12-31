@@ -19,6 +19,9 @@ pub mod op {
     pub const WRITE: u32 = 11;
     pub const APPEND: u32 = 12;
     pub const TRUNCATE: u32 = 13;
+    pub const BEGIN: u32 = 15;
+    pub const COMMIT: u32 = 16;
+    pub const ABORT: u32 = 17;
     pub const RELEASE: u32 = 18;
     pub const SYNC: u32 = 23;
     pub const LIST_STAT: u32 = 35;
@@ -42,6 +45,7 @@ pub mod status {
     pub const NEVER_PURGE: u32 = 18;
     pub const READ_ONLY: u32 = 19;
     pub const NO_SESSION: u32 = 22;
+    pub const LOST: u32 = 24;
     pub const BAD_HANDLE: u32 = 25;
     pub const LATER: u32 = 27;
 }

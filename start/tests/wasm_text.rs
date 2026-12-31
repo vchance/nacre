@@ -51,7 +51,7 @@ fn a_path_never_leaves_its_folder() {
     assert_eq!(parse("a\0b"), Err(Refused::Odd));
     assert_eq!(parse(&"x".repeat(256)), Err(Refused::TooLong));
     assert_eq!(parse(&"x".repeat(255)).unwrap().names.len(), 1);
-    assert_eq!(parse(&format!("{}/a", "y/".repeat(3000))), Err(Refused::TooLong));
+    assert_eq!(parse(&format!("{}/a", "y/".repeat(600))), Err(Refused::TooLong));
     for hidden in [".nacre", ".nacre/x", "a/.nacre", "a/.nacre/b", "./.nacre/"] {
         assert_eq!(parse(hidden), Err(Refused::Hidden), "{hidden}");
     }
