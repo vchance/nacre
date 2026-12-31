@@ -278,7 +278,7 @@ The kernel `full-save` can also copy files of the pool to a stick that has the f
 its top folder, at most 4 MiB each (`docs/design-stick-write.md`). `copy build.log NACRE-4F2A:BUILD.LOG` copies one, and
 `copy build.log notes.txt NACRE-4F2A:` several, each under its own name. All are looked at first: if one is missing or
 too large, if a name is taken, if two would have the same name on the stick, or if there is no room for all, nothing is
-written. Then each is written, read back and said to be copied by itself. At the first that fails the copy ends, and
+written. Then each is written, read back and said to be copied by itself; the stick stays in until the last one is. At the first that fails the copy ends, and
 the shell says which files are on the stick and which are not. One copy may take 5 minutes in all; a file that would
 be begun too late for that is not copied, and that is said. If the stick is made to attack Nacre and takes over the
 program that writes to it, that program can read every file of the command, not only one, and can say "copied" of

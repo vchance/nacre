@@ -561,6 +561,11 @@ fn send(
         write!(out, "copied {} bytes from {pool}", found.size)?;
         print_bytes(out, path.as_bytes(), false)?;
         writeln!(out, " to {stick}{name}")?;
+        // "copied" is not yet the word to pull the stick at.
+        let left = files.len() - progress.copied;
+        if left > 0 {
+            writeln!(out, "{stick} {left} more to write: leave the stick in")?;
+        }
     }
     Ok(())
 }

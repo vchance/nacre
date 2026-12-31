@@ -64,6 +64,13 @@ impl<'m, B: Buffer> Put<'m, B> {
         Put { memory, number: now.max(1), save: None, began: now, heard: now, over: false }
     }
 
+    /// The program was started at `began`, before it was ready for calls: its
+    /// time runs from then.
+    pub fn started(mut self, began: u64) -> Self {
+        self.began = began;
+        self
+    }
+
     /// Whether this call's capability is a buffer to be mapped: the first
     /// `BEGIN`'s alone, as another would be mapped over the one in use.
     pub fn takes(&self, badge: u64, label: u32) -> bool {

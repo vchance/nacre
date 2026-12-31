@@ -248,6 +248,7 @@ mod harm {
 }
 
 fn run() -> Result<(), &'static str> {
+    let began = clock();
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
     map(buffer, AT.at(PAGES * 4096)).map_err(|_| "could not map the buffer")?;
@@ -260,7 +261,7 @@ fn run() -> Result<(), &'static str> {
     let mut session = Session::new(Driver { buffer, late: false, unsupported: false })?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbput: ready");
-    let mut put = Put::new(file, clock());
+    let mut put = Put::new(file, clock()).started(began);
     loop {
         // Between requests only: one that does not end is silence, and the
         // root task ends the program for it.

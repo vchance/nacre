@@ -640,9 +640,11 @@ fn a_file_that_is_too_late_is_not_begun() {
         let memory = Memory::new();
         let facts = told(&image).encode().unwrap();
         let begin = memory.names(&[(b"A", 10), (b"B", 10)], &facts);
-        let mut put = Put::new(&mut held, start);
+        // Ready only later: the time runs from the start all the same.
+        let mut put = Put::new(&mut held, start + 5).started(start);
+        let start = start + 5;
         // The shell is never silent; each answer comes in time but the last.
-        let last = start + SAVE_LAST_NS;
+        let last = start - 5 + SAVE_LAST_NS;
         let mut calls = vec![(op::BEGIN, begin), (op::PUT, [start, 0, 10, 0]), (op::COMMIT, [start, 10, 0, 0])];
         if late == op::COMMIT {
             calls.push((op::PUT, [start, 0, 10, 1]));

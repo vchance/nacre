@@ -13914,6 +13914,8 @@ def save_many(s, wanted):
     if (n := many("good", ["odd", "none", "four"], f"copied {len(four)} bytes", copied=["odd", "none", "four"])) != 1:
         raise OSError(f"the reader made way {n} times for one copy of three files")
     wanted["good"][0].update({"ODD": odd, "NONE": b"", "FOUR": four})
+    if not all(said_in(f"{good}: {n} more to write: leave the stick in", b.output()) for n in (2, 1)):
+        raise OSError("it was not said after each file that the stick is to stay in")
     s.listed(good, "ODD", "NONE", "FOUR", wait=0)
     s.once(f"copy {good}:FOUR third", f"copied {len(four)} bytes", wait=120)
     many("good", ["new", "odd"], f"{good}:ODD: that name is taken on the stick", left=["new", "odd"])

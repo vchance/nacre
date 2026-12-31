@@ -178,7 +178,8 @@ they are, "they count", and hardly matter, as it is the change that costs resets
   commit yet, with the size kept, is not seen.
 - **Time.** `usbput` runs 5 minutes at most, for all. It begins no file, and writes none, later than 140 s after its
   start (`SAVE_LAST_NS`): one write may be silent for 150 s, so none is cut off by the end. On a slow stick a command
-  of many files ends early, with those before it whole.
+  of many files ends early, with those before it whole. On a very slow stick with a very large folder the look at 16
+  names and at the free clusters may itself be silent for too long: the save ends then, with nothing written.
 - **What it weakens.** The right to write lasts for one command instead of one file. A captured `usbput` sees, and can lie
   about, all files of the command and not one. A pull in the middle leaves the earlier files whole. Which stick, the
   mark, new names only and the root folder alone stay as they are.
