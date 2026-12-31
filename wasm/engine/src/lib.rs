@@ -7,7 +7,9 @@ extern crate alloc;
 
 mod cli;
 mod exec;
+mod filesystem;
 mod host;
+mod path;
 mod stacks;
 mod text;
 
@@ -22,7 +24,8 @@ pub use wasmtime;
 
 pub use cli::{Cli, Exit};
 pub use exec::{Pause, block_on};
-pub use host::{Loaded, add_clocks_and_random, escape, load, plain};
+pub use filesystem::{Entry, Errno, Fs, MOST_OPEN, Root, STEP, Stat, Volume};
+pub use host::{Loaded, add_clocks_and_random, escape, load, load_with, plain};
 pub use stacks::{GUARD, StackSource, Stacks};
 
 /// One thread, so two statics: slot 0 is the runtime's, slot 1 the async components' (wasmtime-platform.h).

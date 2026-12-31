@@ -3,6 +3,8 @@
 //! `stuck` (waits for what can never come), `flood` (writes for ever) and `pause` (sleeps 30 s).
 use std::io::BufRead;
 
+mod files;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     println!("cli: {} arguments", args.len());
@@ -27,6 +29,7 @@ fn main() {
         Some("flood") => loop {
             println!("cli: flood flood flood flood flood flood flood flood");
         },
+        Some("fs") => files::run(),
         Some("pause") => {
             println!("cli: pausing");
             std::thread::sleep(std::time::Duration::from_secs(30));

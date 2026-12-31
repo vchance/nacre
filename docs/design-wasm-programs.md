@@ -312,3 +312,25 @@ A component is a program like any other: Ctrl-C does not end the domain, and a c
 output may be lost. The test component is `std` only and cannot start a task. Everything the runner prints about a component
 (import names, trap reasons) has its control characters written out, so that it cannot move the cursor or pass for a line of the
 runner's own (the component's own standard output is its own, as any program's is).
+
+## Part 2c: the folders a run was given (built 2026-12-31)
+
+`wasi:filesystem` 0.3 over exactly the folders of `run --read` and `run --write`, and nothing else. The runner holds one file
+service session, opened through the grant the shell handed over (`start::kind::PATH`, `PATH_WRITE`, as `docs/design-posix.md` 4.2).
+It takes no right that it was not given: the session's handles 1, 2 and so on are the folders, in the order of the start block. No
+kernel or ABI change, no raised limit (program 4 MiB, `--mem` 16 MiB). **[R]** until the boot `x86-full-wasm3` has run, nothing here is
+**[M]**.
+
+| Rule | How it holds | Test (`x86-full-wasm3`, `wasm-guests/cli/src/files.rs`) |
+|---|---|---|
+| A path cannot leave its folder | `wasm/engine/src/path.rs`: `..` anywhere, a leading `/`, an empty path, a NUL, a name over 255 bytes are refused (`not-permitted`, `no-entry`, `invalid`, `name-too-long`); the service resolves names only below the handle it is given, so this is the second wall | raw `open-at` of `../secret/s`, `/secret/s`, `sub/../../secret/s`, `sub/..`, ``, `a\0b`, 300 bytes; host tests in `start/tests/wasm_text.rs` |
+| A folder given for reading refuses every write | A descriptor below it is read-only for good: `open-at` with write, create or truncate, `set-size`, `create-directory-at`, unlink, remove, rename, write and append streams all answer `read-only` before the service is asked; the service's grant has no write right either | the same calls on `/in`, and `set-size` on a file opened for reading |
+| `.nacre` is not reachable | Any name `.nacre` is `no-entry` and is not listed | `in/.nacre/x` exists on the pool; opened raw and through `std`, listed through `std` |
+| Nothing given, no preopens | `get-directories` is the empty list; there is no descriptor to ask anything of | `run /bin/w2 fs`: `preopens: 0 []` |
+| Open files and reads are bounded | 16 open descriptors (`insufficient-memory` after; the session has 32 handles); one read or write passes at most 64 KiB to the service | 20 opens of one file; a read into room for 1 MiB |
+| Refusals become the right errors | `not-found` is `no-entry`, `exists` is `exist`, `not-dir` is `not-directory`, `is-dir` is `is-directory`, `not-empty` is `not-empty`, no space is `insufficient-space`, too large is `file-too-large`, a read-only pool is `read-only`, a denied right is `access`, a full session is `insufficient-memory`, the rest `io` | the lines of the boot |
+| What the service cannot do is refused | `link-at`, `symlink-at`, `readlink-at`, `set-times`, `set-times-at`, `metadata-hash`, `metadata-hash-at` answer `unsupported`. A rename over a name that exists is `exist` (the service has no replacing rename in one step here). `stat` has no times. `is-same-object` is true only for the same handle, so two opens of one file differ | set times, symlink, readlink, metadata hash, rename over `old` |
+
+Not in 2c: transactions, history, and the length of a path past 4096 bytes. A component is trusted like a native program (it holds the
+grant the shell gave the program, nothing more); this is a runner that keeps a component to the folders it was given, not a sandbox
+made by WebAssembly.
