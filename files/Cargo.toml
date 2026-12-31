@@ -36,3 +36,7 @@ harness = false
 [[test]]
 name = "removal"
 harness = false
+
+[[test]]
+name = "given_up"
+harness = false

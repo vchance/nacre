@@ -530,7 +530,9 @@ commit that alone would free more than 16,384 runs**: it counts them before
 anything changes, gives up what else it can, and says once that it keeps the
 commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
 deleting files nor time brings that space back; a host that opens the pool
-without the bound can give the commit up. It happens to a file of very many
+without the bound can give the commit up, and should then
+make checkpoints until nothing waits: the runs it frees are otherwise the
+service's to take up, 8,192 a checkpoint. It happens to a file of very many
 pieces that was removed, once retention has thinned the commits of the
 removal's pieces. Format 2, which no program makes, is not bounded so.
 
@@ -545,6 +547,7 @@ each:
 | Nodes of the trees replaced | The changed nodes held: 2 MiB, then a checkpoint |
 | History given up, for space or by retention | A checkpoint between commits when more than 8,192 runs wait |
 | One commit given up | 16,384 runs, or it is kept |
+| Runs whose wait is over, made free | 8,192 a checkpoint; the rest wait for the next |
 
 Nothing else frees blocks: a rename replaces nothing, the end of a grant or
 session drops transactions that have written nothing to the pool, a name of a
