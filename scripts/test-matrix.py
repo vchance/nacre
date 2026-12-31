@@ -7937,7 +7937,9 @@ def run_limits_restart(machine, name, log, timeout):
     problems = []
     script = [
         (["nacre shell; type help", "> "], "run --mem 48M /bin/check wait\r"),
-        (["startcheck: waiting"], "\x1d"),
+        # The whole line: `type_script` also takes it with other text between its letters.
+        ([], ("wait", lambda: "startcheck: waiting" in log_text(log))),
+        ([], "\x1d"),
         (["console taken back: 1 is still running", "> "], "lookup crash-vnet-1.test\r"),
         (["there is no such name", "> "], None),
         ([], ("wait", lambda: "root: vnet restarted (instance 1," in log_text(log))),
@@ -7945,8 +7947,8 @@ def run_limits_restart(machine, name, log, timeout):
         ([], "ping 10.0.2.2\r"),
         (["4 of 4 answered", "> "], f"fetch {at}/one one\r"),
         (["fetched 5000 bytes", "> "], "run /bin/check\r"),
-        ([posix_said(2, "check", 0), "> "], "access\r"),
-        (["check", "> "], None),
+        ([posix_said(2, "check", 0), "> "], "stats\r"),
+        (["programs: 2 started, 1 ended", "> "], None),
     ]
     text = ""
     try:
@@ -7968,7 +7970,7 @@ def run_limits_restart(machine, name, log, timeout):
     for wanted in ("root: the file service has 64 MiB", "root: the shell has 64 MiB"):
         if wanted not in text:
             problems.append(f"no '{wanted}'")
-    if "1 check exited" in text:
+    if "programs: 2 started, 1 ended, 0 refused" not in text:
         problems.append("the program of 48 MiB did not stay")
     free = re.search(r"^(\d+) MiB free", text, re.MULTILINE)
     machine["bench_note"] = f"{free and free.group(1)} MiB free of {machine['ram']} at boot"
@@ -8047,6 +8049,9 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what.startswith("limits"):
+        # Each line as it stands: `type_script` also takes one with other text between its letters.
+        problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
