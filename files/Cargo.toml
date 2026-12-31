@@ -40,3 +40,7 @@ harness = false
 [[test]]
 name = "given_up"
 harness = false
+
+[[test]]
+name = "restart"
+harness = false
