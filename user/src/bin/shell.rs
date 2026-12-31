@@ -733,7 +733,7 @@ impl Jobs {
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
-        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|path| path.as_str()));
+        let read = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, _)| path.as_str()));
         let read = read.chain(start.files.iter().map(|(path, _)| *path));
         let handed: alloc::vec::Vec<alloc::string::String> = read.map(Into::into).collect();
         let libraries: alloc::vec::Vec<alloc::string::String> =
