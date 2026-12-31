@@ -288,8 +288,9 @@ const fn top_total(shell: [u8; 3], usb: bool) -> [u32; 3] {
             sum[lane] += share_const(TOP[at])[lane] as u32;
             at += 1;
         }
-        // One disk driver runs at a time.
-        sum[lane] += share_const(DISK_DRIVERS[0])[lane] as u32;
+        // One disk driver runs at a time: the largest.
+        let (a, b) = (share_const(DISK_DRIVERS[0])[lane], share_const(DISK_DRIVERS[1])[lane]);
+        sum[lane] += if a > b { a as u32 } else { b as u32 };
         let candidates = [share_const("files"), share_const(DISK_DRIVERS[0]), share_const(DISK_DRIVERS[1])];
         let mut k = 0;
         while k < candidates.len() {
@@ -319,7 +320,15 @@ const _: () = {
     // A supervisor's children fit in its share: netroot has itself, a card
     // driver and `net`; usbroot itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
     let net = share_const("netroot");
-    let card = share_const("vnet");
+    // The largest of the card drivers.
+    let mut card = share_const("vnet");
+    let mut k = 0;
+    while k < 3 {
+        let (u, i) = (share_const("usbnet")[k], share_const("igb")[k]);
+        card[k] = if card[k] > u { card[k] } else { u };
+        card[k] = if card[k] > i { card[k] } else { i };
+        k += 1;
+    }
     let stack = share_const("net");
     assert!(1 + card[0] + stack[0] <= net[0]);
     assert!(3 + card[1] + stack[1] <= net[1]);
@@ -1859,8 +1868,7 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     }
     // After the drive's shutdown: the driver's budget goes last.
     for (at, budget) in kept.into_iter().enumerate() {
-        // A first start that went well leaves the driver's budget to the tests that
-        // go on with it.
+        // The driver's budget of a first start that went well is its supervisor's.
         if let Some(budget) = budget
             && (at < 2 || result.is_err())
         {
@@ -1980,18 +1988,20 @@ fn virtio_steps(
         domain_end(files).map_err(|_| "the file service did not end")?;
         wait_ended(files, "the file service did not end")?;
         delete(files).map_err(|_| "virtio-blk could not delete")?;
-        gone(files_budget);
-        kept[1] = None;
         let range = take_range(data_cap);
         domain_end(store).map_err(|_| "storage manager did not end")?;
         wait_ended(store, "storage manager did not end")?;
-        gone(store_budget);
-        kept[0] = None;
         // Its session and the file service's first, as below. The supervisor
         // retries what fails here.
         for badge in nacre_blk::FIRST_START_BADGES {
             let _ = (0..2).any(|_| supervise_storage::release_session(driver_ep, badge));
         }
+        // Their budgets go after the sessions are released: a write of theirs still in
+        // flight must not meet a window that is gone (`reap_files_instance`).
+        gone(files_budget);
+        gone(store_budget);
+        kept[0] = None;
+        kept[1] = None;
         for held in [store, client_ep, data_cap] {
             delete(held).map_err(|_| "virtio-blk could not delete")?;
         }
@@ -2003,9 +2013,10 @@ fn virtio_steps(
         // Nothing here hands the driver back: this program ends when the shell
         // does, which is never, and what a commit made durable stays so.
         let first = driver.take().ok_or("no driver")?;
+        let range = range?;
         // The supervisor has the driver and its budget from here.
         kept[2] = None;
-        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range?, terminal).0;
+        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range, terminal).0;
     }
     // The `storage-bench` kernel's marker: the client on the data partition
     // is the bench, not the boot counter (`docs/storage-bench.md`).
@@ -2090,7 +2101,13 @@ fn virtio_steps(
         }
     }
     // What the first start and its helpers left is not needed again. This
-    // program has few slots, and a supervised service keeps several.
+    // program has few slots, and a supervised service keeps several: nor the
+    // budgets of the storage manager and the first file service, now that both
+    // have ended and their sessions are released.
+    gone(files_budget);
+    gone(store_budget);
+    kept[0] = None;
+    kept[1] = None;
     for held in [store, bound, bound_cap, ready, go, client_ep, data_cap] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
