@@ -104,6 +104,8 @@ pub struct Parts {
 pub unsafe extern "C" fn __nacre_program(argument: usize, stack: *mut u8, parts: &'static Parts) -> ! {
     // SAFETY: the caller's.
     unsafe { user::aslr::adopt(stack) };
+    // As `user::program!` does: the messages of the Rust part and the version sentence.
+    user::early(argument);
     user::check_version();
     begin(argument, |argc, argv| {
         // SAFETY: C has not run, and the tables are the program's, as its

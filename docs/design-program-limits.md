@@ -123,6 +123,7 @@ destroys the old budget (its counts go back to its supervisor) and splits a new 
 gave back. **Checked in the code:** `supervise_storage` (`reap_driver`, `reap_files_instance`), `netsup`
 (`reap_net`, `reap_vnet`) and `usbsupervise` (`reap`) all end and `destroy` the old budget first. Block and
 `files` restart from root's own pool, the network from `netroot`'s, xhci and the stick from `usbroot`'s.
+Without USB the shell's 8 programs leave no room for `fetch https://` (its helper is a ninth domain): refused cleanly.
 **Honest programs that hit it.**
 - *Lua, a check:* one domain, one thread. No limit seen.
 - *A pipeline of three:* needs 3 domains; the shell has 4 with USB, 9 without. The **domain table** wall, as today (L5, L6).
