@@ -205,6 +205,7 @@ fn no_name_that_is_taken_and_none_but_8_3() {
     b.file(2, b"NOTE    TXT", b"old");
     b.dir(2, b"DIR        ");
     b.named(2, "Long.txt", b"LONG~1  TXT");
+    b.file(2, b"LONG~1  TXT", b"long");
     let image = b.finish();
     for name in ["NOTE.TXT", "note.txt", "NACRE.RPT", "DIR", "LONG.TXT", "long.txt"] {
         refused(&image, name, b"new", Status::Exists);
