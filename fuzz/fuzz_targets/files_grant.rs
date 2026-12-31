@@ -155,7 +155,7 @@ fn check(label: u32, asked: [u64; 4], status: u32, answer: [u64; 4], out: &[u8])
     }
     let operation = label & proto::OP_MASK;
     let whole_volume =
-        [op::INFO, op::VOLUME, op::COMMITS, op::RETAIN, op::VERSIONS, op::OPEN_AT, op::AT_TIME, op::DERIVE, op::UNDERIVE, op::SET_NEVER_PURGE];
+        [op::INFO, op::VOLUME, op::COMMITS, op::RETAIN, op::VERSIONS, op::OPEN_AT, op::AT_TIME, op::PAST, op::GONE, op::DERIVE, op::UNDERIVE, op::SET_NEVER_PURGE];
     assert!(!whole_volume.contains(&operation), "a program was answered {operation}");
     match operation {
         op::LOOKUP | op::CREATE => assert!(answer[0] >= 1 && answer[0] <= HANDLES as u64, "handle {}", answer[0]),

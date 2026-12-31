@@ -12085,6 +12085,130 @@ def run_full_folders(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def full_versions_machine():
+    return dict(full_nvme_machine("x86-full-shell-versions", "full", "versions",
+                                  "earlier versions at the shell, on a virtio disk: `versions`, `show` and `restore` of "
+                                  "a changed, a replaced and a removed file, `info`, `access`, the mark in `files`, "
+                                  "the refusals, and the same numbers after a restart"), runner=run_full_versions)
+
+
+def run_full_versions(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, on what files held before."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    small = COPY_SMALL
+    kept = {}
+    program = startcheck_elf()
+
+    def numbers(said):
+        """The number of the newest version of each size that `versions` said."""
+        found = {}
+        for number, size in re.findall(r"^  (\d+) +(\d+) bytes", said, re.MULTILINE):
+            found.setdefault(int(size), int(number))
+        return found
+
+    def first(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("help", "show <file> [n]", "versions <file>", "restore <file> [n]", "info <file>", "access")
+        for line, answer in (("write note one", "wrote 4 bytes"), ("write note second", "wrote 7 bytes"),
+                             ("write note the-third", "wrote 10 bytes"), ("folder docs", "made the folder docs"),
+                             ("write docs/a letter", "wrote 7 bytes")):
+            b.answered(line, answer)
+        # Changed since it was made, and not.
+        b.answered("files", "note  10 bytes *")
+        said = b.answered("files docs", "a  7 bytes")
+        if "a  7 bytes *" in said:
+            raise OSError(f"a file that was not changed is marked: {said!r}")
+        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "not confirmed")
+        kept.update(numbers(said))
+        if not {4, 7} <= set(kept):
+            raise OSError(f"no numbers of the versions: {said!r}")
+        b.answered(f"show note {kept[4]}", "\none")
+        b.answered("show note", "the-third")
+        b.answered(f"restore note {kept[4]}", f"restored", f"note as it was in {kept[4]}, 4 bytes")
+        b.answered("show note", "\none")
+        # What it replaced is among the versions.
+        b.answered("versions note", "now     4 bytes", "10 bytes", "7 bytes")
+        b.answered(f"copy VOLUME-0000:SMALL.TXT docs/a", f"copied {len(small)} bytes")
+        b.answered("versions docs/a", f"now     {len(small)} bytes", "7 bytes")
+        b.answered("info note", "  4 bytes", "this version: ", "the oldest kept: ", "earlier versions kept: ")
+        b.answered("info docs", "a folder")
+        # Removed, found and brought back.
+        b.answered("remove note", "removed")
+        b.answered("versions note", "it is not there now", "4 bytes", "10 bytes")
+        b.answered("versions", "no longer there", "note  4 bytes, last in ")
+        b.answered("restore note", "note as it was in ", "4 bytes")
+        b.answered("show note", "\none")
+        b.answered("restore note", "it is there: say which version")
+        b.answered("remove docs/a", "removed")
+        b.answered("versions docs", "a  ", "last in ")
+        b.answered("remove docs", "removed")
+        b.answered("restore docs/a", "no such file or folder")
+        b.answered("versions", "docs/  a folder, last in ", "kept but not listed")
+        b.answered("versions docs", "it is not there now", "a folder", "kept but not listed")
+        b.answered("folder docs", "made the folder docs")
+        b.answered("restore docs/a", f"docs/a as it was in ", f"{len(small)} bytes")
+        for line, answer in (
+                ("versions .nacre", "what is in .nacre is the shell's"),
+                ("versions .nacre/volumes", "what is in .nacre is the shell's"),
+                ("show .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("restore .nacre/volumes 1", "what is in .nacre is the shell's"),
+                ("info .nacre/volumes", "what is in .nacre is the shell's"),
+                ("versions docs/../.nacre", "not a name"),
+                ("versions never", "no such file, now or in any kept version"),
+                ("restore never", "no kept version of it"),
+                ("show note 999999", "that version is not kept any more"),
+                ("show docs/a 1", "there was no such file in that version"),
+                ("show note x", "not a version number"),
+                ("versions VOLUME-0000:SMALL.TXT", "a stick keeps no versions")):
+            b.answered(line, answer)
+        # What a running program was given.
+        b.answered("access", "no running program was given any file")
+        b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+        mark = len(b.output())
+        # One that stays when the console is taken from it.
+        b.serial("run --read docs --read note /check nap\r")
+        b.until(r"startcheck: napping.*$")
+        time.sleep(1)
+        b.serial("\x1d")
+        # What is typed before the shell has the console again is its.
+        b.until(r"console taken back: \d+ is still running$")
+        number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
+        b.answered("access", f"{number} check", "read  docs", "read  note")
+        # It ends by itself, and nothing but `access` is typed after that.
+        time.sleep(40)
+        b.answered("access", "no running program was given any file")
+
+    def second(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered(f"show note {kept[4]}", "\none")
+        b.answered(f"show note {kept[7]}", "second")
+        b.answered("versions note", "now     4 bytes")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("made", first), ("after a restart", second)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script,
+                                      more_files={"STARTCHK": program})
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -12726,6 +12850,7 @@ def full_machines():
         *full_nvme_machines(),
         *full_off_machines(),
         full_folders_machine(),
+        full_versions_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
