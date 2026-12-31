@@ -1,0 +1,81 @@
+name: Wasm0
+
+# W0, the Wasmtime trial (docs/plan-wasi-w0.md). Only on the branch wasi-w0, only for wasm0/. No pull request.
+on:
+  push:
+    branches: [wasi-w0]
+    paths: ['wasm0/**', '.github/workflows/wasm0.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm0
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  # Any run of a C compiler fails the build.
+  CC: /bin/false
+  CXX: /bin/false
+
+jobs:
+  engine:
+    name: Step 1a, the engine builds without std
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-none, aarch64-unknown-none]
+    defaults:
+      run:
+        shell: bash
+        working-directory: wasm0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler and targets of rust-toolchain.toml
+        working-directory: .
+        run: rustup toolchain install && rustc -V
+      - name: Lock file
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/Cargo.lock"
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'x86_64-unknown-none'
+        with:
+          name: Cargo.lock
+          path: ${{ runner.temp }}/Cargo.lock
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p w0-probe 2>&1 | tail -60; exit "${PIPESTATUS[0]}"
+      - name: Build with the Pulley target call (may fail; it says whether Config::target exists without cranelift)
+        continue-on-error: true
+        run: cargo build --release --target ${{ matrix.target }} -p w0-probe --features target-call --target-dir target-call 2>&1 | tail -30; exit "${PIPESTATUS[0]}"
+      - name: Size
+        run: |
+          f=target/${{ matrix.target }}/release/w0-probe
+          ls -l "$f"; size "$f" 2>/dev/null || true
+          readelf -lW "$f" | grep -E 'TLS|LOAD' || true
+      - name: Crates, build scripts, licences, unsafe
+        run: |
+          t=${{ matrix.target }}
+          echo "== compiled for the target (normal and build, unique)"
+          cargo tree -p w0-probe --target "$t" -e normal --prefix none | sort -u | wc -l
+          echo "== with build and proc-macro side"
+          cargo tree -p w0-probe --target "$t" -e normal,build --prefix none | sort -u | wc -l
+          cargo metadata --format-version 1 --filter-platform "$t" > "$RUNNER_TEMP/meta.json"
+          echo "== all packages in the lock file for this platform (without ours)"
+          jq '[.packages[]|select(.source!=null)]|length' "$RUNNER_TEMP/meta.json"
+          echo "== build scripts"
+          jq -r '.packages[]|select(.source!=null)|select(any(.targets[];.kind|index("custom-build")))|.name+" "+.version' "$RUNNER_TEMP/meta.json" | sort | tee "$RUNNER_TEMP/bs.txt"
+          wc -l < "$RUNNER_TEMP/bs.txt"
+          echo "== proc macros"
+          jq -r '.packages[]|select(.source!=null)|select(any(.targets[];.kind|index("proc-macro")))|.name' "$RUNNER_TEMP/meta.json" | sort | tr '\n' ' '; echo
+          echo "== licences"
+          jq -r '.packages[]|select(.source!=null)|(.license // "NONE")' "$RUNNER_TEMP/meta.json" | sort | uniq -c | sort -rn
+          echo "== unsafe (lines with the word) per crate, top 25, and asm"
+          jq -r '.packages[]|select(.source!=null)|.name+" "+(.manifest_path|sub("/Cargo.toml$";""))' "$RUNNER_TEMP/meta.json" | while read -r n d; do
+            echo "$(grep -rIw --include='*.rs' unsafe "$d" 2>/dev/null | wc -l) $(grep -rIE --include='*.rs' 'asm!|global_asm!' "$d" 2>/dev/null | wc -l) $n"
+          done | sort -rn > "$RUNNER_TEMP/unsafe.txt"
+          head -25 "$RUNNER_TEMP/unsafe.txt"
+          awk '{u+=$1;a+=$2} END{print "total unsafe lines " u ", asm lines " a}' "$RUNNER_TEMP/unsafe.txt"
