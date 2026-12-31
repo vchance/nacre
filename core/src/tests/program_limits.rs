@@ -270,11 +270,13 @@ fn limits_set_on_a_budget_that_is_being_destroyed_is_gone() {
     let (slot, sub) = split(&mut rig, p);
     let before = counts(&rig, budget);
     // As a `DESTROY` in its steps leaves it.
-    let global = rig.scheduler.global();
-    let Some(crate::object::Object::Budget { dying, .. }) = global.objects.get(sub) else {
-        panic!("a budget")
-    };
-    dying.store(true, core::sync::atomic::Ordering::Relaxed);
+    {
+        let global = rig.scheduler.global();
+        let Some(crate::object::Object::Budget { dying, .. }) = global.objects.get(sub) else {
+            panic!("a budget")
+        };
+        dying.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     assert_eq!(limits_call(&mut rig, p, slot, 1, [1, 2, 0]), failed(status::GONE));
     assert_eq!(counts(&rig, budget).0, before.0);
 }
