@@ -13889,11 +13889,10 @@ def save_many(s, wanted):
         return len(b.lines(SAVE_AWAY)) - away
 
     def ended(name, line, said, copied, left):
-        for file in copied:
-            if not re.search(rf"copied \d+ bytes from \S*{file} to {name}:{file.upper()}\b", said):
-                raise OSError(f"'{line}' does not say that {file} is copied: {said[-900:]!r}")
-        if len(re.findall(r"copied \d+ bytes", said)) != len(copied):
-            raise OSError(f"'{line}' says of others that they are copied: {said[-900:]!r}")
+        # The files named, not the lines: one that the log cut is written again whole.
+        named = set(re.findall(rf"copied \d+ bytes from \S+ to {name}:(\w+)", said))
+        if named != {file.upper() for file in copied}:
+            raise OSError(f"'{line}' says that {sorted(named)} are copied, not {copied}: {said[-900:]!r}")
         for what, files in (("copied to", copied if left else ()), ("not copied to", left)):
             if files and not said_in(f"{what} {name}: {' '.join(file.upper() for file in files)}", said):
                 raise OSError(f"'{line}' does not end with what was {what} the stick: {said[-900:]!r}")
