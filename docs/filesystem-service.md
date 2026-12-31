@@ -559,7 +559,9 @@ are not bounded.
 at a time, so a removal or truncation made in pieces, with the checkpoints
 between them, holds every client for all of it: 0.7 s for 75,000 single-block
 pieces on a development machine, with the drive in memory, and longer on a
-real one.
+real one. Cutting such a change into
+several requests of the service's own loop, with others served between them, is
+work for later.
 
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and
