@@ -249,6 +249,10 @@ NVME_KERNELS = {
     # they have no gate.
     "full": ("full", {}),
     "fullcrash": ("full-crash", {}),
+    # `full` that saves files to a marked stick, and the same whose programs end or hang in the middle of a save when
+    # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
+    "fullsave": ("full-save", {}),
+    "fullsavecrash": ("full-save-crash", {}),
     # `full` whose `tls` program trusts the test authority and nothing else, and faults when asked
     # (docs/design-tls.md 10; `x86-full-shell-tls*`, `x86-full-tls-crash`). `kernel/build.rs` and `make_stick` keep it from any other boot.
     "fulltls": ("full-tls-test", {}),
@@ -710,7 +714,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
                          "where it must")
     # And the USB programs' hooks only the test kernels that have them.
     usb_hooks = (in_nvme_target(X86_KERNEL, "fullcrash"), in_nvme_target(X86_KERNEL, "fullnvmecrash"),
-                 in_nvme_target(X86_KERNEL, "portscrash"),
+                 in_nvme_target(X86_KERNEL, "fullsavecrash"), in_nvme_target(X86_KERNEL, "portscrash"),
                  os.path.join(USB_RESTART_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))))
     if USB_HOOKS_MARK in data and kernel not in usb_hooks:
         raise SystemExit(f"{kernel} carries the USB test build's hooks")
@@ -733,17 +737,20 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     if FIXED_MARK in data and kernel != fixed:
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
+    saves = tuple(in_nvme_target(X86_KERNEL, k) for k in ("fullsave", "fullsavecrash"))
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
+    if writes and not may_write and kernel not in (*saves, USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (*saves, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
-    if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
+    if USB_STOR_WRITE_MARK not in data and kernel in (*saves, USBWRITE_KERNEL):
         raise SystemExit(f"{kernel} lacks the mark of the code that writes: its absence elsewhere proves nothing")
+    if b"NACRE.RPT" not in data and kernel in saves:
+        raise SystemExit(f"{kernel} lacks the name of the mark a stick needs: its absence elsewhere proves nothing")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
     with open(stick, "wb") as f:
@@ -10506,7 +10513,7 @@ class Boot:
             found = ready()
             if found:
                 return found
-            stop = PANIC.search(self.output()) or re.search(r"(root|xhci|usbkbd|usbread|shell|console|files): WRONG.*$",
+            stop = PANIC.search(self.output()) or re.search(r"(root|xhci|usbkbd|usbread|usbput|shell|console|files): WRONG.*$",
                                                             self.whole(), re.MULTILINE)
             if stop or self.process.poll() is not None or time.monotonic() > self.deadline:
                 raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
@@ -13499,6 +13506,435 @@ def run_full_volumes_run(machine, name, log, timeout):
     return said, problems
 
 
+# What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
+SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
+# The fewest free places of root's, one under `full`'s on this machine (29), and of the USB supervisor's: the save endpoint.
+SAVE_PLACES = 28
+SAVE_USBROOT_PLACES = 32
+# How long a hung `usbput` may take to be ended, with room for a slow host.
+SAVE_HUNG_S = 400
+SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
+SAVE_BACK = r"root: usb: port 1: usbput is done; the stick is read again$"
+
+
+def full_save_machines():
+    notes = {
+        "x86-full-save": ("fullsave", "files saved to a marked stick, listed, shown and copied back; a name taken, too large, "
+                          "a program that holds a folder; Ctrl-C; keys typed meanwhile; nothing else on the stick changes"),
+        "x86-full-save-refused": ("fullsave", "no mark, only an EFI system partition, one beside the data, write protected, not put away cleanly, "
+                                  "full: refused, and no byte changes"),
+        "x86-full-save-pull": ("fullsave", "the stick pulled before and while it is written; another of the same identity "
+                               "put in its place as the reader makes way, which is never written"),
+        "x86-full-save-two": ("fullsave", "two marked sticks: the one that is saved to is read again after each save, while the other "
+                              "waits and is not written"),
+        "x86-full-save-crash": ("fullsavecrash", "usbput ended while it takes the file and while it writes, and hung; "
+                                "usbdisk and xhci ended while it writes: never `copied`, and the stick is read again"),
+    }
+    return [dict(full_nvme_machine(name, kind, "save", note), runner=run_full_save, timeout=1500 if name.endswith(("crash", "save")) else 900)
+            for name, (kind, note) in notes.items()]
+
+
+def save_stick(label, serial, taken=None, **more):
+    """A disk of one data partition with `usb_files`, and what Nacre calls that. `taken`: files in place of the usual
+    ones."""
+    volume = usb_volume(usb_files() if taken is None else taken, label=label.encode(), serial=serial, **more)
+    return stick_disk(volume), volume_name(label.upper(), volume)
+
+
+def save_held(before, after, saved, label, broken=None):
+    """What is wrong with the stick `after`: nothing but the files `saved` is new, and nothing it had is changed.
+    `broken`: a file whose save did not end; it may be there only as it was sent, and the stick may be left dirty."""
+    if after == before:
+        return [f"{label}: the stick has nothing of {sorted(saved)}"] if saved else []
+    if not saved and not broken:
+        return [f"{label}: the stick was written"]
+    (outside, old_volume), (now, volume) = usb_parts(before), usb_parts(after)
+    old, *_ = usb_read(old_volume)
+    new, dirty, wrong = usb_read(volume)
+    problems = [] if outside == now else [f"{label}: the disk changed outside the data partition"]
+    changed = sorted(path for path in old if new.get(path) != old[path])
+    if changed:
+        problems.append(f"{label}: files it had are changed or gone: {changed}")
+    wanted = {**saved, **({broken[0]: broken[1]} if broken and broken[0] in new else {})}
+    for path in sorted((set(new) - set(old)) | set(wanted)):
+        if path not in wanted or path not in new:
+            problems.append(f"{label}: {path} is " + ("not there" if path in wanted else "there and was not saved"))
+        elif new[path][1] != wanted[path]:
+            problems.append(f"{label}: {path} is not what was sent")
+    if broken:
+        # Clusters taken for a file that got no name, and FAT copies that differ, are what a check puts right.
+        return problems
+    problems += usb_kept(before, after, set().union(*(usb_chain(volume, path) for path in saved)), label)
+    if dirty:
+        problems.append(f"{label}: the stick was left dirty")
+    return problems + [f"{label}: {w}" for w in wrong] + fsck_volume(volume, label)
+
+
+class SaveBoot:
+    """What the boots of `x86-full-save*` do at the shell of the `Boot` `b`, with the disks `sticks` (`one`: bytes),
+    each a blockdev of its name."""
+
+    def __init__(self, b, sticks):
+        self.b, self.sticks, self.held = b, sticks, None
+
+    def once(self, line, *expected, wait=60):
+        """Enters `line` once, waits for one of what ends it, and then for the prompt: all of `expected` is said."""
+        b = self.b
+        mark = len(b.output())
+        b.serial(line + "\r")
+        return self.finish(line, mark, expected, wait)
+
+    def finish(self, line, mark, expected, wait=60):
+        b, end = self.b, time.monotonic() + wait
+        b.wait(lambda: all(said_in(e, b.output()[mark:]) for e in expected) or time.monotonic() > end, f"the end of '{line}'")
+        prompt_after(b.output, b.wait, b.serial, mark, line)
+        said = b.output()[mark:]
+        if missing := [e for e in expected if not said_in(e, said)]:
+            raise OSError(f"'{line}' did not say {missing}: {said[-900:]!r}")
+        return said
+
+    def refused(self, line, *expected, wait=60):
+        said = self.once(line, *expected, wait=wait)
+        if re.search(r"copied \d", said):
+            raise OSError(f"'{line}' says that it copied: {said[-900:]!r}")
+
+    def plug(self, one, named=None):
+        """Puts in the stick `one`, waits until it is served and, by its name `named`, listed."""
+        b = self.b
+        served = len(b.lines(FULL_NVME_SERVED))
+        b.monitor.command(f"device_add usb-storage,id={one},drive={one},bus=usb.0,port=1,removable=on")
+        self.held = one
+        b.until(FULL_NVME_SERVED, served + 1)
+        time.sleep(3.5)
+        b.idle()
+        if named:
+            self.listed(named)
+
+    def unplug(self):
+        b = self.b
+        gone = len(b.lines(USB_GONE))
+        b.monitor.command(f"device_del {self.held}")
+        b.until(USB_GONE, gone + 1)
+        time.sleep(1)
+        b.idle()
+
+    def listed(self, named, *files, wait=90):
+        """The stick is read again: by itself, some time after a failure."""
+        end = time.monotonic() + wait
+        while True:
+            said = self.b.ended(self.b.start(f"files {named}:"))
+            if all(said_in(f, said) for f in ("KEEP.TXT", *files)):
+                return said
+            if time.monotonic() > end:
+                raise OSError(f"{named} is not read again: {said[-600:]!r}")
+            time.sleep(2)
+
+    def keyboard(self, word):
+        """The USB keyboard types a command, which is carried out."""
+        b = self.b
+        mark = len(b.output())
+        b.type_text(f"write typed.txt {word}\n")
+        b.wait(lambda: said_in(f"wrote {len(word) + 1} bytes", b.output()[mark:]), "what the keyboard typed")
+        b.idle()
+
+
+def run_full_save(machine, name, log, timeout):
+    """One boot of `full-save` (docs/design-stick-write.md 5) on a virtio disk. Every stick's whole image is compared
+    with what it was before it was put in."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    what = name.removeprefix("x86-full-save").lstrip("-") or "works"
+    script = {"works": save_works, "refused": save_refused, "pull": save_pulled, "two": save_beside, "crash": save_crashes}[what]
+    # Of each stick: its disk, its name, what QEMU is told of it.
+    sticks = {}
+    unmarked_files = {path: data for path, data in usb_files().items() if path != "NACRE.RPT"}
+    if what == "works":
+        sticks["good"] = (*save_stick("Good", 0x600D0001), "")
+    elif what == "refused":
+        sticks["plain"] = (*save_stick("Plain", 0x600D0002, taken=unmarked_files), "")
+        esp = usb_volume(usb_files(), label=b"Boot", serial=0x600D0003)
+        sticks["efi"] = (stick_disk(esp, kind=0xEF), volume_name("BOOT", esp), "")
+        # The same beside a data partition, both marked: two FAT32 volumes, and neither is served.
+        beside = usb_volume(usb_files(), label=b"Beside", serial=0x600D000A)
+        sticks["two"] = (usb_disk(beside), volume_name("BESIDE", beside), "")
+        sticks["locked"] = (*save_stick("Locked", 0x600D0004), ",read-only=on")
+        sticks["dirty"] = (*save_stick("Dirty", 0x600D0005, dirty=True), "")
+        sticks["full"] = (*save_stick("Full", 0x600D0006, leave=100), "")
+    elif what == "two":
+        sticks["mine"] = (*save_stick("Mine", 0x600D000B), "")
+        sticks["other"] = (*save_stick("Other", 0x600D000C, taken=dict(usb_files(), **{"OTHER.TXT": b"another stick\n"})), "")
+    elif what == "pull":
+        sticks["early"] = (*save_stick("Early", 0x600D0007), "")
+        sticks["late"] = (*save_stick("Late", 0x600D0008), "slow")
+        # Two of one identity, as a clone is; both marked.
+        sticks["mine"] = (*save_stick("Twin", 0x600D0009), "")
+        sticks["other"] = (*save_stick("Twin", 0x600D0009, taken=dict(usb_files(), **{"OTHER.TXT": b"another stick\n"})), "")
+    else:
+        for n, one in enumerate(SAVE_CRASHES):
+            sticks[one] = (*save_stick(one[:8], 0x600D0010 + n), "")
+    paths = {one: os.path.join(OUT, f"stick-{name}-{one}.img") for one in sticks}
+    command = list(machine["command"])
+    for one, (data, _, more) in sticks.items():
+        with open(paths[one], "wb") as f:
+            f.write(data)
+        if more == "slow":
+            command += ["-object", "throttle-group,id=slowly,x-bps-write=524288",
+                        "-blockdev", f"driver=file,node-name={one}file,filename={paths[one]}",
+                        "-blockdev", f"driver=throttle,node-name={one},throttle-group=slowly,file={one}file"]
+        else:
+            command += ["-blockdev", f"driver=file,node-name={one},filename={paths[one]}{more}"]
+    problems, said, wanted = [], "", {one: ({}, None) for one in sticks}
+
+    def boot(b):
+        # The stick's name is in what is waited for.
+        b.unnamed = False
+        s = SaveBoot(b, sticks)
+        for file, data in SAVE_FILES.items():
+            b.answered(f"copy VOLUME-0000:{file.upper()}.BIN {file}", f"copied {len(data)} bytes")
+        if what == "works":
+            b.answered("copy VOLUME-0000:STARTCHK check", "copied ")
+        s.held = "main"
+        s.unplug()
+        script(s, wanted)
+        s.keyboard("the end")
+        text = b.whole()
+        faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
+        if machine["kernel"] == "fullsave" and any(faults):
+            problems.append(f"DMA faults: {faults}")
+        problems.extend(check_places(text, SAVE_PLACES, SHELL_FREE))
+        low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
+        if not low or min(low) < SAVE_USBROOT_PLACES:
+            problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        more_files = {f"{file.upper()}.BIN": data for file, data in SAVE_FILES.items()}
+        if what == "works":
+            more_files["STARTCHK"] = startcheck_elf()
+        try:
+            said = full_nvme_boot(dict(machine, command=command), name, log, timeout, machine["kernel"], [virtio], boot,
+                                  more_files=more_files)
+        except OSError as error:
+            problems.append(str(error))
+            said = log_text(log)
+        if PANIC.search(said):
+            problems.append(f"saw '{PANIC.search(said).group(0)}'")
+        problems += host_check(disk)
+        for one, (saved, broken) in wanted.items():
+            problems += save_held(sticks[one][0], usb_read_file(paths[one]), saved, f"{name}-{one}", broken)
+    finally:
+        for path in paths.values():
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+    os.remove(disk)
+    return said, problems
+
+
+def save_works(s, wanted):
+    b, called = s.b, s.sticks["good"][1]
+    saved = wanted["good"][0]
+    s.plug("good", called)
+    s.keyboard("before")
+    # Refused before the reader makes way.
+    s.refused(f"copy odd {called}:DOCS/ODD.BIN", "to the top folder of a stick alone")
+    s.refused(f'copy odd "{called}:a long name.bin"', "at most 8 letters and digits")
+    s.refused(f"copy five {called}:FIVE.BIN", "larger than 4 MiB")
+    s.refused(f"copy nothing {called}:NOTHING.BIN", "no such file")
+    s.refused(f"copy {called}:KEEP.TXT {called}:KEPT.TXT", "a file of a stick is not copied to a stick")
+    s.refused(f"write {called}:NEW.TXT words", "takes new files alone")
+    s.refused(f"remove {called}:KEEP.TXT", "takes new files alone")
+    s.refused(f"run --write {called}:DOCS /check exit 0", "is read-only for programs")
+    if b.lines(SAVE_AWAY):
+        raise OSError("the reader made way for a save that was refused")
+    # A folder a program holds is not taken from it.
+    b.start(f"run --read {called}:DOCS /check wait")
+    b.until(r"startcheck: waiting$")
+    taken = len(b.lines(r"console taken back: \d+ is still running$"))
+    b.serial("\x1d")
+    number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
+    b.idle()
+    s.refused(f"copy odd {called}:HELD.BIN", "a program holds folders of this stick")
+    s.once("access", f"/vol/{called}/DOCS")
+    s.once(f"end {number}")
+    b.idle()
+
+    def save(file, name):
+        said = s.once(f"copy {file} {called}:{name}", f"copied {len(SAVE_FILES[file])} bytes", f"to {called}:{name}", wait=180)
+        saved[name] = SAVE_FILES[file]
+        if not said_in(f"writing to {called}: leave the stick in", said):
+            raise OSError(f"it was not said that the stick is written: {said[-600:]!r}")
+
+    save("odd", "ODD.BIN")
+    s.listed(called, "ODD.BIN", wait=0)
+    s.once(f"copy {called}:ODD.BIN odd-back", f"copied {len(SAVE_FILES['odd'])} bytes")
+    # The most there may be, with keys typed while it is on its way: they are carried out after it.
+    mark = len(b.output())
+    away = len(b.lines(SAVE_AWAY))
+    b.serial(f"copy four {called}:FOUR.BIN\r")
+    b.until(SAVE_AWAY, away + 1)
+    b.type_text("write typed.txt meanwhile\n")
+    b.wait(lambda: said_in("wrote 10 bytes", b.output()[mark:]), "what was typed during the save")
+    b.idle()
+    if not said_in(f"copied {4 << 20} bytes", b.output()[mark:]):
+        raise OSError(f"FOUR.BIN was not saved: {b.output()[mark:][-900:]!r}")
+    saved["FOUR.BIN"] = SAVE_FILES["four"]
+    save("none", "NONE.BIN")
+    # Taken: by a file, by a folder, and by what was just saved.
+    for name in ("KEEP.TXT", "DOCS", "ODD.BIN"):
+        s.refused(f"copy odd {called}:{name}", "that name is taken on the stick", wait=120)
+    # Ctrl-C before anything is sent.
+    away = len(b.lines(SAVE_AWAY))
+    mark = len(b.output())
+    line = f"copy four {called}:STOPPED.BIN"
+    b.serial(line + "\r")
+    b.until(SAVE_AWAY, away + 1)
+    b.serial("\x03")
+    s.finish(line, mark, ["interrupted; nothing was written to the stick"], 120)
+    s.listed(called, "ODD.BIN", "FOUR.BIN", "NONE.BIN")
+    save("odd", "LAST.BIN")
+    s.once(f"copy {called}:FOUR.BIN four-back", f"copied {4 << 20} bytes", wait=120)
+    s.once(f"show {called}:KEEP.TXT", "somebody's file")
+    # So many within a few minutes waited for the driver's limit of resets, and said so.
+    if not said_in("was just saved to: waiting up to a minute", b.output()):
+        raise OSError("no save was said to wait after the ones before it")
+    # More of them than the port may list the stick for: refused in time, and the stick is still there and read.
+    for n in range(9):
+        away, line = len(b.lines(SAVE_AWAY)), f"copy none {called}:N{n}.BIN"
+        mark = len(b.output())
+        b.serial(line + "\r")
+        b.wait(lambda: said_in("copied 0 bytes", b.output()[mark:]) or said_in("too many saves in a short time: try again in ", b.output()[mark:]),
+               f"the end of '{line}'")
+        prompt_after(b.output, b.wait, b.serial, mark, line)
+        if not said_in("copied 0 bytes", b.output()[mark:]):
+            break
+        saved[f"N{n}.BIN"] = b""
+    else:
+        raise OSError("no save was refused as one too many")
+    if len(b.lines(SAVE_AWAY)) != away or not re.search(r"try again in \d+ minutes?", b.output()[mark:]):
+        raise OSError(f"a save too many: {b.output()[mark:][-600:]!r}")
+    s.listed(called, "LAST.BIN")
+    s.unplug()
+    s.plug("good", called)
+    if not b.lines(SAVE_BACK):
+        raise OSError("the root task does not say that the stick is read again")
+
+
+def save_beside(s, wanted):
+    """The stick that is saved to is reset, and out of the list for a moment: the other one, which waits, does not take
+    its place."""
+    b, (mine, other) = s.b, (s.sticks[one][1] for one in ("mine", "other"))
+    s.plug("mine", mine)
+    b.monitor.command("device_add usb-storage,id=other,drive=other,bus=usb.0,port=3,removable=on")
+    time.sleep(5)
+    b.idle()
+    third = FULL_NVME_SERVED.replace("port 1", "port 3")
+    for n in range(3):
+        s.once(f"copy odd {mine}:ODD{n}.BIN", f"copied {len(SAVE_FILES['odd'])} bytes", f"to {mine}:ODD{n}.BIN", wait=180)
+        wanted["mine"][0][f"ODD{n}.BIN"] = SAVE_FILES["odd"]
+        s.listed(mine, f"ODD{n}.BIN", wait=0)
+    if b.lines(third):
+        raise OSError("the other stick was served while the first was there")
+    # It waited all the time, and has its turn now.
+    s.unplug()
+    b.until(third)
+    s.held = "other"
+    s.listed(other, "OTHER.TXT")
+
+
+def save_refused(s, wanted):
+    for one, why in (("plain", "make an empty file of that name in its top folder"), ("efi", None), ("two", None),
+                     ("locked", "the stick takes no writes"), ("dirty", "needs a check on another computer"),
+                     ("full", "the stick is full")):
+        called = s.sticks[one][1]
+        s.plug(one, called if why else None)
+        if one == "plain":
+            s.refused(f"copy odd {called}:NEW.BIN", "it has no NACRE.RPT", why)
+        elif not why:
+            s.refused(f"copy odd {called}:NEW.BIN", f"there is no volume {called}")
+        else:
+            s.refused(f"copy {'four' if one == 'full' else 'odd'} {called}:NEW.BIN", why, wait=180)
+        if why:
+            s.listed(called)
+        s.keyboard(one)
+        s.unplug()
+
+
+def save_pulled(s, wanted):
+    b = s.b
+
+    def pulled(one, pattern, after, put=None):
+        """The stick `one` is pulled `after` seconds after `pattern` is said in a save to it; `put` takes its place."""
+        called = s.sticks[one][1]
+        s.plug(one, called)
+        seen, gone, mark = len(b.lines(pattern)), len(b.lines(USB_GONE)), len(b.output())
+        line = f"copy four {called}:FOUR.BIN"
+        b.serial(line + "\r")
+        b.until(pattern, seen + 1)
+        time.sleep(after)
+        b.monitor.command(f"device_del {one}")
+        if put:
+            b.monitor.command(f"device_add usb-storage,id={put},drive={put},bus=usb.0,port=1,removable=on")
+            s.held = put
+        b.until(USB_GONE, gone + 1)
+        prompt_after(b.output, b.wait, b.serial, mark, line)
+        said = b.output()[mark:]
+        if re.search(r"copied \d", said) or not said_in(f"{called}: ", said.split("\n", 1)[-1]):
+            raise OSError(f"a save to a stick that was pulled ended with {said[-900:]!r}")
+        b.idle()
+        s.keyboard(f"after {one}")
+        return said
+
+    pulled("early", SAVE_AWAY, 0)
+    said = pulled("late", r"writing to \S+: leave the stick in$", 2)
+    wanted["late"] = ({}, ("FOUR.BIN", SAVE_FILES["four"]))
+    if not said_in("NOT CONFIRMED", said):
+        raise OSError(f"pulled while it was written: {said[-900:]!r}")
+    pulled("mine", SAVE_AWAY, 0, put="other")
+    # The other one is read, and was not written: nor is it now, without being asked for again.
+    s.listed(s.sticks["other"][1], "OTHER.TXT")
+    s.refused(f"show {s.sticks['other'][1]}:FOUR.BIN", "not found on the stick")
+
+
+# What `usbput` does for a file of this name (user/src/bin/usbput.rs): what is said then, and whether a write was asked for.
+SAVE_CRASHES = {
+    "ENDPUT": (r"usbput: ending, as the test asks$", False),
+    "ENDWR": (r"usbput: ending, as the test asks$", True),
+    "KILLDSK": (r"usbput: asking for usbdisk to be ended, as the test asks$", True),
+    "KILLHC": (r"usbput: asking for xhci to be ended, as the test asks$", True),
+    "HANGWR": (r"usbput: hanging, as the test asks$", True),
+}
+
+
+def save_crashes(s, wanted):
+    b = s.b
+    for one, (pattern, writes) in SAVE_CRASHES.items():
+        called = s.sticks[one][1]
+        s.plug(one, called)
+        seen, types, mark = len(b.lines(pattern)), len(b.lines(KBD_TYPES)), len(b.output())
+        line = f"copy four {called}:{one}.T"
+        b.serial(line + "\r")
+        b.until(pattern, seen + 1)
+        if writes:
+            wanted[one] = ({}, (f"{one}.T", SAVE_FILES["four"]))
+        end = time.monotonic() + SAVE_HUNG_S
+        b.wait(lambda: said_in("NOT CONFIRMED" if writes else f"{called}: ", b.output()[mark:].split("\n", 1)[-1])
+               or time.monotonic() > end, f"the end of '{line}'")
+        if one == "KILLHC":
+            b.until(KBD_TYPES, types + 1)
+        prompt_after(b.output, b.wait, b.serial, mark, line)
+        said = b.output()[mark:]
+        if re.search(r"copied \d", said) or writes != said_in("NOT CONFIRMED", said):
+            raise OSError(f"'{line}' ended with {said[-900:]!r}")
+        s.keyboard(one.lower())
+        # Read again by itself, and by nothing that writes.
+        s.listed(called)
+        s.unplug()
+
+
 def pool_differs_tree(found, wanted):
     """As `pool_differs`, where a folder is None."""
     return [f"{path}: " + ("not there" if path not in found else "should not be there" if path not in wanted
@@ -13568,6 +14004,7 @@ def full_machines():
         *full_stick_boot_machines(),
         *full_nvme_machines(),
         *full_off_machines(),
+        *full_save_machines(),
         full_folders_machine(),
         full_versions_machine(),
         full_volumes_machine(),
