@@ -43,10 +43,6 @@ const LARGE_NS: u64 = 40 * MS;
 /// How long the server may still run once its loan is taken back: three times
 /// its own budget.
 const BOUND_NS: u64 = 15 * MS;
-/// The second round's caller and the thread that takes the loan back: far more
-/// than `BOUND_NS`, so that a core that is not told runs the server far past
-/// it, and that the watching thread is not stopped by its own budget.
-const HELD_NS: u64 = 100 * MS;
 /// Two looks at the server's count this close say when it ran. After a longer
 /// pause of the watching thread itself, a count that moved says nothing of when.
 const CLOSE_NS: u64 = 3 * MS;
@@ -235,7 +231,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     thread_start(threads[0], caller, top(1), 0)?;
     let mut ending = 2;
     if elsewhere {
-        context_set_reservation(contexts[2], 1, HELD_NS, PERIOD_NS)?;
+        context_set_reservation(contexts[2], 1, LARGE_NS, PERIOD_NS)?;
         let third = thread_create(BUDGET)?;
         context_bind(contexts[2], third)?;
         thread_start(third, taker, top(3), 0)?;
@@ -292,7 +288,7 @@ fn test() -> Result<(), Error> {
     // The reply object is deleted by then, so it says nothing of itself; what
     // the server's home used says it went on there, and how long it still ran
     // that it was held to it.
-    let [lent, after, _, used] = round(HELD_NS, SMALL_NS, true)?;
+    let [lent, after, _, used] = round(LARGE_NS, SMALL_NS, true)?;
     let ran = RAN.load(SeqCst);
     if lent != 0 && after == 0 && used >= LEAST_NS && ran <= BOUND_NS {
         println!("donation: a loan taken back from another core left the server on its own budget");
