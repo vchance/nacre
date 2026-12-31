@@ -111,6 +111,14 @@ jobs:
           for t in x86_64-unknown-none aarch64-unknown-none; do
             echo "$t: $(cargo tree -p w0-probe --target $t -e normal --prefix none | sed -E 's/ \((\*|proc-macro)\)//g; s/ \(.*\)$//' | sort -u | wc -l) lines (name version), two of them ours"
           done
+      - name: Crates linked into the Nacre program (the rlibs of the build, which is what the ELF holds)
+        working-directory: wasm0
+        run: |
+          d=target/x86_64-unknown-none/release/deps
+          ls $d/*.rlib | sed -E 's#.*/lib##; s#-[0-9a-f]{16}\.rlib##' | sort -u > $RUNNER_TEMP/linked.txt
+          echo "rlibs for x86_64-unknown-none: $(wc -l < $RUNNER_TEMP/linked.txt), ours: $(grep -cE '^(w0_|nacre_|user$|loader$|console|abi$|ring$|core_detect)' $RUNNER_TEMP/linked.txt)"
+          echo "host-only (proc-macros, build scripts): $(ls target/release/deps/*.so 2>/dev/null | wc -l) shared objects"
+          tr '\n' ' ' < $RUNNER_TEMP/linked.txt; echo
       - uses: actions/upload-artifact@v4
         if: always()
         with:
