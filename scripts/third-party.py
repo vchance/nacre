@@ -222,14 +222,17 @@ def check_compiler(env):
     return got
 
 
-def needed(from_tree):
+def needed(from_tree, only=None):
     """The (name, version) a build of a workspace of WORKSPACES needs on some of its targets.
 
     from_tree: resolve with the vendored tree (the workspace's .cargo/config.toml, no network). Otherwise
     resolve against crates.io from a copy of the workspace (without its config and its
-    lock file's sources) in a folder of its own, which is how the tree is first made."""
+    lock file's sources) in a folder of its own, which is how the tree is first made.
+    only: the label of one workspace ("tls"), for a caller that wants what that one needs."""
     seen = set()
     for label, folder, _, targets in WORKSPACES:
+        if only and label != only:
+            continue
         tmp = None
         try:
             if from_tree:
