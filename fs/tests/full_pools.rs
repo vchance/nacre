@@ -23,8 +23,8 @@ fn hash_at<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle) -> Result<u64, String> 
 }
 fn kept<D: BlockDevice>(fs: &mut Fs<D>) -> Vec<u64> { fs.commits().unwrap().iter().map(|c| c.sequence).collect() }
 fn sound<D: BlockDevice>(fs: &mut Fs<D>, what: &str) -> Result<(), String> { let r = fs.check().map_err(|e| format!("{what}: check {e:?}"))?; if r.ok() { Ok(()) } else { Err(format!("{what}: {:?}", r.errors)) } }
-struct Seen { drops: u64, dropped: u64, cuts: u64 }
-fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) -> Result<(), String> {
+struct Seen { drops: u64, dropped: u64, cuts: u64, converted: u64 }
+fn run(seed: u64, mut version: u32, convert: bool, crash: bool, log: &mut String, seen: &mut Seen) -> Result<(), String> {
     let mut r = R(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let blocks = [300, 420, 700, 1500][r.n(4) as usize];
     let kind = r.n(4);
@@ -38,7 +38,10 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
     let mut hashes: BTreeMap<u64, u64> = BTreeMap::new();
     let mut pins = 0; let mut windows: Vec<(usize, usize, BTreeSet<u64>, BTreeSet<u64>)> = vec![];
     for step in 0..if crash { 140 } else { 260 } {
+        // A format 1 pool becomes format 2 part way, at a step of the seed's.
+        if convert && step as u64 == 20 + seed * 7 % 80 && fs.convert().is_ok() { version = 2; seen.converted += 1; }
         let before: BTreeSet<u64> = kept(&mut fs).into_iter().collect(); let at = fs.device().log().len();
+        let attributes: Vec<(u64, u64)> = if convert { before.iter().map(|&c| (c, attributes_at(&mut fs, c))).collect() } else { Vec::new() };
         let d = if r.n(3) == 0 { Durability::Durable } else { Durability::Atomic };
         let said = match r.n(20) {
             0 => format!("pin {:?}", { let all = kept(&mut fs); let c = all[r.n(all.len() as u64) as usize]; pins += 1; if pins % 5 < 3 { fs.pin(&format!("p{}", pins % 3), c) } else { fs.unpin(&format!("p{}", r.n(3))) } }),
@@ -52,7 +55,7 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
                 for _ in 0..1 + r.n(4) {
                     let n = format!("f{}", r.n(12));
                     let e = match fs.lookup(Some(&mut t), &root, &n) {
-                        Err(_) => { let shift = [12, 12, 13, 17][r.n(4) as usize]; let fl = FileFlags(if kind == 1 && r.n(5) == 0 { r.n(3) as u8 } else { 0 }); let f = fs.create_file_flagged(&mut t, &root, &n, shift, fl); match f { Ok(f) => { let l = [3000, 9000, 40_000, 200_000][r.n(4) as usize]; fs.write(&mut t, &f, 0, &vec![r.n(256) as u8; l]) } Err(e) => Err(e) } }
+                        Err(_) => { let shift = [12, 12, 13, 17][r.n(4) as usize]; let fl = FileFlags(if kind == 1 && r.n(5) == 0 { r.n(3) as u8 } else { 0 }); let f = fs.create_file_flagged(&mut t, &root, &n, shift, fl); match f { Ok(f) => { if convert { let _ = fs.set_attr(&mut t, &f, "user.a", Some(n.as_bytes())); } let l = [3000, 9000, 40_000, 200_000][r.n(4) as usize]; fs.write(&mut t, &f, 0, &vec![r.n(256) as u8; l]) } Err(e) => Err(e) } }
                         Ok(f) => match r.n(8) { 0 | 1 => fs.remove(&mut t, &root, &n), 2 => fs.truncate(&mut t, &f, r.n(50_000)), 3 if r.n(6) == 0 => fs.set_never_purge(&mut t, &f, r.n(3) != 0),
                             _ => { let mut e = Ok(()); for _ in 0..1 + r.n(12) { let v = r.n(256) as u8; let o = r.n(40) * 4096; e = fs.write(&mut t, &f, o, &[v; 4096]); if e.is_err() { break } } e } }
                     };
@@ -63,6 +66,10 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
         };
         if fs.info().failed { return Err(format!("step {step}: the pool failed: {said}")); }
         let after: BTreeSet<u64> = kept(&mut fs).into_iter().collect();
+        // What a commit that stays names, attributes too, is as it was.
+        for &(c, was) in attributes.iter().filter(|(c, _)| after.contains(c)) {
+            if attributes_at(&mut fs, c) != was { return Err(format!("step {step}: the attributes of commit {c} changed: {said}")); }
+        }
         let gone = before.difference(&after).count() as u64; if gone > 0 { seen.drops += 1; seen.dropped += gone; }
         writeln!(log, "{step} {said} gone {:?} free {}", before.difference(&after).collect::<Vec<_>>(), 0).unwrap();
         for &c in after.iter().filter(|c| !before.contains(c)) { let dir = fs.open_at(&root, c).map_err(|e| format!("open_at {e:?}"))?; let h = hash_at(&mut fs, &dir)?; hashes.insert(c, h); }
@@ -94,24 +101,37 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
     }
     Ok(())
 }
-fn seeds(version: u32, to: u64, crash: bool) {
-    let mut seen = Seen { drops: 0, dropped: 0, cuts: 0 };
+/// The attributes of the files commit `c` names, in one number.
+fn attributes_at<D: BlockDevice>(fs: &mut Fs<D>, c: u64) -> u64 {
+    let root = fs.root();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let Ok(dir) = fs.open_at(&root, c) else { return 0 };
+    for n in 0..12 {
+        if let Ok(file) = fs.lookup(None, &dir, &format!("f{n}")) {
+            (n, fs.get_attr(None, &file, "user.a").map_err(|e| format!("{e:?}"))).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+fn seeds(version: u32, convert: bool, to: u64, crash: bool) {
+    let mut seen = Seen { drops: 0, dropped: 0, cuts: 0, converted: 0 };
     for seed in 1..=to {
         let mut log = String::new();
-        if let Err(error) = run(seed, version, crash, &mut log, &mut seen) {
-            panic!("format {version}, seed {seed}, crash {crash}: {error}\n{log}");
+        if let Err(error) = run(seed, version, convert, crash, &mut log, &mut seen) {
+            panic!("format {version}, converting {convert}, seed {seed}, crash {crash}: {error}\n{log}");
         }
     }
     assert!(seen.drops > 0 && (!crash || seen.cuts > 0), "no history was given up");
+    assert!(!convert || seen.converted > 0, "no pool was converted");
 }
 
 /// The history that found a version of format 2 left without its content
 /// (`docs/filesystem-format.md` 14.5).
 #[test]
 fn seed_59_of_format_2() {
-    let mut seen = Seen { drops: 0, dropped: 0, cuts: 0 };
+    let mut seen = Seen { drops: 0, dropped: 0, cuts: 0, converted: 0 };
     let mut log = String::new();
-    if let Err(error) = run(59, 2, true, &mut log, &mut seen) {
+    if let Err(error) = run(59, 2, false, true, &mut log, &mut seen) {
         panic!("{error}\n{log}");
     }
 }
@@ -120,7 +140,9 @@ fn seed_59_of_format_2() {
 fn histories_on_full_pools() {
     let long = std::env::var_os("NACRE_LONG").is_some_and(|v| !v.is_empty());
     for version in [1, 2] {
-        seeds(version, if long { 300 } else { 12 }, false);
-        seeds(version, if long { 60 } else { 2 }, true);
+        seeds(version, false, if long { 300 } else { 12 }, false);
+        seeds(version, false, if long { 60 } else { 2 }, true);
     }
+    seeds(1, true, if long { 300 } else { 12 }, false);
+    seeds(1, true, if long { 60 } else { 2 }, true);
 }

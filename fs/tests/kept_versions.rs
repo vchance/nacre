@@ -26,6 +26,7 @@ fn mark_clear_and_give_up_under_power_cuts() {
     let mut txn = fs.begin();
     fs.write(&mut txn, &file, 0, &[2; 4096]).unwrap();
     fs.commit(txn, Durability::Durable).unwrap();
+    let rewritten = fs.head();
     fs.drop_commit(marked).unwrap();
     fs.checkpoint().unwrap();
     mark(&mut fs, false);
@@ -42,6 +43,18 @@ fn mark_clear_and_give_up_under_power_cuts() {
             let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap();
             let report = fs.check().unwrap();
             assert!(report.ok(), "cut {cut}: {:?}", report.errors);
+            // Nothing a listed commit names is gone.
+            let root = fs.root();
+            for commit in fs.commits().unwrap() {
+                let dir = fs.open_at(&root, commit.sequence).unwrap();
+                let Ok(file) = fs.lookup(None, &dir, "f") else { continue };
+                let bytes = fs.read(None, &file, 0, 8192).unwrap();
+                if bytes.is_empty() {
+                    continue;
+                }
+                let first = if commit.sequence >= rewritten { 2 } else { 1 };
+                assert!(bytes[..4096] == [first; 4096] && bytes[4096..] == [1; 4096], "cut {cut}: commit {}", commit.sequence);
+            }
         }
     }
 }

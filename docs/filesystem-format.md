@@ -1133,15 +1133,16 @@ stay.
   `NEVER_PURGE`), as in 6.1: versions from before the mark too, and none once
   the mark is cleared. Setting it does not bring back a version already
   dropped. Until 2026-12-31 this line asked each past record's own mark, so
-  that clearing released nothing; that gave `keep` two meanings, one for
-  each format, and the owner's decision of that day (6.1) is for both.
+  that clearing released nothing. Format 1's rule (6.1) is the owner's
+  decision; format 2 follows it so that `keep` means one thing.
 - The content owner of any version already in the set, repeating. A content
   sequence that names the version itself adds nothing. The chain runs only
   backward, so it ends.
 
-A past version in the set is present under `06`. One that is not is absent,
+A past version in the set is present under `06`. One that is not goes at the next drop of a commit,
+and until then may still be there; after it it is absent,
 except the record and the attributes 14.6 keeps when it sets `NO_HISTORY`.
-The checkpoint that stops holding it removes it, and removes a content
+That drop's checkpoint removes it, and removes a content
 owner that the set no longer reaches. The chunk runs that owner stored, and
 that no remaining version stores, go to table 6 under that checkpoint's
 sequence. Record, attributes and content go in the same checkpoint. A
