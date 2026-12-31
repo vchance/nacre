@@ -158,7 +158,10 @@ impl Runs {
             }
         }
         let pair = after.map(|after| (base, after)).or(before.map(|before| (before, base)));
-        if let Some((a, b)) = pair {
+        // A neighbour near enough had no room, so both are all but full.
+        if let Some((a, b)) = pair
+            && self.near(a, b)
+        {
             let all = len(self, a) + len(self, b);
             let middle = self.split(a, all / 3);
             self.level(middle, b, all - 2 * (all / 3));
@@ -180,12 +183,16 @@ impl Runs {
         base + u64::from(first)
     }
 
+    /// Whether every entry of the slice at `b` can be counted from `a`.
+    fn near(&self, a: u64, b: u64) -> bool {
+        self.slices[&b].last().map_or(b, |e| b + u64::from(e.at)) - a <= u64::from(u32::MAX)
+    }
+
     /// Makes the slice at `a` hold `want`, at least one, of the entries it and
     /// the next, at `b`, hold together; the next goes if none are left to it.
     /// `false`, and nothing done, where the two span more than one base counts.
     fn level(&mut self, a: u64, b: u64, want: usize) -> bool {
-        let last = self.slices[&b].last().map_or(b, |e| b + u64::from(e.at));
-        if last - a > u64::from(u32::MAX) {
+        if !self.near(a, b) {
             return false;
         }
         let mut upper = self.slices.remove(&b).expect("the slice seen");
