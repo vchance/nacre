@@ -420,6 +420,10 @@ pub struct Fs<D: BlockDevice> {
     /// The newest root's sequence number, when this is not it.
     rolled_back_from: Option<u64>,
     pub(crate) failed: bool,
+    /// [`Fs::set_give_up_runs`], and the commits found to hold more.
+    pub(crate) give_up_runs: u64,
+    pub(crate) too_many: BTreeSet<u64>,
+    pub(crate) left_unsaid: Option<u64>,
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
@@ -571,6 +575,9 @@ impl<D: BlockDevice> Fs<D> {
             read_only: false,
             rolled_back_from: None,
             failed: false,
+            give_up_runs: u64::MAX,
+            too_many: BTreeSet::new(),
+            left_unsaid: None,
             target: None,
             doubt: None,
             #[cfg(test)]
@@ -744,6 +751,9 @@ impl<D: BlockDevice> Fs<D> {
                         read_only,
                         rolled_back_from,
                         failed: false,
+                        give_up_runs: u64::MAX,
+                        too_many: BTreeSet::new(),
+                        left_unsaid: None,
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
@@ -889,6 +899,22 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// What the pool is.
+    /// The most runs of adjoining blocks that giving up one commit may free
+    /// from now on: a commit that alone holds more is kept
+    /// ([`Error::TooManyPieces`]), because freeing it takes memory for every
+    /// run at once. There is no bound until this is called, which suits a
+    /// host.
+    pub fn set_give_up_runs(&mut self, runs: u64) {
+        self.give_up_runs = runs;
+        self.too_many.clear();
+    }
+
+    /// A commit found, since the last call, to be too large to give up
+    /// ([`Error::TooManyPieces`]), for a log. Each is told of once.
+    pub fn take_kept_commit(&mut self) -> Option<u64> {
+        self.left_unsaid.take()
+    }
+
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
         // first change, and has these then: they are counted as free.
@@ -2351,6 +2377,9 @@ impl<D: BlockDevice> Fs<D> {
                     // Not until what waits is free.
                     Err(Error::NoSpace) => {
                         refused.insert(oldest);
+                    }
+                    Err(Error::TooManyPieces) => {
+                        held.insert(oldest);
                     }
                     Err(error) => return Err(error),
                 }
