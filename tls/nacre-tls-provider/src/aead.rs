@@ -56,12 +56,8 @@ impl Buffer for DecryptBufferAdapter<'_, '_> {
 }
 
 /// rustls gives a key of the length `key_len` says, so this cannot fail; upstream unwrapped.
-/// If it ever did, the cipher would be built from a zero key of the right size, and every
-/// record would then fail to authenticate: no panic, and no use of a wrong key.
-pub(crate) fn new_aead<C: crypto_common::KeyInit>(key: &[u8]) -> C {
-    match C::new_from_slice(key) {
-        Ok(c) => c,
-        Err(_) => C::new(&Default::default()),
-    }
+/// If it ever did, there is **no cipher**: every record, sealed or opened, is refused. A zero
+/// key of the right size would have sealed what it was given under a key anyone can guess.
+pub fn new_aead<C: crypto_common::KeyInit>(key: &[u8]) -> Option<C> {
+    C::new_from_slice(key).ok()
 }
-
