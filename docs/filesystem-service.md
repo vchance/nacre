@@ -536,16 +536,16 @@ that grows leaves its old place behind.
 
 Giving up history, for space or by retention, writes what it has freed
 whenever more than 8,192 runs of blocks wait to be written down, so commit
-after commit of a file whose chunks lie apart does not add up. **One commit
-alone is not bounded:** it is given up in one change, since on the disk no
-commit is half given up, and each run it frees is held until that change is
-written. 75,000 chunks lying apart fit; a commit that alone holds 150,000 (600
-MiB of 4 KiB chunks in the holes of another file) takes 31.6 MiB and ends the
-service, again at each start that gives it up. Through the service it takes
-that file, its removal, and retention having thinned the commits of the
-removal's pieces before the older commit goes. A bound needs either retention
-to keep some of those commits, or a commit given up over several checkpoints
-in the format.
+after commit of a file whose chunks lie apart does not add up. A commit is
+given up in one change, since on the disk no commit is half given up, and each
+run it frees is held until that change is written. So **the service keeps a
+commit that alone would free more than 16,384 runs**: it counts them before
+anything changes, gives up what else it can, and says once that it keeps the
+commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
+deleting files nor time brings that space back; a host that opens the pool
+without the bound can give the commit up. It happens to a file of very many
+pieces that was removed, once retention has thinned the commits of the
+removal's pieces. Format 2, which no program makes, is not bounded so.
 
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and

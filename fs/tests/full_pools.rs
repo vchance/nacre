@@ -31,6 +31,9 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
     let new = Fs::format(MemDevice::new(blocks), FormatOptions { version, ..options() }).unwrap();
     let base = new.device().image().to_vec();
     let mut fs = Fs::open(FaultDevice::from_image(base.clone()), OpenOptions::default()).unwrap();
+    // Some pools will not give up a commit whose blocks lie too far apart.
+    let most = if r.n(3) == 0 { 1 + r.n(6) } else { u64::MAX };
+    fs.set_give_up_runs(most);
     let root = fs.root();
     let mut hashes: BTreeMap<u64, u64> = BTreeMap::new();
     let mut pins = 0; let mut windows: Vec<(usize, usize, BTreeSet<u64>, BTreeSet<u64>)> = vec![];
@@ -42,7 +45,7 @@ fn run(seed: u64, version: u32, crash: bool, log: &mut String, seen: &mut Seen) 
             1 => format!("drop {:?}", { let all = kept(&mut fs); let c = all[r.n(all.len() as u64) as usize]; let w = fs.would_free(c); let g = fs.drop_commit(c); if let (Ok(w), Ok(g)) = (&w, &g) { if version == 1 && w != g { return Err(format!("would_free {w}, freed {g}")); } } (w, g) }),
             2 if kind == 3 => { let p = if r.n(2) == 0 { Retention::DEFAULT } else { Retention([Tier { age: 5, interval: 0 }, Tier { age: 60, interval: 10 }, Tier { age: 200, interval: 50 }, Tier { age: 0, interval: 0 }]) }; fs.set_retention(p).unwrap(); format!("retention {:?}", fs.apply_retention(WallClock::Confirmed(step as i64 + 5), 30)) }
             3 => format!("checkpoint {:?}", fs.checkpoint().map(|_| ())),
-            4 if !crash => { let _ = fs.checkpoint(); sound(&mut fs, "running")?; let image = fs.device().image().to_vec(); fs = Fs::open(FaultDevice::from_image(image), OpenOptions::default()).map_err(|e| format!("open {e:?}"))?; "opened".into() }
+            4 if !crash => { let _ = fs.checkpoint(); sound(&mut fs, "running")?; let image = fs.device().image().to_vec(); fs = Fs::open(FaultDevice::from_image(image), OpenOptions::default()).map_err(|e| format!("open {e:?}"))?; fs.set_give_up_runs(most); "opened".into() }
             _ => {
                 fs.set_time(common::stamp(step as u64));
                 let mut t = fs.begin(); let mut said = String::new();

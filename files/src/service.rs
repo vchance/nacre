@@ -242,6 +242,7 @@ pub fn status_of(error: Error) -> u32 {
         Error::Conflict => status::CONFLICT,
         Error::Pinned => status::PINNED,
         Error::NeverPurge => status::NEVER_PURGE,
+        Error::TooManyPieces => status::NO_SPACE,
         Error::NoHistory => status::NO_HISTORY,
     }
 }
@@ -530,6 +531,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     pub fn new(mut fs: Fs<D>, config: Config) -> Self {
         // The service's heap is bounded.
         fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+        fs.set_give_up_runs(crate::open::GIVE_UP_RUNS);
         Self {
             fs: Some(fs),
             config,
@@ -901,7 +903,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         let read_only = device.info().read_only || was_read_only;
         self.reopened_flushed = flushed;
-        match Fs::open(device, OpenOptions { read_only, ..OpenOptions::default() }) {
+        match Fs::open(device, OpenOptions { read_only, ..crate::open::options() }) {
             Ok(fs) => {
                 let info = fs.info();
                 self.loss_read_only = info.read_only;
@@ -918,7 +920,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
-                self.bound_cache();
+                self.bound_pool();
                 self.forget_unmade();
                 Ok(())
             }
@@ -1006,11 +1008,11 @@ impl<D: BlockDevice + Clone> Service<D> {
             session.maps.clear();
         }
         self.unproven = true;
-        let only_reading = OpenOptions { read_only: true, ..OpenOptions::default() };
+        let only_reading = OpenOptions { read_only: true, ..crate::open::options() };
         self.fs = if read_only {
             Fs::open(device, only_reading).ok()
         } else {
-            Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
+            Fs::open(device, crate::open::options()).or_else(|_| Fs::open(spare, only_reading)).ok()
         };
         // A drive that now shows no trace of the checkpoint the pool was at
         // (both copies of its root record read wrong) shows an older pool.
@@ -1025,7 +1027,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }) {
             self.fs = None;
         }
-        self.bound_cache();
+        self.bound_pool();
         if self.fs.is_none() {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
@@ -1419,9 +1421,10 @@ impl<D: BlockDevice + Clone> Service<D> {
     }
 
     /// For a pool opened again.
-    fn bound_cache(&mut self) {
+    fn bound_pool(&mut self) {
         if let Some(fs) = &mut self.fs {
             fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+            fs.set_give_up_runs(crate::open::GIVE_UP_RUNS);
         }
     }
 

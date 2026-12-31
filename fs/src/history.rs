@@ -19,6 +19,13 @@ use crate::tree;
 /// The most items of the dead list held at once while a commit is given up.
 const DEAD_SLICE: usize = 1024;
 
+/// What a commit alone holds, by the dead list.
+struct Dead {
+    blocks: u64,
+    runs: u64,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 /// A kept commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitInfo {
@@ -301,21 +308,25 @@ impl<D: BlockDevice> Fs<D> {
         Ok(out)
     }
 
-    /// What dropping `sequence` takes from the dead list: the blocks, and the
-    /// ranges of keys, items that follow one another in one.
+    /// What dropping `sequence` takes from the dead list: the blocks, how
+    /// many runs of adjoining blocks they make (no fewer), and the ranges of
+    /// keys, items that follow one another in one.
     #[allow(clippy::type_complexity)]
-    fn dead_ranges(&mut self, sequence: u64) -> Result<(u64, Vec<(Vec<u8>, Vec<u8>)>), Error> {
+    fn dead_ranges(&mut self, sequence: u64) -> Result<Dead, Error> {
         let (before, after) = self.neighbours(sequence)?;
         let high = key(table::DEAD, &[VOLUME, after + 1], &[]);
-        let mut blocks = 0;
+        let (mut blocks, mut runs, mut at_end) = (0, 0, u64::MAX);
         let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let (mut adjoins, mut bad) = (false, false);
         self.pool.scan(&mut self.st, &Self::dead_from(sequence), Some(&high), &mut |k, v| {
             match (key_numbers::<4>(k), <[u8; 4]>::try_from(v)) {
-                (Ok(([_, _death, birth, _], [])), Ok(count)) => {
+                (Ok(([_, _death, birth, address], [])), Ok(count)) => {
                     let goes = before < birth && birth <= sequence;
                     if goes {
-                        blocks += u64::from(u32::from_le_bytes(count));
+                        let count = u64::from(u32::from_le_bytes(count));
+                        blocks += count;
+                        runs += u64::from(address != at_end);
+                        at_end = address.saturating_add(count);
                         let end = [k, &[0]].concat();
                         match ranges.last_mut().filter(|_| adjoins) {
                             Some(range) => range.1 = end,
@@ -331,7 +342,7 @@ impl<D: BlockDevice> Fs<D> {
         if bad {
             return Err(Error::Corrupt("dead list"));
         }
-        Ok((blocks, ranges))
+        Ok(Dead { blocks, runs, ranges })
     }
 
     fn droppable(&mut self, sequence: u64) -> Result<(), Error> {
@@ -385,7 +396,7 @@ impl<D: BlockDevice> Fs<D> {
     /// The blocks that dropping the commit `sequence` would free.
     pub fn would_free(&mut self, sequence: u64) -> Result<u64, Error> {
         self.droppable(sequence)?;
-        Ok(self.dead_ranges(sequence)?.0)
+        Ok(self.dead_ranges(sequence)?.blocks)
     }
 
     /// Drops the kept commit `sequence` and frees the blocks only it held.
@@ -399,7 +410,17 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.writable()?;
         self.droppable(sequence)?;
-        let (_, mut going) = self.dead_ranges(sequence)?;
+        // Judged before anything is changed. A commit found too large stays
+        // so: what it alone holds grows as its neighbours go, never shrinks.
+        if self.too_many.contains(&sequence) {
+            return Err(Error::TooManyPieces);
+        }
+        let Dead { runs, ranges: mut going, .. } = self.dead_ranges(sequence)?;
+        if runs > self.give_up_runs {
+            self.too_many.insert(sequence);
+            self.left_unsaid = Some(sequence);
+            return Err(Error::TooManyPieces);
+        }
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
         going.push((commit.clone(), [&commit[..], &[0]].concat()));
         self.room_to_drop(going, &[])?;
@@ -491,8 +512,11 @@ impl<D: BlockDevice> Fs<D> {
                 pass.left += 1;
                 continue;
             }
-            self.drop_commit(sequence)?;
-            pass.dropped.push(sequence);
+            match self.drop_commit(sequence) {
+                Ok(_) => pass.dropped.push(sequence),
+                Err(Error::TooManyPieces) => pass.left += 1,
+                Err(error) => return Err(error),
+            }
         }
         Ok(pass)
     }
