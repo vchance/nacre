@@ -386,6 +386,9 @@ pub mod usb {
     pub const BIT_DISK: u64 = 8;
     /// `usbread` cannot read its volume. (16 is `usbkbd`'s end, `usbsupervise`.)
     pub const BIT_UNREADABLE: u64 = 32;
+    /// `usbread` makes way for `usbput`, or `usbput` is done
+    /// (`docs/design-stick-write.md`).
+    pub const BIT_SWITCH: u64 = 256;
     /// Test only: `usbread` asks for its `usbdisk` to be ended.
     pub const BIT_TEST: u64 = 64;
     /// The same for `xhci`.

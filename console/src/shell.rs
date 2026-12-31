@@ -1073,6 +1073,10 @@ pub trait System: Write {
     fn has_stick(&self) -> bool {
         false
     }
+    /// What `help` says of saving to a stick, where that can be done.
+    fn stick_help(&self) -> &'static str {
+        ""
+    }
     /// Copies the file `from`, which names its volume, to `to`.
     fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
@@ -1138,6 +1142,7 @@ pub fn execute(
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
             }
+            system.write_str(system.stick_help())?;
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }

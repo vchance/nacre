@@ -328,3 +328,133 @@ pub fn list(mut session: Session, called: &str, folder: &str, interrupt: u64, ou
     let _ = session.close();
     Ok(())
 }
+
+/// How long the shell waits for `usbread` and `usbput` to change places: a
+/// little longer than the root task takes to give it up.
+#[cfg(feature = "stick-save")]
+pub const SWITCH_NS: u64 = 75_000_000_000;
+
+/// Waits a moment before the stick is asked again: `false` once it is `until`,
+/// or after a Ctrl-C.
+#[cfg(feature = "stick-save")]
+pub fn pause(interrupt: u64, until: u64) -> bool {
+    let now = clock();
+    wait_until(interrupt, 0, now.saturating_add(200_000_000)).is_err() && now < until
+}
+
+/// The marker's name is said here and in `help`, where a person learns what
+/// the stick needs.
+#[cfg(feature = "stick-save")]
+const UNMARKED: &str = "no file is saved to this stick: it has no NACRE.RPT. On another computer make an empty file \
+    of that name in its top folder, then try again";
+
+/// Saves the pool's file `from` to the top folder of the stick called `called`
+/// as the new file `name` (`docs/design-stick-write.md`). **"copied" is said
+/// only of a file that was flushed and read back.** Returns also whether the
+/// stick's reader has made way, so that it comes back with another number.
+#[cfg(feature = "stick-save")]
+pub fn save(
+    session: Session,
+    called: &str,
+    from: &str,
+    name: &str,
+    files: u64,
+    interrupt: u64,
+    out: &mut impl Write,
+) -> (Result<(), Failure>, bool) {
+    let stick = alloc::format!("{called}:");
+    // Everything that can be said without a change of readers.
+    if !session.marked() {
+        return (Err(said_on(out, &stick, Failure::Said(UNMARKED))), false);
+    }
+    if !session.clean() {
+        return (Err(said_on(out, &stick, said(Error::Status(Status::NeedsCheck)))), false);
+    }
+    let mut source = match super::storage::Source::open(from, files) {
+        Ok(source) => source,
+        Err(failure) => {
+            let failure = super::storage::prefix(files).map_or(Failure::Reported, |pool| said_on(out, &pool, failure));
+            return (Err(failure), false);
+        }
+    };
+    let mut switched = false;
+    let done = send(session, &stick, &mut source, name, &mut switched, interrupt, out);
+    let done = done.and_then(|()| {
+        write!(out, "copied {} bytes from {}", source.size, source.pool)?;
+        print_bytes(out, from.as_bytes(), false)?;
+        writeln!(out, " to {stick}{name}")?;
+        Ok(())
+    });
+    source.close();
+    (done, switched)
+}
+
+#[cfg(feature = "stick-save")]
+fn send(
+    session: Session,
+    stick: &str,
+    source: &mut super::storage::Source,
+    name: &str,
+    switched: &mut bool,
+    interrupt: u64,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    use super::waiting::{What, for_answer};
+    use user::stick::{MAX_SAVE, NotSaved, Saving};
+
+    let size = u32::try_from(source.size).ok().filter(|&size| size as usize <= MAX_SAVE);
+    let Some(size) = size else {
+        return Err(said_on(out, stick, said(Error::Status(Status::TooLong))));
+    };
+    if wait_until(interrupt, 0, 0).is_ok() {
+        return Err(Failure::Said("interrupted"));
+    }
+    let (link, facts) = for_answer(What::Stick, || session.save()).map_err(|error| {
+        let failure = if error == Error::Status(Status::NotMarked) { Failure::Said(UNMARKED) } else { said(error) };
+        said_on(out, stick, failure)
+    })?;
+    *switched = true;
+    let until = clock().saturating_add(SWITCH_NS);
+    let mut stopped = false;
+    let begun = for_answer(What::Stick, || {
+        Saving::begin(link, name, size, &facts, &mut || {
+            let on = pause(interrupt, until);
+            stopped = !on && clock() < until;
+            on
+        })
+    });
+    let mut saving = match begun {
+        Ok(saving) => saving,
+        Err(_) if stopped => return Err(Failure::Said("interrupted; nothing was written to the stick")),
+        Err(error) => return Err(said_on(out, stick, said(error))),
+    };
+    // Not on the stack, which is small.
+    let mut piece = vec![0; PIECE];
+    let mut offset = 0;
+    while offset < size {
+        let bytes = PIECE.min((size - offset) as usize);
+        let sent = if wait_until(interrupt, 0, 0).is_ok() {
+            Err(Failure::Said("interrupted; nothing was written to the stick"))
+        } else {
+            source.read(u64::from(offset), &mut piece[..bytes]).map_err(|failure| said_on(out, &source.pool, failure))
+        };
+        if let Err(failure) = sent {
+            saving.quit();
+            return Err(failure);
+        }
+        if let Err(error) = saving.put(&piece[..bytes]) {
+            return Err(said_on(out, stick, said(error)));
+        }
+        offset += bytes as u32;
+    }
+    writeln!(out, "writing to {stick} leave the stick in")?;
+    match for_answer(What::Stick, || saving.commit()) {
+        Ok(()) => Ok(()),
+        Err(NotSaved::No(error)) => Err(said_on(out, stick, said(error))),
+        Err(NotSaved::Unsure(error)) => {
+            writeln!(out, "{ERROR}{stick} NOT CONFIRMED: {name} may be there or not: {}", error.say())?;
+            writeln!(out, "look at the stick on another computer before it is used again{PLAIN}")?;
+            Err(Failure::Reported)
+        }
+    }
+}

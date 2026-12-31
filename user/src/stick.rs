@@ -12,7 +12,8 @@ use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
-pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
+pub use nacre_stick::save::{NotSaved, Saving};
+pub use nacre_stick::{answer_wait_ns, op, save_name, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_SAVE, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 
@@ -33,6 +34,10 @@ pub mod wiring {
     pub const TEST: u64 = 5;
     /// The same for `xhci`.
     pub const TEST_CONTROLLER: u64 = 6;
+    /// In a kernel that saves to sticks: signalled by `usbread` when it makes
+    /// way, and by `usbput`, which has the other slots as `usbread` does, when
+    /// it is done.
+    pub const SWITCH: u64 = 7;
     /// The shell's capability to call the stick endpoint: to send, and to
     /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;
@@ -109,7 +114,7 @@ impl Link for Shared {
         }
         // What was put in the buffer is there before the call says so.
         fence(Ordering::Release);
-        answered(self.endpoint, &message, ANSWER_WAIT_NS)
+        answered(self.endpoint, &message, answer_wait_ns(label))
     }
 
     fn put(&mut self, from: &[u8]) {

@@ -12,6 +12,11 @@
 //! ended. It is ended with no call of the root task's: it holds nothing that
 //! has to be said first.
 //!
+//! In the kernel `full-save` the reader makes way for `usbput` while one file
+//! is saved (`docs/design-stick-write.md`): the pair is ended, and `usbdisk` is
+//! started with one client that may write, on the same stick as it was put in
+//! or not at all. No capability that may write is made at any other time.
+//!
 //! In a kernel without the program, the USB test kernels, there is none of
 //! this: [`Reports::new`] makes nothing.
 
@@ -30,7 +35,11 @@ use super::super::{give, start_on_kept};
 
 /// What a supervised driver's capabilities are made for: one client.
 pub(super) const CLIENTS: Clients = Clients::One;
-/// The badge that client's session carries: it reads.
+/// The badge of the session of `Clients::Saver`, which only a kernel that
+/// saves ever asks for.
+#[cfg(feature = "stick-save")]
+pub(super) const BADGE: u64 = nacre_blk::WRITER_BADGE;
+#[cfg(not(feature = "stick-save"))]
 pub(super) const BADGE: u64 = nacre_blk::CLIENT_BADGE;
 /// The longest `usbread` may be at one request.
 const SILENT_NS: u64 = 150_000_000_000;
@@ -38,22 +47,33 @@ const SILENT_NS: u64 = 150_000_000_000;
 const BIT_ALIVE: u64 = 2;
 /// `usbread`'s budget: its image, stack, buffers and the FAT code's lists.
 const PAGES: usize = 1024;
+/// `usbput`'s: beside its image, stack and buffers, 1,024 pages for the file.
+#[cfg(feature = "stick-save")]
+const PUT_PAGES: usize = 2048;
+/// The longest a `usbput` may run, whatever it says: the right to write does
+/// not outlive a save by more. The shell sends without pause, and what is
+/// written then has [`SILENT_NS`].
+#[cfg(feature = "stick-save")]
+const PUT_NS: u64 = 300_000_000_000;
 /// A call is answered this soon when there is no `usbread`, and most calls at
 /// one look.
 const LOOK_NS: u64 = 500_000_000;
 const LOOKS: usize = 8;
 
-/// A `usbread` that runs.
+/// A `usbread` that runs, or a `usbput`.
 pub(super) struct Saver {
+    name: &'static str,
     domain: u64,
     budget: u64,
     /// When it last said it was alive.
     heard: u64,
+    /// When it is ended, whatever it says.
+    until: u64,
 }
 
 impl Saver {
     pub(super) fn name(&self) -> &'static str {
-        "usbread"
+        self.name
     }
 
     /// Takes what came on the drivers' notification of life: whether it has
@@ -62,9 +82,9 @@ impl Saver {
         if bits & BIT_ALIVE != 0 {
             self.heard = clock();
         }
-        let silent = clock().saturating_sub(self.heard) > SILENT_NS;
+        let silent = clock().saturating_sub(self.heard) > SILENT_NS || clock() > self.until;
         if silent {
-            println!("root: usb: usbread did not finish in time");
+            println!("root: usb: {} did not finish in time", self.name);
         }
         silent
     }
@@ -80,7 +100,7 @@ impl Saver {
     /// Ends it, after its driver.
     pub(super) fn stop(self) -> Result<(), &'static str> {
         let _ = domain_end(self.domain);
-        destroy(self.budget).map_err(|_| "could not destroy usbread's budget")?;
+        destroy(self.budget).map_err(|_| "could not destroy the budget of the stick's reader")?;
         for slot in [self.domain, self.budget] {
             delete(slot).map_err(|_| "could not delete")?;
         }
@@ -88,9 +108,24 @@ impl Saver {
     }
 }
 
+/// Keeps `reader` beside `running` and has `note` told when it ends. One whose
+/// end would not be told does not run on: `false`.
+fn watched(running: &mut Running, reader: Saver, note: u64, bit: u64) -> Result<bool, &'static str> {
+    if domain_notify(reader.domain, note, bit).is_err() {
+        println!("root: usb: could not ask to be told of {}'s end", reader.name);
+        reader.stop()?;
+        return Ok(false);
+    }
+    running.saver = Some(reader);
+    Ok(true)
+}
+
 /// The stick endpoint, for the whole boot.
 pub(super) struct Reports {
     answer: u64,
+    /// The save there is.
+    #[cfg(feature = "stick-save")]
+    pub switch: nacre_supervise::usbstick::Switch,
 }
 
 impl Reports {
@@ -99,7 +134,11 @@ impl Reports {
             return Ok(None);
         }
         let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
-        Ok(Some(Reports { answer }))
+        Ok(Some(Reports {
+            answer,
+            #[cfg(feature = "stick-save")]
+            switch: Default::default(),
+        }))
     }
 
     /// Whether a stick on any port but the keyboard's is served, one at a time
@@ -118,12 +157,18 @@ impl Reports {
         note: u64,
         bit: u64,
     ) -> Result<bool, &'static str> {
+        #[cfg(feature = "stick-save")]
+        if running.writes {
+            return self.join_writer(boot, running, alive, note, bit);
+        }
         let disk = running.take_writer();
         let gives: &[Give] = &[
             give(disk, 0, SEND | GRANT, 0),
             give(SUPERVISOR_STICK, 1, RECEIVE, 0),
             give(alive, 2, SIGNAL, BIT_ALIVE),
             give(note, 3, SIGNAL, BIT_UNREADABLE),
+            #[cfg(feature = "stick-save")]
+            give(note, user::stick::wiring::SWITCH, SIGNAL, user::link::usb::BIT_SWITCH),
             #[cfg(feature = "usb-crash-test")]
             give(note, user::stick::wiring::TEST, SIGNAL, user::link::usb::BIT_TEST),
             #[cfg(feature = "usb-crash-test")]
@@ -135,14 +180,44 @@ impl Reports {
         let Some((domain, budget)) = started else {
             return Ok(false);
         };
-        let reader = Saver { domain, budget, heard: clock() };
-        if domain_notify(domain, note, bit).is_err() {
-            reader.stop()?;
-            println!("root: usb: could not ask to be told of usbread's end");
+        watched(running, Saver { name: "usbread", domain, budget, heard: clock(), until: NEVER }, note, bit)
+    }
+
+    /// Starts the `usbput` of the save there is, on a disk that may be written.
+    #[cfg(feature = "stick-save")]
+    fn join_writer(
+        &mut self,
+        boot: &Boot,
+        running: &mut Running,
+        alive: u64,
+        note: u64,
+        bit: u64,
+    ) -> Result<bool, &'static str> {
+        let disk = running.take_writer();
+        let gives: &[Give] = &[
+            give(disk, 0, SEND | GRANT, 0),
+            give(SUPERVISOR_STICK, 1, RECEIVE, 0),
+            give(alive, 2, SIGNAL, BIT_ALIVE),
+            give(note, user::stick::wiring::SWITCH, SIGNAL, user::link::usb::BIT_SWITCH),
+            #[cfg(feature = "usb-crash-test")]
+            give(note, user::stick::wiring::TEST, SIGNAL, user::link::usb::BIT_TEST),
+            #[cfg(feature = "usb-crash-test")]
+            give(note, user::stick::wiring::TEST_CONTROLLER, SIGNAL, user::link::usb::BIT_TEST_XHCI),
+        ];
+        let started = start_on_kept(boot, "usbput", 0, gives, PUT_PAGES, DEEP_STACK_PAGES, &mut |_| {});
+        // `usbput` has the only one now.
+        delete(disk).map_err(|_| "could not delete")?;
+        let Some((domain, budget)) = started else {
             return Ok(false);
-        }
-        running.saver = Some(reader);
-        Ok(true)
+        };
+        let until = clock().saturating_add(PUT_NS);
+        watched(running, Saver { name: "usbput", domain, budget, heard: clock(), until }, note, bit)
+    }
+
+    /// The clients of the next driver.
+    #[cfg(feature = "stick-save")]
+    pub(super) fn clients(&self) -> Clients {
+        if self.switch.only().is_some() { Clients::Saver } else { CLIENTS }
     }
 
     /// The reply object, which also answers the network's supervisor.
@@ -163,8 +238,12 @@ impl Reports {
                 let _ = delete(u64::from(got.message.slots[0]));
             }
             if got.message.called() {
+                let status = Status::NoStick;
+                // The shell asks again. No program has a grant during a save.
+                #[cfg(feature = "stick-save")]
+                let status = if got.badge == 0 && self.switch.switching() { Status::Switching } else { status };
                 // A caller that has ended is not there to hear it.
-                let _ = reply(self.answer, &Message::new(Status::NoStick as u32, [0; 4]));
+                let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
             }
         }
     }

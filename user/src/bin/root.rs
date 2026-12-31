@@ -216,6 +216,9 @@ const SHARES: &[(&str, [u8; 3])] = &[
     ("usbdisk", [1, 4, 0]),
     ("usbkbd", [1, 4, 0]),
     ("usbread", [1, 4, 0]),
+    // In `usbread`'s place while a file is saved, never beside it.
+    #[cfg(feature = "stick-save")]
+    ("usbput", [1, 4, 0]),
     // The storage manager of the first start.
     ("store", [1, 4, 0]),
 ];
@@ -1253,7 +1256,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbnet", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -1406,7 +1409,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
     }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
-        if ["xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
+        if ["xhci", "usbkbd", "usbdisk", "usbread", "usbput", "options"].contains(&name) {
             gives[count] = give(slot, slot, READ, 0);
             count += 1;
         }
@@ -1429,8 +1432,9 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
 
 /// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256),
 /// `usbdisk`'s and `usbread`'s (1,024 each) and 256 to spare.
+/// Where files are saved, `usbput`'s are 2,048 in place of `usbread`'s.
 #[cfg(not(feature = "usb-report"))]
-const USBROOT_PAGES: usize = 6144;
+const USBROOT_PAGES: usize = if cfg!(feature = "stick-save") { 7168 } else { 6144 };
 
 /// This program as the USB supervisor: until USB is given up.
 #[cfg(not(feature = "usb-report"))]
@@ -1629,6 +1633,8 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         }
         delete(keys).map_err(|_| "could not delete")?;
         forget_images(boot, &["xhci", "usbkbd", "usbdisk", "usbread", "options"])?;
+        #[cfg(feature = "stick-save")]
+        forget_images(boot, &["usbput"])?;
     }
     // A USB supervisor that did not start leaves the link gone, which the
     // network's sees.

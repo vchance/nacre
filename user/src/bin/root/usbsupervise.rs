@@ -21,6 +21,10 @@
 //! at a time, with `usbread` beside its driver (`docs/design-one-kernel.md` 3
 //! and `usbreader.rs`); the other kernels drive the named port alone.
 //!
+//! In `full-save` a `usbread` may ask to make way for `usbput`, which saves one
+//! file (`docs/design-stick-write.md`): the pair is ended and started again
+//! with the other program, there and back, on the one stick that was asked.
+//!
 //! Every stick gets an endpoint of its own, and only its driver can receive on
 //! it, so a client of one that is gone is told at once.
 
@@ -32,6 +36,8 @@ use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
     BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
 };
+#[cfg(feature = "stick-save")]
+use user::link::usb::BIT_SWITCH;
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
 use user::{
@@ -297,6 +303,11 @@ impl Held<'_> {
     fn chosen(&self, records: &[[u64; 4]], driven: bool) -> Option<Record> {
         let (list, count) = self.drivable(records);
         let current = Some((self.place, self.connection));
+        // A save is of the stick that was asked, whatever else waits.
+        #[cfg(feature = "stick-save")]
+        if !driven && let Some((place, connection)) = self.reports.as_ref().and_then(|r| r.switch.only()) {
+            return sticks(records).find(|r| r.place() == place && r.connection == connection);
+        }
         let (place, connection) = if driven {
             current.filter(|c| list[..count].contains(c))?
         } else {
@@ -311,6 +322,8 @@ impl Held<'_> {
         let (list, count) = self.drivable(records);
         let made = self.choice.make_way(&list[..count], (self.place, self.connection));
         if made {
+            #[cfg(feature = "stick-save")]
+            self.no_save();
             println!("root: usb: port {}: this stick cannot be read; it makes way for another", At(self.place));
         }
         made
@@ -358,6 +371,9 @@ impl Held<'_> {
         }
         let xhci = Xhci { service, bell, alive: self.alive };
         self.stick.new_instance();
+        // Its connections are counted anew.
+        #[cfg(feature = "stick-save")]
+        self.no_save();
         self.choice = Choice::default();
         self.drove = None;
         if let Some(keyboard) = &mut self.keyboard {
@@ -440,9 +456,45 @@ impl Held<'_> {
         Ok(clean)
     }
 
+    /// A save that was asked for is given up: what is started next reads.
+    #[cfg(feature = "stick-save")]
+    fn no_save(&mut self) {
+        if let Some(reports) = &mut self.reports {
+            reports.switch.cancel();
+        }
+    }
+
+    /// The driver may write its stick, and there is no save for it to do.
+    #[cfg(feature = "stick-save")]
+    fn writes_for_none(&self, disk: &Disk) -> bool {
+        let writes = match disk {
+            Disk::None => false,
+            Disk::Starting(starting) => starting.running.writes,
+            Disk::Running(running) => running.writes,
+        };
+        writes && self.reports.as_ref().is_none_or(|r| r.switch.only().is_none())
+    }
+
+    /// `usbread` makes way for a save, or the `usbput` of one is done.
+    #[cfg(feature = "stick-save")]
+    fn switched(&mut self, writes: bool) {
+        let stick = (self.place, self.connection);
+        if let Some(reports) = &mut self.reports {
+            if writes {
+                println!("root: usb: port {}: usbput is done; the stick is read again", At(self.place));
+                reports.switch.done(clock());
+            } else {
+                println!("root: usb: port {}: usbread makes way for a save", At(self.place));
+                reports.switch.begin(stick, clock());
+            }
+        }
+    }
+
     /// Counts a failure of the stick's driver: when to start the next one. At
     /// the limit the port is turned off.
     fn disk_failed(&mut self, xhci: &Xhci) -> Result<u64, &'static str> {
+        #[cfg(feature = "stick-save")]
+        self.no_save();
         let next = self.stick.failed(clock());
         self.counted(next, Some(xhci))
     }
@@ -567,6 +619,22 @@ impl Held<'_> {
         loop {
             check_stack();
             let records = &listed.lists.printed[..listed.count];
+            #[cfg(feature = "stick-save")]
+            {
+                let (there, count) = self.drivable(records);
+                if let Some(reports) = &mut self.reports {
+                    reports.switch.look(&there[..count], clock());
+                }
+                // Never left for another stick, or for nothing.
+                if self.writes_for_none(disk) {
+                    match core::mem::replace(disk, Disk::None) {
+                        Disk::Running(running) => disk::end(xhci, running)?,
+                        Disk::Starting(starting) => disk::end(xhci, starting.abandon()?)?,
+                        Disk::None => {}
+                    }
+                    (bind_at, again) = (0, AGAIN_NS);
+                }
+            }
             let stick = self.chosen(records, !matches!(disk, Disk::None)).filter(|_| disks);
             if let Some(stick) = stick {
                 // Another port's stick: its record starts anew.
@@ -640,6 +708,16 @@ impl Held<'_> {
             let busy = self.keyboard_starting() || starting(disk);
             if let (Some(adapter), Some(reports)) = (&mut self.adapter, &self.reports) {
                 adapter.look(xhci, &listed.lists.printed[..listed.count], read, busy, reports.answer())?;
+            }
+            // Both are planned, and count against nobody.
+            #[cfg(feature = "stick-save")]
+            if signals.consume(BIT_SWITCH) && matches!(disk, Disk::Running(_)) {
+                if let Disk::Running(running) = core::mem::replace(disk, Disk::None) {
+                    self.switched(running.writes);
+                    disk::end(xhci, running)?;
+                }
+                (bind_at, again, unreadable) = (0, AGAIN_NS, false);
+                continue;
             }
             let _ = signals.consume(BIT_DISK);
             let mut changed = signals.consume(BIT_CHANGED);
@@ -859,7 +937,10 @@ impl Held<'_> {
                     self.badge += 1;
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
                     self.stick.started();
-                    match disk::begin(self.boot, xhci, &stick, self.badge, flags, saver::CLIENTS)? {
+                    let clients = saver::CLIENTS;
+                    #[cfg(feature = "stick-save")]
+                    let clients = self.reports.as_ref().map_or(clients, Reports::clients);
+                    match disk::begin(self.boot, xhci, &stick, self.badge, flags, clients)? {
                         // One whose end this program would not be told of
                         // does not run on.
                         disk::Begun::Starting(starting) => {
@@ -910,6 +991,9 @@ impl Held<'_> {
                     disk::Polled::Pending(starting) => *disk = Disk::Starting(starting),
                     disk::Polled::Empty(starting) => {
                         println!("root: usb: port {}: an empty drive; its driver waits for a medium", At(self.place));
+                        // Whatever is put in is not what was to be written.
+                        #[cfg(feature = "stick-save")]
+                        self.no_save();
                         missed = 0;
                         let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
@@ -919,6 +1003,8 @@ impl Held<'_> {
                         // Nothing the one before said counts for this one.
                         signals.take(wait_until(note, 0, clock()).unwrap_or(0));
                         let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI);
+                        #[cfg(feature = "stick-save")]
+                        let _ = signals.consume(BIT_SWITCH);
                         unreadable = false;
                         if let Some(reports) = &mut self.reports
                             && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?
@@ -932,6 +1018,10 @@ impl Held<'_> {
                         let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
                         self.stick.ready(clock());
+                        #[cfg(feature = "stick-save")]
+                        if let Some(reports) = &mut self.reports {
+                            reports.switch.served();
+                        }
                         self.served(&running, seen.map_or(clock(), |(_, at)| at))?;
                         *disk = Disk::Running(running);
                     }

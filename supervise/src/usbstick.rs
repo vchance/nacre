@@ -307,6 +307,96 @@ impl Choice {
     }
 }
 
+/// `usbread` makes way for `usbput`, which writes one file to its stick, and
+/// takes its place again (`docs/design-stick-write.md`). A save is of one
+/// stick **as it was put in**: another one, or the same one put in again, is
+/// never what a driver that may write is started on.
+#[derive(Default)]
+pub struct Switch {
+    state: Way,
+    /// Since when the stick is not listed.
+    missing: Option<u64>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Way {
+    #[default]
+    Reading,
+    /// `until`: by when `usbput` must run; `None` once it does.
+    Writing { stick: Listed, until: Option<u64> },
+    /// The save is over, and `usbread` is not back yet.
+    Back { stick: Listed, until: u64 },
+}
+
+/// How long the two may take to change places. A caller waits as long.
+pub const SWITCH_NS: u64 = 60_000_000_000;
+/// A stick that is reset may be out of the list for a moment.
+const MISSING_NS: u64 = 2_000_000_000;
+
+impl Switch {
+    /// The `usbread` of `stick` makes way.
+    pub fn begin(&mut self, stick: Listed, now: u64) {
+        self.state = Way::Writing { stick, until: Some(now.saturating_add(SWITCH_NS)) };
+        self.missing = None;
+    }
+
+    /// `usbput` is done.
+    pub fn done(&mut self, now: u64) {
+        if let Way::Writing { stick, .. } = self.state {
+            self.state = Way::Back { stick, until: now.saturating_add(SWITCH_NS) };
+            self.missing = None;
+        }
+    }
+
+    /// Something failed: there is no save any more.
+    pub fn cancel(&mut self) {
+        *self = Switch::default();
+    }
+
+    /// The program beside the driver runs.
+    pub fn served(&mut self) {
+        match &mut self.state {
+            Way::Writing { until, .. } => *until = None,
+            Way::Back { .. } => self.cancel(),
+            Way::Reading => {}
+        }
+    }
+
+    /// The one stick a driver may be started on for the save; `None` while
+    /// there is no save, when any may be read.
+    pub fn only(&self) -> Option<Listed> {
+        match self.state {
+            Way::Writing { stick, .. } => Some(stick),
+            _ => None,
+        }
+    }
+
+    /// Whether the shell is told to ask again, while neither program runs.
+    pub fn switching(&self) -> bool {
+        !matches!(self.state, Way::Reading)
+    }
+
+    /// Looks at the sticks that are `there`: a save whose stick has left, or
+    /// that takes too long, is none any more.
+    pub fn look(&mut self, there: &[Listed], now: u64) {
+        let (stick, until) = match self.state {
+            Way::Reading => return,
+            Way::Writing { stick, until } => (stick, until),
+            Way::Back { stick, until } => (stick, Some(until)),
+        };
+        if there.contains(&stick) {
+            self.missing = None;
+        } else if there.iter().any(|other| other.0 == stick.0)
+            || now.saturating_sub(*self.missing.get_or_insert(now)) >= MISSING_NS
+        {
+            return self.cancel();
+        }
+        if until.is_some_and(|until| now >= until) {
+            self.cancel();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +627,71 @@ mod tests {
         choice.listed(&three[..2]);
         assert_eq!(choice.pick(&three[..2], Some((2, 1))), Some((2, 1)));
         assert_eq!(choice.pick(&three[..2], Some((3, 1))), Some((1, 1)));
+    }
+
+    const MINE: Listed = (3, 7);
+
+    #[test]
+    fn a_save_goes_there_and_back() {
+        let mut switch = Switch::default();
+        assert!(switch.only().is_none() && !switch.switching());
+        // Nothing begins by itself.
+        switch.done(5);
+        switch.served();
+        switch.look(&[], 5);
+        assert!(switch.only().is_none() && !switch.switching());
+        switch.begin(MINE, 10);
+        switch.look(&[(1, 1), MINE], 11);
+        assert!(switch.only() == Some(MINE) && switch.switching());
+        switch.served();
+        // It may write as long as it runs: the time limit is not this one's.
+        switch.look(&[MINE], 10 + 100 * SWITCH_NS);
+        assert_eq!(switch.only(), Some(MINE));
+        switch.done(20);
+        assert!(switch.only().is_none() && switch.switching());
+        switch.served();
+        assert!(!switch.switching());
+    }
+
+    #[test]
+    fn a_save_is_of_one_connection() {
+        for running in [false, true] {
+            let mut switch = Switch::default();
+            switch.begin(MINE, 10);
+            if running {
+                switch.served();
+            }
+            // Put in again, or another in its place: at once.
+            switch.look(&[(3, 8), (4, 7)], 11);
+            assert!(switch.only().is_none() && !switch.switching());
+            // Another port's is no reason, a stick that stays away is.
+            switch.begin(MINE, 10);
+            switch.look(&[(4, 7)], 11);
+            assert_eq!(switch.only(), Some(MINE));
+            switch.look(&[MINE], 12);
+            switch.look(&[], 12 + MISSING_NS);
+            assert_eq!(switch.only(), Some(MINE));
+            switch.look(&[], 12 + 2 * MISSING_NS);
+            assert!(switch.only().is_none() && !switch.switching());
+        }
+    }
+
+    #[test]
+    fn a_switch_does_not_take_for_ever() {
+        let mut switch = Switch::default();
+        switch.begin(MINE, 0);
+        switch.look(&[MINE], SWITCH_NS - 1);
+        assert_eq!(switch.only(), Some(MINE));
+        switch.look(&[MINE], SWITCH_NS);
+        assert!(!switch.switching());
+        switch.begin(MINE, 0);
+        switch.done(5);
+        switch.look(&[MINE], 5 + SWITCH_NS);
+        assert!(!switch.switching());
+        // One that failed is not taken up again.
+        switch.begin(MINE, 0);
+        switch.cancel();
+        switch.served();
+        assert!(switch.only().is_none() && !switch.switching());
     }
 }

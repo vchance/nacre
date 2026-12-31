@@ -100,6 +100,9 @@ pub(super) struct Running {
     writer: u64,
     pub blocks: u64,
     pub block_size: u64,
+    /// Its client may write: `usbput`'s.
+    #[cfg(feature = "stick-save")]
+    pub writes: bool,
     /// The `usbfat` that writes this driver's stick, in a kernel that has one.
     pub saver: Option<saver::Saver>,
 }
@@ -261,7 +264,7 @@ pub(super) enum Clients {
     /// The first alone: a supervised driver.
     #[allow(dead_code)]
     One,
-    /// The one that may write, alone: `usbfat`'s.
+    /// The one that may write, alone: `usbfat`'s, or `usbput`'s.
     #[allow(dead_code)]
     Saver,
     /// `Saver`, and one that reads, for the root task to see which stick it
@@ -419,6 +422,8 @@ pub(super) fn begin(
         writer,
         blocks: 0,
         block_size: 0,
+        #[cfg(feature = "stick-save")]
+        writes: others == Clients::Saver,
         saver: None,
     };
     Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS), empty: false }))
