@@ -598,7 +598,7 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
     const CHILDREN: usize = 2;
     // Miri takes about a second a step: two short runs there, 300 of 300 steps
     // natively.
-    let (seeds, steps) = if cfg!(miri) { (2, 60) } else { (300, 300) };
+    let (seeds, steps): (u64, usize) = if cfg!(miri) { (2, 60) } else { (300, 300) };
     for seed in 1..=seeds {
         let (mut rig, p, _) = one();
         // Only the hold matters to a rate: 100 us unless set.
