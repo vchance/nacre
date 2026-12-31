@@ -283,6 +283,13 @@ fn main(seed: usize) {
             args[0] = random.pick(&UNREADABLE);
         }
         aim(&mut random, number, kid, &mut args);
+        // Its print capability is how it says what it found: random words
+        // do not name it (to delete or move it would silence the test).
+        for word in &mut args {
+            if *word == u64::from(abi::PRINT_SLOT) {
+                *word = 1;
+            }
+        }
         // A child is ended, never dropped while it lives.
         if number == 11 && Some(args[0]) == kid && live(kid) {
             continue;
