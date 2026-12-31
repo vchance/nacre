@@ -1929,7 +1929,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE],
+    &[STACK, STATUSES, IMAGE, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,
