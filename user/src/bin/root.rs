@@ -194,6 +194,7 @@ const SHARES: &[(&str, [u8; 3])] = &[
     // Itself, a card driver and `net`.
     ("netroot", [3, 12, 1]),
     ("vnet", [1, 3, 1]),
+    ("usbnet", [1, 3, 1]),
     ("igb", [1, 3, 1]),
     ("net", [1, 3, 0]),
     // Itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
@@ -318,10 +319,8 @@ fn start_image_kept(
             println!("root: {name} has the default share of the fixed tables, not {counts:?}: {error:?}");
             // A share that cannot be set is a fault of the kernel's configuration
             // (the tables, or the sum of the shares): root does not carry on with
-            // it, unless the build says so.
-            if !cfg!(feature = "limits-lenient") {
-                panic!("root: {name} has no share of the fixed tables");
-            }
+            // it.
+            panic!("root: {name} has no share of the fixed tables");
         }
     }
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); abi::SLOTS];
