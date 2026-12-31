@@ -268,7 +268,7 @@ struct Start<'a> {
     libraries: &'a [Joined<'a>],
     /// The path each of `libraries` was read from, as `--lib` had it typed; of
     /// one that the system ships and was not given, its name.
-    library_paths: &'a [(&'a str, storage::ProgramFile)],
+    library_paths: &'a [(Cow<'a, str>, storage::ProgramFile)],
     /// The program itself, if it needs libraries.
     needing: Option<&'a Library<'a>>,
     /// What `--read` and `--write` name of the pool.
@@ -891,7 +891,7 @@ impl Jobs {
             folders.chain(files).chain(sticks).map(|(path, write)| (path.into(), write)).collect();
         // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
-            start.library_paths.iter().map(|&(path, _)| path.into()).collect();
+            start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
         if !handed.is_empty() || !libraries.is_empty() {
             self.handed.push((self.number, Handed { paths: handed, libraries }));
         }
@@ -1161,8 +1161,9 @@ impl Jobs {
         libraries: &mut alloc::vec::Vec<(Cow<'a, str>, storage::ProgramFile)>,
     ) -> Result<(), Refusal> {
         let machine = user::spawn::MACHINE;
-        // Before the first file is parsed, here and for the start: what that
-        // collects is small, and a shell that runs out of heap ends.
+        // Before the files are parsed and held together, here and for the
+        // start: a shell that runs out of heap ends. `read_listed` has parsed
+        // them one at a time, under room of its own.
         if !room_for(nacre_linker::PARSE_ROOM.div_ceil(4096), 1) {
             return Err(Refusal::Said(NO_ROOM));
         }

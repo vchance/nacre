@@ -576,7 +576,9 @@ impl Jobs {
         pages: usize,
         libraries: &mut Vec<(Cow<'a, str>, ProgramFile)>,
     ) -> Result<(), Refusal> {
-        room(nacre_linker::LOOK_ROOM, pages)?;
+        // What `--lib` handed over is parsed here too.
+        let looking = if libraries.is_empty() { nacre_linker::LOOK_ROOM } else { nacre_linker::PARSE_ROOM };
+        room(looking, pages)?;
         let found = uses(image);
         let mut wanted: Vec<Vec<u8>> = found.needs.iter().map(|n| n.to_vec()).collect();
         // The names that are there: what `--lib` handed over.

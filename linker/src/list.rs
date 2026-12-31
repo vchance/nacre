@@ -31,8 +31,9 @@ pub const NAME_MOST: usize = 64;
 pub const PATH_MOST: usize = 64;
 /// The largest file that holds a list: every line at its longest is less.
 pub const FILE_MOST: usize = 96 << 10;
-/// The hexadecimal digits of a hash that are printed, and the fewest that
-/// choose a build: 64 bits, which no second file can be made to share.
+/// The fewest hexadecimal digits of a hash that are printed, and that choose
+/// a build. Somebody who makes both files can make them agree in these, so
+/// [`List::digits`] prints more where two on the list do.
 pub const SHOWN: usize = 16;
 
 const HEAD: &str = "nacre libraries 1\n";
