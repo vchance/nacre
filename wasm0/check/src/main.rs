@@ -73,6 +73,7 @@ fn main() {
 
     let calc = std::fs::read(&args[1]).expect("calc.cwasm");
     println!("== calc: {} bytes compiled for Pulley", calc.len());
+    PEAK.store(CURRENT.load(Relaxed), Relaxed);
     let mut loaded = w0_engine::load(&engine, &calc).expect("load calc");
     println!("imports of the component: {:?}", loaded.imports);
     println!("load (deserialize, link, instantiate): {} us", loaded.load_ns / 1000);
@@ -95,6 +96,7 @@ fn main() {
 
     let wait = std::fs::read(&args[2]).expect("wait.cwasm");
     println!("== wait: {} bytes compiled for Pulley", wait.len());
+    PEAK.store(CURRENT.load(Relaxed), Relaxed);
     let mut loaded = w0_engine::load(&engine, &wait).expect("load wait");
     println!("imports of the component: {:?}", loaded.imports);
     println!("load: {} us", loaded.load_ns / 1000);
