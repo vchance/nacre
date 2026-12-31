@@ -7758,6 +7758,22 @@ def wasm0_machine():
                 note="W0: Wasmtime (no std, Pulley) runs a component that adds, three benchmarks, an async one that overlaps two waits, and two refusals")
 
 
+def wasm0_kvm_machine():
+    """The same boot on the runner's real processor (KVM), to tell the speed of the interpreter from the speed of TCG.
+    Only where /dev/kvm exists; select it with `-f only==x86-full-wasm0-kvm`."""
+    machine = dict(wasm0_machine(), name="x86-full-wasm0-kvm", note="W0 under KVM: the same program, a real processor")
+    command, skip = [], False
+    for a in machine["command"]:
+        if skip:
+            skip = False
+        elif a == "-cpu":
+            skip = True
+        else:
+            command.append(a)
+    machine["command"] = command[:1] + ["-accel", "kvm", "-cpu", "host"] + command[1:]
+    return machine
+
+
 def run_wasm0(machine, name, log, timeout):
     """One boot of `full` with `w0` (W0_ELF, built by scripts/wasm0-build.sh) on its disk: `run --mem 12M /bin/w0`."""
     elf_path = os.environ.get("W0_ELF")
@@ -16213,6 +16229,7 @@ def main():
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
         wasm0_machine(),
+        *([wasm0_kvm_machine()] if os.path.exists("/dev/kvm") else []),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
