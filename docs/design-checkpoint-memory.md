@@ -129,6 +129,19 @@ runs, a commit of 16,384 runs given up. `files/tests/bound_commit.rs` is that
 case, with the daily run. With 32 the service used 23,004 KiB of the 30,208 it
 may map (before: allocation failed). The measurements above were made with 256.
 
+What 32 costs, in the same six checkpoints as above on a file (run
+52957904058, the cold first of each left out):
+
+| nodes held | longest | total | flushes | node bytes |
+|---|---|---|---|---|
+| all | 1.61 s | 9.08 s | 15 | 31 MiB |
+| 256 | 1.66 s | 9.01 s | 20 | 31 MiB |
+| 32 | 1.67 s | 9.11 s | 68 | 34 MiB |
+
+No slower there. 48 flushes more than with 256, about 8 a checkpoint, cost what
+the drive takes for a flush: on one that is slow to flush, more than this says.
+At most 97 nodes were held after an entry, of those changed before the loop.
+
 ## What is still not bounded
 
 The map of free space grows with the runs, and nothing limits their number. So
