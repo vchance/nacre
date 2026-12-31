@@ -289,14 +289,6 @@ fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
         }
     };
     writeln!(console, "startcheck: took {threads} threads, then {why:?}")?;
-    let mut endpoints = 0;
-    let why = loop {
-        match user::create_endpoint(budget) {
-            Ok(_) => endpoints += 1,
-            Err(why) => break why,
-        }
-    };
-    writeln!(console, "startcheck: took {endpoints} endpoints, then {why:?}")?;
     let mut spaces = 0;
     let why = loop {
         match user::dma_create(budget) {
@@ -305,6 +297,16 @@ fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
         }
     };
     writeln!(console, "startcheck: took {spaces} DMA spaces, then {why:?}")?;
+    // Last: the endpoints fill the program's places, and a call that needs one
+    // would then answer `Full` and not what its share says.
+    let mut endpoints = 0;
+    let why = loop {
+        match user::create_endpoint(budget) {
+            Ok(_) => endpoints += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {endpoints} endpoints, then {why:?}")?;
     writeln!(console, "startcheck: holding")?;
     hold(console, asleep);
     Ok(0)
