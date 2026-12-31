@@ -314,9 +314,9 @@ pub unsafe extern "C" fn write(fd: c_int, from: *const u8, bytes: usize) -> isiz
     if fd == 0 {
         return fail(error::EBADF);
     }
-    // SAFETY: C's promise for a buffer of `bytes`.
     let from = match bytes {
         0 => &[],
+        // SAFETY: C's promise for a buffer of `bytes`.
         _ => unsafe { core::slice::from_raw_parts(from, bytes.min(isize::MAX as usize)) },
     };
     if fd == 1 || fd == 2 {

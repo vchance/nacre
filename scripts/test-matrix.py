@@ -12507,16 +12507,21 @@ def run_full_versions(machine, name, log, timeout):
         # What a running program was given.
         b.answered("access", "no running program was given any file")
         b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+        b.answered("folder out", "made the folder out")
         mark = len(b.output())
         # One that stays when the console is taken from it.
-        b.serial("run --read docs --read note /check nap\r")
+        b.serial("run --read docs --read note --write out /check nap\r")
         b.until(r"startcheck: napping.*$")
         time.sleep(1)
         b.serial("\x1d")
         # What is typed before the shell has the console again is its.
         b.until(r"console taken back: \d+ is still running$")
         number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
-        b.answered("access", f"{number} check", "read  docs", "read  note")
+        said = b.answered("access", f"{number} check")
+        # Each line whole: what may be written must not be said to be read only.
+        for held in ("read  docs", "read  note", "read and write  out"):
+            if not re.search(rf"^  {held}\r*$", said, re.MULTILINE):
+                raise OSError(f"'access' has no line '  {held}': {said[-600:]!r}")
         # It ends by itself, and nothing but `access` is typed after that.
         time.sleep(40)
         b.answered("access", "no running program was given any file")
