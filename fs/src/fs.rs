@@ -1840,6 +1840,12 @@ impl<D: BlockDevice> Fs<D> {
             }
             Durability::Atomic => {
                 let at = self.next();
+                // Blocks no older commit holds go straight to the waiting
+                // runs, and a change that removes them shrinks the tree: the
+                // look at what changed nodes hold does not see them.
+                if self.st.space.unwritten_runs() > UNWRITTEN_RUNS {
+                    self.checkpoint()?;
+                }
                 if self.changed_keys >= CHANGED_LOOK {
                     self.changed_keys = 0;
                     if self.changed_held() > CHANGED_LIMIT {
