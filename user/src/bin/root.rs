@@ -181,28 +181,113 @@ fn start_parent(boot: &Boot, name: &str, argument: u64, capabilities: &[Give], p
 
 /// What a program may take of the kernel's fixed tables when the default of
 /// 1 domain, 4 threads and no DMA space is not enough: `[domains, threads,
-/// DMA spaces]`. The sum of what root gives out is at most the tables (16
-/// domains, 64 threads, 8 DMA spaces) and the rest is its reserve: a hostile
-/// program in the shell's share cannot touch any of it. A supervisor's share
-/// covers its own domain, its children and one restart's worth of nothing
-/// extra: it destroys the old budget before it makes the new.
+/// DMA spaces]` (`docs/design-program-limits.md` 4). A supervisor's share covers
+/// itself, its children and nothing for a restart: it destroys the old budget
+/// before it starts the new one.
+const SHARES: &[(&str, [u8; 3])] = &[
+    ("console", [1, 3, 0]),
+    // Itself and two programs of its own, each with the default share.
+    ("shell", [3, 12, 0]),
+    ("block", [1, 3, 1]),
+    ("nvme", [1, 3, 1]),
+    ("files", [1, 5, 0]),
+    // Itself, a card driver and `net`.
+    ("netroot", [3, 12, 1]),
+    ("vnet", [1, 3, 1]),
+    ("igb", [1, 3, 1]),
+    ("net", [1, 3, 0]),
+    // Itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
+    ("usbroot", [5, 20, 1]),
+    ("xhci", [1, 4, 1]),
+    ("usbdisk", [1, 4, 0]),
+];
+
+/// What root keeps for itself: its own domain and three threads.
+const ROOT_OWN: [u8; 3] = [1, 3, 0];
+/// What root gives out at the top, once each: the programs it starts itself.
+const TOP: &[&str] = &["console", "shell", "files", "netroot", "usbroot"];
+/// The disk drivers root starts and restarts, of which one runs at a time.
+const DISK_DRIVERS: &[&str] = &["block", "nvme"];
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+const fn share_const(name: &str) -> [u8; 3] {
+    let mut at = 0;
+    while at < SHARES.len() {
+        if same(SHARES[at].0, name) {
+            return SHARES[at].1;
+        }
+        at += 1;
+    }
+    panic!("a program with no share")
+}
+
+/// The sum of root's own and the top-level shares, one disk driver, and a
+/// reserve for one restart of the largest program root restarts (`files` or
+/// a disk driver, the larger in each count), by table.
+const fn top_total() -> [u32; 3] {
+    let mut sum = [ROOT_OWN[0] as u32, ROOT_OWN[1] as u32, ROOT_OWN[2] as u32];
+    let mut reserve = [0u32; 3];
+    let mut at = 0;
+    while at < TOP.len() + DISK_DRIVERS.len() {
+        let (share, top) = if at < TOP.len() { (share_const(TOP[at]), true) } else { (share_const(DISK_DRIVERS[at - TOP.len()]), false) };
+        let mut lane = 0;
+        while lane < 3 {
+            // The first disk driver counts; the second only as a candidate for the reserve.
+            if top || at == TOP.len() {
+                sum[lane] += share[lane] as u32;
+            }
+            // The programs root restarts: `files` and a disk driver.
+            if same(if at < TOP.len() { TOP[at] } else { DISK_DRIVERS[at - TOP.len()] }, "files") || !top {
+                if share[lane] as u32 > reserve[lane] {
+                    reserve[lane] = share[lane] as u32;
+                }
+            }
+            lane += 1;
+        }
+        at += 1;
+    }
+    [sum[0] + reserve[0], sum[1] + reserve[1], sum[2] + reserve[2]]
+}
+
+/// The machine's tables: `abi::dma::SPACES`, 16 domains and 64 threads.
+const MACHINE: [u32; 3] = [16, 64, abi::dma::SPACES as u32];
+const _: () = {
+    let total = top_total();
+    assert!(total[0] <= MACHINE[0] && total[1] <= MACHINE[1] && total[2] <= MACHINE[2], "root gives out more than the tables hold");
+    // A supervisor's children fit in its share: netroot has itself, a card
+    // driver and `net`; usbroot itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
+    let net = share_const("netroot");
+    let card = share_const("vnet");
+    let stack = share_const("net");
+    assert!(1 + card[0] + stack[0] <= net[0]);
+    assert!(3 + card[1] + stack[1] <= net[1]);
+    assert!(card[2] <= net[2]);
+    let usb = share_const("usbroot");
+    let xhci = share_const("xhci");
+    let disk = share_const("usbdisk");
+    // `usbkbd` and `usbread` have the default.
+    assert!(1 + xhci[0] + disk[0] + 2 <= usb[0]);
+    assert!(3 + xhci[1] + disk[1] + 8 <= usb[1]);
+    assert!(xhci[2] <= usb[2]);
+};
+
+/// The share of the program `name`, if it is not the default.
 fn share_of(name: &str) -> Option<[u8; 3]> {
-    Some(match name {
-        "console" => [1, 3, 0],
-        // Itself and two programs of the shell's, each with the default share.
-        "shell" => [3, 12, 0],
-        "block" | "nvme" => [1, 3, 1],
-        "files" => [1, 5, 0],
-        // Itself, a card driver and `net`.
-        "netroot" => [3, 12, 1],
-        "vnet" | "igb" => [1, 3, 1],
-        "net" => [1, 3, 0],
-        // Itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
-        "usbroot" => [5, 20, 1],
-        "xhci" => [1, 4, 1],
-        "usbdisk" => [1, 4, 0],
-        _ => return None,
-    })
+    SHARES.iter().find(|(known, _)| *known == name).map(|(_, counts)| *counts)
 }
 
 /// As [`start_on_kept`], for a program whose image has another name.
@@ -225,9 +310,18 @@ fn start_image_kept(
     };
     // What it may take of the kernel's fixed tables: the default (a domain, four
     // threads, no DMA space) unless it needs more (`docs/design-program-limits.md` 4).
-    if let Some(counts) = share_of(name) {
+    // A kernel without the shell copies its parent's counts to a budget split
+    // off: there is no share to set (`docs/design-program-limits.md` 3).
+    let cut = user::limits(budget).is_ok_and(|now| now.total == [1, 4, 0]);
+    if let (true, Some(counts)) = (cut, share_of(name)) {
         if let Err(error) = user::set_limits(budget, counts) {
             println!("root: {name} has the default share of the fixed tables, not {counts:?}: {error:?}");
+            // A share that cannot be set is a fault of the kernel's configuration
+            // (the tables, or the sum of the shares): root does not carry on with
+            // it, unless the build says so.
+            if !cfg!(feature = "limits-lenient") {
+                panic!("root: {name} has no share of the fixed tables");
+            }
         }
     }
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); abi::SLOTS];

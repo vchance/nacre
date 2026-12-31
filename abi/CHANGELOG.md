@@ -35,8 +35,32 @@ change; each change writes its own lines.
   kernel's own fault line says where.
 - The metrics bucket and name of number 0, `write`, are `print`'s.
 
-**Limits** (written by the change that builds `LIMITS`, call 69): see its own
-section below when it is in.
+**Limits** (this part is written by the limits change; design:
+`docs/design-program-limits.md`). Approved by the owner 2026-12-31 ("Each
+program gets its own limits"; "build the limits into 6.0"):
+
+- New `LIMITS (budget, set, domains, threads, dma)`, call 69, feature bit
+  `feature::LIMITS` (262144). It returns two words of three counts, a byte
+  each (domains, threads, DMA spaces; `abi::limits`): what the budget may still
+  take of the kernel's fixed tables, and what it was given. `set` 0 reads
+  (right `SPEND`). `set` 1 sets the totals (right `DESTROY`, which the one that
+  split the budget off has): the difference moves between the budget and its
+  parent, so a program cannot give itself more than it has, nor a budget it
+  splits off more than its own left. `NO_MEMORY` if the parent has too little
+  or the budget has used more than the new total; `NOT_PERMITTED` for a budget
+  with no share of its own; `GONE`; `INVALID` for `set` above 1, a count above
+  255, or a nonzero word past the fifth. `SPLIT` is unchanged.
+- A domain, thread or DMA space is charged to the budget that pays for it and
+  given back when it ends. Past the budget's share the call answers `NO_MEMORY`,
+  the status a full table gave.
+- **A change of behaviour:** in a kernel with the shell (`full` and the like),
+  a budget that is split off has, until `LIMITS` sets it, 1 domain, 4 threads and
+  no DMA space, taken from its parent's (less if the parent has less). A program
+  that made a fifth thread, a second domain or a DMA space on a budget it was
+  given by `run` now gets `NO_MEMORY`. Other kernels copy the parent's counts
+  and so change nothing for their programs. The root task sets the shares of
+  our own drivers and services (`share_of` in root.rs).
+- The metrics bucket of number 69 is `SPLIT`'s.
 
 ## 5.2 (2026-12-31): a driver may ask for MSI
 

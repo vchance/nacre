@@ -1,9 +1,9 @@
 # Limits for each program, with the fixed tables left as they are
 
-Status: design, 2026-12-31, against `origin/master` (`docs/limits.md` L4 to L7, `design-posix.md` 9 to 11). Step 1
-is built on this branch and host-tested; no boot was run; numbers that are not constants are estimates. The owner
-approved "each program gets its own limits" and asked to be asked again if the interface changes: it does, by
-one added call (section 3).
+Status: built on `program-limits` (ABI 6.0, after `write-capability`): counts, `LIMITS` (69), root's shares in
+`root.rs` (`SHARES`, with compile-time checks that they fit the tables and leave a reserve). The thread numbers
+in section 4 are estimates until the boot's `slots:` lines are in. The owner approved "each program gets its own
+limits" and "build the limits into 6.0": the interface change is one added call (section 3).
 
 ## 1. What a program with a budget can use up
 
@@ -89,7 +89,8 @@ to ride in **ABI 6.0**: 6.0 is already a version programs are rebuilt against, a
 bit costs nothing there (a 5.2 would also work). Separate commits from `WRITE`'s change, one version number.
 
 Default share of a split not set: **1 domain (its own), 4 threads, 0 DMA**, from the parent's, less if it has
-less. It decides what `run` programs may do.
+less. It decides what `run` programs may do. **Only kernels with the shell apply it** (`set_default_share` in
+`kmain.rs`); the others copy the parent's counts, as the tests need. A share root cannot set stops its boot.
 
 ## 4. The numbers (full: 16 domains, 64 threads, 8 DMA spaces)
 
@@ -195,6 +196,6 @@ So: this first, then L4.
 1. `LIMITS` in ABI 6.0, with the new default for programs built before (4 threads, not 64)?
 2. Default 1/4/0 for a `run` program? 3. Root's reserve (1, 15, 5): keep, or give `run` more?
 
-Checked: chunk assert (step 1); 68 is `PRINT` in `write-capability` (ABI 6.0), so `LIMITS` is 69; only root holds `DeviceControl`, and gives it
+Checked: chunk assert; `PRINT` is 68, so `LIMITS` is 69; only root holds `DeviceControl`, and gives it
 to drivers (`root.rs` 485, 2275, 2288, `supervise_storage` 236, `usbsave` 346), never to `run`.
-Not verified: real thread counts (the boot is running).
+Not verified: real thread counts (read from the boot's `slots:` lines); the new code has been compiled only by CI.
