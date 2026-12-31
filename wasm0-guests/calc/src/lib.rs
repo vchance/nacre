@@ -15,6 +15,13 @@ impl Guest for Calc {
     fn checksum(len: u32) -> u32 {
         w0_bench::checksum(len)
     }
+    fn leave() {
+        // Reaches wasi:cli/exit, which the host does not give.
+        std::process::exit(3)
+    }
+    fn deep(n: u32) -> u32 {
+        w0_bench::deep(n)
+    }
 }
 
 export!(Calc);

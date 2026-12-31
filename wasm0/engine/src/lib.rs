@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -32,8 +33,9 @@ pub extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static IDLE: AtomicUsize = AtomicUsize::new(0);
 
-/// `now`: a monotonic clock in nanoseconds. `idle`: called when everything waits for a deadline; it may sleep a little.
-pub fn set_hooks(now: fn() -> u64, idle: fn()) {
+/// `now`: a monotonic clock in nanoseconds. `idle(until)`: called when everything waits; `until` is the earliest deadline
+/// of a pause under way (`u64::MAX` if none), and the hook may sleep until then.
+pub fn set_hooks(now: fn() -> u64, idle: fn(u64)) {
     NOW.store(now as usize, Relaxed);
     IDLE.store(idle as usize, Relaxed);
 }
@@ -46,12 +48,12 @@ pub fn now() -> u64 {
     f()
 }
 
-fn idle() {
+fn idle(until: u64) {
     let at = IDLE.load(Relaxed);
     if at != 0 {
-        // SAFETY: stored from a `fn()` by `set_hooks`.
-        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(at) };
-        f()
+        // SAFETY: stored from a `fn(u64)` by `set_hooks`.
+        let f: fn(u64) = unsafe { core::mem::transmute::<usize, fn(u64)>(at) };
+        f(until)
     }
 }
 
@@ -110,7 +112,9 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
             return value;
         }
         if !wake_due() {
-            idle();
+            // SAFETY: one thread, and not inside `Pause::poll`.
+            let until = unsafe { &*TIMERS.0.get() }.iter().map(|t| t.0).min().unwrap_or(u64::MAX);
+            idle(until);
         }
     }
 }
@@ -212,6 +216,26 @@ impl Loaded {
             native: [black_box(f), u64::from(black_box(s)), u64::from(black_box(c))],
             pulley_ns,
             native_ns: [t1 - t, t2 - t1, t3 - t2],
+        })
+    }
+
+    /// Calls an export that must fail, and says how it failed. The runner goes on: a trap is a refusal.
+    pub fn run_failing(&mut self, name: &str, deep: Option<u32>) -> Result<String> {
+        let leave = self.instance.get_typed_func::<(), ()>(&mut self.store, "leave");
+        let down = self.instance.get_typed_func::<(u32,), (u32,)>(&mut self.store, "deep");
+        let said = match deep {
+            None => {
+                let f = leave?;
+                block_on(self.store.run_concurrent(async |accessor| -> Result<()> { f.call_concurrent(accessor, ()).await }))
+            }
+            Some(n) => {
+                let f = down?;
+                block_on(self.store.run_concurrent(async |accessor| -> Result<()> { f.call_concurrent(accessor, (n,)).await.map(|_| ()) }))
+            }
+        };
+        Ok(match said {
+            Ok(Ok(())) => format!("{name}: returned, which is wrong"),
+            Ok(Err(e)) | Err(e) => format!("{name}: refused: {e:#}"),
         })
     }
 

@@ -46,3 +46,8 @@ pub fn checksum(len: u32) -> u32 {
     }
     sum
 }
+
+/// Recursion that cannot be turned into a loop: for the test of what a stack overflow does.
+pub fn deep(n: u32) -> u32 {
+    if n == 0 { 0 } else { 1 + deep(core::hint::black_box(n - 1)) }
+}

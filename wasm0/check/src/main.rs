@@ -51,8 +51,9 @@ fn now() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
-fn idle() {
-    std::thread::sleep(Duration::from_micros(100));
+fn idle(until: u64) {
+    let wait = until.saturating_sub(now()).clamp(10_000, 1_000_000);
+    std::thread::sleep(Duration::from_nanos(wait));
 }
 
 fn kib(n: usize) -> String {
@@ -93,6 +94,15 @@ fn main() {
     assert_eq!(r.add, 5);
     assert_eq!(r.pulley, r.native, "Pulley and native disagree");
     drop(loaded);
+
+    // A trap is a refusal, and the runner lives on: each on an instance of its own.
+    for (name, deep) in [("leave (an unlinked wasi:cli/exit)", None), ("deep(100000000) (the guest's stack)", Some(100_000_000))] {
+        let mut l = w0_engine::load(&engine, &calc).expect("load calc again");
+        let said = l.run_failing(name, deep).expect("run failing");
+        println!("{said}");
+        assert!(said.contains("refused"), "{said}");
+    }
+    heap("after the two refusals");
 
     let wait = std::fs::read(&args[2]).expect("wait.cwasm");
     println!("== wait: {} bytes compiled for Pulley", wait.len());

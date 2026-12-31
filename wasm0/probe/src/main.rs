@@ -49,7 +49,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 fn zero() -> u64 {
     0
 }
-fn nop() {}
+fn nop(_: u64) {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
@@ -60,6 +60,7 @@ pub extern "C" fn _start() -> ! {
         if let Ok(mut loaded) = w0_engine::load(engine, black_box(&[])) {
             black_box(loaded.run_calc(&w0_engine::CalcParams { fib: 10, sieve: 100, checksum: 100 }).is_ok());
             black_box(loaded.run_wait().is_ok());
+            black_box(loaded.run_failing("x", None).is_ok());
         }
     }
     black_box(&engine);

@@ -80,6 +80,12 @@ jobs:
         with:
           cache-bin: false
           workspaces: ". -> target"
+      # W0 (docs/plan-wasi-w0.md): only on the branch wasi-w0, only when its machine is asked for.
+      - name: W0 program
+        if: ${{ contains(inputs.only, 'wasm0') }}
+        run: |
+          out=$(scripts/wasm0-build.sh "$RUNNER_TEMP/w0" | tail -1)
+          echo "W0_ELF=$out/w0" >> "$GITHUB_ENV"
       - name: QEMU, firmware and device tree compiler
         run: |
           need="qemu-system-x86_64 qemu-system-aarch64 dtc"

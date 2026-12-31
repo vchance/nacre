@@ -94,22 +94,17 @@ jobs:
           rustup toolchain install
           rustc -V
           rustup target add wasm32-wasip3
-      - name: Guests (wasm32-wasip3)
-        working-directory: wasm0-guests
+      - name: Components, compiled for Pulley, and the Nacre program (scripts/wasm0-build.sh)
         run: |
-          cargo build --release --target wasm32-wasip3 2>&1 | tail -40; test "${PIPESTATUS[0]}" = 0
-          ls -l target/wasm32-wasip3/release/*.wasm
-      - name: Compile for Pulley
-        working-directory: wasm0-tools
-        run: |
-          g=../wasm0-guests/target/wasm32-wasip3/release
-          cargo run --release -p w0-compile -- $g/w0_guest_calc.wasm calc.cwasm 2>&1 | tail -30; test "${PIPESTATUS[0]}" = 0
-          ./target/release/w0-compile $g/w0_guest_wait.wasm wait.cwasm
+          scripts/wasm0-build.sh "$RUNNER_TEMP/w0" 2>&1 | tail -40; test "${PIPESTATUS[0]}" = 0
+          ls -l "$RUNNER_TEMP/w0"
+          readelf -lW "$RUNNER_TEMP/w0/w0" | grep -E 'TLS|INTERP|LOAD|GNU_RELRO' || true
+          size "$RUNNER_TEMP/w0/w0"
       - name: Run (no_std engine, Pulley, no virtual memory, no signals)
         working-directory: wasm0
         run: |
           cargo build --release -p w0-check 2>&1 | tail -30; test "${PIPESTATUS[0]}" = 0
-          timeout 240 ./target/release/w0-check ../wasm0-tools/calc.cwasm ../wasm0-tools/wait.cwasm
+          timeout 240 ./target/release/w0-check $RUNNER_TEMP/w0/calc.cwasm $RUNNER_TEMP/w0/wait.cwasm
       - name: Crates compiled for the target (clean count)
         working-directory: wasm0
         run: |
@@ -124,5 +119,4 @@ jobs:
             wasm0/Cargo.lock
             wasm0-guests/Cargo.lock
             wasm0-tools/Cargo.lock
-            wasm0-tools/*.cwasm
-            wasm0-guests/target/wasm32-wasip3/release/*.wasm
+            ${{ runner.temp }}/w0/*

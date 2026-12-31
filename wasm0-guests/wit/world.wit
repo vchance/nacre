@@ -5,6 +5,8 @@ world calc {
   export fib: func(n: u32) -> u64;
   export sieve: func(n: u32) -> u32;
   export checksum: func(len: u32) -> u32;
+  export leave: func();
+  export deep: func(n: u32) -> u32;
 }
 
 world wait {

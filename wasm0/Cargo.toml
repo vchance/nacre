@@ -1,7 +1,7 @@
 # W0, the Wasmtime trial (docs/plan-wasi-w0.md). A workspace of its own, like tls/: the repository's
 # workspace does not see it. Crates come from crates.io under Cargo.lock. Never merged without a new yes.
 [workspace]
-members = ["engine", "probe", "bench", "check"]
+members = ["engine", "probe", "bench", "check", "program"]
 resolver = "3"
 
 [profile.release]

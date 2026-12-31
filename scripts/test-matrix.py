@@ -7751,6 +7751,48 @@ def run_posix(machine, name, log, timeout):
     return text, problems
 
 
+def wasm0_machine():
+    """W0, the Wasmtime trial (docs/plan-wasi-w0.md step 3): the program `w0`, which holds the engine and two components,
+    is read from the pool and run once; it prints its numbers. Never on master."""
+    return dict(shell_files_machine(), name="x86-full-wasm0", runner=run_wasm0, timeout=900,
+                note="W0: Wasmtime (no std, Pulley) runs a component that adds, three benchmarks, an async one that overlaps two waits, and two refusals")
+
+
+def run_wasm0(machine, name, log, timeout):
+    """One boot of `full` with `w0` (W0_ELF, built by scripts/wasm0-build.sh) on its disk: `run --mem 12M /bin/w0`."""
+    elf_path = os.environ.get("W0_ELF")
+    if not elf_path:
+        raise SystemExit("W0_ELF names the program: scripts/wasm0-build.sh")
+    with open(elf_path, "rb") as f:
+        elf = f.read()
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, {"bin/w0": elf})
+    script = [(["nacre shell; type help", "> "], "run --mem 12M /bin/w0\r"),
+              (["w0 start", "w0 calc done", "w0 traps done", "w0 wait done", "all done in", "> "], None)]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    print(f"w0 program: {len(elf)} bytes", flush=True)
+    print("\n".join(line for line in text.splitlines() if "w0 " in line), flush=True)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def posix_arm_machine():
     machine = log_machine("arm-posix-start", "shell",
                           "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
@@ -16170,6 +16212,7 @@ def main():
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
+        wasm0_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
