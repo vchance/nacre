@@ -333,6 +333,10 @@ pub fn list(mut session: Session, called: &str, folder: &str, interrupt: u64, ou
 /// little longer than the root task takes to give it up.
 #[cfg(feature = "stick-save")]
 pub const SWITCH_NS: u64 = 75_000_000_000;
+/// After this the root task has heard that `usbread` makes way: "no stick" is
+/// then said of this save, and not of the time before it.
+#[cfg(feature = "stick-save")]
+const HEARD_NS: u64 = 5_000_000_000;
 
 /// Waits a moment before the stick is asked again: `false` once it is `until`,
 /// or after a Ctrl-C.
@@ -417,10 +421,15 @@ fn send(
     // Its own endpoint and memory: the reader has neither.
     let link = user::stick::link(user::stick::wiring::SHELL_SAVE)
         .map_err(|_| Failure::Said("no memory to send the file with; nothing was written to the stick"))?;
-    let until = clock().saturating_add(SWITCH_NS);
+    let began = clock();
+    let until = began.saturating_add(SWITCH_NS);
     let mut stopped = false;
     let begun = for_answer(What::Stick, || {
-        Saving::begin(link, name, size, &facts, &mut || {
+        Saving::begin(link, name, size, &facts, &mut |why| {
+            // `usbread` answers first and tells the root task then.
+            if why == Error::Status(Status::NoStick) && clock().saturating_sub(began) > HEARD_NS {
+                return false;
+            }
             let on = pause(interrupt, until);
             stopped = !on && clock() < until;
             on

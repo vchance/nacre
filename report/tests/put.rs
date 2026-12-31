@@ -78,7 +78,7 @@ fn save_with(stick: Stick, told: &Facts, name: &str, data: &[u8], harm: impl FnO
     let put = RefCell::new(Put::new(&mut held, 1));
     let stick = RefCell::new(stick);
     let line = Line { put: &put, stick: &stick, memory: Memory::new() };
-    let done = Saving::begin(line, name, data.len() as u32, told, &mut || false).map_err(NotSaved::No).and_then(|mut saving| {
+    let done = Saving::begin(line, name, data.len() as u32, told, &mut |_| false).map_err(NotSaved::No).and_then(|mut saving| {
         saving.put(data).map_err(NotSaved::No)?;
         assert_eq!(stick.borrow().writes(), 0, "written before `COMMIT`");
         harm(&mut stick.borrow_mut());
@@ -462,7 +462,7 @@ fn a_save_given_up_leaves_the_stick() {
     let put = RefCell::new(Put::new(&mut held, 1));
     let stick = RefCell::new(Stick::new(image.clone()));
     let line = || Line { put: &put, stick: &stick, memory: Memory::new() };
-    let mut saving = Saving::begin(line(), "A.TXT", 100, &told(&image), &mut || false).unwrap();
+    let mut saving = Saving::begin(line(), "A.TXT", 100, &told(&image), &mut |_| false).unwrap();
     saving.put(&[1; 50]).unwrap();
     // More than was said is not even sent.
     assert_eq!(saving.put(&[1; 51]), Err(Error::Status(Status::Invalid)));
@@ -473,7 +473,7 @@ fn a_save_given_up_leaves_the_stick() {
     let mut held = [0; 100];
     let put = RefCell::new(Put::new(&mut held, 1));
     let line = Line { put: &put, stick: &stick, memory: Memory::new() };
-    let mut saving = Saving::begin(line, "A.TXT", 100, &told(&image), &mut || false).unwrap();
+    let mut saving = Saving::begin(line, "A.TXT", 100, &told(&image), &mut |_| false).unwrap();
     saving.put(&[1; 99]).unwrap();
     assert_eq!(saving.commit(), Err(no(Status::Invalid)));
     assert!(put.borrow().over(1));

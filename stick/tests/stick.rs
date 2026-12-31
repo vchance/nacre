@@ -1347,7 +1347,7 @@ fn a_kernel_that_does_not_save_knows_nothing_of_it() {
 /// A save of 100 bytes with a `usbput` that answers `answers` after `BEGIN`.
 fn saving(answers: Vec<Result<(u32, [u64; 4]), Failed>>) -> Saving<Liar> {
     let answers = std::iter::once(Ok((0, [9, 0, 0, 0]))).chain(answers).collect();
-    Saving::begin(Liar { answers, ..Liar::default() }, "A.TXT", 100, &PLAIN, &mut || false).ok().unwrap()
+    Saving::begin(Liar { answers, ..Liar::default() }, "A.TXT", 100, &PLAIN, &mut |_| false).ok().unwrap()
 }
 
 fn said(status: Status) -> Result<(u32, [u64; 4]), Failed> {
@@ -1360,7 +1360,7 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
         let calls = Rc::new(Cell::new(0));
         let link = Liar { answers, calls: calls.clone(), ..Liar::default() };
         let mut left = tries;
-        let begun = Saving::begin(link, "A.TXT", 100, &PLAIN, &mut || {
+        let begun = Saving::begin(link, "A.TXT", 100, &PLAIN, &mut |_| {
             left = left.saturating_sub(1);
             left > 0
         });
@@ -1371,8 +1371,11 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
     assert_eq!(begin(vec![switching, gone, switching, ok], 9), (None, 4));
     assert_eq!(begin(vec![switching; 9], 3), (Some(Error::Status(Status::Switching)), 3));
     assert_eq!(begin(vec![gone; 9], 3), (Some(Error::Call(Failed::Gone)), 3));
+    // Said before the root task has heard of the save; and said of one.
+    let none = said(Status::NoStick);
+    assert_eq!(begin(vec![none, switching, ok], 9), (None, 3));
+    assert_eq!(begin(vec![none; 9], 3), (Some(Error::Status(Status::NoStick)), 3));
     for (answer, error) in [
-        (said(Status::NoStick), Error::Status(Status::NoStick)),
         (said(Status::NoSession), Error::Status(Status::NoSession)),
         (said(Status::Changed), Error::Status(Status::Changed)),
         (Err(Failed::TimedOut), Error::Call(Failed::TimedOut)),
@@ -1383,7 +1386,7 @@ fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
     }
     // Not even asked.
     for (name, size, status) in [("a b", 1, Status::BadName), ("A.TXT", MAX_SAVE as u32 + 1, Status::TooLong)] {
-        let begun = Saving::begin(Liar::default(), name, size, &PLAIN, &mut || true);
+        let begun = Saving::begin(Liar::default(), name, size, &PLAIN, &mut |_| true);
         assert_eq!(begun.err(), Some(Error::Status(status)));
     }
 }

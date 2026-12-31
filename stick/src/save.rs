@@ -27,9 +27,11 @@ pub struct Saving<L> {
 impl<L: Link> Saving<L> {
     /// Has `usbput` take a file of `size` bytes, to be called `name`, for the
     /// volume with these `facts`. While it is not there yet, `again` is asked
-    /// before each further try: it waits a moment, and says no when it has
-    /// been long enough or the person gave up.
-    pub fn begin(mut link: L, name: &str, size: u32, facts: &Facts, again: &mut dyn FnMut() -> bool) -> Result<Self, Error> {
+    /// before each further try, with what was answered: it waits a moment, and
+    /// says no when it has been long enough for that or the person gave up.
+    /// `NoStick` may be said of a save too: the root task answers while no
+    /// `usbput` runs, and may not have heard yet that `usbread` makes way.
+    pub fn begin(mut link: L, name: &str, size: u32, facts: &Facts, again: &mut dyn FnMut(Error) -> bool) -> Result<Self, Error> {
         let name = save_name(name).ok_or(Error::Status(Status::BadName))?;
         if size as usize > MAX_SAVE {
             return Err(Error::Status(Status::TooLong));
@@ -44,7 +46,7 @@ impl<L: Link> Saving<L> {
                 Ok([0, ..]) => return Err(Error::Answer),
                 Ok([number, ..]) => return Ok(Saving { link, number, size, sent: 0 }),
                 // The second: whoever had taken the call has just made way.
-                Err(Error::Status(Status::Switching) | Error::Call(Failed::Gone)) if again() => {}
+                Err(error @ (Error::Status(Status::Switching | Status::NoStick) | Error::Call(Failed::Gone))) if again(error) => {}
                 Err(error) => return Err(error),
             }
         }
