@@ -172,7 +172,9 @@ pub fn init() {
         // The count is the unit's own word: no more lines than have vectors,
         // and none on the line of the DMA fault (`iommu::FAULT_LINE`).
         let first = FIRST[i].load(Relaxed);
-        let real = (access(base, 1, None) >> 16 & 0xff) + 1;
+        // The count is the unit's word, up to 256, and the register index
+        // has 8 bits: past pin 120 it would wrap onto the first registers.
+        let real = ((access(base, 1, None) >> 16 & 0xff) + 1).min(120);
         let count = real.min((LINES as u32 - 1).saturating_sub(first));
         COUNT[i].store(count, Relaxed);
         for pin in 0..count {

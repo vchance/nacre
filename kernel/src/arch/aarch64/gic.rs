@@ -58,6 +58,19 @@ pub fn v3() -> bool {
     VERSION.load(Relaxed) == 3
 }
 
+/// Whether registers at `start` for `size` bytes, with the end of them in the
+/// direct map too, are clear of RAM in whole pages (they are mapped by pages).
+fn placed(start: usize, size: usize) -> bool {
+    let Some(end) = start.checked_add(size.max(1)) else {
+        return false;
+    };
+    let Some(end) = end.checked_add(4095).map(|end| end & !4095) else {
+        return false;
+    };
+    let first = start & !4095;
+    end.checked_add(DIRECT).is_some() && !super::devices::on_ram(first, end - first)
+}
+
 /// Records where the controller is. Core 0, before the kernel's tables exist.
 pub fn detect(gic: Gic) {
     // The tree's words: the controller is nowhere else, so a tree that puts it
@@ -68,7 +81,7 @@ pub fn detect(gic: Gic) {
     };
     for (start, size) in ranges {
         assert!(
-            start.checked_add(DIRECT).is_some() && !super::devices::on_ram(start, size.max(1)),
+            placed(start, size),
             "the interrupt controller is on RAM or past the end of the address space"
         );
     }
@@ -77,7 +90,7 @@ pub fn detect(gic: Gic) {
     if matches!(gic, Gic::V3 { .. }) {
         fdt::redistributors(paging::device_tree(), |start, size| {
             assert!(
-                start.checked_add(DIRECT).is_some() && !super::devices::on_ram(start, size.max(1)),
+                placed(start, size),
                 "a redistributor region is on RAM or past the end of the address space"
             );
         });

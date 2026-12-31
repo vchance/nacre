@@ -56,8 +56,7 @@ impl Buffer for DecryptBufferAdapter<'_, '_> {
 }
 
 /// rustls gives a key of the length `key_len` says, so this cannot fail; upstream unwrapped.
-/// If it ever did, there is **no cipher**: every record, sealed or opened, is refused. Opening
-/// is refused; sealing stops the program (rustls unwraps the error, and the build aborts on a
+/// If it ever did, there is **no cipher**. Opening is refused; sealing stops the program (rustls unwraps the error, and the build aborts on a
 /// panic). A zero key of the right size would have sealed what it was given under a key
 /// anyone can guess.
 pub fn new_aead<C: crypto_common::KeyInit>(key: &[u8]) -> Option<C> {
