@@ -11,7 +11,8 @@
 //! A driver that talks for longer than that still has the line written into
 //! it; the log ring is what keeps a line whole.
 //!
-//! A line that was held with output behind it costs that output 50 ms. So
+//! A line that was held with output behind it (at the cut, or came during the
+//! hold) costs that output 50 ms. So
 //! that a driver which prints often cannot make a long listing crawl, the next
 //! 500 ms hold no such line again; a line with nothing behind it (a prompt) is
 //! always held. That is at most a tenth more time (50 of every 550 ms).
@@ -73,9 +74,11 @@ impl Settle {
         self.due().is_some_and(|due| now >= due)
     }
 
-    /// The line was let go at `now`: nothing waits.
-    pub fn done(&mut self, now: u64) {
-        if self.due.is_some() && self.with_output {
+    /// The line was let go at `now`: nothing waits. `output_waiting` is whether
+    /// output is waiting now: output that came while the line was held counts
+    /// as behind it, as if it had been there at the cut.
+    pub fn done(&mut self, now: u64, output_waiting: bool) {
+        if self.due.is_some() && (self.with_output || output_waiting) {
             self.spared_until = now.saturating_add(SPARE);
         }
         (self.due, self.key, self.with_output) = (None, false, false);
@@ -119,7 +122,7 @@ mod tests {
         assert!(!s.ready(49 * MS));
         // Then the shell's line goes whole.
         assert!(s.ready(50 * MS));
-        s.done(50 * MS);
+        s.done(50 * MS, true);
         assert_eq!(s.due(), None);
         // And another such cut within 500 ms is not held.
         assert!(!s.cut(60 * MS, true));
@@ -131,12 +134,28 @@ mod tests {
     fn a_prompt_alone_is_always_held() {
         let mut s = Settle::new();
         assert!(s.cut(0, true));
-        s.done(50 * MS);
+        s.done(50 * MS, true);
         assert!(s.cut(60 * MS, false));
         assert_eq!(s.due(), Some(110 * MS));
         // Let go with nothing behind it: nothing is spared by it.
-        s.done(110 * MS);
+        s.done(110 * MS, false);
         assert!(s.cut(120 * MS, false));
+    }
+
+    #[test]
+    fn output_that_came_while_a_prompt_was_held_counts_as_behind_it() {
+        let mut s = Settle::new();
+        // A prompt is cut with nothing waiting; the shell's output comes during the hold.
+        assert!(s.cut(0, false));
+        s.done(50 * MS, true);
+        // So it cost that output 50 ms, and the next such line within 500 ms is not held.
+        assert!(!s.cut(60 * MS, true));
+        assert!(s.cut(550 * MS, true));
+        // Nothing came during a hold of a prompt: nothing is spared.
+        let mut s = Settle::new();
+        assert!(s.cut(0, false));
+        s.done(50 * MS, false);
+        assert!(s.cut(60 * MS, true));
     }
 
     #[test]
@@ -145,7 +164,7 @@ mod tests {
         s.cut(100 * MS, true);
         s.key();
         assert!(s.ready(101 * MS));
-        s.done(101 * MS);
+        s.done(101 * MS, true);
         assert_eq!(s.due(), None);
         // A line let go by a key counts as let go.
         assert!(!s.cut(200 * MS, true));
@@ -171,7 +190,7 @@ mod tests {
                 let due = s.due().unwrap();
                 held += due - now;
                 now = due;
-                s.done(now);
+                s.done(now, true);
             }
             now += 60 * MS;
         }
