@@ -552,6 +552,26 @@ struct Owed {
     ran: Vec<(usize, u64, u64)>,
 }
 
+/// A thread that was made and never started has its slot back when the last
+/// capability to it is deleted, bound to a context or not: there are only
+/// `MAX_THREADS` slots (16 under Miri), and three times that many are made.
+#[test]
+fn a_thread_never_started_gives_its_slot_back_when_its_capability_is_deleted() {
+    for bound in [false, true] {
+        let (mut rig, p, _) = one();
+        for _ in 0..crate::scheduler::MAX_THREADS * 3 {
+            let (cap, _) = thread(&mut rig, p);
+            if bound {
+                let context = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+                assert_eq!(set(&mut rig, p, context, 0, MS, 10 * MS), OK);
+                rig.ok(p, call::CONTEXT_BIND, [context, cap, 0, 0]);
+                rig.ok(p, call::DELETE, [context, 0, 0, 0]);
+            }
+            rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        }
+    }
+}
+
 /// Says where a failing run was, and what was left of the machine, when the
 /// test panics (the calls inside it do not know the seed).
 struct Where<'a>(&'a core::cell::Cell<[u64; 5]>);
