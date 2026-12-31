@@ -986,6 +986,13 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
     }
 
+    /// The bytes of the heap the open transactions of a session hold, for the
+    /// test of the budget.
+    #[doc(hidden)]
+    pub fn transactions_hold(&self, slot: usize) -> u64 {
+        self.sessions[slot].as_ref().map_or(0, |session| session.txns.iter().map(|open| open.txn.held()).sum())
+    }
+
     /// Whether a request was resolved against a pool older than the one it
     /// began on; once.
     pub fn take_alarm(&mut self) -> bool {

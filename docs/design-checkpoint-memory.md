@@ -28,7 +28,7 @@ has fewer changes than the table has leaves, a few hundred.
 ## The change
 
 While the free and waiting entries are applied, when the pool's tree holds more
-than 256 changed nodes, **the changed nodes are written to the places they
+than 32 changed nodes, **the changed nodes are written to the places they
 have**, and only their pointers are kept. It goes on as before, and it is one
 checkpoint: the root is written after the last flush.
 
@@ -63,7 +63,7 @@ No change of the disk format or of the kernel ABI.
    flushing. A node written early is written again if a later entry changes
    it; where the places the checkpoint takes lie all over the free table, the
    second round changes most leaves again, so **up to about twice the node
-   writes**, and a flush for each 256. Measured below.
+   writes**, and a flush for each 32. Measured below.
 3. **A failed write or flush.** `Fs::run_change` fails the pool and discards
    what is queued, as now. What had gone out is in blocks no root refers to.
    The next opening reads the last root, and the root-in-doubt rule is as it
@@ -71,10 +71,10 @@ No change of the disk format or of the kernel ABI.
 4. **Order and the true bound.** The whole tree is written, children before
    their parents, so no node goes out while a child of it is changed in memory,
    and a parent's sums are of what was written. From the first early writing
-   on, at most 256 nodes are held plus what one entry can change before it is
-   looked at, a path and its splits: **256 + 2 x the tree's height**. What was
+   on, at most 32 nodes are held plus what one entry can change before it is
+   looked at, a path and its splits: **32 + 2 x the tree's height**. What was
    changed before the loop (the dead list, dropped commits) is on top of the
-   first 256. The check runs after each entry, in every round of the loop.
+   first 32. The check runs after each entry, in every round of the loop.
 5. **Reading back.** A node is read by `Store::load`, which checks its sum, its
    level, its birth and its tree against the pointer, as for any node.
 6. **The loop still ends.** A round applies the entries touched; changing a
@@ -87,7 +87,7 @@ No change of the disk format or of the kernel ABI.
 
 **The device is flushed after each early writing**, so no block is written
 twice between two flushes (the format's rule, and what `FaultDevice` counts).
-That is a flush for each 4 MiB of changed nodes, and none in a checkpoint that
+That is a flush for each half MiB of changed nodes, as written, and none in a checkpoint that
 stays under the bound.
 
 ## Measured
@@ -117,11 +117,38 @@ on a file: longest 1.6 s without early writing and 1.7 s with it, total 8.5 s
 both, five flushes more, the same node bytes written; at most 258 nodes held
 and not 994. (The first run of each pair reads a cold copy and is left out.)
 
+## Why 32 nodes and not 256
+
+The bound was 256 nodes until 2026-12-31: 4 MiB as they go to the drive. In
+memory a node of the free table is several hundred small items, each in blocks
+of its own, and takes about 65 KiB as read and 100 KiB after an insert
+(calculated), so 256 of them took 12 MiB or more and 32 take 2 to 3 MiB. With
+clients holding what their transactions may, the checkpoints between two
+commits given up then passed what the service may map and ended it: at 591,000
+runs, a commit of 16,384 runs given up. `files/tests/bound_commit.rs` is that
+case, with the daily run. With 32 the service used 23,004 KiB of the 30,208 it
+may map (before: allocation failed). The measurements above were made with 256.
+
+What 32 costs, in the same six checkpoints as above on a file (run
+52957904058, the cold first of each left out):
+
+| nodes held | longest | total | flushes | node bytes |
+|---|---|---|---|---|
+| all | 1.61 s | 9.08 s | 15 | 31 MiB |
+| 256 | 1.66 s | 9.01 s | 20 | 31 MiB |
+| 32 | 1.67 s | 9.11 s | 68 | 34 MiB |
+
+No slower there. 48 flushes more than with 256, about 8 a checkpoint, cost what
+the drive takes for a flush: on one that is slow to flush, more than this says.
+At most 97 nodes were held after an entry, of those changed before the loop.
+
 ## What is still not bounded
 
 The map of free space grows with the runs, and nothing limits their number. So
-memory is not bounded in every case: clients may hold 8.5 MiB in transactions,
-and with that on a pool near 600,000 runs the service may still run out
+memory is not bounded in every case. At 591,000 runs, with every client's
+transactions holding what they may, the service used 23,004 KiB of 30,208.
+Mappings (4 MiB at most) and the conflict log (4 MiB) were empty in that test:
+with them full too the sum is about 31 MiB, above the 29.5 the service may map
 (calculated, not measured). A limit on the runs is separate work.
 
 ## The other trees
