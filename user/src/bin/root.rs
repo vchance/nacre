@@ -496,6 +496,7 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
         if clock() > give_up {
             return Err("the lodger did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     };
     if how != abi::domain::how::ENDED || domain_end(child) != Err(Error::Gone) {
         return Err("the lodger did not end as ended by another");
@@ -534,6 +535,7 @@ fn refused(boot: &Boot) -> Result<(), &'static str> {
             if clock() > give_up {
                 return Err("an intruder did not end");
             }
+            sleep_until(clock().saturating_add(1_000_000));
         };
         destroy(budget).map_err(|_| "could not destroy an intruder's budget")?;
         for slot in [child, budget, ended] {
@@ -747,6 +749,7 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
             let _ = domain_end(child);
             return Err("the serial driver did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     delete(child).map_err(|_| "could not delete")
 }
@@ -796,6 +799,7 @@ fn entropy_and_time(boot: &Boot) -> Result<(), &'static str> {
             let _ = domain_end(child);
             return Err("random did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     delete(child).map_err(|_| "could not delete")?;
 
@@ -997,6 +1001,9 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
             };
             mail[AT].store(at.in_child(windows, 4096).get() as u64, Relaxed);
             mail[GO].store(turn, Release);
+            // Spun on purpose: the child answers through shared memory, with
+            // nothing to wait on, and the point of the round is that it and this
+            // program take turns on one core by time slices.
             let give_up = clock() + PATIENCE;
             let answer = loop {
                 let done = mail[DONE].load(Acquire);
@@ -1760,6 +1767,8 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     }
     reply(answer, &Message::new(wiring::READY, [0; 4])).map_err(|_| "could not answer")?;
     // It writes without pause now. A few milliseconds on, it is gone.
+    // Spun on purpose: this core stays busy for the few milliseconds, so the
+    // client is ended while it writes, whatever core it is on.
     let until = clock() + 5_000_000;
     while clock() < until {}
     destroy(victim_budget).map_err(|_| "could not destroy the client's budget")?;
@@ -1793,6 +1802,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         if clock() > give_up {
             return Err("the client that should have exited between requests did not");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     destroy(between_budget).map_err(|_| "could not destroy the exited client's budget")?;
     for slot in [between, between_budget, report, answer] {
@@ -1821,6 +1831,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
             let _ = destroy(service_budget);
             return Err("the file service's test did not end");
         }
+        sleep_until(clock().saturating_add(1_000_000));
     }
     delete(region).map_err(|_| "could not release file region")?;
     destroy(test_budget).map_err(|_| "could not destroy the test's budget")?;
