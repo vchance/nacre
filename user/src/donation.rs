@@ -49,7 +49,7 @@ const CLOSE_NS: u64 = 3 * MS;
 /// A count that has not moved for this long: the server is stopped. Its next
 /// period is far later.
 const STILL_NS: u64 = 30 * MS;
-/// The longest that the server is watched: past what `HELD_NS` lets it run.
+/// The longest that the server is watched: past what the caller's budget lets it run.
 const WATCH_NS: u64 = 200 * MS;
 /// The first round's caller, and what it may use: less than the 10 ms time
 /// slice, whose end sets a core's timer anew, so that a timer the call left
