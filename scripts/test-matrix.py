@@ -1013,6 +1013,8 @@ def machines():
         # host's own processor, so that the mapping bench has real cycle costs.
         x86("x86-usb-q35-4-kvm", 4, cpu="host", accel="kvm", entropy=("seed", "generator"),
             note="the host's processor under KVM"),
+        x86("x86-usb-q35-1-kvm", 1, cpu="host", accel="kvm", entropy=("seed", "generator"),
+            note="the host's processor under KVM, one core: calls take the fast path"),
     ] if os.environ.get("NACRE_MATRIX_KVM") else [])
 
 
