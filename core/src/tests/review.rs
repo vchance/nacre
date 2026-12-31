@@ -609,7 +609,6 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
         };
         let at = core::cell::Cell::new([seed, 0, 0, 0, 0]);
         let _where = Where(&at);
-        let mut low = (usize::MAX, usize::MAX);
         let mut owed: Vec<Owed> = (0..CONTEXTS).map(|_| Owed::default()).collect();
         // Each child's capability to it, and the slot of its thread.
         let mut children: [Option<(u64, u64, usize)>; CHILDREN] = [None; CHILDREN];
@@ -627,7 +626,6 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
             // What was done, for a failure to say.
             let what = random(24);
             let (sandbox, kernel) = (rig.world.free_count(), rig.world.kernel_free_count());
-            low = (low.0.min(sandbox), low.1.min(kernel));
             at.set([seed, step as u64, what, sandbox as u64, kernel as u64]);
             match what {
                 // A child starts, or ends.
@@ -740,7 +738,6 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
             let counted = shares(&mut rig);
             assert!(counted >= all, "seed {seed}, step {step}, {what}: shares {counted} < {all}");
         }
-        eprintln!("PEAK seed {seed}: lowest free {} frames, {} of the kernel's, of {}", low.0, low.1, rig.world.total());
         rig.advance(10_000 * MS);
         for core in 1..=2 {
             let set: u64 = owed.iter().filter_map(|o| o.set.filter(|s| s.0 == core)).map(|s| s.1).sum();
