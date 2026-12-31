@@ -194,7 +194,7 @@ pub fn run() {
         }
         // More names than one answer of the service holds, listed and removed again.
         if show("out: make many", rw.create_directory_at("many".to_string()).await).is_some() {
-            if let Some(m) = show("out: open many", open(rw, "many", OpenFlags::DIRECTORY, READ | WRITE).await) {
+            if let Some(m) = show("out: open many", open(rw, "many", OpenFlags::DIRECTORY, READ | DescriptorFlags::MUTATE_DIRECTORY).await) {
                 let mut made = 0;
                 for n in 0..520 {
                     if open(&m, &format!("f{n:04}"), OpenFlags::CREATE | OpenFlags::EXCLUSIVE, WRITE).await.is_ok() {
