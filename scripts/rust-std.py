@@ -31,7 +31,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.join(ROOT, "rust-std")
 OUT = os.path.join(ROOT, "target", "rust-std")
 COPY = os.path.join(OUT, "library")
-TARGET = os.path.join(HOME, "x86_64-unknown-nacre.json")
+# The file's name is the target's, as build scripts read it: `target-lexicon`, which Cranelift and Wasmtime use,
+# refuses an unknown system (`x86_64-unknown-nacre`) and takes an unknown vendor. `target_os` is "nacre" either way.
+TARGET = os.path.join(HOME, "x86_64-nacre-none.json")
 # The digest of the pinned release's library/, and the outside crates its
 # build compiles: name, version, licence (their checksums are in the library's
 # Cargo.lock, which the digest covers).

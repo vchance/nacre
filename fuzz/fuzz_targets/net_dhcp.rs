@@ -12,7 +12,27 @@ use nacre_net::Mac;
 
 const MAC: Mac = Mac([2, 0, 0, 0, 0, 1]);
 
+/// Where the fixed part of a message ends, and its cookie: `parse` refuses a
+/// message without them, as nearly every random one is.
+const FIXED: usize = 236;
+const COOKIE: [u8; 4] = [99, 130, 83, 99];
+
 fuzz_target!(|data: &[u8]| {
+    // Without help, 30 million inputs in five minutes never got past the first
+    // checks (coverage 139 to 150, seven files of corpus). The top bit of the
+    // first byte says to pass them: a request or a reply, Ethernet's 6 bytes of
+    // address, the cookie and a message type, so that the options and what the
+    // client does with a message are reached.
+    let mut image = data.to_vec();
+    if image.len() >= FIXED + 4 + 3 && image[0] & 0x80 != 0 {
+        let kind = 1 + image[3] % 8;
+        image[0] = 1 + (image[0] >> 6 & 1);
+        image[1] = 1;
+        image[2] = 6;
+        image[FIXED..FIXED + 4].copy_from_slice(&COOKIE);
+        image[FIXED + 4..FIXED + 7].copy_from_slice(&[53, 1, kind]);
+    }
+    let data = &image[..];
     if let Ok(m) = dhcp::parse(data) {
         let mut buf = [0u8; 600];
         if !m.reply {

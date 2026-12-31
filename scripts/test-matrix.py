@@ -921,6 +921,18 @@ def check_memory(text, ram):
     return problems
 
 
+def check_files_budget(text, ram):
+    """The file service has the step of memory for this machine's (`FILES_PAGES`
+    in the root task): 32 MiB up to 384 MiB of RAM, 48 at 512, 64 above."""
+    said = re.findall(r"root: the file service (?:\(instance \d+\) )?has (\d+) MiB", text)
+    wanted = "32" if ram <= 384 else "48" if ram <= 512 else "64"
+    if "root: starting the file service" in text and not said:
+        return ["root did not say what the file service has"]
+    if any(had != wanted for had in said):
+        return [f"the file service has {said} MiB on {ram} MiB of RAM, wanted {wanted}"]
+    return []
+
+
 def check_places(text, least, free=None):
     """What root says of its table's places beside the shell
     (docs/design-one-kernel.md 4.1): at its fullest so far at least `least` of
@@ -6945,7 +6957,7 @@ def std_hello_case(elf):
           "a connection: Err(Unsupported)", "input: Err(Unsupported)", "the last line has no end of its own",
           posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
-        (["memory allocation of", "hello crashed", "> "], "run --mem 16M /bin/hello grow\r"),
+        (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
         (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run /bin/hello panic\r"),
         (["asked to panic", "hello crashed", "> "], None),
     ]
@@ -10642,7 +10654,21 @@ def full_faults_machine(usbnet=False):
                                    "rounds of ends of the file service, the storage driver, `net`, `vnet` and the USB "
                                    "programs while files come in; every file is read back on the host")
     # Three rounds of copies at the stick's pace: longer than the job gives.
-    return dict(machine, runner=run_full_faults, usbnet=False, timeout=900)
+    # With 1 GiB, so that the service's budget is the largest step's: the
+    # start and the restarts of a real machine. `x86-full-faults-usbnet` runs
+    # the same rounds on the small one.
+    command = list(machine["command"])
+    command[command.index("-m") + 1] = "1G"
+    return dict(machine, command=command, ram=mib("1G"), runner=run_full_faults, usbnet=False, timeout=900)
+
+
+def check_files_starts(text, ram):
+    """Every start of the supervised file service, the first and each after an
+    end of it, had the budget for this machine's memory."""
+    starts = len(re.findall(r"root: the file service \(instance \d+\) has \d+ MiB", text))
+    if starts < 2:
+        return [f"root said what the file service has for {starts} starts, wanted the first and a restart"]
+    return check_files_budget(text, ram)
 
 
 def run_full_faults(machine, name, log, timeout):
@@ -10750,6 +10776,7 @@ def run_full_faults(machine, name, log, timeout):
             if len(seen) != FAULT_ROUNDS or len(found) < FAULT_ROUNDS - (who == "netroot") or len(set(found)) != 1:
                 problems.append(f"{who}'s free slots after the rounds: {seen}")
         problems += check_places(text, FULL_USB_PLACES)
+    problems += check_files_starts(text, machine["ram"])
     problems += check_memory(text, machine["ram"]) + host_parts(disk) + host_check(disk)
     for file, body in wanted.items():
         problems += [f"on the host, {file}: {p[:200]}" for p in host_reads(disk, file, body)]
@@ -15765,6 +15792,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems += check_dma(text, machine.get("dma"), machine.get("edu", EDU_ADDRESS))
         problems += check_services(text, machine, window)
         problems += check_large(text, cores, machine["ram"])
+        problems += check_files_budget(text, machine["ram"])
     if PANIC.search(text):
         line = PANIC.search(text).group(0)
         problems.append(f"saw '{line}'")
