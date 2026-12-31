@@ -8419,6 +8419,7 @@ def run_wasm4(machine, name, log, timeout):
     files = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "bin/tool": component, "bin/old.cwasm": old, "bin/other": other,
              "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
              "bin/fake.cwasm": b"this is text, whatever its name says\n",
+             "comp/cli.cwasm": component,
              # A policy that lets the component write over /bin, where the runner is: refused, as for its own file and libraries.
              "etc/own.toml": ("[permissions]\nfs.write = [\"/bin/../bin\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode(),
              # A compiled component of 4 MiB and a little: more than the runner maps, less than a program may be (8 MiB).
@@ -8444,7 +8445,7 @@ def run_wasm4(machine, name, log, timeout):
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
         # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
-        (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /bin/cli.cwasm\r"),
+        (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
         (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
         # No --mem: 2 MiB cannot hold the runner, its stacks and the heap (8M was the least that ran in the sweep of 2026-12-31).
         (["needs more memory than this run has (2048 KiB)", "--mem 8M or more", "> "], "run --mem 8M /bin/cli.cwasm hello\r"),
