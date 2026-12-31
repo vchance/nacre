@@ -43,7 +43,7 @@ some ten nodes and, by hand, on a pool of 561,000 runs).
 One condition: a node written early must never go through `Space::release`,
 which would make its place free at once. The tree is frozen for the whole of
 the loop (no merging, no removing of a node, no collapse of the root), and
-`write_early` asserts it.
+`spill` asserts it.
 
 No change of the disk format or of the kernel ABI.
 
@@ -92,10 +92,8 @@ stays under the bound.
 
 ## Measured
 
-The most the file service's heap used through thinning and the giving up of a
-commit (it may map 30,208 KiB), with no client's data held in transactions.
-The commit given up freed nearly 32,768 runs, in a build that allowed one so
-large; the service keeps one of more than 16,384.
+The most the file service's heap used through thinning, clients full of data
+and the giving up of a commit (it may map 30,208 KiB):
 
 | runs at the opening | before | after |
 |---|---|---|
@@ -117,12 +115,15 @@ on a file: longest 1.6 s without early writing and 1.7 s with it, total 8.5 s
 both, five flushes more, the same node bytes written; at most 258 nodes held
 and not 994. (The first run of each pair reads a cold copy and is left out.)
 
-## What is still not bounded
+## The guard
 
-The map of free space grows with the runs, and nothing limits their number. So
-memory is not bounded in every case: clients may hold 8.5 MiB in transactions,
-and with that on a pool near 600,000 runs the service may still run out
-(calculated, not measured). A limit on the runs is separate work.
+The map of free space still grows with the runs, so the service stops making
+pieces at a level (`open::MOST_PIECES`): at 500,000 runs a capped grant stores
+no new chunk of less than 64 KiB as a run of its own, and at 600,000 nobody
+does. Removing and giving up history go on, for they are what makes room. The
+level is set by what the heap uses with 4 MiB to spare:
+`files/tests/bound_commit.rs`, with the daily run, holds the service to that.
+With 561,000 runs it used 21.4 MiB.
 
 ## The other trees
 

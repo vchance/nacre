@@ -24,6 +24,11 @@ pub(super) struct Ledger {
     /// badges are the root task's choice and the derived grants that are, so
     /// they are few.
     stored: BTreeMap<u64, u64>,
+    /// `Config::most_pieces`.
+    most_pieces: [u64; 2],
+    /// The runs there were at the first refusal for their number, until told.
+    refusal: Option<u64>,
+    refused: bool,
     /// What each of these grants changed since the last checkpoint, and the most
     /// tree nodes that each change can make it write.
     waiting: BTreeMap<u64, BTreeMap<Vec<u8>, u64>>,
@@ -74,6 +79,14 @@ impl Ledger {
         }
     }
 
+    pub fn new(most_pieces: [u64; 2]) -> Self {
+        Self { most_pieces, ..Self::default() }
+    }
+
+    pub fn take_refusal(&mut self) -> Option<u64> {
+        self.refusal.take()
+    }
+
     /// `grant` stored so much more.
     fn count(&mut self, grant: u64, bytes: u64) {
         let stored = self.stored.entry(grant).or_default();
@@ -84,6 +97,16 @@ impl Ledger {
     /// refusal, and the transaction may stay open.
     pub(super) fn admit<D: BlockDevice>(&mut self, fs: &mut Fs<D>, txn: &mut Txn) -> Result<(), Stop> {
         let cap = cap_mebibytes(self.grant) << 20;
+        // The drive's free space is held in memory, a run at a time: past so
+        // many runs, what would make more of them is not stored. Taking away
+        // goes on.
+        let pieces = fs.free_pieces();
+        if pieces >= self.most_pieces[usize::from(cap == 0)] && !txn.takes_away() && fs.stores_small(txn) {
+            if !self.refused {
+                (self.refused, self.refusal) = (true, Some(pieces));
+            }
+            return refuse(status::NO_SPACE);
+        }
         if cap != 0 && !txn.is_empty() {
             let (content, items) = fs.stores(txn);
             // Taking away needs room too, for the versions of the trees. So that

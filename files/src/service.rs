@@ -93,6 +93,9 @@ pub struct Config {
     /// Device reads after which a `LIST_STAT` answers
     /// (`proto::LIST_STAT_READS`).
     pub list_reads: u64,
+    /// The free and waiting runs at which a small chunk is no longer stored:
+    /// through a capped grant, and at all (`open::MOST_PIECES`).
+    pub most_pieces: [u64; 2],
 }
 
 impl Config {
@@ -109,6 +112,7 @@ impl Config {
         txn_share: proto::TXN_SHARE,
         txn_shared: proto::TXN_SHARED,
         list_reads: proto::LIST_STAT_READS,
+        most_pieces: crate::open::MOST_PIECES,
     };
 }
 
@@ -589,7 +593,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             fs: Some(fs),
             config,
             sessions: [const { None }; SESSIONS],
-            ledger: ledger::Ledger::default(),
+            ledger: ledger::Ledger::new(config.most_pieces),
             generation: 1,
             nonce: 0,
             derived: Vec::new(),
@@ -984,6 +988,19 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Err(RewireError::Open(error))
             }
         }
+    }
+
+    /// The bytes of the heap the open transactions of a session hold, for the
+    /// test of the budget.
+    #[doc(hidden)]
+    pub fn transactions_hold(&self, slot: usize) -> u64 {
+        self.sessions[slot].as_ref().map_or(0, |session| session.txns.iter().map(|open| open.txn.held()).sum())
+    }
+
+    /// The free and waiting runs there were when a small chunk was first
+    /// refused for their number, for a log: told of once.
+    pub fn take_pieces_refusal(&mut self) -> Option<u64> {
+        self.ledger.take_refusal()
     }
 
     /// Whether a request was resolved against a pool older than the one it

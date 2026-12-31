@@ -483,6 +483,10 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+/// See [`Fs::stores_small`].
+pub const SMALL_CHUNK: usize = 64 << 10;
+
+
 /// The most changed nodes of the pool's tree a checkpoint holds before it
 /// writes them (`docs/design-checkpoint-memory.md`); none for the suites that
 /// try it, so that every checkpoint of theirs writes early.
@@ -1629,6 +1633,18 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         (content, items)
+    }
+
+    /// Whether `txn` stores data shorter than [`SMALL_CHUNK`], which takes a
+    /// small run of blocks of its own.
+    pub fn stores_small(&self, txn: &Txn) -> bool {
+        txn.changes().any(|(_, over)| matches!(over, Change::Data(v) if !v.is_empty() && v.len() < SMALL_CHUNK))
+    }
+
+    /// The runs of adjoining blocks that are free or waiting for reuse: each
+    /// takes memory.
+    pub fn free_pieces(&self) -> u64 {
+        self.st.space.pieces()
     }
 
     /// The bytes of tree nodes that checkpoints of this open pool have written,
