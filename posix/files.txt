@@ -167,6 +167,7 @@ picolibc/libc/stdio/vfprintf.c
 picolibc/libc/stdlib/abs.c
 picolibc/libc/stdlib/local_s.h
 picolibc/libc/stdlib/local.h
+picolibc/libc/stdlib/mul_overflow.h
 picolibc/libc/string/local.h
 picolibc/libc/string/strerror.c
 picolibc/libc/string/string_private.h

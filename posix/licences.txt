@@ -110,6 +110,7 @@ picolibc/libc/include/sys/string.h no-notice
 picolibc/libc/include/wctype.h no-notice
 picolibc/libc/stdlib/abs.c no-notice
 picolibc/libc/stdlib/local.h no-notice
+picolibc/libc/stdlib/mul_overflow.h no-notice
 picolibc/libc/string/local.h no-notice
 picolibc/libc/string/strnlen.c no-notice
 ecd9d5d82280592070d5872810b3cd3c85c5d207c3d4521a7c39643d011ae4d4 not-a-notice lua/src/loadlib.c

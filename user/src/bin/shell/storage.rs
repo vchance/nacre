@@ -42,6 +42,7 @@ pub(super) fn said(error: Error) -> Failure {
         Error::Status(status::TOO_LARGE) => "too large",
         Error::Status(status::NO_SPACE) => "the disk is full",
         Error::Status(status::CONFLICT) => "another program changed it; try again",
+        Error::Status(status::NEVER_PURGE) => "that file is never purged: not handed over to be written, as what a program wrote would be kept for good",
         Error::Status(status::FULL | status::LATER) => "the file system is busy; try again",
         Error::Status(status::READ_ONLY) => "the file system takes no writes",
         Error::Status(status::CORRUPT) => "what is on the disk is damaged",
@@ -880,21 +881,30 @@ pub(super) const LIBRARY: Words = Words {
     large: "too much for --lib: 4 MiB at most, all libraries together",
 };
 
-/// A derived grant of the folders and files at `paths`, to be read, in their
-/// order (`docs/filesystem-service.md` 3.1): the capability a program opens its
+/// A derived grant of the folders and files at `paths`, each to be read or,
+/// where it says so, written too, in their order, storing `mebibytes` at most
+/// (`docs/filesystem-service.md` 3.1): the capability a program opens its
 /// session with, and the grant's number, for [`ungrant`].
-pub fn grant(paths: &[alloc::string::String], grant: u64) -> Result<(u64, u64), Failure> {
+pub fn grant(paths: &[(alloc::string::String, bool)], mebibytes: u64, grant: u64) -> Result<(u64, u64), Failure> {
     let mut session = open(grant)?;
     let made = (|| {
         let mut roots = alloc::vec::Vec::new();
-        for path in paths {
+        for (path, write) in paths {
             let handle = folder(&mut session, 0, path).map_err(said)?;
-            roots.push((handle, READING));
+            roots.push((handle, if *write { WRITING } else { READING }));
         }
-        session.derive(&roots, 0).map_err(said)
+        session.derive(&roots, mebibytes).map_err(said)
     })();
     let _ = session.close();
     made
+}
+
+/// The blocks of 4 KiB that are free on the pool.
+pub fn free_blocks(grant: u64) -> Result<u64, Failure> {
+    let mut session = open(grant)?;
+    let info = session.info().map_err(said);
+    let _ = session.close();
+    Ok(info?[2])
 }
 
 /// Takes the derived grant of `number` away, and any session of it. `false`
@@ -911,6 +921,9 @@ pub fn ungrant(number: u64, grant: u64) -> bool {
 /// Read, look up and list: what `--read` gives below a folder, or of a file.
 /// The file service's rights (`nacre_fs::Rights`).
 pub const READING: u64 = 0b1_1001;
+/// And write, append, create and remove: what `--write` gives. No history, no
+/// mapping, no grant and no administration.
+pub const WRITING: u64 = user::files::proto::GIVEN as u64;
 
 pub const TOO_MUCH: &str = "too much for --read: 4 MiB at most, all files together";
 
