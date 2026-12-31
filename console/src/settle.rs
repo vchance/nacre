@@ -1,37 +1,57 @@
 //! When the console writes its line again after the kernel cut it (a prompt,
-//! say, that a driver's line broke into). Written at once, it would come in
-//! the middle of the driver's next piece and tear the line; so it waits a
-//! short while, and a key ends the wait.
+//! or the shell's line of output), the decision, with no clock of its own.
+//! Written at once, it would come in the middle of a driver's next piece and
+//! tear that line, and be cut again (`files: timing: ...` after "made the
+//! folder "); so a cut line waits 50 ms from the cut, and a key ends the wait.
+//! Output that comes while it waits waits with it: that is the rule.
 //!
-//! The wait is 50 ms from the first cut. The kernel tells the console of a
-//! cut once, when the console's own line was open, and a line that waits is
-//! not open, so a later driver line is not reported and the wait cannot be
-//! made longer: there is no limit to keep, and a driver that talks for longer
-//! than the wait still has the prompt written into it. The log ring is what
-//! keeps a line whole (`docs/design-write-capability.md`).
+//! The kernel tells the console of a cut once, when the console's own line
+//! was open, and a line that waits is not open, so a later driver line is not
+//! reported: the wait is 50 ms from the *first* cut and cannot be made longer.
+//! A driver that talks for longer than that still has the line written into
+//! it; the log ring is what keeps a line whole.
+//!
+//! A line that was held with output behind it costs that output 50 ms. So
+//! that a driver which prints often cannot make a long listing crawl, the next
+//! 500 ms hold no such line again; a line with nothing behind it (a prompt) is
+//! always held. That is at most a tenth more time (50 of every 550 ms).
 
 /// How long after the cut the line waits: a line of 100 characters in pieces
 /// of 32 takes about 10 ms at 115200 baud.
 pub const QUIET: u64 = 50_000_000;
+/// After a line held with output behind it was let go, how long no such line
+/// is held again.
+pub const SPARE: u64 = 500_000_000;
 
-/// The decision, with no clock of its own: times are nanoseconds as the caller
-/// reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settle {
     due: Option<u64>,
     key: bool,
+    /// The wait that is on began with output waiting.
+    with_output: bool,
+    /// No line is held with output behind it before this.
+    spared_until: u64,
 }
 
 impl Settle {
     pub const fn new() -> Self {
-        Settle { due: None, key: false }
+        Settle { due: None, key: false, with_output: false, spared_until: 0 }
     }
 
-    /// The line was cut at `now`. A cut while one waits is the same wait.
-    pub fn cut(&mut self, now: u64) {
-        if self.due.is_none() {
-            self.due = Some(now.saturating_add(QUIET));
+    /// The line was cut at `now`, with or without output waiting behind it.
+    /// Whether it is held: false only for a line with output behind it in the
+    /// 500 ms after one like it was let go, which is written at once. A cut
+    /// while one waits is the same wait.
+    pub fn cut(&mut self, now: u64, output_waiting: bool) -> bool {
+        if self.due.is_some() {
+            return true;
         }
+        if output_waiting && now < self.spared_until {
+            return false;
+        }
+        self.due = Some(now.saturating_add(QUIET));
+        self.with_output = output_waiting;
+        true
     }
 
     /// A key was pressed: a line that waits is written at once. With nothing
@@ -42,7 +62,7 @@ impl Settle {
         }
     }
 
-    /// When the line is to be written, or `None` if no cut waits.
+    /// When the line is to be written, or `None` if none waits.
     pub fn due(&self) -> Option<u64> {
         self.due.map(|due| if self.key { 0 } else { due })
     }
@@ -52,9 +72,12 @@ impl Settle {
         self.due().is_some_and(|due| now >= due)
     }
 
-    /// The line was written: nothing waits.
-    pub fn done(&mut self) {
-        *self = Settle::new();
+    /// The line was let go at `now`: nothing waits.
+    pub fn done(&mut self, now: u64) {
+        if self.due.is_some() && self.with_output {
+            self.spared_until = now.saturating_add(SPARE);
+        }
+        (self.due, self.key, self.with_output) = (None, false, false);
     }
 }
 
@@ -74,44 +97,84 @@ mod tests {
     #[test]
     fn a_cut_is_written_again_after_the_quiet() {
         let mut s = Settle::new();
-        s.cut(100 * MS);
+        assert!(s.cut(100 * MS, false));
         assert_eq!(s.due(), Some(150 * MS));
         assert!(!s.ready(149 * MS));
         assert!(s.ready(150 * MS));
     }
 
     #[test]
-    fn a_cut_while_one_waits_is_the_same_wait() {
+    fn the_order_of_the_log_that_tore_the_shells_line() {
+        // The shell's "made the folder " is cut by a driver's line, with the
+        // shell's next output waiting behind it.
         let mut s = Settle::new();
-        s.cut(100 * MS);
-        s.cut(140 * MS);
-        assert_eq!(s.due(), Some(150 * MS));
+        assert!(s.cut(0, true));
+        // Three driver lines in pieces come, and the console is told of no
+        // more cuts, or of the same wait again.
+        for at in [10, 20, 30] {
+            assert!(s.cut(at * MS, true));
+            assert!(!s.ready(at * MS));
+        }
+        assert!(!s.ready(49 * MS));
+        // Then the shell's line goes whole.
+        assert!(s.ready(50 * MS));
+        s.done(50 * MS);
+        assert_eq!(s.due(), None);
+        // And another such cut within 500 ms is not held.
+        assert!(!s.cut(60 * MS, true));
+        assert!(!s.cut(549 * MS, true));
+        assert!(s.cut(550 * MS, true));
+    }
+
+    #[test]
+    fn a_prompt_alone_is_always_held() {
+        let mut s = Settle::new();
+        assert!(s.cut(0, true));
+        s.done(50 * MS);
+        assert!(s.cut(60 * MS, false));
+        assert_eq!(s.due(), Some(110 * MS));
+        // Let go with nothing behind it: nothing is spared by it.
+        s.done(110 * MS);
+        assert!(s.cut(120 * MS, false));
     }
 
     #[test]
     fn a_key_ends_the_wait_at_once() {
         let mut s = Settle::new();
-        s.cut(100 * MS);
+        s.cut(100 * MS, true);
         s.key();
         assert!(s.ready(101 * MS));
-        s.done();
+        s.done(101 * MS);
         assert_eq!(s.due(), None);
+        // A line let go by a key counts as let go.
+        assert!(!s.cut(200 * MS, true));
     }
 
     #[test]
     fn a_key_with_nothing_waiting_does_not_release_a_later_cut() {
         let mut s = Settle::new();
         s.key();
-        s.cut(100 * MS);
+        s.cut(100 * MS, false);
         assert_eq!(s.due(), Some(150 * MS));
     }
 
     #[test]
-    fn after_it_was_written_the_next_cut_waits_again() {
+    fn a_driver_that_cuts_every_60_ms_slows_a_listing_by_a_tenth_at_most() {
         let mut s = Settle::new();
-        s.cut(100 * MS);
-        s.done();
-        s.cut(400 * MS);
-        assert_eq!(s.due(), Some(450 * MS));
+        let mut held = 0;
+        let mut now = 0;
+        // Output is always waiting; the driver cuts the line every 60 ms.
+        while now < 2_000 * MS {
+            if s.cut(now, true) {
+                // Written when its time comes: the wait is the loss.
+                let due = s.due().unwrap();
+                held += due - now;
+                now = due;
+                s.done(now);
+            }
+            now += 60 * MS;
+        }
+        assert!(held <= 2_000 * MS / 10 + 50 * MS, "held {} ms of 2000", held / MS);
+        assert!(held >= 4 * 50 * MS - 50 * MS);
     }
 }

@@ -1239,7 +1239,9 @@ fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name(
         rest.is_empty()
     };
     let kinds = steps.len();
-    for takes in [0usize, 1, 2, usize::MAX] {
+    // Under Miri two sizes of port.
+    let ports: &[usize] = if cfg!(miri) { &[0, 1] } else { &[0, 1, 2, usize::MAX] };
+    for &takes in ports {
         for depth in 1..=if cfg!(miri) { 2u32 } else { 5 } {
             for mut code in 0..kinds.pow(depth) {
                 let mut sequence = Vec::new();

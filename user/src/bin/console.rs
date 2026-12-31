@@ -490,24 +490,29 @@ impl State {
             // Not the port of the kernel's log: written directly.
             Err(_) => Sent::Took(piece.iter().take_while(|&&byte| uart.send(byte)).count()),
         };
-        // A line the kernel cut is written again once nothing has cut it for
-        // a while, or a key was pressed (`Settle`): not in the middle of a
-        // driver's next piece, which it would tear.
+        // A line the kernel cut is written again 50 ms after the cut, or when
+        // a key was pressed (`Settle`): not in the middle of a driver's next
+        // piece, which it would tear.
         if self.transmit.is_held() && self.settle.ready(clock()) {
             self.transmit.release();
-            self.settle.done();
+            self.settle.done(clock());
         }
         if signalled {
             self.transmit.ask(&mut self.output, &mut send);
         }
-        let more = self.transmit.run(&mut self.output, &mut send);
-        uart.enable_interrupts(true, more);
+        let mut more = self.transmit.run(&mut self.output, &mut send);
         if self.transmit.noticed() != self.cuts_told {
             self.cuts_told = self.transmit.noticed();
-            self.settle.cut(clock());
+            // Held, unless a driver cuts it so often that output behind it
+            // would crawl: then it is written at once.
+            if self.transmit.is_held() && !self.settle.cut(clock(), !self.output.is_empty()) {
+                self.transmit.release();
+                more = self.transmit.run(&mut self.output, &mut send);
+            }
         }
+        uart.enable_interrupts(true, more);
         if !self.transmit.is_held() {
-            self.settle.done();
+            self.settle.done(clock());
         }
     }
 
