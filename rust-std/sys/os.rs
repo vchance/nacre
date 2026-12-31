@@ -3,8 +3,9 @@
 //! capability table, and gives no right the program does not already have.
 #![unstable(feature = "nacre_ext", issue = "none")]
 
-use crate::sys::pal::start;
-use crate::sys::pal::sys::started;
+// `sys` gives out what its platform layer has (`pub use pal::*`).
+use crate::sys::start;
+use crate::sys::sys::started;
 
 /// What a handle names, as `start::kind` numbers it.
 pub mod kind {
