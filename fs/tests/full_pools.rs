@@ -29,6 +29,8 @@ struct Seen { drops: u64, dropped: u64, cuts: u64, converted: u64, unhistoried: 
 fn run(seed: u64, mut version: u32, convert: bool, crash: bool, log: &mut String, seen: &mut Seen) -> Result<(), String> {
     let mut r = R(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let blocks = [300, 420, 700, 1500][r.n(4) as usize];
+    // A conversion needs room for the second tree: larger, and early.
+    let blocks = if convert { 2 * blocks + 600 } else { blocks };
     let kind = r.n(4);
     let new = Fs::format(MemDevice::new(blocks), FormatOptions { version, ..options() }).unwrap();
     let base = new.device().image().to_vec();
@@ -47,7 +49,7 @@ fn run(seed: u64, mut version: u32, convert: bool, crash: bool, log: &mut String
     for step in 0..if crash { 140 } else { 260 } {
         // A format 1 pool becomes format 2 part way, at a step of the seed's.
         // Or the first step after it where it goes.
-        if convert && !converted && step as u64 >= 10 + seed * 7 % 40 && fs.checkpoint().is_ok() && fs.convert().is_ok() {
+        if convert && !converted && step as u64 >= 10 + seed * 7 % 20 && fs.checkpoint().is_ok() && fs.convert().is_ok() {
             (version, converted) = (2, true);
             seen.converted += 1;
             seen.unhistoried += u64::from(!unhistoried.is_empty());
