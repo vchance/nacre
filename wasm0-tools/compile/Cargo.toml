@@ -1,0 +1,9 @@
+[package]
+name = "w0-compile"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+w0-engine = { path = "../../wasm0/engine" }
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "runtime", "component-model", "component-model-async", "pulley", "anyhow"] }

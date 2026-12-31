@@ -1,0 +1,7 @@
+# Tools of W0 that run on GitHub's Linux, with `std` and the compiler of Wasmtime. Never in an image.
+[workspace]
+members = ["compile"]
+resolver = "3"
+
+[profile.release]
+opt-level = 2

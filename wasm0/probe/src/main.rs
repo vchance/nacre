@@ -46,13 +46,21 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+fn zero() -> u64 {
+    0
+}
+fn nop() {}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    w0_engine::set_hooks(zero, nop);
     let engine = w0_engine::engine();
     if let Ok(engine) = &engine {
-        // SAFETY: not a file at all; the load must refuse it, and that is all this is for.
-        let loaded = unsafe { w0_engine::load(engine, black_box(&[])) };
-        black_box(&loaded);
+        // Not a file at all: the load must refuse it. The calls are here so that their code is in the program.
+        if let Ok(mut loaded) = w0_engine::load(engine, black_box(&[])) {
+            black_box(loaded.run_calc(&w0_engine::CalcParams { fib: 10, sieve: 100, checksum: 100 }).is_ok());
+            black_box(loaded.run_wait().is_ok());
+        }
     }
     black_box(&engine);
     loop {}

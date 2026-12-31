@@ -5,8 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
+w0-bench = { path = "../bench" }
 wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "component-model", "component-model-async", "pulley", "anyhow"] }
-
-[features]
-# Calls Config::target("pulley64"). It may need `cranelift` to exist; the job builds with and without it.
-target-call = []

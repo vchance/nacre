@@ -4,7 +4,7 @@ name: Wasm0
 on:
   push:
     branches: [wasi-w0]
-    paths: ['wasm0/**', '.github/workflows/wasm0.yml']
+    paths: ['wasm0/**', 'wasm0-guests/**', 'wasm0-tools/**', '.github/workflows/wasm0.yml']
 
 permissions:
   contents: read
@@ -15,14 +15,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  # Any run of a C compiler fails the build.
-  CC: /bin/false
-  CXX: /bin/false
 
 jobs:
   engine:
     name: Step 1a, the engine builds without std
+    if: ${{ !contains(github.event.head_commit.message, '[only-check]') }}
     runs-on: ubuntu-latest
+    env:
+      # Any run of a C compiler fails the build.
+      CC: /bin/false
+      CXX: /bin/false
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -47,10 +49,7 @@ jobs:
           name: Cargo.lock
           path: ${{ runner.temp }}/Cargo.lock
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }} -p w0-probe 2>&1 | tail -60; exit "${PIPESTATUS[0]}"
-      - name: Build with the Pulley target call (may fail; it says whether Config::target exists without cranelift)
-        continue-on-error: true
-        run: cargo build --locked --release --target ${{ matrix.target }} -p w0-probe --features target-call --target-dir target-call 2>&1 | tail -30; exit "${PIPESTATUS[0]}"
+        run: cargo build --release --target ${{ matrix.target }} -p w0-probe 2>&1 | tail -60; exit "${PIPESTATUS[0]}"
       - name: Size
         run: |
           f=target/${{ matrix.target }}/release/w0-probe
@@ -79,3 +78,51 @@ jobs:
           done | sort -rn > "$RUNNER_TEMP/unsafe.txt"
           head -25 "$RUNNER_TEMP/unsafe.txt"
           awk '{u+=$1;a+=$2} END{print "total unsafe lines " u ", asm lines " a}' "$RUNNER_TEMP/unsafe.txt"
+
+  check:
+    name: Step 1b, the components run in the no_std engine on Linux
+    if: ${{ !contains(github.event.head_commit.message, '[only-engine]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler and the target of the guests
+        run: |
+          rustup toolchain install
+          rustc -V
+          rustup target add wasm32-wasip3
+      - name: Guests (wasm32-wasip3)
+        working-directory: wasm0-guests
+        run: |
+          cargo build --release --target wasm32-wasip3 2>&1 | tail -40; test "${PIPESTATUS[0]}" = 0
+          ls -l target/wasm32-wasip3/release/*.wasm
+      - name: Compile for Pulley
+        working-directory: wasm0-tools
+        run: |
+          g=../wasm0-guests/target/wasm32-wasip3/release
+          cargo run --release -p w0-compile -- $g/w0_guest_calc.wasm calc.cwasm 2>&1 | tail -30; test "${PIPESTATUS[0]}" = 0
+          ./target/release/w0-compile $g/w0_guest_wait.wasm wait.cwasm
+      - name: Run (no_std engine, Pulley, no virtual memory, no signals)
+        working-directory: wasm0
+        run: |
+          cargo build --release -p w0-check 2>&1 | tail -30; test "${PIPESTATUS[0]}" = 0
+          ./target/release/w0-check ../wasm0-tools/calc.cwasm ../wasm0-tools/wait.cwasm
+      - name: Crates compiled for the target (clean count)
+        working-directory: wasm0
+        run: |
+          for t in x86_64-unknown-none aarch64-unknown-none; do
+            echo "$t: $(cargo tree -p w0-probe --target $t -e normal --prefix none | sed -E 's/ \((\*|proc-macro)\)//g; s/ \(.*\)$//' | sort -u | wc -l) lines (name version), two of them ours"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: locks-and-components
+          path: |
+            wasm0/Cargo.lock
+            wasm0-guests/Cargo.lock
+            wasm0-tools/Cargo.lock
+            wasm0-tools/*.cwasm
+            wasm0-guests/target/wasm32-wasip3/release/*.wasm

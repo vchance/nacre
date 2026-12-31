@@ -6,6 +6,3 @@ publish = false
 
 [dependencies]
 w0-engine = { path = "../engine" }
-
-[features]
-target-call = ["w0-engine/target-call"]
