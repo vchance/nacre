@@ -568,25 +568,35 @@ impl State {
             Some(Unread::NoBar)
         } else if past {
             Some(Unread::TooHigh)
-        } else if self.judge_span(at, (base, share::USB_REGISTERS as u64), &[]).is_err() {
-            // The value just read is the one judged and the one used.
-            Some(Unread::OnMemory)
         } else {
             None
         };
         if let Some(why) = why {
             return (share::Usb::unread(why), command, bar);
         }
+        // Its size is not known before the claim, since measuring writes, and
+        // another controller's registers may begin 16 KiB further on. So each
+        // page that is read is judged, just before, and not all that might be:
+        // the value read above is the one judged and the one used.
+        let refused = core::cell::Cell::new(false);
         let read = share::usb_check(interface, |offset| {
             assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
-            let at = base as usize + offset;
-            window::with_registers(0, at & !4095, |page| {
+            let place = base as usize + offset;
+            let page = place & !4095;
+            if refused.get() || self.judge_span(at, (page as u64, 4096), &[]).is_err() {
+                refused.set(true);
+                return u32::MAX;
+            }
+            window::with_registers(0, page, |page| {
                 // SAFETY: a memory BAR that its function decodes: device
                 // registers, mapped uncached for this read, and the offset is
                 // in the page. Only read.
-                unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
+                unsafe { page.add(place & 4095).cast::<u32>().read_volatile() }
             })
         });
+        if refused.get() {
+            return (share::Usb::unread(Unread::OnMemory), command, bar);
+        }
         (read, command, bar)
     }
 
