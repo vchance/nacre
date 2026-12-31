@@ -201,13 +201,23 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     // Every message names the volume (`docs/design-volumes.md` 7).
     let v = super::volumes::prefix(&mut session);
     // Asking for that took a call: nothing is changed after a Ctrl-C.
-    if !matches!(command, FileCommand::List(_) | FileCommand::Show(_)) && stop() {
+    if command.changes() && stop() {
         let _ = session.close();
         return Err(Failure::Said("interrupted"));
     }
     let done = match command {
         FileCommand::List(at) => list(&mut session, at.path, &mut stop, out),
-        FileCommand::Show(at) => show(&mut session, at.path, &mut stop, out),
+        FileCommand::Show(at) => {
+            let file = session.lookup(ROOT_HANDLE, 0, at.path).map_err(said);
+            file.and_then(|file| show(&mut session, file, &mut stop, out))
+        }
+        FileCommand::ShowVersion(at, number) => {
+            let file = past::then(&mut session, number, at.path);
+            file.and_then(|file| show(&mut session, file, &mut stop, out))
+        }
+        FileCommand::Versions(at) => past::versions(&mut session, at.path, &mut stop, out),
+        FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, &mut stop, out),
+        FileCommand::Info(at) => past::info(&mut session, at.path, &mut stop, out),
         FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
         FileCommand::Remove(at, is_folder) => remove(&mut session, &v, at.path, is_folder, out),
         FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
@@ -254,6 +264,8 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
                 writeln!(out, "/")?;
             } else {
                 match entry.state {
+                    // Changed since it was made: nothing more is asked for it.
+                    status::OK if entry.changed > entry.created => writeln!(out, "  {} bytes *", entry.size)?,
                     status::OK => writeln!(out, "  {} bytes", entry.size)?,
                     status::NOT_FOUND | status::REMOVED => writeln!(out, "  removed")?,
                     refused => return Err(said(Error::Status(refused))),
@@ -278,8 +290,7 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
     Ok(())
 }
 
-fn show(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
-    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+fn show(session: &mut Session, file: u64, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
     let mut offset = 0;
     let mut ended = true;
     loop {
@@ -337,6 +348,9 @@ impl Temporary {
 /// commit that is not durable yet is lost and the next transaction is not begun.
 /// `SLOW.ONE` in a file has it wait after the first commit too, which the
 /// service then makes durable: what is lost later leaves a hole behind it.
+#[path = "storage/past.rs"]
+mod past;
+
 #[cfg(feature = "usb-crash-test")]
 mod test {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -384,6 +398,8 @@ pub struct Incoming<'a> {
     prefix: String,
     /// Bytes of `written` that are in `txn`.
     in_txn: u64,
+    /// The name it takes has held something before.
+    past: bool,
 }
 
 impl<'a> Incoming<'a> {
@@ -398,7 +414,7 @@ impl<'a> Incoming<'a> {
         let prefix = super::volumes::prefix(&mut session);
         match Self::begin(&mut session, parent, name) {
             Ok((dir, temporary, file, txn)) => {
-                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
+                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0, past: false })
             }
             // The service has few sessions, and nothing else closes this one.
             Err(failure) => {
@@ -433,6 +449,11 @@ impl<'a> Incoming<'a> {
         remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
         let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
         Ok((dir, temporary, file, txn))
+    }
+
+    /// What it takes the place of is gone, but the name has versions.
+    pub fn has_a_past(&mut self) {
+        self.past = true;
     }
 
     /// `NAME:` of the volume it goes to.
@@ -483,7 +504,24 @@ impl<'a> Incoming<'a> {
         }
     }
 
+    /// Makes the file one that has changed since it was made, as `files` marks
+    /// one with versions: what is here is written, and then it is touched. A
+    /// file that replaces another is a new one, and would not be marked.
+    fn mark(&mut self) -> Result<(), Failure> {
+        self.session.commit(self.txn, true).map_err(said_of_change)?;
+        self.txn = self.session.begin().map_err(said)?;
+        if self.session.reopened {
+            return Err(Failure::Said(unmade(Unmade::Failed, true)));
+        }
+        self.session.truncate(self.file, self.txn, self.written + 1, false).map_err(said)?;
+        self.session.truncate(self.file, self.txn, self.written, false).map_err(said)?;
+        Ok(())
+    }
+
     fn take_place(&mut self) -> Result<(), Failure> {
+        if self.past || self.session.lookup(self.dir, self.txn, self.name).is_ok() {
+            self.mark()?;
+        }
         let (session, dir, txn) = (&mut self.session, self.dir, self.txn);
         remove_if_there(session, dir, txn, self.name).map_err(said)?;
         session.rename(dir, self.temporary.name(), dir, self.name, txn, false).map_err(said)?;

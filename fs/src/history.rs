@@ -170,6 +170,15 @@ impl<D: BlockDevice> Fs<D> {
         Ok(out)
     }
 
+    /// The newest kept commits older than `before` (0: than all that will
+    /// be), newest first, `limit` at most: each with the wall-clock time it
+    /// was made at, if there was one.
+    pub fn commits_before(&mut self, before: u64, limit: usize) -> Result<Vec<(u64, Option<i64>)>, Error> {
+        let end = if before == 0 { u64::MAX } else { before };
+        let found: Vec<u64> = self.commits.range(..end).rev().take(limit).copied().collect();
+        found.into_iter().map(|sequence| Ok((sequence, self.commit_record(sequence)?.stamp.wall))).collect()
+    }
+
     /// One kept commit.
     pub fn commit_info(&mut self, sequence: u64) -> Result<CommitInfo, Error> {
         let record: CommitRecord = self.commit_record(sequence)?;

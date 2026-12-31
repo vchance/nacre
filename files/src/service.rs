@@ -414,6 +414,117 @@ fn alive<D: BlockDevice>(fs: &mut Fs<D>, txn: Option<&mut Txn>, handle: &Handle)
     }
 }
 
+/// What `path` names from the folder `dir` in the view `at`, if anything.
+fn named<D: BlockDevice>(fs: &mut Fs<D>, at: &Handle, path: &str) -> Result<Option<proto::Past>, Stop> {
+    let found = match fs.lookup(None, at, path) {
+        Ok(found) => found,
+        Err(Error::NotFound | Error::NotDir) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let stat = fs.stat(None, &found)?;
+    let (kind, marks) = (kind_word(stat.kind) as u8, stat.flags.0);
+    Ok(Some(proto::Past { commit: 0, wall: i64::MIN, changed: stat.changed, size: stat.size, object: stat.id, kind, marks }))
+}
+
+/// `PAST`: fills `buffer` and answers (entries, bytes, where to go on).
+fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, reads: u64, buffer: &mut [u8]) -> Result<(u64, usize, u64), Stop> {
+    let (mut count, mut out) = (0, 0);
+    let mut put = |entry: proto::Past, buffer: &mut [u8]| {
+        buffer[out..out + proto::PAST_BYTES].copy_from_slice(&entry.encode());
+        (count, out) = (count + 1, out + proto::PAST_BYTES);
+    };
+    if before == 0
+        && let Some(now) = named(fs, dir, path)?
+    {
+        put(now, buffer);
+    }
+    let commits = fs.commits_before(before, proto::PAST_BATCH)?;
+    let whole = commits.len() < proto::PAST_BATCH;
+    let mut run: Option<proto::Past> = None;
+    let read = fs.device_reads();
+    let mut last = 0;
+    let mut stopped = false;
+    for (sequence, wall) in commits {
+        // One at least, so that the answers go on.
+        if last != 0 && fs.device_reads() - read >= reads {
+            stopped = true;
+            break;
+        }
+        last = sequence;
+        let here = match fs.open_at(dir, sequence) {
+            Ok(at) => named(fs, &at, path)?,
+            // The folder was not there.
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let here = here.map(|one| proto::Past { commit: sequence, wall: wall.unwrap_or(i64::MIN), ..one });
+        if let Some(ended) = run
+            && !here.is_some_and(|one| one.same(&ended))
+        {
+            put(ended, buffer);
+        }
+        run = here;
+    }
+    if let Some(run) = run {
+        put(run, buffer);
+    }
+    Ok((count, out, if whole && !stopped { 0 } else { last }))
+}
+
+/// `GONE`: what the commits, each against the one after it, had in the folder
+/// `dir` that it has not now.
+fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, reads: u64, buffer: &mut [u8]) -> Result<(u64, usize, u64), Stop> {
+    let folder = fs.stat(None, dir)?.id;
+    // The commit `cursor` against the one before it, then down from there.
+    let mut newer = match cursor & !proto::GONE_CUT {
+        0 => fs.commits_before(0, 1)?.first().map_or(0, |one| one.0),
+        commit => commit,
+    };
+    let older = fs.commits_before(newer, proto::PAST_BATCH)?;
+    let whole = older.len() < proto::PAST_BATCH;
+    let (mut count, mut out) = (0, 0);
+    let read = fs.device_reads();
+    let mut after = if cursor & proto::GONE_CUT == 0 { "" } else { after };
+    for (nth, (older, _)) in older.into_iter().enumerate() {
+        if nth != 0 && fs.device_reads() - read >= reads {
+            return Ok((count, out, newer));
+        }
+        let changes = fs.diff(older, newer)?;
+        let then = match fs.open_at(dir, older) {
+            Ok(then) => Some(then),
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let names = changes.into_iter().find(|change| change.id == folder).map(|change| change.names);
+        let mut names = names.unwrap_or_default();
+        names.sort_unstable();
+        let first = count;
+        for name in names {
+            let (Some(then), true) = (then.as_ref(), name.as_str() > after) else { continue };
+            if named(fs, dir, &name)?.is_some() {
+                continue;
+            }
+            let Some(had) = named(fs, then, &name)? else { continue };
+            let end = out + proto::GONE_BYTES + name.len();
+            if end > BUFFER {
+                // The rest of this pair with the next request.
+                return Ok((count, out, if count == first { newer } else { newer | proto::GONE_CUT }));
+            }
+            let record = &mut buffer[out..end];
+            record[..8].copy_from_slice(&older.to_le_bytes());
+            record[8..16].copy_from_slice(&had.size.to_le_bytes());
+            record[16..proto::GONE_BYTES].fill(0);
+            record[16] = had.kind;
+            record[17] = name.len() as u8;
+            record[proto::GONE_BYTES..].copy_from_slice(name.as_bytes());
+            (count, out) = (count + 1, end);
+        }
+        newer = older;
+        after = "";
+    }
+    Ok((count, out, if whole { 0 } else { newer }))
+}
+
 impl<D: BlockDevice + Clone> Service<D> {
     /// The service over an open pool, with no session.
     pub fn new(mut fs: Fs<D>, config: Config) -> Self {
@@ -1768,6 +1879,31 @@ impl<D: BlockDevice + Clone> Service<D> {
                     }
                 }
                 Ok(([(out / VERSION_BYTES) as u64, 0, 0, generation], out))
+            }
+            op::PAST => {
+                if input > PATH_MAX {
+                    return refuse(status::TOO_LARGE);
+                }
+                let path = String::from(text(&buffer[..input])?);
+                let dir = session.handle(a)?;
+                if !dir.rights().has(Rights::HISTORY) || dir.commit().is_some() {
+                    return refuse(status::DENIED);
+                }
+                past(fs, &dir, &path, b, self.config.list_reads, buffer)
+                    .map(|(count, out, next)| ([count, out as u64, next, generation], out))
+            }
+            op::GONE => {
+                if input > nacre_fs::format::NAME_MAX {
+                    return refuse(status::BAD_NAME);
+                }
+                let after = String::from(text(&buffer[..input])?);
+                let dir = session.handle(a)?;
+                if !dir.rights().has(Rights::HISTORY.with(Rights::LIST)) || dir.commit().is_some() {
+                    return refuse(status::DENIED);
+                }
+                alive(fs, None, &dir)?;
+                gone(fs, &dir, &after, b, self.config.list_reads, buffer)
+                    .map(|(count, out, next)| ([count, out as u64, next, generation], out))
             }
             op::AT_TIME => {
                 let handle = session.handle(a)?;

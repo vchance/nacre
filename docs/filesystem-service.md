@@ -210,6 +210,19 @@ request alone".
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 | 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
 | 37 | `UNDERIVE` | the grant's number | | | |
+| 38 | `PAST` | folder, commit to look below or 0, path bytes | the path | entries, bytes, commit to go on below or 0, generation | commit (8, 0: now), wall seconds (8), changed (8), size (8), object (8), kind (1), marks (1), 6 zero, for each |
+| 39 | `GONE` | folder, commit to ask with or 0, bytes of the name to start after | that name | entries, bytes, commit to ask with next or 0, generation | last commit (8), size (8), kind (1), name length (1), 6 zero, name, for each |
+
+`PAST` says what a path from the folder named: with 0 first what it names now,
+then in each kept commit, one entry for each run of commits that name the same
+object unchanged, with the run's oldest commit. Nothing is said for commits in
+which the path names nothing. `GONE` says names that the folder had in a kept
+commit and has not now; a name may come again. A top bit in the commit it
+answers means that the answer ended inside that commit: ask with it as it is,
+with the last name. What was removed since the last checkpoint is not there, so
+ask for `SYNC` first. Both look at 128 commits at most for one request, both
+need `HISTORY` (`GONE` `LIST` too) and a folder that is not fixed at a commit,
+and a derived grant never has the right.
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
