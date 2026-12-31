@@ -30,6 +30,7 @@ fn main() {
             println!("cli: flood flood flood flood flood flood flood flood");
         },
         Some("fs") => files::run(),
+        Some("leak") => files::leak(),
         Some("bench") => bench(),
         Some("pause") => {
             println!("cli: pausing");

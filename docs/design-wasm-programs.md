@@ -391,3 +391,10 @@ request.
 
 Not in part 3: the imports of a component said before the question (*needs / lacks*), a runner anywhere else, a second runner for core
 modules, anything of WASI 0.1 or 0.2.
+
+### The heap does not grow with calls (measured 2026-12-31)
+
+`cli leak` (run by `x86-full-wasm3`) makes the same call 1,000 and then 10,000 times (stat, open, a short read through a stream, a
+write to standard output, a 1 ms wait) and the runner says its mapped heap after each count. For every kind it was **4,428 KiB at both
+counts**: nothing is left behind by a call. The matrix goes red if 9,000 more calls map more than 64 KiB. The 8.3 MiB seen with
+`--mem 11M` failing is the 520-name test (all the names and their listing at once), not growth.
