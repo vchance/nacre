@@ -327,6 +327,42 @@ SQLite uses its own VFS on our handles, with exclusive locking. History is kept
 for each version of a file, so journals and temporary files must be created with
 `NO_HISTORY`.
 
+### 8.1 Stage 3, the files, as it is being built (2026-12-30)
+
+Together with stage 5 of `docs/design-volumes.md`, in three steps: **reading**,
+then writing, then `/vol` for a stick's folders. No kernel ABI and no disk
+format changes. What the sections above left open, and what was chosen:
+
+| Point | Chosen |
+|---|---|
+| The grant | `DERIVE` (`docs/filesystem-service.md` 3.1). One grant holds all of a program's folders on a volume, so it takes one of the 8 sessions and can rename between them |
+| Who enforces | The service, by handles. The library only picks the handle. A program that skips the library reaches the same objects |
+| `..` and absolute paths | Resolved by the library as text, from the top; `..` above the top is `ENOENT`. The service takes no `..` at all |
+| Two permissions, one inside another | The inner may add rights to the outer and never take away: the outer handle reaches the inner folder anyway. `run` refuses the other way round (step 2) |
+| Two names for one folder | Only a volume's alias and made name give two. The rule above is applied to the folder, not to the words |
+| Renamed or removed while held | Moved: still reached. Removed: `ENOENT`, **also for a file that is open**, which POSIX would let be read on; a new folder of the name is not reached |
+| The top folder, `.nacre` | Not handed over for writing, nor `.nacre` (step 2). In step 1 the top cannot be named at all |
+| What writing will allow | `--write` reads too. Create, write, truncate, remove, make folders, rename within and between written folders. Not history, not the never-purge mark, not the folder handed over itself. A folder that is not there is not made by `run` |
+| Space and history | A program's grant stores 64 MiB at most, `--space` to change it (step 2), so that no program fills the drive and pushes the history out |
+| Open files | 16 in a program (`EMFILE`), of 32 handles in its session |
+| Durability (step 2) | A `write` is all or nothing for each 64 KiB, and on the drive within 5 s; `fsync` is `SYNC`, `EIO` if it was lost; `close` promises nothing; `rename` over a file is one transaction. A full drive gives `ENOSPC` and keeps what was written before |
+| `unlink` of an open file (step 2) | As the table above: renamed to a hidden name, removed at the last `close`. One left by a program that was killed stays to be seen and removed; nothing sweeps |
+| A stick | Until step 3, only single files, copied before the program starts, so that pulling the stick changes nothing |
+| Times, numbers | `st_mtime` is 0: the service gives commit numbers. `st_ino` is made from the path |
+
+**Step 1, reading, is built:**
+
+- `run --read <path>` hands over a folder or a file of the pool; at most 4. A
+  program opens it by the path that was typed, resolved, and what is below it.
+  A file is read where it is, as large as it is, and not copied first.
+- `open`, `read`, `lseek`, `close`, `stat`, `fstat`, `access`, `opendir`,
+  `readdir`, `closedir`; `io.open` in Lua. What would change anything is
+  `EROFS`; what was not handed over is `ENOENT`.
+- Above what was handed over there are folders that list only the way to it:
+  with `--read /src/a`, `/` lists `src` and `/src` lists `a`.
+- There is no working folder but the top: `chdir` is not there.
+- SQLite, zlib and xz of section 12 are not part of these steps.
+
 ## 9. Security
 
 **The layer must never**
@@ -691,9 +727,10 @@ loader, and the Linux build of clang was not tried.**
   calling convention: the C is one archive of the program's own, and
   `scripts/posix-float.py` refuses a C object that takes anything from outside
   but the named integer and pointer functions.
-- `run --read <file>` hands over that file, read-only, 4 times at most and
-  4 MiB together; the program opens it by the path that was typed. Nothing else
-  can be opened, and nothing can be written, removed or renamed.
+- `run --read <file>` hands over that file, read-only, 4 times at most; the
+  program opens it by the path that was typed. Nothing else can be opened, and
+  nothing can be written, removed or renamed. (Since 8.1 a file of the pool is
+  not copied first; a stick's still is, 4 MiB together.)
 - No kernel image may hold a C program: `kernel/build.rs` and the matrix refuse
   the mark every one carries.
 - A program from a file has a first stack of 512 KiB: Lua's limit on its own

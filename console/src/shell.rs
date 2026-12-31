@@ -42,7 +42,7 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
 run --mem 8M </path> with that much memory, not 2 MiB
-run --read <file> </path>  and that file to open, read-only
+run --read <path> </path>  and that file or folder to read
 run --lib <file> </path>   and that shared library mapped into it
 ";
 
@@ -438,7 +438,7 @@ impl ParseError {
             ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
             ParseError::Option => "run has --mem, once, and --read and --lib, 4 times each at most",
-            ParseError::Read => "--read takes the path of a file: no / at its end, 32 names at most",
+            ParseError::Read => "--read takes the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",

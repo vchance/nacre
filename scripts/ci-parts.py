@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The two longest pull request checks, each in parts that run at once (ci.yml).
 
-    scripts/ci-parts.py host core|fs|usb|rest   the host tests of some crates
+    scripts/ci-parts.py host core|fs|files|usb|rest   the host tests of some crates
     scripts/ci-parts.py unsafe I/N              every N-th clippy run, from the I-th
     scripts/ci-parts.py --self-test             the parts together are everything, once
 
@@ -20,17 +20,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # What takes minutes has a part of its own: the scheduler's tests, the file
-# system's power cuts, and the USB controller's hubs.
+# system's power cuts, the file service's tests, and the USB controller's hubs.
+# On a pull request the file system's long tests run in a short form
+# (NACRE_SHORT, ci.yml).
 HOST = {
     "core": ["nacre-core"],
-    "fs": ["nacre-fs", "nacre-files"],
+    "fs": ["nacre-fs"],
+    "files": ["nacre-files"],
     "usb": ["nacre-xhci", "nacre-usb", "nacre-usbstor", "nacre-usbnic"],
 }
 # Run after the crates of the part.
 HOST_MORE = {
     "core": [],
     # The file system and its service must also build without std.
-    "fs": ["cargo build -p nacre-fs --lib --no-default-features", "cargo build -p nacre-files --lib"],
+    "fs": ["cargo build -p nacre-fs --lib --no-default-features"],
+    "files": ["cargo build -p nacre-files --lib"],
     # docs/design-usb.md stage U5: a fake stick and a hostile one, write build.
     "usb": ["cargo test -p nacre-usbstor --features write"],
     "rest": [

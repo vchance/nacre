@@ -7039,7 +7039,90 @@ def lib_machine(what, note):
     return dict(base, name=name, runner=run_posix, what=what, note=note, c=True)
 
 
-POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+# What x86-full-posix-files runs: Lua below the folders it was handed, and a
+# module in C that lists them and asks what is at a path.
+FILES_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local function first(path)
+  local f, why = io.open(path)
+  if not f then return why end
+  local line = f:read("l")
+  f:close()
+  return line
+end
+for _, path in ipairs { "/in/a", "in/sub/b", "/in/sub/../a", "/words", "/in/../secret/s", "/secret/s", "/in/../../in/a",
+                        "/in/a/", "/in/none", "/in/a/b" } do
+  print(path .. " = " .. first(path))
+end
+local f = io.open("/in/a")
+print("seek: " .. f:seek("end") .. " " .. f:seek("set", 2) .. " " .. f:read(3))
+f:close()
+print("write: " .. tostring(select(2, io.open("/in/a", "w"))))
+print("make: " .. tostring(select(2, io.open("/in/new", "w"))))
+print("elsewhere: " .. tostring(select(2, io.open("/new", "w"))))
+print("remove: " .. tostring(select(2, os.remove("/in/a"))))
+local whole = io.open("/in/big")
+local big = whole:read("a")
+whole:close()
+print("big: " .. #big .. " " .. tostring(big == string.rep("0123456789abcdef", 16384)))
+local function list(path)
+  local names, why = dir.list(path)
+  return names and table.concat(names, " ") or why
+end
+for _, path in ipairs { "/", "/in", "/in/sub", "/in/a", "/secret" } do
+  print("list " .. path .. ": " .. list(path))
+end
+local many = dir.list("/in/many")
+print("many: " .. #many .. " " .. many[1] .. " " .. many[#many])
+for _, path in ipairs { "/", "/in", "/in/a", "/in/a/", "/words", "/secret" } do
+  local what, size = dir.stat(path)
+  print("stat " .. path .. ": " .. tostring(what) .. " " .. tostring(size))
+end
+-- Handles go back: more opens than a session has of them.
+for _ = 1, 100 do assert(first("/in/sub/b") == "deeper") end
+-- And the descriptors run out as C says. The C library's buffers come from the
+-- same heap as Lua's strings, which only Lua gives back.
+big = nil
+collectgarbage()
+local held = {}
+repeat local g, why = io.open("/in/a") held[#held + 1] = g until not g or #held > 40
+print("held: " .. #held .. " " .. select(2, io.open("/in/a")))
+"""
+FILES_MANY = 300
+
+
+def posix_files_case(elf):
+    """Folders handed to a program: Lua and a module in C read below them, and a program that skips the C library
+    tries what it was not given. More runs than the service keeps grants for: each is taken away again."""
+    # A quarter of a MiB is read into a string: more than the 2 MiB a program gets when nothing is said.
+    run = "run --mem 8M --read /in --read /words --lib /lib/dir.so --read /files.lua /bin/lua /files.lua\r"
+    said = ["/in/a = first line", "in/sub/b = deeper", "/in/sub/../a = first line", "/words = alpha",
+            "/in/../secret/s = /in/../secret/s: No such file or directory", "/secret/s = /secret/s: No such file or directory",
+            "/in/../../in/a = /in/../../in/a: No such file or directory", "/in/a/ = /in/a/: Not a directory",
+            "/in/none = /in/none: No such file or directory", "/in/a/b = /in/a/b: Not a directory",
+            "seek: 11 2 rst", "write: /in/a: Read-only file system", "make: /in/new: Read-only file system",
+            "elsewhere: /new: No such file or directory", "remove: /in/a: Read-only file system",
+            "big: 262144 true",
+            "list /: in/ words files.lua", "list /in: a big many/ sub/", "list /in/sub: b",
+            "list /in/a: Not a directory", "list /secret: No such file or directory",
+            f"many: {FILES_MANY} a-file-with-a-name-of-some-length-000 a-file-with-a-name-of-some-length-{FILES_MANY - 1:03}",
+            "stat /: dir 0", "stat /in: dir 0", "stat /in/a: file 11", "stat /in/a/: nil Not a directory",
+            "stat /words: file 11", "stat /secret: nil No such file or directory",
+            "held: 16 /in/a: File descriptor value too large", posix_said(1, "lua", 0), "> "]
+    script = [(["nacre shell; type help", "> "], run), (said, "run --read /in /bin/check folders\r")]
+    checks = ["a file in the folder is found: ok", "no other handle names anything: ok", "no grant of its own: ok",
+              "opened again sixteen times: ok", "the last one answers: ok", posix_said(2, "check", 0), "> "]
+    again = "run --read /words /bin/check exit 0\r"
+    script.append((checks, again))
+    for number in range(3, 22):
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else None))
+    files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
+             "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
+             **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
+    return files, script
+
+
+POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
 def posix_machine(what, note):
@@ -7054,7 +7137,7 @@ def run_posix(machine, name, log, timeout):
     a USB stick instead, and is copied from it first, as a person would.
     `plugin`: a stick holds the library too."""
     what = machine["what"]
-    elf = lua_elf() if what == "lua" or what in LIB_CASES else startcheck_elf()
+    elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -7575,6 +7658,19 @@ def run_full_console(machine, name, log, timeout):
             if not prompt_is_back(output, wait):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             problems += rings_under_attack(output, wait, serial)
+            # How long the pictures of the kernel's strip took is in its log.
+            start_of_log = len(output())
+            serial("log\r")
+            for _ in range(80):
+                seen = len(output())
+                wait(lambda: LOG_MORE in output()[seen:] or "\n> " in output()[seen:], "a screenful of the log")
+                if LOG_MORE not in output()[seen:]:
+                    break
+                serial("\r")
+            said = re.findall(r"screen: the kernel's strip drawn [^\n]*", output()[start_of_log:])
+            if not said:
+                problems.append("the log does not say how long the kernel's strip took to draw")
+            print("\n".join(said[-3:]), flush=True)
             mark = len(output())
             serial("files VOLUME-0000:big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
@@ -13704,14 +13800,18 @@ class Monitor:
         # small buffer waiting on a slow machine.
         time.sleep(0.04)
 
-    def screen(self):
-        """What `read_screen` makes of the screen now."""
+    def picture(self):
+        """The screen now, as a PPM picture."""
         dump = self.path + ".ppm"
         self.command(f"screendump {dump}")
         with open(dump, "rb") as f:
             picture = f.read()
         os.remove(dump)
-        return read_screen(picture)
+        return picture
+
+    def screen(self):
+        """What `read_screen` makes of the screen now."""
+        return read_screen(self.picture())
 
 
 def load_font():
@@ -13727,7 +13827,7 @@ def load_font():
     return glyphs
 
 
-def read_screen(picture):
+def read_screen(picture, console_too=True):
     """(console, kernel strip, console inks, kernel inks) of a PPM picture
     (docs/terminal.md): the text of each, read with the font, and the colours
     (red, green, blue) its characters are drawn in. A cell is two colours, and
@@ -13760,7 +13860,8 @@ def read_screen(picture):
         return text.rstrip()
 
     inks, kernel_inks = set(), set()
-    console = [line(row * cell_height, inks) for row in range((height - strip) // cell_height)]
+    rows = (height - strip) // cell_height if console_too else 0
+    console = [line(row * cell_height, inks) for row in range(rows)]
     kernel = [line(height - strip + 4 + row * cell_height, kernel_inks) for row in range(5)]
     return "\n".join(console).rstrip(), "\n".join(kernel).rstrip(), inks, kernel_inks
 
@@ -13804,6 +13905,21 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
+def strips_shown(monitor, seconds):
+    """Pictures of the screen taken one after another for `seconds`, without
+    reading them: (the last one, the kernel's strip of each that differs)."""
+    end, strips = time.monotonic() + seconds, {}
+    while True:
+        picture = monitor.picture()
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+        width = int(header.group(1))
+        # The strip is the last lines of the picture: `read_screen`.
+        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+        strips.setdefault(picture[-high * width * 3:], picture)
+        if time.monotonic() >= end:
+            return picture, list(strips.values())
+
+
 def screen_script(monitor, process, log, timeout):
     """Carries out SCREEN_SCRIPT and writes the screens to the log; returns the
     problem, or None."""
@@ -13818,15 +13934,22 @@ def screen_script(monitor, process, log, timeout):
         # there: a line counts if it was on any of the screens looked at.
         no_serial = False
         while True:
-            console, kernel, inks, kernel_inks = monitor.screen()
-            no_serial |= "console: no serial port" in kernel
+            if typed is None:
+                # A line is in the strip for as long as four more take to be
+                # written, which is less than reading a picture does.
+                picture, shown = strips_shown(monitor, 0.5)
+                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
+                console, kernel, inks, kernel_inks = read_screen(picture)
+            else:
+                console, kernel, inks, kernel_inks = monitor.screen()
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.05 if typed is None else 0.2)
+            if typed is not None:
+                time.sleep(0.2)
         if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
@@ -13846,7 +13969,32 @@ def screen_script(monitor, process, log, timeout):
         return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
     if kernel_inks != {KERNEL_INK}:
         return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
-    return scroll_back(monitor, log)
+    return scroll_back(monitor, log) or crash_screen(monitor, log)
+
+
+def crash_screen(monitor, log):
+    """A panic (an NMI) takes the whole screen: the last lines written and
+    the report below them; returns the problem, or None."""
+    _, strip, *_ = monitor.screen()
+    # The lines of the strip that have been written: the newest last.
+    kept = [line for line in strip.split("\n") if line.strip("? ")]
+    monitor.command("nmi")
+    said = "kernel " + "panic: "
+    for _ in range(50):
+        console, *_ = monitor.screen()
+        if said in console:
+            break
+        time.sleep(0.2)
+    else:
+        return "the crash is not on the screen"
+    # Not the report itself: the log is searched for that word.
+    lines = console.split("\n")
+    at = next(n for n, line in enumerate(lines) if said in line)
+    with open(log, "a") as f:
+        f.write("--- the crash screen, above the report\n" + "\n".join(lines[:at]) + "\n")
+    if not kept or kept[-1] not in lines[:at]:
+        return f"the crash screen lacks the last line written before it, {kept[-1:]}"
+    return None
 
 
 def scroll_back(monitor, log):
@@ -15198,6 +15346,7 @@ def main():
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
