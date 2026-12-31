@@ -180,7 +180,7 @@ impl Jobs {
         };
         let mut now = None;
         if let Some(place) = place
-            && let Ok(file) = self.read_in(place, path, 0, storage::LIBRARY_MOST, &storage::PROGRAM)?
+            && let Ok(file) = self.read_in(place, path, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
         {
             now = Some(list::hash(read_bytes(0, &file)));
             let _ = user::delete(file.memory);

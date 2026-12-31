@@ -685,9 +685,14 @@ same test as the file service's largest:
 | under 512 MiB | 16 MiB | what of the 16 is free |
 | 512 MiB or more (machines of 1 GiB and up) | 64 MiB | what of the 64 is free |
 
-A program started without `--mem` is refused where a shell of 16 MiB would
-refuse it: the 48 MiB more are kept for programs asked for with it. A policy
-file's `memory` is not the person's asking and stays at 16 MiB at most.
+The 48 MiB more are kept for programs asked for with `--mem`: those are paid
+from them first, and the others share the first 16 MiB, the shell's own use
+included. A program started without `--mem` starts only if what is kept and not
+yet taken would still be free beside it. So it may start where a shell of 16 MiB
+would refuse it, because the running programs that were asked for took nothing
+from the 16. The TLS helper's 2 MiB is not checked in this way. A policy file's
+`memory` is not the person's asking: it counts as not asked for, and stays at
+16 MiB at most.
 
 A budget is taken from its parent when it is split, so a program that was let
 start has its memory until it ends; a shortage is said at the start. The

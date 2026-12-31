@@ -99,7 +99,8 @@ const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
 const LIBRARY_3: Spot = user::spot!(0x4a00_0000, PART);
 const LIBRARY_4: Spot = user::spot!(0x4b00_0000, PART);
 const LIBRARIES: [Spot; console::shell::LIBS] = [LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4];
-const PART: usize = storage::LIBRARY_MOST as usize + 4096;
+/// What a place for a library holds at most: the first is also where `library` reads a program.
+const PART: usize = storage::PROGRAM_MOST as usize + 4096;
 /// The names a fault's badge stands for: the images', and after them one for
 /// each job that is a file.
 const NAMED: usize = abi::boot::MAX_IMAGES + RUNNING;
@@ -314,6 +315,8 @@ struct OnStick {
 
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+/// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
+const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 64M; a policy file's memory does not count)";
 
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
 /// of a program: both are taken and given back at once.
@@ -419,6 +422,8 @@ struct Jobs {
     started: u64,
     ended: u64,
     failed: u64,
+    /// Whether the last start was refused for what is kept for `--mem`.
+    kept_back: bool,
     taken_back: u64,
     /// Whether `FILES` holds a grant.
     files: bool,
@@ -687,9 +692,12 @@ impl Jobs {
         let _ = self.out.flush();
         let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
-        // What a shell with more has beyond [`shell::PAGES`] is for programs
-        // that were asked for: one that was not is refused where a shell
-        // without it would refuse it. The check gives everything back.
+        // What a shell with more has beyond [`shell::PAGES`] is kept for
+        // programs that were asked for: those are paid from it first, and the
+        // others share the first `PAGES`, the shell's own use included. So one
+        // that was not asked for starts only if what is kept and not yet taken
+        // would still be free beside it. The check gives everything back.
+        self.kept_back = false;
         if start.asked == 0 && self.argument & WITH_MORE != 0 {
             let used: usize = self.jobs.iter().flatten().map(|job| job.asked).sum();
             let kept = (user::link::shell::PAGES_MORE - user::link::shell::PAGES).saturating_sub(used);
@@ -699,6 +707,7 @@ impl Jobs {
                 }
                 Err(error) => {
                     let _ = delete(lent);
+                    self.kept_back = true;
                     return Err(why(error));
                 }
             }
@@ -1456,7 +1465,9 @@ impl Jobs {
             on_stick,
             asked: launch.mem.filter(|_| !by_policy).map_or(0, |_| pages),
         };
+        self.kept_back = false;
         self.take_on(&start).map_err(|error| match error {
+            RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
             RunError::NoRoom => Refusal::Said(NO_ROOM),
             other => run_said(other),
         })
@@ -1952,7 +1963,11 @@ impl System for Jobs {
             }
             if let Some((image, index)) = embedded {
                 let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked };
-                return self.take_on(&start).map_err(run_said);
+                self.kept_back = false;
+                return self.take_on(&start).map_err(|error| match error {
+                    RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
+                    other => run_said(other),
+                });
             }
             let Some(file) = &program else {
                 return Err(Refusal::Said("no such program"));
@@ -2259,6 +2274,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         started: 0,
         ended: 0,
         failed: 0,
+        kept_back: false,
         taken_back: 0,
         argument,
         files: argument & WITH_FILES != 0,

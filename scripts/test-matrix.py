@@ -7869,12 +7869,24 @@ def limits_case(elf, large):
     (docs/filesystem-service.md, "The shell's memory"). `full8` is `check`
     with zeros after it, 8 MiB in all: what the loader does not read."""
     most = elf + bytes((8 << 20) - len(elf))
+    # A program that takes plugins, past the 4 MiB of a library, under two paths.
+    lua = lua_elf()
+    lua += bytes((9 << 19) - len(lua))
+    # A policy's memory is not asked for: on the large machine it is not paid from what is kept.
+    policy = ("[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
 
     def script_of(said):
         script = [
             (["nacre shell; type help", "> "], "run /bin/full8 exit 7\r"),
             (["argument 0: [/bin/full8]", posix_said(1, "full8", 7), "> "], "run /bin/over\r"),
-            (["too large a program: 8 MiB at most", "> "], "run --mem 6M /bin/check wait\r"),
+            (["too large a program: 8 MiB at most", "> "], "library add /lib/vector.so\r"),
+            # `library` reads a program of 8 MiB, and finds one by its content.
+            (["vector.so is added (sha256 ", "> "], "library needs /bin/full8\r"),
+            (["it needs no shared library", "> "], "library allow vector.so /bin/full8\r"),
+            (["/bin/full8 uses no shared libraries", "> "], "library deny vector.so /bin/full8\r"),
+            (["it may not use vector.so anyway", "> "], "library allow vector.so /bin/lua\r"),
+            (["may use vector.so", "> "], "library deny vector.so /bin/other\r"),
+            (["vector.so is denied to /bin/other", "will start without vector.so", "> "], "run --mem 6M /bin/check wait\r"),
             # The whole line: `type_script` also takes it with other text between its letters.
             ([], ("wait", lambda: "startcheck: waiting" in said())),
             ([], "\x1d"),
@@ -7885,7 +7897,9 @@ def limits_case(elf, large):
         if large:
             script += [
                 # What was asked for is not paid from the 16 MiB of the others.
-                ([posix_said(3, "full8", 5), "> "], "run --mem 65M /bin/check\r"),
+                ([posix_said(3, "full8", 5), "> "], "run --policy /etc/large.toml /bin/check\r"),
+                (["start it? y/n "], "y\r"),
+                (["with --mem it may have more", "> "], "run --mem 65M /bin/check\r"),
                 (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
                 ([posix_said(4, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
                 (["40000 KiB: got", posix_said(5, "check", 0), "> "], "run --mem 64M /bin/check\r"),
@@ -7902,7 +7916,9 @@ def limits_case(elf, large):
             ]
         return script
 
-    return {"bin/check": elf, "bin/full8": most, "bin/over": most + b"\0"}, script_of
+    files = {"bin/check": elf, "bin/full8": most, "bin/over": most + b"\0", "bin/lua": lua, "bin/other": lua,
+             "lib/vector.so": plugin_so("vector"), "etc/large.toml": policy}
+    return files, script_of
 
 
 POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
@@ -8068,6 +8084,8 @@ def run_posix(machine, name, log, timeout):
     if what.startswith("limits"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
+        if "cannot be read now" in text:
+            problems.append("`library deny` did not read a program of 8 MiB")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -17377,8 +17395,8 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
-        posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"),
-        limits_large_machine(),
+        dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
+        dict(limits_large_machine(), c=True),
         limits_restart_machine(),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
