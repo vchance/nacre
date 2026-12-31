@@ -6945,7 +6945,7 @@ def std_hello_case(elf):
           "a connection: Err(Unsupported)", "input: Err(Unsupported)", "the last line has no end of its own",
           posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
-        (["memory allocation of", "hello crashed", "> "], "run --mem 16M /bin/hello grow\r"),
+        (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
         (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run /bin/hello panic\r"),
         (["asked to panic", "hello crashed", "> "], None),
     ]
