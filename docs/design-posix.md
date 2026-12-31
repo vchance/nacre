@@ -147,8 +147,10 @@ no variable grants anything.
 4 MiB), as a read-only memory object laid out as any handed file is (its length, 8 bytes, and its bytes), under the name `input` (the
 kind `FILE`, so a program that reads files from the block finds it as it finds a stick's file; the shell refuses a `--read` of that name
 beside it). `run --output FILE` makes the one output: a memory object of the shell's own budget, 4 MiB and 8 bytes, handle `output`, kind
-`OUTPUT`, read and write; its first 8 bytes are the **capacity** (4 MiB, set by the shell), the program's bytes begin at offset 8, and
-the program puts the **length** in the first 8 bytes, last, before it ends with exit code 0. A block that holds an output is written as
+`OUTPUT`, read and write; its first 8 bytes are at first the **size of the whole object**, header included (4 MiB + 8, set by the shell), so
+the program's room is that less 8; its bytes begin at offset 8, and the program puts the **length** in the first 8 bytes, last, before it
+ends with exit code 0. A length of 0 is an empty file; a program that put none leaves the word above any length it may give, and the shell
+says "the program put nothing into its output" and writes nothing. A block that holds an output is written as
 **version 3** (the layout of version 2 with the count of libraries allowed to be 0) and no other is: a program that is given no output
 gets the same bytes as before. A program built for version 1 and 2 refuses a block of version 3 with its own version error, and the shell's
 line says that nothing was written; a program built for version 3 under an older shell finds no handle named `output` and says so.
@@ -157,7 +159,7 @@ What the shell does: before the start it checks the target (a folder is there, a
 estimate: 4 MiB and a megabyte over) and that the output is not the program itself, one of its libraries or the WebAssembly runner;
 `--output` goes with a program that is a file, not with `--policy` (refused for now, the file has no word for it), not with a
 compiled component, and not into a stick (it names the pool; with `default` on another volume it is refused). After the program has ended
-with exit code 0 the shell reads the length once (volatile, into a local) and checks it against the capacity **it kept in its own memory**,
+with exit code 0 the shell reads the length once (volatile, into a local) and checks it against the room **it kept in its own memory**,
 never against what the object says, copies each byte out of the object once, in pieces, and writes the file whole or not at all (as `copy`
 does: a file that is there is replaced, and the line says *replaced*). The target is looked at again at the write, because it can have
 changed: if it cannot be written the output is lost, and the shell says so with the reason. Any other end (a crash, `end`, another exit

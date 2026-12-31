@@ -94,12 +94,13 @@ pub mod kind {
     pub const NOTES: u32 = 7;
     /// The one output of the program (`run --output FILE`), named `output`: a memory object of the shell's, mapped with read and
     /// write, that is [`OUTPUT_HEADER`](super::OUTPUT_HEADER) + [`OUTPUT_MOST`](super::OUTPUT_MOST) bytes long. Its first 8 bytes,
-    /// little-endian, are the **capacity**, the most bytes the program may write, which the shell sets (4 MiB); the bytes the program
-    /// writes begin at offset 8; and the program puts the **length** it wrote in the first 8 bytes, over the capacity, **last**, when
-    /// it is all there and before it ends with exit code 0. The shell never reads the capacity back from the object (it keeps its
-    /// own) and reads the length once; a length above the capacity, or a program that ends otherwise than with code 0 (a crash, `end`,
-    /// another code), leaves no file. A program that ends with 0 and put no length leaves the capacity as it was, which is a length
-    /// of 4 MiB: it was told to put one. A block of version 3 is written for it and for nothing else.
+    /// little-endian, are at first the **size of the whole object**, header included, which the shell sets
+    /// ([`OUTPUT_HEADER`](super::OUTPUT_HEADER) + [`OUTPUT_MOST`](super::OUTPUT_MOST)); so the room for the program's bytes is that
+    /// size minus 8 (4 MiB). The bytes the program writes begin at offset 8; and the program puts the **length** it wrote in the first
+    /// 8 bytes, over the size, **last**, when it is all there and before it ends with exit code 0. A length of 0 is an empty file. The
+    /// shell never reads the size back from the object (it keeps its own) and reads the length once; a length above the room (and
+    /// the untouched word is always above it, by 8) or a program that ends otherwise than with code 0 (a crash, `end`, another code)
+    /// leaves no file, and the shell says which. A block of version 3 is written for it and for nothing else.
     pub const OUTPUT: u32 = 8;
     // The one input of the program (`run --input FILE`) is a [`FILE`] named `input`: the shell refuses a `--read` of a file that is handed
     // over under that name beside it, so that the name is the input's alone.

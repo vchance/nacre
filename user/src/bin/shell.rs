@@ -560,7 +560,12 @@ impl Jobs {
         let length = u64::from_le(unsafe { core::ptr::read_volatile(OUTPUT_AT.here() as *const u64) });
         if length > nacre_start::OUTPUT_MOST as u64 {
             let _ = delete(memory);
-            said(self, format_args!("{name}: nothing was written to {path}: it gave a length of {length} bytes, and the most is {}", nacre_start::OUTPUT_MOST));
+            if length == (nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST) as u64 {
+                // The word as the shell left it: no length was put.
+                said(self, format_args!("{name}: the program put nothing into its output; nothing was written to {path}"));
+            } else {
+                said(self, format_args!("{name}: nothing was written to {path}: it gave a length of {length} bytes, and the most is {}", nacre_start::OUTPUT_MOST));
+            }
             return;
         }
         let length = length as usize;
@@ -1619,9 +1624,10 @@ impl Jobs {
             let _ = delete(memory);
             return Err(self.cannot(format_args!("{no_room}")));
         }
-        // SAFETY: the object is mapped writable there, and nothing else touches it before the program has it. The capacity is what the
-        // program reads first; the shell does not read it back.
-        unsafe { (OUTPUT_AT.here() as *mut u64).write((nacre_start::OUTPUT_MOST as u64).to_le()) };
+        // SAFETY: the object is mapped writable there, and nothing else touches it before the program has it. The size of the whole
+        // object is what the program reads first: its room is that less 8, and the word is above any length it may give, so that a
+        // program that gave none is told from one that did. The shell does not read it back.
+        unsafe { (OUTPUT_AT.here() as *mut u64).write(((nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST) as u64).to_le()) };
         // The shell's own capability, which keeps the object when this one is deleted, and with it the mapping.
         let kept = derive(memory, rights::READ | rights::WRITE, 0);
         let _ = delete(memory);

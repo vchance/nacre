@@ -7928,7 +7928,7 @@ def posix_output_case(elf):
              "out/keep": b"kept\n", "out/old": b"old contents\n"}
     script = [
         (["nacre shell; type help", "> "], "run --output /out/made /bin/check output ok\r"),
-        ([f"output capacity {cap}", "check exited with code 0", "check: wrote 13 bytes to /out/made (made)", "> "], "show /out/made\r"),
+        ([f"output object {cap + 8} bytes, room {cap}", "check exited with code 0", "check: wrote 13 bytes to /out/made (made)", "> "], "show /out/made\r"),
         (["hello output", "> "], "run --output /out/made /bin/check output ok\r"),
         (["check: wrote 13 bytes to /out/made (replaced)", "> "], "run --output /out/x /bin/check output exit\r"),
         # Any other end writes nothing, and says so.
@@ -7936,6 +7936,9 @@ def posix_output_case(elf):
         (["no such file", "> "], "run --output /out/crash /bin/check output crash\r"),
         (["check crashed", "check: nothing was written to /out/crash", "> "], "run --output /out/over /bin/check output over\r"),
         (["check exited with code 0", f"it gave a length of {cap + 1} bytes, and the most is {cap}", "> "], "show /out/over\r"),
+        (["no such file", "> "], "run --output /out/none /bin/check output none\r"),
+        # No length put: not a file of zeros.
+        (["check exited with code 0", "check: the program put nothing into its output; nothing was written to /out/none", "> "], "show /out/none\r"),
         (["no such file", "> "], "run --output /nofolder/x /bin/check output ok\r"),
         # The target is looked at before the start: nothing started, nothing said of an exit.
         (["--output /nofolder/x: ", "> "], "run --output /bin/check /bin/check output ok\r"),

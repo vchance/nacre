@@ -155,9 +155,10 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
         return Ok(1);
     }
     let base = OUT.here() as *mut u8;
-    // SAFETY: the object is mapped there, and its first 8 bytes are the capacity, which the shell wrote.
-    let capacity = unsafe { base.cast::<u64>().read() } as usize;
-    writeln!(console, "startcheck: output capacity {capacity}")?;
+    // SAFETY: the object is mapped there, and its first 8 bytes are the size of the whole object, which the shell wrote.
+    let size = unsafe { base.cast::<u64>().read() } as usize;
+    let capacity = size.saturating_sub(8);
+    writeln!(console, "startcheck: output object {size} bytes, room {capacity}")?;
     // SAFETY (both): the object is mapped writable there for `capacity` bytes after its first 8; the length goes over the capacity, last.
     let put = |bytes: &[u8]| unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(8), bytes.len().min(capacity)) };
     let say = |length: usize| unsafe { base.cast::<u64>().write(length as u64) };

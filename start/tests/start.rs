@@ -231,3 +231,23 @@ fn every_cut_and_every_changed_byte_with_an_output() {
         }
     }
 }
+
+/// What a program built before version 3 checks of a block, as `length` did then: a block of version 3 is refused by it, by its own
+/// version error, before it reads anything else.
+fn old_length(header: &[u8]) -> Result<(), Error> {
+    if u64::from_le_bytes(header[..8].try_into().unwrap()) != MAGIC {
+        return Err(Error::Magic);
+    }
+    match u32::from_le_bytes(header[8..12].try_into().unwrap()) {
+        1 | 2 => Ok(()),
+        _ => Err(Error::Version),
+    }
+}
+
+#[test]
+fn a_program_built_before_version_3_refuses_it_by_its_own_error() {
+    assert_eq!(old_length(&sample()), Ok(()));
+    assert_eq!(old_length(&with_libraries()), Ok(()));
+    assert_eq!(old_length(&with_output(false)), Err(Error::Version));
+    assert_eq!(old_length(&with_output(true)), Err(Error::Version));
+}
