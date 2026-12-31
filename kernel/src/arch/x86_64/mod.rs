@@ -106,11 +106,12 @@ pub fn serial_try_write(bytes: &[u8]) -> usize {
 /// Writes `bytes` to the serial port alone.
 pub fn serial_break(bytes: &[u8]) {
     bytes.iter().for_each(|&byte| serial::put_raw(byte));
-    // A line a driver left open is open on the screen too: it ends there as well.
-    if bytes.contains(&b'\n') {
-        screen::feed(b'\n');
-        screen::flush();
-    }
+}
+
+/// Before a line of the kernel's or a program's under its name: the screen's
+/// row is ended if something is on it, whatever the serial line was told.
+pub fn screen_break() {
+    screen::end_row();
 }
 
 /// Writes to both the first serial port and the screen: QEMU shows the former,

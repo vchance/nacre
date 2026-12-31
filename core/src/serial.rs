@@ -205,9 +205,14 @@ impl SerialLine {
         }
         // A line of a driver's, through a print capability, is open: it is
         // ended first, and does not go on after this text without its name.
-        if self.program.take().is_some() {
+        // Only once both bytes of the line's end went: otherwise the line
+        // stays open, nothing of this text is taken, and the caller asks again.
+        if self.program.is_some() {
+            if write(b"\r\n") < 2 {
+                return (0, false);
+            }
+            self.program = None;
             self.program_bytes = 0;
-            let _ = write(b"\r\n");
         }
         let taken = write(bytes).min(bytes.len());
         for &byte in &bytes[..taken] {
@@ -244,6 +249,28 @@ impl SerialLine {
             return (Break { bytes: [0; 8], length: 0 }, false);
         }
         (self.kernel(), true)
+    }
+
+    /// Whether a line of a print capability's is open (a driver's).
+    pub fn driver_line_open(&self) -> bool {
+        self.program.is_some()
+    }
+
+    /// How many bytes of text a piece through a print capability with `badge`
+    /// may have: what is left of the open line of that badge up to 256, or 256
+    /// for a line that starts. So a line is never longer than 256 bytes of text.
+    pub fn room(&self, badge: u64) -> usize {
+        if self.program == Some(badge) && self.program_bytes < MAX_OPEN {
+            MAX_OPEN - self.program_bytes
+        } else {
+            MAX_OPEN
+        }
+    }
+
+    /// The open line of a print capability takes no more: the next piece starts
+    /// a line of its own.
+    pub(crate) fn end_open_line(&mut self) {
+        self.program_bytes = MAX_OPEN;
     }
 
     /// After the piece: whether it left the line open.

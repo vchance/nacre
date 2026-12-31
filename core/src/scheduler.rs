@@ -254,6 +254,10 @@ pub trait Host: Arch + crate::dma::DmaHost {
     }
     /// Writes `bytes` to it, and nowhere else, before a line of the log.
     fn serial_break(_bytes: &[u8]) {}
+    /// Before a line of the kernel's, or of a program under its name, starts:
+    /// a screen that has a row begun ends it, by what the screen itself shows
+    /// (its own column), and does nothing for a row that is empty.
+    fn screen_break() {}
 
     // The log and the screen, as the writer of `scheduler::output` uses them.
 
@@ -2362,6 +2366,7 @@ impl<H: Host> Scheduler<H> {
         // Deferred, the break is decided by the writer, in the order of the port.
         if !deferred {
             H::serial_break(console.kernel().bytes());
+            H::screen_break();
         }
         H::log(message);
         drop(console);

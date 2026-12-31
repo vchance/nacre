@@ -30,10 +30,10 @@ caller's memory lock), then:
 - **Bound**: copy at most 32 bytes under the world lock (was 256); the console lock is taken alone.
   With the tag below at most 40 bytes go out: about 3.5 ms at 115200 baud with the port draining, against
   22 ms. A stuck port is bounded by the per-byte cap on both architectures (part 1 gives AArch64 the
-  PC's). `rt` cuts a long print into pieces at newlines. The per-core admission count
+  PC's). `rt` cuts a long print into pieces of the size the kernel takes. The per-core admission count
   (`console_write()`) stays.
 - **Told from the kernel's lines**: if the capability's badge is not 0, each line the call starts is
-  preceded by `[` the badge as up to 7 printable ASCII characters `] ` (`abi::pack_name`-style). A
+  preceded by `[` the badge as up to 8 printable ASCII characters `] ` (`abi::pack_name`-style). A
   badge of 0 prints as today (for the test kernel, below). The call keeps the console's line state
   (`serial_break`) so a kernel line is never cut by a program's piece, and writes the tag at the start
   of each line even when pieces come from several programs. Bytes below 0x20 other than `\n` and `\t`,
@@ -82,7 +82,7 @@ Only `full` and the shell kernels tag.
   check, silently as above. Nothing is stored in the file today that says which ABI built it (review
   item 8, an owner decision, not part of this change). The kernel line in section 6 makes that visible.
 - C header (`posix/c`): `write` needs no change; the library's start code is rebuilt. `loader`, `scripts`
-  (`run-*.sh`, `make-image.py`): build only; `test-matrix.py` unchanged by section 4.
+  (`run-*.sh`, `make-image.py`): build only; `test-matrix.py` changes: it reads a tag off a line of a program's shape (`untag`), counts root's free slots with the print capability held (41, not 43), and has the `startcheck print` and old-program steps.
 - Waiting for a major version and tiny: nothing I would add. `boot::IMAGE_SLOTS` moves anyway.
 
 ## 6. A question for the owner (not built unless said)
@@ -133,8 +133,9 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   takes the text up to and including the first line break, or all of it if there is none, and says how many:
   the caller sends the rest with the next call (`rt::write` does). So nothing a program writes can start a
   line of its own, with no name, in the middle of a piece (`"x\n[kernel] net exited\n"` is two calls, each
-  tagged). Without a badge it takes all, and says so. One open line of a badge is at most 256 bytes: then it is
-  ended, and the next call begins a line with the name. When the console program writes (`CONSOLE_WRITE`) it
+  tagged). Without a badge it takes all, and says so. One open line of a badge is at most 256 bytes of text: the call that would pass it takes only what is left
+  (so the reply says less than was offered), the line is then ended, and the next call begins a line with the
+  name. Empty text takes 0. A line of 256 bytes is one line for the kernel; a terminal of 80 columns wraps it. When the console program writes (`CONSOLE_WRITE`) it
   ends a driver's open line first, and the driver's next piece begins a line with its name again.
 - **Children of a supervisor print under its name.** A copy of the root task (`usbroot`, `netroot`) hands on the
   capability it holds, badge and all, so what the programs it starts print is tagged with the copy's name.

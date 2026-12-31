@@ -79,6 +79,9 @@ pub fn serial_break(bytes: &[u8]) {
     program_output(bytes);
 }
 
+/// There is no screen of its own.
+pub fn screen_break() {}
+
 /// The physical address of `address`, which is in the kernel's image.
 #[cfg(feature = "shell")]
 pub fn kernel_physical(address: usize) -> usize {

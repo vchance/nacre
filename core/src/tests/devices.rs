@@ -897,3 +897,32 @@ fn a_drivers_open_line_is_ended_before_the_console_programs_text_and_does_not_go
     line.program(b"> ", |bytes| bytes.len());
     assert_eq!(line.tagged_start(7).0.bytes(), b"\r\n");
 }
+
+#[test]
+fn a_drivers_open_line_stays_open_until_both_bytes_of_its_end_went() {
+    let mut line = crate::serial::SerialLine::new();
+    line.tagged_start(7);
+    line.tagged_wrote(7, true, 5);
+    // A port that takes none, or one byte: nothing of the text is taken, the
+    // line stays open, and the caller asks again.
+    for room in [0usize, 1] {
+        let mut out = Vec::new();
+        let (taken, cut) = line.program(b"hi\n", |bytes| {
+            let n = bytes.len().min(room);
+            out.extend_from_slice(&bytes[..n]);
+            n
+        });
+        assert_eq!((taken, cut), (0, false), "port takes {room}");
+        assert_eq!(out.len(), room);
+        // Still the driver's: the next piece of it goes on with no new tag.
+        assert!(!line.tagged_start(7).1, "port takes {room}");
+    }
+    // Both bytes taken: ended, and the text goes.
+    let mut out = Vec::new();
+    let (taken, cut) = line.program(b"hi\n", |bytes| {
+        out.extend_from_slice(bytes);
+        bytes.len()
+    });
+    assert_eq!((taken, cut), (3, false));
+    assert_eq!(out, b"\r\nhi\n");
+}

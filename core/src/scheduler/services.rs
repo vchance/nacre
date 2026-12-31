@@ -84,6 +84,10 @@ impl<H: Host> Scheduler<H> {
                 (0, false)
             }
             Some(mut console) => {
+                // A half line of a driver's is ended on the screen too.
+                if console.driver_line_open() {
+                    H::screen_break();
+                }
                 let done = console.program(bytes, H::serial_try_write);
                 // Counted for admission only now that it has written, and
                 // with the console let go, whose rank is above the count's.
@@ -102,7 +106,9 @@ impl<H: Host> Scheduler<H> {
     /// and written under the console lock alone. A badged capability's text is
     /// a line of its own: the tag the badge makes before it, anything but
     /// printable ASCII as `?` (so that it cannot clear the screen, overwrite
-    /// the tag or pass for the kernel's), and a line's end if it lacks one.
+    /// the tag or pass for the kernel's). A call takes one line at most, and no
+    /// more than an open line has room for up to 256 bytes of text; a line
+    /// that lacks its end stays open for the next call of the same badge.
     pub(super) fn print(&self, i: usize, slot: u64, address: u64, length: u64) -> Option<Reply> {
         match self.print_text(i, slot, address, length) {
             Ok(Some(taken)) => Some(Ok(Some([status::OK, taken as u64, 0, 0, 0, 0, 0, 0]))),
@@ -148,7 +154,7 @@ impl<H: Host> Scheduler<H> {
         };
         let text = &text[..taken];
         if badge != 0 && text.is_empty() {
-            return Ok(Some(taken));
+            return Ok(Some(0));
         }
         self.console_write();
         if self.deferred.load(Acquire) {
@@ -157,16 +163,24 @@ impl<H: Host> Scheduler<H> {
             return Ok((pushed != Pushed::Full).then_some(taken));
         }
         let mut console = self.console.lock();
+        // And no more than an open line has room for: it ends at 256 bytes of
+        // text, and the rest goes with the next call, on a line of its own.
+        let text = if badge == 0 { text } else { &text[..text.len().min(console.room(badge))] };
         if badge == 0 {
             H::serial_break(console.kernel().bytes());
+            H::screen_break();
             H::output(text);
-            return Ok(Some(taken));
+            return Ok(Some(text.len()));
         }
         // A line is tagged where it starts, whatever the pieces it comes in:
         // a line that goes on in the next call is not tagged again, and one
         // that another program or the kernel interrupts is ended first.
         let (before, tagged) = console.tagged_start(badge);
         H::serial_break(before.bytes());
+        // A line that goes on keeps its row; one that starts has a row of its own.
+        if tagged {
+            H::screen_break();
+        }
         let mut line = [0; abi::print::TAG_MAX + 3 + abi::print::MAX];
         let mut n = 0;
         if tagged {
@@ -185,7 +199,7 @@ impl<H: Host> Scheduler<H> {
         }
         H::output(&line[..n]);
         console.tagged_wrote(badge, line[n - 1] != b'\n', text.len());
-        Ok(Some(taken))
+        Ok(Some(text.len()))
     }
 
     /// `ENTROPY_READ`.

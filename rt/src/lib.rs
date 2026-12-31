@@ -147,8 +147,10 @@ pub fn check(status: u64) -> Result<(), Error> {
 /// capability (`abi::PRINT_SLOT`, `call::PRINT`). Through a capability with a
 /// badge the kernel takes 32 bytes at a time and writes each call as a line of
 /// its own, so a longer text goes in pieces of that size once the kernel has
-/// said so. A program that holds none gets `Error::NoCapability`: there is no
-/// other way to print (`docs/design-write-capability.md`).
+/// said so (a piece of 256 without a badge, until a badge has refused one that
+/// long). A program that holds none writes to its sink (`set_sink`, which
+/// `user::program!` sets to the console it was lent) and gets `Error::NoCapability`
+/// if it has none (`docs/design-write-capability.md`).
 pub fn write(bytes: &[u8]) -> Result<(), Error> {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
     /// The capability takes only short texts: it has a badge.
@@ -161,7 +163,10 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
     let slot = abi::PRINT_SLOT as u64;
     let mut rest = bytes;
     while !rest.is_empty() {
-        let piece = if SHORT.load(Relaxed) { &rest[..rest.len().min(abi::print::MAX)] } else { rest };
+        // The most a capability with no badge takes, until one that has a
+        // badge has refused that: then the most it takes.
+        let most = if SHORT.load(Relaxed) { abi::print::MAX } else { abi::print::MAX_UNBADGED };
+        let piece = &rest[..rest.len().min(most)];
         match syscall(call::PRINT, [slot, piece.as_ptr() as u64, piece.len() as u64, 0]) {
             // The kernel says how much it took: through a badge, a line at most.
             Ok([taken, _]) => {
@@ -171,7 +176,9 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
                 }
                 rest = &rest[taken..];
             }
-            Err(Error::BadAddress) if !SHORT.load(Relaxed) && piece.len() > abi::print::MAX => SHORT.store(true, Relaxed),
+            // Another thread may have set `SHORT` meanwhile: the piece's own
+            // length says whether it was too long for a badge.
+            Err(Error::BadAddress) if piece.len() > abi::print::MAX => SHORT.store(true, Relaxed),
             Err(Error::NoCapability) => {
                 NONE.store(true, Relaxed);
                 return write_elsewhere(rest);

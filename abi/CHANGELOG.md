@@ -29,14 +29,21 @@ change; each change writes its own lines.
   `WRITE` did, and only the root task holds one, to hand on. The reply's first
   word after the status is how many bytes it took: through a badge, the text up
   to and including the first line break, or all of it; the caller sends the
-  rest with the next call.
+  rest with the next call. Empty text takes 0. A line that does not end in a
+  newline stays open: the next call with the same badge goes on in it with no
+  tag, until anyone else writes (another badge, an unbadged print, the console
+  program, the kernel) or the line has 256 bytes of text; the call that reaches
+  256 takes only what is left, and the next begins a line with the name. A
+  length above 32 through a badge is `BAD_ADDRESS`: that is how `rt` learns the
+  capability has a badge. A program started by a supervisor prints under the
+  supervisor's name.
 - `abi::PRINT_SLOT` (63, the last slot): where `rt` looks for the program's print capability. `rt::write` and `println!` use it; a program without
   one cannot print, and `rt`'s panic handler then faults on purpose, so the
   kernel's own fault line says where.
 - The metrics bucket and name of number 0, `write`, are `print`'s.
 
 **Limits** (written by the change that builds `LIMITS`, call 69): see its own
-section below when it is in.
+section below when it is in. 6.0 is complete only with that change (#205).
 
 ## 5.2 (2026-12-31): a driver may ask for MSI
 

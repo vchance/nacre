@@ -86,10 +86,10 @@ mod usbreport;
 mod usb;
 
 /// Whether the programs it starts print as lines of their own, each tagged
-/// with its name (`docs/design-write-capability.md`). Off: the test matrix
-/// anchors lines of the programs of the kernels with the shell (`^net: `),
-/// which a tag in front would break, so the tag waits for the matrix to take one.
-/// A program holding a badged capability passes it on with that badge, so only
+/// with its name (`docs/design-write-capability.md`). Off in the test kernels,
+/// whose programs have badge 0 and print untagged, as their matrix lines expect
+/// (`^net: `); on in the kernels with the shell, where the matrix reads a tag
+/// off a line of a program's shape (`untag`). A program holding a badged capability passes it on with that badge, so only
 /// the first root task may turn this on.
 static TAGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

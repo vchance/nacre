@@ -287,6 +287,11 @@ impl SerialLine {
         if badge == 0 {
             self.stage_break();
         } else {
+            // An open line has no room for all of it: it is ended first, so that
+            // none is longer than 256 bytes of text.
+            if length > self.room(badge) {
+                self.end_open_line();
+            }
             let (before, due) = self.tagged_start(badge);
             self.stage(before.bytes());
             tagged = due;
