@@ -255,8 +255,8 @@ fn a_full_table_and_a_full_kernel_refuse_and_take_nothing() {
         w.rig.ok(q, call::PORTS_CREATE, [given[0], 0x3f8 + k, 1, 0]);
     }
     w.refused(call::INTERRUPT_CREATE, [CONTROL, 52, 0, 0], status::NO_MEMORY);
-    // One given up makes room.
-    w.ok(call::DELETE, [4, 0, 0, 0]);
+    // One given up makes room (slot 4 is the print capability: the first of the rest is 5).
+    w.ok(call::DELETE, [5, 0, 0, 0]);
     w.line(52);
 }
 
