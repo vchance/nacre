@@ -199,3 +199,63 @@ fn shares_split_again_and_again_never_add_up_to_more_than_the_first_had() {
     assert_eq!(counts(&rig, budget), before);
     rig.check();
 }
+
+fn limits_call(rig: &mut Rig, p: usize, slot: u64, set: u64, counts: [u64; 3]) -> Outcome {
+    rig.call8(p, call::LIMITS, [slot, set, counts[0], counts[1], counts[2], 0, 0, 0])
+}
+
+#[test]
+fn limits_reads_what_a_budget_has_and_the_splitter_sets_it_within_what_its_own_has() {
+    let (mut rig, p, budget) = world();
+    rig.scheduler.global().objects.set_default_share(Some(abi::limits::DEFAULT as u32));
+    let before = counts(&rig, budget).0;
+    let (slot, sub) = split(&mut rig, p);
+    let word = |d, t, m| u64::from(slots::pack(d, t, m));
+    assert_eq!(limits_call(&mut rig, p, slot, 0, [0; 3]), Outcome::Reply([OK[0], word(1, 4, 0), word(1, 4, 0)]));
+    // More: taken from the parent's, which has plenty.
+    assert_eq!(limits_call(&mut rig, p, slot, 1, [2, 6, 1]), Outcome::Reply([OK[0], word(2, 6, 1), word(2, 6, 1)]));
+    assert_eq!(counts(&rig, budget).0, before - slots::pack(2, 6, 1));
+    // Less than it has used: refused. It has used nothing yet.
+    let q = rig.spawn(&[], sub);
+    assert_eq!(counts(&rig, sub).0, slots::pack(1, 5, 1));
+    assert_eq!(limits_call(&mut rig, p, slot, 1, [0, 6, 1]), failed(status::NO_MEMORY));
+    // Less, given back.
+    assert_eq!(limits_call(&mut rig, p, slot, 1, [1, 2, 0]), Outcome::Reply([OK[0], word(0, 1, 0), word(1, 2, 0)]));
+    assert_eq!(counts(&rig, budget).0, before - slots::pack(1, 2, 0));
+    let _ = q;
+    destroy(&mut rig, p, slot);
+    assert_eq!(counts(&rig, budget).0, before);
+    rig.check();
+}
+
+#[test]
+fn a_program_with_only_spend_cannot_raise_its_limit_nor_give_a_child_more_than_it_has() {
+    let (mut rig, p, _) = world();
+    rig.scheduler.global().objects.set_default_share(Some(slots::pack(2, 6, 0)));
+    let (slot, sub) = split(&mut rig, p);
+    let q = rig.spawn(&[], sub);
+    // Its own budget, in its table with `SPEND` alone.
+    assert_eq!(limits_call(&mut rig, q, B, 1, [9, 9, 9]), failed(status::NOT_PERMITTED));
+    assert_eq!(limits_call(&mut rig, q, B, 0, [0; 3]), Outcome::Reply([OK[0], u64::from(slots::pack(1, 5, 0)), u64::from(slots::pack(2, 6, 0))]));
+    // A budget it splits off has `DESTROY`, but is cut from its own.
+    let inner = rig.ok(q, call::SPLIT, [B, 20, 0, 0])[1];
+    let left = counts(&rig, sub).0;
+    assert_eq!(limits_call(&mut rig, q, inner, 1, [200, 0, 0]), failed(status::NO_MEMORY));
+    assert_eq!(counts(&rig, sub).0, left);
+    destroy(&mut rig, p, slot);
+    rig.check();
+}
+
+#[test]
+fn limits_refuses_what_is_not_a_call_of_its_form_and_a_budget_without_a_share() {
+    let (mut rig, p, _) = world();
+    assert_eq!(limits_call(&mut rig, p, B, 2, [0; 3]), failed(status::INVALID));
+    assert_eq!(limits_call(&mut rig, p, B, 1, [256, 0, 0]), failed(status::INVALID));
+    assert_eq!(rig.call8(p, call::LIMITS, [B, 0, 0, 0, 0, 1, 0, 0]), failed(status::INVALID));
+    // The root budget was split from nothing.
+    assert_eq!(limits_call(&mut rig, p, B, 1, [1, 1, 0]), failed(status::NOT_PERMITTED));
+    // A split in the copying mode took nothing from its parent: nothing to set.
+    let (slot, _) = split(&mut rig, p);
+    assert_eq!(limits_call(&mut rig, p, slot, 1, [1, 1, 0]), failed(status::NOT_PERMITTED));
+    rig.check();
+}

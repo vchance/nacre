@@ -179,6 +179,32 @@ fn start_parent(boot: &Boot, name: &str, argument: u64, capabilities: &[Give], p
     Some(child)
 }
 
+/// What a program may take of the kernel's fixed tables when the default of
+/// 1 domain, 4 threads and no DMA space is not enough: `[domains, threads,
+/// DMA spaces]`. The sum of what root gives out is at most the tables (16
+/// domains, 64 threads, 8 DMA spaces) and the rest is its reserve: a hostile
+/// program in the shell's share cannot touch any of it. A supervisor's share
+/// covers its own domain, its children and one restart's worth of nothing
+/// extra: it destroys the old budget before it makes the new.
+fn share_of(name: &str) -> Option<[u8; 3]> {
+    Some(match name {
+        "console" => [1, 3, 0],
+        // Itself and two programs of the shell's, each with the default share.
+        "shell" => [3, 12, 0],
+        "block" | "nvme" => [1, 3, 1],
+        "files" => [1, 5, 0],
+        // Itself, a card driver and `net`.
+        "netroot" => [3, 12, 1],
+        "vnet" | "igb" => [1, 3, 1],
+        "net" => [1, 3, 0],
+        // Itself, `xhci`, `usbkbd`, `usbdisk` and `usbread`.
+        "usbroot" => [5, 20, 1],
+        "xhci" => [1, 4, 1],
+        "usbdisk" => [1, 4, 0],
+        _ => return None,
+    })
+}
+
 /// As [`start_on_kept`], for a program whose image has another name.
 fn start_image_kept(
     image: &[u8],
@@ -197,6 +223,13 @@ fn start_image_kept(
             return None;
         }
     };
+    // What it may take of the kernel's fixed tables: the default (a domain, four
+    // threads, no DMA space) unless it needs more (`docs/design-program-limits.md` 4).
+    if let Some(counts) = share_of(name) {
+        if let Err(error) = user::set_limits(budget, counts) {
+            println!("root: {name} has the default share of the fixed tables, not {counts:?}: {error:?}");
+        }
+    }
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); abi::SLOTS];
     gives[..capabilities.len()].copy_from_slice(capabilities);
     // What it prints goes out as its own lines, tagged with its name, in a

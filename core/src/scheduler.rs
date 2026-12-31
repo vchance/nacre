@@ -2162,6 +2162,12 @@ impl<H: Host> Scheduler<H> {
         self.world.next_id(H::core())
     }
 
+    /// What a budget split from another gets of the fixed tables when nothing
+    /// says otherwise (`Objects::set_default_share`). At boot.
+    pub fn set_default_share(&self, share: Option<u32>) {
+        self.global().objects.set_default_share(share);
+    }
+
     /// The counters of threads, domains and calls.
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
@@ -3708,6 +3714,38 @@ impl<H: Host> Locked<'_, '_, H> {
         });
     }
 
+    /// `LIMITS`: reads or sets what the budget in `slot` may take of the fixed
+    /// tables (`abi::call::LIMITS`).
+    fn limits(&mut self, d: usize, slot: u64, set: u64, counts: [u64; 3]) -> Reply {
+        if set > 1 || counts.iter().any(|&count| count > abi::limits::MOST) {
+            return Err(status::INVALID);
+        }
+        // Setting needs the right the one that split the budget off has.
+        let needed = if set == 0 { rights::SPEND } else { rights::DESTROY };
+        let budget = self.capability(d, slot, needed, is_budget::<H>)?.object;
+        if set == 1 {
+            let [domains, threads, dma] = counts;
+            let new = abi::limits::pack(domains, threads, dma) as u32;
+            self.g.objects.set_slots(budget, new).map_err(|why| match why {
+                crate::object::LimitError::Gone => status::GONE,
+                crate::object::LimitError::NotPermitted => status::NOT_PERMITTED,
+                crate::object::LimitError::NoMemory => status::NO_MEMORY,
+            })?;
+        }
+        let account = self.g.objects.get(budget).and_then(Object::account).ok_or(status::NO_CAPABILITY)?;
+        let mask = crate::object::slots::MASK;
+        Ok(Some([
+            status::OK,
+            u64::from(account.slots_left & mask),
+            u64::from(account.slots_total & mask),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]))
+    }
+
     fn free_domain_slot(&self) -> Option<usize> {
         self.g.domains.iter().position(Option::is_none)
     }
@@ -4328,6 +4366,8 @@ impl<H: Host> Locked<'_, '_, H> {
             call::CONTEXT_NOTIFY => self.context_notify(d, a, b, c),
             call::CONTEXT_INFO if b != 0 => Err(status::INVALID),
             call::CONTEXT_INFO => self.context_info(d, a),
+            call::LIMITS if args[5..].iter().any(|&word| word != 0) => Err(status::INVALID),
+            call::LIMITS => self.limits(d, a, b, [c, args[3], args[4]]),
             call::DOMAIN_CEILING if args[3] != 0 => Err(status::INVALID),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b, c),
             call::DELETE => match self.delete(t, d, a) {

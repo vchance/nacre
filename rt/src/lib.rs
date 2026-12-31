@@ -817,6 +817,34 @@ pub fn split_at(budget: u64, pages: usize, slot: u64) -> Result<(), Error> {
     syscall(call::SPLIT, [budget, pages as u64, slot, 0]).map(drop)
 }
 
+/// What a budget may still take of the kernel's fixed tables, and what it was
+/// given: `[domains, threads, DMA spaces]` each (`call::LIMITS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub left: [u8; 3],
+    pub total: [u8; 3],
+}
+
+fn limits_of(left: u64, total: u64) -> Limits {
+    let bytes = |word: u64| [word as u8, (word >> 8) as u8, (word >> 16) as u8];
+    Limits { left: bytes(left), total: bytes(total) }
+}
+
+/// Reads what the budget in `budget` may take of the fixed tables: needs `SPEND`.
+pub fn limits(budget: u64) -> Result<Limits, Error> {
+    let [status, left, total, ..] = syscall8(call::LIMITS, [budget, 0, 0, 0, 0, 0, 0, 0]);
+    check(status).map(|()| limits_of(left, total))
+}
+
+/// Sets the totals of the budget in `budget`, which this program split off
+/// (it needs `DESTROY`), to `[domains, threads, DMA spaces]`, taking or giving
+/// back the difference from the budget it was split from.
+pub fn set_limits(budget: u64, counts: [u8; 3]) -> Result<Limits, Error> {
+    let [domains, threads, dma] = counts.map(u64::from);
+    let [status, left, total, ..] = syscall8(call::LIMITS, [budget, 1, domains, threads, dma, 0, 0, 0]);
+    check(status).map(|()| limits_of(left, total))
+}
+
 /// Destroys the budget in `budget` and everything it paid for, and every
 /// budget split from it (docs/teardown.md): needs `rights::DESTROY`, which the
 /// one who split it has. Capabilities to what went answer `Error::Gone` until

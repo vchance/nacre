@@ -716,6 +716,27 @@ pub mod call {
     /// text up to and including the first line break, or all of it if there is
     /// none (the caller sends the rest with the next call); with none, all.
     pub const PRINT: u64 = 68;
+    /// (budget, set, domains, threads, dma) -> (left, total): what a budget
+    /// may take of the kernel's fixed tables (version 6.0; `docs/design-program-limits.md`).
+    /// `left` and `total` are words of three counts, a byte each (domains,
+    /// then threads, then DMA spaces: `super::limits`), as are the three words given.
+    /// With `set` 0 it reads them: needs `rights::SPEND`. With `set` 1 it sets the
+    /// totals to the three words given, moving the difference between the budget
+    /// and the one it was split from, in one step: needs `rights::DESTROY`, which
+    /// the one that split it has and a program given only `SPEND` does not, so a
+    /// program cannot raise its own limit, nor that of a budget it splits off
+    /// beyond what it has. `NO_MEMORY` if the parent has less than the budget
+    /// is to gain, or the budget has used more than the new total; `NOT_PERMITTED`
+    /// for a budget that was not split from another or has no share of its own
+    /// (a kernel without `feature::LIMITS` has none); `INVALID` for `set` above 1,
+    /// a count above 255, or words past the fifth that are not 0; `GONE` if the
+    /// budget is being destroyed.
+    ///
+    /// A budget split off is given `limits::DEFAULT` of them, taken from its
+    /// parent's, or what its parent has if that is less. A domain, thread or
+    /// DMA space past what its budget has left is refused with `NO_MEMORY`,
+    /// the status a full table gave before.
+    pub const LIMITS: u64 = 69;
 }
 
 /// `call::PRINT`.
@@ -1161,6 +1182,9 @@ pub mod feature {
     /// Donation: `endpoint::DONATING`, `info::LENT` and `call::REPLY_INFO`
     /// (version 5.1).
     pub const DONATION: u64 = 131072;
+    /// `LIMITS` (call 69), and the counts of the fixed tables a budget has
+    /// (version 6.0).
+    pub const LIMITS: u64 = 262144;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -1179,7 +1203,25 @@ pub mod feature {
         | MESSAGE
         | REGIONS
         | DEADLINE
-        | DONATION;
+        | DONATION
+        | LIMITS;
+}
+
+/// `call::LIMITS`: a word of three counts.
+pub mod limits {
+    /// The word of counts of `domains`, `threads` and DMA spaces.
+    pub const fn pack(domains: u64, threads: u64, dma: u64) -> u64 {
+        domains | threads << 8 | dma << 16
+    }
+    /// What a budget split off has before it is set: its own domain, four
+    /// threads, no DMA space.
+    pub const DEFAULT: u64 = pack(1, 4, 0);
+    /// The most one count holds.
+    pub const MOST: u64 = 255;
+    /// The count of `lane` (0 domains, 1 threads, 2 DMA spaces) in `word`.
+    pub const fn lane(word: u64, lane: u32) -> u64 {
+        word >> (8 * lane) & MOST
+    }
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
