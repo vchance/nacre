@@ -596,7 +596,10 @@ impl Drop for Where<'_> {
 fn what_is_owed_is_counted_through_any_order_of_changes() {
     const CONTEXTS: usize = 12;
     const CHILDREN: usize = 2;
-    for seed in 1..=300u64 {
+    // Miri takes about a second a step: two short runs there, 300 of 300 steps
+    // natively.
+    let (seeds, steps) = if cfg!(miri) { (2, 60) } else { (300, 300) };
+    for seed in 1..=seeds {
         let (mut rig, p, _) = one();
         // Only the hold matters to a rate: 100 us unless set.
         let limits = crate::admit::Limits { hold: 100_000, reserve: 0 };
@@ -620,7 +623,7 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
         for o in &mut owed {
             make(&mut rig, o);
         }
-        for step in 0..300 {
+        for step in 0..steps {
             let k = random(CONTEXTS as u64) as usize;
             let c = random(CHILDREN as u64) as usize;
             // What was done, for a failure to say.
