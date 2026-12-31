@@ -973,3 +973,345 @@ fn an_empty_fill_still_asks() {
     assert_ne!(word.expect("seeded") & quality::SEEDED, 0);
     assert_eq!(entropy.totals().reads, 1);
 }
+
+/// A program with the print service (slot 0, `WRITE`), a read-only one (1),
+/// a badged one (2, the badge `shell`), and a page of its own at `TEXT`.
+const TEXT: u64 = crate::space::USER_BASE as u64 + 0x10_0000;
+
+fn printer() -> (Rig, usize) {
+    let mut rig = Rig::new(1024);
+    let print = rig.service(Service::Print);
+    let entropy = rig.service(Service::Entropy);
+    let memory = rig.memory(1);
+    let budget = rig.budget(64);
+    let p = rig.spawn(
+        &[
+            (print, rights::WRITE),
+            (print, rights::READ),
+            (memory, rights::READ | rights::WRITE),
+            (entropy, rights::READ),
+        ],
+        budget,
+    );
+    rig.ok(p, call::MAP, [2, TEXT, abi::access::READ_WRITE, 0]);
+    rig.ok(p, call::DERIVE, [0, rights::WRITE, abi::print::badge("shell"), 4]);
+    (rig, p)
+}
+
+fn put(rig: &Rig, p: usize, bytes: &[u8]) {
+    let object = rig.object_in(p, 2).unwrap();
+    let frame = rig.scheduler.global().objects.get(object).unwrap().page_address(0);
+    // SAFETY: the test's own page, mapped by the fake machine.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), crate::fake::host(frame) as *mut u8, bytes.len()) };
+}
+
+#[test]
+fn print_needs_the_service_and_the_right() {
+    let (mut rig, p) = printer();
+    put(&rig, p, b"hello\n");
+    assert_eq!(rig.call(p, call::PRINT, [9, TEXT, 6, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::PRINT, [3, TEXT, 6, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::PRINT, [2, TEXT, 6, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::PRINT, [1, TEXT, 6, 0]), failed(status::NOT_PERMITTED));
+    assert!(rig.world.output().is_empty());
+    rig.ok(p, call::PRINT, [0, TEXT, 6, 0]);
+    assert_eq!(rig.world.output(), b"hello\n");
+}
+
+#[test]
+fn an_unbadged_capability_prints_as_it_is_to_a_limit() {
+    let (mut rig, p) = printer();
+    put(&rig, p, b"\x1b[2Jroot: x");
+    rig.ok(p, call::PRINT, [0, TEXT, 11, 0]);
+    assert_eq!(rig.world.output(), b"\x1b[2Jroot: x");
+    assert_eq!(rig.call(p, call::PRINT, [0, TEXT, 257, 0]), failed(status::BAD_ADDRESS));
+    assert_eq!(rig.call(p, call::PRINT, [0, TEXT + 4090, 10, 0]), failed(status::BAD_ADDRESS));
+    assert_eq!(rig.call(p, call::PRINT, [0, 8, 4, 0]), failed(status::BAD_ADDRESS));
+}
+
+#[test]
+fn a_badged_capability_prints_tagged_lines_and_nothing_else() {
+    let (mut rig, p) = printer();
+    put(&rig, p, b"hi\tthere");
+    rig.ok(p, call::PRINT, [4, TEXT, 8, 0]);
+    // The line is open: the next call from the same badge goes on from there.
+    assert_eq!(rig.world.output(), b"[shell] hi\tthere");
+    // Escapes, a carriage return, bytes from 0x80 up and a delete are `?`: it
+    // cannot clear the screen, overwrite its tag or pass for the kernel's.
+    put(&rig, p, b"\x1b[2J\rroot: \x9b\xc3\xa9\x7f\n");
+    rig.ok(p, call::PRINT, [4, TEXT, 16, 0]);
+    assert_eq!(rig.world.output(), b"[shell] hi\tthere?[2J?root: ????\n".as_slice());
+    // At most 256 bytes, as without a badge.
+    assert_eq!(rig.call(p, call::PRINT, [4, TEXT, 257, 0]), failed(status::BAD_ADDRESS));
+    rig.ok(p, call::PRINT, [4, TEXT, 32, 0]);
+}
+
+#[test]
+fn a_badged_capability_keeps_its_badge() {
+    let (mut rig, p) = printer();
+    // Another badge is refused, and none keeps it.
+    let other = rig.call(p, call::DERIVE, [4, rights::WRITE, abi::print::badge("root"), 0]);
+    assert!(matches!(other, Outcome::Reply([status, ..]) if status != status::OK), "{other:?}");
+    let kept = rig.ok(p, call::DERIVE, [4, rights::WRITE, 0, 0])[1];
+    assert_eq!(rig.badge_in(p, kept), Some(abi::print::badge("shell")));
+    put(&rig, p, b"x");
+    rig.ok(p, call::PRINT, [kept, TEXT, 1, 0]);
+    assert_eq!(rig.world.output(), b"[shell] x");
+}
+
+#[test]
+fn a_line_is_tagged_once_and_ended_by_whoever_comes_between() {
+    let (mut rig, p) = printer();
+    let root = rig.ok(p, call::DERIVE, [0, rights::WRITE, abi::print::badge("root"), 0])[1];
+    put(&rig, p, b"ab");
+    rig.ok(p, call::PRINT, [4, TEXT, 2, 0]);
+    put(&rig, p, b"cd\n");
+    rig.ok(p, call::PRINT, [4, TEXT, 3, 0]);
+    assert_eq!(rig.world.output(), b"[shell] abcd\n");
+    // Another badge ends an open line and starts its own.
+    put(&rig, p, b"x");
+    rig.ok(p, call::PRINT, [4, TEXT, 1, 0]);
+    put(&rig, p, b"y\n");
+    rig.ok(p, call::PRINT, [root, TEXT, 2, 0]);
+    assert_eq!(&rig.world.output()[13..], b"[shell] x\r\n[root] y\n".as_slice());
+    // So does a line of the kernel's, or an untagged print.
+    put(&rig, p, b"z");
+    rig.ok(p, call::PRINT, [4, TEXT, 1, 0]);
+    rig.ok(p, call::PRINT, [0, TEXT, 0, 0]);
+    assert!(rig.world.output().ends_with(b"[shell] z\r\n"));
+    // A badged call with nothing in it writes nothing, tag included.
+    let before = rig.world.output().len();
+    rig.ok(p, call::PRINT, [4, TEXT, 0, 0]);
+    assert_eq!(rig.world.output().len(), before);
+}
+
+#[test]
+fn a_badged_call_takes_one_line_and_says_how_much() {
+    let (mut rig, p) = printer();
+    // A line break in the middle of a piece does not start a line with no name.
+    put(&rig, p, b"a\nroot: b\n");
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 10, 0])[1], 2);
+    assert_eq!(rig.world.output(), b"[shell] a\n");
+    put(&rig, p, b"root: b\n");
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 8, 0])[1], 8);
+    assert_eq!(rig.world.output(), b"[shell] a\n[shell] root: b\n");
+    // A break first, and several in a row: one at a time.
+    let before = rig.world.output().len();
+    put(&rig, p, b"\nroot: x\n");
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 10, 0])[1], 1);
+    put(&rig, p, b"\n\n\n");
+    for _ in 0..3 {
+        assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 3, 0])[1], 1);
+    }
+    assert_eq!(&rig.world.output()[before..], b"[shell] \n[shell] \n[shell] \n[shell] \n".as_slice());
+    // Without a badge it takes all, and says so.
+    put(&rig, p, b"a\nroot: b\n");
+    assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 10, 0])[1], 10);
+}
+
+#[test]
+fn an_open_line_is_ended_at_256_bytes_and_the_next_has_its_name() {
+    let (mut rig, p) = printer();
+    put(&rig, p, &[b'x'; 32]);
+    for _ in 0..8 {
+        assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 32);
+    }
+    rig.ok(p, call::PRINT, [4, TEXT, 32, 0]);
+    let output = rig.world.output();
+    // One tag, 256 bytes, an end, and a tag of the next line.
+    assert!(output.starts_with(b"[shell] xxxx"));
+    assert_eq!(output.windows(7).filter(|w| *w == b"[shell]").count(), 2);
+    assert!(output.ends_with(b"\r\n[shell] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+}
+
+#[test]
+fn a_line_ends_at_256_bytes_of_text_not_after_them() {
+    let (mut rig, p) = printer();
+    put(&rig, p, &[b'y'; 32]);
+    // Eight pieces of 30 are 240; the next may take only the 16 that are left.
+    for _ in 0..8 {
+        assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 30, 0])[1], 30);
+    }
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 16);
+    // The next starts a line with its name and takes its 32.
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 32);
+    let output = rig.world.output();
+    assert_eq!(output.windows(7).filter(|w| *w == b"[shell]").count(), 2);
+    let first = output.split(|&b| b == b'\r').next().unwrap();
+    // The tag is "[shell] ": 8 bytes, then exactly 256 of text.
+    assert_eq!(first.len(), 8 + 256);
+}
+
+#[test]
+fn empty_text_through_a_print_capability_takes_nothing() {
+    let (mut rig, p) = printer();
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 0, 0])[1], 0);
+    assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 0, 0])[1], 0);
+}
+
+/// Every order of eight kinds of write, up to five of them (two under Miri), with a serial port
+/// that takes 0, 1, 2 or all the bytes of a write: two badged writers (`a`,
+/// `b`), an unbadged one (`z`), a line of the kernel's (`q`), the console
+/// program (`c`). What the serial line carries and what the screen shows must
+/// keep a driver's text on rows that begin with its own name, and the console's
+/// text must go out in a bounded number of calls when the port takes any byte.
+#[test]
+fn whoever_writes_in_whatever_order_a_drivers_text_is_on_rows_with_its_own_name() {
+    let mut rig = Rig::new(2048);
+    let control = rig.control();
+    let print = rig.service(Service::Print);
+    let memory = rig.memory(1);
+    let budget = rig.budget(64);
+    let p = rig.spawn(
+        &[(control, rights::CONTROL), (print, rights::WRITE), (memory, rights::READ | rights::WRITE)],
+        budget,
+    );
+    rig.ok(p, call::MAP, [2, TEXT, abi::access::READ_WRITE, 0]);
+    rig.ok(p, call::DERIVE, [1, rights::WRITE, abi::print::badge("AA"), 3]);
+    rig.ok(p, call::DERIVE, [1, rights::WRITE, abi::print::badge("BB"), 4]);
+    let (a, b) = (3, 4);
+    let unbadged = 1;
+    let port = rig.ok(p, call::PORTS_CREATE, [0, 0x3f8, 8, 0])[1];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Print(u64, &'static [u8]),
+        Kernel,
+        Console(&'static [u8]),
+    }
+    let steps = [
+        Step::Print(a, b"a"),
+        Step::Print(a, b"a\n"),
+        Step::Print(b, b"b"),
+        Step::Print(unbadged, b"z\n"),
+        Step::Kernel,
+        Step::Console(b"c"),
+        Step::Console(b"c\n"),
+        // Only asking whether the line was cut: it writes and ends nothing.
+        Step::Console(b""),
+    ];
+    let words = |bytes: &[u8]| {
+        let mut all = [0u8; 16];
+        all[..bytes.len()].copy_from_slice(bytes);
+        [0, 8].map(|at| u64::from_le_bytes(all[at..at + 8].try_into().unwrap()))
+    };
+    let rows = |stream: &[u8]| -> Vec<Vec<u8>> {
+        let clean: Vec<u8> = stream.iter().copied().filter(|&byte| byte != b'\r').collect();
+        clean.split(|&byte| byte == b'\n').map(<[u8]>::to_vec).collect()
+    };
+    let has = |row: &[u8], byte: u8| row.contains(&byte);
+    let check = |stream: &[u8], what: &str, trail: &str| {
+        for row in rows(stream) {
+            let shown = String::from_utf8_lossy(&row).into_owned();
+            if has(&row, b'a') {
+                assert!(row.starts_with(b"[AA] "), "{what}: row {shown:?} has a's text with no name: {trail}");
+                assert!(!has(&row, b'b') && !has(&row, b'z') && !has(&row, b'c') && !has(&row, b'q'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'b') {
+                assert!(row.starts_with(b"[BB] "), "{what}: row {shown:?} has b's text with no name: {trail}");
+                assert!(!has(&row, b'a') && !has(&row, b'z') && !has(&row, b'c') && !has(&row, b'q'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'z') {
+                assert!(!has(&row, b'a') && !has(&row, b'b') && !has(&row, b'c'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'c') {
+                assert!(!has(&row, b'a') && !has(&row, b'b') && !has(&row, b'z'), "{what}: {shown:?}: {trail}");
+            }
+            if has(&row, b'q') {
+                assert!(row.starts_with(b"[kernel] "), "{what}: {shown:?}: {trail}");
+            }
+        }
+    };
+    let console = |rig: &mut Rig, text: &[u8], all: bool| {
+        let mut rest = text;
+        let mut calls = 0;
+        // With a port that takes something a call, it goes out in a few calls.
+        // An empty write is one call.
+        while (!rest.is_empty() || calls == 0) && calls < 8 {
+            let [low, high] = words(rest);
+            let r = rig.ok(p, call::CONSOLE_WRITE, [port, rest.len() as u64, low, high]);
+            rest = &rest[(r[1] as usize).min(rest.len())..];
+            calls += 1;
+            if !all {
+                return true;
+            }
+        }
+        rest.is_empty()
+    };
+    let kinds = steps.len();
+    // Under Miri two sizes of port.
+    let ports: &[usize] = if cfg!(miri) { &[0, 1] } else { &[0, 1, 2, usize::MAX] };
+    for &takes in ports {
+        for depth in 1..=if cfg!(miri) { 2u32 } else { 5 } {
+            for mut code in 0..kinds.pow(depth) {
+                let mut sequence = Vec::new();
+                for _ in 0..depth {
+                    sequence.push(steps[code % kinds]);
+                    code /= kinds;
+                }
+                rig.world.serial_takes(takes);
+                rig.world.clear_streams();
+                for step in &sequence {
+                    match *step {
+                        Step::Print(slot, text) => {
+                            let mut rest = text;
+                            while !rest.is_empty() {
+                                put(&rig, p, rest);
+                                let r = rig.ok(p, call::PRINT, [slot, TEXT, rest.len() as u64, 0]);
+                                assert!(r[1] > 0);
+                                rest = &rest[r[1] as usize..];
+                            }
+                        }
+                        Step::Kernel => rig.scheduler.log(format_args!("q")),
+                        Step::Console(text) => {
+                            assert!(console(&mut rig, text, takes >= 1), "{sequence:?}, port takes {takes}: the console's text did not go out in 8 calls");
+                        }
+                    }
+                }
+                let trail = format!("{sequence:?}, port takes {takes}");
+                check(&rig.world.trace(), "serial", &trail);
+                check(&rig.world.screen(), "screen", &trail);
+                // Back to a clean line: the kernel's line ends whatever is open,
+                // and a console call takes the note that the line was cut.
+                rig.world.serial_takes(usize::MAX);
+                rig.scheduler.log(format_args!("q"));
+                let [low, high] = words(b"");
+                rig.ok(p, call::CONSOLE_WRITE, [port, 0, low, high]);
+            }
+        }
+    }
+    rig.check();
+}
+
+#[test]
+fn a_line_of_200_characters_goes_in_one_call_and_nobody_breaks_it() {
+    let (mut rig, p) = printer();
+    let mut line = vec![b'a'; 200];
+    line.push(b'\n');
+    // The page holds it: one call takes all of it, the newline too.
+    put(&rig, p, &line);
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 201, 0])[1], 201);
+    // Another badge and the unbadged one after it: each its own line.
+    put(&rig, p, b"b\n");
+    rig.ok(p, call::DERIVE, [0, rights::WRITE, abi::print::badge("other"), 5]);
+    assert_eq!(rig.ok(p, call::PRINT, [5, TEXT, 2, 0])[1], 2);
+    assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 2, 0])[1], 2);
+    let output = rig.world.output();
+    let mut want = b"[shell] ".to_vec();
+    want.extend_from_slice(&line);
+    assert!(output.starts_with(&want), "the line is whole and first");
+    assert!(output.ends_with(b"[other] b\nb\n"));
+}
+
+#[test]
+fn a_line_of_200_with_no_end_stays_open_and_an_unbadged_print_ends_it_whole() {
+    let (mut rig, p) = printer();
+    put(&rig, p, &[b'c'; 200]);
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 200, 0])[1], 200);
+    // An unbadged print, empty or not, is someone else writing: it ends the line.
+    put(&rig, p, b"z\n");
+    rig.ok(p, call::PRINT, [0, TEXT, 2, 0]);
+    let output = rig.world.output();
+    assert!(output.starts_with(b"[shell] cccc"));
+    assert!(output.windows(6).any(|w| w == b"cc\r\nz\n"), "ended whole");
+}

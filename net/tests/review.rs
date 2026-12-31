@@ -379,3 +379,17 @@ fn s8_the_stop_badge_is_no_grant() {
     assert_eq!(s.info(grant::STOP_BADGE).map(|_| ()), Err(Status::Denied));
     assert_ne!(grant::STOP_BADGE, s.root_badge());
 }
+
+// ---- a prefix of 0 ----
+
+#[test]
+fn a_prefix_of_zero_does_not_overflow_a_shift() {
+    // The whole address space is the subnet: the host part is all 32 bits. Opening a socket to a
+    // peer asks whether it is a single host, which once shifted by 32.
+    let mut s = Stack::new(Config { mac: ME, ip: US, prefix: 0, gateway: GW }, [7; 32]);
+    s.link(true);
+    let (n, token, root) = session(&mut s);
+    let g = s.derive(root, Spec { roles: role::UDP, sockets: 2, ..Spec::everything(0) }.pack()).unwrap();
+    s.add_grant(n, token, g).unwrap();
+    assert!(s.udp_open(n, g, 7000, Some((Ipv4Addr([10, 0, 2, 9]), 80))).is_ok());
+}

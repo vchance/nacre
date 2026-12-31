@@ -8,10 +8,10 @@ work, 2026-12-31; no format or ABI change.
 The pool's own tree is copy-on-write, and every node a checkpoint changes is
 held in memory until the flush at its end. The free table has an entry for
 every run of free space. Once a checkpoint's changes are a few thousand and
-spread over it, they change every node of it. Measured in the file service's
-heap (29.5 MiB):
+spread over it, they change every node of it. Measured as the most the file
+service's heap used (it may map 29.5 MiB):
 
-| runs | changed nodes held | heap peak | at the opening |
+| runs | changed nodes held | heap used at most | at the opening |
 |---|---|---|---|
 | 123,000 | 413 | 15.9 MiB | 4.5 MiB |
 | 249,000 | 876 | 24.0 MiB | 5.5 MiB |
@@ -92,14 +92,18 @@ stays under the bound.
 
 ## Measured
 
-The file service's heap through thinning, clients full of data and the giving
-up of a commit (30,208 KiB to map):
+The most the file service's heap used through thinning, clients full of data
+and the giving up of a commit (it may map 30,208 KiB):
 
-| runs at the opening | heap used at most, before | after | mapped, after |
-|---|---|---|---|
-| 123,000 | 15.9 MiB | 15.9 MiB | 15.9 MiB |
-| 249,000 | 24.0 MiB | 17.0 MiB | 19.9 MiB |
-| 561,000 | 33.2 MiB (over) | 20.8 MiB | 27.9 MiB of 29.5 |
+| runs at the opening | before | after |
+|---|---|---|
+| 123,000 | 15.9 MiB | 15.9 MiB |
+| 249,000 | 24.0 MiB | 17.0 MiB |
+| 561,000 | 33.2 MiB (over) | 20.8 MiB |
+
+What is used decides whether the service lives, not what is mapped: the heap
+grows by doubling and, where that does not fit, by just what is needed. Given
+less to map for the 561,000 runs, it lived with 23 MiB and died with 22.
 
 No more than 258 changed nodes are held (256 and what one entry adds). At
 123,000 runs the peak is reached during thinning and did not move: the changed
@@ -110,6 +114,16 @@ A pool made of 1.1 million 4 KiB chunks, six checkpoints of scattered changes,
 on a file: longest 1.6 s without early writing and 1.7 s with it, total 8.5 s
 both, five flushes more, the same node bytes written; at most 258 nodes held
 and not 994. (The first run of each pair reads a cold copy and is left out.)
+
+## The guard
+
+The map of free space still grows with the runs, so the service stops making
+pieces at a level (`open::MOST_PIECES`): at 500,000 runs a capped grant stores
+no new chunk of less than 64 KiB as a run of its own, and at 600,000 nobody
+does. Removing and giving up history go on, for they are what makes room. The
+level is set by what the heap uses with 4 MiB to spare:
+`files/tests/bound_commit.rs`, with the daily run, holds the service to that.
+With 561,000 runs it used 21.4 MiB.
 
 ## The other trees
 

@@ -23,7 +23,7 @@ use super::teardown::Work;
 use super::{DONE, Flow, Host, Locked, Reply, is_budget, short, status_of};
 use crate::cap::{self, Kind, ObjectId, rights};
 use crate::dma::{self, Held, MapError, Space, Window, quality};
-use crate::object::{Object, Slot};
+use crate::object::{Object, Slot, Table};
 use crate::sync::atomic::Ordering::Relaxed;
 use abi::status;
 
@@ -282,11 +282,16 @@ impl<H: Host> Locked<'_, '_, H> {
         let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let slot = self.g.dma.spaces.iter().position(Option::is_none).ok_or(status::FULL)?;
         let cost = Space::<H>::cost();
+        if !self.g.objects.charge_slot(budget, Table::Dma) {
+            return Err(status::NO_MEMORY);
+        }
         if !self.g.objects.charge(budget, cost) {
+            self.g.objects.refund_slot(budget, Table::Dma);
             return Err(status::NO_MEMORY);
         }
         let Some(space) = Space::<H>::new(slot as u16 + 1, budget) else {
             self.g.objects.refund(budget, cost);
+            self.g.objects.refund_slot(budget, Table::Dma);
             return Err(status::NO_MEMORY);
         };
         let made = self.create_charged(budget, 0, |_| Some(Object::Dma { slot: slot as Slot }));
@@ -295,6 +300,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Err(status) => {
                 drop(space);
                 self.g.objects.refund(budget, cost);
+                self.g.objects.refund_slot(budget, Table::Dma);
                 return Err(status);
             }
         };
@@ -316,6 +322,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // The frames are free before they are refunded.
         drop(space);
         self.g.objects.refund(budget, frames);
+        self.g.objects.refund_slot(budget, Table::Dma);
         self.release(budget);
     }
 

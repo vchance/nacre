@@ -128,6 +128,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // The same look, saved to a marked stick (10.7).
     println!("cargo:rerun-if-env-changed=NACRE_USB_SAVE_REV");
     println!("cargo:rerun-if-env-changed=NACRE_FULL_REV");
+    // The hashes of the libraries the system ships, which the shell holds.
+    println!("cargo:rerun-if-env-changed=NACRE_LIBC_SHA256");
+    println!("cargo:rerun-if-env-changed=NACRE_LIBM_SHA256");
     if cfg!(feature = "nvme-save") {
         features.extend(["--features", "nvme-save"]);
     }

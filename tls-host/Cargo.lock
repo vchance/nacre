@@ -598,6 +598,7 @@ dependencies = [
 name = "nacre-tls-host-tests"
 version = "0.0.0"
 dependencies = [
+ "aes-gcm",
  "nacre-tls",
  "nacre-tls-provider",
  "num-bigint-dig",

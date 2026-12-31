@@ -31,7 +31,14 @@ show <file> [n]      what is in a file, or was in its version n
 versions <file>      its earlier versions; of a folder, the names gone from it
 restore <file> [n]   bring a version back; without n, a removed file
 info <file>          its size, times, versions and marks
-access               what running programs were given to read
+keep <file>          it cannot be removed or replaced, and no version of it
+                     is given up, until `keep off <file>`. Changing it in
+                     place works; a program that saves by writing a new file
+                     and renaming it over the old one gets an error. One that
+                     may write above its folder can still rename the folder
+                     and put another file at the old path; the kept one stays
+                     whole under the new
+access               what running programs were given, and how
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none
                      files of a removed folder are not listed, but kept
@@ -53,6 +60,18 @@ run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
+a --lib file, like the program's own, is taken as it is at the start; a library
+on the list is Nacre's own checked copy
+";
+
+/// And with files too: the list of who may use which shared library
+/// (`docs/design-shared-libraries.md`, stage 3).
+const LIBRARY_HELP: &str = "library              the shared libraries, and the programs that may use each
+library add <file>   keep a copy of a library; no program may use it yet
+library allow <name> </path>|any   let that program, or any, use it
+library deny <name> </path>|any    and not any more
+library remove <name>|all          drop it, and who may use it
+library needs <file> what a program or library needs
 ";
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
@@ -130,6 +149,7 @@ pub enum Command<'a> {
     /// The volumes there are.
     Volumes,
     Alias(AliasCommand<'a>),
+    Library(LibraryCommand<'a>),
     /// The volume a path with no name is on from here; with none, the usual
     /// one.
     Default(Option<&'a str>),
@@ -143,6 +163,40 @@ pub enum AliasCommand<'a> {
     Make(&'a str, &'a str),
     Drop(&'a str),
     DropAll,
+}
+
+/// `library` (`docs/design-shared-libraries.md`, stage 3). A library is
+/// called by its name, or `name@digits` where two builds have it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryCommand<'a> {
+    List,
+    /// The program or library whose needs are asked for, as typed.
+    Needs(&'a str),
+    Add(&'a str),
+    /// The library, and the program's path, or `any`.
+    Allow(&'a str, &'a str),
+    /// The library, and the program's path, `any` or `@digits` of its hash.
+    Deny(&'a str, &'a str),
+    /// The library, or `all`.
+    Remove(&'a str),
+}
+
+/// What comes after `library`.
+fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> {
+    let file = |words: &mut Words<'a>| {
+        let path = words.needed()?;
+        a_file(path).map(|_| path)
+    };
+    let word = |words: &mut Words<'a>| words.next().ok_or(ParseError::Missing);
+    Ok(match words.next() {
+        None | Some("list") => LibraryCommand::List,
+        Some("needs") => LibraryCommand::Needs(file(words)?),
+        Some("add") => LibraryCommand::Add(file(words)?),
+        Some("allow") => LibraryCommand::Allow(word(words)?, words.needed()?),
+        Some("deny") => LibraryCommand::Deny(word(words)?, words.needed()?),
+        Some("remove") => LibraryCommand::Remove(word(words)?),
+        Some(_) => return Err(ParseError::Unknown),
+    })
 }
 
 /// The least and the most `--mem` may ask for.
@@ -442,9 +496,9 @@ pub const INCOMING: &str = ".incoming-";
 pub const RESERVED_NAME: &str = "names that begin with .incoming- are for files on their way";
 
 /// The folder at the top of the pool that is the shell's own: no command
-/// writes there but `alias` and `unalias`.
+/// writes there but `alias`, `unalias` and `library`.
 pub const SHELLS: &str = ".nacre";
-pub const SHELLS_NAME: &str = "what is in .nacre is the shell's; alias and unalias change it";
+pub const SHELLS_NAME: &str = "what is in .nacre is the shell's; alias, unalias and library change it";
 
 /// Whether `name` in the folder at `folder` is the shell's.
 pub fn in_shells(folder: &str, name: &str) -> bool {
@@ -463,6 +517,8 @@ pub enum FileCommand<'a> {
     /// The version to bring back; none for the newest of a file not there.
     Restore(At<'a>, Option<u64>),
     Info(At<'a>),
+    /// The file, and whether it is to be kept or no longer.
+    Keep(At<'a>, bool),
     /// The path, and the line that becomes all the file holds.
     Write(At<'a>, &'a str),
     /// The path, and whether a `/` ended it: it is then to be a folder.
@@ -675,6 +731,13 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         }
         "info" => Command::File(FileCommand::Info(ours(file(words.needed()?)?)?)),
         "access" => Command::Access,
+        "keep" => {
+            // `keep off` by itself keeps a file called off.
+            let first = words.there()?;
+            let off = first == "off" && !words.0.trim_start_matches(BLANK).is_empty();
+            let word = if off { words.there()? } else { first };
+            Command::File(FileCommand::Keep(ours(file(word)?)?, !off))
+        }
         "remove" => {
             let word = words.there()?;
             Command::File(FileCommand::Remove(ours(file(word)?)?, word.ends_with('/')))
@@ -693,6 +756,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             "all" => AliasCommand::DropAll,
             alias => AliasCommand::Drop(alias),
         }),
+        "library" => Command::Library(library(&mut words)?),
         "folder" => Command::File(FileCommand::Folder(ours(named(&mut words)?)?)),
         "rename" => {
             let word = words.there()?;
@@ -913,6 +977,9 @@ pub enum Failure {
     /// The terminal is gone.
     Print,
     Said(&'static str),
+    /// A file that is kept was to be removed or replaced. A command that
+    /// knows its name says it instead.
+    Kept,
     /// The same, with a number after it.
     Number(&'static str, u32),
     /// No USB network adapter on the port the owner named, as the one number
@@ -1024,6 +1091,10 @@ pub trait System: Write {
     fn alias(&mut self, _command: AliasCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
     }
+    /// `library`, where there are files.
+    fn library(&mut self, _command: LibraryCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -1062,6 +1133,7 @@ pub fn execute(
             if system.has_files() {
                 system.write_str(FILE_HELP)?;
                 system.write_str(RUN_HELP)?;
+                system.write_str(LIBRARY_HELP)?;
             }
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
@@ -1088,6 +1160,10 @@ pub fn execute(
         Ok(Command::Stick) => complain(system, format_args!("type volumes, then files NAME:")),
         Ok(Command::Alias(command)) => {
             let done = system.alias(command);
+            outcome(system, done)
+        }
+        Ok(Command::Library(command)) => {
+            let done = system.library(command);
             outcome(system, done)
         }
         Ok(Command::Default(volume)) => {
@@ -1171,6 +1247,7 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Ok(()) => Ok(()),
         Err(Failure::Print) => Err(core::fmt::Error),
         Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
+        Err(Failure::Kept) => complain(system, format_args!("it is kept: `keep off` it first")),
         Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
         Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
         Err(Failure::Reported) => Ok(()),

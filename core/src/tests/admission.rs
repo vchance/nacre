@@ -27,7 +27,9 @@ fn one() -> (Rig, usize, ObjectId) {
     let mut rig = Rig::new(4096);
     rig.scheduler.set_cores(2);
     let budget = rig.budget(400);
-    let p = rig.spawn(&[], budget);
+    // Slot 0 is a print capability, for the calls that write a line.
+    let print = rig.service(crate::object::Service::Print);
+    let p = rig.spawn(&[(print, rights::WRITE)], budget);
     (rig, p, budget)
 }
 
@@ -234,11 +236,11 @@ fn a_share_is_not_free_before_the_zero_lag_time() {
 #[test]
 fn a_console_write_on_a_core_that_promised_time_is_counted() {
     let (mut rig, p, _) = one();
-    rig.ok(p, call::WRITE, [0, 0, 0, 0]);
+    rig.ok(p, call::PRINT, [0, 0, 0, 0]);
     assert_eq!(rig.scheduler.metrics().admission_totals().1, 0);
     let sc = context(&mut rig, p);
     assert_eq!(set(&mut rig, p, sc, 0, MS, 10 * MS), OK);
-    rig.ok(p, call::WRITE, [0, 0, 0, 0]);
+    rig.ok(p, call::PRINT, [0, 0, 0, 0]);
     assert_eq!(rig.scheduler.metrics().admission_totals().1, 1);
 }
 

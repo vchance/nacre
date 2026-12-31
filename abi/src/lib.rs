@@ -32,15 +32,24 @@ pub const SLOTS: usize = 64;
 /// The slot every program starts with its budget in.
 pub const BUDGET_SLOT: usize = 31;
 const _: () = assert!(BUDGET_SLOT < SLOTS);
+/// The slot a program holds its print capability in, if it has one
+/// (`call::PRINT`): the last slot of the table, which no image, no fixed
+/// capability and no library's first choice is (`rt::slots` hands out from the
+/// top, and skips it). The root task puts it there.
+pub const PRINT_SLOT: usize = SLOTS - 1;
+const _: () = assert!(PRINT_SLOT != BUDGET_SLOT);
 
 /// System call numbers.
 pub mod call {
-    /// (address, length)
+    /// Retired in 6.0 (it was `WRITE (address, length)`, which needed no
+    /// capability): in `RETIRED`, it returns `status::INVALID`. Printing is
+    /// `PRINT`, through a capability.
     pub const WRITE: u64 = 0;
     pub const EXIT: u64 = 1;
-    /// Retired: the numbers 2 and 3 were the one-word `SEND` and `RECEIVE`.
-    /// They return `status::INVALID`, as any unknown number does.
-    pub const RETIRED: [u64; 2] = [2, 3];
+    /// Retired: the numbers 2 and 3 were the one-word `SEND` and `RECEIVE`, and
+    /// 0 the `WRITE` that needed no capability. They return `status::INVALID`,
+    /// as any unknown number does, and are never reused.
+    pub const RETIRED: [u64; 3] = [2, 3, 0];
     /// (notification)
     pub const SIGNAL: u64 = 4;
     /// (notification, mask: 0 for every bit, -, deadline: the time to give up,
@@ -695,6 +704,69 @@ pub mod call {
     /// object. Any thread of the domain that holds the capability may ask;
     /// `LENT` and `WITHDRAWN` are about the calling thread.
     pub const REPLY_INFO: u64 = 67;
+    /// (print, address, length) -> taken: writes the text of the caller's
+    /// memory to the kernel's console, through a capability for the print
+    /// service with `rights::WRITE` (version 6.0; `docs/design-write-capability.md`).
+    /// `print` names a `Service` capability: `NO_CAPABILITY` for anything
+    /// else, `NOT_PERMITTED` without `WRITE`. At most `print::MAX` (256) bytes;
+    /// `BAD_ADDRESS` for more, or for memory that is not the caller's. A
+    /// badged capability's text goes out as lines of its own: see `print`.
+    /// The first result word is how many bytes the call took, and it may be
+    /// fewer than asked: with a badge the text up to and including the first
+    /// line break, or all of it if there is none; with none, all in this kernel. The caller
+    /// sends the rest with the next call (a kernel may take fewer bytes a call
+    /// without a new ABI); a count of 0 for text that is not empty is an error.
+    /// Empty text takes 0. Anything but printable ASCII, tab and newline is
+    /// written as `?`. A badged line that does not end in a newline stays open:
+    /// the next call with the same badge goes on in it, with no tag, until
+    /// anyone else writes or the line has 256 bytes of text, when the call that
+    /// reaches 256 takes only what is left and the next starts a line with its
+    /// name. A program started by a supervisor prints under the supervisor's
+    /// badge, and a line of one of them can go on another's open line.
+    pub const PRINT: u64 = 68;
+    /// (budget, set, domains, threads, dma) -> (left, total): what a budget
+    /// may take of the kernel's fixed tables (version 6.0; `docs/design-program-limits.md`).
+    /// `left` and `total` are words of three counts, a byte each (domains,
+    /// then threads, then DMA spaces: `super::limits`), as are the three words given.
+    /// With `set` 0 it reads them: needs `rights::SPEND`. With `set` 1 it sets the
+    /// totals to the three words given, moving the difference between the budget
+    /// and the one it was split from, in one step: needs `rights::DESTROY`, which
+    /// the one that split it has and a program given only `SPEND` does not, so a
+    /// program cannot raise its own limit, nor that of a budget it splits off
+    /// beyond what it has. `NO_MEMORY` if the parent has less than the budget
+    /// is to gain, or the budget has used more than the new total; `NOT_PERMITTED`
+    /// for a budget that was not split from another or has no share of its own
+    /// (a kernel without `feature::LIMITS` has none); `INVALID` for `set` above 1,
+    /// a count above 255, or words past the fifth that are not 0; `GONE` if the
+    /// budget is being destroyed.
+    ///
+    /// In a kernel with the shell a budget split off is given `limits::DEFAULT`
+    /// of them, taken from its parent's, or what its parent has if that is
+    /// less; other kernels give it a copy of its parent's total and take none
+    /// (`set` then answers `NOT_PERMITTED`). A domain, thread or DMA space past
+    /// what its budget has left is refused with `NO_MEMORY`: the status a full
+    /// table of domains or threads gave before; a full table of DMA spaces still
+    /// answers `FULL`.
+    pub const LIMITS: u64 = 69;
+}
+
+/// `call::PRINT`.
+pub mod print {
+    /// The most bytes one call may be given, with a badge or without. A call
+    /// may take fewer: its answer says how many.
+    pub const MAX: usize = 256;
+    /// What the kernel writes before a badged call's text: `[`, the badge's
+    /// bytes from the low one up to the first 0 or 8 of them (a byte that is
+    /// not printable ASCII as `?`), `] `.
+    pub const TAG_MAX: usize = 11;
+
+    /// The badge that makes the tag `name`: its first 8 bytes.
+    pub fn badge(name: &str) -> u64 {
+        let mut bytes = [0; 8];
+        let length = name.len().min(8);
+        bytes[..length].copy_from_slice(&name.as_bytes()[..length]);
+        u64::from_le_bytes(bytes)
+    }
 }
 
 /// Flags of an endpoint, the fourth word of `call::CREATE` of
@@ -1037,8 +1109,8 @@ pub mod message {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 5;
-pub const VERSION_MINOR: u64 = 2;
+pub const VERSION_MAJOR: u64 = 6;
+pub const VERSION_MINOR: u64 = 0;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1119,6 +1191,9 @@ pub mod feature {
     /// Donation: `endpoint::DONATING`, `info::LENT` and `call::REPLY_INFO`
     /// (version 5.1).
     pub const DONATION: u64 = 131072;
+    /// `LIMITS` (call 69), and the counts of the fixed tables a budget has
+    /// (version 6.0).
+    pub const LIMITS: u64 = 262144;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -1137,7 +1212,29 @@ pub mod feature {
         | MESSAGE
         | REGIONS
         | DEADLINE
-        | DONATION;
+        | DONATION
+        | LIMITS;
+}
+
+/// `call::LIMITS`: a word of three counts.
+pub mod limits {
+    /// The word of counts of `domains`, `threads` and DMA spaces.
+    pub const fn pack(domains: u64, threads: u64, dma: u64) -> u64 {
+        domains | threads << 8 | dma << 16
+    }
+    /// What a budget split off has before it is set: its own domain, four
+    /// threads, no DMA space.
+    pub const DEFAULT: u64 = pack(1, 4, 0);
+    /// How many domains and threads the kernel's tables hold (and `dma::SPACES`
+    /// DMA spaces): what the budget the kernel makes has.
+    pub const DOMAINS: u64 = 16;
+    pub const THREADS: u64 = 64;
+    /// The most one count holds.
+    pub const MOST: u64 = 255;
+    /// The count of `lane` (0 domains, 1 threads, 2 DMA spaces) in `word`.
+    pub const fn lane(word: u64, lane: u32) -> u64 {
+        word >> (8 * lane) & MOST
+    }
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -1444,9 +1541,13 @@ pub mod boot {
     /// page on.
     pub const SEED_SLOT: usize = 4;
     pub const SEED_WORDS: usize = 5;
+    /// The slot of the print service (`call::PRINT`), with `rights::WRITE` and
+    /// no badge: the one capability that prints as it is. The root task
+    /// derives badged ones for those it starts.
+    pub const PRINT_SLOT: usize = 5;
     /// The images' capabilities are in the slots from this one up, as the
     /// information says.
-    pub const IMAGE_SLOTS: usize = 5;
+    pub const IMAGE_SLOTS: usize = 6;
     /// The header: the magic number, the address of kernel code, how many
     /// images, then the screen a console program may be given: its physical
     /// address, width, height and pixels per line, all 0 if there is none

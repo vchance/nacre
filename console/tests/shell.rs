@@ -867,6 +867,53 @@ fn a_quote_inside_a_path_is_refused() {
     }
 }
 
+#[test]
+fn the_library_commands() {
+    use console::shell::{Command, LibraryCommand, ParseError, parse};
+    let library = |line: &'static str| match parse(line.as_bytes()) {
+        Ok(Command::Library(command)) => Ok(command),
+        Ok(other) => panic!("{line}: {other:?}"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(library("library"), Ok(LibraryCommand::List));
+    assert_eq!(library("library list"), Ok(LibraryCommand::List));
+    assert_eq!(library("library needs /bin/png"), Ok(LibraryCommand::Needs("/bin/png")));
+    assert_eq!(library("library add photos:libz.so.1"), Ok(LibraryCommand::Add("photos:libz.so.1")));
+    assert_eq!(library("library allow libz.so.1 /bin/png"), Ok(LibraryCommand::Allow("libz.so.1", "/bin/png")));
+    assert_eq!(library("library allow libz.so.1 \"my prog\""), Ok(LibraryCommand::Allow("libz.so.1", "my prog")));
+    assert_eq!(library("library deny libz.so.1 any"), Ok(LibraryCommand::Deny("libz.so.1", "any")));
+    assert_eq!(library("library remove all"), Ok(LibraryCommand::Remove("all")));
+    for line in ["library add", "library allow x", "library deny x", "library remove", "library needs"] {
+        assert_eq!(library(line), Err(ParseError::Missing), "{line}");
+    }
+    assert_eq!(library("library forget x"), Err(ParseError::Unknown));
+    assert_eq!(library("library add a b"), Err(ParseError::Extra));
+    assert_eq!(library("library add lib/"), Err(ParseError::Slash));
+    // The list is the shell's own: no other command writes it, whatever the
+    // volume is called.
+    for line in ["write .nacre/libraries x", "write pool:.nacre/libraries x", "remove .nacre/libraries", "copy x .nacre/libraries", "rename x .nacre/libraries", "folder .nacre/x", "fetch https://x/ .nacre/libraries", "restore .nacre/libraries", "restore pool:.nacre/libraries 2", "keep .nacre/libraries", "keep off .nacre/libraries"] {
+        assert_eq!(parse(line.as_bytes()), Err(ParseError::Shells), "{line}");
+    }
+}
+
+#[test]
+fn keep_and_keep_off() {
+    fn file(line: &str) -> Result<FileCommand<'_>, ParseError> {
+        match parse(line.as_bytes()) {
+            Ok(Command::File(command)) => Ok(command),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+    assert!(matches!(file("keep a/b"), Ok(FileCommand::Keep(at, true)) if at.path == "a/b"));
+    assert!(matches!(file("keep off a/b"), Ok(FileCommand::Keep(at, false)) if at.path == "a/b"));
+    assert!(matches!(file("keep off"), Ok(FileCommand::Keep(at, true)) if at.path == "off"));
+    assert!(parse(b"keep").is_err());
+    assert!(parse(b"keep a b").is_err());
+    assert!(parse(b"keep off a b").is_err());
+    assert!(parse(b"keep .nacre/aliases").is_err());
+}
+
 /// What a program may store against what is free: twice the limit must fit, as
 /// a space grows to that with removals.
 #[test]

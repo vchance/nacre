@@ -208,7 +208,7 @@ request alone".
 | 22 | `COMMITS` | root folder | | entries | commit (8), wall seconds (8), id (16), for each |
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
-| 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+| 34 | `VOLUME` | | | bytes, the volume's number, states given up for room, generation | the pool's identifier (16), then the volume's name |
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 | 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
 | 37 | `UNDERIVE` | the grant's number | | | |
@@ -230,6 +230,9 @@ and a derived grant never has the right.
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
+The third word is how many of the oldest kept commits have been given up to
+make room since the pool was opened; the shell's `volumes` says it when it is
+not 0. A derived grant gets no answer to `VOLUME`, and so none of this.
 
 `LIST_STAT` is `LIST` with what `STAT` says of each name, so that a listing
 does not take three requests a name. It needs `LIST`; what it says beyond the
@@ -310,8 +313,13 @@ Rules, each of which the engine's tests hold it to:
   copy the file until per-file versions exist. That copy is not in this
   spike.
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
-  later: setting needs `WRITE`, clearing `ADMIN`. A commit that alone holds
-  a version of such a file is not dropped, to make room or by retention;
+  later: setting needs `WRITE`, clearing `WRITE` and `HISTORY` (owner,
+  2026-12-31, in place of `ADMIN`; the shell is not given `ADMIN`), and a derived
+  grant does neither. Such a file is **kept**: `REMOVE` of its last name
+  answers `NEVER_PURGE`, a derived grant cannot `RENAME` it either (a folder that holds it can still be
+  renamed, and the file goes with it), and no
+  commit that alone holds a version of it, from
+  before the mark or after, is dropped, to make room or by retention;
   `RETAIN` counts it among "left". The owner (12v.3) does not want that
   pinning: a kept version should hold that file's data only. The change is
   a format change with F2, and it does not block this spike.
@@ -589,8 +597,14 @@ a write that would store less than 64 KiB as a run of its own is refused with
 large chunks go on, and each may still add runs: removing files that were
 stored next to each other can pass any number, so this stops a drive from
 being fragmented by writing to it and does not bound the map by itself.
-`files/tests/bound_commit.rs` shows the service at that number with a thinned
-map, full transactions and a commit being given up. Nor the
+A checkpoint writes the changed nodes of the pool's tree early past 256 of them
+(`docs/design-checkpoint-memory.md`), so what it holds does not grow with the
+runs. `files/tests/bound_commit.rs`, with the daily run, puts the service near
+that number with a thinned map, full transactions and a commit being given up,
+and asks that 4 MiB of the heap are never used: at 561,000 runs it used at most
+21.4 MiB of the 29.5 it may map.
+
+Nothing bounds the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
@@ -844,7 +858,7 @@ the mapper's own):
   chunk need not equal any commit.
 * The commit of the first touch does not last: a full pool drops old commits
   (12q), a `NO_HISTORY` file has none, the mark can be set later, and
-  `ADMIN` can clear `NEVER_PURGE`.
+  the mark can be cleared (`HISTORY` and `WRITE`).
 * Comparing a version or a digest at reload finds a change but cannot undo it.
 * The client's copy of a page is not an authority. The service cannot read
   it back, and MAP_PAGE must answer the same bytes if asked again.

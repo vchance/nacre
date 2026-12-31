@@ -1257,6 +1257,7 @@ fn run_service<D: Rewirable>(
     let mut attachment: Attachment<Waiting> = Attachment::new();
     // Whether it was said that there is no pool any more.
     let mut told = false;
+    let mut told_room = false;
     let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     if announce {
@@ -1281,6 +1282,10 @@ fn run_service<D: Rewirable>(
             }
             if let Some(pieces) = server.service.take_pieces_refusal() {
                 println!("files: the drive's free space is in {pieces} pieces; small writes are refused from here (NO_SPACE)");
+            }
+            if !told_room && server.service.fs().is_some_and(|fs| fs.given_up_for_room() > 0) {
+                told_room = true;
+                println!("files: the drive is short of room; the oldest history is being given up to make it");
             }
             if server.service.detached() {
                 println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
