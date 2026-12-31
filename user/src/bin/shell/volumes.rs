@@ -363,16 +363,26 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
     let there = ask_all(sources, interrupt)?;
     let at = which(sources, held, &there, typed, path, out)?;
     let volume = there.known[at];
+    #[cfg(feature = "stick-save")]
+    let mut doubtful = false;
     let called = match held.of(volume.identity) {
         Some(alias) => {
             let alias_name = alias.name().to_string();
             if alias.label != volume.label {
+                #[cfg(feature = "stick-save")]
+                {
+                    doubtful = true;
+                }
                 writeln!(out, "{alias_name}: its label is now {}", volume.label.text())?;
             }
             alias_name
         }
         None => name(&there.known, at).map(|name| name.to_string()).unwrap_or_default(),
     };
+    #[cfg(feature = "stick-save")]
+    {
+        held.doubtful = None;
+    }
     // The pool is attached for the whole boot.
     if at == 0 && there.pool {
         return Ok(Place::Pool);
@@ -381,9 +391,55 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
         return Err(Failure::Said("there is no such volume"));
     };
     if held.attached(volume.identity, session.number()) {
+        #[cfg(feature = "stick-save")]
+        {
+            doubtful = true;
+        }
         writeln!(out, "{called} was taken out and put in again")?;
     }
+    #[cfg(feature = "stick-save")]
+    {
+        held.doubtful = doubtful.then(|| (volume.identity, session.number()));
+    }
     Ok(Place::Stick { called, session })
+}
+
+/// After a save the stick has a new reader, and with it another number: waits
+/// for it, and takes the number over without a word if the volume is the same.
+/// `was`: what the session before the save said.
+#[cfg(feature = "stick-save")]
+pub fn back(sources: Sources, held: &mut Held, usual: Option<&mut Chosen>, was: (Identity, u64), interrupt: u64) {
+    let Some(endpoint) = sources.stick else {
+        return;
+    };
+    let until = user::clock().saturating_add(super::stick::SWITCH_NS);
+    let found = waiting::for_answer(What::Switch, || {
+        loop {
+            match user::stick::look(endpoint) {
+                Err((Error::Status(Status::Switching) | Error::Call(Failed::Gone), _)) if super::stick::pause(interrupt, until) => {}
+                found => break found,
+            }
+        }
+    });
+    let Ok(session) = found else {
+        return;
+    };
+    let number = session.number();
+    if was.0.known() && named_stick(&session).identity == was.0 {
+        held.attached(was.0, number);
+        if let Some(chosen) = usual
+            && (chosen.identity, chosen.attachment) == was
+        {
+            chosen.attachment = number;
+        }
+    }
+    let _ = session.close();
+}
+
+/// What a save's volume is known by, for [`back`].
+#[cfg(feature = "stick-save")]
+pub fn known_by(session: &user::stick::Session) -> (Identity, u64) {
+    (named_stick(session).identity, session.number())
 }
 
 const OFF: &str = "files are off until the next start";
@@ -525,7 +581,15 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
             let at = known.len() - 1;
             let called = name(&known, at).ok_or(Failure::Said("no name"))?;
             let default = usual.is_some_and(|chosen| chosen.identity == named.identity && chosen.attachment == session.number());
-            say(out, called, format_args!("FAT32, USB port {}", Port(port)), "read-only: Nacre does not write FAT", default)?;
+            #[cfg(not(feature = "stick-save"))]
+            let state = "read-only: Nacre does not write FAT";
+            #[cfg(feature = "stick-save")]
+            let state = match (session.marked(), session.clean()) {
+                (true, true) => "new files only, with copy",
+                (true, false) => "read-only: it needs a check first",
+                (false, _) => "read-only: it has no NACRE.RPT",
+            };
+            say(out, called, format_args!("FAT32, USB port {}", Port(port)), state, default)?;
             say_label(out, label, &named)?;
             say_alias(out, held, &named)?;
             if !named.identity.known() {

@@ -1,0 +1,29 @@
+# Policy for examples/plugins/py-lint.
+#
+# CPython is the most expensive of the three guests, and the bill is itemised
+# below. Note `net = "linked"`: CPython links the socket interfaces
+# unconditionally, so the import has to be granted -- but "linked" grants only
+# the import, and wasmtime-wasi refuses every connection. Granting the interface
+# and granting reachability are different things, and this is where that
+# distinction earns its keep. There is no spelling that grants a host; see
+# docs/adr/0012-no-net-allowlist.md.
+
+[permissions]
+clocks  = "wall"
+env     = {}
+random  = true          # CPython seeds its hash randomisation at startup
+fs.read = ["${plugin_dir}"]
+net     = "linked"      # interfaces linked by CPython; nothing reachable
+
+[limits]
+memory  = "256MiB"      # a CPython image needs considerably more room
+fuel    = 5_000_000_000
+timeout = "30s"
+
+# These samples are built from source by `tools/build-plugins.sh`, not shipped
+# by a publisher, so there is nobody to verify against and no key to list. A
+# real deployment lists `keys` here instead; this file has to say which it is,
+# because "nobody thought about signing" and "we decided not to" must not look
+# the same to whoever reviews the policy.
+[signature]
+required = false

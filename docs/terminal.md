@@ -288,6 +288,36 @@ says so where the label differs, and where a stick was taken out and put in agai
 it starts with no `--lib`; `library` lists who may use what. Both are known by their content. The list and the copies
 are in `.nacre`, which no other command writes (`docs/design-shared-libraries.md` 12.3).
 
+`run --policy FILE /PROGRAM` takes what the program gets from a policy file, in the format of watoots, and from no other
+option (`docs/design-policy-file.md`). The shell shows what it is about to hand over, with every path as it was
+resolved, and asks. Only `y` and Enter start it. What was typed before the question is thrown away: it is no answer,
+and no command. `inspect --policy FILE /PROGRAM` shows the same and starts nothing. `--var name=value` gives a value to
+`${name}` in the file; `${plugin_dir}` is the folder the program is in.
+
+```toml
+[permissions]
+fs.read  = ["/src", "${plugin_dir}/data"]
+fs.write = ["/out"]
+
+[limits]
+memory = "8MiB"            # 64 KiB to 16 MiB; without it, 2 MiB
+
+[determinism]
+enabled = false            # must be there
+
+[signature]
+required = false           # must be there
+
+[nacre]                    # for Nacre alone; watoots refuses it
+space = "128MiB"
+libs  = ["/lib/libz.so.1"]
+```
+
+`net = "deny"` and `net = "linked"` are taken, and both give no network. Any other key stops the start, with its line.
+A path begins with `/` or with a volume's name, and has no `*`, `\` or `"`. A policy that lets the program change the
+policy file, the program or one of its libraries is refused, and so is a `--var` that the policy does not use. On a stick
+a path may be a file's short name, and is shown as such. A list longer than the screen comes a screenful at a time.
+
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
 A stick that is read has one FAT32 volume that is not an EFI system partition. The stick the computer

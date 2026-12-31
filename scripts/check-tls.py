@@ -223,8 +223,12 @@ def main():
     # 4
     tls = lock_packages(TLS / "Cargo.lock")
     # Only what a build of tls/ compiles: the stubs are there for cargo to resolve, and are in no program.
-    full = {tuple(l.split()[:2]) for l in (ROOT / "third_party" / "MANIFEST.txt").read_text().splitlines()
-            if l and not l.startswith("#") and l.split()[3] == "full"}
+    # (The tree also holds what `wasm/` builds, which MANIFEST.txt does not tell apart: ask what a build of tls/ needs.)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("third_party_script", ROOT / "scripts" / "third-party.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    full = script.needed(True, "tls")
     tls = {k: v for k, v in tls.items() if v is None or k in full}
     for other in (HOST, ROOT / "fuzz"):
         lock = lock_packages(other / "Cargo.lock")

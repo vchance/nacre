@@ -898,6 +898,52 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
     done.map_err(|failure| super::stick::said_on(out, &v, failure))
 }
 
+/// A file of the pool that is saved to a stick, read a piece at a time.
+#[cfg(feature = "stick-save")]
+pub struct Source {
+    session: Session,
+    file: u64,
+    pub size: u64,
+    /// What the pool is called, for messages.
+    pub pool: String,
+}
+
+#[cfg(feature = "stick-save")]
+impl Source {
+    pub fn open(path: &str, grant: u64) -> Result<Source, Failure> {
+        let mut session = open(grant)?;
+        let pool = super::volumes::prefix(&mut session);
+        let found = session.lookup(ROOT_HANDLE, 0, path).and_then(|file| Ok((file, session.stat(file, 0)?)));
+        match found {
+            Ok((file, stat)) if stat.kind == kind::FILE => Ok(Source { session, file, size: stat.size, pool }),
+            Ok(_) => {
+                let _ = session.close();
+                Err(Failure::Said("that is not a file"))
+            }
+            Err(error) => {
+                let _ = session.close();
+                Err(said(error))
+            }
+        }
+    }
+
+    /// The bytes from `offset`, as many as `into` holds; short only as an error.
+    pub fn read(&mut self, offset: u64, into: &mut [u8]) -> Result<(), Failure> {
+        let mut got = 0;
+        while got < into.len() {
+            match self.session.read(self.file, 0, offset + got as u64, &mut into[got..]).map_err(said)? {
+                0 => return Err(Failure::Said("the file is shorter than it said")),
+                more => got += more,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close(self) {
+        let _ = self.session.close();
+    }
+}
+
 /// Reads the file at `path` of the grant `grant`. Ctrl-C is heard between the
 /// pieces. It only reads.
 pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
