@@ -269,9 +269,10 @@ crates of both workspaces are in one tree: a crate both need is there once, in f
   fibers on Windows; the build scripts of `wasmtime` and `wasmtime-internal-fiber` call its `Build::new`, which looks for a compiler
   and does not run one. `deny.toml` bans `cc` for every crate but those two, and CI builds `wasm/` with `CC` and `CXX` set to
   `/bin/false`, so that a build script that did compile C would fail the build.
-- **`libc` is compiled for the bare targets** (Wasmtime's tree names it for them, and `cargo tree` lists it, as does the CI log of
-  the first run of this change). Whether the code uses it there is **not known**: a bare target has no C library, so it is most likely
-  declarations and constants only, but that is a guess, not a reading.
+- **`libc` is compiled for the bare targets.** `cargo tree -i libc --target x86_64-unknown-none` (and for AArch64; in the CI
+  log of the vendoring run of 2026-12-31) answers `libc` <- `wasmtime` <- `nacre-wasm-engine`: Wasmtime itself asks for it, and
+  nothing else does. Whether its code is called on a bare target is **not known**: there is no C library there, so it is most
+  likely declarations and constants only, but that is a guess, not a reading.
 - **Licence.** Its own crates are `Apache-2.0 WITH LLVM-exception`, which `deny.toml` allows; it only adds permissions.
 - **Updates.** Patch releases of the 48 line (security) are taken by editing the `=` pins, running `vendor` and `notices` on a
   runner, and reading the diff; a move to the next long-term line is a stage of its own, decided by the owner. Advisories for
