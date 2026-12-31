@@ -9,6 +9,7 @@ mod cli;
 mod exec;
 mod host;
 mod stacks;
+mod text;
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};

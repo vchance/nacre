@@ -2,8 +2,13 @@
 //! page it writes its exit code on. The bytes are `nacre_start`'s; the two functions here are those of `user::start`, written out
 //! because `user` is not a crate the outside-code workspaces may use.
 
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use nacre_rt::mapping::Spot;
 use nacre_start::Start;
+
+/// Where the exit code goes (the status address of the block), once [`adopt`] has found one: 0 before.
+static STATUS_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// The block in the program's windows, and the status page after it: where the parent maps them (as `user::start` says).
 pub const BLOCK: Spot = nacre_rt::spot!(0x7_0000_0000, nacre_start::MOST);
@@ -25,7 +30,19 @@ pub unsafe fn adopt(argument: usize) -> Option<Start<'static>> {
     let length = nacre_start::length(first).ok()?;
     // SAFETY: the caller's: the pages the block's length says are mapped.
     let block = unsafe { core::slice::from_raw_parts(argument as *const u8, length) };
-    nacre_start::parse(block).ok()
+    let start = nacre_start::parse(block).ok()?;
+    STATUS_AT.store(start.status_address() as usize, Relaxed);
+    Some(start)
+}
+
+/// Ends the program with `code` from wherever it is (the person's interrupt, for one), as [`exit`] does if there was a block.
+pub fn end_now(code: u32) -> ! {
+    let at = STATUS_AT.load(Relaxed);
+    if at != 0 {
+        // SAFETY: the parent mapped a writable page there, for this word (`adopt` noted it from the block it was started with).
+        unsafe { core::ptr::write_volatile(at as *mut u64, nacre_start::said(code)) };
+    }
+    nacre_rt::exit()
 }
 
 /// Says `code` to the parent and ends the program. The parent believes it only of a program that then ends by itself.

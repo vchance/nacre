@@ -292,13 +292,23 @@ says "survived").
 |---|---|---|
 | Arguments | `get-arguments` from the shell's start block, the program's own name first | `/bin/w2 hello world` gives 3 |
 | Standard output and error | `write-via-stream` makes a consumer that writes each chunk to the lent console as it arrives, and a `future` that is ready, with how it went, when the stream is dropped | both appear at the console (the shell lends one console; the two are not told apart there) |
-| Standard input | `read-via-stream`: a producer that reads the console in line mode; **it blocks the whole runner while it waits** (one thread) | a typed line came back as 11 bytes |
+| Standard input | `read-via-stream`: a producer that reads the console in line mode; **it blocks the whole runner while it waits** (one thread). The shell's prompt comes back only after Enter when stdin is read first, as for any program that reads | a typed line came back as 11 bytes |
 | Exit status | `exit-with-code`, or `run` returning `ok` (0) or `error` (1), written on the start block's status page | `exit 7` shows `exited with code 7` |
-| Refusal | an import that is not given, a trap, or a file with no `wasi:cli/run`: **one line first**, `NAME: refused: ...`, and exit code 126 | `w2: refused: the component asked for 'wasi:clocks/system-clock@0.3.0#now', which it is not given`; `w2: refused: wasm trap: wasm 'unreachable' instruction executed` |
+| Refusal | an import that is not given, a trap, or a file with no `wasi:cli/run`: **one line first**, `NAME: refused: ...`, and exit code `0x7fff_fe01` (2147483137), above anything a component can say (0 to 255), beside `VERSION_MISMATCH` (`0x7fff_fe00`); the shell shows it as a number. Before the line the runner cancels a half-written line of the component (CAN, colours reset, a newline unless the last byte was one). An `exit` while the component is made ready is an exit, not a refusal | `w2: refused: the component asked for 'wasi:clocks/system-clock@0.3.0#now', which it is not given`; `w2: refused: wasm trap: wasm 'unreachable' instruction executed` |
 
 Not given in 2b, so a refusal when asked for: the date and time, the secret random generator, files, the network, terminal handles.
-The environment is empty and there is no initial directory. What bounds a component: `run --mem` (memory) and the person's Ctrl-C
-(ends the domain). Nothing counts its instructions, so a component that computes for ever does so until one of the two; a fuel or
-epoch limit changes the compiled file, and is a decision for a later stage. Everything the runner prints about a component
+The environment is empty and there is no initial directory. What ends a component, as it ends any program (`docs/terminal.md`: a program that neither reads nor watches is not ended by Ctrl-C):
+
+| Where it is | What ends it | Code |
+|---|---|---|
+| Reading standard input | Ctrl-C: the console ends the read and the runner ends with it | 130 |
+| Waiting for a clock, or writing a great deal | Ctrl-C: the runner **watches the console** and looks at it while it waits and between two messages of output | 130 |
+| Computing only | Nothing but Ctrl-] and `end N` of the shell, which end any program. Nothing counts its instructions (a fuel or epoch limit changes the compiled file, a decision for a later stage) | none said |
+| Waiting for what can never happen (nothing woken, no timer) | The runner: a refusal, `it waits for something that cannot happen`, not a spin | refused |
+| Memory | `run --mem` | |
+
+A component is a program like any other: Ctrl-C does not end the domain, and a compute loop is ended as a native one is.
+**Limit, not tested:** a task that a component started and that writes after its `run` returned is not driven by the runner; its
+output may be lost. The test component is `std` only and cannot start a task. Everything the runner prints about a component
 (import names, trap reasons) has its control characters written out, so that it cannot move the cursor or pass for a line of the
 runner's own (the component's own standard output is its own, as any program's is).

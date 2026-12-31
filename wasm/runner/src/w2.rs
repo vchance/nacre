@@ -5,7 +5,7 @@
 #![no_main]
 extern crate alloc;
 
-use nacre_wasm_runner::command::{arguments, command};
+use nacre_wasm_runner::command::{arguments, command, refuse};
 use nacre_wasm_runner::{early, pool, setup, start};
 
 static CLI: &[u8] = include_bytes!(env!("W2_CLI"));
@@ -17,13 +17,11 @@ const _: () = assert!(nacre_rt::mapping::apart(&[pool::SPOTS, start::SPOTS, nacr
 fn main(argument: usize) {
     // SAFETY: the shell starts this program with a start block or with 0.
     let start = unsafe { start::adopt(argument) };
-    let code = match setup() {
+    let code = match (setup(), arguments(start.as_ref(), "w2")) {
         // SAFETY: CLI is the component this build was made with, compiled by our own tool (scripts/wasm-build.sh).
-        Ok(engine) => unsafe { command(&engine, "w2", CLI, arguments(start.as_ref(), "w2")) },
-        Err(e) => {
-            nacre_rt::println!("w2: no engine: {e:#}");
-            1
-        }
+        (Ok(engine), Ok(args)) => unsafe { command(&engine, "w2", CLI, args) },
+        (Err(e), _) => refuse("w2", &alloc::format!("no engine: {e:#}")),
+        (_, Err(what)) => refuse("w2", &what),
     };
     match start {
         // SAFETY: `start` is what `adopt` gave.

@@ -198,6 +198,9 @@ dependencies = [
 [[package]]
 name = "w2-guest-cli"
 version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "wasip3"

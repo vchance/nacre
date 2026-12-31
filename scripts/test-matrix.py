@@ -7835,6 +7835,10 @@ def run_wasm1(machine, name, log, timeout):
     return text, problems
 
 
+# The exit code of a program the runner refused (wasm/runner/src/command.rs): 0x7fff_fe01, beside the shell's VERSION_MISMATCH.
+REFUSED = 0x7fff_fe01
+
+
 def wasm2_machine():
     """The WebAssembly runner, part 2b (docs/design-wasm-programs.md): a component that is a command, run by `w2` with the
     arguments it was started with and the shell's console: standard output and error, a line of standard input, its exit status, and
@@ -7866,8 +7870,20 @@ def run_wasm2(machine, name, log, timeout):
         (["cli: argument 1: [exit]", "exited with code 7", "> "], f"{run} stdin\r"),
         (["cli: waiting for a line"], "typed line\r"),
         (["cli: read 11 bytes [typed line]", "cli: done", "exited with code 0", "> "], f"{run} wall\r"),
-        (["w2: refused: the component asked for `", "exited with code 126", "> "], f"{run} trap\r"),
-        (["w2: refused: ", "exited with code 126", "> "], None),
+        # Refused: the code is above 255, so that no component's own code can be taken for it (REFUSED in wasm/runner/src/command.rs).
+        (["w2: refused: the component asked for `", f"exited with code {REFUSED}", "> "], f"{run} trap\r"),
+        (["w2: refused: ", "unreachable", f"exited with code {REFUSED}", "> "], f"{run} stuck\r"),
+        # Nothing can wake it and no timer is set: a refusal, not a spin.
+        (["cli: waiting for what cannot come", "w2: refused: it waits for something that cannot happen", f"exited with code {REFUSED}", "> "],
+         f"{run} stdin\r"),
+        # The person's Ctrl-C ends a read, a wait and endless output, each with 130.
+        (["cli: waiting for a line"], "\x03"),
+        (["exited with code 130", "> "], f"{run} pause\r"),
+        (["cli: pausing"], "\x03"),
+        (["exited with code 130", "> "], f"{run} flood\r"),
+        (["cli: flood flood flood"], "\x03"),
+        (["exited with code 130", "> "], f"{run} exit 3\r"),
+        (["cli: argument 1: [exit]", "exited with code 3", "> "], None),
     ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -7884,10 +7900,12 @@ def run_wasm2(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
-    refused = [line for line in text.splitlines() if "w2: refused: " in line]
-    if len(refused) < 2 or "system-clock" not in refused[0]:
+    # What the runner says before its line (CAN, the colours back) is its own; what follows `refused: ` is the component's to
+    # influence, and holds no control character.
+    refused = [line.split("w2: refused: ", 1)[1] for line in text.splitlines() if "w2: refused: " in line]
+    if len(refused) < 3 or "system-clock" not in refused[0]:
         problems.append(f"the refusal of `wall` does not name system-clock: {refused[:1]}")
-    if any("\x1b" in line or "\t" in line for line in refused):
+    if any("\x1b" in line or "\t" in line or "\x18" in line for line in refused):
         problems.append("a refusal line holds a control character")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)

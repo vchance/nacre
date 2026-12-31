@@ -117,7 +117,7 @@ pub unsafe fn load(engine: &Engine, bytes: &[u8], cli: Option<&Arc<Cli>>, extra:
     extra(&mut linker)?;
     linker.define_unknown_imports_as_traps(&component)?;
     let mut store = Store::new(engine, ());
-    let instance = block_on(linker.instantiate_async(&mut store, &component))?;
+    let instance = block_on(linker.instantiate_async(&mut store, &component))??;
     Ok(Loaded { store, instance, load_ns: now() - start, imports, run_name })
 }
 
@@ -133,7 +133,7 @@ impl Loaded {
         let said = block_on(self.store.run_concurrent(async |accessor| -> Result<(core::result::Result<(), ()>,)> {
             f.call_concurrent(accessor, ()).await
         }));
-        match said.and_then(|r| r) {
+        match said.and_then(|r| r).and_then(|r| r) {
             Ok((result,)) => Ok(u32::from(result.is_err())),
             Err(e) => match e.root_cause().downcast_ref::<Exit>() {
                 Some(Exit(code)) => Ok(*code),
@@ -145,39 +145,22 @@ impl Loaded {
     /// Calls an export that takes nothing and gives a list of numbers.
     pub fn call_list(&mut self, name: &str) -> Result<Vec<u64>> {
         let f = self.instance.get_typed_func::<(), (Vec<u64>,)>(&mut self.store, name)?;
-        let (list,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(Vec<u64>,)> { f.call_concurrent(accessor, ()).await }))??;
+        let (list,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(Vec<u64>,)> { f.call_concurrent(accessor, ()).await }))???;
         Ok(list)
     }
 
     /// Calls an export that takes a number and gives one. A trap is an `Err`: the runner goes on, a trap is a refusal.
     pub fn call_number(&mut self, name: &str, n: u32) -> Result<u32> {
         let f = self.instance.get_typed_func::<(u32,), (u32,)>(&mut self.store, name)?;
-        let (r,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(u32,)> { f.call_concurrent(accessor, (n,)).await }))??;
+        let (r,) = block_on(self.store.run_concurrent(async |accessor| -> Result<(u32,)> { f.call_concurrent(accessor, (n,)).await }))???;
         Ok(r)
     }
 }
 
-/// Text from a component, or about one, as one safe line for a person: control characters (a newline, an escape sequence)
-/// are written out, so that it cannot move the cursor, end the line or pass for a line of the runner's.
-pub fn escape(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_control() {
-            out.push_str(&alloc::format!("\\u{{{:x}}}", u32::from(c)));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+pub use crate::text::escape;
 
 /// An error as one plain line for a person: for an import that was not given, what the component asked for; for a trap, its
 /// reason; no backtrace. Escaped (see [`escape`]).
 pub fn plain(e: &Error) -> String {
-    let root = alloc::format!("{}", e.root_cause());
-    let line = match root.strip_prefix("unknown import: `").and_then(|r| r.strip_suffix("` has not been defined")) {
-        Some(name) => alloc::format!("the component asked for `{name}`, which it is not given"),
-        None => root,
-    };
-    escape(&line)
+    crate::text::line(&alloc::format!("{}", e.root_cause()))
 }
