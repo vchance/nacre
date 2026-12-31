@@ -123,6 +123,10 @@ const _: () = assert!((abi::call::DOMAIN_CEILING as usize) < UNKNOWN_CALL);
 pub fn bucket(number: u64) -> usize {
     use abi::call::{CONSOLE_WRITE, DOMAIN_CEILING, DOMAIN_NOTIFY, RECOVER, REGION_CREATE, REGION_UNMAP};
     match number {
+        // `PRINT` has the bucket `WRITE`, retired, had: the first.
+        abi::call::PRINT => 0,
+        // `LIMITS` is counted with `SPLIT`, the other call that moves a budget's shares.
+        abi::call::LIMITS => abi::call::SPLIT as usize,
         0..=DOMAIN_CEILING => number as usize,
         RECOVER => DOMAIN_CEILING as usize + 1,
         REGION_CREATE..=REGION_UNMAP => {
@@ -166,7 +170,7 @@ pub const LOCK_KINDS: usize = CALLS + 4;
 /// What a lock kind is called.
 pub fn lock_kind_name(kind: usize) -> &'static str {
     const CALL_NAMES: [&str; CALLS] = [
-        "write", "exit", "2", "3", "signal", "wait", "map", "revoke", "allocate", "split",
+        "print", "exit", "2", "3", "signal", "wait", "map", "revoke", "allocate", "split",
         "create", "delete", "derive", "clock", "call", "send", "receive", "reply",
         "reply_receive", "version", "thread_create", "thread_start", "thread_exit",
         "thread_stop", "domain_create", "domain_give", "map_into", "domain_end", "domain_info",

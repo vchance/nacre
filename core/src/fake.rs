@@ -121,6 +121,12 @@ fn take_entry(thread: ThreadId) -> Option<Run<FakeContext>> {
 struct HostLog {
     runs: Vec<Run<FakeContext>>,
     output: Vec<u8>,
+    /// What the serial line carries, in order: everything `output` has, the
+    /// kernel's own lines, and what the console program's writes put out.
+    trace: Vec<u8>,
+    /// The screen's rows as a model: what `output` and the kernel's lines
+    /// write, with the row ended by `screen_break` if something is on it.
+    screen: Vec<u8>,
     /// The most bytes the serial port takes at once.
     serial_takes: usize,
     log: Vec<String>,
@@ -150,6 +156,8 @@ impl HostLog {
         HostLog {
             runs: Vec::new(),
             output: Vec::new(),
+            trace: Vec::new(),
+            screen: Vec::new(),
             serial_takes: usize::MAX,
             log: Vec::new(),
             unmapped: Vec::new(),
@@ -361,6 +369,25 @@ impl World {
     /// What programs asked to have written so far.
     pub fn output(&self) -> Vec<u8> {
         HOST.with(|host| host.borrow().output.clone())
+    }
+
+    /// The serial line as the wire has it (`HostLog::trace`).
+    pub fn trace(&self) -> Vec<u8> {
+        HOST.with(|host| host.borrow().trace.clone())
+    }
+
+    /// The screen's rows, each ended by `\n` (`HostLog::screen`).
+    pub fn screen(&self) -> Vec<u8> {
+        HOST.with(|host| host.borrow().screen.clone())
+    }
+
+    /// Forgets `trace` and `screen`.
+    pub fn clear_streams(&self) {
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            host.trace.clear();
+            host.screen.clear();
+        });
     }
 
     /// From now on the serial port takes at most `bytes` at once.
@@ -746,20 +773,45 @@ impl Host for Fake {
             let mut host = host.borrow_mut();
             let taken = bytes.len().min(host.serial_takes);
             host.output.extend_from_slice(&bytes[..taken]);
+            host.trace.extend_from_slice(&bytes[..taken]);
             taken
         })
     }
 
     fn serial_break(bytes: &[u8]) {
-        Self::output(bytes);
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            host.output.extend_from_slice(bytes);
+            host.trace.extend_from_slice(bytes);
+        });
+    }
+
+    fn screen_break() {
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            if host.screen.last().is_some_and(|&last| last != b'\n') {
+                host.screen.push(b'\n');
+            }
+        });
     }
 
     fn output(text: &[u8]) {
-        HOST.with(|host| host.borrow_mut().output.extend_from_slice(text));
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            host.output.extend_from_slice(text);
+            host.trace.extend_from_slice(text);
+            host.screen.extend(text.iter().filter(|&&byte| byte != b'\r'));
+        });
     }
 
     fn log(message: fmt::Arguments) {
-        HOST.with(|host| host.borrow_mut().log.push(std::format!("{message}")));
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            let line = std::format!("[kernel] {message}\n");
+            host.trace.extend_from_slice(line.as_bytes());
+            host.screen.extend_from_slice(line.as_bytes());
+            host.log.push(std::format!("{message}"));
+        });
     }
 
     fn deactivate_paging() {

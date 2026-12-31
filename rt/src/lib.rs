@@ -143,12 +143,66 @@ pub fn check(status: u64) -> Result<(), Error> {
     }
 }
 
+/// Writes `bytes` to the kernel's console through the program's print
+/// capability (`abi::PRINT_SLOT`, `call::PRINT`), at most `abi::print::MAX`
+/// bytes a call. The kernel says how many it took (through a badge a line at
+/// most, and it may take fewer), and the rest goes with the next call. A
+/// program that holds none writes to its sink (`set_sink`, which
+/// `user::program!` sets to the console it was lent) and gets
+/// `Error::NoCapability` if it has none (`docs/design-write-capability.md`).
 pub fn write(bytes: &[u8]) -> Result<(), Error> {
-    syscall(
-        call::WRITE,
-        [bytes.as_ptr() as u64, bytes.len() as u64, 0, 0],
-    )
-    .map(drop)
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// This program has been told once that it has no print capability.
+    static NONE: AtomicBool = AtomicBool::new(false);
+    if NONE.load(Relaxed) {
+        return write_elsewhere(bytes);
+    }
+    let slot = abi::PRINT_SLOT as u64;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let piece = &rest[..rest.len().min(abi::print::MAX)];
+        match syscall(call::PRINT, [slot, piece.as_ptr() as u64, piece.len() as u64, 0]) {
+            Ok([taken, _]) => {
+                let taken = usize::try_from(taken).unwrap_or(usize::MAX).min(piece.len());
+                // Nothing taken of text that is not empty: not a way to go on.
+                if taken == 0 {
+                    return Err(Error::Invalid);
+                }
+                rest = &rest[taken..];
+            }
+            Err(Error::NoCapability) => {
+                NONE.store(true, Relaxed);
+                return write_elsewhere(rest);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// A program given no print capability, as the programs the shell starts,
+/// prints where the library that started it said: `set_sink`.
+static SINK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Where the text goes of a program that holds no print capability, which has
+/// no other way to say anything through the kernel: the console it was lent.
+/// Set once, at the start, by `user::program!`.
+pub fn set_sink(sink: fn(&[u8]) -> bool) {
+    SINK.store(sink as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn write_elsewhere(bytes: &[u8]) -> Result<(), Error> {
+    match SINK.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => Err(Error::NoCapability),
+        address => {
+            // SAFETY: the word is zero or what `set_sink` stored, the address
+            // of a `fn(&[u8]) -> bool`.
+            let sink: fn(&[u8]) -> bool = unsafe { core::mem::transmute(address) };
+            // A text that did not get out is not said to have: a panic that
+            // could not be said is a fault.
+            if sink(bytes) { Ok(()) } else { Err(Error::Gone) }
+        }
+    }
 }
 
 pub fn exit() -> ! {
@@ -646,9 +700,29 @@ pub fn check_version() {
             major,
             minor
         );
-        exit()
+        match MISMATCH.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => exit(),
+            address => {
+                // SAFETY: the word is zero or what `set_mismatch` stored, the
+                // address of a `fn() -> !`.
+                let ends: fn() -> ! = unsafe { core::mem::transmute(address) };
+                ends()
+            }
+        }
     }
 }
+
+/// What ends a program whose version check failed, if it was set: it leaves
+/// its parent a code to say so (`user::start::VERSION_MISMATCH`).
+static MISMATCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Sets what ends the program when its version check fails.
+pub fn set_mismatch(ends: fn() -> !) {
+    MISMATCH.store(ends as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `$early` of a program that needs nothing in place.
+pub fn no_early(_: usize) {}
 
 /// Maps a memory object at `address`, writable if the capability allows it.
 pub fn map(memory: u64, address: mapping::Addr) -> Result<(), Error> {
@@ -739,6 +813,34 @@ pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
 /// As `split`, with the new budget in `slot`, which must be free.
 pub fn split_at(budget: u64, pages: usize, slot: u64) -> Result<(), Error> {
     syscall(call::SPLIT, [budget, pages as u64, slot, 0]).map(drop)
+}
+
+/// What a budget may still take of the kernel's fixed tables, and what it was
+/// given: `[domains, threads, DMA spaces]` each (`call::LIMITS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub left: [u8; 3],
+    pub total: [u8; 3],
+}
+
+fn limits_of(left: u64, total: u64) -> Limits {
+    let bytes = |word: u64| [word as u8, (word >> 8) as u8, (word >> 16) as u8];
+    Limits { left: bytes(left), total: bytes(total) }
+}
+
+/// Reads what the budget in `budget` may take of the fixed tables: needs `SPEND`.
+pub fn limits(budget: u64) -> Result<Limits, Error> {
+    let [status, left, total, ..] = syscall8(call::LIMITS, [budget, 0, 0, 0, 0, 0, 0, 0]);
+    check(status).map(|()| limits_of(left, total))
+}
+
+/// Sets the totals of the budget in `budget`, which this program split off
+/// (it needs `DESTROY`), to `[domains, threads, DMA spaces]`, taking or giving
+/// back the difference from the budget it was split from.
+pub fn set_limits(budget: u64, counts: [u8; 3]) -> Result<Limits, Error> {
+    let [domains, threads, dma] = counts.map(u64::from);
+    let [status, left, total, ..] = syscall8(call::LIMITS, [budget, 1, domains, threads, dma, 0, 0, 0]);
+    check(status).map(|()| limits_of(left, total))
 }
 
 /// Destroys the budget in `budget` and everything it paid for, and every
@@ -1030,6 +1132,12 @@ macro_rules! println {
 #[macro_export]
 macro_rules! program {
     ($main:path) => {
+        $crate::program!($main, $crate::no_early);
+    };
+    // `$early`, with the argument, runs before the version check: for what a
+    // program needs in place to say, or leave a code, when it does not match
+    // (`user::program!`).
+    ($main:path, $early:path) => {
         // The stack pointer is as the parent left it only before anything
         // has run: what is at it is taken first (`aslr.rs`).
         #[cfg(target_arch = "x86_64")]
@@ -1051,6 +1159,7 @@ macro_rules! program {
         extern "C" fn __nacre_run(argument: usize, stack: *mut u8) -> ! {
             // SAFETY: the pointer this thread started with, from `_start`.
             unsafe { $crate::aslr::adopt(stack) };
+            $early(argument);
             $crate::check_version();
             $main(argument);
             $crate::exit()
@@ -1060,8 +1169,32 @@ macro_rules! program {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("panic: {}", info.message());
-    exit()
+    let mut line = Line::new();
+    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("panic: {}\n", info.message()));
+    // With a print capability the message is said and the program exits. Without
+    // one it cannot say it: it faults on purpose, so that the kernel's own line
+    // names the domain and where, and the program's parent sees a fault and not
+    // a clean exit.
+    match write(line.as_bytes()) {
+        Ok(()) => exit(),
+        Err(_) => fault_on_purpose(),
+    }
+}
+
+/// Ends the program with a fault the kernel reports: an undefined instruction.
+#[cfg(target_arch = "x86_64")]
+fn fault_on_purpose() -> ! {
+    // SAFETY: an instruction that is undefined on purpose, which raises the
+    // fault and does not return; it reads and writes nothing.
+    unsafe { core::arch::asm!("ud2", options(noreturn, nomem, nostack)) }
+}
+
+/// As the x86 one, with the breakpoint instruction.
+#[cfg(target_arch = "aarch64")]
+fn fault_on_purpose() -> ! {
+    // SAFETY: an instruction that raises a fault and does not return; it reads
+    // and writes nothing.
+    unsafe { core::arch::asm!("brk #0", options(noreturn, nomem, nostack)) }
 }
 
 /// The registers of a device: `pages` pages at physical `base`, asked for with

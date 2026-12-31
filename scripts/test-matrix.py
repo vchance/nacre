@@ -2728,8 +2728,7 @@ def run_tls(machine, name, log, timeout):
         return f"https://10.0.2.2:{servers[-1].port}"
 
     def files_ready():
-        with open(log, "rb") as f:
-            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
 
     start = [(["nacre shell; type help", "> "], ("wait", files_ready))]
     wait_address = [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
@@ -6667,7 +6666,7 @@ NO_FILES_SCRIPT = [
 
 # Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 43
+SHELL_FREE = 41
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
@@ -6878,9 +6877,10 @@ def posix_run_case(elf):
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
         ([posix_said(8, "check", 3), "> "], "end 7\r"),
-        (["ended 7", "> "], "run /bin/old\r"),
+        (["ended 7", "> "], "run /bin/check print\r"),
+        (["startcheck: print Some(NoCapability), write Some(Invalid)", posix_said(9, "check", 0), "> "], "run /bin/old\r"),
         # One left from before ABI 5.0 says why it does not start.
-        (["abi mismatch: kernel 5.0, program needs 4.5+", "9 old ended without an exit code", "> "], "off\r"),
+        (["abi mismatch: kernel 6.0, program needs 4.5+", "10 old ended at its start; it may be built for another kernel version", "> "], "off\r"),
         ([OFF_SAFE, "> "], "run /bin/check\r"),
         ([OFF_FILES, "> "], None),
     ]
@@ -6967,8 +6967,7 @@ def console_bench(process, log, timeout):
     """Times the long outputs and takes the console's counts before and after
     each; returns (the lines to report, the problem or None)."""
     def text():
-        with open(log, "rb") as f:
-            return f.read().decode("utf-8", "replace").replace("\r", "")
+        return log_text(log).replace("\0", "")
 
     def run(typed, end):
         """Types `typed` and waits for `end` and a prompt; the seconds it took
@@ -7779,7 +7778,20 @@ def run_posix_arm(machine, name, log, timeout):
         (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
         (["4096 KiB: got", posix_said(5, "startcheck", 0), "> "], "run startcheck\r"),
         (["started with nothing", "> "], "run /bin/check\r"),
-        (["there is no file system", "> "], None),
+        # A program that takes all it may of the machine's domains, threads and DMA
+        # spaces gets its own share and no more (docs/design-program-limits.md), and
+        # another program starts beside it.
+        (["there is no file system", "> "], "run startcheck greedy\r"),
+        (["startcheck: took 0 domains, then OutOfMemory", "startcheck: took 3 threads, then OutOfMemory",
+          "startcheck: took 0 DMA spaces, then OutOfMemory", "startcheck: holding"], "\x1d"),
+        # Without USB the shell has always run eight programs at once: three of them
+        # holding all they may, and a fourth beside them.
+        (["is still running", "> "], "run startcheck greedy\r"),
+        (["startcheck: holding"], "\x1d"),
+        (["is still running", "> "], "run startcheck greedy\r"),
+        (["startcheck: holding"], "\x1d"),
+        (["is still running", "> "], "run startcheck exit 2\r"),
+        (["exited with code 2", "> "], None),
     ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -11054,11 +11066,23 @@ def shell_said(boot, text):
     raise OSError(f"'help' did not say {text!r}: {said[-600:]!r}")
 
 
+def start_greedy(b):
+    """Starts the program that takes all it may of the machine's domains, threads
+    and DMA spaces, and takes the console back: returns its number."""
+    b.start("run --mem 8M /check greedy")
+    b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
+    taken = len(b.lines(r"console taken back: \d+ is still running$"))
+    b.serial("\x1d")
+    number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
+    time.sleep(0.5)
+    return number if isinstance(number, str) else number[0]
+
+
 def programs_from_files(b, program_bytes):
     """In the writing build (docs/design-posix.md 9.1): `startcheck` copied from
     the stick into the pool and started with arguments; one that reaches for
-    what it was not given; and one that takes the machine's threads and domains,
-    beside which the shell, the files and `off` are to work: `off` is the last
+    what it was not given; and one that takes all it may of the machine's threads, domains
+    and DMA spaces (a share of its own), beside which the shell, the files and `off` are to work: `off` is the last
     thing typed, with that one still running."""
     def said(line, *expected):
         """Enters `line` once: running a program again would not be the same."""
@@ -11068,14 +11092,7 @@ def programs_from_files(b, program_bytes):
         return text
 
     def greedy():
-        """Starts the program that takes what it can, and takes the console back."""
-        b.start("run --mem 8M /check greedy")
-        b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
-        taken = len(b.lines(r"console taken back: \d+ is still running$"))
-        b.serial("\x1d")
-        number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
-        time.sleep(0.5)
-        return number if isinstance(number, str) else number[0]
+        return start_greedy(b)
 
     b.answered("copy VOLUME-0000:STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
@@ -11094,12 +11111,19 @@ def programs_from_files(b, program_bytes):
     said("run --write /.nacre /check", "what is in .nacre is the shell's")
     b.answered("show in/a", "x")
     number = greedy()
+    # It got its own share and no more (docs/design-program-limits.md): no domain
+    # past its own, three threads beside the first, no DMA space.
+    for taken in (r"startcheck: took 0 domains, then OutOfMemory", r"startcheck: took 3 threads, then OutOfMemory",
+                  r"startcheck: took 0 DMA spaces, then OutOfMemory"):
+        if not b.lines(taken):
+            raise OSError(f"the greedy program did not say '{taken}'")
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
     b.answered("files", "during", "check")
     b.answered("copy VOLUME-0000:STARTCHK check2", f"copied {program_bytes} bytes")
-    # No thread is left: nothing starts, and the shell says why.
-    said("run /check exit 2", "no room to start it")
+    # It took what is its own and no more: the machine's domains and threads
+    # are not used up, and another program starts beside it.
+    said("run /check exit 2", "exited with code 2")
     b.answered(f"end {number}", f"ended {number}")
     said("run /check exit 2", "exited with code 2")
     greedy()
@@ -11399,8 +11423,19 @@ def run_full_nvme(machine, name, log, timeout):
             before = outside(disk)
             wanted = {"keep.bin": b"keep me\n"}
 
+            program = startcheck_elf()
+
             def script(b):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                # A program that takes all it may of the machine's tables, running
+                # while the driver is ended again and again: the driver must still
+                # find its domain and threads (docs/design-program-limits.md).
+                b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+                start_greedy(b)
+                for taken in (r"startcheck: took 0 domains, then OutOfMemory", r"startcheck: took 3 threads, then OutOfMemory",
+                              r"startcheck: took 0 DMA spaces, then OutOfMemory"):
+                    if not b.lines(taken):
+                        raise OSError(f"the greedy program did not say '{taken}'")
                 for instance, (file, *_) in enumerate(COPY_DISK_ENDS, 1):
                     started = b.start(f"copy VOLUME-0000:{file} keep.bin")
                     b.until(rf"root: driver restarted \(instance {instance}\)")
@@ -11412,7 +11447,7 @@ def run_full_nvme(machine, name, log, timeout):
                     wanted[f"after-{instance}"] = COPY_SMALL
                 full_nvme_works(b)
 
-            boot(case, kind, [nvme], script)
+            boot(case, kind, [nvme], script, more_files={"STARTCHK": program})
             for file, data in wanted.items():
                 problems += host_copy(disk, file, data)
             problems += host_parts(disk) + host_check(disk)
@@ -13739,8 +13774,7 @@ def run_shell_net(machine, name, log, timeout):
     def files_ready():
         """The shell's prompt does not wait for its file service, whose last
         line at the start would land in the middle of the help text."""
-        with open(log, "rb") as f:
-            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
 
     script = [
         (["nacre shell; type help", "> "], ("wait", files_ready)),
@@ -14584,9 +14618,10 @@ SCREEN_SCRIPT = [
     ("help\r", ["stats       counters"]),
     # Backspace, on the screen too.
     ("lisx\x08t\r", ["> list\nprograms:"]),
-    ("run demo\r", ["started 1\ndemo: type a line:"]),
+    # Since 6.0 what a program says goes to its own terminal, not to the log.
+    ("run demo\r", ["started 1\ndemo: at code ", "demo: type a line:"]),
     ("Hello There\r", ["demo: you typed: Hello There"]),
-    ("run demo\r", ["started 2\ndemo: type a line:"]),
+    ("run demo\r", ["started 2\ndemo: at code ", "demo: type a line:"]),
     (["caps_lock"], []),
     ("ab-1", []),
     (["caps_lock"], []),
@@ -14617,19 +14652,48 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
-def strips_shown(monitor, seconds):
-    """Pictures of the screen taken one after another for `seconds`, without
-    reading them: (the last one, the kernel's strip of each that differs)."""
-    end, strips = time.monotonic() + seconds, {}
-    while True:
-        picture = monitor.picture()
-        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
-        width = int(header.group(1))
-        # The strip is the last lines of the picture: `read_screen`.
-        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
-        strips.setdefault(picture[-high * width * 3:], picture)
-        if time.monotonic() >= end:
-            return picture, list(strips.values())
+class StripWatch(threading.Thread):
+    """Takes pictures of the screen without a pause while others are read, for
+    as long as the `with` lasts: a line is in the kernel's strip for as long as
+    four more take to be written, which is less than reading a picture does.
+    Nobody else may use the monitor meanwhile."""
+
+    def __init__(self, monitor):
+        super().__init__(daemon=True)
+        self.monitor, self.ended, self.taken = monitor, threading.Event(), threading.Event()
+        # The newest picture, one for each strip that differs, and what went wrong.
+        self.newest, self.strips, self.error = None, {}, None
+
+    def run(self):
+        try:
+            while not self.ended.is_set():
+                picture = self.monitor.picture()
+                header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+                width = int(header.group(1))
+                # The strip is the last lines of the picture: `read_screen`.
+                high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+                self.strips.setdefault(picture[-high * width * 3:], picture)
+                self.newest = picture
+                self.taken.set()
+        except Exception as error:
+            self.error = error
+            self.taken.set()
+
+    def picture(self):
+        """The first picture taken after this call."""
+        self.taken.clear()
+        self.taken.wait(30)
+        if self.error is not None or self.newest is None:
+            raise self.error or RuntimeError("no picture of the screen in 30 s")
+        return self.newest
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.ended.set()
+        self.join(30)
 
 
 def screen_script(monitor, process, log, timeout):
@@ -14641,29 +14705,33 @@ def screen_script(monitor, process, log, timeout):
             monitor.type(typed)
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
-        # The kernel's part of the screen holds a few lines, and what programs
-        # say while the shell starts can push one off it before the prompt is
-        # there: a line counts if it was on any of the screens looked at.
-        no_serial = False
-        while True:
-            if typed is None:
-                # A line is in the strip for as long as four more take to be
-                # written, which is less than reading a picture does.
-                picture, shown = strips_shown(monitor, 0.5)
-                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
-                console, kernel, inks, kernel_inks = read_screen(picture)
-            else:
-                console, kernel, inks, kernel_inks = monitor.screen()
-            with open(log, "a") as f:
-                f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
-            if all(want in console + "\n" for want in expected):
-                break
-            if process.poll() is not None or time.monotonic() - start > timeout:
-                return f"no '{expected}' on the screen after {typed!r}"
-            if typed is not None:
-                time.sleep(0.2)
-        if typed is None and not no_serial:
-            return "the console did not say there is no serial port"
+        def look(screen):
+            """Reads the screen until it shows what is expected; returns the
+            problem, or None."""
+            while True:
+                console, kernel, *_ = screen()
+                with open(log, "a") as f:
+                    f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
+                if all(want in console + "\n" for want in expected):
+                    return None
+                if process.poll() is not None or time.monotonic() - start > timeout:
+                    return f"no '{expected}' on the screen after {typed!r}"
+                if typed is not None:
+                    time.sleep(0.2)
+
+        if typed is not None:
+            problem = look(monitor.screen)
+        else:
+            # What programs say while the shell starts can push a line off the
+            # kernel's strip before the prompt is there: it counts if it was on
+            # any of the pictures, which are taken all the while.
+            with StripWatch(monitor) as watch:
+                problem = look(lambda: read_screen(watch.picture()))
+            if problem is None and not any("console: no serial port" in read_screen(one, False)[1]
+                                           for one in watch.strips.values()):
+                problem = f"the console did not say there is no serial port ({len(watch.strips)} strips seen)"
+        if problem is not None:
+            return problem
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
     for _ in range(50):
@@ -14831,8 +14899,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
     for expected, typed in script or SCRIPT:
         for want in expected:
             while True:
-                with open(log, "rb") as f:
-                    text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+                text = log_text(log)
                 if len(text) != said:
                     said, since = len(text), time.monotonic()
                 end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
@@ -15402,9 +15469,52 @@ def wait_for_end(process, log, timeout):
             break
 
 
+# A line of a program in a kernel with the shell starts with the tag the kernel puts
+# there, `[name] ` (docs/design-write-capability.md): `untag` takes it off so that the
+# patterns of every machine, which say `^net: ...`, read the same lines in both. Only a
+# line whose text has the shape of a program's (`word: `) loses its tag, and not one
+# whose word is one the kernel's or the root task's own lines begin with: a program
+# cannot make a line of the kernel's or the root's by tagging it. The two copies of the
+# root task (`usbroot`, `netroot`) do print `root: ` lines, under their own names.
+KERNEL_WORDS = frozenset(("root", "kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
+ROOT_COPIES = frozenset(("usbroot", "netroot"))
+TAGGED_LINE = re.compile(r"^\[([A-Za-z0-9_.-]{1,11})\] (?=([a-z0-9]+): )", re.MULTILINE)
+
+
+def untag(text):
+    def strip(m):
+        tag, word = m.group(1), m.group(2)
+        if word in KERNEL_WORDS and not (word == "root" and tag in ROOT_COPIES):
+            return m.group(0)
+        return ""
+    return TAGGED_LINE.sub(strip, text)
+
+
+def check_untag():
+    assert untag("[net] net: up\n") == "net: up\n"
+    assert untag("root: up\n[files] files: ready\n") == "root: up\nfiles: ready\n"
+    # Not a program's line: the kernel's, or a spoof of it, keeps its tag and so does not match.
+    assert untag("[net] kernel: fault\n") == "[net] kernel: fault\n"
+    assert untag("[net] timer 1\n") == "[net] timer 1\n"
+    assert not re.search(r"^kernel: ", untag("[net] kernel: fault\n"), re.MULTILINE)
+    # The root task prints with no tag, and its two copies under their names: a driver that
+    # says it is the root keeps its tag, and its line does not match `^root: `.
+    assert untag("[nvme] root: up\n") == "[nvme] root: up\n"
+    assert not re.search(r"^root: ", untag("[nvme] root: up\n[files] root: up\n"), re.MULTILINE)
+    assert untag("[usbroot] root: usb: up\n") == "root: usb: up\n"
+    assert untag("[netroot] root: net: up\n") == "root: net: up\n"
+    assert re.search(r"^root: usb: up$", untag("[usbroot] root: usb: up\n"), re.MULTILINE)
+    # A tag in the middle of a line, or too long, is left alone.
+    assert untag("x [net] net: up\n") == "x [net] net: up\n"
+    assert untag("[twelve-chars] net: up\n") == "[twelve-chars] net: up\n"
+
+
+check_untag()
+
+
 def log_text(log):
     with open(log, "rb") as f:
-        return f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+        return untag(f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", ""))
 
 
 def boot_once(command, log, timeout):

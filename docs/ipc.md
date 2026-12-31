@@ -228,7 +228,7 @@ rather than relative so a retry loop does not stretch its total wait.
 
 ### 4.4 System calls
 
-New and changed calls. Unchanged: `WRITE`, `EXIT`, `REVOKE`, `DELETE`.
+New and changed calls. Unchanged: `EXIT`, `REVOKE`, `DELETE`. (`WRITE`, call 0, was retired in 6.0: printing is `PRINT`, through a capability, `docs/design-write-capability.md`.)
 Status codes gain `TIMED_OUT`, `CANCELLED` and `REFUSED`. **ABI 2.0 changed
 every call below that makes a capability, and the receiving calls: the caller
 names the slot (section 4.4a).** The table shows the arguments as of 2.0;

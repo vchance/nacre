@@ -5014,3 +5014,148 @@ fn loom_a_budget_running_out_racing_a_middle_callers_deadline() {
         s.check_waits();
     });
 }
+
+/// The counts of the fixed tables that `budget` has left, as `slots::pack` words.
+fn slots_left(s: &Sched, budget: ObjectId) -> u32 {
+    s.global().objects.get(budget).and_then(Object::account).expect("a budget").slots_left & crate::object::slots::MASK
+}
+
+/// Two cores make a thread each, paid by a budget that has one thread left:
+/// one is made and the other is refused with `NO_MEMORY`, in every order,
+/// and the count is taken once. Both cores ask with the capability to the same budget.
+#[test]
+fn loom_two_cores_take_the_last_thread_of_a_share() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        s.set_default_share(Some(crate::object::slots::pack(2, 1, 0)));
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let sub_id = s.capability_of(s.domain_of(m), sub).expect("the budget").object;
+        assert_eq!(slots_left(&s, sub_id), crate::object::slots::pack(2, 1, 0));
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::THREAD_CREATE, args([sub, crate::scheduler::NO_SLOT, 0, 0])))
+        };
+        let mine = syscall(&s, m, 0, call::THREAD_CREATE, args([sub, crate::scheduler::NO_SLOT, 0, 0]));
+        let theirs = other.join().unwrap();
+        let ok = |done: &Done| matches!(done, Done::Ran([status::OK, ..]));
+        let refused = |done: &Done| matches!(done, Done::Ran([status::NO_MEMORY, ..]));
+        assert!(ok(&mine) && refused(&theirs) || refused(&mine) && ok(&theirs), "{mine:?} {theirs:?}");
+        assert_eq!(slots_left(&s, sub_id), crate::object::slots::pack(2, 0, 0));
+        s.check_waits();
+    });
+}
+
+/// A `SPLIT` of a budget on one core races the `DESTROY` of that budget on
+/// another: the split is made and goes with the destroy, or is refused, and
+/// either way the counts that were cut are all back in the budget they came
+/// from, once.
+#[test]
+fn loom_a_split_of_a_budget_racing_its_destroy_loses_no_count() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        s.set_default_share(Some(crate::object::slots::pack(2, 3, 0)));
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let before = slots_left(&s, budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::SPLIT, args([sub, 10, 0, 0])))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        other.join().unwrap();
+        free_endings(&s, 0);
+        s.check_waits();
+        assert_eq!(slots_left(&s, budget), before, "every count is back, once");
+    });
+}
+
+/// `LIMITS` sets a budget's share on one core while another core splits it or
+/// destroys it: the set is made, or finds the budget gone, and either way every
+/// count is back in the budget the share was cut from, once.
+fn limits_against(destroy: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        s.set_default_share(Some(crate::object::slots::pack(2, 3, 0)));
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let before = slots_left(&s, budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || {
+                if destroy {
+                    syscall(&s, t, 1, call::DESTROY, args([sub, 0, 0, 0]))
+                } else {
+                    syscall(&s, t, 1, call::SPLIT, args([sub, 10, 0, 0]))
+                }
+            })
+        };
+        let set = syscall(&s, m, 0, call::LIMITS, [sub, 1, 1, 2, 0, 0, 0, 0]);
+        assert!(
+            matches!(set, Done::Ran([status::OK | status::GONE | status::NO_CAPABILITY | status::NO_MEMORY, ..])),
+            "{set:?}"
+        );
+        other.join().unwrap();
+        if !destroy {
+            let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+            assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        free_endings(&s, 0);
+        s.check_waits();
+        assert_eq!(slots_left(&s, budget), before, "every count is back, once");
+    });
+}
+
+#[test]
+fn loom_a_limits_set_racing_a_split_of_the_budget() {
+    limits_against(false);
+}
+
+#[test]
+fn loom_a_limits_set_racing_the_destroy_of_the_budget() {
+    limits_against(true);
+}
+
+/// `LIMITS` on a budget on one core while another core splits its parent (and
+/// gives the new budget back): `set_slots` writes the parent's counts with no
+/// budget lock, and the split cuts from them under one. The world lock keeps
+/// them apart: every count is back in the parent at the end.
+#[test]
+fn loom_a_limits_set_racing_a_split_of_the_parent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        s.set_default_share(Some(crate::object::slots::pack(2, 3, 0)));
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let before = slots_left(&s, budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::SPLIT, args([b, 40, 0, 0])))
+        };
+        let set = syscall(&s, m, 0, call::LIMITS, [sub, 1, 1, 2, 0, 0, 0, 0]);
+        assert!(matches!(set, Done::Ran([status::OK, ..])), "{set:?}");
+        let Done::Ran([status::OK, second, ..]) = other.join().unwrap() else {
+            panic!("the second split");
+        };
+        for budget_slot in [sub, second] {
+            let destroyed = syscall(&s, m, 0, call::DESTROY, args([budget_slot, 0, 0, 0]));
+            assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        free_endings(&s, 0);
+        s.check_waits();
+        assert_eq!(slots_left(&s, budget), before, "every count is back, once");
+    });
+}

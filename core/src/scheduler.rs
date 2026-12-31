@@ -81,7 +81,7 @@ use crate::memory::{DomainCell, MemoryGuard, MemoryLocks};
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
-use crate::object::{ChargeError, Handle, Meter, Object, Objects, Owed, Slot};
+use crate::object::{ChargeError, Handle, Meter, Object, Objects, Owed, Slot, Table};
 use crate::records::{Pool, RecordId, Records};
 use crate::serial::Console;
 use crate::slots::Slots;
@@ -121,7 +121,6 @@ pub const WORDS: usize = 8;
 pub const BUDGET_SLOT: usize = abi::BUDGET_SLOT;
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
-const MAX_WRITE: usize = 256;
 
 /// What the scheduler needs from the kernel it runs in. Everything is an
 /// associated function, as in `Arch`: there is one kernel, and the scheduler
@@ -253,6 +252,10 @@ pub trait Host: Arch + crate::dma::DmaHost {
     }
     /// Writes `bytes` to it, and nowhere else, before a line of the log.
     fn serial_break(_bytes: &[u8]) {}
+    /// Before a line of the kernel's, or of a program under its name, starts:
+    /// a screen that has a row begun ends it, by what the screen itself shows
+    /// (its own column), and does nothing for a row that is empty.
+    fn screen_break() {}
 
     /// Mixes into `entropy` what the machine can give at this moment, with
     /// the credit it deserves: called by the core that does a reseed, with no
@@ -674,6 +677,11 @@ struct Thread<C> {
     fault_cause: u64,
     /// The budget that paid for it, which it holds a reference to.
     budget: Option<ObjectId>,
+    /// Whether `budget` was charged a slot of the thread table for it
+    /// (`Table::Threads`), which it is given back when the thread ends. Not
+    /// the thread that frees an ending domain (`undertake`): that must always
+    /// be made.
+    slot_paid: bool,
     /// The `DESTROY` or `REVOKE` it is in the middle of.
     work: Option<Work>,
     /// The scheduling context bound to it (`Object::Context`); no reference.
@@ -715,6 +723,7 @@ impl<C> Thread<C> {
             pager_deadline: NEVER,
             fault_cause: 0,
             budget: None,
+            slot_paid: false,
             work: None,
             sched: None,
         }
@@ -2157,6 +2166,12 @@ impl<H: Host> Scheduler<H> {
         self.world.next_id(H::core())
     }
 
+    /// What a budget split from another gets of the fixed tables when nothing
+    /// says otherwise (`Objects::set_default_share`). At boot.
+    pub fn set_default_share(&self, share: Option<u32>) {
+        self.global().objects.set_default_share(share);
+    }
+
     /// The counters of threads, domains and calls.
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
@@ -2297,8 +2312,8 @@ impl<H: Host> Scheduler<H> {
             call::RANGE_INFO => self.range_info_call(i, args),
             call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
             call::REGION_MAP | call::REGION_UNMAP => self.region_change_call(i, number, args),
-            call::WRITE => {
-                let reply = self.write(i, args[0], args[1]);
+            call::PRINT => {
+                let reply = self.print(i, args[0], args[1], args[2]);
                 self.complete(i, reply)
             }
             _ => {
@@ -2308,42 +2323,12 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// `WRITE` by thread `i`: copies the text under the global lock, which
-    /// keeps the program's memory there, and writes it out under the console
-    /// lock alone, so that a slow port stalls no other core's calls. The core
-    /// that writes still has interrupts masked (`docs/realtime.md`).
-    fn write(&self, i: usize, address: u64, length: u64) -> Reply {
-        let mut buffer = [0; MAX_WRITE];
-        let text = usize::try_from(length)
-            .ok()
-            .and_then(|n| buffer.get_mut(..n));
-        let text = text.ok_or(status::BAD_ADDRESS)?;
-        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
-        {
-            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::WRITE));
-            let mut locked = slow.view();
-            let d = self.domain_of(i);
-            // A kernel copy of program memory holds the domain's memory lock
-            // (`docs/design-fault-locking.md` section 3.1), as this one does
-            // the world too.
-            let mut guard = self.memory(d);
-            let memory = &locked.domain(d).memory;
-            if !guard.get_mut(memory).space.read(address, text) {
-                return Err(status::BAD_ADDRESS);
-            }
-        }
-        self.console_write();
-        let mut console = self.console.lock();
-        H::serial_break(console.kernel().bytes());
-        H::output(text);
-        DONE
-    }
-
     /// A line of the kernel's log, kept whole.
-    fn log(&self, message: fmt::Arguments) {
+    pub(crate) fn log(&self, message: fmt::Arguments) {
         self.console_write();
         let mut console = self.console.lock();
         H::serial_break(console.kernel().bytes());
+        H::screen_break();
         H::log(message);
     }
 
@@ -3567,12 +3552,25 @@ impl<H: Host> Locked<'_, '_, H> {
         if !matches!(self.g.objects.get(budget), Some(Object::Budget { .. })) {
             return Err("not a budget");
         }
-        // The root table, charged before it is taken.
+        // The slots of the domain and of the thread, and the root table, charged before they are taken.
+        if !self.g.objects.charge_slot(budget, Table::Domains) {
+            return Err("over its budget of domains");
+        }
+        if !self.g.objects.charge_slot(budget, Table::Threads) {
+            self.g.objects.refund_slot(budget, Table::Domains);
+            return Err("over its budget of threads");
+        }
+        let given_back = |this: &Self| {
+            this.g.objects.refund_slot(budget, Table::Domains);
+            this.g.objects.refund_slot(budget, Table::Threads);
+        };
         if !self.g.objects.charge(budget, 1) {
+            given_back(self);
             return Err("over its budget");
         }
         let Some(space) = AddressSpace::new() else {
             self.g.objects.refund(budget, 1);
+            given_back(self);
             return Err("out of memory");
         };
         self.install_domain(domain, Name::new(name), budget, space, 1, None);
@@ -3588,6 +3586,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.domain(domain).ending = true;
                 self.free_domain_now(domain);
                 while self.g.objects.free_step(Some(budget), usize::MAX) != 0 {}
+                // The domain's slot went with it; the thread was never made.
+                self.g.objects.refund_slot(budget, Table::Threads);
                 return Err(why);
             }
         };
@@ -3625,6 +3625,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.objects.hold(budget);
         self.s.metrics.thread_started(thread, generation);
         let mut record = self.s.thread(thread);
+        record.slot_paid = true;
         record.context = Some(H::new_context(entry, STACK_TOP, argument));
         self.s.enqueue(thread, &record);
         Ok(thread)
@@ -3697,6 +3698,59 @@ impl<H: Host> Locked<'_, '_, H> {
         record.generation
     }
 
+    /// Says what budgets took of the fixed tables at most, of what has changed
+    /// (`slots-report`: test kernels).
+    #[cfg(feature = "slots-report")]
+    fn say_slots(&self) {
+        use crate::object::slots;
+        self.g.objects.report_slots(|name, index, most, total| {
+            let one = |t| (slots::of(most, t), slots::of(total, t));
+            let (d, th, dma) = (one(Table::Domains), one(Table::Threads), one(Table::Dma));
+            match name {
+                Some(name) => self.s.log(format_args!(
+                    "slots: {name}: at most domains {}/{}, threads {}/{}, dma {}/{}",
+                    d.0, d.1, th.0, th.1, dma.0, dma.1
+                )),
+                None => self.s.log(format_args!(
+                    "slots: budget {index}: at most domains {}/{}, threads {}/{}, dma {}/{}",
+                    d.0, d.1, th.0, th.1, dma.0, dma.1
+                )),
+            }
+        });
+    }
+
+    /// `LIMITS`: reads or sets what the budget in `slot` may take of the fixed
+    /// tables (`abi::call::LIMITS`).
+    fn limits(&mut self, d: usize, slot: u64, set: u64, counts: [u64; 3]) -> Reply {
+        if set > 1 || counts.iter().any(|&count| count > abi::limits::MOST) {
+            return Err(status::INVALID);
+        }
+        // Setting needs the right the one that split the budget off has.
+        let needed = if set == 0 { rights::SPEND } else { rights::DESTROY };
+        let budget = self.capability(d, slot, needed, is_budget::<H>)?.object;
+        if set == 1 {
+            let [domains, threads, dma] = counts;
+            let new = abi::limits::pack(domains, threads, dma) as u32;
+            self.g.objects.set_slots(budget, new).map_err(|why| match why {
+                crate::object::LimitError::Gone => status::GONE,
+                crate::object::LimitError::NotPermitted => status::NOT_PERMITTED,
+                crate::object::LimitError::NoMemory => status::NO_MEMORY,
+            })?;
+        }
+        let account = self.g.objects.get(budget).and_then(Object::account).ok_or(status::NO_CAPABILITY)?;
+        let mask = crate::object::slots::MASK;
+        Ok(Some([
+            status::OK,
+            u64::from(account.slots_left & mask),
+            u64::from(account.slots_total & mask),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]))
+    }
+
     fn free_domain_slot(&self) -> Option<usize> {
         self.g.domains.iter().position(Option::is_none)
     }
@@ -3716,6 +3770,11 @@ impl<H: Host> Locked<'_, '_, H> {
         object: Option<ObjectId>,
     ) {
         self.g.objects.hold(budget);
+        #[cfg(feature = "slots-report")]
+        {
+            self.g.objects.note_peak(budget, Some(name));
+            self.say_slots();
+        }
         if let Some(object) = object {
             self.g.objects.hold(object);
         }
@@ -4056,6 +4115,9 @@ impl<H: Host> Locked<'_, '_, H> {
         debug_assert_eq!(charged, 0, "page tables were lost or counted twice");
         drop(memory);
         self.g.objects.refund(budget, charged);
+        self.g.objects.refund_slot(budget, Table::Domains);
+        #[cfg(feature = "slots-report")]
+        self.say_slots();
         if let Some(object) = object {
             self.release(object);
         }
@@ -4169,13 +4231,13 @@ impl<H: Host> Locked<'_, '_, H> {
         self.cancel_allocation(t);
         self.forget_context(t);
         s.unlink_waiter(t);
-        let (waiters, handler, paid, work) = {
+        let (waiters, handler, paid, work, slot_paid) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
             let handler = thread.handler.take();
-            let (paid, work) = (thread.budget, thread.work);
+            let (paid, work, slot_paid) = (thread.budget, thread.work, thread.slot_paid);
             thread.reset();
-            (waiters, handler, paid, work)
+            (waiters, handler, paid, work, slot_paid)
         };
         // A mapping it was making stays as far as it got; memory it was
         // freeing stays being freed, for whoever comes next (`mapping`).
@@ -4192,6 +4254,11 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => {}
         }
         if let Some(paid) = paid {
+            // The slot is free: given back before the reference that keeps
+            // the budget goes.
+            if slot_paid {
+                self.g.objects.refund_slot(paid, Table::Threads);
+            }
             self.release(paid);
         }
         for w in bits(waiters) {
@@ -4304,6 +4371,8 @@ impl<H: Host> Locked<'_, '_, H> {
             call::CONTEXT_NOTIFY => self.context_notify(d, a, b, c),
             call::CONTEXT_INFO if b != 0 => Err(status::INVALID),
             call::CONTEXT_INFO => self.context_info(d, a),
+            call::LIMITS if args[5..].iter().any(|&word| word != 0) => Err(status::INVALID),
+            call::LIMITS => self.limits(d, a, b, [c, args[3], args[4]]),
             call::DOMAIN_CEILING if args[3] != 0 => Err(status::INVALID),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b, c),
             call::DELETE => match self.delete(t, d, a) {
@@ -4401,12 +4470,17 @@ impl<H: Host> Locked<'_, '_, H> {
             .object;
         let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let e = self.free_domain_slot().ok_or(status::NO_MEMORY)?;
-        // The root table, charged before it is taken.
+        // Its slot and the root table, charged before they are taken.
+        if !self.g.objects.charge_slot(budget, Table::Domains) {
+            return Err(status::NO_MEMORY);
+        }
         if !self.g.objects.charge(budget, 1) {
+            self.g.objects.refund_slot(budget, Table::Domains);
             return Err(status::NO_MEMORY);
         }
         let Some(space) = AddressSpace::new() else {
             self.g.objects.refund(budget, 1);
+            self.g.objects.refund_slot(budget, Table::Domains);
             return Err(status::NO_MEMORY);
         };
         let charged = space.table_count();
@@ -4418,6 +4492,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Ok(object) => object,
             Err(status) => {
                 self.g.objects.refund(budget, charged);
+                self.g.objects.refund_slot(budget, Table::Domains);
                 return Err(status);
             }
         };
@@ -4541,8 +4616,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// of domain `d` names (`NO_SLOT`: of `d`), stopped, paid for by the budget
     /// in `slot`, as an endpoint is: it costs only its share of a chunk. The
     /// thread slot is the kernel's, from the same fixed table as every domain's
-    /// threads, and no budget limits how many a program takes (a bound per
-    /// budget comes with budget teardown, as for endpoints).
+    /// threads. The budget's share of them (`LIMITS`) is what limits how many
+    /// a program takes: `NO_MEMORY` past it.
     fn thread_create(&mut self, d: usize, slot: u64, target: u64, destination: u64) -> Reply {
         let budget = self
             .capability(d, slot, rights::SPEND, is_budget::<H>)?
@@ -4563,15 +4638,25 @@ impl<H: Host> Locked<'_, '_, H> {
             .find(|&t| !s.thread(t).alive)
             .ok_or(status::NO_MEMORY)?;
         let generation = s.thread(thread).generation + 1;
-        let object = self.create_charged(budget, 0, |_| {
+        if !self.g.objects.charge_slot(budget, Table::Threads) {
+            return Err(status::NO_MEMORY);
+        }
+        let object = match self.create_charged(budget, 0, |_| {
             Some(Object::thread(thread, generation))
-        })?;
+        }) {
+            Ok(object) => object,
+            Err(status) => {
+                self.g.objects.refund_slot(budget, Table::Threads);
+                return Err(status);
+            }
+        };
         let capability = self.new_capability(object, rights::CONTROL);
         // The destination is free (checked above), so this cannot fail.
         self.install_at(d, destination, capability, None)?;
         let root = s.memory(e).get(&self.domain(e).memory).space.root();
         let core = s.thread(thread).last_core;
         self.new_thread(thread, e, root, core, budget);
+        s.thread(thread).slot_paid = true;
         s.thread(thread).state = State::Stopped;
         self.g.objects.hold(budget);
         s.metrics.thread_started(thread, generation);
