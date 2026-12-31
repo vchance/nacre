@@ -81,6 +81,12 @@ fn usable(affinity: u64) -> bool {
 /// tree lists that the interrupt controller can reach, which for GICv2 is at
 /// most 8.
 pub fn core_count() -> usize {
+    // GICv3's target list names a core within its group of 16 by the lowest
+    // level: a first core past that cannot be sent an interrupt, and runs alone.
+    if gic::v3() && mpidr() & 0xff >= 16 {
+        let _ = writeln!(super::Console, "core 0's affinity is past 15 in its group: running one core");
+        return 1;
+    }
     let mut cores = 1;
     fdt::cpus(paging::device_tree(), |affinity, _| {
         if usable(affinity & AFFINITY_MASK) {

@@ -155,6 +155,77 @@ use crate::sync::{Guard, SpinLock, rank};
 pub const PER_CHUNK: usize = if cfg!(loom) { 8 } else { 48 };
 const _: () = assert!(PER_CHUNK < 64, "`occupied` has a bit per place");
 
+/// Why `set_slots` refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitError {
+    Gone,
+    NotPermitted,
+    NoMemory,
+}
+
+/// The fixed tables of the scheduler that a budget counts what it takes of
+/// (`docs/design-program-limits.md`): a slot of one is not paid for in pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Table {
+    Domains = 0,
+    Threads = 1,
+    Dma = 2,
+}
+
+/// A budget's counts of the pools, in one word: a lane of 8 bits each, from
+/// the low end `Table` by `Table`. The fourth lane of a budget's `slots_total` holds
+/// `CUT` when its counts were taken from its parent's, which are given back
+/// when it goes.
+pub mod slots {
+    use super::Table;
+    /// What the lanes of the tables hold; the rest is not a count.
+    pub const MASK: u32 = (1 << 24) - 1;
+    /// In `slots_total`: the counts came out of the parent's.
+    pub const CUT: u32 = 1 << 24;
+    /// The most a lane holds.
+    pub const MOST: u32 = 0xff;
+    /// A word of counts.
+    pub const fn pack(domains: u32, threads: u32, dma: u32) -> u32 {
+        domains | threads << 8 | dma << 16
+    }
+    /// What a root budget has: the size of each table.
+    pub const TABLES: u32 = pack(
+        crate::scheduler::MAX_DOMAINS as u32,
+        crate::scheduler::MAX_THREADS as u32,
+        crate::dma::SPACES as u32,
+    );
+    #[cfg(not(any(loom, miri)))]
+    const _: () = assert!(
+        crate::scheduler::MAX_DOMAINS as u64 == abi::limits::DOMAINS
+            && crate::scheduler::MAX_THREADS as u64 == abi::limits::THREADS
+    );
+    const _: () = assert!(
+        crate::scheduler::MAX_DOMAINS <= MOST as usize
+            && crate::scheduler::MAX_THREADS <= MOST as usize
+            && crate::dma::SPACES <= MOST as usize,
+        "a lane of counts holds a table"
+    );
+    /// The count of `table` in `word`.
+    pub const fn of(word: u32, table: Table) -> u32 {
+        word >> (8 * table as u32) & MOST
+    }
+    /// The word of one slot of `table`.
+    pub const fn one(table: Table) -> u32 {
+        1 << (8 * table as u32)
+    }
+    /// The lane-wise smaller of two words of counts.
+    pub const fn least(a: u32, b: u32) -> u32 {
+        let mut out = 0;
+        let mut lane = 0;
+        while lane < 3 {
+            let (x, y) = (a >> (8 * lane) & MOST, b >> (8 * lane) & MOST);
+            out |= (if x < y { x } else { y }) << (8 * lane);
+            lane += 1;
+        }
+        out
+    }
+}
+
 /// Where an IPC object's state lives: its number in the kernel's table of
 /// endpoints, notifications or reply objects, whose entries each have a lock
 /// of their own. The object here is what is counted and paid for; the slot is
@@ -297,6 +368,10 @@ pub enum Object<A: Arch> {
         /// freed** (the module comment), by its root's address, or 0. Under
         /// its lock.
         freeing: Count,
+        /// What it may still take of the scheduler's fixed tables, and what it
+        /// had (`slots`). Under its lock, as `left` and `total` are.
+        slots_left: AtomicU32,
+        slots_total: AtomicU32,
     },
     /// A range of blocks (`abi::call::RANGE_CREATE`). `origin` is 0 when this
     /// object is a root: `RANGE_INFO` then answers this object's own packed
@@ -319,6 +394,9 @@ pub struct Account {
     pub parent: Option<ObjectId>,
     pub depth: u8,
     pub dying: bool,
+    /// Its counts of the fixed tables, `left` and `total` (`slots`).
+    pub slots_left: u32,
+    pub slots_total: u32,
 }
 
 impl<A: Arch> Object<A> {
@@ -451,6 +529,8 @@ impl<A: Arch> Object<A> {
             depth: 0,
             dying: AtomicBool::new(false),
             freeing: Count::new(0),
+            slots_left: AtomicU32::new(slots::TABLES),
+            slots_total: AtomicU32::new(slots::TABLES),
         }
     }
 
@@ -464,6 +544,8 @@ impl<A: Arch> Object<A> {
             depth,
             dying: AtomicBool::new(false),
             freeing: Count::new(0),
+            slots_left: AtomicU32::new(slots::TABLES),
+            slots_total: AtomicU32::new(slots::TABLES),
         }
     }
 
@@ -476,6 +558,8 @@ impl<A: Arch> Object<A> {
                 parent,
                 depth,
                 dying,
+                slots_left,
+                slots_total,
                 ..
             } => Some(Account {
                 left: left.load(Relaxed),
@@ -483,6 +567,8 @@ impl<A: Arch> Object<A> {
                 parent: *parent,
                 depth: *depth,
                 dying: dying.load(Relaxed),
+                slots_left: slots_left.load(Relaxed),
+                slots_total: slots_total.load(Relaxed),
             }),
             _ => None,
         }
@@ -546,6 +632,21 @@ struct Entry<A: Arch> {
     /// A budget's lock; unused for anything else.
     lock: SpinLock<()>,
 }
+
+/// A budget's use of the fixed tables, at most: lane by lane, of its `total`.
+#[cfg(feature = "slots-report")]
+#[derive(Clone, Copy)]
+struct Peak {
+    id: ObjectId,
+    name: Option<crate::name::Name>,
+    total: u32,
+    most: u32,
+    /// What `most` was when the row was last said.
+    said: u32,
+}
+
+/// `default_share` that copies the parent's counts and takes none.
+const NOT_CUT: u32 = u32::MAX;
 
 /// No chunk.
 const NO_CHUNK: u32 = u32::MAX;
@@ -696,6 +797,14 @@ pub struct Objects<A: Arch> {
     kernel_freeing: Count,
     /// The ticket the next tree to be freed is given: they only grow.
     next_ticket: core::sync::atomic::AtomicU64,
+    /// What a budget split from another takes of the fixed tables when the
+    /// caller says nothing: `slots::MASK` and over, the whole of what the
+    /// parent has *without taking it* (a copy: nothing is limited more than
+    /// by the tables), else counts cut from the parent's, as pages are.
+    default_share: AtomicU32,
+    /// What budgets took of the fixed tables, at most (`slots-report`).
+    #[cfg(feature = "slots-report")]
+    peaks: SpinLock<[Option<Peak>; 32]>,
     machine: PhantomData<A>,
 }
 
@@ -727,6 +836,9 @@ impl<A: Arch> Objects<A> {
             next_generation: AtomicU32::new(1),
             kernel_freeing: Count::new(0),
             next_ticket: core::sync::atomic::AtomicU64::new(1),
+            default_share: AtomicU32::new(NOT_CUT),
+            #[cfg(feature = "slots-report")]
+            peaks: SpinLock::new([None; 32]),
             machine: PhantomData,
         }
     }
@@ -739,6 +851,9 @@ impl<A: Arch> Objects<A> {
             next_generation: AtomicU32::new(1),
             kernel_freeing: Count::new(0),
             next_ticket: core::sync::atomic::AtomicU64::new(1),
+            default_share: AtomicU32::new(NOT_CUT),
+            #[cfg(feature = "slots-report")]
+            peaks: SpinLock::new([None; 32]),
             machine: PhantomData,
         }
     }
@@ -994,6 +1109,8 @@ impl<A: Arch> Objects<A> {
             );
             let large = matches!(&entry.object, Object::Memory { pages, .. } if pages.is_large());
             let pages = if refunds && !large { cost_of(&entry.object) } else { 0 };
+            // Counts of the fixed tables that were cut from the owner's go back with them.
+            let counts = if refunds { slots_of(&entry.object) } else { 0 };
             // Take the entry out, under the owner's lock. The owner is kept
             // alive until it has been paid back: by the chunk's reference to it
             // if that goes with the chunk, else by one more taken here.
@@ -1015,7 +1132,7 @@ impl<A: Arch> Objects<A> {
                 } else {
                     self.set_room(owner, Some(number));
                 }
-                let owes = emptied || pages != 0;
+                let owes = emptied || pages != 0 || counts != 0;
                 if !emptied && owes {
                     if let Some(budget) = owner {
                         self.hold(budget);
@@ -1032,7 +1149,12 @@ impl<A: Arch> Objects<A> {
                 };
                 (object, emptied, owner.filter(|_| owes))
             };
-            if let Some(Object::Budget { left, total, freeing, .. }) = &object {
+            if let Some(Object::Budget { left, total, freeing, slots_left, slots_total, .. }) = &object {
+                assert_eq!(
+                    slots_left.load(Relaxed) & slots::MASK,
+                    slots_total.load(Relaxed) & slots::MASK,
+                    "budget destroyed with slots of the fixed tables still taken"
+                );
                 // Everything charged to it holds a reference, directly or
                 // through its chunk, so has been freed and refunded by now.
                 assert_eq!(
@@ -1052,6 +1174,11 @@ impl<A: Arch> Objects<A> {
                 let chunk_page = usize::from(emptied);
                 if pages != 0 || emptied {
                     self.refund_with(meter, budget, pages + chunk_page);
+                }
+                if counts != 0 {
+                    if let Some(_held) = self.lock_budget(budget, meter) {
+                        self.put_back_slots(budget, counts);
+                    }
                 }
                 next = Some(budget);
             }
@@ -1288,6 +1415,16 @@ impl<A: Arch> Objects<A> {
         if !self.take(parent, pages) {
             return Err(ChargeError::NoMemory);
         }
+        // Its counts: a copy of the parent's, or a share cut from them.
+        let share = self.default_share.load(Relaxed);
+        let (cut, slots) = if share == NOT_CUT {
+            // Of the parent's total, not what it has left now: a kernel that copies
+            // limits no program more than the tables do.
+            (0, account.slots_total & slots::MASK)
+        } else {
+            let cut = slots::least(share, account.slots_left);
+            (slots::CUT, cut)
+        };
         let child = Object::Budget {
             left: Count::new(pages),
             total: Count::new(pages),
@@ -1295,14 +1432,73 @@ impl<A: Arch> Objects<A> {
             depth: account.depth + 1,
             dying: AtomicBool::new(false),
             freeing: Count::new(0),
+            slots_left: AtomicU32::new(slots),
+            slots_total: AtomicU32::new(slots | cut),
         };
         match self.place(Some(parent), child) {
-            Ok(id) => Ok(Handle::new(id)),
+            Ok(id) => {
+                if cut != 0 {
+                    self.take_slots(parent, slots);
+                }
+                Ok(Handle::new(id))
+            }
             Err(_) => {
                 self.put_back(parent, pages);
                 Err(ChargeError::NoMemory)
             }
         }
+    }
+
+    /// `LIMITS` of a budget `child` with a share of its own: sets its totals to
+    /// `new` (words of counts), moving the difference between it and its
+    /// parent. With the world lock held exclusively: no charge or split changes
+    /// a count meanwhile, so no budget lock is taken (the rule that a budget's
+    /// lock is the only one held stays).
+    pub fn set_slots(&self, child: ObjectId, new: u32) -> Result<(), LimitError> {
+        if self.doomed(child) {
+            return Err(LimitError::Gone);
+        }
+        let Some(Object::Budget { parent: Some(parent), slots_left, slots_total, .. }) = self.get(child) else {
+            return Err(LimitError::NotPermitted);
+        };
+        let Some(Object::Budget { slots_left: parents, .. }) = self.get(*parent) else {
+            return Err(LimitError::NotPermitted);
+        };
+        let total = slots_total.load(Relaxed);
+        if total & slots::CUT == 0 {
+            return Err(LimitError::NotPermitted);
+        }
+        let (mut left, mut above) = (slots_left.load(Relaxed), parents.load(Relaxed));
+        for lane in 0..3 {
+            let shift = 8 * lane;
+            let (t, l, n, p) = (total >> shift & 0xff, left >> shift & 0xff, new >> shift & 0xff, above >> shift & 0xff);
+            let used = t - l;
+            if n < used {
+                return Err(LimitError::NoMemory);
+            }
+            let (l, p) = if n >= t {
+                if p < n - t {
+                    return Err(LimitError::NoMemory);
+                }
+                (l + (n - t), p - (n - t))
+            } else {
+                (l - (t - n), p + (t - n))
+            };
+            left = left & !(0xff << shift) | l << shift;
+            above = above & !(0xff << shift) | p << shift;
+        }
+        slots_left.store(left, Relaxed);
+        parents.store(above, Relaxed);
+        slots_total.store(new & slots::MASK | slots::CUT, Relaxed);
+        Ok(())
+    }
+
+    /// What a budget split from another gets of the fixed tables when nothing
+    /// says otherwise: `None` for a copy of what the parent has left, which
+    /// takes none of it, else `Some(counts)` cut from the parent's. Before any
+    /// budget is split.
+    pub fn set_default_share(&self, share: Option<u32>) {
+        self.default_share.store(share.map_or(NOT_CUT, |s| s & slots::MASK), Relaxed);
     }
 
     /// Whether `budget` is `ancestor` or was split, directly or not, from it.
@@ -1485,6 +1681,105 @@ impl<A: Arch> Objects<A> {
         }
     }
 
+    /// Takes one slot of `pool` from a budget, with its lock held. False,
+    /// taking nothing, if it has none or is being destroyed.
+    fn take_slot(&self, budget: ObjectId, pool: Table) -> bool {
+        if self.doomed(budget) {
+            return false;
+        }
+        let Some(Object::Budget { slots_left, .. }) = self.get(budget) else {
+            return false;
+        };
+        let word = slots_left.load(Relaxed);
+        if slots::of(word, pool) == 0 {
+            return false;
+        }
+        slots_left.store(word - slots::one(pool), Relaxed);
+        true
+    }
+
+    /// Takes the counts in `counts` from a budget that has them, with its lock held.
+    fn take_slots(&self, budget: ObjectId, counts: u32) {
+        if let Some(Object::Budget { slots_left, .. }) = self.get(budget) {
+            let word = slots_left.load(Relaxed);
+            debug_assert_eq!(slots::least(word, counts), counts, "a share the parent lacked");
+            slots_left.store(word - counts, Relaxed);
+        }
+    }
+
+    /// Gives back counts, with the budget's lock held.
+    fn put_back_slots(&self, budget: ObjectId, counts: u32) {
+        if let Some(Object::Budget { slots_left, .. }) = self.get(budget) {
+            slots_left.store(slots_left.load(Relaxed) + counts, Relaxed);
+        }
+    }
+
+    /// Takes a slot of `pool` from a budget: the scheduler's, for a domain,
+    /// thread or DMA space it makes. False if it has none left or is being
+    /// destroyed.
+    pub fn charge_slot(&self, budget: ObjectId, pool: Table) -> bool {
+        let taken = {
+            let Some(_held) = self.lock_budget(budget, None) else {
+                return false;
+            };
+            self.take_slot(budget, pool)
+        };
+        #[cfg(feature = "slots-report")]
+        if taken {
+            self.note_peak(budget, None);
+        }
+        taken
+    }
+
+    /// Notes `budget`'s use of the fixed tables, and a name for it if it has none.
+    #[cfg(feature = "slots-report")]
+    pub fn note_peak(&self, budget: ObjectId, name: Option<crate::name::Name>) {
+        let Some(account) = self.get(budget).and_then(Object::account) else {
+            return;
+        };
+        let used = (account.slots_total & slots::MASK) - (account.slots_left & slots::MASK);
+        let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
+        let at = rows
+            .iter()
+            .position(|r| r.is_some_and(|r| r.id == budget))
+            .or_else(|| rows.iter().position(Option::is_none));
+        let Some(at) = at else { return };
+        let mut row = rows[at].unwrap_or(Peak { id: budget, name: None, total: 0, most: 0, said: u32::MAX });
+        row.total = account.slots_total & slots::MASK;
+        row.name = row.name.or(name);
+        for lane in 0..3 {
+            let (a, b) = (row.most >> (8 * lane) & 0xff, used >> (8 * lane) & 0xff);
+            row.most = row.most & !(0xff << (8 * lane)) | a.max(b) << (8 * lane);
+        }
+        rows[at] = Some(row);
+    }
+
+    /// Calls `say` for each budget whose use of the fixed tables at most has
+    /// changed since it was last said: its name, and `most` and `total` as
+    /// words of counts (`slots`).
+    #[cfg(feature = "slots-report")]
+    pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, u32, u32)) {
+        // Said with the lock let go: saying takes locks of lower rank.
+        let mut changed = [None; 32];
+        {
+            let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
+            for (row, slot) in rows.iter_mut().flatten().filter(|row| row.said != row.most).zip(changed.iter_mut()) {
+                row.said = row.most;
+                *slot = Some((row.name, row.id.index(), row.most, row.total));
+            }
+        }
+        for (name, index, most, total) in changed.into_iter().flatten() {
+            say(name, index, most, total);
+        }
+    }
+
+    /// Gives back what `charge_slot` took, when the slot is free.
+    pub fn refund_slot(&self, budget: ObjectId, pool: Table) {
+        if let Some(_held) = self.lock_budget(budget, None) {
+            self.put_back_slots(budget, slots::one(pool));
+        }
+    }
+
     fn room(&self, owner: Option<ObjectId>) -> Option<usize> {
         let room = match owner {
             None => &self.kernel_room,
@@ -1642,6 +1937,18 @@ fn cost_of<A: Arch>(object: &Object<A>) -> usize {
     match object {
         Object::Memory { pages, .. } => pages.frames(),
         Object::Budget { total, .. } => total.load(Relaxed),
+        _ => 0,
+    }
+}
+
+/// The counts of the fixed tables `object` took from the budget that paid for
+/// it, which go back to it: a budget's, if they were cut from its parent's.
+fn slots_of<A: Arch>(object: &Object<A>) -> u32 {
+    match object {
+        Object::Budget { slots_total, .. } => {
+            let total = slots_total.load(Relaxed);
+            if total & slots::CUT != 0 { total & slots::MASK } else { 0 }
+        }
         _ => 0,
     }
 }

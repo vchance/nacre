@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use console::shell::{Destination, ERROR, Failure, FileCommand, PLAIN, SHELLS, SHELLS_NAME, in_shells, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
-use user::files::proto::{self, ROOT_HANDLE, kind, status};
+use user::files::proto::{self, ROOT_HANDLE, kind, mark, status};
 use user::files::{Error, Session};
 use user::mapping::Spot;
 use user::wait_until;
@@ -24,12 +24,19 @@ const PIECE: usize = 1024;
 /// was not made.
 const RESTARTED: &str = "the file system was restarted; try again";
 
+/// What is said of a file that is not there.
+pub(super) const NOT_THERE: &str = "no such file or folder";
+
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
 pub(super) fn said(error: Error) -> Failure {
+    if error == Error::Status(status::NEVER_PURGE) {
+        return Failure::Kept;
+    }
     Failure::Said(match error {
+        Error::Status(status::NO_HISTORY) => "it is marked to keep no versions",
         Error::Status(status::DENIED) => "not allowed",
-        Error::Status(status::NOT_FOUND) => "no such file or folder",
+        Error::Status(status::NOT_FOUND) => NOT_THERE,
         Error::Status(status::EXISTS) => "there is one of that name",
         Error::Status(status::NOT_DIR) => "a part of the path is not a folder",
         Error::Status(status::IS_DIR) => "that is a folder",
@@ -97,13 +104,61 @@ pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(),
     let _ = session.close();
     made?;
     let mut incoming = Incoming::start_in(parent, name, grant)?;
-    for piece in bytes.chunks(PIECE) {
+    for piece in bytes.chunks(COPY_PIECE) {
         if let Err(failure) = incoming.write(piece) {
             incoming.abandon();
             return Err(failure);
         }
     }
     incoming.finish()
+}
+
+/// Removes `name` from the folder `parent` of the top one, if it is there.
+pub fn discard(grant: u64, parent: &str, name: &str) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = folder(&mut session, 0, parent)
+        .and_then(|dir| remove_if_there(&mut session, dir, 0, name))
+        .map_err(said);
+    let _ = session.close();
+    done
+}
+
+/// Removes every file of the folder `parent` of the top one whose name `mine`
+/// takes.
+pub fn discard_all(grant: u64, parent: &str, mine: fn(&str) -> bool) -> Result<(), Failure> {
+    let mut session = open(grant)?;
+    let done = (|| {
+        let dir = match folder(&mut session, 0, parent) {
+            Ok(dir) => dir,
+            Err(Error::Status(status::NOT_FOUND)) => return Ok(()),
+            Err(error) => return Err(said(error)),
+        };
+        let mut last = [0u8; 255];
+        let mut last_len = 0;
+        // Not on the stack, which is small.
+        let mut entries = vec![0; PIECE];
+        loop {
+            let (bytes, more) = session.list_stat(dir, 0, &last[..last_len], &mut entries).map_err(said)?;
+            let mut rest = &entries[..bytes];
+            let mut found: Vec<String> = Vec::new();
+            let mut seen = false;
+            while let Some((entry, next)) = proto::listed(rest) {
+                found.extend(core::str::from_utf8(entry.name).ok().filter(|name| mine(name)).map(String::from));
+                last[..entry.name.len()].copy_from_slice(entry.name);
+                last_len = entry.name.len();
+                seen = true;
+                rest = next;
+            }
+            for name in found {
+                remove_if_there(&mut session, dir, 0, &name).map_err(said)?;
+            }
+            if !more || !seen {
+                return Ok(());
+            }
+        }
+    })();
+    let _ = session.close();
+    done
 }
 
 const IN_THE_WAY: &str = "a file is called .nacre: rename it";
@@ -136,6 +191,43 @@ pub fn prefix(grant: u64) -> Result<String, Failure> {
     Ok(prefix)
 }
 
+/// Says that the file `name` in `folder` of the volume `v` (`NAME:`) is kept,
+/// and what to type; answers what is then left of the failure.
+pub fn say_kept(out: &mut impl Write, v: &str, folder: &str, name: &str) -> Failure {
+    let said = out
+        .write_str(ERROR)
+        .and_then(|()| full_name(out, v, folder, name))
+        .and_then(|()| out.write_str(" is kept: `keep off "))
+        .and_then(|()| full_name(out, v, folder, name))
+        .and_then(|()| writeln!(out, "` first{PLAIN}"));
+    match said {
+        Ok(()) => Failure::Reported,
+        Err(_) => Failure::Print,
+    }
+}
+
+fn full_name(out: &mut impl Write, v: &str, folder: &str, name: &str) -> core::fmt::Result {
+    out.write_str(v)?;
+    if !folder.is_empty() {
+        print_bytes(out, folder.as_bytes(), false)?;
+        out.write_str("/")?;
+    }
+    print_bytes(out, name.as_bytes(), false)
+}
+
+/// Marks the file at `path` as one to keep, or takes the mark away.
+fn keep(session: &mut Session, v: &str, path: &str, on: bool, out: &mut impl Write) -> Result<(), Failure> {
+    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+    if session.stat(file, 0).map_err(said)?.kind != kind::FILE {
+        return Err(Failure::Said("only a file can be kept"));
+    }
+    session.set_never_purge(file, 0, on, true).map_err(said_of_change)?;
+    write!(out, "{v}")?;
+    print_bytes(out, path.as_bytes(), false)?;
+    writeln!(out, "{}", if on { " is kept" } else { " is no longer kept" })?;
+    Ok(())
+}
+
 /// The words of `said` for a status.
 fn said_why(status: u32) -> &'static str {
     match said(Error::Status(status)) {
@@ -162,6 +254,8 @@ fn said_of_change(error: Error) -> Failure {
             | status::FULL
             | status::LATER
             | status::READ_ONLY
+            | status::NEVER_PURGE
+            | status::NO_HISTORY
             | status::ABORTED,
         ) => said(error),
         _ => Failure::Said("the file system failed: the change may or may not be on the disk"),
@@ -219,6 +313,7 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
         FileCommand::Versions(at) => past::versions(&mut session, at.path, &mut stop, out),
         FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, &mut stop, out),
         FileCommand::Info(at) => past::info(&mut session, at.path, &mut stop, out),
+        FileCommand::Keep(at, on) => keep(&mut session, &v, at.path, on, out),
         FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
         FileCommand::Remove(at, is_folder) => remove(&mut session, &v, at.path, is_folder, out),
         FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
@@ -229,6 +324,12 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     let _ = session.close();
     let called = v.strip_suffix(':').unwrap_or_default();
     match done {
+        Err(Failure::Kept) => {
+            let (FileCommand::Remove(at, _) | FileCommand::Restore(at, _)) = command else {
+                return Err(Failure::Kept);
+            };
+            Err(say_kept(out, &v, "", at.path))
+        }
         Err(Failure::Said(why)) if !called.is_empty() => {
             if why == said_why(status::READ_ONLY) {
                 writeln!(out, "{ERROR}{called} is read-only: {why}{PLAIN}")?;
@@ -409,9 +510,14 @@ impl<'a> Incoming<'a> {
 
     /// The same, as `name` in the folder `parent`.
     pub fn start_in(parent: &'a str, name: &'a str, grant: u64) -> Result<Self, Failure> {
+        Self::start_marked(parent, name, grant, 0)
+    }
+
+    /// The same, for a file that is to have the marks `marks`.
+    pub fn start_marked(parent: &'a str, name: &'a str, grant: u64, marks: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
         let prefix = super::volumes::prefix(&mut session);
-        match Self::begin(&mut session, parent, name) {
+        match Self::begin(&mut session, parent, name, marks) {
             Ok((dir, temporary, file, txn)) => {
                 Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
             }
@@ -426,7 +532,7 @@ impl<'a> Incoming<'a> {
 
     /// The first transaction, with the file under its other name in it. Answers
     /// the folder, the other name, the file and the transaction.
-    fn begin(session: &mut Session, parent: &str, name: &str) -> Result<(u64, Temporary, u64, u64), Failure> {
+    fn begin(session: &mut Session, parent: &str, name: &str, mut marks: u64) -> Result<(u64, Temporary, u64, u64), Failure> {
         if name.starts_with(PREFIX) {
             return Err(RESERVED);
         }
@@ -439,14 +545,18 @@ impl<'a> Incoming<'a> {
         // Said now, and not when all of it has come.
         match session.lookup(dir, 0, name).and_then(|file| session.stat(file, 0)) {
             Ok(stat) if stat.kind != kind::FILE => return Err(said(Error::Status(status::IS_DIR))),
-            Ok(_) | Err(Error::Status(status::NOT_FOUND)) => {}
+            // Said before anything comes, and nothing kept is replaced.
+            Ok(stat) if stat.marks & mark::NEVER_PURGE != 0 => return Err(Failure::Kept),
+            // What replaces a file that keeps no versions keeps none either.
+            Ok(stat) => marks |= stat.marks & mark::NO_HISTORY,
+            Err(Error::Status(status::NOT_FOUND)) => {}
             Err(error) => return Err(said(error)),
         }
         let txn = session.begin().map_err(said)?;
         // Nothing has been committed yet: an opening before this one took nothing.
         session.reopened = false;
         remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
-        let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
+        let file = session.create(dir, txn, temporary.name(), kind::FILE, marks, false).map_err(said)?;
         Ok((dir, temporary, file, txn))
     }
 
@@ -691,6 +801,9 @@ pub struct ProgramFile {
     /// To be deleted when the program has been started.
     pub memory: u64,
     pub bytes: usize,
+    /// The SHA-256 of a library, once somebody has asked: hashed once a
+    /// start (`super::library::digest`).
+    pub digest: core::cell::OnceCell<[u8; 32]>,
 }
 
 /// A memory object for a program file of `bytes` bytes, mapped at `at`: the
@@ -735,7 +848,10 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted"));
         }
-        let mut incoming = Incoming::start_in(folder, name, grant)?;
+        let mut incoming = match Incoming::start_marked(folder, name, grant, stat.marks & mark::NO_HISTORY) {
+            Err(Failure::Kept) => return Err(say_kept(out, &v, folder, name)),
+            started => started?,
+        };
         // Not on the stack, which is small.
         let mut piece = vec![0; COPY_PIECE];
         let mut offset = 0;
@@ -793,9 +909,16 @@ pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<
 
 /// Reads the file at `path`, a shared library of at most `most` bytes, as
 /// [`read_program`] reads a program.
-pub fn read_library(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+pub fn read_library(
+    path: &str,
+    grant: u64,
+    interrupt: u64,
+    at: Spot,
+    most: u64,
+    words: &Words,
+) -> Result<ProgramFile, Failure> {
     let mut session = open(grant)?;
-    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &LIBRARY, most);
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, words, most);
     let _ = session.close();
     read
 }
@@ -813,10 +936,31 @@ pub(super) const PROGRAM: Words = Words {
     large: "too large a program: 4 MiB at most",
 };
 
+/// Of one of the system's, which nobody typed.
+pub(super) const SHIPPED_LIBRARY: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "the file is empty",
+    large: "larger than the room for libraries: 4 MiB at most, all together",
+};
+
 pub(super) const LIBRARY: Words = Words {
     not_a_file: "--lib takes a file",
     empty: "--lib takes a shared library: the file is empty",
     large: "too much for --lib: 4 MiB at most, all libraries together",
+};
+
+/// Of a file `library` is given.
+pub(super) const ADDED: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "not a shared library: the file is empty",
+    large: "too large a library: 4 MiB at most",
+};
+
+/// Of one the list hands a program.
+pub(super) const LISTED: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "the file is empty",
+    large: "too much for the libraries: 4 MiB at most, all together",
 };
 
 /// A derived grant of the folders and files at `paths`, each to be read or,
@@ -845,11 +989,49 @@ pub fn free_blocks(grant: u64) -> Result<u64, Failure> {
     Ok(info?[2])
 }
 
+/// How long the shell waits for the file service over what an ended program
+/// left: past it, the files stay, and the grant is taken away later.
+const SWEEP_NS: u64 = 1_000_000_000;
+
+/// Removes the files that a program held open under a hidden name and noted
+/// (`nacre_posix::notes`), through `capability`, the program's own grant: so
+/// nothing goes that the program could not have removed itself. `page` is the
+/// program's to write, and `writable` says which folders of the grant were
+/// handed over to be written.
+pub fn sweep(capability: u64, page: &[u8], writable: &[bool]) {
+    let noted = nacre_posix::notes::read(page, writable);
+    if noted.is_empty() {
+        return;
+    }
+    // The session the program left open makes way for this one.
+    let Ok(mut session) = Session::open_by(capability, user::clock() + SWEEP_NS) else { return };
+    for note in noted {
+        // The handle of the n-th folder of a grant is n + 1.
+        let root = note.root as u64 + 1;
+        let Ok(found) = session.lookup(root, 0, note.path) else { continue };
+        let file = session.stat(found, 0).is_ok_and(|stat| stat.kind == kind::FILE);
+        let _ = session.release(found);
+        if !file {
+            continue;
+        }
+        let parent = match note.folder {
+            "" => Ok(root),
+            folder => session.lookup(root, 0, folder),
+        };
+        let Ok(parent) = parent else { continue };
+        let _ = session.remove(parent, 0, note.name, false);
+        if parent != root {
+            let _ = session.release(parent);
+        }
+    }
+    let _ = session.close();
+}
+
 /// Takes the derived grant of `number` away, and any session of it. `false`
 /// if that could not be asked for now: all places of the service are taken, or
 /// its driver is being replaced.
 pub fn ungrant(number: u64, grant: u64) -> bool {
-    let Ok(mut session) = open(grant) else { return false };
+    let Ok(mut session) = Session::open_by(grant, user::clock() + SWEEP_NS) else { return false };
     // One that the service does not know is gone already.
     let gone = matches!(session.underive(number), Ok(()) | Err(Error::Status(status::NOT_FOUND)));
     let _ = session.close();
@@ -888,7 +1070,7 @@ pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(),
     // The mapping goes with the capability it was made through.
     let _ = user::delete(through);
     match filled {
-        Ok(()) => Ok(ProgramFile { memory, bytes }),
+        Ok(()) => Ok(ProgramFile { memory, bytes, digest: Default::default() }),
         Err(failure) => {
             let _ = user::delete(memory);
             Err(failure)
@@ -938,5 +1120,5 @@ fn take_program(
         let _ = user::delete(memory);
         return Err(failure);
     }
-    Ok(ProgramFile { memory, bytes })
+    Ok(ProgramFile { memory, bytes, digest: Default::default() })
 }

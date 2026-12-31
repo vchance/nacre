@@ -42,7 +42,7 @@ macro_rules! gcm_tls13 {
             }
         }
 
-        struct $cipher($aead, cipher::Iv);
+        struct $cipher(Option<$aead>, cipher::Iv);
 
         impl MessageEncrypter for $cipher {
             fn encrypt(
@@ -59,6 +59,8 @@ macro_rules! gcm_tls13 {
                 payload.extend_from_slice(&m.typ.to_array());
 
                 self.0
+                    .as_ref()
+                    .ok_or(rustls::Error::EncryptError)?
                     .encrypt_in_place(&nonce.into(), &aad, &mut EncryptBufferAdapter(&mut payload))
                     .map_err(|_| rustls::Error::EncryptError)
                     .map(|_| {
@@ -86,6 +88,8 @@ macro_rules! gcm_tls13 {
                 let aad = cipher::make_tls13_aad(payload.len());
 
                 self.0
+                    .as_ref()
+                    .ok_or(rustls::Error::DecryptError)?
                     .decrypt_in_place(&nonce.into(), &aad, &mut DecryptBufferAdapter(payload))
                     .map_err(|_| rustls::Error::DecryptError)?;
 

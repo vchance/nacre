@@ -11,5 +11,6 @@ extern crate alloc;
 
 pub mod errno;
 pub mod files;
+pub mod notes;
 pub mod path;
 pub mod time;

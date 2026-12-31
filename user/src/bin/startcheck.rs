@@ -22,9 +22,11 @@ use user::stream::{Mapped, Out};
 use user::terminal::{Client, Input};
 use user::{Error, allocate, delete, derive, guarded, map, revoke, rights};
 
+/// Where the page for hidden files is mapped.
+const NOTED: user::mapping::Spot = user::spot!(0x7_5000_0000, 4096);
 /// Only its address is looked at: where this program's windows are.
 const WINDOW: user::mapping::Spot = user::spot!(0, 1);
-const _: () = assert!(user::mapping::apart(&[&[WINDOW, OWN, HANDED], user::start::SPOTS, user::stream::SPOTS, user::files::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[WINDOW, OWN, HANDED, NOTED], user::start::SPOTS, user::stream::SPOTS, user::files::SPOTS]));
 
 user::program!(main);
 
@@ -77,6 +79,7 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
         b"handed" => handed(start, console),
         b"folders" => folders(start, console),
         b"written" => written(start, console),
+        b"notes" => notes(start, console),
         // The block is the parent's words: writing it is to fault.
         b"write-block" => {
             let block = start.args().next().map_or(0, |a| a.as_ptr() as usize);
@@ -265,8 +268,11 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     Ok(u32::from(wrong != 0))
 }
 
-/// Domains, then threads, then endpoints, each until the kernel refuses: a
-/// program's budget pays for them, and nothing else limits how many it makes.
+/// Domains, then threads, then DMA spaces, then endpoints, each until the kernel
+/// refuses: what a program may take of the kernel's fixed tables is its budget's
+/// share (`LIMITS`); a program the shell starts has one domain, its own, and
+/// four threads. The endpoints are last: they fill the program's places, and a
+/// call that needs one then answers `Full` and not what its share says.
 fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
     let budget = abi::BUDGET_SLOT as u64;
     // Before the rest is taken.
@@ -287,6 +293,16 @@ fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
         }
     };
     writeln!(console, "startcheck: took {threads} threads, then {why:?}")?;
+    let mut spaces = 0;
+    let why = loop {
+        match user::dma_create(budget) {
+            Ok(_) => spaces += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {spaces} DMA spaces, then {why:?}")?;
+    // Last: the endpoints fill the program's places, and a call that needs one
+    // would then answer `Full` and not what its share says.
     let mut endpoints = 0;
     let why = loop {
         match user::create_endpoint(budget) {
@@ -419,6 +435,41 @@ fn folders(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Er
     let answers = last.is_some_and(|mut last| last.stat(ROOT_HANDLE, 0).is_ok() && last.close().is_ok());
     check(console, "the last one answers", answers)?;
     Ok(u32::from(wrong != 0))
+}
+
+/// What a program that skips the C library writes in the page for its hidden
+/// files (`run --write /out --read /ro`): nonsense, and names the shell must
+/// not remove. The first is one it may: it shows that the page is read.
+fn notes(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let page = start.handles().find(|h| h.kind == start::kind::NOTES).map(|h| h.slot);
+    if !page.is_some_and(|slot| map(slot, NOTED.part(0, 4096)).is_ok()) {
+        writeln!(console, "startcheck: no page for notes")?;
+        return Ok(1);
+    }
+    // SAFETY: a page is mapped there to be written, and nothing else here
+    // refers to it.
+    let page = unsafe { core::slice::from_raw_parts_mut(NOTED.here() as *mut u8, 4096) };
+    page.fill(0xff);
+    // Slots of 256 bytes: the path's length, the folder's number, a zero,
+    // the path. Folder 0 is written and folder 1 read.
+    let noted: [(u16, u8, &[u8]); 8] = [
+        (11, 0, b".unlinked-5"),
+        (4, 0, b"keep"),
+        (22, 0, b"../secret/.unlinked-9\0"),
+        (11, 1, b".unlinked-8"),
+        (11, 200, b".unlinked-6"),
+        (u16::MAX, 0, b".unlinked-6"),
+        (12, 0, b"/.unlinked-6"),
+        (21, 0, b"../secret/.unlinked-9"),
+    ];
+    for (slot, (length, folder, path)) in page.chunks_exact_mut(256).zip(noted) {
+        slot[..2].copy_from_slice(&length.to_le_bytes());
+        slot[2] = folder;
+        slot[3] = 0;
+        slot[4..4 + path.len()].copy_from_slice(path);
+    }
+    writeln!(console, "startcheck: noted")?;
+    Ok(0)
 }
 
 /// What a program that skips the C library does with a folder it may write
