@@ -107,10 +107,14 @@ fn prepare(path: &std::path::Path) {
 }
 
 /// One run of the service: a durable save named `save`, then time goes by.
-fn serve(path: &std::path::Path, save: &str) {
+fn serve(path: &std::path::Path, save: &str, early: bool) {
     budget::bound();
     let (mut fs, how) = nacre_files::open::open_pool(Shared(std::rc::Rc::new(std::cell::RefCell::new(FileDevice::open(path, false).unwrap()))), None).unwrap_or_else(|_| panic!("the pool does not open"));
     println!("opened {how:?}: {} commits", fs.commits().unwrap().len());
+    said("opened");
+    if !early {
+        fs.set_spill_nodes(usize::MAX);
+    }
     let mut service = Service::new(fs, Config::F3);
     let mut now = 1_000_000_000u64;
     let slot = service.open(1 << 16 | u64::from(Rights::ALL.0), nacre_files::proto::VERSION, now).unwrap().slot;
@@ -156,6 +160,7 @@ fn serve(path: &std::path::Path, save: &str) {
         service.tick(&clock(now));
         said("after a tick");
     }
+    said("at the end");
     println!("SURVIVED");
 }
 
@@ -174,15 +179,17 @@ fn look(path: &std::path::Path, saves: &[&str]) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "serve" {
-        serve(args[2].as_ref(), &args[3]);
+        serve(args[2].as_ref(), &args[3], args[4] == "new");
         return;
     }
     let path = std::env::temp_dir().join(format!("nacre-restart-{}.img", std::process::id()));
     prepare(&path);
     println!("prepared");
-    let saves = ["first", "second"];
+    // The first two as the old build does it, the same pool then with nodes
+    // written early.
+    let saves = ["first", "second", "third", "fourth"];
     for (n, save) in saves.iter().enumerate() {
-        let status = std::process::Command::new(&args[0]).arg("serve").arg(&path).arg(save).status().unwrap();
+        let status = std::process::Command::new(&args[0]).arg("serve").arg(&path).arg(save).arg(if n < 2 { "old" } else { "new" }).status().unwrap();
         println!("run {}: {status}", n + 1);
         look(&path, &saves[..=n]);
     }
