@@ -6665,7 +6665,7 @@ NO_FILES_SCRIPT = [
 
 # Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 43
+SHELL_FREE = 41
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
@@ -7123,6 +7123,122 @@ print("held: " .. #held .. " " .. select(2, io.open("/in/a")))
 """
 FILES_MANY = 300
 
+# And what it then runs to change what it may: two folders to write, one to
+# read. Every answer is a line, so that a wrong one is seen beside its name.
+WRITE_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local function why(ok, said) if ok then return "done" end return said end
+local function all(path)
+  local f, w = io.open(path)
+  if not f then return w end
+  local text = f:read("a")
+  f:close()
+  return text
+end
+local function put(path, text, mode)
+  local f, w = io.open(path, mode or "w")
+  if not f then return w end
+  local wrote, w2 = f:write(text)
+  local closed, w3 = f:close()
+  if wrote and closed then return "done" end
+  return w2 or w3
+end
+local function list(path)
+  local names, w = dir.list(path)
+  if not names then return w end
+  table.sort(names)
+  return table.concat(names, " ")
+end
+print("new: " .. put("/out/a", "one") .. " " .. all("/out/a"))
+print("append: " .. put("/out/a", " two", "a") .. " " .. all("/out/a"))
+print("over: " .. put("/out/a", "3") .. " " .. all("/out/a"))
+local f = assert(io.open("/out/a", "r+"))
+f:seek("set", 5)
+f:write("end")
+f:seek("set", 0)
+print("gap: " .. #f:read("a"))
+f:flush()
+print("synced: " .. why(dir.sync("/out/a")))
+f:close()
+local big = string.rep("0123456789abcdef", 16384)
+print("big: " .. put("/out/big", big) .. " " .. tostring(all("/out/big") == big))
+big = nil
+collectgarbage()
+print("mkdir: " .. why(dir.mkdir("/out/d")) .. " " .. why(dir.mkdir("/out/d")))
+print("moved: " .. why(os.rename("/out/a", "/out/d/a")) .. " " .. list("/out/d"))
+print("across: " .. why(os.rename("/out/d", "/also/d")) .. " " .. list("/also"))
+put("/also/b", "bee")
+print("over a file: " .. why(os.rename("/also/b", "/also/d/a")) .. " " .. all("/also/d/a"))
+print("not empty: " .. why(dir.rmdir("/also/d")))
+f = assert(io.open("/also/d/a"))
+print("removed open: " .. why(os.remove("/also/d/a")) .. " " .. f:read("a") .. " " .. all("/also/d/a"))
+f:close()
+print("after: [" .. list("/also/d") .. "]")
+put("/also/d/x", "old")
+put("/also/d/y", "new")
+f = assert(io.open("/also/d/x"))
+print("replaced open: " .. why(os.rename("/also/d/y", "/also/d/x")) .. " " .. f:read("a") .. " " .. all("/also/d/x"))
+f:close()
+print("tidy: " .. list("/also/d"))
+print("truncate: " .. why(dir.truncate("/out/big", 4)) .. " " .. all("/out/big"))
+print("emptied: " .. why(os.remove("/also/d/x")) .. " " .. why(os.remove("/also/d")))
+print("kept: " .. put("/in/a", "x"))
+print("out: " .. why(os.rename("/out/big", "/in/big")))
+print("in: " .. why(os.rename("/in/a", "/out/a")))
+print("itself: " .. why(dir.rmdir("/out")))
+print("beyond: " .. put("/out/../secret/s", "x"))
+dir.mkdir("/out/e")
+print("under itself: " .. why(os.rename("/out/e", "/out/e/f")))
+-- Not closed: the end of the program writes it.
+io.open("/out/left", "w"):write("left")
+"""
+
+
+# And then: more written, without a sync, than the pool holds of committed
+# content that is not yet on the drive (4 MiB).
+BULK_SCRIPT = b"""local f = assert(io.open("/out/bulk", "w"))
+f:setvbuf("no")
+local piece = string.rep("0123456789abcdef", 4096)
+for _ = 1, 96 do assert(f:write(piece)) end
+f:close()
+f = assert(io.open("/out/bulk"))
+local bytes, same = 0, true
+for got in f:lines(#piece) do bytes, same = bytes + #got, same and got == piece end
+f:close()
+print("bulk: " .. bytes .. " " .. tostring(same))
+assert(os.remove("/out/bulk"))
+"""
+
+
+def write_steps():
+    """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
+    grants = "--write /out --write /also --read /in"
+    said = ["new: done one", "append: done one two", "over: done 3", "gap: 8", "synced: done",
+            "big: done true", "mkdir: done File exists", "moved: done a",
+            "across: done d/ first", "over a file: done bee", "not empty: Directory not empty",
+            "removed open: done bee /also/d/a: No such file or directory", "after: []",
+            "replaced open: done old new", "tidy: x", "truncate: done 0123", "emptied: done done",
+            "kept: /in/a: Read-only file system", "out: Read-only file system", "in: Read-only file system",
+            "itself: Read-only file system", "beyond: /out/../secret/s: No such file or directory",
+            "under itself: Invalid argument"]
+    checks = ["a file is made: ok", "no move out: ok", "no move in: ok", "none made never-purge: ok",
+              "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
+              "and can be removed: ok"]
+    refused = [("run --read /out/d --write /out /bin/check\r", "is inside what --write names"),
+               ("run --write /.nacre /bin/check\r", "what is in .nacre is the shell's"),
+               ("run --write /none /bin/check\r", "no such file or folder"),
+               ("run --write /out --space 9G /bin/check\r", "--space goes with --write"),
+               ("run --write --space 1M /bin/check\r", "what begins with -- is an option"),
+               ("run --write /out --space 4G /bin/check\r", "and twice what a program may store must be"),
+               ("run --write /out --write /out/../out /bin/check\r", "is named twice")]
+    steps = [(said, "run --write /out --read /in --space 1M /bin/check written\r"),
+             (checks, "run --read /out/left /bin/check handed\r"),
+             (["handed /out/left: 4 bytes [left]", "> "], "run --mem 8M --write /out --space 8M --read /bulk.lua /bin/lua /bulk.lua\r"),
+             (["bulk: 6291456 true", "> "], refused[0][0])]
+    for (_, answer), (command, _) in zip(refused, refused[1:]):
+        steps.append(([answer, "> "], command))
+    steps.append(([refused[-1][1], "> "], None))
+    return f"run --mem 8M {grants} --lib /lib/dir.so --read /write.lua /bin/lua /write.lua\r", steps
+
 
 def posix_files_case(elf):
     """Folders handed to a program: Lua and a module in C read below them, and a program that skips the C library
@@ -7147,10 +7263,12 @@ def posix_files_case(elf):
               "opened again sixteen times: ok", "the last one answers: ok", posix_said(2, "check", 0), "> "]
     again = "run --read /words /bin/check exit 0\r"
     script.append((checks, again))
+    first, writing = write_steps()
     for number in range(3, 22):
-        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else None))
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else first))
+    script += writing
     files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
-             "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
              "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
              **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
     return files, script
@@ -10562,6 +10680,18 @@ def programs_from_files(b, program_bytes):
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
+    # A program writes below what it was handed, and nowhere else: the owner
+    # allowed it on 2026-12-30 (docs/design-posix.md 9.1).
+    b.answered("folder out", "made the folder out")
+    b.answered("folder in", "made the folder in")
+    b.answered("write in/a x", "wrote 2 bytes to in/a")
+    said("run --write /out --read /in --space 1M /check written", "a file is made: ok", "no move out: ok", "no move in: ok",
+         "no history: ok", "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
+         "and can be removed: ok", "exited with code 0")
+    # The top folder has no name that the parser takes.
+    said("run --write / /check", "--read and --write take the path of a file or folder")
+    said("run --write /.nacre /check", "what is in .nacre is the shell's")
+    b.answered("show in/a", "x")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
@@ -12201,16 +12331,21 @@ def run_full_versions(machine, name, log, timeout):
         # What a running program was given.
         b.answered("access", "no running program was given any file")
         b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
+        b.answered("folder out", "made the folder out")
         mark = len(b.output())
         # One that stays when the console is taken from it.
-        b.serial("run --read docs --read note /check nap\r")
+        b.serial("run --read docs --read note --write out /check nap\r")
         b.until(r"startcheck: napping.*$")
         time.sleep(1)
         b.serial("\x1d")
         # What is typed before the shell has the console again is its.
         b.until(r"console taken back: \d+ is still running$")
         number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
-        b.answered("access", f"{number} check", "read  docs", "read  note")
+        said = b.answered("access", f"{number} check")
+        # Each line whole: what may be written must not be said to be read only.
+        for held in ("read  docs", "read  note", "read and write  out"):
+            if not re.search(rf"^  {held}\r*$", said, re.MULTILINE):
+                raise OSError(f"'access' has no line '  {held}': {said[-600:]!r}")
         # It ends by itself, and nothing but `access` is typed after that.
         time.sleep(40)
         b.answered("access", "no running program was given any file")

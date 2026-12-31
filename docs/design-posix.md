@@ -343,7 +343,7 @@ format changes. What the sections above left open, and what was chosen:
 | Renamed or removed while held | Moved: still reached. Removed: `ENOENT`, **also for a file that is open**, which POSIX would let be read on; a new folder of the name is not reached |
 | The top folder, `.nacre` | Not handed over for writing, nor `.nacre` (step 2). In step 1 the top cannot be named at all |
 | What writing will allow | `--write` reads too. Create, write, truncate, remove, make folders, rename within and between written folders. Not history, not the never-purge mark, not the folder handed over itself. A folder that is not there is not made by `run` |
-| Space and history | A program's grant stores 64 MiB at most, `--space` to change it (step 2), so that no program fills the drive and pushes the history out |
+| Space and history | A program's grant has a limit of 64 MiB each run, `--space` to change it (step 2; how exact it is, below), and twice the limit must be free, so that no program fills the drive and pushes the history out |
 | Open files | 16 in a program (`EMFILE`), of 32 handles in its session |
 | Durability (step 2) | A `write` is all or nothing for each 64 KiB, and on the drive within 5 s; `fsync` is `SYNC`, `EIO` if it was lost; `close` promises nothing; `rename` over a file is one transaction. A full drive gives `ENOSPC` and keeps what was written before |
 | `unlink` of an open file (step 2) | As the table above: renamed to a hidden name, removed at the last `close`. One left by a program that was killed stays to be seen and removed; nothing sweeps |
@@ -362,6 +362,42 @@ format changes. What the sections above left open, and what was chosen:
   with `--read /src/a`, `/` lists `src` and `/src` lists `a`.
 - There is no working folder but the top: `chdir` is not there.
 - SQLite, zlib and xz of section 12 are not part of these steps.
+
+**Step 2, writing, is built:**
+
+- `run --write <path>` hands over a folder or a file of the pool to be read and
+  changed; `--read` and `--write` are 4 together. `--space 128M` (1M to 4G)
+  changes the 64 MiB a program may store.
+- Refused, with the reason said: a `--read` inside what `--write` names; the top
+  folder; `.nacre` and what is in it; a stick's path; a name that is not there.
+- `open` with any of `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`; `write`,
+  `ftruncate`, `truncate`, `fsync`, `fdatasync`, `mkdir`, `rmdir`, `unlink`,
+  `remove`, `rename`. A change under `--read` is `EROFS`.
+- A `write` is a commit of the service's for each 64 KiB: **no large
+  transaction**. Only `rename` over a name that is there uses one, of two
+  changes.
+- `fsync` asks about everything the program has changed, not one file. A
+  change may be lost if the pool was opened again after it, or a request ended
+  with no answer: then each descriptor open at that time gets `EIO` once, and
+  so does the first `fsync` of a path that was changed before and not synced
+  since, though it was closed meanwhile. 64 such paths are remembered; past
+  them a descriptor is told rather than not, unless its `open` made the file.
+- A file removed or replaced while the program holds it open is renamed to
+  `.unlinked-<n>` beside itself, which the program's own listing shows, and is
+  removed at the last `close` or at `exit`.
+- A never-purge file is not handed over to be written when `--write` names it.
+  One **inside** a folder that is written is written like any other, and what
+  is written to it is kept for good, up to the limit in each run. The program
+  cannot set or clear the mark, nor make a file with it.
+- **The limit is of one run**: the next starts from nothing. It is what may
+  grow, not a count of bytes: growth stops at about 1.1 times the limit, and
+  with removals and rewriting at up to about twice. So `run` asks that twice
+  the limit is free: past that it refuses, naming what is free and the
+  `--space` that fits, and the default of 64 MiB lowers itself and says so.
+  Otherwise a program could push the owner's history out.
+- One file or folder is not named twice, by an alias and the volume's name or
+  otherwise. A path that begins with `--` is taken for a left-out path and
+  refused; `./--name` names such a file.
 
 ## 9. Security
 
@@ -416,8 +452,20 @@ Lua, `run --read` and `startcheck`'s greedy run have not run there.
   image; it checks nothing that `run /path` reads. Whoever can write a file on
   the drive or the stick a file is copied from chooses that code, once someone
   types its name.
-- **What such a program gets:** the console, a budget of its own, and nothing
-  else. No file, no network, no disk, no device.
+- **What such a program gets:** the console, a budget of its own, and what
+  `run` names with `--read` and `--write`. Nothing else: no network, no disk,
+  no device.
+- **It may write to the Nacre partition there, below what is named at each
+  start.** The owner decided this on 2026-12-30, and it replaces "a program
+  changes no file in the laptop's writing build". A program's limit is 64 MiB
+  in each run unless `--space` says otherwise (growth stops at about 1.1 times
+  it, and up to about twice with removals: 8.1); `.nacre` and the top folder are not
+  handed over to be written, a stick is not written, and nothing else on the
+  drive is within reach: the gates that hold the build to one drive and one
+  area are as they were. A single file may be named too: it is narrower than
+  a folder. The answer is one constant in the shell,
+  `WRITE_IN_THE_WRITING_BUILD`. `x86-full-nvme-serve` has a program write
+  there and try what it may not. **It has not run on a PC.**
 - **What it can still do:** the budget does not limit how many threads, domains,
   endpoints and notifications a program makes, and those tables are the whole
   machine's (section 10). A program can take the domains and threads that are
@@ -717,7 +765,9 @@ loader, and the Linux build of clang was not tried.**
   functions whose files were not taken, `signal`, the link script, picolibc's
   configuration) and `third_party/` (picolibc 1.8.12 and Lua 5.4.8, only the
   files a Lua build reads). `posix-logic/` holds what decides and needs no
-  `unsafe`: handed paths and the calendar.
+  `unsafe`: handed paths, the calendar, and since 8.1 step 2 the descriptors
+  and what they ask of the file service, which `posix-logic/tests` runs
+  against the service's engine.
 - `scripts/posix-third-party.py` compares the tree with the two releases, by
   their SHA-256, and accepts a notice only if it is one of `posix/licences.txt`.
 - The compiler on a runner is Ubuntu 26.04's clang 22.1.2, five packages by

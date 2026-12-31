@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// `stat` and the reading of folders, over what posix/libc finds. Nacre's own:
+// `stat`, the reading of folders and `truncate`, over what posix/libc does. Nacre's own:
 // the structures of C are laid out here and nowhere else.
 #include <dirent.h>
 #include <errno.h>
@@ -12,7 +12,7 @@
 
 /* As posix/libc/src/fd.rs has it. */
 struct nacre_stat {
-    uint64_t folder, bytes, links, number;
+    uint64_t folder, bytes, links, number, write;
 };
 int __nacre_stat(const char *path, struct nacre_stat *out);
 int __nacre_fstat(int fd, struct nacre_stat *out);
@@ -25,6 +25,8 @@ static int fill(const struct nacre_stat *from, struct stat *out)
     memset(out, 0, sizeof *out);
     out->st_ino = from->number;
     out->st_mode = from->folder ? S_IFDIR | S_IRUSR | S_IXUSR : S_IFREG | S_IRUSR;
+    if (from->write)
+        out->st_mode |= S_IWUSR;
     out->st_nlink = from->links;
     out->st_size = (off_t)from->bytes;
     /* The C library gives each open stream a buffer of this size, out of the
@@ -100,4 +102,17 @@ int closedir(DIR *dir)
     int fd = dir->fd;
     free(dir);
     return close(fd);
+}
+
+int truncate(const char *path, off_t size)
+{
+    int fd = open(path, O_WRONLY);
+    int done, error;
+    if (fd < 0)
+        return -1;
+    done = ftruncate(fd, size);
+    error = errno;
+    close(fd);
+    errno = error;
+    return done;
 }
