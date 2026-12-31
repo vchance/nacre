@@ -11,10 +11,12 @@ use common::{gpt_named, Build, Random, Shape, SMALL};
 use nacre_blk::op as blk;
 use nacre_stick::client::{give_back, Client, Error, Failed, Link};
 use nacre_stick::disk::{Disk, Wire};
+use nacre_stick::save::{NotSaved, Saving};
 use nacre_stick::server::{Buffer, Limit, Server};
 use nacre_stick::{
     decode_entries, op, split_path, typed, Entry, Seen, Status, BUFFER, LONG_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT,
     PIECE, REQUEST_NS, VERSION, GRANTS, PROGRAM_NS, PROGRAM_READS, PAUSE_NS, SHELL_TURN_NS, Facts, FACTS_MAX, LABEL_MAX, PARTITION_MAX,
+    MARKER, MAX_SAVE,
 };
 
 /// A driver with a disk in memory, and the clock its reads move.
@@ -1246,4 +1248,173 @@ fn a_folder_that_leads_back_up_is_refused_and_one_that_leads_aside_is_followed()
         // The same volume, and FAT cannot tell that it belongs elsewhere.
         assert_eq!(read("ASIDE/SECRET.TXT").unwrap(), b"outside");
     });
+}
+
+/// `two_folders`, marked for saves.
+fn marked() -> Build {
+    let mut b = two_folders();
+    b.file(2, b"NACRE   RPT", b"");
+    b
+}
+
+/// The shell's session on a server that lets it save.
+fn to_save<'s, 'a>(server: &'s Reader<'a>) -> Client<Line<'s, 'a>> {
+    server.borrow_mut().set_saves(MARKER);
+    Client::open(Line { server, memory: Memory::new() }).unwrap()
+}
+
+#[test]
+fn usbread_makes_way_for_a_save_and_answers_no_more() {
+    serve(marked().finish(), |server, _| {
+        let client = to_save(server);
+        assert!(client.marked() && client.clean());
+        let facts = client.facts().clone();
+        assert!(!server.borrow().leaving());
+        let (line, told) = client.save().ok().unwrap();
+        assert_eq!(told, facts);
+        assert!(server.borrow().leaving());
+        // The buffer was given back.
+        assert_eq!(Rc::strong_count(&line.memory.0), 1);
+        for label in 0..15 {
+            assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::Switching, "{label}");
+            assert_eq!(ask(server, 5000, label, [77, 0, 0, 0]), Status::NoGrant, "{label}");
+        }
+        assert_eq!(open(server, &Memory::new()).0, Status::Switching);
+    });
+}
+
+#[test]
+fn a_save_that_is_refused_changes_nothing_for_the_reader() {
+    // No program loses its folders to one.
+    serve(marked().finish(), |server, drive| {
+        let client = to_save(server);
+        let number = client.number();
+        let (shell, program) = (Memory::new(), Memory::new());
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        assert_eq!(attach(server, badge, &program), Status::Ok);
+        assert_eq!(client.save().err(), Some(Error::Status(Status::InUse)));
+        assert!(!server.borrow().leaving());
+        assert_eq!(later(server, drive, badge, &program, 0, b"A.TXT").unwrap(), b"inside a");
+        // A program cannot ask for one, nor another session.
+        assert_eq!(ask(server, badge, op::SAVE, [number, 0, 0, 0]), Status::Invalid);
+        assert_eq!(ask(server, 0, op::UNGRANT, [badge, 0, 0, 0]), Status::Ok);
+        assert_eq!(ask(server, 0, op::SAVE, [number + 1, 0, 0, 0]), Status::NoSession);
+        assert!(!server.borrow().leaving());
+        assert_eq!(ask(server, 0, op::SAVE, [number, 0, 0, 0]), Status::Ok);
+        assert!(server.borrow().leaving());
+    });
+    // Without the mark, or with a folder of its name.
+    let mut folder = two_folders();
+    folder.dir(2, b"NACRE   RPT");
+    for image in [two_folders().finish(), folder.finish()] {
+        serve(image, |server, _| {
+            let client = to_save(server);
+            assert!(!client.marked());
+            assert_eq!(client.save().err(), Some(Error::Status(Status::NotMarked)));
+            assert!(!server.borrow().leaving());
+        });
+    }
+    let marks = marked();
+    let shape = marks.shape;
+    let mut dirty = marks.finish();
+    for copy in 0..shape.fats {
+        dirty[shape.entry_at(copy, 1) + 3] &= !0x08;
+    }
+    serve(dirty, |server, _| {
+        assert_eq!(to_save(server).save().err(), Some(Error::Status(Status::NeedsCheck)));
+    });
+    serve(gpt_named(&marked().finish(), 1 << 60, "X"), |server, _| {
+        assert_eq!(to_save(server).save().err(), Some(Error::Status(Status::WriteProtected)));
+    });
+}
+
+#[test]
+fn a_kernel_that_does_not_save_knows_nothing_of_it() {
+    serve(marked().finish(), |server, _| {
+        let client = Client::open(Line { server, memory: Memory::new() }).unwrap();
+        assert!(!client.marked());
+        for label in [op::SAVE, op::BEGIN, op::PUT, op::COMMIT, op::QUIT] {
+            assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::Invalid);
+            assert_eq!(server.borrow_mut().takes(0, label), None);
+        }
+        assert!(!server.borrow().leaving());
+        // One that does: what was meant for a `usbput` that has gone.
+        server.borrow_mut().set_saves(MARKER);
+        for label in [op::BEGIN, op::PUT, op::COMMIT, op::QUIT] {
+            assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::NoSession);
+        }
+    });
+}
+
+/// A save of 100 bytes with a `usbput` that answers `answers` after `BEGIN`.
+fn saving(answers: Vec<Result<(u32, [u64; 4]), Failed>>) -> Saving<Liar> {
+    let answers = std::iter::once(Ok((0, [9, 0, 0, 0]))).chain(answers).collect();
+    Saving::begin(Liar { answers, ..Liar::default() }, "A.TXT", 100, &PLAIN, &mut || false).ok().unwrap()
+}
+
+fn said(status: Status) -> Result<(u32, [u64; 4]), Failed> {
+    Ok((status as u32, [0; 4]))
+}
+
+#[test]
+fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
+    let begin = |answers: Vec<_>, tries: usize| {
+        let calls = Rc::new(Cell::new(0));
+        let link = Liar { answers, calls: calls.clone(), ..Liar::default() };
+        let mut left = tries;
+        let begun = Saving::begin(link, "A.TXT", 100, &PLAIN, &mut || {
+            left = left.saturating_sub(1);
+            left > 0
+        });
+        (begun.err(), calls.get())
+    };
+    let ok = Ok((0, [9, 0, 0, 0]));
+    let (switching, gone) = (said(Status::Switching), Err(Failed::Gone));
+    assert_eq!(begin(vec![switching, gone, switching, ok], 9), (None, 4));
+    assert_eq!(begin(vec![switching; 9], 3), (Some(Error::Status(Status::Switching)), 3));
+    assert_eq!(begin(vec![gone; 9], 3), (Some(Error::Call(Failed::Gone)), 3));
+    for (answer, error) in [
+        (said(Status::NoStick), Error::Status(Status::NoStick)),
+        (said(Status::NoSession), Error::Status(Status::NoSession)),
+        (said(Status::Changed), Error::Status(Status::Changed)),
+        (Err(Failed::TimedOut), Error::Call(Failed::TimedOut)),
+        (Ok((0, [0; 4])), Error::Answer),
+        (Ok((99, [9, 0, 0, 0])), Error::Answer),
+    ] {
+        assert_eq!(begin(vec![answer, ok], 9), (Some(error), 1), "{answer:?}");
+    }
+    // Not even asked.
+    for (name, size, status) in [("a b", 1, Status::BadName), ("A.TXT", MAX_SAVE as u32 + 1, Status::TooLong)] {
+        let begun = Saving::begin(Liar::default(), name, size, &PLAIN, &mut || true);
+        assert_eq!(begun.err(), Some(Error::Status(status)));
+    }
+}
+
+#[test]
+fn saved_is_said_only_for_an_answer_that_says_so() {
+    let sent = Ok((0, [100, 0, 0, 0]));
+    let mut good = saving(vec![Ok((0, [40, 0, 0, 0])), sent, sent]);
+    good.put(&[1; 40]).unwrap();
+    good.put(&[1; 60]).unwrap();
+    assert_eq!(good.commit(), Ok(()));
+    for wrong in [0, 39, 41, 100, u64::MAX] {
+        assert_eq!(saving(vec![Ok((0, [wrong, 0, 0, 0]))]).put(&[1; 40]), Err(Error::Answer), "{wrong}");
+    }
+    let unsure = |error| Err(NotSaved::Unsure(error));
+    for (answer, wanted) in [
+        (Ok((0, [99, 0, 0, 0])), unsure(Error::Answer)),
+        (Ok((0, [0; 4])), unsure(Error::Answer)),
+        (Ok((1000, [100, 0, 0, 0])), unsure(Error::Answer)),
+        (Err(Failed::Gone), unsure(Error::Call(Failed::Gone))),
+        (Err(Failed::TimedOut), unsure(Error::Call(Failed::TimedOut))),
+        (said(Status::Broken), unsure(Error::Status(Status::Broken))),
+        (said(Status::Mismatch), unsure(Error::Status(Status::Mismatch))),
+        (said(Status::Full), Err(NotSaved::No(Error::Status(Status::Full)))),
+        (said(Status::NoStick), Err(NotSaved::No(Error::Status(Status::NoStick)))),
+    ] {
+        let mut save = saving(vec![sent, answer]);
+        save.put(&[1; 100]).unwrap();
+        assert_eq!(save.commit(), wanted, "{answer:?}");
+    }
 }

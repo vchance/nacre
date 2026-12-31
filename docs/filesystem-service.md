@@ -589,16 +589,19 @@ several requests of the service's own loop, with others served between them, is
 work for later.
 
 Not bounded by any of this: **a pool with its free space in very many pieces**.
-The map of it is 8 bytes a free or waiting run just after opening and 12 to 16
-in use (21 where it has thinned out badly; calculated). Far more than the map,
-a checkpoint whose changes are spread over the pool's free table holds every
-changed node in memory until it is written, and with a few thousand changes
-that is the whole table: about 3.6 nodes per 1,000 runs. Measured, the heap
-peaked at 16 MiB with 123,000 runs, 24 MiB with 249,000 and 33 MiB with
-561,000, and the service has 29.5: **past some 300,000 runs it can run out of
-memory**. In a simulated year about 200 runs came of each MiB of a database
-written at random in chunks of 4 KiB, so 1 to 2 GiB of such a database is
-enough. Nor the
+The map of it is in memory, 8 bytes a free or waiting run just after opening
+and 12 to 16 in use (21 where it has thinned out badly; calculated), and it
+grows with the runs. A checkpoint writes the changed nodes of the pool's tree
+early past 32 of them (`docs/design-checkpoint-memory.md`), so what it holds
+no longer grows with them. `files/tests/bound_commit.rs`, with the daily run,
+gives up a commit of nearly 16,384 runs on a drive of 591,000, with every
+client's transactions holding what they may: the heap used at most 23,004 KiB
+of the 30,208 it may map. **Memory is still not bounded in every case**: that
+test fills transactions only; with the mappings and the conflict log (4 MiB
+each at most) full too the sum is about 31 MiB, above the 29.5 the service may
+map (calculated, not measured). And the map grows with the runs, whose number
+nothing limits. In a simulated year about 200 runs came of
+each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive

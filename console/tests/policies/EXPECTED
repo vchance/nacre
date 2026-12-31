@@ -1,0 +1,60 @@
+# What each file here has to mean, for any reader of policies (docs/design-policy-file.md 6), as
+# `file: meaning`. The program is /opt/p/tool, and --var workspace=/w is given to a file that uses it.
+# Those in watoots/ are the 13 of `examples/policies` of github.com/vchance/watoots at 855a432 (0.7.1), as they are
+# there (Apache-2.0). Each is for a component, and asks for what stage 1 has not: a program is refused all of them.
+above.toml: refused line 2: [permissions] fs.write: --read and --write take the path of a file or folder: no / at its end, 32 names at most
+all.toml: read /opt/p/luts; read /w/docs/b; read photos:album; change /w/a folder; library /lib/libz.so.1; memory 999424; space 1024; linked
+backslash.toml: refused line 2: [permissions] fs.read: a path with \ is not taken
+design.toml: read /src; change /out; memory 8388608
+empty-lists.toml: nothing
+env.toml: refused line 2: [permissions] env.HOME: not supported yet
+escape.toml: refused line 2: [permissions] fs.read: \ is not taken in "text": write 'text'
+five-paths.toml: refused line 4: [permissions] fs.write: 4 paths at most, fs.read and fs.write together
+fuel.toml: refused line 2: [limits] fuel: not for a program: nothing here counts it
+http.toml: refused line 1: [http] not supported yet
+keys-of-lines.toml: refused line 4: [signature] keys: text of several lines is not taken
+keys.toml: refused line 4: [signature] keys: signatures cannot be checked yet: say required = false, and no keys
+least.toml: nothing
+list-in-list.toml: refused line 2: [permissions] fs.read: a list or a table in another is not taken
+list-of-numbers.toml: refused line 3: [permissions] fs.read: each entry of the list is a "text"
+logging.toml: refused line 2: [permissions] logging: not for a program: it has its console
+memory-decimal.toml: refused line 2: [limits] memory: not a size: "8MiB", with KiB, MiB or GiB, or a number of bytes
+memory-fraction.toml: refused line 2: [limits] memory: not a value: "text", a whole number from 0, true, false or a list
+memory-little.toml: refused line 2: [limits] memory: a program here has 64 KiB to 16 MiB
+memory-much.toml: refused line 2: [limits] memory: a program here has 64 KiB to 16 MiB
+misspelt.toml: refused line 2: [permissions] fs.raed: unknown key
+monotonic.toml: refused line 2: [permissions] clocks: not supported yet
+net-list.toml: refused line 2: [permissions] net: it is "deny" or "linked"
+no-determinism.toml: refused [determinism] enabled: it must be there and false: a program here runs on the real clock
+no-signature.toml: refused [signature] required: it must be there and false: signatures cannot be checked yet
+no-such-variable.toml: refused line 4: [permissions] fs.read: nobody gave this variable: --var name=value does: nope
+no-table.toml: refused line 1: fs.read: a key comes after the [table] it is in
+not-a-list.toml: refused line 2: [permissions] fs.read: it is a list: ["/folder"]
+open-variable.toml: refused line 2: [permissions] fs.read: ${ is not closed by }
+random.toml: refused line 2: [permissions] random: not supported yet
+relative.toml: refused line 2: [permissions] fs.read: a path begins with / or with a volume's name
+repeatable.toml: refused line 2: [determinism] enabled: a program here runs on the real clock: it must be false
+seed.toml: refused line 3: [determinism] seed: not for a program: it runs on the real clock
+several-lines.toml: refused line 2: [permissions] fs.read: text of several lines is not taken
+space-alone.toml: refused line 2: [nacre] space: it goes with fs.write, and nothing is there
+space-odd.toml: refused line 2: [nacre] space: it is 1 MiB to 4 GiB, in whole MiB
+star.toml: refused line 2: [permissions] fs.read: a path with * is not taken: a folder goes with all in it
+table-in-table.toml: refused line 1: a table in a table is not taken: write fs.read = under [permissions]
+table-twice.toml: refused line 3: [permissions] this table is in the file twice
+timeout.toml: refused line 2: [limits] timeout: not supported yet
+top.toml: refused line 2: [permissions] fs.write: --read and --write take the path of a file or folder: no / at its end, 32 names at most
+twice.toml: refused line 3: [permissions] fs.write: this key is given twice
+unknown-table.toml: refused line 1: [permission] unknown table
+watoots/cpp-asset.toml: refused line 33: [permissions] clocks: not supported yet
+watoots/cpp-lint.toml: refused line 13: [permissions] clocks: not supported yet
+watoots/cpp-qoi.toml: refused line 12: [permissions] env: not supported yet
+watoots/js-asset.toml: refused line 27: [permissions] clocks: not supported yet
+watoots/js-lint.toml: refused line 13: [permissions] clocks: not supported yet
+watoots/js-qoi.toml: refused line 14: [permissions] clocks: not supported yet
+watoots/py-asset.toml: refused line 30: [permissions] clocks: not supported yet
+watoots/py-lint.toml: refused line 12: [permissions] clocks: not supported yet
+watoots/py-qoi.toml: refused line 14: [permissions] clocks: not supported yet
+watoots/rust-asset.toml: refused line 25: [permissions] clocks: not supported yet
+watoots/rust-farbfeld.toml: refused line 12: [permissions] clocks: not supported yet
+watoots/rust-lint.toml: refused line 8: [permissions] clocks: not supported yet
+watoots/rust-qoi.toml: refused line 10: [permissions] clocks: not supported yet

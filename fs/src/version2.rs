@@ -58,6 +58,18 @@ struct FileInfo {
     forgot: bool,
 }
 
+impl FileInfo {
+    /// Whether the past versions' bytes are withheld, as `check` judges it:
+    /// their records and attributes stay whatever the held table says
+    /// (`docs/filesystem-format.md` 14.6). A file converted with `NO_HISTORY`
+    /// has no rows, and once removed only its past records tell.
+    fn withheld(&self) -> bool {
+        self.forgot
+            || self.current.as_ref().is_some_and(|record| record.no_history())
+            || self.current.is_none() && !self.past.is_empty() && self.past.values().all(|record| record.no_history())
+    }
+}
+
 impl<D: BlockDevice> Fs<D> {
     /// Format version of the root in use: 1, or 2 once the pool is a
     /// version-2 pool. The label is always version 1.
@@ -852,12 +864,12 @@ impl<D: BlockDevice> Fs<D> {
             let chosen = before < *birth && *birth <= sequence && sequence < *death && *death <= after;
             if chosen {
                 selected.push(k.clone());
-            } else if files.get(object).is_some_and(|info| !info.forgot && info.current.as_ref().is_none_or(|r| !r.no_history())) {
+            } else if files.get(object).is_some_and(|info| !info.withheld()) {
                 held.insert((*object, *birth));
             }
         }
         for (id, info) in &files {
-            if info.forgot || info.current.as_ref().is_some_and(|r| r.no_history()) {
+            if info.withheld() {
                 continue;
             }
             if let Some(record) = &info.current {
@@ -897,6 +909,16 @@ impl<D: BlockDevice> Fs<D> {
             if chosen && !held.contains(&(*object, *birth)) {
                 enqueue_drop(&files, *object, *birth, &held, &mut drop_seqs);
             }
+        }
+        // A version held only because its file was kept, or as another's
+        // content, lost its row when the commit that named it was dropped:
+        // nothing would come back to it. Once nothing holds it, record and
+        // content go here together, never one without the other.
+        for (id, info) in &files {
+            if info.withheld() {
+                continue;
+            }
+            drop_seqs.extend(info.past.keys().filter(|seq| !held.contains(&(*id, **seq))).map(|seq| (*id, *seq)));
         }
         Ok(DropPlan { held_keys: selected, drop_seqs: drop_seqs.into_iter().collect() })
     }
@@ -1574,6 +1596,111 @@ mod tests {
         assert!(fs.obj_get(&past_key(file.id(), first, crate::format::item::CHUNK, &0u64.to_be_bytes())).unwrap().is_some());
         let report = fs.check().unwrap();
         assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    /// Seed 59 of `full_pools`, small: a version made while the file was
+    /// kept outlived its commit, and once the mark was cleared the content it
+    /// goes back to was dropped under it.
+    #[test]
+    fn a_released_version_goes_with_its_content() {
+        let mut fs = pool();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NONE).unwrap();
+        fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let written = fs.head();
+        // A change of the record alone: it goes back to the bytes of `written`.
+        let mut txn = fs.begin();
+        fs.set_never_purge(&mut txn, &file, true).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let marked = fs.head();
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(marked).unwrap();
+        fs.checkpoint().unwrap();
+        let record = past_key(file.id(), marked, crate::format::item::RECORD, &[]);
+        assert!(fs.obj_get(&record).unwrap().is_some(), "a kept file's version stays");
+        let mut txn = fs.begin();
+        fs.set_never_purge(&mut txn, &file, false).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(written).unwrap();
+        fs.checkpoint().unwrap();
+        assert!(fs.obj_get(&record).unwrap().is_none(), "the record stayed without its content");
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_drop_after_the_mark_keeps_what_other_commits_name() {
+        let mut fs = pool();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NEVER_PURGE).unwrap();
+        fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let first = fs.head();
+        // The record alone: it goes back to the bytes of `first`.
+        let mut txn = fs.begin();
+        fs.set_attr(&mut txn, &file, "user.a", Some(b"x")).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let second = fs.head();
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let third = fs.head();
+        let mut txn = fs.begin();
+        fs.set_never_purge(&mut txn, &file, false).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.drop_commit(first).unwrap();
+        fs.checkpoint().unwrap();
+        for (commit, byte) in [(second, 1u8), (third, 2u8)] {
+            let dir = fs.open_at(&root, commit).unwrap();
+            let then = fs.lookup(None, &dir, "f").unwrap();
+            assert_eq!(fs.read(None, &then, 0, 4096).unwrap(), [byte; 4096]);
+        }
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+    }
+
+    /// A file converted with `NO_HISTORY` has past records and no rows: a
+    /// drop must not take them, whether it was removed before or after.
+    #[test]
+    fn a_converted_file_without_history_keeps_its_past_attributes() {
+        for removed_first in [false, true] {
+            let mut fs = Fs::format(MemDevice::new(2048), FormatOptions::default()).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            let file = fs.create_file_flagged(&mut txn, &root, "f", 12, FileFlags::NO_HISTORY).unwrap();
+            fs.set_attr(&mut txn, &file, "user.a", Some(b"x")).unwrap();
+            fs.write(&mut txn, &file, 0, &[1u8; 4096]).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+            let first = fs.head();
+            let mut txn = fs.begin();
+            fs.write(&mut txn, &file, 0, &[2u8; 4096]).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+            let second = fs.head();
+            let remove = |fs: &mut Fs<MemDevice>| {
+                let mut txn = fs.begin();
+                fs.remove(&mut txn, &root, "f").unwrap();
+                fs.commit(txn, Durability::Durable).unwrap();
+            };
+            if removed_first {
+                remove(&mut fs);
+                fs.convert().unwrap();
+            } else {
+                fs.convert().unwrap();
+                remove(&mut fs);
+            }
+            fs.drop_commit(second).unwrap();
+            fs.checkpoint().unwrap();
+            let dir = fs.open_at(&root, first).unwrap();
+            let then = fs.lookup(None, &dir, "f").unwrap();
+            assert_eq!(fs.get_attr(None, &then, "user.a").unwrap(), Some(b"x".to_vec()), "removed first: {removed_first}");
+            let report = fs.check().unwrap();
+            assert!(report.ok(), "{:?}", report.errors);
+        }
     }
 
     #[test]
