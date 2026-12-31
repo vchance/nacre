@@ -14432,19 +14432,48 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
-def strips_shown(monitor, seconds):
-    """Pictures of the screen taken one after another for `seconds`, without
-    reading them: (the last one, the kernel's strip of each that differs)."""
-    end, strips = time.monotonic() + seconds, {}
-    while True:
-        picture = monitor.picture()
-        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
-        width = int(header.group(1))
-        # The strip is the last lines of the picture: `read_screen`.
-        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
-        strips.setdefault(picture[-high * width * 3:], picture)
-        if time.monotonic() >= end:
-            return picture, list(strips.values())
+class StripWatch(threading.Thread):
+    """Takes pictures of the screen without a pause while others are read, for
+    as long as the `with` lasts: a line is in the kernel's strip for as long as
+    four more take to be written, which is less than reading a picture does.
+    Nobody else may use the monitor meanwhile."""
+
+    def __init__(self, monitor):
+        super().__init__(daemon=True)
+        self.monitor, self.ended, self.taken = monitor, threading.Event(), threading.Event()
+        # The newest picture, one for each strip that differs, and what went wrong.
+        self.newest, self.strips, self.error = None, {}, None
+
+    def run(self):
+        try:
+            while not self.ended.is_set():
+                picture = self.monitor.picture()
+                header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+                width = int(header.group(1))
+                # The strip is the last lines of the picture: `read_screen`.
+                high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+                self.strips.setdefault(picture[-high * width * 3:], picture)
+                self.newest = picture
+                self.taken.set()
+        except Exception as error:
+            self.error = error
+            self.taken.set()
+
+    def picture(self):
+        """The first picture taken after this call."""
+        self.taken.clear()
+        self.taken.wait(30)
+        if self.error is not None or self.newest is None:
+            raise self.error or RuntimeError("no picture of the screen in 30 s")
+        return self.newest
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.ended.set()
+        self.join(30)
 
 
 def screen_script(monitor, process, log, timeout):
@@ -14456,29 +14485,33 @@ def screen_script(monitor, process, log, timeout):
             monitor.type(typed)
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
-        # The kernel's part of the screen holds a few lines, and what programs
-        # say while the shell starts can push one off it before the prompt is
-        # there: a line counts if it was on any of the screens looked at.
-        no_serial = False
-        while True:
-            if typed is None:
-                # A line is in the strip for as long as four more take to be
-                # written, which is less than reading a picture does.
-                picture, shown = strips_shown(monitor, 0.5)
-                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
-                console, kernel, inks, kernel_inks = read_screen(picture)
-            else:
-                console, kernel, inks, kernel_inks = monitor.screen()
-            with open(log, "a") as f:
-                f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
-            if all(want in console + "\n" for want in expected):
-                break
-            if process.poll() is not None or time.monotonic() - start > timeout:
-                return f"no '{expected}' on the screen after {typed!r}"
-            if typed is not None:
-                time.sleep(0.2)
-        if typed is None and not no_serial:
-            return "the console did not say there is no serial port"
+        def look(screen):
+            """Reads the screen until it shows what is expected; returns the
+            problem, or None."""
+            while True:
+                console, kernel, *_ = screen()
+                with open(log, "a") as f:
+                    f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
+                if all(want in console + "\n" for want in expected):
+                    return None
+                if process.poll() is not None or time.monotonic() - start > timeout:
+                    return f"no '{expected}' on the screen after {typed!r}"
+                if typed is not None:
+                    time.sleep(0.2)
+
+        if typed is not None:
+            problem = look(monitor.screen)
+        else:
+            # What programs say while the shell starts can push a line off the
+            # kernel's strip before the prompt is there: it counts if it was on
+            # any of the pictures, which are taken all the while.
+            with StripWatch(monitor) as watch:
+                problem = look(lambda: read_screen(watch.picture()))
+            if problem is None and not any("console: no serial port" in read_screen(one, False)[1]
+                                           for one in watch.strips.values()):
+                problem = f"the console did not say there is no serial port ({len(watch.strips)} strips seen)"
+        if problem is not None:
+            return problem
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
     for _ in range(50):
