@@ -49,9 +49,10 @@ impl<'m, B: Buffer> Put<'m, B> {
         Put { memory, number: now.max(1), save: None, heard: now, over: false }
     }
 
-    /// Whether this call's capability is a buffer to be mapped.
+    /// Whether this call's capability is a buffer to be mapped: the first
+    /// `BEGIN`'s alone, as another would be mapped over the one in use.
     pub fn takes(&self, badge: u64, label: u32) -> bool {
-        badge == SHELL && label == op::BEGIN && !self.over
+        badge == SHELL && label == op::BEGIN && self.save.is_none() && !self.over
     }
 
     /// Whether this `usbput` has done what it was started for, or the shell
@@ -61,7 +62,9 @@ impl<'m, B: Buffer> Put<'m, B> {
     }
 
     /// Answers one call: the status, and the words. `brought` is the buffer
-    /// that came with it, if [`Put::takes`] said so and it could be mapped.
+    /// that came with it, if [`Put::takes`] said so and it could be mapped. `clock` tells
+    /// the time, and is asked when the work is done: a stick may take longer
+    /// over a `BEGIN` than the shell may be silent.
     pub fn handle(
         &mut self,
         disk: &mut impl Disk,
@@ -69,7 +72,7 @@ impl<'m, B: Buffer> Put<'m, B> {
         label: u32,
         words: [u64; 4],
         brought: Option<B>,
-        now: u64,
+        clock: impl FnOnce() -> u64,
     ) -> (Status, [u64; 4]) {
         // A program's grant was of a `usbread`, and none is left.
         if badge != SHELL {
@@ -93,7 +96,7 @@ impl<'m, B: Buffer> Put<'m, B> {
             // The calls `usbread` answers. They do not keep this one here.
             _ => return (Status::Switching, [0; 4]),
         };
-        self.heard = now;
+        self.heard = clock();
         match done {
             Ok(words) => (Status::Ok, words),
             Err(status) => {

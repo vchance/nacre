@@ -52,7 +52,7 @@ impl Link for Line<'_, '_> {
         let takes = self.put.borrow().takes(0, label);
         assert_eq!(takes, give && !self.put.borrow().over(1));
         let brought = takes.then(|| self.memory.clone());
-        let (status, words) = self.put.borrow_mut().handle(&mut *self.stick.borrow_mut(), 0, label, words, brought, 1);
+        let (status, words) = self.put.borrow_mut().handle(&mut *self.stick.borrow_mut(), 0, label, words, brought, || 1);
         Ok((status as u32, words))
     }
     fn put(&mut self, from: &[u8]) {
@@ -153,7 +153,7 @@ fn the_largest_file_and_one_byte_more() {
         let mut held = vec![0; room];
         let mut put = Put::new(&mut held, 1);
         let words = [VERSION, size, 1, 0];
-        let answer = put.handle(&mut Stick::new(before.clone()), 0, op::BEGIN, words, Some(Memory::new()), 1);
+        let answer = put.handle(&mut Stick::new(before.clone()), 0, op::BEGIN, words, Some(Memory::new()), || 1);
         assert_eq!(answer, (Status::TooLong, [0; 4]));
     }
 }
@@ -225,7 +225,7 @@ fn no_name_that_is_taken_and_none_but_8_3() {
         let mut put = Put::new(&mut held, 1);
         let words = [VERSION, 8, name.len() as u64, facts.len() as u64];
         let mut stick = Stick::new(image.clone());
-        assert_eq!(put.handle(&mut stick, 0, op::BEGIN, words, Some(memory), 1), (Status::BadName, [0; 4]));
+        assert_eq!(put.handle(&mut stick, 0, op::BEGIN, words, Some(memory), || 1), (Status::BadName, [0; 4]));
     }
 }
 
@@ -333,7 +333,7 @@ fn begun<'m>(held: &'m mut [u8], stick: &mut Stick, memory: &Memory, size: u64) 
     memory.0.borrow_mut()[..5].copy_from_slice(b"N.TXT");
     memory.0.borrow_mut()[5..5 + facts.len()].copy_from_slice(&facts);
     let mut put = Put::new(held, 7);
-    let (status, words) = put.handle(stick, 0, op::BEGIN, [VERSION, size, 5, facts.len() as u64], Some(memory.clone()), 7);
+    let (status, words) = put.handle(stick, 0, op::BEGIN, [VERSION, size, 5, facts.len() as u64], Some(memory.clone()), || 7);
     assert_eq!(status, Status::Ok);
     (put, words[0])
 }
@@ -352,6 +352,7 @@ fn requests_that_do_not_fit() {
         (op::COMMIT, [7, 100, 0, 0], Status::Invalid),
         (op::COMMIT, [7, 0, 0, 0], Status::Invalid),
         (op::COMMIT, [8, 100, 0, 0], Status::NoSession),
+        // Another file, while one is on its way.
         (op::BEGIN, [VERSION, 100, 5, 0], Status::Invalid),
     ] {
         let mut stick = Stick::new(image.clone());
@@ -359,12 +360,13 @@ fn requests_that_do_not_fit() {
         let memory = Memory::new();
         let (mut put, number) = begun(&mut held, &mut stick, &memory, 100);
         assert_eq!(number, 7);
-        let brought = put.takes(0, label).then(|| memory.clone());
-        assert_eq!(put.handle(&mut stick, 0, label, words, brought, 7), (status, [0; 4]), "{label} {words:?}");
+        // Not even the buffer of a second `BEGIN`: the first one's is mapped.
+        assert!(!put.takes(0, label));
+        assert_eq!(put.handle(&mut stick, 0, label, words, None, || 7), (status, [0; 4]), "{label} {words:?}");
         // It is over: whatever comes now is not taken.
         assert!(put.over(7) && !put.takes(0, op::BEGIN));
         for label in 0..15 {
-            assert_eq!(put.handle(&mut stick, 0, label, [7, 100, 0, 0], None, 7), (Status::Switching, [0; 4]));
+            assert_eq!(put.handle(&mut stick, 0, label, [7, 100, 0, 0], None, || 7), (Status::Switching, [0; 4]));
         }
         assert_eq!(stick.writes(), 0);
     }
@@ -380,7 +382,7 @@ fn requests_that_do_not_fit() {
         let memory = Memory::new();
         memory.0.borrow_mut()[..5].copy_from_slice(b"N.TXT");
         let mut put = Put::new(&mut held, 7);
-        let answer = put.handle(&mut Stick::new(image.clone()), 0, op::BEGIN, words, brought.then_some(memory), 7);
+        let answer = put.handle(&mut Stick::new(image.clone()), 0, op::BEGIN, words, brought.then_some(memory), || 7);
         assert_eq!(answer, (status, [0; 4]), "{words:?}");
     }
 }
@@ -392,9 +394,9 @@ fn a_buffer_taken_back_ends_the_save() {
     let memory = Memory::new();
     let (mut put, number) = begun(&mut held, &mut stick, &memory, 100);
     memory.1.set(true);
-    assert_eq!(put.handle(&mut stick, 0, op::PUT, [number, 0, 100, 0], None, 7).0, Status::BadBuffer);
+    assert_eq!(put.handle(&mut stick, 0, op::PUT, [number, 0, 100, 0], None, || 7).0, Status::BadBuffer);
     assert!(put.over(7));
-    assert_eq!(put.handle(&mut stick, 0, op::COMMIT, [number, 100, 0, 0], None, 7).0, Status::Switching);
+    assert_eq!(put.handle(&mut stick, 0, op::COMMIT, [number, 100, 0, 0], None, || 7).0, Status::Switching);
     assert_eq!(stick.writes(), 0);
 }
 
@@ -406,12 +408,12 @@ fn a_program_gets_nothing_and_keeps_nothing_going() {
     let (mut put, number) = begun(&mut held, &mut stick, &memory, 1);
     for label in 0..15 {
         assert!(!put.takes(5000, label));
-        assert_eq!(put.handle(&mut stick, 5000, label, [number, 0, 1, 0], None, SAVE_IDLE_NS), (Status::NoGrant, [0; 4]));
+        assert_eq!(put.handle(&mut stick, 5000, label, [number, 0, 1, 0], None, || SAVE_IDLE_NS), (Status::NoGrant, [0; 4]));
     }
     // Nor do the shell's calls to a reader.
     for label in [op::OPEN, op::LIST, op::FILE, op::READ, op::CLOSE, op::GRANT, op::UNGRANT, op::ATTACH, op::SAVE] {
         assert!(!put.takes(0, label));
-        assert_eq!(put.handle(&mut stick, 0, label, [number, 0, 1, 0], None, SAVE_IDLE_NS), (Status::Switching, [0; 4]));
+        assert_eq!(put.handle(&mut stick, 0, label, [number, 0, 1, 0], None, || SAVE_IDLE_NS), (Status::Switching, [0; 4]));
     }
     assert!(!put.over(7 + SAVE_IDLE_NS));
     assert!(put.over(8 + SAVE_IDLE_NS));
@@ -419,6 +421,38 @@ fn a_program_gets_nothing_and_keeps_nothing_going() {
     let mut held = [0; 1];
     let put: Put<Memory> = Put::new(&mut held, 7);
     assert!(!put.over(7) && put.over(8 + SAVE_IDLE_NS));
+}
+
+/// The shell's memory, on a machine where to answer takes 40 s.
+struct Slow(Memory, Rc<Cell<u64>>);
+
+impl Buffer for Slow {
+    fn copy_in(&mut self, into: &mut [u8]) -> Result<(), ()> {
+        self.1.set(self.1.get() + SAVE_IDLE_NS + 10_000_000_000);
+        self.0.copy_in(into)
+    }
+    fn copy_out(&mut self, _: &[u8]) -> Result<(), ()> {
+        panic!("usbput wrote to the shell's memory");
+    }
+}
+
+#[test]
+fn slow_work_is_not_the_shells_silence() {
+    let mut stick = Stick::new(volume(true));
+    let facts = told(&stick.mem.bytes).encode().unwrap();
+    let (memory, time) = (Memory::new(), Rc::new(Cell::new(7)));
+    memory.0.borrow_mut()[..5].copy_from_slice(b"N.TXT");
+    memory.0.borrow_mut()[5..5 + facts.len()].copy_from_slice(&facts);
+    let mut held = [0; 1];
+    let mut put = Put::new(&mut held, 7);
+    for (label, words) in [(op::BEGIN, [VERSION, 1, 5, facts.len() as u64]), (op::PUT, [7, 0, 1, 0])] {
+        let brought = put.takes(0, label).then(|| Slow(memory.clone(), time.clone()));
+        let began = time.get();
+        assert_eq!(put.handle(&mut stick, 0, label, words, brought, || time.get()).0, Status::Ok);
+        assert!(time.get() > began + SAVE_IDLE_NS);
+        // The shell has its whole time from the answer on, and no more.
+        assert!(!put.over(time.get() + SAVE_IDLE_NS) && put.over(time.get() + SAVE_IDLE_NS + 1));
+    }
 }
 
 #[test]
@@ -470,7 +504,7 @@ fn any_requests_change_nothing_but_by_a_whole_commit() {
                 _ if odd => [random.next(), random.next() % 800, random.next() % 800, random.next()],
                 _ => [number, sent.len() as u64, 1 + random.next() % left.max(1), 0],
             };
-            let (status, answer) = put.handle(&mut stick, badge, label, words, None, 7);
+            let (status, answer) = put.handle(&mut stick, badge, label, words, None, || 7);
             match (status, label) {
                 (Status::Ok, op::PUT) => {
                     sent.extend_from_slice(&memory.0.borrow()[..words[2] as usize]);
