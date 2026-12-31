@@ -181,3 +181,19 @@ fn measured_at_its_own_claim_the_neighbour_is_judged_against_the_true_size_of_th
     // Measured as small too, it does not.
     assert_eq!(judge((0xc000_0000, 0x80), RAM, MACHINE, small), Ok(()));
 }
+
+#[test]
+fn a_neighbour_16_kib_on_meets_only_what_reaches_it() {
+    // Two USB controllers of 16 KiB each, one behind the other. Before a claim
+    // the size of the first is not known: 64 KiB from its base were judged, and
+    // it was refused. The range to the end of the page that is read is judged.
+    let (base, next) = (0xc111_0000, (0xc111_4000, 4096));
+    assert_eq!(judge((base, 0x1_0000), RAM, MACHINE, [next]), Err(Refusal::Neighbour));
+    for page in 0..4 {
+        assert_eq!(judge((base, (page + 1) * 4096), RAM, MACHINE, [next]), Ok(()));
+    }
+    // A page past the neighbour's first is refused too, which on its own it
+    // would not be, as the neighbour's size is not known either.
+    assert_eq!(judge((base + 0x5000, 4096), RAM, MACHINE, [next]), Ok(()));
+    assert_eq!(judge((base, 0x6000), RAM, MACHINE, [next]), Err(Refusal::Neighbour));
+}
