@@ -1,0 +1,68 @@
+name: Try
+
+# One cargo command on a branch, by hand, while a change is being written: what would
+# otherwise run on someone's own machine (owner, 2026-12-30: nothing runs there that a
+# hosted runner can do). It is no check of a pull request and waits for nothing.
+#   gh workflow run try.yml --ref <branch> -f args='test -p nacre-fs --lib runs'
+#   gh workflow run try.yml --ref <branch> -f args='build -p kernel --target x86_64-unknown-uefi --features full'
+#   ... -f miri=true -f args='test -p nacre-core --lib program_limits'
+#   ... -f loom=true -f args='test -p nacre-core --lib loom --release'
+on:
+  workflow_dispatch:
+    inputs:
+      args:
+        description: "What follows `cargo`, words separated by spaces, no quotes"
+        required: true
+      short:
+        description: "The file system's short tests (NACRE_SHORT), as in a pull request"
+        type: boolean
+        default: true
+      miri:
+        description: "cargo +nightly miri ..."
+        type: boolean
+        default: false
+      loom:
+        description: "With --cfg loom"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  try:
+    name: cargo ${{ inputs.args }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          key: try${{ inputs.miri && '-miri' || '' }}${{ inputs.loom && '-loom' || '' }}
+      - name: Nightly toolchain with Miri
+        if: inputs.miri
+        run: |
+          rustup toolchain install nightly --profile minimal -c miri,rust-src
+          cargo +nightly miri setup
+      # The input reaches the shell as a variable, never as part of the script.
+      - name: Run it
+        env:
+          ARGS: ${{ inputs.args }}
+          MIRI: ${{ inputs.miri }}
+          LOOM: ${{ inputs.loom }}
+          NACRE_SHORT: ${{ inputs.short && '1' || '' }}
+        run: |
+          read -r -a words <<< "$ARGS"
+          if [ "$LOOM" = true ]; then export RUSTFLAGS="--cfg loom"; fi
+          if [ "$MIRI" = true ]; then
+            export MIRIFLAGS="-Zmiri-ignore-leaks" PROPTEST_CASES=2
+            cargo +nightly miri "${words[@]}"
+          else
+            cargo "${words[@]}"
+          fi
