@@ -1,0 +1,16 @@
+package nacre:w1@0.1.0;
+
+// The component of part 2a: what it asks of the host, and what the runner calls.
+world probe {
+  // A host function of the test (not WASI): says whether it runs on a fiber stack with a guard page below.
+  import ping: func() -> u32;
+
+  // Three readings of the monotonic clock around a wait of 20 ms: before, just before the wait, after.
+  export clocks: async func() -> list<u64>;
+  // Two insecure random numbers, the seed's two words, and the length of 16 random bytes: five numbers.
+  export random: func() -> list<u64>;
+  // The date and time, which the runner does not give: calling this must trap, and nothing more.
+  export wall: func(unused: u32) -> u32;
+  // Recurses `n` times in the guest, then calls `ping`.
+  export dive: func(n: u32) -> u32;
+}

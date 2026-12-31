@@ -9,6 +9,8 @@ description = "What usbfat does with a report (docs/design-usb.md 4.2 (4), stage
 nacre-blk = { path = "../blk" }
 # Never with `own-volume`: a report is only ever a new file.
 nacre-fat = { path = "../fat" }
+# The messages of a save from the shell, which `usbput` answers (`src/put.rs`).
+nacre-stick = { path = "../stick" }
 
 [lib]
 bench = false

@@ -328,10 +328,11 @@ pub fn info(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, o
     }
     writeln!(out, "  {} bytes", stat.size)?;
     if stat.marks & mark::NEVER_PURGE != 0 {
-        writeln!(out, "  marked to keep its old versions")?;
+        writeln!(out, "  kept: not removed or replaced, and every version held, until `keep off`")?;
     }
     if stat.marks & mark::NO_HISTORY != 0 {
         writeln!(out, "  marked to keep no versions")?;
+        return Ok(());
     }
     let mut earlier = 0u64;
     let mut oldest = None;

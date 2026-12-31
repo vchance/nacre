@@ -44,7 +44,7 @@ impl Tls13AeadAlgorithm for Chacha20Poly1305 {
     }
 }
 
-struct Tls13Cipher(chacha20poly1305::ChaCha20Poly1305, Iv);
+struct Tls13Cipher(Option<chacha20poly1305::ChaCha20Poly1305>, Iv);
 
 impl MessageEncrypter for Tls13Cipher {
     fn encrypt(
@@ -62,6 +62,8 @@ impl MessageEncrypter for Tls13Cipher {
         let aad = cipher::make_tls13_aad(total_len);
 
         self.0
+            .as_ref()
+            .ok_or(rustls::Error::EncryptError)?
             .encrypt_in_place(&nonce, &aad, &mut EncryptBufferAdapter(&mut payload))
             .map_err(|_| rustls::Error::EncryptError)
             .map(|()| {
@@ -89,6 +91,8 @@ impl MessageDecrypter for Tls13Cipher {
         let aad = cipher::make_tls13_aad(payload.len());
 
         self.0
+            .as_ref()
+            .ok_or(rustls::Error::DecryptError)?
             .decrypt_in_place(&nonce, &aad, &mut DecryptBufferAdapter(payload))
             .map_err(|_| rustls::Error::DecryptError)?;
 

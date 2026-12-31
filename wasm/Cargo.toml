@@ -1,0 +1,32 @@
+# The `wasm` workspace (docs/design-wasm-programs.md, docs/third-party.md): the WebAssembly runner of Nacre.
+# Its own workspace and lock file, like tls/: the repository's workspace does not see it, and every outside crate
+# comes from `../third_party/crates` (see `.cargo/config.toml`). Wasmtime runs in a program of its own, never in a kernel
+# image, and is kept up to date by us (docs/third-party.md, "Wasmtime").
+#
+# Every outside dependency is pinned with `=`, here and nowhere else; the members say `workspace = true`.
+# Wasmtime 48 is the long-term-support line (security fixes to 2028; docs/design-wasi.md section 3).
+[workspace]
+resolver = "3"
+members = ["engine", "runner"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# What W0 measured (docs/wasi-w0-results.md): no `std`, no virtual memory, no signals; Pulley.
+wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "component-model", "component-model-async", "pulley", "anyhow"] }
+
+# Our own crates of this workspace and of the repository (`scripts/third-party.py` lists the repository's: WASM_OWN_CRATES).
+nacre-wasm-engine = { path = "engine" }
+nacre-rt = { path = "../rt" }
+
+# The repository's release profile (programs are built with it).
+[profile.release]
+panic = "abort"
+lto = true
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

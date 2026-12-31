@@ -1,7 +1,8 @@
 # Shared libraries
 
 Status: **accepted** by the owner, 2026-12-30, with the recommended answers of
-section 14. **Stage 1 is built** (section 12.1); the later stages are not.
+section 14. **Stages 1 to 3 are built** (sections 12.1 to 12.3); stage 4 is not, and
+is not approved.
 Written against `72fc3d74`
 (`posix-1`). It takes the place of section 12.1 of `docs/design-posix.md`; section 13
 says what it changes there.
@@ -198,7 +199,11 @@ from.
 **Recommended: the second.** A reference from a file is looked for:
 
 1. in the file itself;
-2. in the libraries it names as needed, in its order;
+2. in the libraries it names as needed: the system's first, so that no other
+   library takes the place of `libc`'s functions by being named before it,
+   then the others in its order. A name that two of those others have is
+   refused. A name of a symbol version asked of a library is looked for in
+   that library alone;
 3. in the program. This is how a plugin calls the program that loads it, and Lua's C
    modules need it.
 
@@ -374,6 +379,185 @@ libz.so.1   91ab44e0...    png
 png will not start without it; type it again if you mean it
 ```
 
+### 12.2 Stage 2 as built
+
+`scripts/posix-sysroot.py` makes the sysroot: `libc.so.1` (the C of `posix/`
+and the Rust of `posix/libc`, linked as one), `libm.so.1`, `crt1.o`, headers,
+`nacre-clang` and `nacre-ar`. `scripts/lib-needed.py` then builds zlib 1.4 with
+its own `configure` and `make`; its source is downloaded and checked by
+SHA-256, and is not in this tree. x86-64 only.
+
+- A program made by `nacre-clang` needs `libc.so.1`. Where the two shipped
+  libraries lie: `lib/libc.so.1` and `lib/libm.so.1` of the program's volume.
+  The shell takes them only with the SHA-256 the kernel was built with
+  (`NACRE_LIBC_SHA256`, `NACRE_LIBM_SHA256`); a build without them ships none.
+  Another library of either name is refused, and a program that carries its
+  own C library takes neither.
+- **A kernel newer (or older) than the libraries on the drive** has another
+  hash. The program is not started, nothing else is affected, and the shell
+  says: `/lib/libc.so.1 is not from the version of Nacre that is running: copy
+  this version's libc.so.1 there`. A drive whose kernel is replaced must have
+  its two libraries replaced with it; no older one is accepted. A missing one
+  is said with the place it belongs. Programs that carry their own C library
+  are not affected.
+- Other libraries are still named with `--lib`, at most 4 and 4 MiB with the
+  shipped ones. A library is known by its soname, or else its file's name
+  (zlib's `configure` sets no soname for a system it does not know).
+- At most 8 `DT_NEEDED` in a file (one named twice is one) and 256 symbol
+  versions in it, defined and asked for together. Circles are refused. Start
+  functions of the needed run first.
+- The limits of 12.1 hold for each file, and besides them, for the program and
+  all its libraries together, 4096 symbols, 4096 relocations and 256 versions.
+  Wiring them at those limits takes up to 1,004 KiB of the shell's heap,
+  measured on the heap the programs have (`linker/tests/memory.rs`, on
+  `rt/src/blocks.rs`). The shell may have little more than that, so **before it
+  wires it asks for the room**, worked out from the counts
+  (`nacre_linker::room`), beside the program's own pages, and says `no room to
+  start it` if it cannot have both. A small program asks for some 70 KiB. The
+  room left under the limits:
+
+  | | Symbols | Relocations |
+  |---|---|---|
+  | zlib's `example`, `libz.so`, `libc.so`, `libm.so` together | 329 | 420 |
+  | Lua as built today (it lends; the loader applies its own) | 330 | 733 |
+  | SQLite 3.55.0 alone, as a library with `SQLITE_OS_OTHER` | 289 | 830 |
+
+  SQLite's was built and counted once, not kept: without its own layer for
+  files, which needs headers that are not here.
+- A program with a C library of its own takes none of the system's.
+- **A file given with `--lib`, like the program's own file, is taken as it is at
+  the start; a library on the list is Nacre's own checked copy** (12.3). So a
+  program that may write a folder can change what a later `run --lib` loads from
+  it. `--lib` is the owner's word for one run, `library add` the way for lasting
+  use (decision 1 of 14).
+- Before the first file is parsed the shell asks for a fixed room, 128 KiB
+  (`nacre_linker::PARSE_ROOM`), and says `no room to start it` without it.
+- A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
+- `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of
+  zlib's. No patch. libtool is still untried.
+- `libc.so.1` has only what zlib and its programs call beyond what Lua did
+  (`printf` and its like, `memmove`, `strcat`, `strrchr`, `fileno`, `perror`,
+  and an `fcntl` that changes nothing). Much of a whole C library is not there.
+- `nacre-clang` does not build a program that needs no library (`-static`).
+- A program's own end functions are registered with `atexit`, which takes 32.
+
+### 12.3 Stage 3 as built
+
+`library list`, `add`, `allow`, `deny`, `remove` and `needs`. What the list holds
+and what a change to it means is `linker/src/list.rs` (no `unsafe`, host tests, fuzz
+target `liblist`); reading, writing and the start are `user/src/bin/shell/library.rs`.
+The list is `.nacre/libraries` of the pool, the copies are `.nacre/lib-<SHA-256>`.
+No change to the kernel's ABI or the disk format.
+
+```
+library add <file>                  keep a copy; no program may use it yet
+library allow <name> </path>|any
+library deny <name> </path>|any|@<hash>
+library remove <name>|all
+library list
+library needs <file>
+```
+
+A start takes, without `--lib`: each library the program needs, and each that those
+need, its own before the one for any program; and each it was allowed **by name**,
+which is how a plugin gets to `dlopen`. One allowed to `any` is handed only where it
+is needed. `--lib` comes before the list.
+
+**Who can change the list.**
+
+- The `library` commands, typed by the owner. Every other command of the shell
+  refuses a change in `.nacre`, with a volume's name in the path or without.
+- No program the shell starts: it gets the console, its budget and read-only copies of
+  files, and no way to the file service. **Where a program is handed folders for
+  writing (`--write`), neither the pool's top folder nor `.nacre` or anything in it is
+  handed over for writing** (`docs/design-volumes.md` 5.2; `docs/design-posix.md`):
+  the shell refuses the command, and a program reaches only what is below what it was
+  handed. `x86-full-lib-list` tries both.
+- **No stick.** The list and the copies are read from the pool through the shell's own
+  grant alone. A stick's `.nacre` is a folder like any other and is not looked at. A
+  program that is on a stick is judged by the pool's list, by its content.
+- Somebody who writes the drive from another system can change it, as they can change
+  the programs. The digest at the end of the file finds damage, not such a person.
+
+**Names.** A soname is the file's own word. One is listed only if it is 1 to 64 of
+letters, digits and `._+-`, does not begin with `.` or `-`, is not `any` or `all` and
+is not a shipped library's. A path is kept and printed as printable ASCII, the rest
+as `?`. Look-alikes within ASCII (`l` and `1`) are not told apart by the name.
+
+**Hashes.** `add` and `allow` say the whole SHA-256. `library list` and what else
+names a line of the list say its first 16 digits, and more where two on the list
+begin alike: somebody who makes both files can make 16 digits agree in about 2^32
+tries, so they are not for judging that two files are one. Every check is of the
+whole hash: which program a pair is for, whether a copy is what was added, whether
+a library is shipped.
+
+**Paths.** A program on a stick is kept with the volume's name (`STICK:/bin/png`),
+one of the pool without, so that `deny /bin/png` does not take from a stick's. `deny`
+means what the file at the path holds now and what was allowed at that path; where
+the file cannot be read, a stick that is away for one, the path alone.
+
+**What is refused, and how it is said.** The program is not started:
+
+```
+png needs libz.so.1, which it may not use
+    library allow libz.so.1 /bin/png
+png needs libz.so.1, and no library of that name is here
+    library add FILE, or run --lib FILE /bin/png
+/bin/png is not the file that was allowed libz.so.1: it has changed since
+    library allow libz.so.1 /bin/png
+libz.so.1 in .nacre is damaged: its content is not what was added
+    library add FILE
+the library list cannot be read, so nothing on it is allowed
+    library remove all
+```
+
+| Case | What happens |
+|---|---|
+| The program's file is changed | It is another program: refused, or for one that only takes plugins, started without them and told |
+| The library's file is changed, or gone | Nothing: the list has a copy. `add` of the new one is another build, which nothing may use yet |
+| The copy is damaged | Refused; `add` of the same file writes it again |
+| The list is damaged or cut | None of it is used. Programs that need only shipped libraries, or take plugins, still start. `library remove all` puts it aside as `.nacre/libraries.damaged` and deletes every copy |
+| Power is cut in `add`, `allow`, `deny` | The list is replaced whole in one durable commit: the old or the new. The copy is written before the list names it |
+| Power is cut in `remove` | The list first, then the copy: at worst a copy nothing names |
+| Two builds of one soname | Both are listed. A program has at most one; its own comes before `any`'s; the commands ask for `name@<hash>` where the name is not enough |
+| After `off` | The list cannot be read; a program that needs it says that files are off |
+| `restore` of the list or a copy | Refused, as every change in `.nacre` is: an earlier list, with what was since denied, is not brought back from the shell. `restore` of a library's own file changes nothing on the list |
+| `keep` | The list and the copies cannot be named to it. It is not needed for them, and it is no protection for a `--lib` file: a program that may write its folder can still write into a kept file (`docs/design-shell-files.md`) |
+
+**Bounds.** 32 libraries, 256 pairs, 4 libraries allowed to one program by name, a
+file of at most 96 KiB. A start takes at most 4 libraries and 4 MiB, shipped ones
+included, as before; `allow` counts what the program would then take, the shipped
+ones and what libraries need among them, and refuses what would not start.
+
+**The shell's memory.** A shell that runs out of heap ends, so it asks for the room
+first, and says `no room to start it` where there is none: 64 KiB before it looks at
+what a program needs, and 768 KiB before the list is read, at a start and at each
+`library` command (`linker/tests/memory.rs` measures both: 24 KiB, and 560 KiB for
+the fullest list).
+
+**`remove` and `deny`** say which programs will no longer start, which will start
+without the library and which may not start. `remove` does nothing the first time
+where somebody loses by it: type it again. That it is the same command of the same
+list is checked. `deny` takes away at once: it is the safe side, and `allow` undoes
+it. `deny` with a path also takes what was allowed to earlier content at that path.
+
+**What a start costs.** SHA-256 in software: 4.3 ms for each MiB on the development
+Mac (Apple arm64, release build); not measured on x86-64, where it is likely slower.
+Each file is hashed once a start: each library, and the program too where the list is
+looked at. zlib's `example` with `libz.so`, `libc.so` and `libm.so` is well under
+1 MiB: a few ms. The most there can be, 4 MiB of program and 4 MiB of libraries, is
+8 MiB hashed: 35 ms on the Mac. A program that needs no library and lends no names is
+not hashed.
+
+Where this differs from the text above:
+
+- `allow` takes a program's path, which must be there: it is read and hashed.
+- `any` is every program that needs the name, also one from a stick, and one added
+  later.
+- `allow` refuses a program that needs no library and lends a plugin no name.
+- The message for a changed program says the path as typed, and is by path: a changed
+  program at another place is told only that it may not use the library.
+
 ## 13. What changes in `docs/design-posix.md` 12.1
 
 | There | Here | Why |
@@ -412,14 +596,15 @@ Read in December 2026.
 
 **Not verified:**
 
-- That our `libc`, which is partly Rust, can be linked as a `.so`, and how large a whole
-  one is. **Stage 2 depends on it.**
+- How large a whole `libc` is. That ours, partly Rust, can be linked as a `.so` is
+  shown by stage 2 (127 KiB).
 - That a program can carry all of `libc` and lend it to a library with our link script.
   **Stage 1 depends on it, and should try it first.**
-- That `configure`, `make` and libtool build zlib unchanged for a system name they do not
-  know.
-- That the hash of a shipped library is the same from every build of it. If not, the
-  image must be built after the libraries, from the same run.
+- That libtool makes shared libraries for a system name it does not know. zlib's own
+  `configure` and `make` do (stage 2).
+- That the hash of a shipped library is the same from every machine and clang. It was
+  from two directories of one; the image is built after the libraries, from the same
+  run.
 - How much a program's start slows when several libraries are read, hashed and joined.
 - The saving in section 10 is an estimate from sections and page sizes, not a
   measurement of memory.

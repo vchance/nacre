@@ -11,10 +11,12 @@ use common::{gpt_named, Build, Random, Shape, SMALL};
 use nacre_blk::op as blk;
 use nacre_stick::client::{give_back, Client, Error, Failed, Link};
 use nacre_stick::disk::{Disk, Wire};
+use nacre_stick::save::{NotSaved, Saving};
 use nacre_stick::server::{Buffer, Limit, Server};
 use nacre_stick::{
     decode_entries, op, split_path, typed, Entry, Seen, Status, BUFFER, LONG_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT,
-    PIECE, REQUEST_NS, VERSION, Facts, FACTS_MAX, LABEL_MAX, PARTITION_MAX,
+    PIECE, REQUEST_NS, VERSION, GRANTS, PROGRAM_NS, PROGRAM_READS, PAUSE_NS, SHELL_TURN_NS, Facts, FACTS_MAX, LABEL_MAX, PARTITION_MAX,
+    MARKER, MAX_SAVE,
 };
 
 /// A driver with a disk in memory, and the clock its reads move.
@@ -139,7 +141,7 @@ struct Line<'s, 'a> {
 impl Link for Line<'_, '_> {
     fn call(&mut self, label: u32, words: [u64; 4], give: bool) -> Result<(u32, [u64; 4]), Failed> {
         let brought = give.then(|| self.memory.clone());
-        let (status, words) = self.server.borrow_mut().handle(5, label, words, brought);
+        let (status, words) = self.server.borrow_mut().handle(0, label, words, brought);
         Ok((status as u32, words))
     }
 
@@ -251,7 +253,7 @@ fn folders_names_and_a_fragmented_file_from_end_to_end() {
 }
 
 fn open(server: &Reader, memory: &Memory) -> (Status, [u64; 4]) {
-    server.borrow_mut().handle(5, op::OPEN, [VERSION, 0, 0, 0], Some(memory.clone()))
+    server.borrow_mut().handle(0, op::OPEN, [VERSION, 0, 0, 0], Some(memory.clone()))
 }
 
 fn ask(server: &Reader, badge: u64, label: u32, words: [u64; 4]) -> Status {
@@ -261,7 +263,7 @@ fn ask(server: &Reader, badge: u64, label: u32, words: [u64; 4]) -> Status {
 /// `LIST` or `FILE` of `path`.
 fn named(server: &Reader, memory: &Memory, label: u32, path: &[u8]) -> Status {
     memory.0.borrow_mut()[..path.len()].copy_from_slice(path);
-    ask(server, 5, label, [77, path.len() as u64, 0, 0])
+    ask(server, 0, label, [77, path.len() as u64, 0, 0])
 }
 
 #[test]
@@ -321,36 +323,36 @@ fn one_session_for_one_caller() {
     serve(bytes, |server, _| {
         let memory = Memory::new();
         assert_eq!(named(server, &memory, op::LIST, b""), Status::NoSession);
-        assert_eq!(ask(server, 5, op::OPEN, [VERSION, 0, 0, 0]), Status::BadBuffer);
-        let other = server.borrow_mut().handle(5, op::OPEN, [VERSION + 1, 0, 0, 0], Some(memory.clone()));
+        assert_eq!(ask(server, 0, op::OPEN, [VERSION, 0, 0, 0]), Status::BadBuffer);
+        let other = server.borrow_mut().handle(0, op::OPEN, [VERSION + 1, 0, 0, 0], Some(memory.clone()));
         assert_eq!(other.0, Status::Invalid);
         assert_eq!(open(server, &memory).0, Status::Ok);
         assert_eq!(named(server, &memory, op::LIST, b""), Status::Ok);
         // Another number, another caller, no such call.
-        assert_eq!(ask(server, 5, op::LIST, [76, 0, 0, 0]), Status::NoSession);
-        assert_eq!(ask(server, 6, op::LIST, [77, 0, 0, 0]), Status::NoSession);
-        assert_eq!(ask(server, 5, 99, [77, 0, 0, 0]), Status::Invalid);
+        assert_eq!(ask(server, 0, op::LIST, [76, 0, 0, 0]), Status::NoSession);
+        assert_eq!(ask(server, 6, op::LIST, [77, 0, 0, 0]), Status::NoGrant);
+        assert_eq!(ask(server, 0, 99, [77, 0, 0, 0]), Status::Invalid);
         // A second `OPEN` replaces the buffer, and closes the file.
         assert_eq!(named(server, &memory, op::FILE, b"DOCS/BIG.BIN"), Status::Ok);
         let second = Memory::new();
         assert_eq!(open(server, &second).0, Status::Ok);
         assert_eq!(Rc::strong_count(&memory.0), 1, "the first buffer was not given back");
-        assert_eq!(ask(server, 5, op::READ, [77, 0, 10, 0]), Status::NoFile);
+        assert_eq!(ask(server, 0, op::READ, [77, 0, 10, 0]), Status::NoFile);
         // A `FILE` that fails leaves none open.
         assert_eq!(named(server, &second, op::FILE, b"DOCS/BIG.BIN"), Status::Ok);
         assert_eq!(named(server, &second, op::FILE, b"DOCS/NOPE"), Status::NotFound);
-        assert_eq!(ask(server, 5, op::READ, [77, 0, 10, 0]), Status::NoFile);
-        assert_eq!(ask(server, 5, op::CLOSE, [77, 0, 0, 0]), Status::Ok);
+        assert_eq!(ask(server, 0, op::READ, [77, 0, 10, 0]), Status::NoFile);
+        assert_eq!(ask(server, 0, op::CLOSE, [77, 0, 0, 0]), Status::Ok);
         assert_eq!(Rc::strong_count(&second.0), 1);
-        assert_eq!(ask(server, 5, op::CLOSE, [77, 0, 0, 0]), Status::NoSession);
+        assert_eq!(ask(server, 0, op::CLOSE, [77, 0, 0, 0]), Status::NoSession);
         // A buffer taken back ends the session.
         for label in [op::LIST, op::FILE, op::READ] {
             assert_eq!(open(server, &memory).0, Status::Ok);
             assert_eq!(named(server, &memory, op::FILE, b"DOCS/BIG.BIN"), Status::Ok);
             memory.1.set(true);
-            assert_eq!(ask(server, 5, label, [77, 3, 10, 0]), Status::BadBuffer, "{label}");
+            assert_eq!(ask(server, 0, label, [77, 3, 10, 0]), Status::BadBuffer, "{label}");
             memory.1.set(false);
-            assert_eq!(ask(server, 5, label, [77, 3, 10, 0]), Status::NoSession);
+            assert_eq!(ask(server, 0, label, [77, 3, 10, 0]), Status::NoSession);
         }
     });
 }
@@ -455,7 +457,7 @@ fn no_call_to_the_disk_is_begun_after_the_time() {
     assert_eq!(named(&server, &memory, op::FILE, b"A.BIN"), Status::Ok);
     drive.borrow_mut().read_ns = REQUEST_NS / 3 + 1;
     let before = drive.borrow().asked.len();
-    assert_eq!(ask(&server, 5, op::READ, [77, 0, 8192, 0]), Status::GaveUp);
+    assert_eq!(ask(&server, 0, op::READ, [77, 0, 8192, 0]), Status::GaveUp);
     assert_eq!(drive.borrow().asked.len(), before + 3);
 }
 
@@ -822,4 +824,654 @@ fn facts_go_and_come_and_hostile_ones_are_refused() {
         let open = Client::open(Liar { answers: vec![Ok((0, words))], ..Liar::default() }).map(drop);
         assert_eq!(open, Err(Error::Answer), "{words:?}");
     }
+}
+
+// A program's grant of folders (docs/design-posix.md 8.2).
+
+/// `IN` with `A.TXT` and `SUB/B.TXT`, and beside it `OUT/SECRET.TXT` and
+/// `ROOT.TXT`, which no grant of `IN` reaches.
+fn two_folders() -> Build {
+    let mut b = Build::new(Shape { clusters: 1000, ..SMALL });
+    let inside = b.dir(2, b"IN         ");
+    let out = b.dir(2, b"OUT        ");
+    b.file(inside, b"A       TXT", b"inside a");
+    b.named(inside, "a long name.txt", b"ALONGN~1TXT");
+    b.file(inside, b"ALONGN~1TXT", b"long");
+    let sub = b.dir(inside, b"SUB        ");
+    b.file(sub, b"B       TXT", b"inside b");
+    b.file(out, b"SECRET  TXT", b"outside");
+    b.file(2, b"ROOT    TXT", b"at the root");
+    b
+}
+
+fn put(memory: &Memory, bytes: &[u8]) {
+    memory.0.borrow_mut()[..bytes.len()].copy_from_slice(bytes);
+}
+
+/// The paths as `GRANT` takes them.
+fn paths(folders: &[&str]) -> Vec<u8> {
+    folders.iter().flat_map(|f| (f.len() as u16).to_le_bytes().into_iter().chain(f.bytes())).collect()
+}
+
+fn grant(server: &Reader, shell: &Memory, folders: &[&str]) -> (Status, u64) {
+    let bytes = paths(folders);
+    put(shell, &bytes);
+    static NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+    let number = NUMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (status, words) = server.borrow_mut().handle(0, op::GRANT, [77, bytes.len() as u64, folders.len() as u64, number], None);
+    (status, words[0])
+}
+
+fn attach(server: &Reader, badge: u64, memory: &Memory) -> Status {
+    server.borrow_mut().handle(badge, op::ATTACH, [VERSION, 0, 0, 0], Some(memory.clone())).0
+}
+
+/// A program's `FILE` of `path` below the folder `root`, and its bytes, with
+/// the wait between the two that a program's requests have.
+fn take(server: &Reader, drive: &Rc<RefCell<Drive>>, badge: u64, memory: &Memory, root: u64, path: &[u8]) -> Result<Vec<u8>, Status> {
+    put(memory, path);
+    let (status, words) = server.borrow_mut().handle(badge, op::FILE, [77, path.len() as u64, root, 0], None);
+    if status != Status::Ok {
+        return Err(status);
+    }
+    let size = words[0] as usize;
+    let now = drive.borrow().now.clone();
+    now.set(now.get() + PROGRAM_NS);
+    match server.borrow_mut().handle(badge, op::READ, [77, 0, size as u64, 0], None) {
+        (Status::Ok, words) => Ok(memory.0.borrow()[..words[0] as usize].to_vec()),
+        (status, _) => Err(status),
+    }
+}
+
+/// As [`take`], a while after whatever a program asked before.
+fn later(server: &Reader, drive: &Rc<RefCell<Drive>>, badge: u64, memory: &Memory, root: u64, path: &[u8]) -> Result<Vec<u8>, Status> {
+    let now = drive.borrow().now.clone();
+    now.set(now.get() + PROGRAM_NS);
+    let found = take(server, drive, badge, memory, root, path);
+    now.set(now.get() + PROGRAM_NS);
+    found
+}
+
+#[test]
+fn a_program_reads_below_its_folder_and_nowhere_else() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let (status, badge) = grant(server, &shell, &["in"]);
+        assert_eq!(status, Status::Ok);
+        let memory = Memory::new();
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        let read = |root, path: &str| later(server, drive, badge, &memory, root, path.as_bytes());
+        assert_eq!(read(0, "a.txt").unwrap(), b"inside a");
+        assert_eq!(read(0, "a long name.txt").unwrap(), b"long");
+        assert_eq!(read(0, "ALONGN~1.TXT").unwrap(), b"long");
+        assert_eq!(read(0, "SUB/B.TXT").unwrap(), b"inside b");
+        for path in ["..", "../OUT/SECRET.TXT", "../ROOT.TXT", "SUB/../../ROOT.TXT", ".", "SUB/..", "OUT/SECRET.TXT", "ROOT.TXT"] {
+            let refused = read(0, path).unwrap_err();
+            assert!(matches!(refused, Status::NotFound | Status::BadName), "{path}: {refused:?}");
+        }
+        for path in ["/ROOT.TXT", "A.TXT/", "SUB//B.TXT"] {
+            assert_eq!(read(0, path), Err(Status::BadName), "{path}");
+        }
+        for root in [1, 4, u64::MAX] {
+            assert_eq!(read(root, "A.TXT"), Err(Status::Invalid), "{root}");
+        }
+        // What it lists is its folder.
+        drive.borrow().now.set(drive.borrow().now.get() + PROGRAM_NS);
+        let mut client = Client::attach(Held { server, badge, memory: Memory::new() }).unwrap();
+        let (entries, _) = client.list(b"", 0).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name().to_vec()).collect();
+        assert_eq!(names, [b"A.TXT".to_vec(), b"ALONGN~1.TXT".to_vec(), b"SUB".to_vec()]);
+    });
+}
+
+/// A program's capability.
+struct Held<'s, 'a> {
+    server: &'s Reader<'a>,
+    badge: u64,
+    memory: Memory,
+}
+
+impl Link for Held<'_, '_> {
+    fn call(&mut self, label: u32, words: [u64; 4], give: bool) -> Result<(u32, [u64; 4]), Failed> {
+        let brought = give.then(|| self.memory.clone());
+        let (status, words) = self.server.borrow_mut().handle(self.badge, label, words, brought);
+        Ok((status as u32, words))
+    }
+
+    fn put(&mut self, from: &[u8]) {
+        put(&self.memory, from);
+    }
+
+    fn take(&mut self, into: &mut [u8]) {
+        into.copy_from_slice(&self.memory.0.borrow()[..into.len()]);
+    }
+}
+
+/// Every request with every kind of badge.
+#[test]
+fn what_each_badge_may_ask() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        let gone = grant(server, &shell, &["OUT"]).1;
+        assert_eq!(ask(server, 0, op::UNGRANT, [gone, 0, 0, 0]), Status::Ok);
+        let labels = 0..=10;
+        for unknown in [gone, badge + 1, 1 << 63, u64::MAX] {
+            for label in labels.clone() {
+                let memory = Memory::new();
+                let answer = server.borrow_mut().handle(unknown, label, [77, 0, 0, 0], Some(memory.clone()));
+                assert_eq!(answer, (Status::NoGrant, [0; 4]), "{unknown} {label}");
+                assert_eq!(server.borrow_mut().takes(unknown, label), None);
+                assert_eq!(Rc::strong_count(&memory.0), 1);
+            }
+        }
+        let memory = Memory::new();
+        assert_eq!(ask(server, badge, op::LIST, [77, 0, 0, 0]), Status::NoSession);
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        for label in [0, op::OPEN, op::GRANT, op::UNGRANT, 9, 10] {
+            let other = Memory::new();
+            // The words the shell would use, for a number that is there.
+            put(&memory, &paths(&["OUT"]));
+            for words in [[VERSION, 0, 0, 0], [77, 5, 1, 0], [badge, 0, 0, 0]] {
+                let answer = server.borrow_mut().handle(badge, label, words, Some(other.clone()));
+                assert_eq!(answer, (Status::Invalid, [0; 4]), "{label}");
+            }
+            assert_eq!(server.borrow_mut().takes(badge, label), None);
+        }
+        // The shell's session and the program's grant are as they were.
+        assert_eq!(later(server, drive, badge, &memory, 0, b"A.TXT").unwrap(), b"inside a");
+        assert_eq!(named(server, &shell, op::LIST, b"OUT"), Status::Ok);
+        // The shell brings no buffer as a program does.
+        assert_eq!(attach(server, 0, &Memory::new()), Status::Invalid);
+        assert_eq!(server.borrow_mut().takes(0, op::ATTACH), None);
+        assert_eq!(server.borrow_mut().takes(0, op::OPEN), Some(0));
+        assert!(server.borrow_mut().takes(badge, op::ATTACH).is_some_and(|place| (1..=GRANTS).contains(&place)));
+        // A client of another version.
+        for version in [3, VERSION + 1] {
+            for (badge, label) in [(0, op::OPEN), (badge, op::ATTACH)] {
+                let answer = server.borrow_mut().handle(badge, label, [version, 0, 0, 0], Some(Memory::new()));
+                assert_eq!(answer.0, Status::Invalid, "{version}");
+            }
+        }
+    });
+}
+
+#[test]
+fn what_a_grant_is_not_made_of() {
+    serve(two_folders().finish(), |server, _| {
+        let shell = Memory::new();
+        assert_eq!(grant(server, &shell, &["IN"]).0, Status::NoSession);
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        assert_eq!(grant(server, &shell, &[""]).0, Status::BadName);
+        assert_eq!(grant(server, &shell, &["ROOT.TXT"]).0, Status::NotFound);
+        assert_eq!(grant(server, &shell, &["IN", "NOPE"]).0, Status::NotFound);
+        assert_eq!(grant(server, &shell, &["IN/.."]).0, Status::BadName);
+        assert_eq!(grant(server, &shell, &[]).0, Status::Invalid);
+        assert_eq!(grant(server, &shell, &["IN"; 5]).0, Status::Invalid);
+        for words in [[77, 3, 1, 0], [77, 4, 2, 0], [77, u64::MAX, 1, 0]] {
+            put(&shell, &paths(&["IN"]));
+            assert_eq!(ask(server, 0, op::GRANT, words), Status::Invalid, "{words:?}");
+        }
+        // Another number is another stick's reader.
+        assert_eq!(ask(server, 0, op::GRANT, [76, 4, 1, 0]), Status::NoSession);
+        // Bounded, and the shell's place is not one of them.
+        let badges: Vec<u64> = (0..GRANTS).map(|_| grant(server, &shell, &["IN"]).1).collect();
+        assert_eq!(grant(server, &shell, &["IN"]).0, Status::NoRoom);
+        let places: Vec<_> = badges.iter().map(|&b| server.borrow_mut().takes(b, op::ATTACH).unwrap()).collect();
+        let mut apart = places.clone();
+        apart.sort();
+        apart.dedup();
+        assert_eq!(apart.len(), GRANTS);
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        assert_eq!(ask(server, 0, op::UNGRANT, [badges[1], 0, 0, 0]), Status::Ok);
+        assert_eq!(ask(server, 0, op::UNGRANT, [badges[1], 0, 0, 0]), Status::NoGrant);
+        let new = grant(server, &shell, &["IN"]).1;
+        assert!(!badges.contains(&new));
+    });
+}
+
+/// What stays behind when a program, the shell or `usbread` ends.
+#[test]
+fn what_an_end_leaves() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        let memory = Memory::new();
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        assert_eq!(later(server, drive, badge, &memory, 0, b"A.TXT").unwrap(), b"inside a");
+        // The program ends: its memory is gone, and the next look at it gives
+        // the buffer up.
+        memory.1.set(true);
+        assert_eq!(later(server, drive, badge, &memory, 0, b"A.TXT"), Err(Status::BadBuffer));
+        assert_eq!(Rc::strong_count(&memory.0), 1);
+        // The shell takes the grant back, and the buffer of one that did not
+        // end goes with it.
+        let second = Memory::new();
+        assert_eq!(attach(server, badge, &second), Status::Ok);
+        assert_eq!(ask(server, 0, op::UNGRANT, [badge, 0, 0, 0]), Status::Ok);
+        assert_eq!(Rc::strong_count(&second.0), 1);
+        assert_eq!(ask(server, badge, op::READ, [77, 0, 1, 0]), Status::NoGrant);
+        // The shell closes and opens: grants stay, and are still bounded.
+        let kept = grant(server, &shell, &["IN"]).1;
+        assert_eq!(ask(server, 0, op::CLOSE, [77, 0, 0, 0]), Status::Ok);
+        assert_eq!(attach(server, kept, &second), Status::Ok);
+        assert_eq!(later(server, drive, kept, &second, 0, b"A.TXT").unwrap(), b"inside a");
+        // `usbread` ends: the next one, on the same stick, knows none of it.
+        let other = RefCell::new(Disk::new(Cable(drive.clone())).unwrap());
+        let now = drive.borrow().now.clone();
+        let clock = move || now.get();
+        let limit = Limit::new(&clock);
+        let next: Reader = RefCell::new(Server::new(&other, &limit, 99));
+        for label in [op::ATTACH, op::LIST, op::FILE, op::READ, op::CLOSE] {
+            assert_eq!(ask(&next, kept, label, [77, 0, 0, 0]), Status::NoGrant, "{label}");
+        }
+    });
+}
+
+/// A program's request is followed by a pause of its own, and by a moment in
+/// which no program begins; a shell's by a longer one.
+#[test]
+fn a_program_that_read_waits_as_long_again_and_nobody_else() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        let other = grant(server, &shell, &["OUT"]).1;
+        let (memory, second) = (Memory::new(), Memory::new());
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        assert_eq!(attach(server, other, &second), Status::Ok);
+        drive.borrow_mut().read_ns = 5_000_000;
+        put(&memory, b"A.TXT");
+        // After the shell's turn.
+        let now = drive.borrow().now.clone();
+        now.set(now.get() + SHELL_TURN_NS);
+        assert_eq!(ask(server, badge, op::FILE, [77, 5, 0, 0]), Status::Ok);
+        let reads = drive.borrow().asked.len();
+        assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Later);
+        assert_eq!(drive.borrow().asked.len(), reads);
+        // Nor another's, for a moment; then it is not held up by this one.
+        assert_eq!(ask(server, other, op::LIST, [77, 0, 0, 0]), Status::Later);
+        now.set(now.get() + PAUSE_NS);
+        assert_eq!(ask(server, other, op::LIST, [77, 0, 0, 0]), Status::Ok);
+        // The shell's asking does not end a pause, and begins a longer one.
+        assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        now.set(now.get() + SHELL_TURN_NS - 1);
+        assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Later);
+        now.set(now.get() + 1);
+        assert_eq!(ask(server, badge, op::READ, [77, 0, 8, 0]), Status::Ok);
+    });
+}
+
+/// A program that asks without rest between the shell's requests: they are
+/// not each made to wait for one of its.
+#[test]
+fn a_busy_program_does_not_slow_the_shell() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        let memory = Memory::new();
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        drive.borrow_mut().read_ns = 100_000_000;
+        let now = drive.borrow().now.clone();
+        let began = now.get();
+        let mut programs = 0;
+        for _ in 0..20 {
+            put(&memory, b"");
+            programs += u64::from(ask(server, badge, op::LIST, [77, 0, 0, 0]) == Status::Ok);
+            assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        }
+        // The shell's twenty, and half as long again at most for the program.
+        let shells = now.get() - began;
+        assert!(programs <= 11, "{programs}, {shells}");
+    });
+}
+
+/// Two programs that ask without rest do not get in between the shell's
+/// requests, and read when it has none.
+#[test]
+fn two_programs_do_not_slow_a_series_of_the_shell_s_requests() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badges = [grant(server, &shell, &["IN"]).1, grant(server, &shell, &["OUT"]).1];
+        let memories = [Memory::new(), Memory::new()];
+        for (badge, memory) in badges.iter().zip(&memories) {
+            assert_eq!(attach(server, *badge, memory), Status::Ok);
+        }
+        drive.borrow_mut().read_ns = 100_000_000;
+        let now = drive.borrow().now.clone();
+        assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        for _ in 0..20 {
+            for badge in badges {
+                assert_eq!(ask(server, badge, op::LIST, [77, 0, 0, 0]), Status::Later);
+            }
+            assert_eq!(named(server, &shell, op::LIST, b""), Status::Ok);
+        }
+        now.set(now.get() + SHELL_TURN_NS);
+        for badge in badges {
+            assert_eq!(ask(server, badge, op::LIST, [77, 0, 0, 0]), Status::Ok);
+            now.set(now.get() + PAUSE_NS);
+        }
+    });
+}
+
+/// The shell names a grant's number, so that it can take back one whose
+/// answer it did not get. A number is used once.
+#[test]
+fn the_shell_names_the_grant() {
+    serve(two_folders().finish(), |server, _| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let bytes = paths(&["IN"]);
+        put(&shell, &bytes);
+        let with = |number| server.borrow_mut().handle(0, op::GRANT, [77, bytes.len() as u64, 1, number], None);
+        assert_eq!(with(0).0, Status::Invalid);
+        assert_eq!(with(5000).1[0], 5000);
+        assert_eq!(ask(server, 0, op::UNGRANT, [5000, 0, 0, 0]), Status::Ok);
+        assert_eq!(with(5000).0, Status::Invalid);
+        assert_eq!(with(4999).0, Status::Invalid);
+        assert_eq!(with(5001).0, Status::Ok);
+    });
+}
+
+/// Folders of thousands of sectors: a path through three of them would read
+/// more than one request of a program may.
+#[test]
+fn a_program_s_request_reads_so_much_and_no_more() {
+    const LONG: u32 = 3000;
+    let mut b = Build::new(Shape { clusters: 10_000, ..SMALL });
+    let mut parent = 2;
+    let mut next = 3;
+    // Each folder: `LONG` clusters of removed entries, and at its end the
+    // folder below it.
+    for name in [b"A          ", b"B          ", b"C          "] {
+        let first = next;
+        next += LONG;
+        for cluster in first..next {
+            b.set_fat(cluster, if cluster + 1 == next { 0x0FFF_FFFF } else { cluster + 1 });
+            let at = b.shape.cluster_at(cluster);
+            for slot in 0..16 {
+                b.v[at + slot * 32] = 0xE5;
+            }
+        }
+        let at = if parent == 2 { b.shape.cluster_at(2) } else { b.shape.cluster_at(parent + LONG - 1) };
+        b.v[at..at + 11].copy_from_slice(name);
+        b.v[at + 11] = 0x10;
+        b.v[at + 26..at + 28].copy_from_slice(&(first as u16).to_le_bytes());
+        parent = first;
+    }
+    serve(b.finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let (status, badge) = grant(server, &shell, &["A/B"]);
+        assert_eq!(status, Status::Ok);
+        let memory = Memory::new();
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        let before = drive.borrow().asked.len();
+        put(&memory, b"C/NOPE");
+        // After the shell's turn.
+        let now = drive.borrow().now.clone();
+        now.set(now.get() + SHELL_TURN_NS);
+        assert_eq!(ask(server, badge, op::FILE, [77, 6, 0, 0]), Status::GaveUp);
+        assert!(drive.borrow().asked.len() - before <= PROGRAM_READS as usize);
+        // The shell's own is not held to that.
+        assert_eq!(named(server, &shell, op::FILE, b"A/B/C/NOPE"), Status::NotFound);
+    });
+}
+
+/// What a damaged or crafted stick leads to from inside a granted folder.
+#[test]
+fn a_folder_that_leads_back_up_is_refused_and_one_that_leads_aside_is_followed() {
+    let mut b = two_folders();
+    let inside = 3;
+    let out = 4;
+    b.entry(inside, b"TOROOT     ", 0x10, 2, 0);
+    b.entry(inside, b"TOSELF     ", 0x10, inside, 0);
+    b.entry(inside, b"ASIDE      ", 0x10, out, 0);
+    b.entry(inside, b"PAST       ", 0x10, 0x0FFF_FFF0, 0);
+    b.entry(inside, b"PAST    BIN", 0x20, 100_000, 10);
+    serve(b.finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        let memory = Memory::new();
+        assert_eq!(attach(server, badge, &memory), Status::Ok);
+        let read = |path: &str| later(server, drive, badge, &memory, 0, path.as_bytes());
+        assert_eq!(read("TOROOT/ROOT.TXT"), Err(Status::Damaged));
+        assert_eq!(read("TOSELF/A.TXT"), Err(Status::Damaged));
+        assert_eq!(read("PAST/X"), Err(Status::Damaged));
+        assert_eq!(read("PAST.BIN"), Err(Status::Damaged));
+        // The same volume, and FAT cannot tell that it belongs elsewhere.
+        assert_eq!(read("ASIDE/SECRET.TXT").unwrap(), b"outside");
+    });
+}
+
+/// `two_folders`, marked for saves.
+fn marked() -> Build {
+    let mut b = two_folders();
+    b.file(2, b"NACRE   RPT", b"");
+    b
+}
+
+/// The shell's session on a server that lets it save.
+fn to_save<'s, 'a>(server: &'s Reader<'a>) -> Client<Line<'s, 'a>> {
+    server.borrow_mut().set_saves(MARKER);
+    Client::open(Line { server, memory: Memory::new() }).unwrap()
+}
+
+#[test]
+fn usbread_makes_way_for_a_save_and_answers_no_more() {
+    serve(marked().finish(), |server, _| {
+        let mut client = to_save(server);
+        assert!(client.marked() && client.clean());
+        let facts = client.facts().clone();
+        assert!(!server.borrow().leaving());
+        assert_eq!(client.save(), Ok(facts));
+        assert!(server.borrow().leaving());
+        for label in 0..15 {
+            assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::Switching, "{label}");
+            assert_eq!(ask(server, 5000, label, [77, 0, 0, 0]), Status::NoGrant, "{label}");
+        }
+        assert_eq!(open(server, &Memory::new()).0, Status::Switching);
+    });
+}
+
+#[test]
+fn a_save_that_is_refused_changes_nothing_for_the_reader() {
+    // No program loses its folders to one.
+    serve(marked().finish(), |server, drive| {
+        let mut client = to_save(server);
+        let number = client.number();
+        let (shell, program) = (Memory::new(), Memory::new());
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let badge = grant(server, &shell, &["IN"]).1;
+        assert_eq!(attach(server, badge, &program), Status::Ok);
+        assert_eq!(client.save().err(), Some((Error::Status(Status::InUse), 0)));
+        assert!(!server.borrow().leaving());
+        assert_eq!(later(server, drive, badge, &program, 0, b"A.TXT").unwrap(), b"inside a");
+        // A program cannot ask for one, nor another session.
+        assert_eq!(ask(server, badge, op::SAVE, [number, 0, 0, 0]), Status::Invalid);
+        assert_eq!(ask(server, 0, op::UNGRANT, [badge, 0, 0, 0]), Status::Ok);
+        assert_eq!(ask(server, 0, op::SAVE, [number + 1, 0, 0, 0]), Status::NoSession);
+        assert!(!server.borrow().leaving());
+        assert_eq!(ask(server, 0, op::SAVE, [number, 0, 0, 0]), Status::Ok);
+        assert!(server.borrow().leaving());
+    });
+    // Without the mark, or with a folder of its name.
+    let mut folder = two_folders();
+    folder.dir(2, b"NACRE   RPT");
+    for image in [two_folders().finish(), folder.finish()] {
+        serve(image, |server, _| {
+            let mut client = to_save(server);
+            assert!(!client.marked());
+            assert_eq!(client.save().err(), Some((Error::Status(Status::NotMarked), 0)));
+            assert!(!server.borrow().leaving());
+        });
+    }
+    let marks = marked();
+    let shape = marks.shape;
+    let mut dirty = marks.finish();
+    for copy in 0..shape.fats {
+        dirty[shape.entry_at(copy, 1) + 3] &= !0x08;
+    }
+    serve(dirty, |server, _| {
+        assert_eq!(to_save(server).save().err(), Some((Error::Status(Status::NeedsCheck), 0)));
+    });
+    serve(gpt_named(&marked().finish(), 1 << 60, "X"), |server, _| {
+        assert_eq!(to_save(server).save().err(), Some((Error::Status(Status::WriteProtected), 0)));
+    });
+}
+
+#[test]
+fn a_save_that_comes_too_soon_is_told_when() {
+    const MINUTE: u64 = 60_000_000_000;
+    serve(marked().finish(), |server, drive| {
+        let now = drive.borrow().now.clone();
+        server.borrow_mut().no_saves_before(3 * MINUTE);
+        let mut client = to_save(server);
+        for (at, minutes) in [(0, 3), (1, 3), (MINUTE, 2), (2 * MINUTE + 1, 1), (3 * MINUTE - 1, 1)] {
+            now.set(at);
+            assert_eq!(client.save().err(), Some((Error::Status(Status::TooOften), minutes)), "{at}");
+            assert!(!server.borrow().leaving());
+        }
+        // The same session, which has gone on; then it is over.
+        now.set(3 * MINUTE);
+        assert!(client.save().is_ok() && server.borrow().leaving());
+        assert_eq!(client.save().err(), Some((Error::Call(Failed::Gone), 0)));
+    });
+}
+
+#[test]
+fn a_kernel_that_does_not_save_knows_nothing_of_it() {
+    serve(marked().finish(), |server, _| {
+        let client = Client::open(Line { server, memory: Memory::new() }).unwrap();
+        assert!(!client.marked());
+        for label in [op::SAVE, op::BEGIN, op::PUT, op::COMMIT, op::QUIT] {
+            assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::Invalid);
+            assert_eq!(server.borrow_mut().takes(0, label), None);
+        }
+        assert!(!server.borrow().leaving());
+        // One that does: what was meant for a `usbput` that has gone.
+        server.borrow_mut().set_saves(MARKER);
+        for label in [op::BEGIN, op::PUT, op::COMMIT, op::QUIT] {
+            assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::NoSession);
+        }
+    });
+}
+
+/// A save of 100 bytes with a `usbput` that answers `answers` after `BEGIN`.
+fn saving(answers: Vec<Result<(u32, [u64; 4]), Failed>>) -> Saving<Liar> {
+    let answers = std::iter::once(Ok((0, [9, 0, 0, 0]))).chain(answers).collect();
+    Saving::begin(Liar { answers, ..Liar::default() }, &[("A.TXT", 100)], &PLAIN, &mut |_| false).ok().unwrap()
+}
+
+fn said(status: Status) -> Result<(u32, [u64; 4]), Failed> {
+    Ok((status as u32, [0; 4]))
+}
+
+#[test]
+fn the_shell_waits_for_usbput_as_long_as_it_is_told_to() {
+    let begin = |answers: Vec<_>, tries: usize| {
+        let calls = Rc::new(Cell::new(0));
+        let link = Liar { answers, calls: calls.clone(), ..Liar::default() };
+        let mut left = tries;
+        let begun = Saving::begin(link, &[("A.TXT", 100)], &PLAIN, &mut |_| {
+            left = left.saturating_sub(1);
+            left > 0
+        });
+        (begun.err().map(|(error, _)| error), calls.get())
+    };
+    let ok = Ok((0, [9, 0, 0, 0]));
+    let (switching, gone) = (said(Status::Switching), Err(Failed::Gone));
+    assert_eq!(begin(vec![switching, gone, switching, ok], 9), (None, 4));
+    assert_eq!(begin(vec![switching; 9], 3), (Some(Error::Status(Status::Switching)), 3));
+    assert_eq!(begin(vec![gone; 9], 3), (Some(Error::Call(Failed::Gone)), 3));
+    // Said before the root task has heard of the save; and said of one.
+    let none = said(Status::NoStick);
+    assert_eq!(begin(vec![none, switching, ok], 9), (None, 3));
+    assert_eq!(begin(vec![none; 9], 3), (Some(Error::Status(Status::NoStick)), 3));
+    for (answer, error) in [
+        (said(Status::NoSession), Error::Status(Status::NoSession)),
+        (said(Status::Changed), Error::Status(Status::Changed)),
+        (Err(Failed::TimedOut), Error::Call(Failed::TimedOut)),
+        (Ok((0, [0; 4])), Error::Answer),
+        (Ok((99, [9, 0, 0, 0])), Error::Answer),
+    ] {
+        assert_eq!(begin(vec![answer, ok], 9), (Some(error), 1), "{answer:?}");
+    }
+    // Not even asked.
+    for (name, size, status) in [("a b", 1, Status::BadName), ("A.TXT", MAX_SAVE as u32 + 1, Status::TooLong)] {
+        let begun = Saving::begin(Liar::default(), &[("B", 1), (name, size)], &PLAIN, &mut |_| true);
+        assert_eq!(begun.err(), Some((Error::Status(status), Some(1))));
+    }
+    let begun = Saving::begin(Liar::default(), &[("A.B", 1), ("C", 1), ("a.b", 1)], &PLAIN, &mut |_| true);
+    assert_eq!(begun.err(), Some((Error::Status(Status::Twice), Some(2))));
+    let names: Vec<String> = (0..17).map(|n| format!("F{n}")).collect();
+    let files: Vec<(&str, u32)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+    for files in [&files[..], &[]] {
+        assert_eq!(Saving::begin(Liar::default(), files, &PLAIN, &mut |_| true).err(), Some((Error::Status(Status::Invalid), None)));
+    }
+    // Which file a refusal is of; one that was not named is none.
+    for (which, wanted) in [(0, None), (1, Some(0)), (2, Some(1)), (3, None), (u64::MAX, None)] {
+        let link = Liar { answers: vec![Ok((Status::Exists as u32, [which, 0, 0, 0]))], ..Liar::default() };
+        let begun = Saving::begin(link, &[("A", 1), ("B", 1)], &PLAIN, &mut |_| true);
+        assert_eq!(begun.err(), Some((Error::Status(Status::Exists), wanted)));
+    }
+}
+
+#[test]
+fn saved_is_said_only_for_an_answer_that_says_so() {
+    let sent = Ok((0, [100, 0, 0, 0]));
+    let mut good = saving(vec![Ok((0, [40, 0, 0, 0])), sent, sent]);
+    good.put(&[1; 40]).unwrap();
+    good.put(&[1; 60]).unwrap();
+    assert_eq!(good.commit(), Ok(()));
+    for wrong in [0, 39, 41, 100, u64::MAX] {
+        assert_eq!(saving(vec![Ok((0, [wrong, 0, 0, 0]))]).put(&[1; 40]), Err(Error::Answer), "{wrong}");
+    }
+    let unsure = |error| Err(NotSaved::Unsure(error));
+    for (answer, wanted) in [
+        (Ok((0, [99, 0, 0, 0])), unsure(Error::Answer)),
+        (Ok((0, [0; 4])), unsure(Error::Answer)),
+        (Ok((1000, [100, 0, 0, 0])), unsure(Error::Answer)),
+        (Err(Failed::Gone), unsure(Error::Call(Failed::Gone))),
+        (Err(Failed::TimedOut), unsure(Error::Call(Failed::TimedOut))),
+        (said(Status::Broken), unsure(Error::Status(Status::Broken))),
+        (said(Status::Mismatch), unsure(Error::Status(Status::Mismatch))),
+        (said(Status::Full), Err(NotSaved::No(Error::Status(Status::Full)))),
+        (said(Status::NoStick), Err(NotSaved::No(Error::Status(Status::NoStick)))),
+    ] {
+        let mut save = saving(vec![sent, answer]);
+        save.put(&[1; 100]).unwrap();
+        assert_eq!(save.commit(), wanted, "{answer:?}");
+        // The one file is through, or the save is over.
+        assert_eq!(save.put(&[1]), Err(Error::Status(Status::Invalid)));
+        assert!(matches!(save.commit(), Err(NotSaved::No(_))));
+    }
+}
+
+#[test]
+fn a_list_of_files_is_read_as_it_was_written() {
+    use nacre_stick::{decode_files, encode_files, FILES_MAX, MAX_SAVES};
+    let files: Vec<(String, u32)> = (0..MAX_SAVES as u32).map(|n| (format!("ABCDEF{n:02}.TXT"), n * 0x0101_0101)).collect();
+    for count in 1..=MAX_SAVES {
+        let bytes = encode_files(&files[..count]).unwrap();
+        assert!(bytes.len() <= FILES_MAX);
+        let read = decode_files(&bytes, count as u64).unwrap();
+        assert!(read.iter().zip(&files).all(|(read, file)| *read == (file.0.as_bytes(), file.1)));
+        // Neither more nor fewer, and nothing left out or added.
+        for other in [0, count as u64 - 1, count as u64 + 1, u64::MAX] {
+            assert!(decode_files(&bytes, other).is_none());
+        }
+        for end in 0..bytes.len() {
+            assert!(decode_files(&bytes[..end], count as u64).is_none());
+        }
+        assert!(decode_files(&[&bytes[..], &[0]].concat(), count as u64).is_none());
+    }
+    assert!(encode_files(&[]).is_none() && encode_files(&[("ABCDEFGH.TXTX".into(), 1)]).is_none());
+    assert!(decode_files(&[1, 0, 0, 0, 13, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65], 1).is_none());
 }

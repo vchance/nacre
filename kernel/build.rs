@@ -118,7 +118,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         features.extend(["--features", "mute-info-test"]);
     }
     // The test kernel whose USB programs hang when asked: in no other build.
-    if cfg!(feature = "usb-restart-test") || cfg!(feature = "full-crash") || cfg!(feature = "full-nvme-crash") {
+    if cfg!(feature = "usb-restart-test") || cfg!(feature = "full-crash") || cfg!(feature = "full-nvme-crash")
+        || cfg!(feature = "full-save-crash")
+    {
         features.extend(["--features", "usb-crash-test"]);
     }
     // The look at an ordinary stick (docs/design-usb.md 10.5).
@@ -128,6 +130,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // The same look, saved to a marked stick (10.7).
     println!("cargo:rerun-if-env-changed=NACRE_USB_SAVE_REV");
     println!("cargo:rerun-if-env-changed=NACRE_FULL_REV");
+    // The hashes of the libraries the system ships, which the shell holds.
+    println!("cargo:rerun-if-env-changed=NACRE_LIBC_SHA256");
+    println!("cargo:rerun-if-env-changed=NACRE_LIBM_SHA256");
     if cfg!(feature = "nvme-save") {
         features.extend(["--features", "nvme-save"]);
     }
@@ -153,6 +158,12 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     let usb_write = cfg!(feature = "usb-write");
     if usb_write {
         features.extend(["--features", "usb-write"]);
+    }
+    // `full` that saves files to a stick, with `usbput`: in no other build
+    // (docs/design-stick-write.md).
+    let stick_save = cfg!(feature = "full-save");
+    if stick_save {
+        features.extend(["--features", "stick-save"]);
     }
     // `report` is built with `user`'s features, so it is looked at too.
     for sources in ["user/src", "report/src"] {
@@ -185,11 +196,11 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         .status()
         .expect("could not run cargo");
     assert!(status.success(), "building the user programs failed");
-    check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write);
+    check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write || stick_save);
     if cfg!(feature = "shell") {
         build_tls(target, &root, &out);
     }
-    for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")).chain(rt_report.then_some("rtlat")) {
+    for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")).chain(stick_save.then_some("usbput")).chain(rt_report.then_some("rtlat")) {
         let built = target_dir.join(target).join("release").join(name);
         check_loads(&built, arch);
         std::fs::copy(&built, out.join(name)).expect("missing user program");
@@ -576,8 +587,9 @@ fn check_loads(program: &std::path::Path, arch: &str) {
 /// Fails the build unless the programs that can write a disk or a stick are
 /// the ones the kernel's features call for, by the lines they hold: `nvme`
 /// exactly its build's line and no other, `usbdisk` the mark of the code that
-/// sends `WRITE` to a stick in a `usb-write` kernel and in no other.
-fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, usb_write: bool) {
+/// sends `WRITE` to a stick in a `usb-write` or `full-save` kernel and in no
+/// other.
+fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, writes_sticks: bool) {
     let held = |program: &str, line: &str| {
         let data = std::fs::read(built.join(program)).expect("missing user program");
         data.windows(line.len()).filter(|at| *at == line.as_bytes()).count()
@@ -590,7 +602,7 @@ fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, usb_write
     let found = ["driver build: read-only (", "driver build: write (", "driver build: zero ("].map(|line| held("nvme", line));
     assert_eq!(found, wanted, "the nvme driver's build lines (read-only, write, zero) are not the ones this kernel calls for");
     let sends = held("usbdisk", "nacre-usbstor: this image can send WRITE(10) to a stick") != 0;
-    assert_eq!(sends, usb_write, "usbdisk can write a stick in a kernel that does not ask for it, or cannot in one that does");
+    assert_eq!(sends, writes_sticks, "usbdisk can write a stick in a kernel that does not ask for it, or cannot in one that does");
 }
 
 /// `nacre-fat`'s feature `own-volume` lets a program replace a file, and

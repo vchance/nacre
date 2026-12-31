@@ -2,110 +2,12 @@
 
 #[path = "../../fat/tests/common/mod.rs"]
 mod common;
+mod disk;
 
-use common::{check, sound, Build, Mem, Op, SMALL};
-use nacre_fat::{Device, Fault, Volume};
+use common::{check, sound, Build, Op, SMALL};
+use disk::{disk, part, Stick};
+use nacre_fat::{Device, Volume};
 use nacre_report::*;
-
-/// A disk in memory that enforces the narrowed range as the driver does.
-struct Stick {
-    mem: Mem,
-    narrowed: Vec<(u64, u64)>,
-    wide: bool,
-    /// Flips a byte of the data of every block read after a write, from then on.
-    lies: bool,
-    wrote: bool,
-    switched_off: bool,
-    no_flush: bool,
-    /// Every flush fails, of a disk that has one.
-    flush_fails: bool,
-    /// The write of this number is done, and then said to have failed.
-    done_then_fail: Option<usize>,
-    written: usize,
-    /// The answer of the next narrowing is lost.
-    lose_narrow: bool,
-    reads: usize,
-    /// The read of this number fails.
-    fail_read: Option<usize>,
-    /// From the read of this number on, after a write, zeros come back.
-    garble: Option<usize>,
-}
-
-impl Stick {
-    fn new(image: Vec<u8>) -> Stick {
-        Stick { mem: Mem::new(image, 512), narrowed: Vec::new(), wide: true, lies: false, wrote: false, switched_off: false, no_flush: false, flush_fails: false, done_then_fail: None, written: 0, lose_narrow: false, reads: 0, fail_read: None, garble: None }
-    }
-    fn writes(&self) -> usize {
-        self.mem.log.iter().filter(|op| matches!(op, Op::Write(..))).count()
-    }
-}
-
-impl Device for Stick {
-    fn block_bytes(&self) -> usize {
-        self.mem.block_bytes()
-    }
-    fn blocks(&self) -> u64 {
-        self.mem.blocks()
-    }
-    fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
-        let number = self.reads;
-        self.reads += 1;
-        if self.fail_read == Some(number) {
-            return Err(Fault);
-        }
-        self.mem.read(block, into)?;
-        if self.wrote && self.garble.is_some_and(|from| number >= from) {
-            into.fill(0);
-        }
-        if self.lies && self.wrote && into.starts_with(b"figures") {
-            into[0] ^= 1;
-        }
-        Ok(())
-    }
-    fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
-        self.wrote = true;
-        let number = self.written;
-        self.written += 1;
-        self.mem.write(block, from)?;
-        if self.done_then_fail == Some(number) {
-            return Err(Fault);
-        }
-        Ok(())
-    }
-    fn flush(&mut self) -> Result<(), Fault> {
-        if self.no_flush || self.flush_fails {
-            return Err(Fault);
-        }
-        self.mem.flush()
-    }
-}
-
-impl Disk for Stick {
-    fn narrow(&mut self, start: u64, blocks: u64) -> Result<(), Fault> {
-        assert!(self.wide, "narrowed twice");
-        self.wide = false;
-        self.narrowed.push((start, blocks));
-        self.mem.window = start..start + blocks;
-        if std::mem::take(&mut self.lose_narrow) {
-            return Err(Fault);
-        }
-        Ok(())
-    }
-    fn widen(&mut self) -> Result<(), Fault> {
-        self.wide = true;
-        self.mem.window = 0..self.mem.blocks();
-        Ok(())
-    }
-    fn read_only(&self) -> bool {
-        self.switched_off
-    }
-    fn cannot_flush(&self) -> bool {
-        self.no_flush
-    }
-    fn refresh(&mut self) -> Result<(), Fault> {
-        Ok(())
-    }
-}
 
 fn volume(marked: bool) -> Vec<u8> {
     let mut b = Build::new(SMALL);
@@ -114,30 +16,6 @@ fn volume(marked: bool) -> Vec<u8> {
         b.file(2, b"NACRE   RPT", b"");
     }
     b.finish()
-}
-
-/// An MBR disk of the volumes, each with its partition type.
-fn disk(parts: &[(u8, Vec<u8>)]) -> Vec<u8> {
-    let mut out = vec![0; 512 * 64];
-    let mut at = 64usize;
-    for (i, (kind, image)) in parts.iter().enumerate() {
-        let entry = 446 + 16 * i;
-        out[entry + 4] = *kind;
-        out[entry + 8..entry + 12].copy_from_slice(&(at as u32).to_le_bytes());
-        out[entry + 12..entry + 16].copy_from_slice(&((image.len() / 512) as u32).to_le_bytes());
-        out.extend_from_slice(image);
-        at += image.len() / 512;
-    }
-    out[510] = 0x55;
-    out[511] = 0xAA;
-    out
-}
-
-fn part(disk: &[u8], i: usize) -> Vec<u8> {
-    let entry = 446 + 16 * i;
-    let at = u32::from_le_bytes(disk[entry + 8..entry + 12].try_into().unwrap()) as usize * 512;
-    let n = u32::from_le_bytes(disk[entry + 12..entry + 16].try_into().unwrap()) as usize * 512;
-    disk[at..at + n].to_vec()
 }
 
 struct Run {

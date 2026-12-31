@@ -334,12 +334,15 @@ impl Task {
                     name: "leaf",
                     image: self.image,
                     argument: argument(LEAF, 0, 0, 0, 0) as u64,
-                    capabilities: &[Give {
-                        from: budget,
-                        to: BUDGET,
-                        rights: ALL,
-                        badge: 0,
-                    }],
+                    capabilities: &[
+                        Give {
+                            from: budget,
+                            to: BUDGET,
+                            rights: ALL,
+                            badge: 0,
+                        },
+                        Give { from: abi::PRINT_SLOT as u64, to: abi::PRINT_SLOT as u64, rights: user::rights::WRITE, badge: 0 },
+                    ],
                     starts_programs: false,
                 };
                 let started =
@@ -510,6 +513,7 @@ impl Parent {
                 rights: ALL,
                 badge: 0,
             },
+            Give { from: abi::PRINT_SLOT as u64, to: abi::PRINT_SLOT as u64, rights: user::rights::WRITE, badge: 0 },
         ];
         let program = Program {
             name: "scale",

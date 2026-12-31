@@ -17,7 +17,6 @@ extern crate alloc;
 
 mod dl;
 mod fd;
-mod folders;
 mod memory;
 mod time;
 
@@ -26,10 +25,14 @@ use core::ffi::{c_char, c_int};
 
 use user::start::{self, Start};
 
+#[cfg(not(feature = "shared"))]
 unsafe extern "C" {
     fn main(argc: c_int, argv: *mut *mut c_char) -> c_int;
-    fn exit(status: c_int) -> !;
     fn __nacre_constructors();
+}
+
+unsafe extern "C" {
+    fn exit(status: c_int) -> !;
     /// Where the program's one `errno` is: there is no thread register.
     safe fn __errno_location() -> *mut c_int;
 }
@@ -47,28 +50,7 @@ fn fail<T: From<i8>>(error: c_int) -> T {
     T::from(-1)
 }
 
-/// The values `sys/errno.h` of picolibc gives.
-mod error {
-    use core::ffi::c_int;
-    pub const ENOENT: c_int = 2;
-    pub const EINTR: c_int = 4;
-    pub const EIO: c_int = 5;
-    pub const EBADF: c_int = 9;
-    pub const EACCES: c_int = 13;
-    pub const EEXIST: c_int = 17;
-    pub const ENOTDIR: c_int = 20;
-    pub const EISDIR: c_int = 21;
-    pub const ENFILE: c_int = 23;
-    pub const EFBIG: c_int = 27;
-    pub const ENAMETOOLONG: c_int = 91;
-    pub const ENOMEM: c_int = 12;
-    pub const EINVAL: c_int = 22;
-    pub const EMFILE: c_int = 24;
-    pub const ESPIPE: c_int = 29;
-    pub const EROFS: c_int = 30;
-    pub const ENOSYS: c_int = 88;
-    pub const EOVERFLOW: c_int = 139;
-}
+use nacre_posix::errno as error;
 
 /// Copies of `strings`, each with its NUL, and the array of pointers to them
 /// with a null at its end, as C has them. Kept for as long as the program.
@@ -87,7 +69,75 @@ fn vector<'a>(strings: impl Iterator<Item = &'a [u8]>) -> (c_int, *mut *mut c_ch
 }
 
 /// The program: what `_start` of `user::program!` leads to.
+#[cfg(not(feature = "shared"))]
 pub fn run(argument: usize) {
+    begin(argument, |argc, argv| {
+        // SAFETY: C has not run; `main` is the program's.
+        unsafe {
+            __nacre_constructors();
+            dl::start();
+            // C starts with no error, whatever a start function left.
+            *__errno_location() = 0;
+            main(argc, argv)
+        }
+    });
+}
+
+/// What `crt1.o` of a program tells the shared library (`posix/c/crt1.c`).
+#[cfg(feature = "shared")]
+#[repr(C)]
+pub struct Parts {
+    main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int,
+    init_start: *const unsafe extern "C" fn(),
+    init_end: *const unsafe extern "C" fn(),
+    fini_start: *const unsafe extern "C" fn(),
+    fini_end: *const unsafe extern "C" fn(),
+}
+
+/// Where a program that uses the shared library begins: what `_start` of its
+/// `crt1.o` jumps to.
+///
+/// # Safety
+/// `stack` is the pointer the thread started with and `parts` the program's.
+#[cfg(feature = "shared")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nacre_program(argument: usize, stack: *mut u8, parts: &'static Parts) -> ! {
+    // SAFETY: the caller's.
+    unsafe { user::aslr::adopt(stack) };
+    // As `user::program!` does: the messages of the Rust part and the version sentence.
+    user::early(argument);
+    user::check_version();
+    begin(argument, |argc, argv| {
+        // SAFETY: C has not run, and the tables are the program's, as its
+        // linker made them.
+        unsafe {
+            // The libraries' start functions, those needed first; then the
+            // program's own, whose end functions `exit` runs.
+            dl::start();
+            let mut at = parts.fini_start;
+            while at < parts.fini_end {
+                atexit(*at);
+                at = at.add(1);
+            }
+            let mut at = parts.init_start;
+            while at < parts.init_end {
+                (*at)();
+                at = at.add(1);
+            }
+            *__errno_location() = 0;
+            (parts.main)(argc, argv)
+        }
+    });
+    user::exit()
+}
+
+#[cfg(feature = "shared")]
+unsafe extern "C" {
+    fn atexit(hook: unsafe extern "C" fn()) -> c_int;
+}
+
+/// Takes the start block and ends the program with what `main` answers.
+fn begin(argument: usize, main: impl FnOnce(c_int, *mut *mut c_char) -> c_int) {
     // SAFETY: the shell starts this program with a start block or with 0.
     let Some(start) = (unsafe { start::adopt(argument) }) else {
         user::println!("this program is started with `run /path`, which gives it its arguments");
@@ -104,10 +154,6 @@ pub fn run(argument: usize) {
     unsafe {
         *(&raw mut BLOCK) = Some(start);
         environ = variables;
-        __nacre_constructors();
-        dl::start();
-        // C starts with no error, whatever a start function left.
-        *__errno_location() = 0;
         exit(main(argc, argv))
     }
 }

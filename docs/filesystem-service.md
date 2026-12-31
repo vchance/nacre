@@ -113,6 +113,8 @@ cannot release, and nothing else: no root of the volume, and no way up.
   until the program that made it ends (the service keeps the token of its
   session), or until the service ends. Its sessions go with it. At most 16 are
   kept.
+- **A never-purge file is not derived to be written** (`NEVER_PURGE`): what a
+  program wrote to it would be kept for good. A folder that holds one is.
 - **The top folder is not derived**: it holds every name, also the shell's own.
 - **What its sessions are refused** whatever the rights: history (no right to
   it), mapping, `DERIVE`, the never-purge mark (set, cleared or made with),
@@ -206,7 +208,7 @@ request alone".
 | 22 | `COMMITS` | root folder | | entries | commit (8), wall seconds (8), id (16), for each |
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
-| 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+| 34 | `VOLUME` | | | bytes, the volume's number, states given up for room, generation | the pool's identifier (16), then the volume's name |
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 | 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
 | 37 | `UNDERIVE` | the grant's number | | | |
@@ -228,6 +230,9 @@ and a derived grant never has the right.
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
+The third word is how many of the oldest kept commits have been given up to
+make room since the pool was opened; the shell's `volumes` says it when it is
+not 0. A derived grant gets no answer to `VOLUME`, and so none of this.
 
 `LIST_STAT` is `LIST` with what `STAT` says of each name, so that a listing
 does not take three requests a name. It needs `LIST`; what it says beyond the
@@ -308,8 +313,13 @@ Rules, each of which the engine's tests hold it to:
   copy the file until per-file versions exist. That copy is not in this
   spike.
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
-  later: setting needs `WRITE`, clearing `ADMIN`. A commit that alone holds
-  a version of such a file is not dropped, to make room or by retention;
+  later: setting needs `WRITE`, clearing `WRITE` and `HISTORY` (owner,
+  2026-12-31, in place of `ADMIN`; the shell is not given `ADMIN`), and a derived
+  grant does neither. Such a file is **kept**: `REMOVE` of its last name
+  answers `NEVER_PURGE`, a derived grant cannot `RENAME` it either (a folder that holds it can still be
+  renamed, and the file goes with it), and no
+  commit that alone holds a version of it, from
+  before the mark or after, is dropped, to make room or by retention;
   `RETAIN` counts it among "left". The owner (12v.3) does not want that
   pinning: a kept version should hold that file's data only. The change is
   a format change with F2, and it does not block this spike.
@@ -511,8 +521,34 @@ service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
 more while an `OPEN` is answered, one for the window a token arrives in.
 That left about six of 31, and the heap would take more than that if it grew
 an object at a time, so the service maps its heap as one object of 12 MiB
-at start (`user::heap::reserve`, new with this stage). Its budget is 8192
-pages: the pool, the buffers, the heap and their tables.
+at start (`user::heap::reserve`, new with this stage). Its budget pays for
+the pool, the buffers, the heap and their tables.
+
+The heap grows past that object by others, and near the end of the budget each
+is the largest half that fits (`docs/limits.md`, "user::heap"). The test's copy
+of the heap counts them against the slots the service has left at the worst
+(`MOST_OBJECTS` in `files/tests/budget/mod.rs`). Their pages need not lie
+together in memory, so a large one does not fail for that. None is made at the
+start beyond the 12 MiB, which is the same in every budget; the kernel clears
+one of 32 MiB when the heap first needs it (8,192 pages; how long that takes
+was not measured).
+
+### The budget, by the machine's memory
+
+The root task looks once, before it starts anything, at what memory is free,
+and gives the service one of three budgets (`FILES_PAGES` in
+`user/src/bin/root.rs`). A restart of the service gets the same one.
+
+| Free at the start | Budget | Machines of the matrix | Why |
+| --- | --- | --- | --- |
+| under 384 MiB | 32 MiB (8,192 pages) | 128 and 256 MiB of RAM | The least the service works in: all that the table below bounds, and 2 MiB and more to spare |
+| 384 MiB or more | 48 MiB (12,288 pages) | 512 MiB | The rest is for the map of the drive's free space, which nothing bounds |
+| 512 MiB or more | 64 MiB (16,384 pages) | 2 GiB and more; a PC or laptop | As above |
+
+Above 32 MiB the service never has more than an eighth of the free memory, and
+so of the machine's. On a small machine 32 MiB is more than that (a quarter of
+128 MiB), and stays. Nothing else is scaled: every bound below is the same on
+every machine, and no other program's budget changes.
 
 ### Who holds how much
 
@@ -529,7 +565,7 @@ client can make it hold has a bound. In MiB:
 | The conflict log | 4.0 | `LOG_BYTES`, `OWNER_BYTES` a grant; `FULL` while another's transaction is kept, else the oldest go |
 | Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
 | Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
-| **Sum** | **26.3** | of 32 |
+| **Sum** | **26.3** | of 32, the smallest budget |
 
 `files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
 then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
@@ -578,11 +614,46 @@ real one. Cutting such a change into
 several requests of the service's own loop, with others served between them, is
 work for later.
 
-Not bounded by any of this: the pool's map of its free space, 8 bytes a free
-or waiting run just after opening and, as the drive is used, 12 to 16 (21 where
-it has thinned out badly; calculated). The service opens some 2 million runs
-and has room to work with about 1 million; a drive can have that many only with
-more than 8 GiB in pieces of one block. Nor the
+Not bounded by any of this: **a pool with its free space in very many pieces**.
+The map of it is in memory, in sorted slices kept full (`fs/src/runs.rs`):
+about 8 bytes a free or waiting run just after opening, 9.6 to 12 as it
+changes (measured on the map alone at 75,000 to 600,000 runs taken and given
+back at random, run 52985661911, with what the heap gives each block counted
+and about 48 bytes a slice for the tree of slices, which may be twice that:
+0.3 bytes a run more at most), and at most about 16 (calculated: a slice that
+loses an entry below 159 takes from its neighbours or goes into them, so it
+costs at most its 2 KiB block for 129 entries or more; not so the two slices at
+a map's ends, neighbours more than 16 TiB apart, or a map of a few runs). Before the slices were kept full it was 13
+to 16 in use (run 52985165267), and each operation took about as long or longer. It
+grows with the runs. A checkpoint writes the changed nodes of the pool's tree
+early past 32 of them (`docs/design-checkpoint-memory.md`), so what it holds
+no longer grows with them.
+**Memory is still not bounded in every case**: the map grows with the runs,
+whose number nothing limits. A larger machine gives it more room and no bound.
+`files/tests/bound_full.rs`, with the daily run, holds everything at once (the
+conflict log, every session's mappings and transactions, content not yet
+written) and gives up a commit of nearly 16,384 runs on a drive of 591,000:
+in the 48 MiB budget the heap used at most 30,840 KiB of the 46,592 it
+may map, and in the 64 MiB budget (`bound_full_most.rs`) 30,840 of 62,976
+(measured, run 52966402111; the load stops at about 30 MiB, so it does not
+reach the end of either budget, which only `heap/tests/blocks.rs` covers; `bound_commit.rs`, transactions only, 22,940 of 30,208 in
+32 MiB). From about where it no longer fits with 4 MiB to spare:
+
+| Budget | Runs, about (calculated) |
+| --- | --- |
+| 32 MiB | 170,000 to 210,000 |
+| 48 MiB | 1,200,000 to 1,500,000 |
+| 64 MiB | 2,300,000 to 2,800,000 |
+
+The larger figure takes 12.7 bytes a run, the smaller 16, the most the map
+comes to; both take 23,400 KiB for the rest. 12.7 and
+23,400 are from two measurements of this load in a larger budget: 27,376 KiB
+at 315,000 runs (run 52959206758, the test's `RUNS` at 320,000 on a branch
+since deleted) and 30,840 at 591,000 (run 52959203809), made before the slices
+were kept full; the same load at 591,000 now takes 30,648 (run 52985665241):
+its runs are mostly made in order, where nothing was to be had. Nothing has been run
+near the figures of the table. In a simulated year about 200
+runs came of each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,
 has every chunk offset of a file collected to cut it. **To solve before any drive
@@ -836,7 +907,7 @@ the mapper's own):
   chunk need not equal any commit.
 * The commit of the first touch does not last: a full pool drops old commits
   (12q), a `NO_HISTORY` file has none, the mark can be set later, and
-  `ADMIN` can clear `NEVER_PURGE`.
+  the mark can be cleared (`HISTORY` and `WRITE`).
 * Comparing a version or a digest at reload finds a change but cannot undo it.
 * The client's copy of a page is not an authority. The service cannot read
   it back, and MAP_PAGE must answer the same bytes if asked again.

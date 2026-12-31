@@ -16,9 +16,9 @@ fn build(target: &str, flags: &str) -> PathBuf {
     let status = Command::new(env!("CARGO"))
         .current_dir(root)
         .args(["build", "--release", "--package", "user", "--bins"])
-        // `usbfat` and `rtlat` are in no other build, and are to parse and plan
-        // as the rest: this feature has both.
-        .args(["--features", "rt-report"])
+        // `usbfat` and `rtlat` are in no other build, nor is `usbput`, and are
+        // to parse and plan as the rest: `rt-report` has the first two.
+        .args(["--features", "rt-report,stick-save"])
         .args(["--target", target, "--target-dir"])
         .arg(&target_dir)
         .env_remove("RUSTFLAGS")

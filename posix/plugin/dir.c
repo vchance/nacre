@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // A Lua module in C for the tests of the folders a program is handed
-// (docs/design-posix.md 8.1): Lua itself neither lists a folder nor asks what
-// a path is. Nacre's own.
+// (docs/design-posix.md 8.1): Lua itself neither lists a folder, asks what a
+// path is, makes a folder nor syncs a file. Nacre's own.
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "lauxlib.h"
 #include "lua.h"
@@ -54,7 +56,51 @@ static int describe(lua_State *L)
     return 2;
 }
 
-static const luaL_Reg functions[] = { { "list", list }, { "stat", describe }, { NULL, NULL } };
+/* true, or nil and why. */
+static int done(lua_State *L, int result)
+{
+    if (result)
+        return failed(L);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int make(lua_State *L)
+{
+    return done(L, mkdir(luaL_checkstring(L, 1), 0777));
+}
+
+static int removedir(lua_State *L)
+{
+    return done(L, rmdir(luaL_checkstring(L, 1)));
+}
+
+static int unlinked(lua_State *L)
+{
+    return done(L, unlink(luaL_checkstring(L, 1)));
+}
+
+static int shorten(lua_State *L)
+{
+    return done(L, truncate(luaL_checkstring(L, 1), (off_t)luaL_checkinteger(L, 2)));
+}
+
+/* sync(path): what the program has written is on the drive. */
+static int synced(lua_State *L)
+{
+    int fd = open(luaL_checkstring(L, 1), O_RDONLY);
+    int result;
+    if (fd < 0)
+        return failed(L);
+    result = done(L, fsync(fd));
+    close(fd);
+    return result;
+}
+
+static const luaL_Reg functions[] = {
+    { "list", list }, { "stat", describe }, { "mkdir", make }, { "rmdir", removedir },
+    { "unlink", unlinked }, { "truncate", shorten }, { "sync", synced }, { NULL, NULL }
+};
 
 int luaopen_dir(lua_State *L)
 {

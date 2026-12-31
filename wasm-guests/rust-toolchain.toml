@@ -1,0 +1,6 @@
+# The compiler of the test components: the first stable with the target wasm32-wasip3 that CI used (2026-12-31). Not the compiler of
+# wasm/ (1.97.1 has no such target). Named exactly, as the lock file is.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+targets = ["wasm32-wasip3"]

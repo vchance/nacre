@@ -1,0 +1,6 @@
+[permissions]
+logging = "info"
+[determinism]
+enabled = false
+[signature]
+required = false

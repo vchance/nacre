@@ -1,0 +1,266 @@
+# A Rust `std` for Nacre
+
+Status: **S0 approved 2026-12-31** and built (section 8); S1 and later are a plan, not approved. Written 2026-12-31. Its
+first user is Wasmtime's compiler (Cranelift)
+as a program on Nacre with no rights, so that a plain `.wasm` runs like any other program
+(`docs/design-wasm-programs.md` sections 2 and 3, on the branch `wasi-design`). It follows `docs/design-posix.md` 3.2,
+which put a Rust `std` target second, after C. Sections 1 to 7 are as written before anything was compiled; where
+section 8 says otherwise, section 8 holds.
+
+Marks:
+
+- **[R]** read in a source: this repository at `c50ccc82`; the crates of Wasmtime 48.0.11 and Cranelift 0.135.11 as cargo
+  keeps them; Rust's library source (the `rust-src` of a nightly toolchain, date not checked).
+- **[M]** measured: a count made while writing, or a figure of the W0 trial as `design-wasm-programs.md` gives it.
+- **[G]** a guess, an estimate, or a thing remembered and not checked.
+
+Nothing was compiled or run for sections 1 to 7.
+
+## 1. Which way
+
+| | A. A target of our own, `-Z build-std`, a platform layer added to `std` | B. `std`'s Unix layer over our C library | C. No `std`: patch the compiler's glue to `no_std`, or a `std`-like crate |
+|---|---|---|---|
+| What is written | New files under `library/std/src/sys` for `target_os = "nacre"`, and one arm in each `mod.rs` that picks a platform. No `target_family` | The `libc` crate's declarations for Nacre, the Unix layer's special cases, and in C: pthreads, TLS keys, `errno`, much of POSIX that `posix/` does not have | A fork of four Wasmtime crates, or of every crate that says `use std` |
+| Size | 3,000 to 5,000 lines of Rust **[G]**. For scale, the files of other small systems in `std`: Hermit 1,743, Motor 2,247, Solid 2,774, Xous 4,363, UEFI 5,638 lines **[M]**; Hermit and Motor keep more in a crate outside | More than A: the C side is the larger part **[G]** | 2,000 to 6,000 changed lines **[G]** (`design-wasm-programs.md` 2.2, way A) |
+| Each Rust release (every 6 weeks) | Ours are new files; what breaks is `std`'s inner interfaces. 1 to 3 days **[G]**, and a release may be skipped, since the compiler is pinned | The same, plus the `libc` fork | Each **Wasmtime** release moves Cranelift's interfaces |
+| Other crates | Build unchanged; those with code per system see an unknown one and take their portable path or refuse | `target_family = "unix"` makes crates take Linux's path: Wasmtime would want `mmap` and signals **[G]** | Each needs its own patch |
+| Who gains | Every Rust program | Every Rust program, and a C runtime comes with each | Only the compiler |
+
+**A.** B says something false about the system to every crate. C keeps Wasmtime as a fork for good, where it changes most.
+
+How fast `std`'s platform layer moves: at least 300 commits have touched `library/std/src/sys` since 2026-07-01 **[M]**
+(GitHub's API, three full pages of 100, not counted further). Most are other systems'. The latest release is 1.101.0
+(2026-12-24) **[M]**.
+
+### 1.1 What "nightly" means for the rest of the repository
+
+`-Z build-std` and a target file are unstable features **[R]** `design-posix.md` [13]. The repository's
+`rust-toolchain.toml` says `stable`, not pinned **[R]**.
+
+- The `std` build gets **a directory of its own with its own `rust-toolchain.toml`** (as `posix/` is a workspace of its
+  own). Nothing else changes: the kernel, the programs and CI stay on stable.
+- In it, either a **pinned stable** release with `RUSTC_BOOTSTRAP=1` (the switch Rust's own build uses to allow unstable
+  features; the Rust project does not promise it) or a **dated nightly**. **Recommended: pinned stable** **[G]**: the
+  library source is that of a release, and it moves only when we move it.
+- A program for Nacre is built by that toolchain. A program that must also build with the floating `stable` cannot use
+  the `std` target; it stays `no_std`.
+- Adding `nacre` to the list in `library/std/build.rs` is needed, or every dependency would have to declare
+  `#![feature(restricted_std)]` **[R]**.
+- A target file instead of a built-in target may need more unstable switches in newer cargo **[G]**.
+
+### 1.2 Where the patched source lives
+
+**Nowhere in the tree.** The tree holds our new files and a small patch of the existing ones. A script copies the
+library source that `rustup component add rust-src` installed for the pinned release into `target/`, checks the SHA-256
+of every file the patch touches against a list in the tree, applies it, and builds against the copy.
+
+- Vendoring the library instead: 81 MB on disk **[M]** (the nightly copy), in every clone, for a diff of a few hundred
+  lines.
+- Licence: MIT or Apache-2.0 **[G]**. `THIRD-PARTY-NOTICES` of a shipped program names it.
+- `build-std` also builds `std`'s own dependencies (`compiler_builtins`, `hashbrown` and others) from crates.io, pinned by
+  `library/Cargo.lock` **[R]** (the file is there; that cargo verifies against it is **[G]**). They are outside code and
+  go through the same checks as `tls/`'s: names, versions, checksums, licences. Their licences are not read here.
+- How cargo is told to use the copy is **not verified**: a variable cargo keeps for its own tests, or a private sysroot.
+  S0 settles it.
+
+`std` must not depend on `user` or `rt`. As other systems do (`hermit-abi`, `moto-rt`), one small crate of ours,
+`nacre-sys` (the calls and the start block, from `abi` and `start`), is its only new dependency; it needs the feature that
+lets a crate be part of `std`'s build **[G]**.
+
+## 2. What the compiler uses of `std`
+
+Read by searching the sources for `std::` paths, not by reading each crate through, and `std`'s prelude is not seen by
+such a search.
+
+| Crate | Lines **[M]** | What it names **[R]** |
+|---|---|---|
+| `cranelift-codegen` | 122,115 | `thread_local!` and `Instant::now` in `timing.rs` (the `timing` feature); `std::sync::mpsc` for Souper harvesting only (`context.rs`, `souper_harvest.rs`). It has a `std` feature and is checked upstream without it |
+| `cranelift-frontend` | 8,080 | nothing found |
+| `regalloc2` | 14,260 | `thread_local!` and `std::thread` in its fuzzing module only |
+| `wasmtime-internal-cranelift` | 33,521 | `HashMap`, `HashSet`; `Arc`, `Mutex` (a pool of compiler contexts, `compiler.rs`); `std::fs` to write CLIF to a folder when asked (`compiler.rs` near 1636); `std::path`. It switches `timing` on in `cranelift-codegen` |
+| `wasmtime-environ` | 37,160 | `HashMap`, `Arc`, `PathBuf` |
+| `wasmtime` | 119,344 | threads only with `parallel-compilation` (`engine.rs`, `run_maybe_parallel`), which stays off; its platform layer is chosen by the system, and an unknown one takes the hooks the program supplies (`runtime/vm/sys`), as W0 did without `std` |
+| `cranelift-native` | 355 | `is_x86_feature_detected`. Not needed: the target is fixed (Pulley, or a named processor) |
+
+**The translator needs no files.** It is our program: it reads the `.wasm` from a memory object it is handed, calls the
+compiler, and writes into another. So the smallest `std` that runs it has:
+
+| Needed | How |
+|---|---|
+| Heap | `rt`'s allocator over the program's budget |
+| Arguments, exit code, error output | start block, status page, console |
+| `Instant` | the kernel's monotonic clock, which needs no capability |
+| Thread locals | one thread: plain statics |
+| `Mutex`, `Once`, `Arc` | one thread |
+| Random keys for `HashMap` | see 3 |
+| `catch_unwind` | does nothing under `panic=abort` |
+
+**May honestly answer "unsupported"** in that stage: files and folders, directories, the environment's changes,
+`current_dir`, threads (`thread::spawn` returns an error, `available_parallelism` 1), processes, the network,
+`SystemTime::now` (panics: there is no infallible honest answer), pipes, dynamic libraries.
+
+Not proven by reading: that Wasmtime **with** `std` compiles for a system it does not know. W0 built it **without**. The
+first thing S0 does is try.
+
+## 3. Each module of `std`
+
+The file logic is shared with C: `posix-logic` (1,963 lines, no `unsafe`) **[R]** already resolves paths among handed
+folders, refuses to climb out, and holds removed-but-open files. `std::fs` sits on it, so the two answer alike.
+
+| Module | Stands on | Cannot | What a program sees |
+|---|---|---|---|
+| `alloc` | memory objects, `ALLOCATE` and `MAP`, the budget | more than the budget | "memory allocation failed", and the program ends |
+| `args`, `env` | the start block's `argv`, `envp` | `set_var` changes this program's copy only | as usual |
+| `env::current_dir` | the library's own word, `/` | open anything not handed over. `set_current_dir` only within a handed folder | a relative path is taken from `/`, as in C |
+| `env::current_exe`, `temp_dir`, `home_dir` | nothing | | `Unsupported`, or `None` |
+| `stdio` | the console capability | no redirection until the shell can give one | as usual; end of input as C has it |
+| `fs`, `path` | the file service, by the folders handed (`--read`, `--write`); single files as read-only memory | no path outside them; no symlinks, hard links, owners or modes; no file locks | `NotFound` outside; `PermissionDenied` or read-only; `Unsupported` for links |
+| `time` | `Instant`: the kernel's clock. `SystemTime`: a wall-clock capability | without one there is no date | `SystemTime::now` panics with a message that says so. No start-block handle gives a clock today **[R]** `start/src/lib.rs` |
+| `thread` | `THREAD_CREATE`, `THREAD_START`; a budget with a thread count | more than the budget's threads (4 by default, 64 in the machine) **[R]** `abi::limits` | `spawn` returns an error |
+| `sync` | a futex in the library (a queue per address, sleeping on the thread's notification), and `std`'s own futex-based `Mutex`, `Condvar`, `Once`, `RwLock`, parking | a notification costs a capability place; a domain has 64 **[R]** | as usual |
+| `process` | the parent's side of `spawn`: a budget to split, the seed for addresses | start anything without `--spawn` (`design-posix.md` 6); no `fork`; no other processes are visible | `Unsupported` until built |
+| `net` | the network service, by a grant for addresses and ports | anything not granted; no IPv6; no Unix sockets. No start-block handle gives a grant today | `Unsupported`, later `PermissionDenied` outside the grant |
+| signals | nothing; `std` has no signal API | | a program ends by `end`, as any |
+| random | `hashmap_random_keys`: from the places of the stack and heap, as `std` does for systems without a source **[R]** `sys/random/unsupported.rs`, or from bytes in the start block | cryptographic bytes without a source | weak keys against a chosen-collision input. For the translator that costs time only, in a domain with no rights |
+
+## 4. Thread locals, panics, stacks, the allocator, W^X
+
+**Thread locals.** The loader refuses `PT_TLS` **[R]** `loader/src/elf.rs`. Neither kernel saves a thread register for a
+program: Arm clears `TPIDR_EL0` on the way into one and x86-64 does not allow the program to set the FS base
+**[R]** `arch/aarch64/user.s`, `arch/x86_64/fpu.rs`.
+
+- **One thread (S1):** `std`'s `no_threads` form, plain statics, as for UEFI **[R]** `sys/thread_local/mod.rs`. Sound only
+  while `thread::spawn` fails.
+- **Threads (S3), no kernel change:** the target says it has no thread locals, and `std` uses its key-based form; the key
+  table of a thread is found by its stack's address (stacks at aligned places), as `design-posix.md` section 7 proposes.
+  Slower than a register **[G]**.
+- **Later, a kernel change:** save and restore the thread register, and the loader takes `PT_TLS`. Native speed; a
+  decision of the owner, not needed for any stage here.
+
+**Panics.** `panic=abort`, as the whole repository **[R]** `Cargo.toml`. The message goes to the console, the program ends
+with a fault or a code. No unwinding tables are needed; the link script discards `.eh_frame` **[R]** `user/user.ld`.
+`catch_unwind` catches nothing; a program that relies on it ends.
+
+**Stacks.** A program from a file gets 128 pages (512 KiB) **[R]** `FILE_STACK_PAGES`; nothing is mapped below, so running
+over it faults and the shell says so **[G]**. A thread's stack is a memory object mapped with the page below it left out,
+which needs no `mprotect`. The compiler's recursion is not measured; S1 measures the deepest it gets (`rt/src/stack.rs`
+does this today) **[R]**.
+
+**Allocator.** `rt/src/blocks.rs` under a lock, behind `System`. One memory object a growth, so few capability places
+**[R]** `rt/src/heap.rs`.
+
+**W^X.** Nothing changes. `std` offers no way to make memory executable. The translator writes bytes as data; who maps
+them executable, if ever, is the shell (`design-wasm-programs.md` 3.2).
+
+## 5. Kernel, ABI, loader, limits
+
+**Kernel and ABI: no change for any stage here.** Loader: none until native thread locals. What does change, each a
+decision:
+
+| # | What | Where | Why |
+|---|---|---|---|
+| D1 | A program file may be larger than **4 MiB** (`PROGRAM_MOST`), or the translator is loaded another way | shell | It will not fit: `w0-compile` is 18.5 MB unstripped, with the x86-64 backend too **[M]**; Pulley only and stripped, 6 to 10 MiB **[G]** |
+| D2 | A program's memory beyond **16 MiB**, the shell's whole budget (`MEM_MOST`) | shell, root | Peak 14.5 MB for a 75 KB input, mostly the program itself **[M]**; `design-wasm-programs.md` 2.2 guesses 25 MB for 1 MB of input |
+| D3 | Start block: a handle for an object to write the result into; later bytes for random keys, a wall clock, a network grant | `start/`, shell. A new version of the block, not of the ABI | 2, 3 |
+| D4 | Thread count of a program's budget when it may have threads | shell (`SET_LIMITS`) | the default is 4 |
+| D5 | A thread register, and `PT_TLS` in the loader | kernel, ABI, loader | speed of thread locals only. **Not now** |
+
+## 6. Stages
+
+Lines are guesses, tests included. x86-64 first, as the shell with files.
+
+| Stage | Content | Lines | First program | Tests on GitHub |
+|---|---|---|---|---|
+| **S0. It builds** | the target file and link script; the pinned toolchain; the script that copies, checks and patches; `std` with heap, arguments, output, exit, everything else unsupported. A trial: does the compiler compile for it | 900 to 1,300 | `hello` with its arguments | a CI job that builds it (a few minutes **[G]**); the hash list checked; boot `x86-full-std-hello` |
+| **S1. The translator** | `Instant`, one-thread locals and locks, random keys; D1 to D3; the `translate` program | 600 to 900, and about 200 for the program | `translate`: W0's `calc.wasm` to Pulley on Nacre | boot `x86-full-translate`: the output **byte for byte** what `w0-compile` writes on Linux (that the compiler is deterministic across the two is **[G]**), then run it |
+| **S2. Files** | `fs`, `io`, `env` over `posix-logic` | 800 to 1,200 | a small file tool from crates.io, unchanged | `coretests` and `alloctests` on Nacre; the `std` tests of `io`, `fs`, `path`, `collections`, against a list of expected failures that only shrinks |
+| **S3. Threads** | futex, keys, `spawn`, `join`, scoped threads; D4 | 700 to 1,000 | the translator with parallel compilation | `std`'s `thread` and `sync` tests; a loom model of the futex |
+| **S4. Network and processes** | `net`, `Command`; the start-block handles | 1,500 to 2,500 | an HTTP client | with a refused address; a child that asks for more than its parent holds |
+
+**Which of Rust's own tests can run.** `coretests` and `alloctests` need little beyond the heap. Its test harness can run
+tests one after another without threads **[G]**. With `panic=abort` the usual way runs each test in a process of its own,
+which we do not have: so `should_panic` tests are left out, and the first failing test ends its run **[G]**. The test
+programs are far over 4 MiB **[G]**: they need D1, or are built in parts. Tests that need a network, processes, symlinks or
+a clock of the day are on the expected list.
+
+## 7. Recommendation
+
+**Way A**: our own target, `std`'s platform layer added by a patch and new files, a pinned stable compiler for that
+directory alone, no library source in the tree. Build S0 and S1 for the translator; S2 when a second Rust program is
+wanted. No kernel or ABI change.
+
+**Decisions of the owner:**
+
+1. The way: A, or B or C of section 1.
+2. A pinned stable with `RUSTC_BOOTSTRAP=1` (recommended), or a dated nightly.
+3. The library source applied from `rust-src` and checked by hashes (recommended), or vendored.
+4. D1 and D2: raise the program file and memory limits, and to what. The translator does not run without both.
+5. D3: a new start-block version.
+6. Unwinding stays out (`panic=abort`).
+7. D5 is left until thread locals are shown to cost something.
+
+**Largest risks**, all for S0 to settle: that Wasmtime with `std` does not build for an unknown system; that cargo cannot
+be pointed at a patched library cleanly; that the translator's size and memory are worse than guessed.
+
+## 8. What S0 found (2026-12-31)
+
+**Built.** `rust-std/` (the compiler's pin, the target, the platform layer's new files, `hello`) and `scripts/rust-std.py`.
+`std` has the heap, arguments, output to the lent console, the exit code and panic messages; files, threads, the network
+and input answer that they are not there. These **panic** instead: `Instant::now`, `SystemTime::now`, `thread::sleep`,
+`env::vars` and `vars_os`, `env::set_var` and `remove_var`, `env::temp_dir`, `env::split_paths`, `process::id`, and random
+bytes (`fill_bytes`). `HashMap`'s keys come from addresses.
+
+**One thread is a rule `std` cannot enforce.** `thread::spawn` fails, but a program's own `unsafe` code can make a thread
+with the `THREAD_CREATE` system call. `std`'s locks, `Once` and thread locals are plain memory here, so that thread is then
+undefined behaviour. Threads are stage S3.
+`hello` is 62,576 bytes. Boot `x86-full-std-hello` runs it: in `daily.yml`, not in a pull request's checks.
+
+Unlike sections 1 and 3:
+
+- cargo is pointed at the copy by `__CARGO_TESTS_ONLY_SRC_ROOT`, a variable it keeps for its own tests; with a pinned
+  compiler it stays. No private sysroot.
+- There is no `nacre-sys` crate and no new dependency of `std`: the script copies `abi`, `start` and `rt/src/blocks.rs`
+  in as modules, and reads the placement block's mark from `loader/src/place.rs`. So `library/Cargo.lock` is unchanged.
+- The target is `x86_64-nacre-none` (`target_os = "nacre"`): `target-lexicon` refuses an unknown system.
+- `std` built for one thread on a target with atomics needs five more one-line edits, as for VEXos.
+- The heap starts where the parent placed it, and grows as other programs' does (`blocks::largest_object`).
+
+### The trial: Wasmtime's compiler
+
+W0's `w0-compile` (Wasmtime 48.0.12 with `std`, `cranelift`, the component model; target `pulley64`), on a try branch that
+is not merged. **It compiles and links, with no patch**, given:
+
+1. the target's name, above;
+2. `sha2` 0.10 with its feature `force-soft` (its SHA-NI code stops LLVM on a soft-float target);
+3. Wasmtime's feature `custom-virtual-memory`: without it, `std` on an unknown system does not compile
+   (`runtime/vm/mmap_vec.rs` names a mapping that is not there);
+4. eight C functions the program then has to supply: `wasmtime_tls_get` and `_set` (one thread: a static),
+   `wasmtime_page_size`, `_mmap_new`, `_munmap`, `_mprotect`, `_memory_image_new`, `_map_at`, `_free` (the trial's fail or
+   do nothing; `tls_set` and `mmap_remap` were not asked for by the link).
+
+**It was not run on Nacre**: it is over the 4 MiB a program file may be, and S0 reads no files.
+
+| Stripped size | bytes | MiB |
+|---|---|---|
+| `opt-level = 2`, LTO | 8,123,560 | 7.7 |
+| `opt-level = "s"`, LTO | 5,088,424 | 4.9 |
+
+**What it reaches of `std` that S0 does not have** (by the symbols left in the linked program; calls that were inlined do
+not show): `Instant::now` (`cranelift-codegen`'s pass timing, which Wasmtime's glue switches on, so **every compilation
+would panic**), `fs::File::create` (writing CLIF when asked), and the input and output files of the program itself. No
+thread is started, and no network, process, environment or wall-clock symbol is there.
+
+**Memory, on Linux**, the same source, `opt-level = 2`, one thread; heap is the most bytes asked for at once, which leaves
+out the program's image, its stack and the allocator's rounding. The two large inputs are **synthetic** (many generated
+functions, about 500 bytes each), not real programs.
+
+| Component | Input bytes | Peak heap | Peak RSS (Linux) | Compiled | Time |
+|---|---|---|---|---|---|
+| W0 `calc` | 74,816 | 4.3 MB | 13.7 MB | 172,592 | 0.05 s |
+| W0 `wait` | 97,845 | 4.9 MB | 14.2 MB | 215,816 | 0.06 s |
+| synthetic, 1 MB | 1,048,654 | 31.7 MB | 43.7 MB | 2,472,424 | 1.0 s |
+| synthetic, 5 MB | 5,238,152 | 161 MB | 174 MB | 12,406,728 | 5.3 s |
+
+**For D1 and D2** (estimates from these): a program file of at least 8 MiB (5 MiB suffices only for `opt-level = "s"`);
+a budget of about 16 MiB for a component of 100 KB, 48 MiB for 1 MB, 256 MiB for 5 MB. Today's 16 MiB holds only the
+smallest. The compiler's stack is still not measured (512 KiB today).

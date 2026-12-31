@@ -492,8 +492,14 @@ at 3.2").
   this of `large`: starting it costs `root` at most two pages of its own,
   and the destroyed budget comes back whole.
 - **`user::heap`** grows by one object of the size needed, or twice its last
-  growth if that is more, and falls back to exactly what is needed when
-  the budget cannot pay for more. A growth that cannot be mapped (the budget
+  growth if that is more. When the budget cannot pay for so much it takes half,
+  half again, and so on down to what is needed (`blocks::largest_object`), so
+  that the end of a budget is taken in few objects, each of which costs a
+  capability slot. Until the file service's budget grew it fell back to exactly
+  what was needed, an object for each request from there on. So a program near
+  the end of its budget may now map more heap than it asked for, leaving less
+  of the budget for what else it pays for (children, threads, other objects);
+  one whose doubled growth fits sees no change. A growth that cannot be mapped (the budget
   paid for the pages and not for their tables) is deleted, not leaked. It
   starts 256 GiB into program memory and may reach 128 GiB; before, it was
   in the first 1.5 GiB and would have met the stack at 512 MiB.

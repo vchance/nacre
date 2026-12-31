@@ -261,6 +261,7 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `rename <old> <new>` | Renames or moves a file or a folder; replaces nothing |
 | `copy <file> <file>` | Copies a file, within a volume or from a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
 | `copy <file> <folder>/` | The same, into a folder, keeping its name |
+| `copy <file> <file> NAME:` | Up to 16 files to a stick, only in the kernel `full-save` (below) |
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
@@ -273,6 +274,16 @@ pool with such a name is reached with `/` in front, `/a:b`. A path with no name 
 itself, and replaces what was there, whole or not at all. Every message names the volume. `stick` is gone and says what
 to type (`docs/design-volumes.md` 6 and 7).
 
+The kernel `full-save` can also copy files of the pool to a stick that has the file `NACRE.RPT`: new files only, in
+its top folder, at most 4 MiB each (`docs/design-stick-write.md`). `copy build.log NACRE-4F2A:BUILD.LOG` copies one, and
+`copy build.log notes.txt NACRE-4F2A:` several, each under its own name. All are looked at first: if one is missing or
+too large, if a name is taken, if two would have the same name on the stick, or if there is no room for all, nothing is
+written. Then each is written, read back and said to be copied by itself; the stick stays in until the last one is. At the first that fails the copy ends, and
+the shell says which files are on the stick and which are not. One copy may take 5 minutes in all; a file that would
+be begun too late for that is not copied, and that is said. If the stick is made to attack Nacre and takes over the
+program that writes to it, that program can read every file of the command, not only one, and can say "copied" of
+them when it is not so. So copy together only what may all be on that stick.
+
 `run NACRE-4F2A:tool` starts a program from a file of any volume that can be read, and says where it came from. The
 program gets what any other gets, and nothing of the volume. `default NACRE-4F2A` puts paths with no name on that
 volume until the next start, which the prompt shows; while it is another than the pool, what changes files needs a
@@ -283,6 +294,40 @@ name. It is tied to this attachment: once the stick has been out, nothing falls 
 writes; where the pool cannot be written they last until the next start. A file that is damaged gives none, and
 `unalias all` puts it aside. **An alias is no proof**: a stick made with another's identity gets its alias. The shell
 says so where the label differs, and where a stick was taken out and put in again (`docs/design-volumes.md` 5).
+
+`library add FILE` keeps a copy of a shared library, and `library allow NAME /PROGRAM` lets a program use it, so that
+it starts with no `--lib`; `library` lists who may use what. Both are known by their content. The list and the copies
+are in `.nacre`, which no other command writes (`docs/design-shared-libraries.md` 12.3).
+
+`run --policy FILE /PROGRAM` takes what the program gets from a policy file, in the format of watoots, and from no other
+option (`docs/design-policy-file.md`). The shell shows what it is about to hand over, with every path as it was
+resolved, and asks. Only `y` and Enter start it. What was typed before the question is thrown away: it is no answer,
+and no command. `inspect --policy FILE /PROGRAM` shows the same and starts nothing. `--var name=value` gives a value to
+`${name}` in the file; `${plugin_dir}` is the folder the program is in.
+
+```toml
+[permissions]
+fs.read  = ["/src", "${plugin_dir}/data"]
+fs.write = ["/out"]
+
+[limits]
+memory = "8MiB"            # 64 KiB to 16 MiB; without it, 2 MiB
+
+[determinism]
+enabled = false            # must be there
+
+[signature]
+required = false           # must be there
+
+[nacre]                    # for Nacre alone; watoots refuses it
+space = "128MiB"
+libs  = ["/lib/libz.so.1"]
+```
+
+`net = "deny"` and `net = "linked"` are taken, and both give no network. Any other key stops the start, with its line.
+A path begins with `/` or with a volume's name, and has no `*`, `\` or `"`. A policy that lets the program change the
+policy file, the program or one of its libraries is refused, and so is a `--var` that the policy does not use. On a stick
+a path may be a file's short name, and is shown as such. A list longer than the screen comes a screenful at a time.
 
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
