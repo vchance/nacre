@@ -2555,6 +2555,9 @@ fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str
     const NAMES: u64 = 300;
     const LISTINGS: u64 = 20;
     const LARGE: u64 = 8 << 20;
+    // The longest of any one call: small commit, listing, large write, large
+    // removal, small removal.
+    let mut longest = [0u64; 5];
     let root = proto::ROOT_HANDLE;
     let folder = session.create(root, 0, "bench-many", kind::DIR, 0, false).map_err(|_| "could not make a folder")?;
     let began = clock();
@@ -2562,7 +2565,9 @@ fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str
         let txn = session.begin().map_err(|_| "could not begin")?;
         let file = session.create(folder, txn, &format!("small-{n:03}"), kind::FILE, 0, false).map_err(|_| "could not create")?;
         session.write(file, txn, 0, &data[..100], false).map_err(|_| "could not write")?;
+        let one = clock();
         session.commit(txn, true).map_err(|_| "could not commit")?;
+        longest[0] = longest[0].max(clock().saturating_sub(one));
         session.release(file).map_err(|_| "could not release")?;
     }
     let made = clock().saturating_sub(began);
@@ -2571,7 +2576,9 @@ fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str
         let mut after = alloc::vec::Vec::new();
         let mut seen = 0;
         loop {
+            let one = clock();
             let (bytes, more) = session.list_stat(folder, 0, &after, data).map_err(|_| "could not list")?;
+            longest[1] = longest[1].max(clock().saturating_sub(one));
             let mut rest = &data[..bytes];
             while let Some((entry, next)) = proto::listed(rest) {
                 seen += 1;
@@ -2592,7 +2599,9 @@ fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str
     let began = clock();
     let mut offset = 0;
     while offset < LARGE {
+        let one = clock();
         session.write(large, 0, offset, data, false).map_err(|_| "could not write")?;
+        longest[2] = longest[2].max(clock().saturating_sub(one));
         offset += data.len() as u64;
     }
     let written = clock().saturating_sub(began);
@@ -2600,9 +2609,12 @@ fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str
     let began = clock();
     session.remove(root, 0, "bench-large", true).map_err(|_| "could not remove")?;
     let removed_large = clock().saturating_sub(began);
+    longest[3] = removed_large;
     let began = clock();
     for n in 0..NAMES {
+        let one = clock();
         session.remove(folder, 0, &format!("small-{n:03}"), n + 1 == NAMES).map_err(|_| "could not remove")?;
+        longest[4] = longest[4].max(clock().saturating_sub(one));
     }
     let removed = clock().saturating_sub(began);
     session.release(folder).map_err(|_| "could not release")?;
@@ -2612,6 +2624,8 @@ fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str
         made / 1000, listed / 1000, removed / 1000
     );
     println!("bench: a file of {} MiB written: {} us; removed: {} us", LARGE >> 20, written / 1000, removed_large / 1000);
+    let [commit, list, write, unlink, remove] = longest.map(|ns| ns / 1000);
+    println!("bench: longest call: commit {commit} us, list {list} us, write {write} us, large removal {unlink} us, removal {remove} us");
     Ok(())
 }
 
