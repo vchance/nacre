@@ -208,7 +208,7 @@ request alone".
 | 22 | `COMMITS` | root folder | | entries | commit (8), wall seconds (8), id (16), for each |
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
-| 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+| 34 | `VOLUME` | | | bytes, the volume's number, states given up for room, generation | the pool's identifier (16), then the volume's name |
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 | 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
 | 37 | `UNDERIVE` | the grant's number | | | |
@@ -230,6 +230,9 @@ and a derived grant never has the right.
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
+The third word is how many of the oldest kept commits have been given up to
+make room since the pool was opened; the shell's `volumes` says it when it is
+not 0. A derived grant gets no answer to `VOLUME`, and so none of this.
 
 `LIST_STAT` is `LIST` with what `STAT` says of each name, so that a listing
 does not take three requests a name. It needs `LIST`; what it says beyond the

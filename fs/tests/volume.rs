@@ -975,3 +975,24 @@ fn measure() {
     println!("scrub: {:?}, {} bytes, {} errors", start.elapsed(), scrub.bytes, scrub.errors.len());
     println!("{:?}", fs.info());
 }
+
+/// A full answer is told apart from the whole one, also where the limit is
+/// the number of names that differ.
+#[test]
+fn a_full_list_of_changed_names_says_that_there_are_more() {
+    let mut fs = fresh(512);
+    let root = fs.root();
+    file(&mut fs, "kept", b"x").unwrap();
+    let old = fs.head();
+    for name in ["a", "b", "c"] {
+        file(&mut fs, name, b"y").unwrap();
+    }
+    let new = fs.head();
+    let names = |fs: &mut Fs<_>, limit| {
+        let (names, listed) = fs.names_changed(old, new, root.id(), "", limit, u64::MAX).unwrap();
+        (names.into_iter().map(|(name, _)| name).collect::<Vec<_>>(), listed)
+    };
+    assert_eq!(names(&mut fs, 2), (vec!["a".into(), "b".into()], Listed::Full));
+    assert_eq!(names(&mut fs, 3), (vec!["a".into(), "b".into(), "c".into()], Listed::All));
+    assert_eq!(names(&mut fs, 4), (vec!["a".into(), "b".into(), "c".into()], Listed::All));
+}

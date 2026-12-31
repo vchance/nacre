@@ -16,6 +16,17 @@ use crate::fs::{Fs, Src, VOLUME};
 use crate::ops::{Handle, Rights};
 use crate::tree;
 
+/// How far [`Fs::names_changed`] got.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// These are all the names that differ.
+    All,
+    /// `limit` names, and there is at least one more after the last of them.
+    Full,
+    /// The reads ran out: every name up to this one has been looked at.
+    Reached(String),
+}
+
 /// The most items of the dead list held at once while a commit is given up.
 const DEAD_SLICE: usize = 1024;
 
@@ -195,8 +206,8 @@ impl<D: BlockDevice> Fs<D> {
     /// between the kept commits `old` and `new`, in byte order: those after
     /// `after`, `limit` at most, each with whether `old` has it. Only that
     /// folder's part of the two trees is read, and of it what differs. After
-    /// `reads` reads of the drive it stops, and answers also the name it got
-    /// to: the ones up to that name have all been looked at.
+    /// `reads` reads of the drive it stops. The second answer says whether
+    /// these are all of them, and if not why ([`Listed`]).
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn names_changed(
         &mut self,
@@ -206,7 +217,7 @@ impl<D: BlockDevice> Fs<D> {
         after: &str,
         limit: usize,
         reads: u64,
-    ) -> Result<(Vec<(String, bool)>, Option<String>), Error> {
+    ) -> Result<(Vec<(String, bool)>, Listed), Error> {
         let a = self.commit_record(old)?.tree;
         let b = self.commit_record(new)?.tree;
         let mut low = object_key(folder, item::ENTRY, after.as_bytes());
@@ -223,16 +234,22 @@ impl<D: BlockDevice> Fs<D> {
                 Some(name) => names.push((name, before.is_some())),
                 None => bad = true,
             }
-            names.len() < limit
+            // One past the limit is what tells a full answer from the whole.
+            names.len() <= limit
         })?;
-        let reached = match reached {
-            Some(key) => Some(name_of(&key).ok_or(Error::Corrupt("volume tree key"))?),
-            None => None,
+        let listed = if names.len() > limit {
+            names.truncate(limit);
+            Listed::Full
+        } else {
+            match reached {
+                Some(key) => Listed::Reached(name_of(&key).ok_or(Error::Corrupt("volume tree key"))?),
+                None => Listed::All,
+            }
         };
         if bad {
             return Err(Error::Corrupt("volume tree key"));
         }
-        Ok((names, reached))
+        Ok((names, listed))
     }
 
     /// One kept commit.
