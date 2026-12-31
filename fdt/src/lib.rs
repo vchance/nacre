@@ -404,8 +404,10 @@ pub fn redistributors(data: &[u8], mut add: impl FnMut(usize, usize)) {
     find(data, b"#redistributor-regions", |path| {
         let node = path.last()?;
         node.is_compatible(b"arm,gic-v3").then(|| {
+            // The tree's word, bounded by what it can hold: each region is a
+            // pair of `reg` of 16 bytes at least.
             let count = if node.keyed.len() >= 4 {
-                word(node.keyed, 0) as usize
+                (word(node.keyed, 0) as usize).min(data.len() / 16)
             } else {
                 1
             };

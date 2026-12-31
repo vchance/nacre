@@ -18,12 +18,32 @@ const NO_DMA: [&[u8]; 3] = [b"arm,pl011", b"arm,pl031", b"arm,pl061"];
 pub fn device_memory_given(_base: usize, _bytes: usize) {}
 
 pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
+    let Some(last) = base.checked_add(bytes) else {
+        return false;
+    };
     let mut allowed = false;
     fdt::devices(paging::device_tree(), &NO_DMA, |start, size, _| {
-        let end = (start + size).next_multiple_of(PAGE);
-        allowed |= base >= start & !(PAGE - 1) && base + bytes <= end;
+        // The tree's words: a range that wraps, or lies on RAM, is no device.
+        let Some(end) = start.checked_add(size).and_then(|end| end.checked_next_multiple_of(PAGE)) else {
+            return;
+        };
+        allowed |= base >= start & !(PAGE - 1) && last <= end && !on_ram(start, size);
     });
     allowed
+}
+
+/// Whether `start` for `size` bytes, as the device tree names it, wraps or
+/// shares a byte with a range of RAM the tree lists (its `memory` nodes). A
+/// device's registers are not memory.
+pub fn on_ram(start: usize, size: usize) -> bool {
+    let Some(end) = start.checked_add(size) else {
+        return true;
+    };
+    let mut shared = false;
+    fdt::memory(paging::device_tree(), |ram, bytes| {
+        shared |= ram.checked_add(bytes).is_none_or(|ram_end| start < ram_end && ram < end);
+    });
+    shared
 }
 
 pub fn interrupt_allowed(line: u32) -> bool {
