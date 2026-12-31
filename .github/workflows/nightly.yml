@@ -20,6 +20,8 @@ on:
 
 permissions:
   contents: read
+  # To list the artifacts of earlier nights (the fuzz corpus, scripts/fuzz-corpus.py).
+  actions: read
 
 concurrency:
   group: nightly-${{ github.ref }}
@@ -169,16 +171,41 @@ jobs:
       - name: Install cargo-fuzz
         if: steps.tool.outputs.cache-hit != 'true'
         run: cargo +nightly install cargo-fuzz --locked --root ~/fuzz-tool
-      - name: Corpus of earlier nights
-        uses: actions/cache@v4
-        with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
-      - name: Fuzz
+      # The corpus is an artifact from night to night, not a cache: the
+      # repository's caches are full (10 GB) and a small one was gone within a day,
+      # so every night began from the seeds. What comes in is only this
+      # repository's own master's (scripts/fuzz-corpus.py); a fork or a pull
+      # request makes none and gets none of it.
+      - name: Corpus of the last night
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LIMITS
+          python3 scripts/fuzz-corpus.py fetch ${{ matrix.target }}
+      - name: Fuzz
+        run: |
+          set -o pipefail
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LIMITS 2>&1 | tee fuzz.log
+      # No target may do nothing unnoticed: fewer runs or less coverage than
+      # its floor (fuzz/floors.txt) fails it, and so does a target without one.
+      - name: Runs and coverage against the floor
+        run: |
+          python3 scripts/fuzz-floor.py --whole
+          python3 scripts/fuzz-floor.py ${{ matrix.target }} fuzz.log $FUZZ_SECONDS
+      # Kept for the next night only from master and only if the target reached
+      # its floors: 16 MB a target at most (the seeds in the repository stay), 3 days.
+      - name: Trim the corpus
+        if: ${{ success() && github.ref == 'refs/heads/master' }}
+        run: python3 scripts/fuzz-corpus.py trim ${{ matrix.target }} 16
+      - name: Keep the corpus
+        if: ${{ success() && github.ref == 'refs/heads/master' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          retention-days: 3
+          if-no-files-found: warn
       - name: A crash
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
