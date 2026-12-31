@@ -596,8 +596,11 @@ early past 32 of them (`docs/design-checkpoint-memory.md`), so what it holds
 no longer grows with them. `files/tests/bound_commit.rs`, with the daily run,
 gives up a commit of nearly 16,384 runs on a drive of 591,000, with every
 client's transactions holding what they may: the heap used at most 23,004 KiB
-of the 30,208 it may map. **Memory is still not bounded in every case**: the map
-grows with the runs and nothing limits their number. In a simulated year about 200 runs came of
+of the 30,208 it may map. **Memory is still not bounded in every case**: that
+test fills transactions only; with the mappings and the conflict log (4 MiB
+each at most) full too the sum is about 31 MiB, above the 29.5 the service may
+map (calculated, not measured). And the map grows with the runs, whose number
+nothing limits. In a simulated year about 200 runs came of
 each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
 it stored. A format 2 pool, which no program makes,

@@ -1,8 +1,9 @@
-//! The most the service says it carries, at once, on its heap (`budget/`):
+//! Giving up history on the service's heap (`budget/`) with much else held:
 //! the drive's free space in very many pieces, the map of them badly thinned,
 //! every session's transactions holding as much as they may, and, with them
 //! open, a commit of nearly as many runs as the service gives up being given
-//! up. 4 MiB of the heap are never used.
+//! up. 4 MiB of the heap are never used. Transactions only: the mappings and
+//! the conflict log are empty.
 //!
 //! No test harness.
 

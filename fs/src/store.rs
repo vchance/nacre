@@ -233,6 +233,12 @@ impl Space {
         (now_free, now_waiting)
     }
 
+    /// The free and the waiting runs.
+    #[doc(hidden)]
+    pub fn pieces(&self) -> u64 {
+        (self.free.len() + self.waiting.values().map(Runs::len).sum::<usize>()) as u64
+    }
+
     /// The runs given up and not written yet, those matured aside.
     pub fn deferred_runs(&self) -> usize {
         self.deferred

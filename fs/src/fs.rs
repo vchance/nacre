@@ -486,8 +486,8 @@ const REFUSALS: usize = 8;
 /// The most changed nodes of the pool's tree a checkpoint holds before it
 /// writes them (`docs/design-checkpoint-memory.md`); none for the suites that
 /// try it, so that every checkpoint of theirs writes early. A node of the free
-/// table takes up to some 56 KiB of heap, for all its 16 KiB on the drive: so
-/// many are under 2 MiB.
+/// table takes about 65 KiB of heap as read and 100 KiB after an insert
+/// (calculated), for all its 16 KiB on the drive: so many are 2 to 3 MiB.
 const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 0 } else { 32 };
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
@@ -1631,6 +1631,13 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         (content, items)
+    }
+
+    /// The runs of adjoining blocks that are free or waiting for reuse, for
+    /// the test of the file service's heap.
+    #[doc(hidden)]
+    pub fn free_pieces(&self) -> u64 {
+        self.st.space.pieces()
     }
 
     /// The bytes of tree nodes that checkpoints of this open pool have written,

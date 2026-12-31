@@ -121,7 +121,8 @@ and not 994. (The first run of each pair reads a cold copy and is left out.)
 
 The bound was 256 nodes until 2026-12-31: 4 MiB as they go to the drive. In
 memory a node of the free table is several hundred small items, each in blocks
-of its own, and takes up to some 56 KiB, so 256 of them took 12 MiB. With
+of its own, and takes about 65 KiB as read and 100 KiB after an insert
+(calculated), so 256 of them took 12 MiB or more and 32 take 2 to 3 MiB. With
 clients holding what their transactions may, the checkpoints between two
 commits given up then passed what the service may map and ended it: at 591,000
 runs, a commit of 16,384 runs given up. `files/tests/bound_commit.rs` is that
@@ -131,9 +132,11 @@ may map (before: allocation failed). The measurements above were made with 256.
 ## What is still not bounded
 
 The map of free space grows with the runs, and nothing limits their number. So
-memory is not bounded in every case: at 591,000 runs, with clients holding what
-they may, the service used 23,004 KiB of 30,208, and more runs take more. A
-limit on the runs is separate work.
+memory is not bounded in every case. At 591,000 runs, with every client's
+transactions holding what they may, the service used 23,004 KiB of 30,208.
+Mappings (4 MiB at most) and the conflict log (4 MiB) were empty in that test:
+with them full too the sum is about 31 MiB, above the 29.5 the service may map
+(calculated, not measured). A limit on the runs is separate work.
 
 ## The other trees
 
