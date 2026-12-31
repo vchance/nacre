@@ -14848,14 +14848,21 @@ def wait_for_end(process, log, timeout):
 # there, `[name] ` (docs/design-write-capability.md): `untag` takes it off so that the
 # patterns of every machine, which say `^net: ...`, read the same lines in both. Only a
 # line whose text has the shape of a program's (`word: `) loses its tag, and not one
-# whose word is one the kernel's or the root task's own lines begin with: a program cannot make a line
-# of the kernel's by tagging it.
+# whose word is one the kernel's or the root task's own lines begin with: a program
+# cannot make a line of the kernel's or the root's by tagging it. The two copies of the
+# root task (`usbroot`, `netroot`) do print `root: ` lines, under their own names.
 KERNEL_WORDS = frozenset(("root", "kernel", "iommu", "pci", "ioapic", "apic", "acpi", "efi", "gic", "smp", "timer", "cpu", "memory"))
-TAGGED_LINE = re.compile(r"^\[[A-Za-z0-9_.-]{1,11}\] (?=([a-z0-9]+): )", re.MULTILINE)
+ROOT_COPIES = frozenset(("usbroot", "netroot"))
+TAGGED_LINE = re.compile(r"^\[([A-Za-z0-9_.-]{1,11})\] (?=([a-z0-9]+): )", re.MULTILINE)
 
 
 def untag(text):
-    return TAGGED_LINE.sub(lambda m: m.group(0) if m.group(1) in KERNEL_WORDS else "", text)
+    def strip(m):
+        tag, word = m.group(1), m.group(2)
+        if word in KERNEL_WORDS and not (word == "root" and tag in ROOT_COPIES):
+            return m.group(0)
+        return ""
+    return TAGGED_LINE.sub(strip, text)
 
 
 def check_untag():
@@ -14863,10 +14870,15 @@ def check_untag():
     assert untag("root: up\n[files] files: ready\n") == "root: up\nfiles: ready\n"
     # Not a program's line: the kernel's, or a spoof of it, keeps its tag and so does not match.
     assert untag("[net] kernel: fault\n") == "[net] kernel: fault\n"
-    # The root task prints with no tag: a line that says it is the root's, with one, is not.
-    assert untag("[nvme] root: up\n") == "[nvme] root: up\n"
     assert untag("[net] timer 1\n") == "[net] timer 1\n"
     assert not re.search(r"^kernel: ", untag("[net] kernel: fault\n"), re.MULTILINE)
+    # The root task prints with no tag, and its two copies under their names: a driver that
+    # says it is the root keeps its tag, and its line does not match `^root: `.
+    assert untag("[nvme] root: up\n") == "[nvme] root: up\n"
+    assert not re.search(r"^root: ", untag("[nvme] root: up\n[files] root: up\n"), re.MULTILINE)
+    assert untag("[usbroot] root: usb: up\n") == "root: usb: up\n"
+    assert untag("[netroot] root: net: up\n") == "root: net: up\n"
+    assert re.search(r"^root: usb: up$", untag("[usbroot] root: usb: up\n"), re.MULTILINE)
     # A tag in the middle of a line, or too long, is left alone.
     assert untag("x [net] net: up\n") == "x [net] net: up\n"
     assert untag("[twelve-chars] net: up\n") == "[twelve-chars] net: up\n"

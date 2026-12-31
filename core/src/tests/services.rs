@@ -1084,3 +1084,42 @@ fn a_line_is_tagged_once_and_ended_by_whoever_comes_between() {
     rig.ok(p, call::PRINT, [4, TEXT, 0, 0]);
     assert_eq!(rig.world.output().len(), before);
 }
+
+#[test]
+fn a_badged_call_takes_one_line_and_says_how_much() {
+    let (mut rig, p) = printer();
+    // A line break in the middle of a piece does not start a line with no name.
+    put(&rig, p, b"a\nroot: b\n");
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 10, 0])[1], 2);
+    assert_eq!(rig.world.output(), b"[shell] a\n");
+    put(&rig, p, b"root: b\n");
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 8, 0])[1], 8);
+    assert_eq!(rig.world.output(), b"[shell] a\n[shell] root: b\n");
+    // A break first, and several in a row: one at a time.
+    let before = rig.world.output().len();
+    put(&rig, p, b"\nroot: x\n");
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 10, 0])[1], 1);
+    put(&rig, p, b"\n\n\n");
+    for _ in 0..3 {
+        assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 3, 0])[1], 1);
+    }
+    assert_eq!(&rig.world.output()[before..], b"[shell] \n[shell] \n[shell] \n[shell] \n".as_slice());
+    // Without a badge it takes all, and says so.
+    put(&rig, p, b"a\nroot: b\n");
+    assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 10, 0])[1], 10);
+}
+
+#[test]
+fn an_open_line_is_ended_at_256_bytes_and_the_next_has_its_name() {
+    let (mut rig, p) = printer();
+    put(&rig, p, &[b'x'; 32]);
+    for _ in 0..8 {
+        assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 32);
+    }
+    rig.ok(p, call::PRINT, [4, TEXT, 32, 0]);
+    let output = rig.world.output();
+    // One tag, 256 bytes, an end, and a tag of the next line.
+    assert!(output.starts_with(b"[shell] xxxx"));
+    assert_eq!(output.windows(7).filter(|w| *w == b"[shell]").count(), 2);
+    assert!(output.ends_with(b"\r\n[shell] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+}

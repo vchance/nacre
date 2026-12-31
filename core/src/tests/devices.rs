@@ -874,3 +874,26 @@ fn a_refused_console_write_is_not_counted_for_admission() {
     assert_eq!(w.serial(port, b"a"), (1, false));
     assert_eq!(scheduler.metrics().admission_totals().1, 1);
 }
+
+#[test]
+fn a_drivers_open_line_is_ended_before_the_console_programs_text_and_does_not_go_on_unnamed() {
+    let mut line = crate::serial::SerialLine::new();
+    let mut out = Vec::new();
+    let (before, tagged) = line.tagged_start(7);
+    assert!(tagged && before.bytes().is_empty());
+    out.extend_from_slice(b"[x] net: a");
+    line.tagged_wrote(7, true, 10);
+    // The console program writes: the driver's line is ended first.
+    let (taken, cut) = line.program(b"hi\n", |bytes| {
+        out.extend_from_slice(bytes);
+        bytes.len()
+    });
+    assert_eq!((taken, cut), (3, false));
+    assert_eq!(out, b"[x] net: a\r\nhi\n");
+    // The driver's next piece starts a line with its name.
+    let (before, tagged) = line.tagged_start(7);
+    assert!(tagged && before.bytes().is_empty());
+    // A console line left open is ended by the kernel, not by the driver.
+    line.program(b"> ", |bytes| bytes.len());
+    assert_eq!(line.tagged_start(7).0.bytes(), b"\r\n");
+}

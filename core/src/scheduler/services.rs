@@ -121,15 +121,27 @@ impl<H: Host> Scheduler<H> {
                 return Err(status::BAD_ADDRESS);
             }
         }
+        // Through a capability with a badge a call takes one line at most: up
+        // to and including the first line break, so that nothing a program
+        // writes can start a line of its own, with no name, in the middle of a
+        // piece. The reply says how many bytes it took, and the caller sends
+        // the rest with the next call. With none it takes all.
+        let taken = if badge == 0 {
+            text.len()
+        } else {
+            text.iter().position(|&byte| byte == b'\n').map_or(text.len(), |at| at + 1)
+        };
+        let text = &text[..taken];
+        let done: Reply = Ok(Some([status::OK, taken as u64, 0, 0, 0, 0, 0, 0]));
         if badge != 0 && text.is_empty() {
-            return DONE;
+            return done;
         }
         self.console_write();
         let mut console = self.console.lock();
         if badge == 0 {
             H::serial_break(console.kernel().bytes());
             H::output(text);
-            return DONE;
+            return done;
         }
         // A line is tagged where it starts, whatever the pieces it comes in:
         // a line that goes on in the next call is not tagged again, and one
@@ -153,8 +165,8 @@ impl<H: Host> Scheduler<H> {
             n += 1;
         }
         H::output(&line[..n]);
-        console.tagged_wrote(badge, line[n - 1] != b'\n');
-        DONE
+        console.tagged_wrote(badge, line[n - 1] != b'\n', text.len());
+        done
     }
 
     /// `ENTROPY_READ`.

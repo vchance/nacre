@@ -50,7 +50,7 @@ caller's memory lock), then:
   screen and the serial port as the console program's. It gets no print capability. Drivers and
   services (net, files, block, usb ...) get a badged one from the root's spawn helper, for their `println!`
   of faults and restarts; it is one derive in the table of programs and grants.
-- **`println!` in `rt`**: uses slot 29 (`abi::PRINT_SLOT`, below `BUDGET_SLOT`) when it holds a print capability;
+- **`println!` in `rt`**: uses the last slot, 63 (`abi::PRINT_SLOT`) when it holds a print capability;
   otherwise the program's `out` if `user` set one up; otherwise the line is dropped. It never calls 0.
 - **`check_version`**: a mismatch message cannot be printed by a program that has no capability (a 5.x
   program has none: its call 0 answers `INVALID`). It exits as now, silently from the program's side.
@@ -66,7 +66,7 @@ caller's memory lock), then:
 
 ## 4. Test programs and the boot matrix
 
-The default test kernel's root derives a **badge 0** print capability into slot 29 of every program it
+The default test kernel's root derives a **badge 0** print capability into slot 63 of every program it
 starts (one place: its spawn helper). Output stays byte for byte what it is: the matrix
 (`scripts/test-matrix.py`) anchors many lines with `^` (`^root: `, `^net: `), which a tag would break.
 Only `full` and the shell kernels tag.
@@ -109,8 +109,7 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
 ## 8. As built
 
 - **Who holds what.** The kernel makes the print service and gives it to the first root task in
-  `boot::PRINT_SLOT` (5). That task derives one into `abi::PRINT_SLOT` (29; 30 is the network supervisor's
-  link) and gives a copy to each program it starts, by name: `user::spawn` gives nothing by itself, the caller
+  `boot::PRINT_SLOT` (5). That task derives one into `abi::PRINT_SLOT` (63, the last: the images end below 31 and the network supervisor's link is 30) and gives a copy to each program it starts, by name: `user::spawn` gives nothing by itself, the caller
   lists it (`printing(badge)` in `root.rs`; `scale` does so for its parts). In the test kernels the root names it
   for every program, with no badge. A copy of the root task (a supervisor) hands it on the same way and keeps
   the badge it has. **A program the shell starts, from an image or from a file, gets none**: it prints through
@@ -130,6 +129,17 @@ sanitising) and the variant and slot come. Expect a net rise of 15 to 25 lines; 
   that has the shape of a program's (`untag` in `scripts/test-matrix.py`, applied in `log_text`, with a check
   that a line of the kernel's, or a program's imitation of one, keeps its tag and so does not match). Where a
   check reads the log without `log_text` it does not see through a tag, and the boots will say.
+- **`PRINT (service, address, length)` returns how many bytes it took.** Through a capability with a badge it
+  takes the text up to and including the first line break, or all of it if there is none, and says how many:
+  the caller sends the rest with the next call (`rt::write` does). So nothing a program writes can start a
+  line of its own, with no name, in the middle of a piece (`"x\n[kernel] net exited\n"` is two calls, each
+  tagged). Without a badge it takes all, and says so. One open line of a badge is at most 256 bytes: then it is
+  ended, and the next call begins a line with the name. When the console program writes (`CONSOLE_WRITE`) it
+  ends a driver's open line first, and the driver's next piece begins a line with its name again.
+- **Children of a supervisor print under its name.** A copy of the root task (`usbroot`, `netroot`) hands on the
+  capability it holds, badge and all, so what the programs it starts print is tagged with the copy's name.
+  They get no capability of their own for it. The matrix reads a `[usbroot] root: ` line as the root's, and a
+  driver's `root: ` line, tagged, as not the root's.
 - **A badge passes on and cannot change.** A holder of a badged capability cannot derive another badge from it
   or remove its own (host test).
 - **A driver that holds the capability can print without a pause.** It is not rate-limited. What the root can

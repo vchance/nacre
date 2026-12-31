@@ -28,9 +28,9 @@ static ARGUMENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsi
 
 /// Run by `program!` before the version check.
 pub fn early(argument: usize) {
-    fn out(bytes: &[u8]) {
-        // A console that was taken back has nobody to tell.
-        let _ = terminal::Client { endpoint: link::shell::LENT_CONSOLE }.write(bytes);
+    fn out(bytes: &[u8]) -> bool {
+        // A console that was taken back has nobody to tell: the text is lost.
+        terminal::Client { endpoint: link::shell::LENT_CONSOLE }.write(bytes).is_ok()
     }
     fn mismatch() -> ! {
         let argument = ARGUMENT.load(core::sync::atomic::Ordering::Relaxed);

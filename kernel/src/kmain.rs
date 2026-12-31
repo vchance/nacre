@@ -531,6 +531,8 @@ fn start_root(scheduler: &Scheduler) {
     const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
     // The images' places end below the budget's, whatever the list holds.
     const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES < abi::BUDGET_SLOT);
+    // ... and below the slot programs keep their print capability in.
+    const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES <= abi::PRINT_SLOT);
     const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 6);
     const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4 && PRINT_SLOT == 5);
 

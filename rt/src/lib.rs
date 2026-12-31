@@ -159,19 +159,25 @@ pub fn write(bytes: &[u8]) -> Result<(), Error> {
         return write_elsewhere(bytes);
     }
     let slot = abi::PRINT_SLOT as u64;
-    let print = |piece: &[u8]| syscall(call::PRINT, [slot, piece.as_ptr() as u64, piece.len() as u64, 0]).map(drop);
-    if !SHORT.load(Relaxed) {
-        match print(bytes) {
-            Err(Error::BadAddress) if bytes.len() > abi::print::MAX => SHORT.store(true, Relaxed),
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let piece = if SHORT.load(Relaxed) { &rest[..rest.len().min(abi::print::MAX)] } else { rest };
+        match syscall(call::PRINT, [slot, piece.as_ptr() as u64, piece.len() as u64, 0]) {
+            // The kernel says how much it took: through a badge, a line at most.
+            Ok([taken, _]) => {
+                let taken = usize::try_from(taken).unwrap_or(usize::MAX).min(piece.len());
+                if taken == 0 {
+                    return Err(Error::Invalid);
+                }
+                rest = &rest[taken..];
+            }
+            Err(Error::BadAddress) if !SHORT.load(Relaxed) && piece.len() > abi::print::MAX => SHORT.store(true, Relaxed),
             Err(Error::NoCapability) => {
                 NONE.store(true, Relaxed);
-                return write_elsewhere(bytes);
+                return write_elsewhere(rest);
             }
-            other => return other,
+            Err(error) => return Err(error),
         }
-    }
-    for piece in bytes.chunks(abi::print::MAX) {
-        print(piece)?;
     }
     Ok(())
 }
@@ -183,7 +189,7 @@ static SINK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::
 /// Where the text goes of a program that holds no print capability, which has
 /// no other way to say anything through the kernel: the console it was lent.
 /// Set once, at the start, by `user::program!`.
-pub fn set_sink(sink: fn(&[u8])) {
+pub fn set_sink(sink: fn(&[u8]) -> bool) {
     SINK.store(sink as usize, core::sync::atomic::Ordering::Relaxed);
 }
 
@@ -192,10 +198,11 @@ fn write_elsewhere(bytes: &[u8]) -> Result<(), Error> {
         0 => Err(Error::NoCapability),
         address => {
             // SAFETY: the word is zero or what `set_sink` stored, the address
-            // of a `fn(&[u8])`.
-            let sink: fn(&[u8]) = unsafe { core::mem::transmute(address) };
-            sink(bytes);
-            Ok(())
+            // of a `fn(&[u8]) -> bool`.
+            let sink: fn(&[u8]) -> bool = unsafe { core::mem::transmute(address) };
+            // A text that did not get out is not said to have: a panic that
+            // could not be said is a fault.
+            if sink(bytes) { Ok(()) } else { Err(Error::Gone) }
         }
     }
 }
