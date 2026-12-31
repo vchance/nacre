@@ -6784,6 +6784,25 @@ def startcheck_elf(old_abi=False):
         return f.read()
 
 
+def std_hello_elf():
+    """`std_hello_built`, built once however many boots ask at once."""
+    with STD_HELLO:
+        return std_hello_built()
+
+
+STD_HELLO = threading.Lock()
+
+
+@functools.cache
+def std_hello_built():
+    """rust-std/hello, built with `std` for Nacre by the release it pins
+    (scripts/rust-std.py, docs/plan-rust-std.md)."""
+    made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build"], cwd=ROOT,
+                          check=True, stdout=subprocess.PIPE, text=True).stdout.split()[-1]
+    with open(made, "rb") as f:
+        return f.read()
+
+
 def lua_elf():
     """Lua built from posix/: C by the pinned clang (scripts/posix-toolchain.py),
     linked with the floating-point check done on what was made."""
@@ -6941,6 +6960,26 @@ def posix_damaged_case(elf):
     script += [([answer, "> "], f"run /{name}\r") for answer, name in zip(answers, names[1:])]
     script.append(([answers[-1], "> "], None))
     return files, script
+
+
+def std_hello_case(elf):
+    """A program built with `std`: its arguments, the heap, what it prints,
+    its exit code, a panic, and what says it is not there."""
+    script = [
+        (["nacre shell; type help", "> "], 'run /bin/hello 7 "two words"\r'),
+        (["hello from std: 3 arguments", "argument 0: [/bin/hello]", "argument 1: [7]", "argument 2: [two words]",
+          "exiting with 7", posix_said(1, "hello", 7), "> "], "run /bin/hello\r"),
+        (["hello from std: 1 arguments", 'counted: [("one", 1), ("three", 3), ("two", 2)]',
+          "on the error stream: nacre", "a file: Err(Unsupported)", "a thread: Err(Unsupported)",
+          "a connection: Err(Unsupported)", "input: Err(Unsupported)", "the last line has no end of its own",
+          posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
+        # What a program gets when nothing is said does not hold it: `std` says so and ends.
+        (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
+        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
+        (["filled: 1273080", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
+        (["asked to panic", "hello crashed", "> "], None),
+    ]
+    return {"bin/hello": elf}, script
 
 
 # What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
@@ -7796,7 +7835,7 @@ def posix_stick_case(elf):
     return files, {"STARTCHK": elf, "IN": folder, "OUT.TXT": b"not handed over"}, run, script
 
 
-POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case}
 
 
 def posix_machine(what, note):
@@ -7806,12 +7845,22 @@ def posix_machine(what, note):
     return dict(base, name=name, runner=run_posix, what=what, note=note)
 
 
+def std_machine():
+    """A program built with `std`, on the machine of the other programs that
+    are files."""
+    return dict(shell_files_machine(), name="x86-full-std-hello", runner=run_posix, what="std-hello",
+                note="a program built with Rust's `std` for Nacre: arguments, heap, output, exit code, panic")
+
+
 def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would.
     `plugin`: a stick holds the library too."""
     what = machine["what"]
-    elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
+    if what == "std-hello":
+        elf = std_hello_elf()
+    else:
+        elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -16967,6 +17016,7 @@ def main():
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
+        std_machine(),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
