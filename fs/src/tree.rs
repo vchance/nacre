@@ -67,6 +67,39 @@ impl Node {
         }
     }
 
+    /// An upper bound on the heap this node takes as the cache holds it: its
+    /// keys and values, each in a block of its own, the list of them, and the
+    /// node's own block and place in the cache.
+    pub fn held(&self) -> usize {
+        let items = match &self.body {
+            Body::Leaf(items) => {
+                items.capacity() * size_of::<(Vec<u8>, Vec<u8>)>()
+                    + items.iter().map(|(k, v)| block(k.capacity()) + block(v.capacity())).sum::<usize>()
+            }
+            Body::Inner(children) => {
+                children.capacity() * size_of::<(Vec<u8>, Link)>()
+                    + children.iter().map(|(k, _)| block(k.capacity())).sum::<usize>()
+            }
+        };
+        block(items) + 256
+    }
+
+    /// [`Self::held`] of this node and of every one below it that is in
+    /// memory only.
+    fn held_below(&self) -> usize {
+        let below = match &self.body {
+            Body::Leaf(_) => 0,
+            Body::Inner(children) => children
+                .iter()
+                .map(|(_, link)| match link {
+                    Link::Mem(child) => child.held_below(),
+                    Link::Disk(_) => 0,
+                })
+                .sum(),
+        };
+        self.held() + below
+    }
+
     fn is_empty(&self) -> bool {
         match &self.body {
             Body::Leaf(items) => items.is_empty(),
@@ -108,7 +141,27 @@ pub(crate) struct Tree {
 
 type Split = Option<(Vec<u8>, Box<Node>)>;
 
+/// What the program's heap gives for `bytes`: a power of two from 16 bytes to
+/// 2 KiB, else whole pages.
+pub(crate) const fn block(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=2048 => {
+            if bytes < 16 { 16 } else { bytes.next_power_of_two() }
+        }
+        _ => bytes.next_multiple_of(4096),
+    }
+}
+
 impl Tree {
+    /// The memory of the nodes changed and not yet written.
+    pub fn held(&self) -> usize {
+        match &self.root {
+            Link::Mem(node) => node.held_below(),
+            Link::Disk(_) => 0,
+        }
+    }
+
     /// The tree a pointer names.
     pub fn open(root: Pointer, kind: u8) -> Self {
         Self {
@@ -694,6 +747,22 @@ impl Cursor {
         }
     }
 
+    /// Whether the subtree the cursor is before holds no key of `[low, high)`,
+    /// as far as its parent says.
+    fn outside(&self, low: &[u8], high: Option<&[u8]>) -> bool {
+        let Some((node, at)) = self.stack.last() else {
+            return false;
+        };
+        let Body::Inner(children) = &node.body else {
+            return false;
+        };
+        // A child holds the keys from its separator, but for the first, up to
+        // the next one.
+        let ends_before = children.get(at + 1).is_some_and(|(next, _)| next.as_slice() <= low);
+        let begins_after = *at > 0 && high.is_some_and(|high| children.get(*at).is_some_and(|(first, _)| first.as_slice() >= high));
+        ends_before || begins_after
+    }
+
     fn enter<D: BlockDevice>(&mut self, st: &mut Store<D>, pointer: &Pointer) -> Result<(), Error> {
         let node = st.load(pointer, self.kind)?;
         self.root = None;
@@ -731,6 +800,30 @@ pub(crate) fn diff<D: BlockDevice>(
     new: Pointer,
     emit: &mut dyn FnMut(&[u8], Option<&[u8]>, Option<&[u8]>),
 ) -> Result<(), Error> {
+    diff_within(st, kind, old, new, &[], None, u64::MAX, &mut |k, before, after| {
+        emit(k, before, after);
+        true
+    })
+    .map(drop)
+}
+
+/// [`diff`] of the keys in `[low, high)` only, until `emit` answers false.
+/// Subtrees wholly outside are not read either. Once it has read the drive
+/// `reads` times it stops at the next key it compares and answers that key:
+/// every one up to it has been compared, whether it differed or not.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diff_within<D: BlockDevice>(
+    st: &mut Store<D>,
+    kind: u8,
+    old: Pointer,
+    new: Pointer,
+    low: &[u8],
+    high: Option<&[u8]>,
+    reads: u64,
+    emit: &mut dyn FnMut(&[u8], Option<&[u8]>, Option<&[u8]>) -> bool,
+) -> Result<Option<Vec<u8>>, Error> {
+    let start = st.reads;
+    let inside = |k: &[u8]| k >= low && high.is_none_or(|high| k < high);
     st.key_max = KEY_MAX;
     let mut a = Cursor {
         root: Some(old),
@@ -743,6 +836,14 @@ pub(crate) fn diff<D: BlockDevice>(
         kind,
     };
     loop {
+        if a.outside(low, high) {
+            a.skip();
+            continue;
+        }
+        if b.outside(low, high) {
+            b.skip();
+            continue;
+        }
         match (a.subtree(), b.subtree()) {
             (Some(pa), Some(pb)) => {
                 if pa.address == pb.address && pa.hash == pb.hash {
@@ -768,33 +869,55 @@ pub(crate) fn diff<D: BlockDevice>(
             }
             (None, None) => {}
         }
+        let mut more = true;
+        // The key this step compares, if it is one of those asked for.
+        let mut reached = None;
+        let mut say = |k: &[u8], before: Option<&[u8]>, after: Option<&[u8]>| {
+            if inside(k) && before != after {
+                more = emit(k, before, after);
+            }
+        };
+        let mut compared = |k: Vec<u8>| {
+            if inside(&k) {
+                reached = Some(k);
+            }
+        };
         match (a.item(), b.item()) {
-            (None, None) => return Ok(()),
+            (None, None) => return Ok(None),
             (Some((k, v)), None) => {
-                emit(&k, Some(&v), None);
+                say(&k, Some(&v), None);
+                compared(k);
                 a.skip();
             }
             (None, Some((k, v))) => {
-                emit(&k, None, Some(&v));
+                say(&k, None, Some(&v));
+                compared(k);
                 b.skip();
             }
             (Some((ka, va)), Some((kb, vb))) => match ka.cmp(&kb) {
                 core::cmp::Ordering::Less => {
-                    emit(&ka, Some(&va), None);
+                    say(&ka, Some(&va), None);
+                    compared(ka);
                     a.skip();
                 }
                 core::cmp::Ordering::Greater => {
-                    emit(&kb, None, Some(&vb));
+                    say(&kb, None, Some(&vb));
+                    compared(kb);
                     b.skip();
                 }
                 core::cmp::Ordering::Equal => {
-                    if va != vb {
-                        emit(&ka, Some(&va), Some(&vb));
-                    }
+                    say(&ka, Some(&va), Some(&vb));
+                    compared(ka);
                     a.skip();
                     b.skip();
                 }
             },
+        }
+        if !more {
+            return Ok(None);
+        }
+        if st.reads - start >= reads && reached.is_some() {
+            return Ok(reached);
         }
     }
 }

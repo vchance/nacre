@@ -29,8 +29,14 @@ pub(crate) const ROOT: u64 = 1;
 /// returned ([`Fs::dirty_held`]): past it the content is written, ahead of the
 /// checkpoint that makes it part of the pool. Writing costs no flush. A commit
 /// holds at most this and what its own transaction brought. The file service
-/// has 24 MiB for all it holds.
-pub const DIRTY_LIMIT: u64 = 4 << 20;
+/// has 32 MiB for all it holds.
+pub const DIRTY_LIMIT: u64 = 2 << 20;
+
+/// The most memory that the trees' changed nodes hold once a commit that is
+/// not durable has returned: past it the commit makes a checkpoint.
+pub const CHANGED_LIMIT: usize = 2 << 20;
+/// How many keys are changed between two looks at it, each of which walks them.
+const CHANGED_LOOK: usize = 64;
 
 /// What one chunk held can take beyond its bytes: a heap rounds it up by less
 /// than a page, and the map that names it takes some more.
@@ -80,6 +86,11 @@ pub struct OpenOptions {
     /// Has an effect only in a build with `--cfg fuzzing`: hashes are not
     /// compared, so that damaged images reach the code behind them.
     pub skip_verification_for_fuzzing: bool,
+    /// The most memory the cached nodes may hold, from the first one read
+    /// ([`Fs::set_cache_limit`] changes it later). `None` for the store's own
+    /// bound, which suits a host: opening reads the whole map of free space,
+    /// and in a bounded heap that must not stay cached.
+    pub cache_limit: Option<usize>,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -394,6 +405,8 @@ pub struct Fs<D: BlockDevice> {
     /// Content committed and not yet written: (object, offset) to bytes.
     pub(crate) dirty: BTreeMap<(u64, u64), Vec<u8>>,
     dirty_bytes: u64,
+    /// Keys changed since the changed nodes were last measured.
+    changed_keys: usize,
     /// [`DIRTY_LIMIT`], but for tests.
     dirty_limit: u64,
     /// Blocks the dirty chunks will take, the most one of them takes, and
@@ -407,6 +420,10 @@ pub struct Fs<D: BlockDevice> {
     /// The newest root's sequence number, when this is not it.
     rolled_back_from: Option<u64>,
     pub(crate) failed: bool,
+    /// [`Fs::set_give_up_runs`], and the commits found to hold more.
+    pub(crate) give_up_runs: u64,
+    pub(crate) too_many: BTreeSet<u64>,
+    pub(crate) left_unsaid: usize,
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
@@ -422,7 +439,7 @@ pub struct Fs<D: BlockDevice> {
     stamp: Stamp,
     note: String,
     tick: u64,
-    log: ConflictLog,
+    pub(crate) log: ConflictLog,
     /// Format version of the root in use.
     pub(crate) version: u32,
     /// The object tree, when [`version`](Self::version) is 2.
@@ -453,6 +470,13 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+/// The most entries of the free and waiting tables held at once at opening,
+/// beside the maps they are loaded into.
+const LOAD_SLICE: usize = 1024;
+/// The most changed waiting runs that giving up history holds before it writes
+/// them: commit after commit given up from a file whose chunks lie apart would
+/// name every block of it at once.
+pub(crate) const UNWRITTEN_RUNS: usize = 8192;
 
 /// Runs kept back for the pool tree's own nodes while a checkpoint is made.
 const POOL_RUNS: u64 = 8;
@@ -541,6 +565,7 @@ impl<D: BlockDevice> Fs<D> {
             head_id: [0; 32],
             dirty: BTreeMap::new(),
             dirty_bytes: 0,
+            changed_keys: 0,
             dirty_limit: DIRTY_LIMIT,
             dirty_blocks: 0,
             dirty_biggest: 0,
@@ -550,6 +575,9 @@ impl<D: BlockDevice> Fs<D> {
             read_only: false,
             rolled_back_from: None,
             failed: false,
+            give_up_runs: u64::MAX,
+            too_many: BTreeSet::new(),
+            left_unsaid: 0,
             target: None,
             doubt: None,
             #[cfg(test)]
@@ -670,6 +698,9 @@ impl<D: BlockDevice> Fs<D> {
 
         let mut st = Store::new(dev, geo);
         st.verify = verify;
+        if let Some(limit) = options.cache_limit {
+            st.cache_limit = limit;
+        }
         let mut first_error = None;
         for record in &candidates {
             st.space = crate::store::Space::new(geo.data_blocks());
@@ -710,6 +741,7 @@ impl<D: BlockDevice> Fs<D> {
                         head_id,
                         dirty: BTreeMap::new(),
                         dirty_bytes: 0,
+                        changed_keys: 0,
                         dirty_limit: DIRTY_LIMIT,
                         dirty_blocks: 0,
                         dirty_biggest: 0,
@@ -719,6 +751,9 @@ impl<D: BlockDevice> Fs<D> {
                         read_only,
                         rolled_back_from,
                         failed: false,
+                        give_up_runs: u64::MAX,
+                        too_many: BTreeSet::new(),
+                        left_unsaid: 0,
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
@@ -787,30 +822,50 @@ impl<D: BlockDevice> Fs<D> {
             (Tree::open(head.tree, TREE_VOLUME), None)
         };
 
+        // In slices: there is an entry for every run, and a list of them all
+        // beside the maps they go into is several MiB.
+        let mut from = alloc::vec![table::FREE];
         let mut runs: Vec<(u8, [u64; 2], u64)> = Vec::new();
-        pool.scan(st, &[table::FREE], Some(&[table::WAITING + 1]), &mut |k, v| {
-            let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
-            let numbers = if k[0] == table::FREE {
-                key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
-            } else {
-                key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
-            };
-            match (numbers, length) {
-                (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
-                _ => bad = true,
+        // Every key must be above the one before it: a tree that says
+        // otherwise would have an entry counted twice, or read for ever.
+        let mut last: Vec<u8> = Vec::new();
+        loop {
+            let mut next = None;
+            pool.scan(st, &from, Some(&[table::WAITING + 1]), &mut |k, v| {
+                let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
+                let numbers = if k[0] == table::FREE {
+                    key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
+                } else {
+                    key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
+                };
+                let ordered = k > &last[..];
+                last.clear();
+                last.extend_from_slice(k);
+                match (numbers.filter(|_| ordered), length) {
+                    (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
+                    _ => bad = true,
+                }
+                let more = !bad && runs.len() < LOAD_SLICE;
+                if !more {
+                    next = Some([k, &[0]].concat());
+                }
+                more
+            })?;
+            if bad {
+                return Err(Error::Corrupt("free table"));
             }
-            true
-        })?;
-        if bad {
-            return Err(Error::Corrupt("free table"));
-        }
-        for (which, [sequence, start], length) in runs {
-            if which == table::FREE {
-                st.space.load_free(start, length)?;
-            } else if sequence <= record.sequence {
-                st.space.load_waiting(sequence, start, length)?;
-            } else {
-                return Err(Error::Corrupt("waiting table"));
+            for (which, [sequence, start], length) in runs.drain(..) {
+                if which == table::FREE {
+                    st.space.load_free(start, length)?;
+                } else if sequence <= record.sequence {
+                    st.space.load_waiting(sequence, start, length)?;
+                } else {
+                    return Err(Error::Corrupt("waiting table"));
+                }
+            }
+            match next {
+                Some(next) => from = next,
+                None => break,
             }
         }
         if st.space.free_blocks != record.free || st.space.waiting_blocks != record.waiting {
@@ -849,12 +904,29 @@ impl<D: BlockDevice> Fs<D> {
         &self.vol.name
     }
 
+    /// The most runs of adjoining blocks that giving up one commit may free
+    /// from now on: a commit that alone holds more is kept
+    /// ([`Error::TooManyPieces`]), because freeing it takes memory for every
+    /// run at once. There is no bound until this is called, which suits a
+    /// host.
+    pub fn set_give_up_runs(&mut self, runs: u64) {
+        self.give_up_runs = runs;
+        self.too_many.clear();
+    }
+
+    /// How many commits were found, since the last call, to be too large to
+    /// give up ([`Error::TooManyPieces`]), for a log. Each is counted once.
+    pub fn take_kept_commits(&mut self) -> usize {
+        core::mem::take(&mut self.left_unsaid)
+    }
+
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
-        // first change, and has these then: they are counted as free.
+        // first change, and has as many of these then as one checkpoint
+        // frees: they are counted as free.
         let due = match self.next().checked_sub(REUSE_DELAY) {
-            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due(upto),
+            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due_next(upto),
             _ => 0,
         };
         PoolInfo {
@@ -1201,10 +1273,77 @@ impl<D: BlockDevice> Fs<D> {
         self.stored_chunk(src, &ChunkPlace::Head, object, offset, Pointer::decode(&value)?, reading).map(Some)
     }
 
-    /// The offsets, from `from` up, at which `object` has a chunk.
-    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {
+    /// Of the chunks of `object` at and past `from`, where every `step`th one
+    /// after the first begins, ascending. One walk of the file's keys that
+    /// holds no more than what it answers (on version 1; version 2 collects).
+    pub(crate) fn chunk_marks(&mut self, src: &mut Src<'_>, object: u64, from: u64, step: usize) -> Result<Vec<u64>, Error> {
+        let mut marks = Vec::new();
+        let mut count = 0usize;
+        let mut take = |offset| {
+            if count > 0 && count % step == 0 {
+                marks.push(offset);
+            }
+            count += 1;
+        };
         if self.version == VERSION_2 {
-            return self.chunk_offsets_v2(src, object, from);
+            self.chunk_offsets_v2(src, object, from)?.into_iter().for_each(&mut take);
+            return Ok(marks);
+        }
+        let low = format::chunk_key(object, from);
+        let high = object_key(object, item::CHUNK + 1, &[]);
+        // What the tree does not say: chunks not written yet, and what the
+        // transaction changed. Each is there or gone.
+        let mut over = BTreeMap::new();
+        if !matches!(src, Src::At(_)) {
+            over.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| (offset, true)));
+        }
+        if let Src::Txn(txn) = src {
+            txn.note_range(&low, &high);
+            for (k, change) in txn.changes_in(&low, &high) {
+                let offset = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest))?;
+                over.insert(offset, !matches!(change, Change::Gone));
+            }
+        }
+        let mut over = over.into_iter().peekable();
+        let mut bad = false;
+        let mut visit = |k: &[u8], _: &[u8]| {
+            let Ok(offset) = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest)) else {
+                bad = true;
+                return true;
+            };
+            let mut there = true;
+            while let Some((other, is)) = over.next_if(|&(other, _)| other <= offset) {
+                if other == offset {
+                    there = is;
+                } else if is {
+                    take(other);
+                }
+            }
+            if there {
+                take(offset);
+            }
+            true
+        };
+        match src {
+            Src::At(root) => Tree::open(*root, TREE_VOLUME).scan(&mut self.st, &low, Some(&high), &mut visit)?,
+            _ => self.tree.scan(&mut self.st, &low, Some(&high), &mut visit)?,
+        }
+        if bad {
+            return Err(Error::Corrupt("chunk key"));
+        }
+        over.filter(|(_, there)| *there).for_each(|(offset, _)| take(offset));
+        Ok(marks)
+    }
+
+    /// The offsets, from `from` up, at which `object` has a chunk.
+    /// Where the chunks of `object` at and past `from` begin; of more than
+    /// `keep`, only the last `keep`, so that asking about a large file takes
+    /// little memory.
+    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64, keep: usize) -> Result<Vec<u64>, Error> {
+        if self.version == VERSION_2 {
+            let mut offsets = self.chunk_offsets_v2(src, object, from)?;
+            offsets.drain(..offsets.len().saturating_sub(keep));
+            return Ok(offsets);
         }
         let low = format::chunk_key(object, from);
         let high = object_key(object, item::CHUNK + 1, &[]);
@@ -1214,6 +1353,9 @@ impl<D: BlockDevice> Fs<D> {
             match format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest)) {
                 Ok(offset) => {
                     offsets.insert(offset);
+                    if offsets.len() > keep {
+                        offsets.pop_first();
+                    }
                 }
                 Err(_) => bad = true,
             }
@@ -1227,7 +1369,12 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Corrupt("chunk key"));
         }
         if !matches!(src, Src::At(_)) {
-            offsets.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| offset));
+            for (&(_, offset), _) in self.dirty.range((object, from)..=(object, u64::MAX)) {
+                offsets.insert(offset);
+                if offsets.len() > keep {
+                    offsets.pop_first();
+                }
+            }
         }
         if let Src::Txn(txn) = src {
             txn.note_range(&low, &high);
@@ -1320,8 +1467,10 @@ impl<D: BlockDevice> Fs<D> {
         for id in self.file_ids(txn)? {
             let Some(old) = self.current_file(id)? else { continue };
             let forget = txn.forget.contains(&id);
-            // As `archive_versions` leaves them.
-            if !forget && (old.no_history() || old.changed >= next) {
+            // As `archive_versions` leaves them: in the same checkpoint it
+            // files nothing, but still takes over the items of the version
+            // whose bytes the file names, where that is an older one.
+            if !forget && (old.no_history() || (old.changed >= next && old.content == old.changed)) {
                 continue;
             }
             bytes += if old.inline() { old.size + ITEM } else { old.size.div_ceil(old.chunk_size().max(1)) * ITEM };
@@ -1582,7 +1731,8 @@ impl<D: BlockDevice> Fs<D> {
                 if created {
                     record.created = next;
                 }
-                if owns {
+                // A file with the mark has one version, which owns its bytes.
+                if owns || (self.version == VERSION_2 && record.no_history()) {
                     record.content = next;
                 }
                 txn.update(at, record.encode());
@@ -1674,6 +1824,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             fs.dispose()?;
             fs.tick += 1;
+            fs.changed_keys += keys.len();
             fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
             if fs.dirty_held() > fs.dirty_limit {
@@ -1694,7 +1845,22 @@ impl<D: BlockDevice> Fs<D> {
                 self.target = Some(self.next());
                 self.checkpoint()
             }
-            Durability::Atomic => Ok(self.next()),
+            Durability::Atomic => {
+                let at = self.next();
+                // Blocks no older commit holds go straight to the waiting
+                // runs, and a change that removes them shrinks the tree: the
+                // look at what changed nodes hold does not see them.
+                if self.st.space.deferred_runs() > UNWRITTEN_RUNS {
+                    self.checkpoint()?;
+                }
+                if self.changed_keys >= CHANGED_LOOK {
+                    self.changed_keys = 0;
+                    if self.changed_held() > CHANGED_LIMIT {
+                        self.checkpoint()?;
+                    }
+                }
+                Ok(at)
+            }
         }
     }
 
@@ -1748,6 +1914,13 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// The most memory the cached nodes may hold: [`crate::CACHE_BYTES`] for a
+    /// program whose heap is bounded.
+    pub fn set_cache_limit(&mut self, bytes: usize) {
+        self.st.cache_limit = bytes;
+        self.st.forget_nodes();
+    }
+
     /// Sets what [`DIRTY_LIMIT`] says, for tests: no scenario of theirs
     /// reaches it.
     #[doc(hidden)]
@@ -1759,6 +1932,12 @@ impl<D: BlockDevice> Fs<D> {
     /// written.
     pub fn dirty_held(&self) -> u64 {
         self.dirty_bytes + self.dirty.len() as u64 * DIRTY_EACH
+    }
+
+    /// The memory of the trees' nodes changed and not yet written: the
+    /// pool's too, which takes an entry for each block a commit stops using.
+    pub fn changed_held(&self) -> usize {
+        self.pool.held() + self.tree.held() + self.objects.as_ref().map_or(0, |tree| tree.held())
     }
 
     // ---- the checkpoint ----
@@ -2070,9 +2249,9 @@ impl<D: BlockDevice> Fs<D> {
     /// `objects` of the object tree. A change that runs out of places fails
     /// the pool: `NoSpace`, with nothing changed, where the nodes that stay
     /// written have none.
-    pub(crate) fn room_to_drop<'a>(
+    pub(crate) fn room_to_drop(
         &mut self,
-        keys: impl Iterator<Item = &'a [u8]>,
+        mut doomed: Vec<(Vec<u8>, Vec<u8>)>,
         objects: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), Error> {
         // Where there is room for both trees whole, nothing has to be read.
@@ -2083,7 +2262,6 @@ impl<D: BlockDevice> Fs<D> {
         if self.st.space.slots(NODE_BLOCKS, all) {
             return Ok(());
         }
-        let mut doomed: Vec<_> = keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect();
         doomed.sort();
         // One node on the way out, and its neighbour, beside what stays.
         let mut nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
@@ -2103,12 +2281,28 @@ impl<D: BlockDevice> Fs<D> {
         Ok(POOL_RUNS.min(self.pool.nodes(&mut self.st)? + 2))
     }
 
+    /// Between two commits given up: writes what waits once there is much of
+    /// it, by checkpoints, which also free it. False where there is no room
+    /// for one.
+    pub(crate) fn write_runs(&mut self) -> Result<bool, Error> {
+        if self.st.space.unwritten_runs() <= UNWRITTEN_RUNS {
+            return Ok(true);
+        }
+        self.mature()
+    }
+
     /// Makes the checkpoints after which what waits is free. False where
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
     fn mature(&mut self) -> Result<bool, Error> {
-        for _ in 0..=REUSE_DELAY + 1 {
+        for round in 0.. {
             if self.st.space.waiting_blocks == 0 {
+                break;
+            }
+            // A checkpoint frees only so many runs: what the last one could
+            // free and did not takes more of them.
+            let due = self.seq.checked_sub(REUSE_DELAY);
+            if round > REUSE_DELAY + 1 && !due.is_some_and(|upto| self.st.space.has_due(upto)) {
                 break;
             }
             let runs = self.pool_runs()?;
@@ -2149,7 +2343,7 @@ impl<D: BlockDevice> Fs<D> {
         };
         // More commits each round: the free space may have the blocks and
         // not the runs, and only freeing more can join its pieces.
-        let mut batch = 8;
+        let mut batch = 8usize;
         loop {
             if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
                 return Ok(());
@@ -2190,6 +2384,9 @@ impl<D: BlockDevice> Fs<D> {
                 if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
                     break;
                 }
+                if dropped > 0 && !self.write_runs()? {
+                    break;
+                }
                 #[cfg(test)]
                 {
                     self.drop_tries += 1;
@@ -2200,6 +2397,9 @@ impl<D: BlockDevice> Fs<D> {
                     Err(Error::NoSpace) => {
                         refused.insert(oldest);
                     }
+                    Err(Error::TooManyPieces) => {
+                        held.insert(oldest);
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -2209,7 +2409,7 @@ impl<D: BlockDevice> Fs<D> {
             if dropped == 0 {
                 return Ok(());
             }
-            batch *= 4;
+            batch = batch.saturating_mul(4);
         }
     }
 }

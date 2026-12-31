@@ -775,6 +775,25 @@ impl Session {
         Ok(count)
     }
 
+    /// What `path` named from the folder `dir` below the commit `before`, or
+    /// with 0 now and before ([`proto::PAST`]): fills `into` with entries, and
+    /// answers their bytes and the commit to go on below, 0 at the end.
+    pub fn past(&mut self, dir: u64, before: u64, path: &str, into: &mut [u8]) -> Result<(usize, u64), Error> {
+        let words = self.request(op::PAST, [dir, before, path.len() as u64, 0], path.as_bytes())?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2]))
+    }
+
+    /// The names that the folder `dir` had and has not ([`proto::GONE`]):
+    /// entries, their bytes and the commit to ask with next, 0 at the end.
+    pub fn gone(&mut self, dir: u64, commit: u64, after: &[u8], into: &mut [u8]) -> Result<(usize, u64), Error> {
+        let words = self.request(op::GONE, [dir, commit, after.len() as u64, 0], after)?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2]))
+    }
+
     /// The newest commit made at or before `wall` seconds; `None` if none.
     pub fn at_time(&mut self, handle: u64, wall: i64) -> Result<Option<u64>, Error> {
         let words = self.request(op::AT_TIME, [handle, wall as u64, 0, 0], &[])?;
@@ -801,6 +820,50 @@ impl Session {
     pub fn retain(&mut self, root: u64, share: u64) -> Result<(u64, u64, bool), Error> {
         let words = self.request(op::RETAIN, [root, share, 0, 0], &[])?;
         Ok((words[0], words[1], words[2] != 0))
+    }
+
+    /// A grant for a program: of the handles in `roots`, each with the rights
+    /// asked for, through which at most `mebibytes` are stored (0: any
+    /// amount). Answers the capability to open a session of it with, and its
+    /// number for [`Session::underive`].
+    pub fn derive(&mut self, roots: &[(u64, u64)], mebibytes: u64) -> Result<(u64, u64), Error> {
+        let mut input = [0; proto::ROOTS * proto::ROOT_BYTES];
+        if roots.len() > proto::ROOTS {
+            return Err(Error::Status(status::INVALID));
+        }
+        for (into, (handle, rights)) in input.chunks_exact_mut(proto::ROOT_BYTES).zip(roots) {
+            into[..8].copy_from_slice(&handle.to_le_bytes());
+            into[8..].copy_from_slice(&rights.to_le_bytes());
+        }
+        let bytes = roots.len() * proto::ROOT_BYTES;
+        if !self.open {
+            return Err(Error::Gone);
+        }
+        // SAFETY: as in `request_once`.
+        if let Err(lost) = unsafe { guarded::copy_out(&input[..bytes], self.base() as *mut u8) } {
+            return Err(self.lost(lost));
+        }
+        let asked = Message::new(op::DERIVE, [0, 0, bytes as u64, mebibytes]);
+        let answer = match call(self.endpoint, &asked, 1, self.deadline) {
+            Ok(answer) => answer,
+            Err(crate::Error::Gone | crate::Error::NoCapability) => {
+                self.drop_side();
+                return Err(Error::Restarted);
+            }
+            Err(error) => return Err(Error::Call(error)),
+        };
+        if answer.label != status::OK {
+            if answer.label == status::NO_SESSION {
+                self.drop_side();
+            }
+            return Err(Error::Status(answer.label));
+        }
+        Ok((u64::from(answer.slots[0]), answer.words[0]))
+    }
+
+    /// The derived grant of this number is gone, and every session of it.
+    pub fn underive(&mut self, number: u64) -> Result<(), Error> {
+        self.request(op::UNDERIVE, [number, 0, 0, 0], &[]).map(|_| ())
     }
 
     /// Closes the session.

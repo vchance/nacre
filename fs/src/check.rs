@@ -13,6 +13,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::store::MATURE_RUNS;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
@@ -421,15 +422,28 @@ impl<D: BlockDevice> Fs<D> {
             .iter()
             .filter_map(|ring| ring.get((seq.wrapping_sub(1) % SLOTS) as usize).copied().flatten())
             .any(|before| before.sequence.checked_add(1) == Some(seq) && before.epoch == root.epoch);
+        let (mut overdue, mut first_overdue) = (0u64, None);
         for &(sequence, start, count) in &waiting {
             if sequence > seq {
                 report.fault(format!("a run waits since {sequence}, after the root"));
             }
             if settled && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
-                report.fault(format!("a run freed at {sequence} is still waiting at {seq}"));
+                overdue += 1;
+                first_overdue.get_or_insert(sequence);
             }
             claim(&mut owner, &mut report, start, count, 2, "a waiting run");
             report.waiting_blocks += count;
+        }
+        if let Some(sequence) = first_overdue {
+            let words = format!("{overdue} runs, the first freed at {sequence}, are still waiting at {seq}");
+            // A checkpoint frees only so many. A pool too small to have more
+            // runs than that leaves none; on a larger one the tables alone
+            // cannot say whether these are what was left over.
+            if self.st.geo.data_blocks() <= MATURE_RUNS as u64 {
+                report.fault(words);
+            } else {
+                report.notes.push(words);
+            }
         }
         if report.free_blocks != root.free || report.waiting_blocks != root.waiting {
             report.fault(format!(
@@ -442,6 +456,7 @@ impl<D: BlockDevice> Fs<D> {
         let matured: u64 = waiting
             .iter()
             .filter(|w| self.doubt.is_none() && w.0.checked_add(REUSE_DELAY).is_some_and(|until| until <= seq))
+            .take(MATURE_RUNS)
             .map(|w| w.2)
             .sum();
         if self.st.space.free_blocks != report.free_blocks + matured
@@ -890,8 +905,10 @@ impl<D: BlockDevice> Fs<D> {
                 if owned.size != record.size || owned.chunk_shift != record.chunk_shift || owned.inline() != record.inline() {
                     report.fault(format!("object {id} version {} does not agree with content {}", record.changed, record.content));
                 }
-                let stores = record.content == record.changed;
                 let is_current = file.current.as_ref().and_then(|ver| ver.record).is_some_and(|cur| cur.changed == record.changed);
+                // Code before 2026-12-30 left a marked file naming the sequence
+                // before after a change of metadata; its bytes are current.
+                let stores = record.content == record.changed || (is_current && record.no_history());
                 // Setting NO_HISTORY removes past 04/05 items and leaves the
                 // record, including an INLINE flag whose bytes are gone.
                 if gone && !is_current {

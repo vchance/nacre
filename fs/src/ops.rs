@@ -14,7 +14,7 @@ use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
     ATTR_MAX, CHUNK_SHIFT_DEFAULT, CHUNK_SHIFT_MAX, CHUNK_SHIFT_MIN, FILE_MAX, INLINE_MAX, Kind, OBJECT_INLINE,
-    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts,
+    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts, VERSION_2,
 };
 use crate::fs::{Fs, ROOT, Reading, Src, Txn};
 
@@ -147,6 +147,10 @@ impl Handle {
     pub fn commit(&self) -> Option<u64> {
         self.at
     }
+    /// Whether it names the volume's top folder.
+    pub fn is_top(&self) -> bool {
+        self.object == ROOT
+    }
     /// This handle for an object that is not there and never will be: every use
     /// of it finds nothing. For a holder whose object was lost before it was
     /// written ([`Fs::has_made`]).
@@ -226,6 +230,19 @@ impl<D: BlockDevice> Fs<D> {
         }
     }
 
+    /// What an operation in `txn` answered. A transaction sees what it has
+    /// changed over the pool as it is now: another commit can leave the two
+    /// not fitting together, as a record that says a file is inline over a
+    /// file that is no longer. That is a lost race, which its commit would
+    /// report, and not damage: `Conflict`. Damage that a transaction meets
+    /// with nothing it depends on changed stays `Corrupt`.
+    fn overtaken<T>(&self, txn: Option<&Txn>, out: Result<T, Error>) -> Result<T, Error> {
+        match (out, txn) {
+            (Err(Error::Corrupt(_)), Some(txn)) if self.log.overtaken(txn) => Err(Error::Conflict),
+            (out, _) => out,
+        }
+    }
+
     fn src<'a>(&mut self, txn: Option<&'a mut Txn>, handle: &Handle) -> Result<Src<'a>, Error> {
         match (handle.at, txn) {
             (Some(sequence), _) => Ok(Src::At(self.commit_record(sequence)?.tree)),
@@ -264,14 +281,26 @@ impl<D: BlockDevice> Fs<D> {
     /// Saves a record whose object changed: it carries the sequence number
     /// of the commit the change will be in.
     fn touch(&mut self, src: &mut Src<'_>, object: u64, record: &mut ObjectRecord) -> Result<(), Error> {
-        record.changed = self.next();
+        let next = self.next();
+        let file = self.version == VERSION_2 && record.kind == Kind::File;
+        // Its bytes are this transaction's already: they stay so when another
+        // commit came between.
+        if file && src.txn()?.stamps.contains_key(&object) && record.content == record.changed {
+            record.content = next;
+        }
+        record.changed = next;
         src.txn()?.stamps.entry(object).or_insert(false);
         self.save(src, object, record)
     }
 
     /// The handle of the object at `path` below `dir`: names separated by
     /// `/`, walked downward only. There is no `..` and no leading `/`.
-    pub fn lookup(&mut self, txn: Option<&mut Txn>, dir: &Handle, path: &str) -> Result<Handle, Error> {
+    pub fn lookup(&mut self, mut txn: Option<&mut Txn>, dir: &Handle, path: &str) -> Result<Handle, Error> {
+        let out = self.lookup_in(txn.as_deref_mut(), dir, path);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn lookup_in(&mut self, txn: Option<&mut Txn>, dir: &Handle, path: &str) -> Result<Handle, Error> {
         dir.need(Rights::LOOKUP)?;
         let mut src = self.src(txn, dir)?;
         let mut at = *dir;
@@ -287,6 +316,11 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     fn create(&mut self, txn: &mut Txn, dir: &Handle, name: &str, kind: Kind, chunk_shift: u8, flags: FileFlags) -> Result<Handle, Error> {
+        let out = self.create_in(txn, dir, name, kind, chunk_shift, flags);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn create_in(&mut self, txn: &mut Txn, dir: &Handle, name: &str, kind: Kind, chunk_shift: u8, flags: FileFlags) -> Result<Handle, Error> {
         self.writable()?;
         dir.need(Rights::CREATE)?;
         dir.dir()?;
@@ -354,6 +388,11 @@ impl<D: BlockDevice> Fs<D> {
     /// needs `ADMIN`. It is a change to the file: the versions from here on
     /// carry the new mark, the ones before keep the one they had.
     pub fn set_never_purge(&mut self, txn: &mut Txn, file: &Handle, on: bool) -> Result<(), Error> {
+        let out = self.set_never_purge_in(txn, file, on);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn set_never_purge_in(&mut self, txn: &mut Txn, file: &Handle, on: bool) -> Result<(), Error> {
         self.writable()?;
         file.file()?;
         file.need(if on { Rights::WRITE } else { Rights::ADMIN })?;
@@ -376,6 +415,11 @@ impl<D: BlockDevice> Fs<D> {
     /// dropped, and an older name answers [`Error::NoHistory`]. Version 2
     /// only. Already set is a no-op.
     pub fn set_no_history(&mut self, txn: &mut Txn, file: &Handle) -> Result<(), Error> {
+        let out = self.set_no_history_in(txn, file);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn set_no_history_in(&mut self, txn: &mut Txn, file: &Handle) -> Result<(), Error> {
         if self.version != crate::format::VERSION_2 {
             return Err(Error::InvalidArgument);
         }
@@ -407,7 +451,7 @@ impl<D: BlockDevice> Fs<D> {
     fn erase(&mut self, src: &mut Src<'_>, object: u64, record: &ObjectRecord) -> Result<(), Error> {
         let attrs = self.items(src, &object_key(object, item::ATTR, &[]), &object_key(object, item::ATTR + 1, &[]))?;
         let chunks = if record.kind == Kind::File && !record.inline() {
-            self.chunk_offsets(src, object, 0)?
+            self.chunk_offsets(src, object, 0, usize::MAX)?
         } else {
             Vec::new()
         };
@@ -428,6 +472,11 @@ impl<D: BlockDevice> Fs<D> {
     /// a directory must be empty. Every kept commit still holds what was
     /// removed (`docs/filesystem.md` section 7).
     pub fn remove(&mut self, txn: &mut Txn, dir: &Handle, name: &str) -> Result<(), Error> {
+        let out = self.remove_in(txn, dir, name);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn remove_in(&mut self, txn: &mut Txn, dir: &Handle, name: &str) -> Result<(), Error> {
         self.writable()?;
         dir.need(Rights::REMOVE)?;
         dir.dir()?;
@@ -462,6 +511,11 @@ impl<D: BlockDevice> Fs<D> {
     /// replaced: `Exists` if the new name is taken. A directory cannot move
     /// into itself.
     pub fn rename(&mut self, txn: &mut Txn, from: &Handle, name: &str, to: &Handle, to_name: &str) -> Result<(), Error> {
+        let out = self.rename_in(txn, from, name, to, to_name);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn rename_in(&mut self, txn: &mut Txn, from: &Handle, name: &str, to: &Handle, to_name: &str) -> Result<(), Error> {
         self.writable()?;
         from.need(Rights::REMOVE)?;
         to.need(Rights::CREATE)?;
@@ -517,6 +571,11 @@ impl<D: BlockDevice> Fs<D> {
     /// carry every right the directory's does: a name is a way to reach the
     /// file with the directory's rights, and must not add any.
     pub fn link(&mut self, txn: &mut Txn, file: &Handle, dir: &Handle, name: &str) -> Result<(), Error> {
+        let out = self.link_in(txn, file, dir, name);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn link_in(&mut self, txn: &mut Txn, file: &Handle, dir: &Handle, name: &str) -> Result<(), Error> {
         self.writable()?;
         dir.need(Rights::CREATE)?;
         dir.dir()?;
@@ -623,6 +682,11 @@ impl<D: BlockDevice> Fs<D> {
     /// reads as zeros. A handle with `APPEND` and not `WRITE` may only write
     /// at the end.
     pub fn write(&mut self, txn: &mut Txn, file: &Handle, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let out = self.write_in(txn, file, offset, data);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn write_in(&mut self, txn: &mut Txn, file: &Handle, offset: u64, data: &[u8]) -> Result<(), Error> {
         self.writable()?;
         file.file()?;
         if !file.rights.has(Rights::WRITE) {
@@ -638,6 +702,11 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Adds `data` at the end. Answers the offset it went to.
     pub fn append(&mut self, txn: &mut Txn, file: &Handle, data: &[u8]) -> Result<u64, Error> {
+        let out = self.append_in(txn, file, data);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn append_in(&mut self, txn: &mut Txn, file: &Handle, data: &[u8]) -> Result<u64, Error> {
         self.writable()?;
         file.file()?;
         if !file.rights.has(Rights::WRITE) {
@@ -652,6 +721,11 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Sets the file's size: cuts it, or extends it with zeros.
     pub fn truncate(&mut self, txn: &mut Txn, file: &Handle, size: u64) -> Result<(), Error> {
+        let out = self.truncate_in(txn, file, size);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn truncate_in(&mut self, txn: &mut Txn, file: &Handle, size: u64) -> Result<(), Error> {
         self.writable()?;
         file.file()?;
         file.need(Rights::WRITE)?;
@@ -676,7 +750,7 @@ impl<D: BlockDevice> Fs<D> {
                 self.spill(&mut src, object, &mut record)?;
             }
         } else if size < record.size {
-            for offset in self.chunk_offsets(&mut src, object, size)? {
+            for offset in self.chunk_offsets(&mut src, object, size, usize::MAX)? {
                 src.txn()?.gone(chunk_key(object, offset));
             }
             let chunk = record.chunk_size();
@@ -700,10 +774,76 @@ impl<D: BlockDevice> Fs<D> {
         self.touch(&mut src, object, &mut record)
     }
 
+    /// For a change that drops too much to hold at once: the sizes to
+    /// truncate `file` to on the way to `size`, ascending, the largest first
+    /// to be used, so that none drops more than `most` chunks. Empty where
+    /// the change itself drops no more.
+    pub fn cuts_of(&mut self, mut txn: Option<&mut Txn>, file: &Handle, size: u64, most: usize) -> Result<Vec<u64>, Error> {
+        let out = self.cuts_of_in(txn.as_deref_mut(), file, size, most);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn cuts_of_in(&mut self, txn: Option<&mut Txn>, file: &Handle, size: u64, most: usize) -> Result<Vec<u64>, Error> {
+        file.file()?;
+        file.need(Rights::WRITE)?;
+        let mut src = self.src(txn, file)?;
+        let record = self.held(&mut src, file)?;
+        self.cuts(&mut src, file.object, &record, size, most)
+    }
+
+    /// As [`Self::cuts_of`], of the file whose removal by `name` from `dir`
+    /// would drop it: `None` for a folder and for a file with another name
+    /// too. The handle answered is to truncate it with, for who may remove it.
+    pub fn cuts_of_removed(
+        &mut self,
+        mut txn: Option<&mut Txn>,
+        dir: &Handle,
+        name: &str,
+        most: usize,
+    ) -> Result<Option<(Handle, Vec<u64>)>, Error> {
+        let out = self.cuts_of_removed_in(txn.as_deref_mut(), dir, name, most);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn cuts_of_removed_in(
+        &mut self,
+        txn: Option<&mut Txn>,
+        dir: &Handle,
+        name: &str,
+        most: usize,
+    ) -> Result<Option<(Handle, Vec<u64>)>, Error> {
+        dir.need(Rights::REMOVE)?;
+        dir.dir()?;
+        if !name_ok(name) {
+            return Err(Error::InvalidName);
+        }
+        let mut src = self.src(txn, dir)?;
+        let (object, kind) = self.entry(&mut src, dir.object, name)?.ok_or(Error::NotFound)?;
+        let record = self.record(&mut src, object).map_err(|_| Error::Corrupt("an entry names no object"))?;
+        if kind != Kind::File || record.links > 1 {
+            return Ok(None);
+        }
+        let cuts = self.cuts(&mut src, object, &record, 0, most)?;
+        Ok(Some((Handle { object, kind, rights: Rights::READ.with(Rights::WRITE), at: dir.at }, cuts)))
+    }
+
+    fn cuts(&mut self, src: &mut Src<'_>, object: u64, record: &ObjectRecord, size: u64, most: usize) -> Result<Vec<u64>, Error> {
+        if record.inline() || size >= record.size {
+            return Ok(Vec::new());
+        }
+        self.chunk_marks(src, object, size, most)
+    }
+
     /// Reads up to `length` bytes at `offset`: fewer at the end of the file,
     /// and never more than `READ_MAX` at once. Every byte answered was
     /// verified against its hash.
-    pub fn read(&mut self, txn: Option<&mut Txn>, file: &Handle, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
+    pub fn read(&mut self, mut txn: Option<&mut Txn>, file: &Handle, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
+        let out = self.read_in(txn.as_deref_mut(), file, offset, length);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn read_in(&mut self, txn: Option<&mut Txn>, file: &Handle, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
         file.file()?;
         file.need(Rights::READ)?;
         self.read_content(txn, file, offset, length)
@@ -783,7 +923,12 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// What the object is.
-    pub fn stat(&mut self, txn: Option<&mut Txn>, handle: &Handle) -> Result<Stat, Error> {
+    pub fn stat(&mut self, mut txn: Option<&mut Txn>, handle: &Handle) -> Result<Stat, Error> {
+        let out = self.stat_in(txn.as_deref_mut(), handle);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn stat_in(&mut self, txn: Option<&mut Txn>, handle: &Handle) -> Result<Stat, Error> {
         let mut src = self.src(txn, handle)?;
         let record = self.held(&mut src, handle)?;
         Ok(Stat {
@@ -801,14 +946,24 @@ impl<D: BlockDevice> Fs<D> {
     /// What [`Self::stat`] says of the handle a [`Self::lookup`] of `entry`'s
     /// name in `dir` gives, where `entry` is from a [`Self::list`] of `dir`
     /// with nothing done since. Needs `LOOKUP`, as `lookup` does.
-    pub fn stat_entry(&mut self, txn: Option<&mut Txn>, dir: &Handle, entry: &DirEntry) -> Result<Stat, Error> {
+    pub fn stat_entry(&mut self, mut txn: Option<&mut Txn>, dir: &Handle, entry: &DirEntry) -> Result<Stat, Error> {
+        let out = self.stat_entry_in(txn.as_deref_mut(), dir, entry);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn stat_entry_in(&mut self, txn: Option<&mut Txn>, dir: &Handle, entry: &DirEntry) -> Result<Stat, Error> {
         dir.need(Rights::LOOKUP)?;
         self.stat(txn, &Handle { object: entry.id, kind: entry.kind, ..*dir })
     }
 
     /// The names in a directory, in byte order, after `after` if given, at
     /// most `limit` of them.
-    pub fn list(&mut self, txn: Option<&mut Txn>, dir: &Handle, after: Option<&str>, limit: usize) -> Result<Vec<DirEntry>, Error> {
+    pub fn list(&mut self, mut txn: Option<&mut Txn>, dir: &Handle, after: Option<&str>, limit: usize) -> Result<Vec<DirEntry>, Error> {
+        let out = self.list_in(txn.as_deref_mut(), dir, after, limit);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn list_in(&mut self, txn: Option<&mut Txn>, dir: &Handle, after: Option<&str>, limit: usize) -> Result<Vec<DirEntry>, Error> {
         dir.dir()?;
         dir.need(Rights::LIST)?;
         let mut src = self.src(txn, dir)?;
@@ -835,6 +990,11 @@ impl<D: BlockDevice> Fs<D> {
     /// Sets an attribute, or removes it with `None`. Names are as file
     /// names; values are at most 4096 bytes.
     pub fn set_attr(&mut self, txn: &mut Txn, handle: &Handle, name: &str, value: Option<&[u8]>) -> Result<(), Error> {
+        let out = self.set_attr_in(txn, handle, name, value);
+        self.overtaken(Some(txn), out)
+    }
+
+    fn set_attr_in(&mut self, txn: &mut Txn, handle: &Handle, name: &str, value: Option<&[u8]>) -> Result<(), Error> {
         self.writable()?;
         handle.need(Rights::WRITE)?;
         if !name_ok(name) {
@@ -859,7 +1019,12 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// An attribute's value.
-    pub fn get_attr(&mut self, txn: Option<&mut Txn>, handle: &Handle, name: &str) -> Result<Option<Vec<u8>>, Error> {
+    pub fn get_attr(&mut self, mut txn: Option<&mut Txn>, handle: &Handle, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        let out = self.get_attr_in(txn.as_deref_mut(), handle, name);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn get_attr_in(&mut self, txn: Option<&mut Txn>, handle: &Handle, name: &str) -> Result<Option<Vec<u8>>, Error> {
         handle.need(Rights::READ)?;
         if !name_ok(name) {
             return Err(Error::InvalidName);
@@ -871,7 +1036,12 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Every attribute, in name order.
     #[allow(clippy::type_complexity)]
-    pub fn attrs(&mut self, txn: Option<&mut Txn>, handle: &Handle) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    pub fn attrs(&mut self, mut txn: Option<&mut Txn>, handle: &Handle) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let out = self.attrs_in(txn.as_deref_mut(), handle);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn attrs_in(&mut self, txn: Option<&mut Txn>, handle: &Handle) -> Result<Vec<(String, Vec<u8>)>, Error> {
         handle.need(Rights::READ)?;
         let mut src = self.src(txn, handle)?;
         self.held(&mut src, handle)?;
@@ -907,5 +1077,82 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::NoHistory);
         }
         Ok(fixed)
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::fs::Durability;
+    use crate::{FormatOptions, Retention};
+
+    /// Content that is missing from the head itself is damage, in a
+    /// transaction too, whatever else is committed meanwhile.
+    #[test]
+    fn missing_content_stays_damage() {
+        for version in [1, 2] {
+            let options = FormatOptions { version, pool: *b"a damaged pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+            let mut fs = Fs::format(MemDevice::new(2048), options).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            let f = fs.create_file(&mut txn, &root, "f").unwrap();
+            fs.write(&mut txn, &f, 0, b"small").unwrap();
+            fs.commit(txn, Durability::Atomic).unwrap();
+            let mut txn = fs.begin();
+            txn.gone(object_key(f.object, item::INLINE, &[]));
+            fs.commit(txn, Durability::Atomic).unwrap();
+            let damaged = |out: Result<Vec<u8>, Error>| assert!(matches!(out, Err(Error::Corrupt(_))), "format {version}: {out:?}");
+            damaged(fs.read(None, &f, 0, 100));
+            // With nothing else committed, and with another file changed, by a
+            // transaction that only reads and by one that holds the record.
+            for holds in [false, true] {
+                for other in [false, true] {
+                    let mut txn = fs.begin();
+                    if holds {
+                        fs.set_attr(&mut txn, &f, "user.a", Some(b"x")).unwrap();
+                    }
+                    if other {
+                        let mut t = fs.begin();
+                        fs.create_file(&mut t, &root, if holds { "g" } else { "h" }).unwrap();
+                        fs.commit(t, Durability::Atomic).unwrap();
+                    }
+                    damaged(fs.read(Some(&mut txn), &f, 0, 100));
+                }
+            }
+        }
+    }
+    /// A transaction that changed nothing sees no mix of two states, so what
+    /// it cannot read is damage, whatever another commits meanwhile: a new file
+    /// in the folder it listed, or the very file it reads.
+    #[test]
+    fn damage_met_by_a_transaction_that_only_reads_stays_damage() {
+        for version in [1, 2] {
+            let options = FormatOptions { version, pool: *b"a damaged pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+            let mut fs = Fs::format(MemDevice::new(2048), options).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            let f = fs.create_file(&mut txn, &root, "f").unwrap();
+            fs.write(&mut txn, &f, 0, b"small").unwrap();
+            fs.commit(txn, Durability::Atomic).unwrap();
+            let mut txn = fs.begin();
+            txn.gone(object_key(f.object, item::INLINE, &[]));
+            fs.commit(txn, Durability::Atomic).unwrap();
+            for sets in [false, true] {
+                for round in 0..3 {
+                    let mut txn = fs.begin();
+                    fs.list(Some(&mut txn), &root, None, 100).unwrap();
+                    let mut other = fs.begin();
+                    if sets {
+                        fs.set_attr(&mut other, &f, "user.a", Some(&[round])).unwrap();
+                    } else {
+                        fs.create_file(&mut other, &root, &format!("g{round}")).unwrap();
+                    }
+                    fs.commit(other, Durability::Atomic).unwrap();
+                    let out = fs.read(Some(&mut txn), &f, 0, 100);
+                    assert!(matches!(out, Err(Error::Corrupt(_))), "format {version}, sets {sets}, round {round}: {out:?}");
+                }
+            }
+        }
     }
 }

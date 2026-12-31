@@ -103,3 +103,27 @@ fn a_pool_filled_without_checkpoints_is_full_and_sound() {
     }
     sound(&mut fs).unwrap();
 }
+
+/// Names and small content are in the trees' changed nodes, not in
+/// `dirty_held`: past `CHANGED_LIMIT` a commit makes a checkpoint. Small
+/// files are what a program that writes and a folder being copied leave.
+#[test]
+fn many_names_and_small_files_that_are_not_durable_checkpoint() {
+    for length in [0, INLINE_MAX - 48] {
+        let mut fs = fresh(64 << 10);
+        let root = fs.root();
+        let before = fs.written().checkpoints;
+        for n in 0..6000 {
+            with(&mut fs, Durability::Atomic, |fs, t| {
+                let file = fs.create_file(t, &root, &format!("{n:0>240}"))?;
+                fs.write(t, &file, 0, &pattern(n, length))
+            })
+            .unwrap();
+            // One look in 64 keys: a few commits go unmeasured.
+            assert!(fs.changed_held() <= CHANGED_LIMIT + (1 << 20), "{} after {n}", fs.changed_held());
+        }
+        assert!(fs.written().checkpoints > before);
+        fs.checkpoint().unwrap();
+        sound(&mut fs).unwrap();
+    }
+}

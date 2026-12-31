@@ -170,28 +170,29 @@ impl<D: BlockDevice> Fs<D> {
         if let Src::Txn(txn) = src {
             txn.note_range(&low, &high);
         }
-        let Some(place) = self.content_place(src, object)? else {
-            return Ok(Vec::new());
-        };
-        let (plow, phigh) = if place.current {
-            (format::chunk_key(object, from), object_key(object, item::CHUNK + 1, &[]))
-        } else {
-            (
-                past_key(object, place.owner, item::CHUNK, &from.to_be_bytes()),
-                past_key(object, place.owner, item::CHUNK + 1, &[]),
-            )
-        };
+        // A file the transaction has made is stored nowhere yet, and may
+        // have chunks already.
         let mut offsets = BTreeSet::new();
-        for (k, _) in self.obj_range(&plow, &phigh)? {
-            let offset = if place.current {
-                let (_, _, rest) = object_key_parts(&k)?;
-                chunk_offset(rest)?
+        if let Some(place) = self.content_place(src, object)? {
+            let (plow, phigh) = if place.current {
+                (format::chunk_key(object, from), object_key(object, item::CHUNK + 1, &[]))
             } else {
-                let (_, _, _, rest) = past_parts(&k)?;
-                chunk_offset(rest)?
+                (
+                    past_key(object, place.owner, item::CHUNK, &from.to_be_bytes()),
+                    past_key(object, place.owner, item::CHUNK + 1, &[]),
+                )
             };
-            if offset >= from {
-                offsets.insert(offset);
+            for (k, _) in self.obj_range(&plow, &phigh)? {
+                let offset = if place.current {
+                    let (_, _, rest) = object_key_parts(&k)?;
+                    chunk_offset(rest)?
+                } else {
+                    let (_, _, _, rest) = past_parts(&k)?;
+                    chunk_offset(rest)?
+                };
+                if offset >= from {
+                    offsets.insert(offset);
+                }
             }
         }
         if !matches!(src, Src::At(_)) {
@@ -247,9 +248,9 @@ impl<D: BlockDevice> Fs<D> {
             if old.no_history() && !forget {
                 continue;
             }
-            // Two transactions in one checkpoint share a sequence. The first
-            // is not a kept version; overwriting it must not file a past key
-            // at the same sequence as the record that replaces it.
+            // In the same checkpoint as the version it replaces, that one is
+            // not kept: overwriting it must not file a past key at the same
+            // sequence as the record that replaces it.
             if forget {
                 if old.changed < k {
                     self.archive_meta(id, old.changed)?;
@@ -261,16 +262,22 @@ impl<D: BlockDevice> Fs<D> {
                 self.defer_runs(id, &gone)?;
                 continue;
             }
-            if old.changed >= k {
-                continue;
-            }
-            self.archive_meta(id, old.changed)?;
             let rec_key = object_key(id, item::RECORD, &[]);
             let bytes_changed = match txn.get(&rec_key) {
                 Some(Change::Gone) => true,
                 Some(Change::Put(bytes)) => format::decode_object(VERSION_2, bytes)?.content != old.content,
                 _ => false,
             };
+            // The bytes are an older version's, after a change of metadata
+            // alone: the new ones are made from all of them.
+            if bytes_changed {
+                self.adopt_content(id, old.content, old.changed)?;
+            }
+            // Two transactions in one checkpoint share a sequence.
+            if old.changed >= k {
+                continue;
+            }
+            self.archive_meta(id, old.changed)?;
             let owns = old.content == old.changed;
             let blocks = if owns { self.copy_content(id, old.changed, !bytes_changed)? } else { 0 };
             self.put_held(k, old.changed, id, blocks)?;
@@ -423,7 +430,7 @@ impl<D: BlockDevice> Fs<D> {
         going.sort();
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
         let keys = dead.iter().map(|d| &d.0[..]).chain(plan.held_keys.iter().map(|k| &k[..])).chain([&commit[..]]);
-        self.room_to_drop(keys, &going)?;
+        self.room_to_drop(keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect(), &going)?;
         self.mutate(|fs| {
             let birth = fs.next();
             let mut freed = 0;
@@ -613,7 +620,10 @@ impl<D: BlockDevice> Fs<D> {
         let current = if let Src::At(_) = src {
             self.current_file(object)?.is_some_and(|now| now.changed == record.content)
         } else {
-            record.changed == record.content
+            // A file with the mark has one version: its bytes are where the
+            // current ones are, also where a change of metadata alone left
+            // the record naming the sequence before.
+            record.changed == record.content || record.no_history()
         };
         Ok(Some(Place { owner: record.content, current }))
     }

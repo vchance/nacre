@@ -272,7 +272,8 @@ fn content_written_ahead_of_the_checkpoint() {
     let mut reopened = everyday();
     reopened.push(Step::Reopen(false));
     reopened.extend(everyday());
-    for limit in [0, 20_000, 150_000] {
+    let limits: &[u64] = if common::short() { &[0] } else { &[0, 20_000, 150_000] };
+    for &limit in limits {
         DIRTY.set(Some(limit));
         let mut stats = Stats::default();
         scenario(&format!("ahead of {limit}: everyday"), 512, &everyday(), &Depth::chosen(), &mut stats);
@@ -388,6 +389,8 @@ fn explore(run: &Run, depth: &Depth, fua: bool, stats: &mut Stats) -> Result<(),
 }
 
 fn formatted(blocks: u64) -> Vec<u8> {
+    // Version 2 has an object tree besides the snapshots, and needs more room.
+    let blocks = if common::VERSION.get() == 1 { blocks } else { blocks * 5 / 4 };
     Fs::format(MemDevice::new(blocks), options()).unwrap().into_device().into_image()
 }
 
@@ -582,9 +585,12 @@ fn history_and_reuse() {
 
 #[test]
 fn marked_files() {
-    assert!(reuses(512, &marked()), "the scenario must write freed blocks again");
+    // Version 2 is given more room than asked for (`formatted`), and this
+    // scenario has to fill it for blocks to be written again.
+    let blocks = if common::VERSION.get() == 1 { 512 } else { 400 };
+    assert!(reuses(blocks, &marked()), "the scenario must write freed blocks again");
     let mut stats = Stats::default();
-    scenario("marked", 512, &marked(), &Depth::chosen(), &mut stats);
+    scenario("marked", blocks, &marked(), &Depth::chosen(), &mut stats);
     println!("{stats:?}");
 }
 
@@ -600,8 +606,12 @@ fn marked_files() {
 fn batches_in(order: BatchOrder, many: bool) {
     let mut stats = Stats::default();
     scenario_in("batch everyday", 512, &everyday(), &Depth::chosen(), &mut stats, order);
-    scenario_in("batch history", 512, &history(), &Depth::chosen(), &mut stats, order);
-    if many {
+    // In the short form the other two orders have the first scenario only, and
+    // none has the many files, which `a_tree_with_levels` has in order.
+    if !common::short() || many {
+        scenario_in("batch history", 512, &history(), &Depth::chosen(), &mut stats, order);
+    }
+    if many && !common::short() {
         scenario_in("batch many files", 1024, &many_files(), &Depth::chosen(), &mut stats, order);
     }
     println!("{stats:?}");
@@ -753,9 +763,10 @@ fn block_fates() -> Vec<Fate> {
 /// may have in flight together: every pair of fates of the two.
 #[test]
 fn both_root_records_in_flight_with_every_pair_of_fates() {
+    let size = formatted(512).len() as u64 / BLOCK as u64;
     let is_root = |e: &Event| {
         matches!(e, Event::Write { block, data, .. }
-            if data.len() == BLOCK && ((1..65).contains(block) || (512 - 65..511).contains(block)))
+            if data.len() == BLOCK && ((1..65).contains(block) || (size - 65..size - 1).contains(block)))
     };
     let mut pairs = 0;
     for (name, steps) in [("everyday", everyday()), ("history", history())] {
@@ -914,7 +925,7 @@ fn a_root_the_opening_read_and_the_medium_lost() {
     let mut stats = Stats::default();
     for (name, steps) in [("history", history()), ("marked", marked())] {
         let durable: Vec<usize> = (1..steps.len()).filter(|&i| matches!(steps[i], Step::Txn(_, End::Durable))).collect();
-        for &at in durable.iter().step_by(3) {
+        for &at in durable.iter().step_by(if common::short() { 6 } else { 3 }) {
             let rest = &steps[at + 1..(at + 9).min(steps.len())];
             for sync_first in [true, false] {
                 let then: Vec<Step> = sync_first.then_some(Step::Checkpoint).into_iter().chain(rest.iter().cloned()).collect();
@@ -928,7 +939,7 @@ fn a_root_the_opening_read_and_the_medium_lost() {
         }
     }
     println!("{stats:?}");
-    assert!(stats.scenarios >= 16);
+    assert!(stats.scenarios >= if common::short() { 8 } else { 16 });
 }
 
 /// A drive for runs of lost roots: what a successful flush covered, a volatile

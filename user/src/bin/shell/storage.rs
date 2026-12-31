@@ -201,13 +201,23 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     // Every message names the volume (`docs/design-volumes.md` 7).
     let v = super::volumes::prefix(&mut session);
     // Asking for that took a call: nothing is changed after a Ctrl-C.
-    if !matches!(command, FileCommand::List(_) | FileCommand::Show(_)) && stop() {
+    if command.changes() && stop() {
         let _ = session.close();
         return Err(Failure::Said("interrupted"));
     }
     let done = match command {
         FileCommand::List(at) => list(&mut session, at.path, &mut stop, out),
-        FileCommand::Show(at) => show(&mut session, at.path, &mut stop, out),
+        FileCommand::Show(at) => {
+            let file = session.lookup(ROOT_HANDLE, 0, at.path).map_err(said);
+            file.and_then(|file| show(&mut session, file, &mut stop, out))
+        }
+        FileCommand::ShowVersion(at, number) => {
+            let file = past::then(&mut session, number, at.path);
+            file.and_then(|file| show(&mut session, file, &mut stop, out))
+        }
+        FileCommand::Versions(at) => past::versions(&mut session, at.path, &mut stop, out),
+        FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, &mut stop, out),
+        FileCommand::Info(at) => past::info(&mut session, at.path, &mut stop, out),
         FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
         FileCommand::Remove(at, is_folder) => remove(&mut session, &v, at.path, is_folder, out),
         FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
@@ -254,6 +264,8 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
                 writeln!(out, "/")?;
             } else {
                 match entry.state {
+                    // Changed since it was made: nothing more is asked for it.
+                    status::OK if entry.changed > entry.created => writeln!(out, "  {} bytes *", entry.size)?,
                     status::OK => writeln!(out, "  {} bytes", entry.size)?,
                     status::NOT_FOUND | status::REMOVED => writeln!(out, "  removed")?,
                     refused => return Err(said(Error::Status(refused))),
@@ -278,8 +290,7 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
     Ok(())
 }
 
-fn show(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
-    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+fn show(session: &mut Session, file: u64, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
     let mut offset = 0;
     let mut ended = true;
     loop {
@@ -330,6 +341,9 @@ impl Temporary {
         core::str::from_utf8(&self.0[..self.1]).unwrap_or("")
     }
 }
+
+#[path = "storage/past.rs"]
+mod past;
 
 /// Test only, in `full-crash`: a file holds `END.BLK!` in a block at which the
 /// disk's driver ends when it writes it (`user/src/bin/block.rs`). After the
@@ -804,32 +818,41 @@ pub(super) const LIBRARY: Words = Words {
     large: "too much for --lib: 4 MiB at most, all libraries together",
 };
 
-/// The file at `path` as `--read` hands it over: a memory object of the
-/// shell's own holding its length, 8 bytes, and then its bytes, read through a
-/// mapping at `at` that is gone again. It only reads. A file of more than
-/// `most` bytes is refused.
-pub fn read_handed(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+/// A derived grant of the folders and files at `paths`, to be read, in their
+/// order (`docs/filesystem-service.md` 3.1): the capability a program opens its
+/// session with, and the grant's number, for [`ungrant`].
+pub fn grant(paths: &[alloc::string::String], grant: u64) -> Result<(u64, u64), Failure> {
     let mut session = open(grant)?;
-    let read = take_handed(&mut session, path.trim_matches('/'), interrupt, at, most);
+    let made = (|| {
+        let mut roots = alloc::vec::Vec::new();
+        for path in paths {
+            let handle = folder(&mut session, 0, path).map_err(said)?;
+            roots.push((handle, READING));
+        }
+        session.derive(&roots, 0).map_err(said)
+    })();
     let _ = session.close();
-    read
+    made
 }
 
-fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
-    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
-    let stat = session.stat(file, 0).map_err(said)?;
-    if stat.kind != kind::FILE {
-        return Err(Failure::Said("--read takes a file"));
-    }
-    if stat.size > most {
-        return Err(Failure::Said(TOO_MUCH));
-    }
-    handed(stat.size as usize, at, |into| fill(session, file, interrupt, into))
+/// Takes the derived grant of `number` away, and any session of it. `false`
+/// if that could not be asked for now: all places of the service are taken, or
+/// its driver is being replaced.
+pub fn ungrant(number: u64, grant: u64) -> bool {
+    let Ok(mut session) = open(grant) else { return false };
+    // One that the service does not know is gone already.
+    let gone = matches!(session.underive(number), Ok(()) | Err(Error::Status(status::NOT_FOUND)));
+    let _ = session.close();
+    gone
 }
+
+/// Read, look up and list: what `--read` gives below a folder, or of a file.
+/// The file service's rights (`nacre_fs::Rights`).
+pub const READING: u64 = 0b1_1001;
 
 pub const TOO_MUCH: &str = "too much for --read: 4 MiB at most, all files together";
 
-/// The object `--read` hands over for a file of `bytes` bytes, which `fill`
+/// The object `--read` hands over for a file of a stick, of `bytes` bytes, which `fill`
 /// reads: its length, 8 bytes, and then them.
 pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(), Failure>) -> Result<ProgramFile, Failure> {
     const HEADER: usize = 8;

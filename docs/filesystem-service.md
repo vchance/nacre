@@ -95,6 +95,40 @@ needs the source handle's rights to include the target's** (F-9, fixed in
 the core). History is a right like the others (`HISTORY`): a grant without
 it gets no version list, no older version and no folder as it was (12s.4).
 
+### 3.1 A grant made by a client (`DERIVE`)
+
+A program is handed folders and files by a grant that the shell has the service
+make (`docs/design-posix.md` 8.1). `DERIVE` names handles of the asking session,
+each of which carries `GRANT`, and the rights wanted of each: at most read,
+write, append, look up, list, create and remove, and never more than the handle
+has. The service answers with a capability badged for the new grant. A session
+opened through it has those objects as its handles 1, 2 and so on, which it
+cannot release, and nothing else: no root of the volume, and no way up.
+
+- **One session at a time.** An `OPEN` through it takes the place of the session
+  before, so that its holder cannot take the others' places. All derived grants
+  together hold at most 6 of the 8: the rest is for the grants the root task
+  gave.
+- **It lasts until `UNDERIVE`**, asked by a session of the grant that made it,
+  until the program that made it ends (the service keeps the token of its
+  session), or until the service ends. Its sessions go with it. At most 16 are
+  kept.
+- **The top folder is not derived**: it holds every name, also the shell's own.
+- **What its sessions are refused** whatever the rights: history (no right to
+  it), mapping, `DERIVE`, the never-purge mark (set, cleared or made with),
+  `INFO`, `VOLUME` and the other requests on the whole volume. `SYNC` is not
+  refused. Commit numbers and the pool's generation are in its answers, as in
+  everyone's.
+- **A cap** of 0 to 2^20 - 1 MiB may be put on what is stored through it,
+  counted as for any capped grant (`docs/design-storage-fairness.md`). A capped
+  grant derives none, since what the new one stored would not count against it.
+- The grant is of the objects and not of their names: a folder moved is reached
+  where it went; one removed answers `REMOVED`, and a new one of its name is not
+  reached. After the pool was opened again, one that was never written is gone,
+  as a session's handle is.
+- The badge holds the instance, so that after a restart of the service no old
+  capability matches a new grant.
+
 ## 4. Sessions
 
 `CALL E: OPEN (version)`, on the grant's capability, moving one capability:
@@ -174,6 +208,23 @@ request alone".
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
 | 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
+| 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
+| 37 | `UNDERIVE` | the grant's number | | | |
+| 38 | `PAST` | folder, commit to look below or 0, path bytes | the path | entries, bytes, commit to go on below or 0, generation | commit (8, 0: now), wall seconds (8), changed (8), size (8), object (8), kind (1), marks (1), 6 zero, for each |
+| 39 | `GONE` | folder, commit to ask with or 0, bytes of the name to start after | that name | entries, bytes, commit to ask with next or 0, generation | last commit (8), size (8), kind (1), name length (1), 6 zero, name, for each |
+
+`PAST` says what a path from the folder named: with 0 first what it names now,
+then in each kept commit, one entry for each run of commits that name the same
+object unchanged, with the run's oldest commit. Nothing is said for commits in
+which the path names nothing. `GONE` says names that the folder had in a kept
+commit and has not now; a name may come again. A top bit in the commit it
+answers means that the answer ended inside that commit: ask with it as it is,
+with the name of the last entry. An entry whose commit is 0 is only such a
+name. Of a pair of commits only the folder's own entries are compared. A cursor
+whose commit has been given up goes on with the next newer kept one. What was removed since the last checkpoint is not there, so
+ask for `SYNC` first. Both look at 128 commits at most for one request, both
+need `HISTORY` (`GONE` `LIST` too) and a folder that is not fixed at a commit,
+and a derived grant never has the right.
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
@@ -307,6 +358,16 @@ Rules, each of which the engine's tests hold it to:
   commit changed what the transaction read or wrote (two transactions that
   write one file conflict, whatever bytes: format note 12.8). A number that
   names no open transaction answers `ABORTED`.
+- A request inside a transaction can answer `CONFLICT` too: the transaction
+  sees what it changed over the pool as it now is, and another commit can
+  leave the two not fitting together (a record that says a file is small
+  enough to lie in the tree, over a file that no longer is). That is the race
+  its `COMMIT` would report, not damage. A read leaves the transaction open; a
+  change ends it, so a `COMMIT` after it answers `ABORTED`. Either way the
+  client does the whole transaction again. `CORRUPT` in a transaction means
+  damage: it is what is said when nothing that the transaction changed was
+  changed by another. A transaction that only reads is never told `CONFLICT`
+  in its place.
 - A transaction is aborted by the service when its session ends, when it is
   30 seconds old, when the pool is opened again after a failure, when it
   grows past its limit (`FULL`), and when an operation inside it fails in a
@@ -382,6 +443,7 @@ The client library adds what the kernel says of the call itself
 | What | Limit | Past it |
 |---|---|---|
 | Sessions | 8 | `FULL` at `OPEN` |
+| Derived grants, and the roots of one | 16 and 8 | `FULL`; `INVALID` |
 | A session's buffer, and so one `READ` or `WRITE` | 64 KiB | `TOO_LARGE`; a read is cut to it |
 | Handles a session | 32, the grant's among them | `FULL` |
 | Open transactions a session | 2 | `FULL` |
@@ -449,8 +511,90 @@ service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
 more while an `OPEN` is answered, one for the window a token arrives in.
 That left about six of 31, and the heap would take more than that if it grew
 an object at a time, so the service maps its heap as one object of 12 MiB
-at start (`user::heap::reserve`, new with this stage). Its budget is 6144
+at start (`user::heap::reserve`, new with this stage). Its budget is 8192
 pages: the pool, the buffers, the heap and their tables.
+
+### Who holds how much
+
+An allocation that fails ends the service with every session, so each thing a
+client can make it hold has a bound. In MiB:
+
+| Held | At most | Bound by; past it |
+|---|---|---|
+| Open transactions, all sessions | 8.5 | `proto::TXN_SHARE`, `TXN_SHARED`; `FULL` |
+| Mappings, 512 KiB a session | 4.0 | `demand::LIMIT`; `FULL` |
+| Content committed and not written | 2.0 | `nacre_fs::DIRTY_LIMIT`; it is written |
+| Tree nodes changed and not written, the pool's too | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
+| Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the older half goes |
+| The conflict log | 4.0 | `LOG_BYTES`, `OWNER_BYTES` a grant; `FULL` while another's transaction is kept, else the oldest go |
+| Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
+| Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
+| **Sum** | **26.3** | of 32 |
+
+`files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
+then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
+and had used 26 MiB of heap: the heap does not merge small blocks, and a list
+that grows leaves its old place behind.
+
+Giving up history, for space or by retention, writes what it has freed
+whenever more than 8,192 runs of blocks wait to be written down, so commit
+after commit of a file whose chunks lie apart does not add up. A commit is
+given up in one change, since on the disk no commit is half given up, and each
+run it frees is held until that change is written. So **the service keeps a
+commit that alone would free more than 16,384 runs**: it counts them before
+anything changes, gives up what else it can, and says once that it keeps the
+commit. Writes find the drive full (`NO_SPACE`) sooner for it. Neither
+deleting files nor time brings that space back; a host that opens the pool
+without the bound can give the commit up, and should then
+make checkpoints until nothing waits: the runs it frees are otherwise the
+service's to take up, 16,384 a checkpoint (tried with 150,000). It happens to a file of very many
+pieces that was removed, once retention has thinned the commits of the
+removal's pieces. Format 2, which no program makes, is not bounded so.
+
+Blocks on their way to reuse are held in memory until a checkpoint writes
+them down. Every road by which they get there, on format 1, and what bounds
+each:
+
+| Road | Bound |
+| --- | --- |
+| Chunks no kept commit holds (of a file without history, or written since the last kept commit), removed, cut off or written over by a change | A change brings at most 4,096 items (a transaction) or 2,048 chunks (a piece of a removal or truncation); after the change that takes what was given up and not written past 8,192, a checkpoint is made before the next |
+| Chunks written over, found as a checkpoint writes the new data | The data not yet written: 2 MiB, and one transaction's 2 MiB |
+| Nodes of the trees replaced | The changed nodes held: 2 MiB, then a checkpoint |
+| History given up, for space or by retention | A checkpoint between commits when more than 8,192 runs wait |
+| One commit given up | 16,384 runs, or it is kept |
+| Runs whose wait is over, made free | 16,384 a checkpoint; the rest wait for the next |
+
+Nothing else frees blocks: a rename replaces nothing, the end of a grant or
+session drops transactions that have written nothing to the pool, a name of a
+file that has others frees nothing, and nothing removes a volume. Format 2 has
+roads of its own (the mark set on a file later drops its older content) that
+are not bounded.
+
+**Others wait while one request is worked on.** The service takes one request
+at a time, so a removal or truncation made in pieces, with the checkpoints
+between them, holds every client for all of it: 0.7 s for 75,000 single-block
+pieces on a development machine, with the drive in memory, and longer on a
+real one. Cutting such a change into
+several requests of the service's own loop, with others served between them, is
+work for later.
+
+Not bounded by any of this: the pool's map of its free space, 8 bytes a free
+or waiting run just after opening and, as the drive is used, 12 to 16 (21 where
+it has thinned out badly; calculated). The service opens some 2 million runs
+and has room to work with about 1 million; a drive can have that many only with
+more than 8 GiB in pieces of one block. Nor the
+list of kept commits (8 bytes and its place each) or each grant's count of what
+it stored. A format 2 pool, which no program makes,
+has every chunk offset of a file collected to cut it. **To solve before any drive
+gets format 2:** giving up history there walks more than the 2 MiB of cached
+nodes hold, and reads them again each time: a history of a file of 10,000
+chunks takes over 13 times as long as with a large cache, and one as long as
+with a small one needs about 12 MiB (format 1: no difference).
+
+A change of the service's own that drops more than 2048 chunks of one file (a
+truncation, a removal) is made in pieces, each a commit: a loss in the middle
+leaves the file shorter, or a removed one still named. In a client's
+transaction, which is one commit, one that drops more than 4096 is refused.
 
 The service runs in the best-effort class with no CPU budget (F-8): a
 budget and period would stop it in the middle of a checkpoint with every

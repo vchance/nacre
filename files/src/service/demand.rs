@@ -7,7 +7,7 @@ use super::*;
 use core::ops::Range;
 
 const PAGE: usize = 4096;
-const LIMIT: usize = 512 * 1024;
+pub(super) const LIMIT: usize = 512 * 1024;
 
 #[derive(Default)]
 pub(super) struct Maps {

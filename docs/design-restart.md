@@ -160,7 +160,7 @@ later means handing over the capabilities in 3.2 and nothing else.
 |---|---|---|
 | PCI function object, BAR memory object | **Yes** | Supervisor |
 | DMA space, windows, queue memory, PRP lists, bounce buffers | No: driver's budget, destroyed | Re-made by the new driver |
-| Message interrupt (`MESSAGE`, call 60), interrupt binding | No | Re-armed by the new driver. That a second `MESSAGE` on the same held function works is **(unverified)** |
+| Message interrupt (`MESSAGE`, call 60), interrupt binding | No | Re-armed by the new driver. A second `MESSAGE` on the same held function works while the first is still held (the `x86-message-msi` line of the test matrix, ABI 5.2); what a re-armed message does after the first is deleted is **(unverified)** |
 | Kernel range objects (`RANGE`) made by the driver | No: the driver's budget | Re-derived from the new driver; see 6.4 |
 | Queue state (SQ/CQ heads, virtqueue indices, phase bits) | No | Reset with the device |
 | Controller state that the gate lets the driver change: number of queues (Set Features, Save clear) | Reset by the controller reset **(unverified for every NVMe controller)** | Re-negotiated |

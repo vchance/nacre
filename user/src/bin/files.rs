@@ -31,7 +31,7 @@ use nacre_files::service::{Clock, Config, Interrupted, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention};
 use user::files::{Error as Refused, Session, wiring};
-use user::rights::{READ, SEND, WRITE};
+use user::rights::{GRANT, READ, SEND, WRITE};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, call, clock, create_endpoint, create_notification, create_reply, delete,
     derive, guarded, map, println, receive, reply, revoke, send, slots, time, wait_until,
@@ -939,6 +939,9 @@ struct Server<D: BlockDevice + Clone> {
     replies: Replies,
     /// Requests taken since a checkpoint fell due (`group::DRAIN_MAX`).
     drained: usize,
+    /// Who made derived grants: the badge of its grant and a copy of its
+    /// token, so that they end when it does. One program makes them, the shell.
+    maker: Option<(u64, u64)>,
 }
 
 impl<D: BlockDevice + Clone> Server<D> {
@@ -1102,18 +1105,34 @@ impl<D: BlockDevice + Clone> Server<D> {
     /// Answers a session's request, and closes the session if its client has
     /// gone or asked to.
     fn send(&mut self, answer: u64, slot: usize, label: u32, outcome: Message) {
-        let place = &mut self.shared[slot];
         let closed = label & proto::OP_MASK == op::CLOSE;
         if closed {
-            place.reclaim();
+            self.shared[slot].reclaim();
             if self.disk.is_some() {
                 user::storetime::report();
+            }
+        }
+        // A derived grant is its capability: made here, and moved with the
+        // answer to whoever asked.
+        let mut outcome = outcome;
+        let derived = (label == op::DERIVE && outcome.label == status::OK).then_some(outcome.words[0]);
+        if let Some(badge) = derived {
+            self.note_maker(slot);
+            match derive(wiring::SERVICE, SEND | GRANT, badge) {
+                Ok(grant) => outcome = outcome.with_capabilities(&[grant as u16], true),
+                Err(_) => {
+                    self.service.forget_derived(badge);
+                    outcome = Message::new(status::FULL, [0; 4]);
+                }
             }
         }
         let mut sent = reply(answer, &outcome);
         if sent.is_err() && outcome.slots[0] != user::NO_SLOT {
             let _ = delete(u64::from(outcome.slots[0]));
-            place.unmap_version();
+            if let Some(badge) = derived {
+                self.service.forget_derived(badge);
+            }
+            self.shared[slot].unmap_version();
             if sent != Err(Error::Gone) {
                 sent = reply(answer, &Message::new(status::FULL, [0; 4]));
             }
@@ -1122,7 +1141,34 @@ impl<D: BlockDevice + Clone> Server<D> {
             // The client went while it was being served: its session goes
             // with it, and what it had open is aborted.
             self.service.close(slot);
-            place.reclaim();
+            self.shared[slot].reclaim();
+        }
+    }
+
+    /// Keeps a copy of the token of the session in `slot`, which has made a
+    /// derived grant. Without a slot for it the grant is kept all the same,
+    /// until `UNDERIVE`.
+    fn note_maker(&mut self, slot: usize) {
+        let (Some(by), Some(token)) = (self.service.grant_of(slot), self.shared[slot].token) else {
+            return;
+        };
+        let Ok(copy) = derive(token, SEND, 0) else { return };
+        if let Some((_, before)) = self.maker.replace((by, copy)) {
+            let _ = delete(before);
+        }
+    }
+
+    /// Ends the derived grants of a program that has ended without taking them
+    /// away.
+    fn end_orphaned_grants(&mut self) {
+        let Some((by, token)) = self.maker.filter(|&(_, token)| ended(token)) else { return };
+        self.maker = None;
+        let _ = delete(token);
+        let closed = self.service.end_made_by(by);
+        for (slot, place) in self.shared.iter_mut().enumerate() {
+            if closed & 1 << slot != 0 {
+                place.reclaim();
+            }
         }
     }
 }
@@ -1216,7 +1262,7 @@ fn run_service<D: Rewirable>(
         println!("files: WRONG, instance {instance} is past the limit");
         return Err(Error::Invalid);
     };
-    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0 };
+    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0, maker: None };
     // The device as the pool has it now: the old one is what a rewire is
     // checked against.
     let mut current = device;
@@ -1441,6 +1487,10 @@ fn run_service<D: Rewirable>(
                 continue;
             }
         }
+        // Before another is made: a shell that is gone holds none of the places.
+        if label == op::DERIVE {
+            server.end_orphaned_grants();
+        }
         match server.serve(answer, slot, label, words) {
             Served::Replied => {}
             Served::Held => {
@@ -1524,6 +1574,10 @@ impl House {
 /// The periodic work, and the checkpoint if parked commits are due one.
 fn keep_house<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
     server.service.tick(&now(server.boot));
+    let kept = server.service.fs().map_or(0, |fs| fs.take_kept_commits());
+    if kept > 0 {
+        println!("files: {kept} more of the kept commits hold too many pieces of the drive to be given up here");
+    }
     if server.service.detached() {
         println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
         attachment.lost(clock());

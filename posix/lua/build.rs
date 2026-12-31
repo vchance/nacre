@@ -26,7 +26,7 @@ fn main() {
     let list = std::fs::read_to_string(posix.join("sources.txt")).expect("the list of C sources");
 
     // `ours`: our own C, built so that no loop of it becomes a call to itself.
-    let mut sources: Vec<(PathBuf, bool)> = ["string.c", "process.c"].iter().map(|f| (posix.join("c").join(f), true)).collect();
+    let mut sources: Vec<(PathBuf, bool)> = ["string.c", "process.c", "files.c"].iter().map(|f| (posix.join("c").join(f), true)).collect();
     let other = if arch == "x86_64" { "/machine/aarch64/" } else { "/machine/x86/" };
     for line in list.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
         // AArch64 has its own `strnlen`, and with every object taken there

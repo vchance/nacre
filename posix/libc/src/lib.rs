@@ -1,5 +1,5 @@
 //! The C boundary: what the C library needs of a system, over the console,
-//! the budget and the handed files of the start block, and nothing else. All
+//! the budget and the handed files and folders of the start block, and nothing else. All
 //! the `unsafe` of a C program's Rust is here; what is decided is in
 //! `nacre-posix`, which has none.
 //!
@@ -17,6 +17,7 @@ extern crate alloc;
 
 mod dl;
 mod fd;
+mod folders;
 mod memory;
 mod time;
 
@@ -53,6 +54,13 @@ mod error {
     pub const EINTR: c_int = 4;
     pub const EIO: c_int = 5;
     pub const EBADF: c_int = 9;
+    pub const EACCES: c_int = 13;
+    pub const EEXIST: c_int = 17;
+    pub const ENOTDIR: c_int = 20;
+    pub const EISDIR: c_int = 21;
+    pub const ENFILE: c_int = 23;
+    pub const EFBIG: c_int = 27;
+    pub const ENAMETOOLONG: c_int = 91;
     pub const ENOMEM: c_int = 12;
     pub const EINVAL: c_int = 22;
     pub const EMFILE: c_int = 24;

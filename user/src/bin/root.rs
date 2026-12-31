@@ -1005,9 +1005,12 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
 }
 
 /// What the shell may do with files: read, write, look up, list, create and
-/// remove, but no history, policy, mapping or passing on (`nacre_fs::Rights`);
-/// and a number above them, which tells clients apart.
-const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
+/// remove, and hand a narrower grant of a folder or a file to a program it
+/// starts (`GRANT`, `docs/filesystem-service.md` 3.1); read what files held
+/// before (`HISTORY`, which no program it starts is given); no policy or
+/// mapping (`nacre_fs::Rights`); and a number above them, which tells clients
+/// apart.
+const SHELL_GRANT: u64 = 0x2_0000 | 0b10_1111_1011;
 
 /// Starts the shell on the console's endpoint and gives it the images, in the
 /// slots the boot information names, and with `files` a grant of the file
@@ -1447,9 +1450,11 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Pages of the file service: its pool (4 MiB), eight sessions' buffers, a
-/// heap of 12 MiB in one piece, and their tables.
-const FILES_PAGES: usize = 6144;
+/// Pages of the file service (32 MiB): its pool where that is in memory
+/// (4 MiB), eight sessions' buffers, their tables, and a heap for all that it
+/// holds at once (`docs/filesystem-service.md`, "Who holds how much";
+/// `files/tests/memory.rs`).
+const FILES_PAGES: usize = 8192;
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
 /// The grant of the test's clients: every right over the root folder
@@ -2227,6 +2232,46 @@ fn claim_igb(control: u64) -> Result<Claimed, &'static str> {
     }
 }
 
+/// The message-interrupt test (`msitest`, ABI 5.2): QEMU's `e1000e` (Intel
+/// 82574L, 8086:10d3), which has both MSI and MSI-X, is claimed and handed
+/// over with its first BAR; the program takes an interrupt by each kind.
+fn message_test(boot: &Boot) -> Result<(), &'static str> {
+    use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
+    let control = CONTROL_SLOT as u64;
+    let mut index = 0;
+    let (index, function) = loop {
+        let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
+            return Err("no 8086:10d3 card");
+        };
+        if function.vendor == 0x8086 && function.device == 0x10d3 && may_hand_out(&function) {
+            break (index, function);
+        }
+        index += 1;
+    };
+    let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
+    if mark & TRUSTED != 0 || mark & CONFINED == 0 {
+        return Err("the card is not confined; refused before the claim");
+    }
+    let (function_cap, _) = user::pci_claim_shared(control, function.address).map_err(|_| "the card could not be claimed")?;
+    let handed = match user::pci_info(control, index, 0) {
+        Ok(Some(info)) if info.bar.0 != 0 && info.bar.1 != 0 => device_memory(control, info.bar.0, info.bar.1).map(|m| (m, info.bar.1 as u64)),
+        _ => Err(user::Error::Invalid),
+    };
+    let Ok((memory, pages)) = handed else {
+        let _ = delete(function_cap);
+        return Err("the card's first BAR could not be taken");
+    };
+    let gives = [give(function_cap, 0, CONTROL, 0), give(memory, 1, READ | user::rights::WRITE, 0)];
+    let started = start_on(boot, "msitest", pages, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    let _ = delete(function_cap);
+    let _ = delete(memory);
+    let program = started.ok_or("msitest did not start")?;
+    wait_ended_for(program, "msitest did not end", NET_PATIENCE)?;
+    let _ = delete(program);
+    println!("root: msitest ended");
+    Ok(())
+}
+
 /// Gives the claimed card to its driver, `driver`: to the network's supervisor
 /// if the kernel carries the service, else to `vnet`'s self-test.
 fn run_network(boot: &Boot, shell: Option<u64>, driver: &'static str, card: Claimed) -> Result<(), &'static str> {
@@ -2585,6 +2630,13 @@ fn main(argument: usize) {
     if !boot.image("report").is_empty() {
         if let Err(what) = nvme_report(&boot) {
             println!("nvr: status: STOPPED: {what}");
+        }
+        return;
+    }
+    // A kernel built with `message-test` carries `msitest` alone.
+    if !boot.image("msitest").is_empty() {
+        if let Err(what) = message_test(&boot) {
+            println!("root: WRONG, {what}");
         }
         return;
     }

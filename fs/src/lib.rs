@@ -30,17 +30,18 @@ mod history;
 pub mod model;
 mod ops;
 mod paged;
+mod runs;
 mod store;
 mod tree;
 
 pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
-pub use conflict::{OWNER_KEYS, OWNERS, OpenSince};
+pub use conflict::{LOG_BYTES, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince};
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
-pub use fs::{DIRTY_LIMIT, Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};
+pub use fs::{CHANGED_LIMIT, DIRTY_LIMIT, Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};
 pub use history::{Change, CommitInfo, RetentionPass, Usage, Version, WallClock, retention_drops};
 pub use ops::{DirEntry, FileFlags, Handle, READ_MAX, Rights, Stat};
-pub use store::Written;
+pub use store::{CACHE_BYTES, STREAM_BYTES_MOST, Written};
 
 /// Why an operation was refused or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +104,9 @@ pub enum Error {
     Pinned,
     /// The commit alone holds a version of a file marked never-purge.
     NeverPurge,
+    /// Giving the commit up would free more separate runs of blocks than
+    /// the opener allows ([`Fs::set_give_up_runs`]): it is kept.
+    TooManyPieces,
     /// The file keeps no history: only its current content can be read.
     NoHistory,
     /// There are changes not yet in a checkpoint.
