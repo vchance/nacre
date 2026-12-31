@@ -27,7 +27,7 @@ use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
 use console::keyboard::Keyboard;
 use console::uart::{Cause, Uart};
-use console::{Console, Gate, Handled, Ring, Sent, Signal, Transmit, gate};
+use console::{Console, Gate, Handled, Ring, Sent, Settle, Signal, Transmit, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
@@ -40,7 +40,7 @@ use user::terminal::{INTERRUPTS, PICTURES, STATS, STREAMS, TEXT, from_message, t
 use user::{
     BUDGET, Error, Message, NEVER, allocate, clock, console_write, create_notification, create_reply, delete,
     derive, interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
-    thread_start, wait, wait_until,
+    thread_start, wait_until,
 };
 
 /// Ctrl-], the key that asks for the terminal back. It reaches the lender only,
@@ -336,6 +336,10 @@ struct State {
     console: Console<u64>,
     output: Ring<u8, OUTPUT>,
     transmit: Transmit,
+    /// When a line the kernel cut is written again (`console::Settle`), and how
+    /// many cuts it has been told of.
+    settle: Settle,
+    cuts_told: u32,
     /// The reply object of the read that waits.
     waiting: Option<u64>,
     /// The lender's notification and the bits the attention key sets in it.
@@ -486,11 +490,30 @@ impl State {
             // Not the port of the kernel's log: written directly.
             Err(_) => Sent::Took(piece.iter().take_while(|&&byte| uart.send(byte)).count()),
         };
+        // A line the kernel cut is written again once nothing has cut it for
+        // a while, or a key was pressed (`Settle`): not in the middle of a
+        // driver's next piece, which it would tear.
+        if self.transmit.is_held() && self.settle.ready(clock()) {
+            self.transmit.release();
+            self.settle.done();
+        }
         if signalled {
             self.transmit.ask(&mut self.output, &mut send);
         }
         let more = self.transmit.run(&mut self.output, &mut send);
         uart.enable_interrupts(true, more);
+        if self.transmit.noticed() != self.cuts_told {
+            self.cuts_told = self.transmit.noticed();
+            self.settle.cut(clock());
+        }
+        if !self.transmit.is_held() {
+            self.settle.done();
+        }
+    }
+
+    /// When the line that waits is to be written, if one does.
+    fn settle_due(&self) -> Option<u64> {
+        if self.transmit.is_held() { self.settle.due() } else { None }
     }
 
     fn answer(&mut self, reader: Option<Reply>) {
@@ -509,6 +532,8 @@ impl State {
     }
 
     fn typed(&mut self, byte: u8) {
+        // A line that waits to be written again is written at once.
+        self.settle.key();
         // Whatever is typed, at either end, is typed at the bottom.
         TERMINAL.with(self.lock, Terminal::to_bottom);
         // The key's echo, and the bottom of the text, are seen at once.
@@ -767,13 +792,32 @@ fn service(lock: u64) -> (bool, bool) {
     present
 }
 
+/// Writes the line the kernel cut, if its time has come (a key may have
+/// brought it).
+fn writes_again(lock: u64) {
+    STATE.with(lock, |s| {
+        if let Some(s) = s.as_mut()
+            && s.transmit.is_held()
+        {
+            s.flush(false);
+        }
+    });
+}
+
 /// Waits for the devices' interrupts.
 extern "C" fn interrupts(packed: usize) -> ! {
     // The interrupts' notification and the lock's.
     let (fired, lock) = ((packed & 0xffff) as u64, (packed >> 16) as u64);
     loop {
-        if wait(fired).is_err() {
-            break;
+        // The wait for an interrupt is also the wait for a cut line's time.
+        let due = STATE.with(lock, |s| s.as_mut().and_then(|s| s.settle_due())).unwrap_or(NEVER);
+        match wait_until(fired, 0, due) {
+            Ok(_) => {}
+            Err(Error::TimedOut) => {
+                writes_again(lock);
+                continue;
+            }
+            Err(_) => break,
         }
         let (serial, keyboard) = service(lock);
         if serial {
@@ -784,6 +828,7 @@ extern "C" fn interrupts(packed: usize) -> ! {
         }
         // An edge that came while a line was masked is not seen again.
         service(lock);
+        writes_again(lock);
     }
     println!("console: WRONG, the interrupt thread stopped");
     user::thread_exit()
@@ -856,7 +901,13 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             usb_keys: Keyboard::new(),
             console: Console::new(size),
             output: Ring::new_with(0),
-            transmit: Transmit::new(),
+            transmit: {
+                let mut transmit = Transmit::new();
+                transmit.hold();
+                transmit
+            },
+            settle: Settle::new(),
+            cuts_told: 0,
             waiting: None,
             owner: None,
             // The first interrupt, signalled below, draws the screen.
