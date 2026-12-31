@@ -1335,6 +1335,7 @@ fn a_line_of_200_characters_goes_in_one_call_and_nobody_breaks_it() {
     assert!(output.starts_with(&want), "the line is whole and first");
     assert!(output.ends_with(b"[other] b\nb\n"));
     // A line of 200 with no end stays open, and the next badge ends it whole.
+    drop(rig);
     let (mut rig, p) = printer();
     put(&rig, p, &[b'c'; 200]);
     assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 200, 0])[1], 200);
