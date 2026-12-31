@@ -341,6 +341,10 @@ pub mod usb {
     /// The stick endpoint, to receive on, in a kernel with `usbread`
     /// (`docs/design-one-kernel.md` 3.2).
     pub const SUPERVISOR_STICK: u64 = 4;
+    /// The save endpoint, to receive on, in a kernel with `usbput`
+    /// (`docs/design-stick-write.md` 1).
+    pub const SUPERVISOR_SAVE: u64 = 5;
+    const _: () = assert!((SUPERVISOR_SAVE as usize) < abi::boot::IMAGE_SLOTS);
     /// The link to the network's supervisor, to receive on, where the network
     /// is a USB adapter (`docs/design-one-kernel.md` 10).
     pub const SUPERVISOR_NET_LINK: u64 = 30;

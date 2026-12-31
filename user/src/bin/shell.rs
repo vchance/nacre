@@ -2119,7 +2119,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }

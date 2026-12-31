@@ -13493,7 +13493,7 @@ class SaveBoot:
 
     def refused(self, line, *expected, wait=60):
         said = self.once(line, *expected, wait=wait)
-        if "copied " in said:
+        if re.search(r"copied \d", said):
             raise OSError(f"'{line}' says that it copied: {said[-900:]!r}")
 
     def plug(self, one, named=None):
@@ -13730,7 +13730,7 @@ def save_pulled(s, wanted):
         b.until(USB_GONE, gone + 1)
         prompt_after(b.output, b.wait, b.serial, mark, line)
         said = b.output()[mark:]
-        if "copied " in said or not said_in(f"{called}: ", said.split("\n", 1)[-1]):
+        if re.search(r"copied \d", said) or not said_in(f"{called}: ", said.split("\n", 1)[-1]):
             raise OSError(f"a save to a stick that was pulled ended with {said[-900:]!r}")
         b.idle()
         s.keyboard(f"after {one}")
@@ -13775,7 +13775,7 @@ def save_crashes(s, wanted):
             b.until(KBD_TYPES, types + 1)
         prompt_after(b.output, b.wait, b.serial, mark, line)
         said = b.output()[mark:]
-        if "copied " in said or writes != said_in("NOT CONFIRMED", said):
+        if re.search(r"copied \d", said) or writes != said_in("NOT CONFIRMED", said):
             raise OSError(f"'{line}' ended with {said[-900:]!r}")
         s.keyboard(one.lower())
         # Read again by itself, and by nothing that writes.

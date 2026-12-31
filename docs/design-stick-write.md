@@ -33,11 +33,11 @@ new file, only on a stick with `NACRE.RPT`, never on an EFI system partition.
 
 | Program | Holds | Does not hold |
 |---|---|---|
-| Shell | The stick endpoint, as today. Its file grant | Any block session. It asks; it cannot write a sector |
+| Shell | The stick endpoint, as today, and the save endpoint. Its file grant | Any block session. It asks; it cannot write a sector |
 | Programs the shell runs | At most folders of the stick to read (`stick/`, `GRANT`), as today | Any way to ask for a save: only badge 0 may |
 | `usbread` | As today: a session that reads. Its code has no write (`stick/src/disk.rs`). One signal more | The writer badge |
-| `usbput` (new), for one save | The one session that may write; `RECEIVE` on the stick endpoint; the signals below | Devices, files, console |
-| `usbroot` | As today, and the `usbput` image | A session kept for itself |
+| `usbput` (new), for one save | The one session that may write; `RECEIVE` on **the save endpoint**, which is its own; the signals below | The stick endpoint, devices, files, console |
+| `usbroot` | As today, the `usbput` image, and `RECEIVE` on the save endpoint, to refuse calls while no `usbput` runs | A session kept for itself |
 
 **Reading alone stays the default**: between saves no program holds the right to write. A save goes so:
 
@@ -48,8 +48,9 @@ new file, only on a stick with `NACRE.RPT`, never on an EFI system partition.
 3. `usbroot` ends `usbread` and `usbdisk` (a planned end, **not** counted against the port), then starts `usbdisk`
    with the writer as its only client (`Clients::Saver`), and `usbput` on it. Meanwhile it answers calls "being
    switched", not "no stick".
-4. The shell calls `BEGIN` until `usbput` takes it: the name, the size, and what tells the volume from others. It
-   sends the file with `PUT`, in pieces, and then `COMMIT`.
+4. The shell gives its session with `usbread` up, buffer and all, and calls `BEGIN` on the save endpoint, with a new
+   buffer, until `usbput` takes it: the name, the size, and what tells the volume from others. It sends the file with
+   `PUT`, in pieces, and then `COMMIT`, there alone.
 5. `usbput` answers and signals `usbroot` that it is done. `usbroot` ends it and the driver, and starts `usbdisk` and
    `usbread` as before. This too is planned; a `usbput` that ends by itself is counted, as is one not done 5 minutes
    after its start.
@@ -65,7 +66,11 @@ answered `NoGrant` or `NoStick`, as today. It never reaches another stick, as no
 **What an attacker gets.**
 
 - A `usbread` broken by a stick can ask for the switch. `usbput` then waits for a call only the shell can make, and
-  ends when none comes in 30 s.
+  ends when none comes in 30 s. It can also say yes to `SAVE` and stay: the shell's `BEGIN` then finds nobody, and
+  nothing is saved, which is said. **It sees neither the file nor its name, and cannot say "saved"**: it has no
+  capability for the save endpoint, and its copy of the shell's buffer is taken back before the new one is made.
+- **What stays:** a stick may capture `usbput` too, as it reads the same FAT with the same code. Then it can lie about
+  that one save, and see that one file. It reaches nothing else.
 - A `usbput` broken by the stick's contents can write **anything to that stick**, over every partition: the
   narrowing of its session to one partition (7.5) guards against its bugs, not against its capture. It cannot reach
   another disk. It sees the file being saved.
@@ -145,6 +150,7 @@ Counted from the code and the boots' own lines (`docs/design-one-kernel.md` 10.4
 | Limit | Today | With this |
 |---|---|---|
 | Images (24, `abi::boot::MAX_IMAGES`) | 19: 17 programs, the options, the log | 20. **`MAX_IMAGES` stays.** The shell is given every image not named, so `usbput` must be named (`user/src/bin/root.rs`) |
+| Shell's and `usbroot`'s places | | One each, slot 5 of both, for the save endpoint. The root task holds two more only until both have started |
 | Domains (16) | 15 at most | The same: `usbput` takes `usbread`'s place |
 | `usbroot`'s places (64), fewest free | 33 | 32, for the image |
 | Root's places (64), fewest free | 31 | 30: it holds one more image until the hand-over |
@@ -199,4 +205,5 @@ only), and a real stick.
 | Images, places | 18 of 17; the last free place | 20 of 24; about 30 free. No fallback into `usbread` |
 | A program with folders of the stick | There were none | The save is refused while one holds them |
 | A stick exchanged before the switch | Written if it is marked too | Never written: tied to the connection and to the volume's identity |
+| Who takes the file | `usbput` on the stick endpoint, where a captured `usbread` could have answered for it | An endpoint and a buffer of its own (2026-12-31, after the review of stage 1) |
 | A stick put in again since the last command | Not said | Refused once, as `docs/design-volumes.md` 5.4 has it |

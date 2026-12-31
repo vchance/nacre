@@ -16,11 +16,14 @@
 //! is saved (`docs/design-stick-write.md`): the pair is ended, and `usbdisk` is
 //! started with one client that may write, on the same stick as it was put in
 //! or not at all. No capability that may write is made at any other time.
+//! The shell calls `usbput` on an endpoint of its own, which no `usbread` has.
 //!
 //! In a kernel without the program, the USB test kernels, there is none of
 //! this: [`Reports::new`] makes nothing.
 
 use nacre_stick::Status;
+#[cfg(feature = "stick-save")]
+use user::link::usb::SUPERVISOR_SAVE;
 use user::link::usb::{SUPERVISOR_STICK, BIT_UNREADABLE};
 use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
 use user::spawn::{Give, DEEP_STACK_PAGES};
@@ -59,6 +62,10 @@ const PUT_NS: u64 = 300_000_000_000;
 /// one look.
 const LOOK_NS: u64 = 500_000_000;
 const LOOKS: usize = 8;
+/// How long after a save the shell's calls to a `usbput` that is not there are
+/// answered: longer than it goes on asking for one (`shell/stick.rs`).
+#[cfg(feature = "stick-save")]
+const HEAR_NS: u64 = 120_000_000_000;
 
 /// A `usbread` that runs, or a `usbput`.
 pub(super) struct Saver {
@@ -126,6 +133,9 @@ pub(super) struct Reports {
     /// The save there is.
     #[cfg(feature = "stick-save")]
     pub switch: nacre_supervise::usbstick::Switch,
+    /// Until when the save endpoint is looked at while no `usbput` runs.
+    #[cfg(feature = "stick-save")]
+    hear: u64,
 }
 
 impl Reports {
@@ -138,6 +148,8 @@ impl Reports {
             answer,
             #[cfg(feature = "stick-save")]
             switch: Default::default(),
+            #[cfg(feature = "stick-save")]
+            hear: 0,
         }))
     }
 
@@ -196,7 +208,7 @@ impl Reports {
         let disk = running.take_writer();
         let gives: &[Give] = &[
             give(disk, 0, SEND | GRANT, 0),
-            give(SUPERVISOR_STICK, 1, RECEIVE, 0),
+            give(SUPERVISOR_SAVE, 1, RECEIVE, 0),
             give(alive, 2, SIGNAL, BIT_ALIVE),
             give(note, user::stick::wiring::SWITCH, SIGNAL, user::link::usb::BIT_SWITCH),
             #[cfg(feature = "usb-crash-test")]
@@ -228,10 +240,34 @@ impl Reports {
     /// Answers the calls that are waiting, while no `usbread` runs: every one,
     /// so that a call that was queued for one that ended ends too.
     pub(super) fn refuse(&mut self) {
+        self.refuse_on(SUPERVISOR_STICK);
+    }
+
+    /// The shell may call for a `usbput` from now on, whether one comes or not.
+    #[cfg(feature = "stick-save")]
+    pub(super) fn hear(&mut self) {
+        self.hear = clock().saturating_add(HEAR_NS);
+    }
+
+    /// The same for the save endpoint, while no `usbput` runs. When to look
+    /// again.
+    #[cfg(feature = "stick-save")]
+    pub(super) fn refuse_saves(&mut self) -> u64 {
+        if self.switch.switching() {
+            self.hear();
+        }
+        if clock() >= self.hear {
+            return NEVER;
+        }
+        self.refuse_on(SUPERVISOR_SAVE);
+        clock().saturating_add(LOOK_NS)
+    }
+
+    fn refuse_on(&mut self, endpoint: u64) {
         for _ in 0..LOOKS {
             // One capability is taken, the shell's buffer, or an `OPEN` would
             // be refused at the sender.
-            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
+            let Ok(got) = receive(endpoint, self.answer, 1, clock()) else {
                 break;
             };
             if got.message.slots[0] != NO_SLOT {

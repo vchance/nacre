@@ -1270,11 +1270,8 @@ fn usbread_makes_way_for_a_save_and_answers_no_more() {
         assert!(client.marked() && client.clean());
         let facts = client.facts().clone();
         assert!(!server.borrow().leaving());
-        let (line, told) = client.save().ok().unwrap();
-        assert_eq!(told, facts);
+        assert_eq!(client.save(), Ok(facts));
         assert!(server.borrow().leaving());
-        // The buffer was given back.
-        assert_eq!(Rc::strong_count(&line.memory.0), 1);
         for label in 0..15 {
             assert_eq!(ask(server, 0, label, [77, 0, 0, 0]), Status::Switching, "{label}");
             assert_eq!(ask(server, 5000, label, [77, 0, 0, 0]), Status::NoGrant, "{label}");

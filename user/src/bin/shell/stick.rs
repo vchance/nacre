@@ -409,11 +409,14 @@ fn send(
     if wait_until(interrupt, 0, 0).is_ok() {
         return Err(Failure::Said("interrupted"));
     }
-    let (link, facts) = for_answer(What::Stick, || session.save()).map_err(|error| {
+    let facts = for_answer(What::Stick, || session.save()).map_err(|error| {
         let failure = if error == Error::Status(Status::NotMarked) { Failure::Said(UNMARKED) } else { said(error) };
         said_on(out, stick, failure)
     })?;
     *switched = true;
+    // Its own endpoint and memory: the reader has neither.
+    let link = user::stick::link(user::stick::wiring::SHELL_SAVE)
+        .map_err(|_| Failure::Said("no memory to send the file with; nothing was written to the stick"))?;
     let until = clock().saturating_add(SWITCH_NS);
     let mut stopped = false;
     let begun = for_answer(What::Stick, || {

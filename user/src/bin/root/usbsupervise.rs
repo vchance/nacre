@@ -461,6 +461,7 @@ impl Held<'_> {
     fn no_save(&mut self) {
         if let Some(reports) = &mut self.reports {
             reports.switch.cancel();
+            reports.hear();
         }
     }
 
@@ -664,11 +665,21 @@ impl Held<'_> {
                     Disk::Starting(starting) => (Some(starting.running.domain), None),
                     Disk::Running(running) => (Some(running.domain), running.saver.as_ref().map(|s| s.domain())),
                 };
-                if fat.is_none() {
+                // A `usbput` answers on the save endpoint alone.
+                #[cfg(feature = "stick-save")]
+                let puts = fat.is_some() && matches!(disk, Disk::Running(running) if running.writes);
+                #[cfg(not(feature = "stick-save"))]
+                let puts = false;
+                let reads = fat.is_some() && !puts;
+                if !reads {
                     reports.refuse();
                 }
+                #[cfg(feature = "stick-save")]
+                if !puts {
+                    deadline = deadline.min(reports.refuse_saves());
+                }
                 reports.tick(instance.domain, driver, fat);
-                deadline = deadline.min(reports.wake(fat.is_some()));
+                deadline = deadline.min(reports.wake(reads));
             }
             match disk {
                 Disk::None if stick.is_some() && !self.keyboard_starting() => {
@@ -711,7 +722,13 @@ impl Held<'_> {
             }
             // Both are planned, and count against nobody.
             #[cfg(feature = "stick-save")]
-            if signals.consume(BIT_SWITCH) && matches!(disk, Disk::Running(_)) {
+            let switch = signals.consume(BIT_SWITCH);
+            #[cfg(feature = "stick-save")]
+            if switch && let Some(reports) = &mut self.reports {
+                reports.hear();
+            }
+            #[cfg(feature = "stick-save")]
+            if switch && matches!(disk, Disk::Running(_)) {
                 if let Disk::Running(running) = core::mem::replace(disk, Disk::None) {
                     self.switched(running.writes);
                     disk::end(xhci, running)?;
@@ -1004,7 +1021,9 @@ impl Held<'_> {
                         signals.take(wait_until(note, 0, clock()).unwrap_or(0));
                         let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI);
                         #[cfg(feature = "stick-save")]
-                        let _ = signals.consume(BIT_SWITCH);
+                        if signals.consume(BIT_SWITCH) && let Some(reports) = &mut self.reports {
+                            reports.hear();
+                        }
                         unreadable = false;
                         if let Some(reports) = &mut self.reports
                             && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?

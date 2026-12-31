@@ -22,7 +22,8 @@ pub mod wiring {
     /// `usbread`'s block session on its `usbdisk`, to send and to give, with
     /// the badge of a client that reads.
     pub const DRIVER: u64 = 0;
-    /// The stick endpoint, which `usbread` receives on.
+    /// The stick endpoint, which `usbread` receives on. `usbput` has the save
+    /// endpoint here instead, and nothing of this one.
     pub const STICK: u64 = 1;
     /// What `usbread` signals between requests to say that it is alive.
     pub const ALIVE: u64 = 2;
@@ -41,6 +42,12 @@ pub mod wiring {
     /// The shell's capability to call the stick endpoint: to send, and to
     /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;
+    /// In a kernel that saves to sticks, the shell's capability to call the
+    /// save endpoint, on which only `usbput` and the USB supervisor receive:
+    /// a `usbread` that a stick has captured is not asked to save, and does
+    /// not see the file (`docs/design-stick-write.md` 1).
+    pub const SHELL_SAVE: u64 = 5;
+    const _: () = assert!((SHELL_SAVE as usize) < abi::boot::IMAGE_SLOTS);
 }
 
 /// Where the buffer is mapped: a program has one session at a time.
@@ -82,8 +89,9 @@ pub fn ungrant(endpoint: u64, number: u64) -> Result<(), Error> {
     nacre_stick::client::ungrant(&mut Bare(endpoint), number)
 }
 
-/// A program's link, through the capability it was handed for folders of a
-/// stick: what `Client::attach` takes.
+/// A link with a buffer of its own: a program's, through the capability it was
+/// handed for folders of a stick, which `Client::attach` takes; and the
+/// shell's to `usbput`.
 pub fn link(endpoint: u64) -> Result<Shared, crate::Error> {
     shared(endpoint)
 }

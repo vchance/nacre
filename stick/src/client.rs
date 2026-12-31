@@ -203,11 +203,12 @@ impl<L: Link> Client<L> {
     }
 
     /// Asks `usbread` to make way for a save to this volume, and gives back
-    /// the link and what tells the volume from others, for
-    /// [`crate::save::Saving::begin`]. The session is over either way.
-    pub fn save(mut self) -> Result<(L, Facts), Error> {
+    /// what tells the volume from others, for [`crate::save::Saving::begin`].
+    /// The session is over either way, and its link with it: the file goes to
+    /// `usbput` over a link, and in a buffer, that `usbread` never had.
+    pub fn save(mut self) -> Result<Facts, Error> {
         self.ask(op::SAVE, [0; 3])?;
-        Ok((self.link, self.facts))
+        Ok(self.facts)
     }
 
     /// Before the buffer is touched or anything asked.

@@ -272,7 +272,7 @@ fn run() -> Result<(), &'static str> {
         let incoming = match receive(wiring::STICK, answer_slot, 1, clock().saturating_add(BEAT_NS)) {
             Ok(incoming) => incoming,
             Err(user::Error::TimedOut) => continue,
-            Err(_) => return Err("the stick endpoint is gone"),
+            Err(_) => return Err("the save endpoint is gone"),
         };
         let (message, badge) = (incoming.message, incoming.badge);
         let slot = message.slots[0];
@@ -294,7 +294,7 @@ fn run() -> Result<(), &'static str> {
         if badge == 0 {
             harm::at_call(message.label, message.words);
         }
-        let (status, words) = put.handle(&mut session, badge, message.label, message.words, brought, clock());
+        let (status, words) = put.handle(&mut session, badge, message.label, message.words, brought, clock);
         // A caller that has ended is not there to hear it.
         let _ = reply(answer_slot, &Message::new(status as u32, words));
         if session.changed() {
