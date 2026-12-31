@@ -871,8 +871,22 @@ PIE = ["-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-lin
 
 
 def crate_dir(name):
+    """The folder of the crate of that name that `tls` is built with: the one version of it, or, when `wasm` needs another version
+    of the same crate (sha2 0.10 and 0.11), the one tls/Cargo.lock names."""
     found = [d for d in CRATES.iterdir() if re.fullmatch(re.escape(name) + r"-\d+\.\d+\.\d+.*", d.name)]
+    if len(found) > 1:
+        tls_versions = {f"{n}-{v}" for (n, v) in tls_lock_versions()}
+        found = [d for d in found if d.name in tls_versions]
     return found[0] if len(found) == 1 else None
+
+
+def tls_lock_versions():
+    """{(name, version)} of the registry packages of tls/Cargo.lock."""
+    out = set()
+    for block in LOCK.read_text().split("[[package]]")[1:]:
+        if re.search(r'^source = ', block, re.M):
+            out.add((re.search(r'^name = "([^"]+)"', block, re.M).group(1), re.search(r'^version = "([^"]+)"', block, re.M).group(1)))
+    return out
 
 
 def config_problems():
