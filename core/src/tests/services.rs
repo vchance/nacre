@@ -1137,7 +1137,7 @@ fn a_line_ends_at_256_bytes_of_text_not_after_them() {
     assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 32);
     let output = rig.world.output();
     assert_eq!(output.windows(7).filter(|w| *w == b"[shell]").count(), 2);
-    let first = output.split(|&b| b == b'\n').next().unwrap();
+    let first = output.split(|&b| b == b'\r').next().unwrap();
     // The tag is "[shell] ": 8 bytes, then exactly 256 of text.
     assert_eq!(first.len(), 8 + 256);
 }
