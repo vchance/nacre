@@ -109,7 +109,7 @@ fn prepare(path: &std::path::Path) {
 /// One run of the service: a durable save named `save`, then time goes by.
 fn serve(path: &std::path::Path, save: &str) {
     budget::bound();
-    let (fs, how) = nacre_files::open::open_pool(Shared(std::rc::Rc::new(std::cell::RefCell::new(FileDevice::open(path, false).unwrap()))), None).unwrap_or_else(|_| panic!("the pool does not open"));
+    let (mut fs, how) = nacre_files::open::open_pool(Shared(std::rc::Rc::new(std::cell::RefCell::new(FileDevice::open(path, false).unwrap()))), None).unwrap_or_else(|_| panic!("the pool does not open"));
     println!("opened {how:?}: {} commits", fs.commits().unwrap().len());
     let mut service = Service::new(fs, Config::F3);
     let mut now = 1_000_000_000u64;
