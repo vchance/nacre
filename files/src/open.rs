@@ -140,6 +140,10 @@ pub fn may_format<D: BlockDevice>(nacre_type: bool, device: &mut D) -> Result<()
     Ok(())
 }
 
+/// The most runs of blocks one commit given up may free in the service: each
+/// is held several times over until it is written, about 150 bytes in all.
+pub const GIVE_UP_RUNS: u64 = 16 << 10;
+
 /// How the service opens its pool: its node cache is bounded from the first
 /// node read, for the service has a bounded heap.
 pub(crate) fn options() -> OpenOptions {

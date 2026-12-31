@@ -242,6 +242,7 @@ pub fn status_of(error: Error) -> u32 {
         Error::Conflict => status::CONFLICT,
         Error::Pinned => status::PINNED,
         Error::NeverPurge => status::NEVER_PURGE,
+        Error::TooManyPieces => status::NO_SPACE,
         Error::NoHistory => status::NO_HISTORY,
     }
 }
@@ -419,6 +420,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     pub fn new(mut fs: Fs<D>, config: Config) -> Self {
         // The service's heap is bounded.
         fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+        fs.set_give_up_runs(crate::open::GIVE_UP_RUNS);
         Self {
             fs: Some(fs),
             config,
@@ -807,7 +809,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
-                self.bound_cache();
+                self.bound_pool();
                 self.forget_unmade();
                 Ok(())
             }
@@ -914,7 +916,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }) {
             self.fs = None;
         }
-        self.bound_cache();
+        self.bound_pool();
         if self.fs.is_none() {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
@@ -1308,9 +1310,10 @@ impl<D: BlockDevice + Clone> Service<D> {
     }
 
     /// For a pool opened again.
-    fn bound_cache(&mut self) {
+    fn bound_pool(&mut self) {
         if let Some(fs) = &mut self.fs {
             fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+            fs.set_give_up_runs(crate::open::GIVE_UP_RUNS);
         }
     }
 

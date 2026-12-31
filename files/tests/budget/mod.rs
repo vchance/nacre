@@ -52,6 +52,10 @@ unsafe impl Sync for Heap {}
 static HEAP: Heap =
     Heap { locked: AtomicBool::new(false), state: UnsafeCell::new(State { blocks: Blocks::new(0), growth: 16, used: 0, mapped: 0 }) };
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Where the heap's room is, once taken. Until [`bound`], and for what a test
+/// does to set itself up, memory comes from the host.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static BOUND: AtomicBool = AtomicBool::new(false);
 /// Bytes allocated and not freed, as the heap rounds them.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -94,7 +98,9 @@ impl Heap {
         // SAFETY: the lock is held.
         let state = unsafe { &mut *self.state.get() };
         if state.blocks.end() == 0 {
-            state.blocks = Blocks::new(outside(ROOM));
+            let base = outside(ROOM);
+            BASE.store(base, Relaxed);
+            state.blocks = Blocks::new(base);
         }
         let out = f(state);
         self.locked.store(false, Release);
@@ -105,6 +111,10 @@ impl Heap {
 // SAFETY: `Blocks` gives mapped, aligned blocks, each once until freed.
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !BOUND.load(Relaxed) {
+            // SAFETY: the caller's.
+            return unsafe { System.alloc(layout) };
+        }
         LIVE.fetch_add(rounded(layout), Relaxed);
         self.with(|State { blocks, growth, used, mapped }| {
             blocks.allocate(layout, &mut |blocks, bytes| grow(growth, used, mapped, blocks, bytes))
@@ -112,6 +122,11 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        let base = BASE.load(Relaxed);
+        if base == 0 || !(base..base + ROOM).contains(&(block as usize)) {
+            // SAFETY: the host gave it.
+            return unsafe { System.dealloc(block, layout) };
+        }
         LIVE.fetch_sub(rounded(layout), Relaxed);
         // SAFETY: the caller's.
         self.with(|state| unsafe { state.blocks.free(block, layout) });
@@ -192,6 +207,7 @@ impl Rig {
 /// From here the heap is what the service has: the pages its budget pays
 /// for, with what the program takes at its start.
 pub fn bound() {
+    BOUND.store(true, Relaxed);
     LIMIT.store(used() + budget_pages() - NOT_HEAP_PAGES, Relaxed);
     HEAP.with(|State { blocks, growth, used, mapped }| assert!(grow(growth, used, mapped, blocks, RESERVED), "reserve"));
 }
@@ -222,6 +238,18 @@ pub fn drive(blocks: u64, pool: [u8; 16]) -> Drive {
     drive
 }
 
+impl Drive {
+    /// Puts `image` on the drive.
+    pub fn load(&self, image: &[u8]) {
+        for (block, data) in image.chunks(BLOCK).enumerate() {
+            let to = self.at(block as u64, data.len());
+            if to != data {
+                to.copy_from_slice(data);
+            }
+        }
+    }
+}
+
 pub fn said(what: &str) {
     println!("{what}: {} KiB live, {} KiB of heap ever used, {} KiB of {} KiB mapped", LIVE.load(Relaxed) >> 10, ever().0 >> 10, used() * 4, ever().1 >> 10);
 }
@@ -229,7 +257,7 @@ pub fn said(what: &str) {
 /// The service on `drive`, with every session open.
 pub fn start(drive: Drive) -> Rig {
     bound();
-    let fs = Fs::open(drive, Default::default()).unwrap();
+    let (fs, _) = nacre_files::open::open_pool(drive, None).unwrap_or_else(|_| panic!("the pool does not open"));
     let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1_000_000_000 };
     for n in 0..SESSIONS {
         let grant = (n as u64 + 1) << 16 | u64::from(Rights::ALL.0);
