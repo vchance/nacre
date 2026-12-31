@@ -1,6 +1,6 @@
 # A Rust `std` for Nacre
 
-Status: **S0 approved 2026-12-31** and built (section 8); S1 and later are a plan, not approved. Written 2026-12-31. Its
+Status: **S0 and S1 approved 2026-12-31**. S0 is built (section 8), S1 in part (section 9); S2 and later are a plan, not approved. Written 2026-12-31. Its
 first user is Wasmtime's compiler (Cranelift)
 as a program on Nacre with no rights, so that a plain `.wasm` runs like any other program
 (`docs/design-wasm-programs.md` sections 2 and 3, on the branch `wasi-design`). It follows `docs/design-posix.md` 3.2,
@@ -264,3 +264,13 @@ functions, about 500 bytes each), not real programs.
 **For D1 and D2** (estimates from these): a program file of at least 8 MiB (5 MiB suffices only for `opt-level = "s"`);
 a budget of about 16 MiB for a component of 100 KB, 48 MiB for 1 MB, 256 MiB for 5 MB. Today's 16 MiB holds only the
 smallest. The compiler's stack is still not measured (512 KiB today).
+
+## 9. S1, as built
+
+`Instant` is the kernel's monotonic clock (the call `CLOCK`, which needs no capability); `SystemTime::now`,
+`thread::sleep` and the rest of section 8's list still panic. `hello` waits ten milliseconds by it in
+`x86-full-std-hello`. Every program's outside crates are held to lists, with their advisories (`docs/third-party.md`,
+"`std`'s own crates").
+
+The memory limits (D2) and the program file's (D1) are in the shell (`docs/filesystem-service.md`, "The shell's memory").
+The start block's object for the result (D3) and `translate` itself are not built yet.

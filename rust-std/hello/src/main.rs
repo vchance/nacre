@@ -2,6 +2,7 @@
 //! (scripts/test-matrix.py) runs it from a disk and reads what it says.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -39,6 +40,15 @@ fn main() {
     counted.sort();
     println!("counted: {counted:?}");
     eprintln!("on the error stream: {}", std::env::consts::OS);
+    // The clock moves, and never back.
+    let from = Instant::now();
+    let (mut last, mut back) = (from, false);
+    while last.duration_since(from) < Duration::from_millis(10) {
+        let now = Instant::now();
+        back |= now < last;
+        last = now;
+    }
+    println!("10 ms passed, never backwards: {}", !back);
     // What is not there says so.
     let file = std::fs::File::open("/x").map(drop).map_err(|e| e.kind());
     println!("a file: {file:?}");

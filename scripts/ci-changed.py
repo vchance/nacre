@@ -22,7 +22,7 @@ ALL = r"^\.github/workflows/ci\.yml$|^scripts/ci-(changed|parts)\.py$|^rust-tool
 # A check, and the files (a regular expression, searched for) that need it.
 PARTS = {
     # The crates.io tree, and the TLS client that is built from it.
-    "outside": r"^(third_party|tls|tls-host|tlswire|wasm)/|^deny\.toml$|^THIRD-PARTY-NOTICES$"
+    "outside": r"^(third_party|tls|tls-host|tlswire|wasm|rust-std)/|^scripts/rust-std\.py$|^deny\.toml$|^THIRD-PARTY-NOTICES$"
                r"|^scripts/(third-party|check-tls|make-vectors|mutate-tls)\.py$|^scripts/update-roots",
     # The C programs: the outside C they are built from, and the build of it.
     "posix": r"^posix(-logic)?/|^scripts/posix-(third-party|float|toolchain)\.py$",
@@ -79,6 +79,7 @@ def self_test():
     every = set(PARTS) | {"daily"}
     assert on("docs/a.md", "README.md", "files/src/service.rs") == set()
     assert on("third_party/crates/x/src/lib.rs") == on("deny.toml") == on("tls/Cargo.lock") == on("wasm/Cargo.lock") == {"outside"}
+    assert on("rust-std/hello/Cargo.lock") == on("scripts/rust-std.py") == {"outside"}
     assert on("posix/third_party/lua/src/lvm.c") == on("scripts/posix-third-party.py") == {"posix"}
     assert on("ring/src/doorbell.rs") == on("core/src/scheduler/budget.rs") == {"loom"}
     assert on("core/src/elf.rs") == set()
