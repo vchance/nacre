@@ -10,9 +10,12 @@ mkdir -p "$out"
 rustup target add wasm32-wasip3 x86_64-unknown-none
 (cd "$root/wasm0-guests" && cargo build --release --target wasm32-wasip3)
 g=$root/wasm0-guests/target/wasm32-wasip3/release
+T=""
+if [ -x /usr/bin/time ]; then T="/usr/bin/time -f compile:%es,maxRSS:%MKiB"; fi
 (cd "$root/wasm0-tools" && cargo build --release -p w0-compile \
-  && ./target/release/w0-compile "$g/w0_guest_calc.wasm" "$out/calc.cwasm" \
-  && ./target/release/w0-compile "$g/w0_guest_wait.wasm" "$out/wait.cwasm")
+  && ls -l target/release/w0-compile >&2 \
+  && $T ./target/release/w0-compile "$g/w0_guest_calc.wasm" "$out/calc.cwasm" >&2 \
+  && $T ./target/release/w0-compile "$g/w0_guest_wait.wasm" "$out/wait.cwasm" >&2)
 (cd "$root/wasm0" && W0_CALC="$out/calc.cwasm" W0_WAIT="$out/wait.cwasm" cargo build --release -p w0-program --target x86_64-unknown-none)
 cp "$root/wasm0/target/x86_64-unknown-none/release/w0" "$out/w0"
 echo "$out"
