@@ -29,7 +29,7 @@ pub(crate) const ROOT: u64 = 1;
 /// returned ([`Fs::dirty_held`]): past it the content is written, ahead of the
 /// checkpoint that makes it part of the pool. Writing costs no flush. A commit
 /// holds at most this and what its own transaction brought. The file service
-/// has 32 MiB for all it holds.
+/// has 32 MiB for all it holds on its smallest machines.
 pub const DIRTY_LIMIT: u64 = 2 << 20;
 
 /// The most memory that the trees' changed nodes hold once a commit that is
@@ -91,6 +91,15 @@ pub struct OpenOptions {
     /// bound, which suits a host: opening reads the whole map of free space,
     /// and in a bounded heap that must not stay cached.
     pub cache_limit: Option<usize>,
+    /// Refuses a pool of format version 2 ([`Error::Version`]), before any of
+    /// its trees is read. The file service sets it: nothing makes such a pool
+    /// there, and the code for it is not finished.
+    pub refuse_version_2: bool,
+    /// When neither of the places a label is looked for holds one, searches
+    /// the device for the second copy of a pool that ends before it
+    /// (`docs/filesystem-format.md` 7). It can read the whole device, so the
+    /// file service does not set it: a tool on a host does.
+    pub search_for_label: bool,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -132,6 +141,11 @@ pub struct PoolInfo {
     pub failed: bool,
     /// The format may still change and may lose data.
     pub experimental: bool,
+    /// Commits given up since the pool was opened because a change needed
+    /// their room.
+    pub given_up_for_room: u64,
+    /// The sequence number of the oldest commit that is kept.
+    pub oldest_commit: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +438,8 @@ pub struct Fs<D: BlockDevice> {
     pub(crate) give_up_runs: u64,
     pub(crate) too_many: BTreeSet<u64>,
     pub(crate) left_unsaid: usize,
+    /// [`PoolInfo::given_up_for_room`].
+    pub(crate) given_up_for_room: u64,
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
@@ -434,6 +450,8 @@ pub struct Fs<D: BlockDevice> {
     /// How many commits making room has tried to give up.
     #[cfg(test)]
     drop_tries: u64,
+    /// [`SPILL_NODES`], or what a test set.
+    spill_nodes: usize,
     /// See [`Fs::checkpointed`].
     made: u64,
     stamp: Stamp,
@@ -470,6 +488,110 @@ impl Needs {
 /// How many commits there is no room to give up are passed over before making
 /// room stops looking: each try counts what the drop would write.
 const REFUSALS: usize = 8;
+
+/// The second label of a pool that ends before its device does, when the
+/// first does not read: a label that names the block it lies in as its pool's
+/// last, has the identifier of the root records in ring A, which begins where
+/// it does on a device of any size, and has behind it a ring B with at least
+/// one of those records in the same slot (every root is written to both, and a
+/// file's content that looks like a label has no such ring). Without a root in
+/// ring A nothing is searched. Looks from the device's end down, and gives up
+/// when the device is gone or [`MOST_UNREAD`] blocks in a row do not read: a
+/// drive pulled out may answer as a bad block for every one.
+///
+/// A label of a version not known here, or no root of a known one in ring
+/// A and a newer one there, is the answer as the error it is: the pool has moved on, and
+/// nothing older is taken for it.
+#[inline(never)]
+fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Result<Label, Error>> {
+    /// Blocks read at once.
+    const STEP: u64 = 64;
+    let blocks = dev.info().blocks;
+    let geo = Geometry::new(blocks)?;
+    let mut ring = alloc::vec![0u8; SLOTS as usize * BLOCK];
+    for slot in 0..SLOTS {
+        read_block(dev, geo.slot(0, slot), &mut ring[slot as usize * BLOCK..][..BLOCK])?;
+    }
+    let mut newer = None;
+    let pool = ring.chunks_exact(BLOCK).find_map(|slot| match RootRecord::decode(slot, verify) {
+        Ok(record) => record.map(|record| record.pool),
+        Err(error) => {
+            if matches!(error, Error::Version(_)) {
+                newer = Some(error);
+            }
+            None
+        }
+    });
+    let Some(pool) = pool else {
+        return newer.map(Err);
+    };
+    let mut buf = alloc::vec![0u8; STEP as usize * BLOCK];
+    let mut slot_b = alloc::vec![0u8; BLOCK];
+    let mut end = blocks;
+    let mut unread = 0;
+    while end > 0 {
+        let from = end.saturating_sub(STEP);
+        let whole = match dev.read(from, &mut buf[..(end - from) as usize * BLOCK]) {
+            Ok(()) => true,
+            Err(DeviceError::Medium(_)) => false,
+            Err(_) => return None,
+        };
+        for at in (from..end).rev() {
+            let block = &mut buf[(at - from) as usize * BLOCK..][..BLOCK];
+            // One block that does not read does not hide its neighbours.
+            if !whole && !read_block(dev, at, block)? {
+                unread += 1;
+                if unread == MOST_UNREAD {
+                    return None;
+                }
+                continue;
+            }
+            unread = 0;
+            let label = match Label::decode(block) {
+                Ok(label) => label,
+                Err(error @ Error::Version(_)) => return Some(Err(error)),
+                Err(_) => continue,
+            };
+            let Some(geo) = Geometry::new(label.blocks).filter(|_| label.pool == pool && label.blocks == at + 1) else {
+                continue;
+            };
+            for slot in 0..SLOTS {
+                let a = &ring[slot as usize * BLOCK..][..BLOCK];
+                if RootRecord::decode(a, verify).ok().flatten().is_some()
+                    && read_block(dev, geo.slot(1, slot), &mut slot_b)?
+                    && slot_b == a
+                {
+                    return Some(Ok(label));
+                }
+            }
+        }
+        end = from;
+    }
+    None
+}
+
+/// Blocks in a row that do not read before the search gives up: 512 KiB.
+const MOST_UNREAD: u32 = 128;
+
+/// Reads one block for a search: whether it did, and `None` when the device no
+/// longer answers, which ends the search.
+fn read_block<D: BlockDevice>(dev: &mut D, at: u64, block: &mut [u8]) -> Option<bool> {
+    match dev.read(at, block) {
+        Ok(()) => Some(true),
+        Err(DeviceError::Medium(_)) => {
+            block.fill(0);
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+/// The most changed nodes of the pool's tree a checkpoint holds before it
+/// writes them (`docs/design-checkpoint-memory.md`); none for the suites that
+/// try it, so that every checkpoint of theirs writes early. A node of the free
+/// table takes about 65 KiB of heap as read and 100 KiB after an insert
+/// (calculated), for all its 16 KiB on the drive: so many are 2 to 3 MiB.
+const SPILL_NODES: usize = if cfg!(feature = "small-spill") { 0 } else { 32 };
 /// The most entries of the free and waiting tables held at once at opening,
 /// beside the maps they are loaded into.
 const LOAD_SLICE: usize = 1024;
@@ -578,10 +700,12 @@ impl<D: BlockDevice> Fs<D> {
             give_up_runs: u64::MAX,
             too_many: BTreeSet::new(),
             left_unsaid: 0,
+            given_up_for_room: 0,
             target: None,
             doubt: None,
             #[cfg(test)]
             drop_tries: 0,
+            spill_nodes: SPILL_NODES,
             made: 0,
             stamp: options.stamp,
             note: String::new(),
@@ -634,6 +758,7 @@ impl<D: BlockDevice> Fs<D> {
         if info.blocks == 0 {
             return Err(Error::NotFormatted);
         }
+        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
         let mut block = alloc::vec![0u8; BLOCK];
         let mut label = Err(Error::NotFormatted);
         for at in [0, info.blocks - 1] {
@@ -643,18 +768,30 @@ impl<D: BlockDevice> Fs<D> {
                     label = Ok(found);
                     break;
                 }
+                // A version not known here, in either place that is looked at:
+                // the pool has moved on, and an older label is not taken.
+                Err(error @ Error::Version(_)) => {
+                    label = Err(error);
+                    break;
+                }
                 // The first copy's reason is the one reported, unless the
                 // second is better news.
                 Err(error) if at == 0 => label = Err(error),
                 Err(_) => {}
             }
         }
-        let label = label?;
+        // A pool smaller than its device (the partition grew, or an image was
+        // copied to a larger one) has its second label inside the device.
+        let label = match label {
+            Err(error @ (Error::NotFormatted | Error::Device(_))) if options.search_for_label => {
+                find_second_label(&mut dev, verify).unwrap_or(Err(error))?
+            }
+            other => other?,
+        };
         if label.blocks > info.blocks {
             return Err(Error::Corrupt("the device is smaller than its label says"));
         }
         let geo = Geometry::new(label.blocks).ok_or(Error::Corrupt("label"))?;
-        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
 
         // Every slot of both rings; the newest first.
         let mut candidates: Vec<RootRecord> = Vec::new();
@@ -683,6 +820,10 @@ impl<D: BlockDevice> Fs<D> {
         let Some(newest) = candidates.first() else {
             return Err(unread.unwrap_or(Error::NotFormatted));
         };
+        // All of them: an older one is what is read when the newest does not.
+        if options.refuse_version_2 && candidates.iter().any(|record| record.version == VERSION_2) {
+            return Err(Error::Version(VERSION_2));
+        }
         // Features are judged on the newest root, whether or not its tree
         // reads: an older root does not say what the pool uses now.
         let unknown = newest.features[2] & !KNOWN_INCOMPAT;
@@ -754,9 +895,11 @@ impl<D: BlockDevice> Fs<D> {
                         give_up_runs: u64::MAX,
                         too_many: BTreeSet::new(),
                         left_unsaid: 0,
+                        given_up_for_room: 0,
                         target: None,
                         #[cfg(test)]
                         drop_tries: 0,
+                        spill_nodes: SPILL_NODES,
                         doubt: Some(Box::new(*record)),
                         made: 0,
                         stamp: Stamp::default(),
@@ -920,6 +1063,11 @@ impl<D: BlockDevice> Fs<D> {
         core::mem::take(&mut self.left_unsaid)
     }
 
+    /// [`PoolInfo::given_up_for_room`] alone, which costs nothing.
+    pub fn given_up_for_room(&self) -> u64 {
+        self.given_up_for_room
+    }
+
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the
@@ -942,6 +1090,8 @@ impl<D: BlockDevice> Fs<D> {
             rolled_back_from: self.rolled_back_from,
             failed: self.failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
+            given_up_for_room: self.given_up_for_room,
+            oldest_commit: self.commits.first().copied().unwrap_or(self.vol.head),
         }
     }
 
@@ -1599,6 +1749,13 @@ impl<D: BlockDevice> Fs<D> {
         (content, items)
     }
 
+    /// The runs of adjoining blocks that are free or waiting for reuse, for
+    /// the test of the file service's heap.
+    #[doc(hidden)]
+    pub fn free_pieces(&self) -> u64 {
+        self.st.space.pieces()
+    }
+
     /// The bytes of tree nodes that checkpoints of this open pool have written,
     /// without the pool's own tables, whose old nodes no version keeps.
     pub fn tree_bytes(&self) -> u64 {
@@ -2129,6 +2286,38 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// Writes the pool tree's changed nodes where there are more than may be
+    /// held, and flushes: they are written again, in the same places, if they
+    /// change again, and no block is written twice between flushes.
+    fn write_early(&mut self, k: u64) -> Result<(), Error> {
+        // A node written early keeps its place and must never be released,
+        // which would make the place free at once: only a frozen tree does
+        // not merge, remove or give up its root.
+        assert!(self.pool.frozen, "nodes written early from a tree that may release them");
+        self.st.held_peak = self.st.held_peak.max(self.st.held);
+        if self.st.held <= self.spill_nodes {
+            return Ok(());
+        }
+        let (_, nodes) = self.pool.flush(&mut self.st, k)?;
+        self.st.written.pool_node_bytes += nodes * NODE as u64;
+        self.st.sync()?;
+        self.st.written.flushes += 1;
+        self.st.held = 0;
+        Ok(())
+    }
+
+    /// For a test: the bound of [`SPILL_NODES`].
+    #[doc(hidden)]
+    pub fn set_spill_nodes(&mut self, most: usize) {
+        self.spill_nodes = most;
+    }
+
+    /// For a test: the most changed nodes a checkpoint held after an entry.
+    #[doc(hidden)]
+    pub fn held_peak(&self) -> usize {
+        self.st.held_peak
+    }
+
     fn checkpoint_now(&mut self) -> Result<u64, Error> {
         let k = self.next();
         // An instance's first writes may go over blocks the last one wrote and
@@ -2175,6 +2364,8 @@ impl<D: BlockDevice> Fs<D> {
         // The free and waiting tables describe the pool tree's own nodes
         // too, so writing them is repeated until nothing changes.
         self.pool.frozen = true;
+        self.st.writing = Some(k);
+        self.st.held = self.pool.dirty_nodes() as usize;
         let mut rounds = 0;
         loop {
             for pointer in core::mem::take(&mut self.pool.freed) {
@@ -2190,6 +2381,7 @@ impl<D: BlockDevice> Fs<D> {
                     Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
                     None => self.pool.delete(&mut self.st, &at)?,
                 };
+                self.write_early(k)?;
             }
             for ((sequence, start), now) in waiting {
                 let at = key(table::WAITING, &[sequence, start], &[]);
@@ -2197,6 +2389,7 @@ impl<D: BlockDevice> Fs<D> {
                     Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
                     None => self.pool.delete(&mut self.st, &at)?,
                 };
+                self.write_early(k)?;
             }
             rounds += 1;
             if rounds > 100_000 {
@@ -2205,6 +2398,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.pool.frozen = false;
         let (root, nodes) = self.pool.flush(&mut self.st, k)?;
+        self.st.writing = None;
         self.st.written.pool_node_bytes += nodes * NODE as u64;
 
         self.st.sync()?;
@@ -2392,7 +2586,10 @@ impl<D: BlockDevice> Fs<D> {
                     self.drop_tries += 1;
                 }
                 match self.drop_commit(oldest) {
-                    Ok(_) => dropped += 1,
+                    Ok(_) => {
+                        dropped += 1;
+                        self.given_up_for_room += 1;
+                    }
                     // Not until what waits is free.
                     Err(Error::NoSpace) => {
                         refused.insert(oldest);

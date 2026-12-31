@@ -1,0 +1,16 @@
+# The first program built with `std` for Nacre (docs/plan-rust-std.md, S0).
+# A workspace of its own: it has its own compiler (../rust-toolchain.toml).
+[package]
+name = "hello"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = true
+
+[workspace]

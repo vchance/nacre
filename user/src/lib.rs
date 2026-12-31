@@ -8,6 +8,45 @@ extern crate alloc;
 
 pub use nacre_rt::*;
 
+#[doc(hidden)]
+pub use nacre_rt as __rt;
+
+/// The entry point, as `nacre_rt::program!`, with what a program that holds no
+/// print capability needs to say anything: the console its parent lent it
+/// (`link::shell::LENT_CONSOLE`), which is what the shell does for the programs
+/// it starts, and a code for its parent if its version check fails. A program
+/// that has a capability is not changed.
+#[macro_export]
+macro_rules! program {
+    ($main:path) => {
+        $crate::__rt::program!($main, $crate::early);
+    };
+}
+
+/// The argument of the program, for what ends it if its version check fails.
+static ARGUMENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Run by `program!` before the version check.
+pub fn early(argument: usize) {
+    fn out(bytes: &[u8]) -> bool {
+        // A console that was taken back has nobody to tell: the text is lost.
+        terminal::Client { endpoint: link::shell::LENT_CONSOLE }.write(bytes).is_ok()
+    }
+    fn mismatch() -> ! {
+        let argument = ARGUMENT.load(core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `argument` is what the program was started with, which
+        // `adopt` takes: 0 or the block of a parent that prepared one.
+        if let Some(start) = unsafe { start::adopt(argument) } {
+            // SAFETY: `start` is this program's own.
+            unsafe { start::exit(&start, start::VERSION_MISMATCH) }
+        }
+        exit()
+    }
+    ARGUMENT.store(argument, core::sync::atomic::Ordering::Relaxed);
+    set_sink(out);
+    set_mismatch(mismatch);
+}
+
 #[cfg(all(feature = "net-crash-test", any(feature = "nvme-write", feature = "nvme-zero")))]
 compile_error!("net-crash-test is never in a build that writes a drive");
 pub mod blockserve;

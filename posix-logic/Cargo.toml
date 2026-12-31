@@ -8,3 +8,17 @@ description = "What the C boundary decides, apart from it: the calendar, `strfti
 
 [lib]
 bench = false
+
+[dependencies]
+# The file service's protocol.
+nacre-files = { path = "../files" }
+# And the stick reader's.
+nacre-stick = { path = "../stick" }
+
+[dev-dependencies]
+# The engine that the library's requests are tested against.
+nacre-fs = { path = "../fs" }
+# For the stick volumes the tests build (`fat/tests/common`).
+nacre-gpt = { path = "../gpt" }
+nacre-blk = { path = "../blk" }
+nacre-fat = { path = "../fat" }

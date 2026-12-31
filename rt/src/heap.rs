@@ -3,7 +3,9 @@
 //! Memory comes from the kernel in memory objects, mapped one after another
 //! from 256 GiB into program memory, or a random place (`aslr.rs`), up, each twice the size of the last, or as large as the
 //! request that needs it: one object whatever the size, so a heap of any
-//! size takes few of the program's capability slots (the 2 MiB an object
+//! size takes few of the program's capability slots; where the budget does not
+//! pay for so large an object, one of half that, or of half again
+//! (`blocks::largest_object`) (the 2 MiB an object
 //! could have, and the 1 GiB the heap could reach, are gone: `docs/limits.md`
 //! 4.4 step 4). What a program can have is what its budget pays for: the
 //! pages, a page for every 512 of them for the object's tree, and the page
@@ -34,7 +36,7 @@ pub(crate) fn set_base(base: usize) {
         }
     })
 }
-use crate::blocks::{Blocks, PAGE};
+use crate::blocks::{Blocks, PAGE, largest_object};
 
 const FIRST_GROWTH: usize = 16;
 
@@ -90,32 +92,19 @@ impl Heap {
 /// Maps at least `bytes` more, in as few memory objects as it can.
 fn grow(growth: &mut usize, blocks: &mut Blocks, bytes: usize) -> bool {
     let needed = bytes.div_ceil(PAGE);
-    let mut pages = (*growth).max(needed);
-    let fits = |pages: usize| pages <= (START.load(Relaxed) + ROOM - blocks.end()) / PAGE;
-    if !fits(needed) {
-        return false;
-    }
-    if !fits(pages) {
-        pages = needed;
-    }
-    let slot = match allocate(pages) {
-        Ok(slot) => slot,
-        // Near the end of the budget, ask for only what is needed.
-        Err(_) if pages > needed => {
-            pages = needed;
-            match allocate(pages) {
-                Ok(slot) => slot,
-                Err(_) => return false,
-            }
+    let end = blocks.end();
+    let room = (START.load(Relaxed) + ROOM - end) / PAGE;
+    let taken = largest_object(*growth, needed, room, |pages| {
+        let Ok(slot) = allocate(pages) else { return false };
+        if map(slot, Addr::fixed(end)).is_err() {
+            // The budget paid for the pages and cannot pay for their page
+            // tables: the pages go back.
+            let _ = delete(slot);
+            return false;
         }
-        Err(_) => return false,
-    };
-    if map(slot, Addr::fixed(blocks.end())).is_err() {
-        // The budget paid for the pages and cannot pay for their page
-        // tables: the pages go back.
-        let _ = delete(slot);
-        return false;
-    }
+        true
+    });
+    let Some(pages) = taken else { return false };
     // SAFETY: just mapped there, writable, and nothing else is given these
     // addresses.
     unsafe { blocks.mapped(pages * PAGE) };

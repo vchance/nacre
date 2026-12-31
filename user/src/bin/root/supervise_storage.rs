@@ -364,6 +364,7 @@ fn start_files_instance(
         let _ = delete(driver_node);
         return None;
     };
+    println!("root: the file service (instance {instance}) has {} MiB", files_pages() / 256);
     let running = FilesInstance { domain, budget, node, driver_node, instance };
     if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
         println!("root: could not ask to be told of the end of the file service");

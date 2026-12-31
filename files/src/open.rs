@@ -40,10 +40,15 @@ impl core::fmt::Display for Refusal {
             Self::NotOurs => f.write_str("it holds no pool, and it is not to be formatted this way"),
             Self::ReadOnly => f.write_str("it takes no writes, and holds no pool"),
             Self::TooSmall => f.write_str("it is too small to be a pool"),
-            Self::Foreign => f.write_str("a label block holds something that is not a Nacre label of this partition"),
-            Self::Checkpointed => f.write_str("a root ring is not empty and no root reads"),
+            Self::Foreign => f.write_str(
+                "a label block holds something that is not a Nacre label of this partition (if it was a pool, `nacre-fs` on another machine can look for its second label)",
+            ),
+            Self::Checkpointed => {
+                f.write_str("a root ring is not empty and no root reads (`nacre-fs` on another machine can look for the pool's second label)")
+            }
             Self::NotBlank => f.write_str("it holds data and no Nacre label"),
             Self::Unread(error) => write!(f, "it could not be read: {error:?}"),
+            Self::Pool(Error::Version(version)) => write!(f, "the pool on it is of format version {version}, which this service does not serve"),
             Self::Pool(error) => write!(f, "the pool on it does not open: {error:?}"),
         }
     }
@@ -147,7 +152,7 @@ pub const GIVE_UP_RUNS: u64 = 16 << 10;
 /// How the service opens its pool: its node cache is bounded from the first
 /// node read, for the service has a bounded heap.
 pub(crate) fn options() -> OpenOptions {
-    OpenOptions { cache_limit: Some(nacre_fs::CACHE_BYTES), ..OpenOptions::default() }
+    OpenOptions { cache_limit: Some(nacre_fs::CACHE_BYTES), refuse_version_2: true, ..OpenOptions::default() }
 }
 
 /// What [`open_pool`] is to do, decided before any pool is held: a program's

@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
+use crate::{decode_entries, flag, op, Entry, Facts, Status, BUFFER, FACTS_MAX, LATER_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
 
 /// Why a call brought no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +36,12 @@ pub trait Link {
 pub fn give_back(revoke: impl FnOnce(), delete: impl FnOnce()) {
     revoke();
     delete();
+}
+
+/// Takes a grant back, with no session and no buffer: the reader that knows
+/// it gives it up, with the program's buffer.
+pub fn ungrant(link: &mut impl Link, number: u64) -> Result<(), Error> {
+    answered(link, op::UNGRANT, [number, 0, 0, 0], false).map(drop)
 }
 
 /// Why something was not done.
@@ -73,6 +79,8 @@ pub struct Client<L> {
     number: u64,
     /// The volume was put away cleanly.
     clean: bool,
+    /// The volume has the mark for saves, as a kernel that saves says.
+    marked: bool,
     /// What `OPEN` said of the volume.
     facts: Facts,
     /// The USB port, 0 where it was not said.
@@ -81,9 +89,11 @@ pub struct Client<L> {
     size: Option<u32>,
     /// The call that brought no answer.
     finished: Option<Failed>,
+    /// Which folder of a grant the paths are below.
+    root: u64,
 }
 
-fn answered<L: Link>(link: &mut L, label: u32, words: [u64; 4], give: bool) -> Result<[u64; 4], Error> {
+pub(crate) fn answered<L: Link>(link: &mut L, label: u32, words: [u64; 4], give: bool) -> Result<[u64; 4], Error> {
     let (label, words) = link.call(label, words, give).map_err(Error::Call)?;
     match Status::of(label) {
         Some(Status::Ok) => Ok(words),
@@ -120,7 +130,48 @@ impl<L: Link> Client<L> {
         let held = &mut held[..length as usize];
         link.take(held);
         let facts = Facts::decode(held).ok_or((Error::Answer, port))?;
-        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, facts, port, size: None, finished: None })
+        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, marked: flags & flag::MARKED != 0, facts, port, size: None, finished: None, root: 0 })
+    }
+
+    /// A program's session, on the capability the shell made for it: it
+    /// brings the buffer. Nothing is said of the volume.
+    pub fn attach(mut link: L) -> Result<Self, Error> {
+        let [number, ..] = answered(&mut link, op::ATTACH, [VERSION, 0, 0, 0], true)?;
+        if number == 0 {
+            return Err(Error::Answer);
+        }
+        Ok(Client { link, number, clean: true, marked: false, facts: Facts::default(), port: 0, size: None, finished: None, root: 0 })
+    }
+
+    /// Which folder of a program's grant the paths of the next requests are
+    /// below. The shell's session has one, the volume's root.
+    pub fn below(&mut self, root: u64) {
+        self.root = root;
+    }
+
+    /// Hands the folders at `paths` to a program, under `number`, which is
+    /// the badge to put on its capability: above every number used before,
+    /// as the time is. What is not answered may still have been made: take
+    /// `number` back.
+    pub fn grant(&mut self, paths: &[&[u8]], number: u64) -> Result<(), Error> {
+        self.going()?;
+        let mut bytes = Vec::new();
+        for path in paths {
+            if path.len() > MAX_PATH {
+                return Err(Error::Path);
+            }
+            bytes.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(path);
+        }
+        if bytes.len() > BUFFER {
+            return Err(Error::Path);
+        }
+        self.link.put(&bytes);
+        let [made, ..] = self.ask(op::GRANT, [bytes.len() as u64, paths.len() as u64, number])?;
+        if made != number {
+            return Err(Error::Answer);
+        }
+        Ok(())
     }
 
     /// What tells this volume from others, as it was found when it was opened.
@@ -144,6 +195,31 @@ impl<L: Link> Client<L> {
     /// Whether the volume was put away cleanly.
     pub fn clean(&self) -> bool {
         self.clean
+    }
+
+    /// Whether a file may be saved to the volume, as far as its mark goes.
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// Asks `usbread` to make way for a save to this volume, and gives back
+    /// what tells the volume from others, for [`crate::save::Saving::begin`].
+    /// After `Ok` the session is over, and is to be dropped: the file goes to
+    /// `usbput` over a link, and in a buffer, that `usbread` never had.
+    /// With [`Status::TooOften`] comes in how many minutes to try again, else 0;
+    /// the session goes on.
+    pub fn save(&mut self) -> Result<Facts, (Error, u64)> {
+        self.going().map_err(|error| (error, 0))?;
+        let (label, words) = self.link.call(op::SAVE, [self.number, 0, 0, 0], false).map_err(|failed| (Error::Call(failed), 0))?;
+        match Status::of(label) {
+            Some(Status::Ok) => {
+                self.finished = Some(Failed::Gone);
+                Ok(self.facts.clone())
+            }
+            Some(Status::TooOften) => Err((Error::Status(Status::TooOften), words[0].clamp(1, LATER_MAX))),
+            Some(status) => Err((Error::Status(status), 0)),
+            None => Err((Error::Answer, 0)),
+        }
     }
 
     /// Before the buffer is touched or anything asked.
@@ -179,7 +255,7 @@ impl<L: Link> Client<L> {
     /// pieces ends, and gathers no more than a folder holds.
     pub fn list(&mut self, path: &[u8], from: u32) -> Result<(Vec<Entry>, Option<u32>), Error> {
         let length = self.put_path(path)?;
-        let [count, bytes, next, _] = self.ask(op::LIST, [length, u64::from(from), 0])?;
+        let [count, bytes, next, _] = self.ask(op::LIST, [length, u64::from(from), self.root])?;
         if bytes > BUFFER as u64 {
             return Err(Error::Answer);
         }
@@ -201,7 +277,7 @@ impl<L: Link> Client<L> {
     pub fn file(&mut self, path: &[u8]) -> Result<u32, Error> {
         self.size = None;
         let length = self.put_path(path)?;
-        let [size, ..] = self.ask(op::FILE, [length, 0, 0])?;
+        let [size, ..] = self.ask(op::FILE, [length, self.root, 0])?;
         let size = u32::try_from(size).ok().filter(|&size| size <= MAX_FILE).ok_or(Error::Answer)?;
         self.size = Some(size);
         Ok(size)

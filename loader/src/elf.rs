@@ -338,6 +338,42 @@ impl<'a> Image<'a> {
         Ok(Image { slide, ..*self })
     }
 
+    /// This image, of [`parse_needing`] and already moved, with `table` to
+    /// write into it: entries of 24 bytes as of `DT_RELA`, each an address as
+    /// linked and, in the third word, a value to which the slide is added.
+    /// They are in ascending order, and each in the file bytes of a writable
+    /// segment.
+    pub fn with_relocations<'b>(self, table: &'b [u8]) -> Result<Image<'b>, ElfError>
+    where
+        'a: 'b,
+    {
+        if !self.moving.position_independent || !table.len().is_multiple_of(RELA) {
+            return Err(ElfError::RelocationTable);
+        }
+        // The one that is read-only once written is among them.
+        let relro = self.moving.relro;
+        let mut writable = Image { slide: 0, ..self }
+            .segments()
+            .filter(move |s| s.access == Access::ReadWrite || Some(s.address) == relro);
+        let mut under = writable.next();
+        let mut above = 0;
+        for entry in table.chunks_exact(RELA) {
+            let target = word(entry, 0);
+            let end = target.checked_add(WORD).ok_or(ElfError::RelocationTarget)?;
+            if !target.is_multiple_of(WORD) || target < above {
+                return Err(ElfError::RelocationTarget);
+            }
+            above = end;
+            while under.is_some_and(|s| s.address + s.data.len() as u64 <= target) {
+                under = writable.next();
+            }
+            if !under.is_some_and(|s| target >= s.address && end <= s.address + s.data.len() as u64) {
+                return Err(ElfError::RelocationTarget);
+            }
+        }
+        Ok(Image { moving: Moving { relocations: table, ..self.moving }, ..self })
+    }
+
     /// The loadable segments of non-zero size, in the order of the program
     /// headers, which is ascending order of address.
     pub fn segments(&self) -> Segments<'a> {
@@ -455,6 +491,10 @@ pub fn headers(image: &[u8], machine: u16) -> Result<(u16, &[u8]), ElfError> {
 
 /// Checks `image`, built for `machine`, against `limits`.
 pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image<'a>, ElfError> {
+    read(image, machine, limits, false)
+}
+
+fn read<'a>(image: &'a [u8], machine: u16, limits: &Limits, needing: bool) -> Result<Image<'a>, ElfError> {
     if !limits.valid() {
         return Err(ElfError::BadLimits);
     }
@@ -485,7 +525,9 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
         return Err(ElfError::Entry);
     }
     let moving = if kind == ET_DYN {
-        moving(image, table, machine, limits)?
+        moving(image, table, machine, limits, needing)?
+    } else if needing {
+        return Err(ElfError::Needs);
     } else {
         Moving {
             position_independent: false,
@@ -503,6 +545,13 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
     })
 }
 
+/// As [`parse`], of a position independent program that needs libraries, whose
+/// starter finds what goes into it: its dynamic section is not read, and it has
+/// no relocations until [`Image::with_relocations`].
+pub fn parse_needing<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image<'a>, ElfError> {
+    read(image, machine, limits, true)
+}
+
 /// The relocations and the read-only-once-relocated segment of a position
 /// independent image whose `PT_LOAD` headers, in `headers`, have been checked.
 fn moving<'a>(
@@ -510,6 +559,7 @@ fn moving<'a>(
     headers: &'a [u8],
     machine: u16,
     limits: &Limits,
+    needing: bool,
 ) -> Result<Moving<'a>, ElfError> {
     let mut dynamic = None;
     let mut relro = None;
@@ -551,6 +601,7 @@ fn moving<'a>(
         }
     };
 
+    let dynamic = dynamic.filter(|_| !needing);
     let (mut at, mut size, mut entry) = (None, None, None);
     for pair in dynamic.unwrap_or(&[]).chunks_exact(16) {
         let value = word(pair, 8);

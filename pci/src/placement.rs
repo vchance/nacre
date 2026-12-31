@@ -103,20 +103,46 @@ pub fn judge(
     machine: impl IntoIterator<Item = Span>,
     others: impl IntoIterator<Item = Span>,
 ) -> Result<(), Refusal> {
+    judge_met(bar, ram, machine, others).map_err(|(why, _)| why)
+}
+
+/// As [`judge`], and a refusal that lies on a listed range says which: the
+/// range of `ram`, `machine` or `others` that was met (the first), for the log.
+/// A refusal for the BAR itself (no size, a wrap) has none.
+pub fn judge_met(
+    bar: Span,
+    ram: impl IntoIterator<Item = Span>,
+    machine: impl IntoIterator<Item = Span>,
+    others: impl IntoIterator<Item = Span>,
+) -> Result<(), (Refusal, Option<Span>)> {
     if bar.1 == 0 {
-        return Err(Refusal::Unsized);
+        return Err((Refusal::Unsized, None));
     }
-    let span = pages(bar).ok_or(Refusal::Wraps)?;
-    if ram.into_iter().any(|r| meets(span, r)) {
-        return Err(Refusal::Ram);
+    let span = pages(bar).ok_or((Refusal::Wraps, None))?;
+    if let Some(r) = ram.into_iter().find(|&r| meets(span, r)) {
+        return Err((Refusal::Ram, Some(r)));
     }
-    if machine.into_iter().any(|r| meets(span, r)) {
-        return Err(Refusal::Machine);
+    if let Some(r) = machine.into_iter().find(|&r| meets(span, r)) {
+        return Err((Refusal::Machine, Some(r)));
     }
-    if others.into_iter().any(|r| meets_other(bar, span, r)) {
-        return Err(Refusal::Neighbour);
+    if let Some(r) = others.into_iter().find(|&r| meets_other(bar, span, r)) {
+        return Err((Refusal::Neighbour, Some(r)));
     }
     Ok(())
+}
+
+/// What a neighbour BAR that was read and not measured is taken to be when
+/// judging `bar`. A BAR smaller than a page is never given out, so a page
+/// that holds only it and unmeasured ones gives nothing away: such a
+/// neighbour is compared by where it begins, as one byte, and is judged again
+/// at its own claim, measured, against this one's true size. Against a BAR of
+/// a page or more it is what `at_most` says, as before.
+pub fn unmeasured_beside(bar: Span, neighbour: Span) -> Span {
+    if bar.1 != 0 && u128::from(bar.1) < PAGE {
+        (neighbour.0, neighbour.1.min(1))
+    } else {
+        neighbour
+    }
 }
 
 /// The most a BAR at `base` whose size is not known can be: a page, or less

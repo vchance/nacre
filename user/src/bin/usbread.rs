@@ -23,7 +23,7 @@ use core::sync::atomic::{fence, Ordering};
 use nacre_blk::{answer, op};
 use nacre_fat::MAX_TRANSFER;
 use nacre_stick::disk::{Disk, Wire};
-use nacre_stick::server::{Buffer, Limit, Server};
+use nacre_stick::server::{Buffer, Limit, Server, BUFFERS};
 use nacre_stick::Status;
 use user::stick::{wiring, BUFFER};
 use user::{
@@ -32,8 +32,10 @@ use user::{
 
 /// The block session's buffer.
 const AT: Spot = user::spot!(0xb000_0000, PAGES * 4096);
-/// The caller's buffer.
+/// The callers' buffers, each in a place of its own ([`Server::takes`]): the
+/// shell's in the first, then the programs'.
 const CALLER: Spot = user::spot!(0xb800_0000, 64 << 20);
+const APART: usize = 1 << 20;
 /// The block session's buffer: one transfer of the FAT code.
 const PAGES: usize = MAX_TRANSFER / 4096;
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -46,9 +48,13 @@ fn main(argument: usize) {
     for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE, wiring::UNREADABLE] {
         user::slots::reserve(slot);
     }
+    #[cfg(feature = "stick-save")]
+    user::slots::reserve(wiring::SWITCH);
     #[cfg(feature = "usb-crash-test")]
     user::slots::reserve(wiring::TEST);
-    // The argument is the USB port of the stick, as `usb-net=` writes one.
+    // The argument is the USB port of the stick, as `usb-net=` writes one; in
+    // a kernel that saves to sticks, above its 32 bits, the second since the
+    // start of the clock before which no save may be asked for.
     if let Err(what) = run(argument as u64) {
         println!("usbread: WRONG, {what}");
     }
@@ -97,33 +103,37 @@ impl Wire for Driver {
     }
 }
 
-/// The caller's buffer, mapped at `CALLER` while this is there.
+/// A caller's buffer, mapped in its place of `CALLER` while this is there.
 struct Theirs {
     slot: u64,
+    /// Where it is, from `CALLER`.
+    from: usize,
 }
 
 /// A copy that found the buffer gone. One that faulted elsewhere is this
 /// program's own fault, which would have ended it.
 fn lost(lost: guarded::Lost) {
-    assert!(lost.within(CALLER.here(), BUFFER), "usbread: a copy went outside the caller's buffer");
+    assert!(lost.within(CALLER.here(), BUFFERS * APART), "usbread: a copy went outside the callers' buffers");
 }
 
 impl Theirs {
     /// Maps the memory in `slot`, if it is 16 pages of memory; else the
     /// capability is given up.
-    fn map(slot: u64) -> Option<Theirs> {
-        if map(slot, CALLER.at(BUFFER)).is_err() {
+    fn map(slot: u64, place: usize) -> Option<Theirs> {
+        let from = place * APART;
+        if map(slot, CALLER.part(from, BUFFER)).is_err() {
             let _ = delete(slot);
             return None;
         }
-        let theirs = Theirs { slot };
+        let theirs = Theirs { slot, from };
+        let start = CALLER.here() + from;
         let mut last = [0];
-        // SAFETY: what is mapped at `CALLER` is the caller's object, and
-        // nothing is past it: the copies are the guarded ones.
-        let whole = unsafe { guarded::copy_in((CALLER.here() + BUFFER - 1) as *const u8, &mut last) }.is_ok();
+        // SAFETY: what is mapped there is the caller's object, and nothing is
+        // past it: the copies are the guarded ones.
+        let whole = unsafe { guarded::copy_in((start + BUFFER - 1) as *const u8, &mut last) }.is_ok();
         // A longer one would take more of this program's address space.
         // SAFETY: as above.
-        let longer = unsafe { guarded::reaches_past(CALLER.here(), BUFFER) };
+        let longer = unsafe { guarded::reaches_past(start, BUFFER) };
         (whole && !longer).then_some(())?;
         Some(theirs)
     }
@@ -134,13 +144,13 @@ impl Buffer for Theirs {
         let len = into.len().min(BUFFER);
         // SAFETY: `len` bytes of the caller's buffer at `CALLER`, or gone,
         // which the copy answers; `into` is this program's own.
-        unsafe { guarded::copy_in(CALLER.here() as *const u8, &mut into[..len]) }.map_err(lost)
+        unsafe { guarded::copy_in((CALLER.here() + self.from) as *const u8, &mut into[..len]) }.map_err(lost)
     }
 
     fn copy_out(&mut self, from: &[u8]) -> Result<(), ()> {
         let len = from.len().min(BUFFER);
         // SAFETY: as in `copy_in`, written this time.
-        unsafe { guarded::copy_out(&from[..len], CALLER.here() as *mut u8) }.map_err(lost)
+        unsafe { guarded::copy_out(&from[..len], (CALLER.here() + self.from) as *mut u8) }.map_err(lost)
     }
 }
 
@@ -219,7 +229,12 @@ fn run(port: u64) -> Result<(), &'static str> {
     let number = clock();
     let limit = Limit::new(&clock);
     let mut server = Server::new(&disk, &limit, number);
-    server.set_port(port);
+    server.set_port(port & 0xffff_ffff);
+    #[cfg(feature = "stick-save")]
+    {
+        server.set_saves(nacre_stick::MARKER);
+        server.no_saves_before((port >> 32).saturating_mul(1_000_000_000));
+    }
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");
     // Before anybody asks: a stick that cannot be read makes way for another.
@@ -241,24 +256,33 @@ fn run(port: u64) -> Result<(), &'static str> {
         let (message, badge) = (incoming.message, incoming.badge);
         let slot = message.slots[0];
         let came = (slot != NO_SLOT).then(|| u64::from(slot));
-        if !message.called() || message.label != nacre_stick::op::OPEN {
+        if !message.called() {
             if let Some(slot) = came {
                 let _ = delete(slot);
             }
-            if !message.called() {
-                continue;
-            }
+            continue;
         }
-        let brought = came.filter(|_| message.label == nacre_stick::op::OPEN).and_then(|slot| {
-            // The one before is mapped where the new one goes.
-            server.end();
-            Theirs::map(slot)
+        // Which calls of which badge bring a buffer is the server's to say,
+        // and it gives the one before up.
+        let brought = came.and_then(|slot| match server.takes(badge, message.label) {
+            Some(place) => Theirs::map(slot, place),
+            None => {
+                let _ = delete(slot);
+                None
+            }
         });
         #[cfg(feature = "usb-crash-test")]
-        harm(message.label, message.words, &mut armed);
+        if badge == 0 {
+            harm(message.label, message.words, &mut armed);
+        }
         let (status, words) = server.handle(badge, message.label, message.words, brought);
         // A caller that has ended is not there to hear it.
         let _ = reply(answer_slot, &Message::new(status as u32, words));
+        // Once the shell knows: the root task ends this program then.
+        #[cfg(feature = "stick-save")]
+        if server.leaving() {
+            let _ = signal(wiring::SWITCH);
+        }
         if disk.borrow().changed() {
             return Err("the disk is not the one the session began on");
         }

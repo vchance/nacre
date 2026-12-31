@@ -305,7 +305,17 @@ fn a_name_with_blanks_goes_in_quotes() {
     assert_eq!(parse(b"copy"), Err(ParseError::Missing));
     assert_eq!(parse(b"copy a"), Err(ParseError::Missing));
     assert_eq!(parse(b"copy \"a b\""), Err(ParseError::Missing));
-    assert_eq!(parse(b"copy a b c"), Err(ParseError::Extra));
+    // More than one file: each is as if typed alone, and the last path says where to.
+    let all = |line: &'static [u8]| match parse(line) {
+        Ok(Command::CopyAll(from, to)) => (from.each().collect::<Vec<_>>(), to),
+        other => panic!("{other:?}"),
+    };
+    let root = |volume| Destination { volume: Some(volume), path: "", into: true };
+    assert_eq!(all(b"copy a b c"), (vec![at("a"), at("b")], Destination { volume: None, path: "c", into: false }));
+    assert_eq!(all(b"copy  /x/a.txt \"a b\"\tc  S:  "), (vec![at("x/a.txt"), at("a b"), at("c")], root("S")));
+    assert_eq!(all(b"copy v:a b v:"), (vec![At { volume: Some("v"), path: "a" }, at("b")], root("v")));
+    assert_eq!(parse(b"copy a / S:"), Err(ParseError::Missing));
+    assert_eq!(parse(b"copy a \"b S:"), Err(ParseError::Quote));
     assert_eq!(parse(b"copy / b"), Err(ParseError::Missing));
     // No blank between the quotes, or no quote at a word's end: as typed.
     assert_eq!(parse(b"show \"a\""), Ok(Command::File(FileCommand::Show(at("\"a\"")))));
@@ -614,7 +624,7 @@ fn a_folders_ending_slash_is_not_a_files() {
 
 #[test]
 fn run_of_a_file_takes_arguments_and_memory() {
-    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], libs: [None; 4] }));
+    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], writes: 0, space: None, libs: [None; 4] }));
     assert_eq!(parse(b"run /bin/x"), launch("/bin/x", "", None));
     assert_eq!(parse(b"run /bin/x a \"b c\"  d"), launch("/bin/x", "a \"b c\"  d", None));
     assert_eq!(parse(b"run --mem 8M /x"), launch("/x", "", Some(8 << 20)));
@@ -631,9 +641,10 @@ fn run_of_a_file_takes_arguments_and_memory() {
     // More than the shell has at all.
     assert_eq!(parse(b"run --mem 17M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem 8M --mem 8M /x"), Err(ParseError::Option));
-    assert_eq!(parse(b"run --write /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --wrote /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --write /x"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --read /x"), Err(ParseError::Missing));
-    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, libs: [None; 4] }));
+    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, writes: 0, space: None, libs: [None; 4] }));
     assert_eq!(parse(b"run --read \"a b\" /x"), read("/x", [Some("a b"), None, None, None]));
     assert_eq!(parse(b"run --read /1 --read 2 demo"), read("demo", [Some("/1"), Some("2"), None, None]));
     assert_eq!(parse(b"run --read /words/ /x"), Err(ParseError::Read));
@@ -644,7 +655,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
     // `--lib`, as often as `--read` and as strict.
     let lib = |program, libs| {
-        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], libs }))
+        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs }))
     };
     assert_eq!(parse(b"run --lib /lib/v.so /x"), lib("/x", [Some("/lib/v.so"), None, None, None]));
     assert_eq!(parse(b"run --lib 1 --lib 2 demo"), lib("demo", [Some("1"), Some("2"), None, None]));
@@ -654,6 +665,39 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run --lib /x"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --lib 1 --lib 2 --lib 3 --lib 4 --lib 5 /x"), Err(ParseError::Option));
     assert_eq!(console::shell::words("a \"b c\"  d").collect::<Vec<_>>(), ["a", "b c", "d"]);
+}
+
+#[test]
+fn run_hands_over_what_may_be_written() {
+    use console::shell::write_refusal;
+    let launch = |reads, writes, space| {
+        Ok(Command::Launch(Launch { program: "/x", arguments: "", mem: None, reads, writes, space, libs: [None; 4] }))
+    };
+    let all = [Some("/a"), Some("/b"), Some("c"), Some("d")];
+    assert_eq!(parse(b"run --read /a --write /b --read c --write d /x"), launch(all, 0b1010, None));
+    let one = [Some("/a"), None, None, None];
+    assert_eq!(parse(b"run --write /a --space 1M /x"), launch(one, 1, Some(1)));
+    assert_eq!(parse(b"run --space 4G --write /a /x"), launch(one, 1, Some(4096)));
+    for refused in ["--space 0M", "--space 5G", "--space 4097M", "--space 64", "--space 1K", "--space M", "--space +1M"] {
+        assert_eq!(parse(format!("run --write /a {refused} /x").as_bytes()), Err(ParseError::Space), "{refused}");
+    }
+    assert_eq!(parse(b"run --read /a --space 8M /x"), Err(ParseError::Space));
+    assert_eq!(parse(b"run --write /a --space 8M --space 8M /x"), Err(ParseError::Option));
+    // Read and written are four together.
+    assert_eq!(parse(b"run --read 1 --read 2 --write 3 --write 4 --write 5 /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --write /a/ /x"), Err(ParseError::Read));
+    assert_eq!(parse(b"run --write vol/x /x"), Err(ParseError::Vol));
+    // A path that was left out: the next word is an option, not a path.
+    for line in ["run --write --space 1M /x", "run --read --write /a /x", "run --lib --mem 8M /x", "run --write vol:--x /x"] {
+        let expected = if line.contains("vol:") { Ok(()) } else { Err(ParseError::Dashes) };
+        assert_eq!(parse(line.as_bytes()).map(drop), expected, "{line}");
+    }
+    assert_eq!(parse(b"run --write ./--x /x").map(drop), Ok(()));
+    // Both answers to whether the laptop's writing build takes it.
+    assert!(write_refusal(true, false).is_some());
+    assert_eq!(write_refusal(true, true), None);
+    assert_eq!(write_refusal(false, false), None);
+    assert_eq!(write_refusal(false, true), None);
 }
 
 /// `docs/design-volumes.md` 6, rule by rule.
@@ -831,4 +875,68 @@ fn a_quote_inside_a_path_is_refused() {
     for taken in ["write \"v:my notes\" hello", "write a say \"this\"", "run /p --say=\"a b\""] {
         assert!(parse(taken.as_bytes()).is_ok(), "{taken}");
     }
+}
+
+#[test]
+fn the_library_commands() {
+    use console::shell::{Command, LibraryCommand, ParseError, parse};
+    let library = |line: &'static str| match parse(line.as_bytes()) {
+        Ok(Command::Library(command)) => Ok(command),
+        Ok(other) => panic!("{line}: {other:?}"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(library("library"), Ok(LibraryCommand::List));
+    assert_eq!(library("library list"), Ok(LibraryCommand::List));
+    assert_eq!(library("library needs /bin/png"), Ok(LibraryCommand::Needs("/bin/png")));
+    assert_eq!(library("library add photos:libz.so.1"), Ok(LibraryCommand::Add("photos:libz.so.1")));
+    assert_eq!(library("library allow libz.so.1 /bin/png"), Ok(LibraryCommand::Allow("libz.so.1", "/bin/png")));
+    assert_eq!(library("library allow libz.so.1 \"my prog\""), Ok(LibraryCommand::Allow("libz.so.1", "my prog")));
+    assert_eq!(library("library deny libz.so.1 any"), Ok(LibraryCommand::Deny("libz.so.1", "any")));
+    assert_eq!(library("library remove all"), Ok(LibraryCommand::Remove("all")));
+    for line in ["library add", "library allow x", "library deny x", "library remove", "library needs"] {
+        assert_eq!(library(line), Err(ParseError::Missing), "{line}");
+    }
+    assert_eq!(library("library forget x"), Err(ParseError::Unknown));
+    assert_eq!(library("library add a b"), Err(ParseError::Extra));
+    assert_eq!(library("library add lib/"), Err(ParseError::Slash));
+    // The list is the shell's own: no other command writes it, whatever the
+    // volume is called.
+    for line in ["write .nacre/libraries x", "write pool:.nacre/libraries x", "remove .nacre/libraries", "copy x .nacre/libraries", "rename x .nacre/libraries", "folder .nacre/x", "fetch https://x/ .nacre/libraries", "restore .nacre/libraries", "restore pool:.nacre/libraries 2", "keep .nacre/libraries", "keep off .nacre/libraries"] {
+        assert_eq!(parse(line.as_bytes()), Err(ParseError::Shells), "{line}");
+    }
+}
+
+#[test]
+fn keep_and_keep_off() {
+    fn file(line: &str) -> Result<FileCommand<'_>, ParseError> {
+        match parse(line.as_bytes()) {
+            Ok(Command::File(command)) => Ok(command),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+    assert!(matches!(file("keep a/b"), Ok(FileCommand::Keep(at, true)) if at.path == "a/b"));
+    assert!(matches!(file("keep off a/b"), Ok(FileCommand::Keep(at, false)) if at.path == "a/b"));
+    assert!(matches!(file("keep off"), Ok(FileCommand::Keep(at, true)) if at.path == "off"));
+    assert!(parse(b"keep").is_err());
+    assert!(parse(b"keep a b").is_err());
+    assert!(parse(b"keep off a b").is_err());
+    assert!(parse(b"keep .nacre/aliases").is_err());
+}
+
+/// What a program may store against what is free: twice the limit must fit, as
+/// a space grows to that with removals.
+#[test]
+fn a_program_s_space_fits_twice_over() {
+    use console::shell::{Space, space_for};
+    let blocks = |mib: u64| mib * 256;
+    assert_eq!(space_for(None, blocks(1000)), Space::Give(64));
+    assert_eq!(space_for(None, blocks(128)), Space::Give(64));
+    assert_eq!(space_for(None, blocks(127)), Space::Lowered(63));
+    assert_eq!(space_for(None, blocks(2)), Space::Lowered(1));
+    assert_eq!(space_for(None, blocks(1)), Space::Refused(0));
+    assert_eq!(space_for(Some(64), blocks(32)), Space::Refused(16));
+    assert_eq!(space_for(Some(16), blocks(32)), Space::Give(16));
+    assert_eq!(space_for(Some(4096), blocks(1 << 20)), Space::Give(4096));
+    assert_eq!(space_for(Some(1), 0), Space::Refused(0));
 }

@@ -84,29 +84,30 @@ const FOUR_GIB: u64 = 1 << 32;
 static LEVELS: AtomicU8 = AtomicU8::new(3);
 static FLUSH: AtomicBool = AtomicBool::new(false);
 
-/// A unit's registers, at their address in the kernel's map.
-struct Mmio(usize);
+/// A unit's registers, at their address in the kernel's map, and how many
+/// bytes of them the unit has.
+struct Mmio(usize, usize);
 
 impl Registers for Mmio {
     fn read32(&self, offset: usize) -> u32 {
-        assert!(offset < 4096 && offset % 4 == 0);
+        assert!(offset + 4 <= self.1 && offset % 4 == 0);
         // SAFETY: a register of a remapping unit: its page is below 4 GiB
         // and is not RAM, so the kernel maps it (`paging::init`); the
         // offset is in the page and aligned.
         unsafe { ((self.0 + offset) as *const u32).read_volatile() }
     }
     fn write32(&self, offset: usize, value: u32) {
-        assert!(offset < 4096 && offset % 4 == 0);
+        assert!(offset + 4 <= self.1 && offset % 4 == 0);
         // SAFETY: as in `read32`; `STATE` keeps a unit's sequences apart.
         unsafe { ((self.0 + offset) as *mut u32).write_volatile(value) }
     }
     fn read64(&self, offset: usize) -> u64 {
-        assert!(offset < 4096 && offset % 8 == 0);
+        assert!(offset + 8 <= self.1 && offset % 8 == 0);
         // SAFETY: as in `read32`.
         unsafe { ((self.0 + offset) as *const u64).read_volatile() }
     }
     fn write64(&self, offset: usize, value: u64) {
-        assert!(offset < 4096 && offset % 8 == 0);
+        assert!(offset + 8 <= self.1 && offset % 8 == 0);
         // SAFETY: as in `write32`.
         unsafe { ((self.0 + offset) as *mut u64).write_volatile(value) }
     }
@@ -241,6 +242,8 @@ struct Grouped {
 /// A unit the kernel drives.
 struct Driven {
     registers: usize,
+    /// The bytes of registers it has (at least a page).
+    size: usize,
     unit: vtd::Unit,
     segment: u16,
     /// The context tables: bus 0's, and those of the buses behind root
@@ -559,34 +562,51 @@ impl State {
         let bar = u64::from(high) << 32 | u64::from(low);
         let base = bar & !0xf;
         // The registers are whole pages, inside what the processor can
-        // address: an entry past that would fault.
+        // address: an entry past that would fault. The first page here, the
+        // others where they are judged.
         let width = __cpuid(0x8000_0008).eax & 0xff;
-        let past = base.saturating_add(share::USB_REGISTERS as u64) > 1 << width.min(52);
+        let past = base.saturating_add(4096) > 1 << width.min(52);
         let why = if command & 2 == 0 {
             Some(Unread::NotDecoding)
         } else if low & 1 != 0 || base == 0 || base % 4096 != 0 {
             Some(Unread::NoBar)
         } else if past {
             Some(Unread::TooHigh)
-        } else if self.judge_span(at, (base, share::USB_REGISTERS as u64), &[]).is_err() {
-            // The value just read is the one judged and the one used.
-            Some(Unread::OnMemory)
         } else {
             None
         };
         if let Some(why) = why {
             return (share::Usb::unread(why), command, bar);
         }
+        // Its size is not known before the claim, since measuring writes, and
+        // another controller's registers may begin 16 KiB further on. So what
+        // is judged is the range from its base to the end of the page that is
+        // read, just before, and not all that might be: with the base in it, a
+        // neighbour that begins in between is met too. The value read above is
+        // the one judged and the one used.
+        let refused = core::cell::Cell::new(false);
+        // Bytes from the base that were judged good.
+        let good = core::cell::Cell::new(0);
         let read = share::usb_check(interface, |offset| {
             assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
-            let at = base as usize + offset;
-            window::with_registers(0, at & !4095, |page| {
+            let place = base as usize + offset;
+            let page = place & !4095;
+            let bytes = page + 4096 - base as usize;
+            if refused.get() || bytes > good.get() && self.judge_span(at, (base, bytes as u64), &[]).is_err() {
+                refused.set(true);
+                return u32::MAX;
+            }
+            good.set(good.get().max(bytes));
+            window::with_registers(0, page, |page| {
                 // SAFETY: a memory BAR that its function decodes: device
                 // registers, mapped uncached for this read, and the offset is
                 // in the page. Only read.
-                unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
+                unsafe { page.add(place & 4095).cast::<u32>().read_volatile() }
             })
         });
+        if refused.get() {
+            return (share::Usb::unread(Unread::OnMemory), command, bar);
+        }
         (read, command, bar)
     }
 
@@ -659,7 +679,7 @@ impl State {
     fn collect(&mut self) {
         let State { units, functions, unattributed, flooded, .. } = self;
         for driven in units.iter_mut().flatten() {
-            let registers = Mmio(driven.registers);
+            let registers = Mmio(driven.registers, driven.size);
             let segment = driven.segment;
             let mut storming = [None; 4];
             driven.unit.faults(&registers, |fault| {
@@ -693,7 +713,7 @@ impl State {
             *flooded = true;
             for driven in units.iter().flatten() {
                 // The interrupt mask bit of the fault event control register.
-                Mmio(driven.registers).write32(0x38, 1 << 31);
+                Mmio(driven.registers, driven.size).write32(0x38, 1 << 31);
             }
         }
     }
@@ -723,7 +743,10 @@ enum Left {
 /// and the buses in `buses` get a context table.
 fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) -> Result<Driven, Left> {
     let described = dmar.units()[n];
-    if described.base.checked_add(4096).is_none_or(|end| end > FOUR_GIB) {
+    // The table's size: a page at least, and no more than the 32 KiB that a
+    // unit's registers can lie in, the fault records and the IOTLB included.
+    let size = (described.size as usize).clamp(4096, 0x8000);
+    if described.base.checked_add(size as u64).is_none_or(|end| end > FOUR_GIB) {
         return Err(Left::Address);
     }
     // Registers the firmware's table names must not be memory.
@@ -732,8 +755,9 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
         return Err(Left::Reserved);
     }
     let registers = DIRECT + described.base as usize;
-    let caps = Caps::read(&Mmio(registers));
+    let caps = Caps::read(&Mmio(registers, size));
     caps.usable(SPACES as u32).map_err(Left::Refused)?;
+    caps.within(size).map_err(Left::Refused)?;
     let levels = caps.levels().ok_or(Left::Levels)?;
     // One depth of tables for every space, whichever unit its device is
     // under: the first driven unit's.
@@ -770,7 +794,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
     if !caps.coherent() {
         FLUSH.store(true, Relaxed);
     }
-    unit.start(&Mmio(registers), &Frames, root, queue).map_err(Left::Failed)?;
+    unit.start(&Mmio(registers, size), &Frames, root, queue).map_err(Left::Failed)?;
     // Faults interrupt core 0, as a message in the compatibility format,
     // which a unit's own messages keep whatever is remapped (5.1.6).
     // An ID past 8 bits, which only x2APIC mode has, takes its bits 31:8 in
@@ -779,13 +803,14 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
     // 11.4.7.5. Below 256 the upper register is written 0.
     let core = timer::apic_id_of(0);
     unit.fault_interrupt(
-        &Mmio(registers),
+        &Mmio(registers, size),
         0xfee0_0000 | (core & 0xff) << 12,
         core & !0xff,
         ioapic::VECTOR as u32 + FAULT_LINE,
     );
     Ok(Driven {
         registers,
+        size,
         unit,
         segment: described.segment,
         contexts,
@@ -831,6 +856,19 @@ pub fn init() {
             }
         })
         .map(Space);
+    if let Some(Space(window)) = ecam {
+        // The firmware's word for how many buses there are: a BAR that lies in
+        // it is refused as on registers the kernel uses, whether or not the
+        // chipset decodes that many.
+        let _ = writeln!(
+            Console,
+            "pci: configuration window at {:#x} for {:#x}, buses {}..={} (BARs on it are refused)",
+            window.base(),
+            window.size(),
+            window.first_bus(),
+            window.last_bus()
+        );
+    }
     if ecam.is_some() {
         // What a BAR may lie in is not told apart by kind alone: the ranges
         // firmware lists as reserved or as I/O are in the log, so that a
@@ -1023,7 +1061,7 @@ pub fn init() {
                 let Some(driven) = unit else { continue };
                 let on = can(driven)
                     && frame().is_some_and(|table| {
-                        let registers = Mmio(driven.registers);
+                        let registers = Mmio(driven.registers, driven.size);
                         let on = driven.unit.remap_interrupts(&registers, &Frames, table, wide).is_ok();
                         if on {
                             driven.table = table;
@@ -1045,7 +1083,7 @@ pub fn init() {
                 let Some(driven) = units[unit].as_mut().filter(|driven| driven.table != 0) else {
                     continue;
                 };
-                let registers = Mmio(driven.registers);
+                let registers = Mmio(driven.registers, driven.size);
                 let core = timer::apic_id_of(0);
                 let mut levels = 0u64;
                 ioapic::remap(i, |line, vector, level| {
@@ -1436,7 +1474,7 @@ pub fn route_message(line: u32, apic: u32) {
         return;
     };
     let _ = driven.unit.interrupt(
-        &Mmio(driven.registers),
+        &Mmio(driven.registers, driven.size),
         &Frames,
         driven.table,
         line as usize,
@@ -1477,9 +1515,12 @@ impl State {
         if table == 0 {
             return None;
         }
-        let registers = self.units[unit].as_ref()?.registers;
+        let (registers, size) = {
+            let driven = self.units[unit].as_ref()?;
+            (driven.registers, driven.size)
+        };
         if self.units[unit].as_mut()?.unit.interrupt(
-            &Mmio(registers),
+            &Mmio(registers, size),
             &Frames,
             table,
             line as usize,
@@ -1489,7 +1530,7 @@ impl State {
         }
         if !program_message(self, index, line, msi) {
             let _ = self.units[unit].as_mut()?.unit.interrupt(
-                &Mmio(registers),
+                &Mmio(registers, size),
                 &Frames,
                 table,
                 line as usize,
@@ -1533,7 +1574,7 @@ impl State {
         }
         if let Some(driven) = self.units[armed.unit].as_mut() {
             let _ = driven.unit.interrupt(
-                &Mmio(driven.registers),
+                &Mmio(driven.registers, driven.size),
                 &Frames,
                 driven.table,
                 armed.line as usize,
@@ -1620,7 +1661,7 @@ pub fn route(line: u32, apic: u32) {
     // arrives, at the core it went to before.
     let _ = driven
         .unit
-        .interrupt(&Mmio(driven.registers), &Frames, driven.table, line as usize, Some(entry));
+        .interrupt(&Mmio(driven.registers, driven.size), &Frames, driven.table, line as usize, Some(entry));
 }
 
 /// The fault interrupt was taken: reads what the units recorded. Called by
@@ -1734,7 +1775,7 @@ fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u6
         let memory = !matches!(bar.kind, pci::BarKind::Io);
         let size = bar.size.unwrap_or(0);
         if memory && bar.address != 0 {
-            // A size not known is taken as a page at least.
+            // A size not known is taken as a page at most (`pci::at_most`).
             // Its true size: `pci::judge` rounds to pages, and a BAR of 128
             // bytes does not reach into the next page.
             *whole = (bar.address, if size == 0 { pci::at_most(bar.address) } else { size });
@@ -1750,7 +1791,7 @@ fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u6
 }
 
 /// The memory BARs `function` has as they stand in its registers now, as base
-/// and bytes (a page at least, its size being unmeasured): what other
+/// and bytes (a page at most, its size being unmeasured): what other
 /// functions' ranges are taken to be when they have not been measured.
 fn programmed(space: &Space, function: &pci::Function) -> [pci::Span; 6] {
     let mut spans = [(0, 0); 6];
@@ -1765,6 +1806,18 @@ fn programmed(space: &Space, function: &pci::Function) -> [pci::Span; 6] {
         }
     }
     spans
+}
+
+/// " (on {base}..{end})" for the log, or nothing.
+struct MetRange(Option<pci::Span>);
+
+impl core::fmt::Display for MetRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some((base, bytes)) => write!(f, " (on {base:#x} for {bytes:#x})"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl State {
@@ -1809,14 +1862,21 @@ impl State {
     /// not RAM of any kind, not the kernel's own registers, not another
     /// function's BAR. `own` are the other BARs of the same function. The one
     /// place that decides (`pci::judge`).
-    fn judge_span(&self, at: Address, span: pci::Span, own: &[pci::Span]) -> Result<(), pci::Refusal> {
+    fn judge_span(
+        &self,
+        at: Address,
+        span: pci::Span,
+        own: &[pci::Span],
+    ) -> Result<(), (pci::Refusal, Option<pci::Span>)> {
         let machine = self.machine_spans();
         let others = self.functions.iter().flatten().filter(|found| found.function.address != at);
         let others = others.flat_map(|found| {
             if found.shadow.iter().any(|&(_, bytes)| bytes != 0) {
                 found.shadow
             } else if let Some(space) = &self.ecam {
-                programmed(space, &found.function)
+                // Read and not measured: beside a BAR of less than a page it
+                // counts by where it begins (`pci::unmeasured_beside`).
+                programmed(space, &found.function).map(|other| pci::unmeasured_beside(span, other))
             } else {
                 [(0, 0); 6]
             }
@@ -1825,9 +1885,9 @@ impl State {
         // reserved bits.
         let width = __cpuid(0x8000_0008).eax & 0xff;
         if u128::from(span.0) + u128::from(span.1) > 1u128 << width.clamp(32, 52) {
-            return Err(pci::Refusal::Wraps);
+            return Err((pci::Refusal::Wraps, None));
         }
-        pci::judge(span, super::efi::ram_spans(true), machine, others.chain(own.iter().copied()))
+        pci::judge_met(span, super::efi::ram_spans(true), machine, others.chain(own.iter().copied()))
     }
 
     /// Decides, once, which of the function `index`'s measured BARs are given
@@ -1841,7 +1901,7 @@ impl State {
         bars: &mut [(u64, u64); 6],
         all: &[(u64, u64); 6],
         unknown: u8,
-    ) -> Option<(usize, pci::Refusal, pci::Span)> {
+    ) -> Option<(usize, pci::Refusal, pci::Span, Option<pci::Span>)> {
         let at = self.functions[index]?.function.address;
         if let Some(found) = self.functions[index].as_mut() {
             found.barred = false;
@@ -1853,11 +1913,11 @@ impl State {
             }
             let own: [pci::Span; 6] = core::array::from_fn(|m| if m == n { (0, 0) } else { all[m] });
             let span = if unknown & 1 << n != 0 { (all[n].0, 0) } else { all[n] };
-            let Err(why) = self.judge_span(at, span, &own) else {
+            let Err((why, met)) = self.judge_span(at, span, &own) else {
                 continue;
             };
             bars[n] = (0, 0);
-            first.get_or_insert((n, why, all[n]));
+            first.get_or_insert((n, why, all[n], met));
             if why == pci::Refusal::Neighbour {
                 // The other one is not given out either.
                 let clashing = |found: &Found| {
@@ -2168,11 +2228,14 @@ impl DmaHost for Hw {
             found.shadow = all;
         }
         drop(state);
-        if let Some((n, why, (base, bytes))) = refused {
+        if let Some((n, why, (base, bytes), met)) = refused {
+            // The range it met, so that a refusal that was wrong is plain to
+            // read beside the lines that list the firmware's ranges.
             log(format_args!(
-                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}; the function is {} and not attached this boot",
+                "pci {}: BAR {n} at {base:#x} for {bytes:#x} refused: {}{}; the function is {} and not attached this boot",
                 Bdf(address),
                 why.why(),
+                MetRange(met),
                 if screen { "left decoding, as it holds the screen" } else { "switched off" }
             ));
         }
@@ -2319,7 +2382,7 @@ impl DmaHost for Hw {
         let function = at.requester_id() as u8;
         let attached = driven
             .unit
-            .attach(&Mmio(driven.registers), &Frames, context, function, domain, tables as u64, levels)
+            .attach(&Mmio(driven.registers, driven.size), &Frames, context, function, domain, tables as u64, levels)
             .is_ok();
         if attached {
             state.domains[usize::from(domain)] = Some(unit as u8);
@@ -2349,7 +2412,7 @@ impl DmaHost for Hw {
         let function = at.requester_id() as u8;
         let detached = driven
             .unit
-            .detach(&Mmio(driven.registers), &Frames, context, function, domain)
+            .detach(&Mmio(driven.registers, driven.size), &Frames, context, function, domain)
             .is_ok();
         if detached {
             state.domains[usize::from(domain)] = None;
@@ -2365,7 +2428,7 @@ impl DmaHost for Hw {
         state.units[usize::from(unit)].as_mut().is_some_and(|driven| {
             driven
                 .unit
-                .mapped(&Mmio(driven.registers), &Frames, domain, at, pages as u64)
+                .mapped(&Mmio(driven.registers, driven.size), &Frames, domain, at, pages as u64)
                 .is_ok()
         })
     }
@@ -2378,7 +2441,7 @@ impl DmaHost for Hw {
         state.units[usize::from(unit)].as_mut().is_some_and(|driven| {
             driven
                 .unit
-                .unmapped(&Mmio(driven.registers), &Frames, domain, at, pages as u64)
+                .unmapped(&Mmio(driven.registers, driven.size), &Frames, domain, at, pages as u64)
                 .is_ok()
         })
     }

@@ -12,7 +12,8 @@ use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
-pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
+pub use nacre_stick::save::{NotSaved, Saving};
+pub use nacre_stick::{answer_wait_ns, op, save_name, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_SAVE, MAX_SAVES, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 
@@ -21,7 +22,8 @@ pub mod wiring {
     /// `usbread`'s block session on its `usbdisk`, to send and to give, with
     /// the badge of a client that reads.
     pub const DRIVER: u64 = 0;
-    /// The stick endpoint, which `usbread` receives on.
+    /// The stick endpoint, which `usbread` receives on. `usbput` has the save
+    /// endpoint here instead, and nothing of this one.
     pub const STICK: u64 = 1;
     /// What `usbread` signals between requests to say that it is alive.
     pub const ALIVE: u64 = 2;
@@ -33,9 +35,19 @@ pub mod wiring {
     pub const TEST: u64 = 5;
     /// The same for `xhci`.
     pub const TEST_CONTROLLER: u64 = 6;
+    /// In a kernel that saves to sticks: signalled by `usbread` when it makes
+    /// way, and by `usbput`, which has the other slots as `usbread` does, when
+    /// it is done.
+    pub const SWITCH: u64 = 7;
     /// The shell's capability to call the stick endpoint: to send, and to
     /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;
+    /// In a kernel that saves to sticks, the shell's capability to call the
+    /// save endpoint, on which only `usbput` and the USB supervisor receive:
+    /// a `usbread` that a stick has captured is not asked to save, and does
+    /// not see the file (`docs/design-stick-write.md` 1).
+    pub const SHELL_SAVE: u64 = 5;
+    const _: () = assert!((SHELL_SAVE as usize) < abi::boot::IMAGE_SLOTS);
 }
 
 /// Where the buffer is mapped: a program has one session at a time.
@@ -50,6 +62,47 @@ pub struct Shared {
 /// An open session.
 pub type Session = Client<Shared>;
 
+/// The endpoint alone, for a call that needs no buffer.
+struct Bare(u64);
+
+impl Link for Bare {
+    fn call(&mut self, label: u32, words: [u64; 4], _: bool) -> Result<(u32, [u64; 4]), Failed> {
+        answered(self.0, &Message::new(label, words), UNGRANT_WAIT_NS)
+    }
+
+    fn put(&mut self, _: &[u8]) {}
+
+    fn take(&mut self, _: &mut [u8]) {}
+}
+
+fn answered(endpoint: u64, message: &Message, within: u64) -> Result<(u32, [u64; 4]), Failed> {
+    match call(endpoint, message, 0, clock().saturating_add(within)) {
+        Ok(answer) => Ok((answer.label, answer.words)),
+        Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
+        Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
+        Err(_) => Err(Failed::Other),
+    }
+}
+
+/// Takes the grant `number` back.
+pub fn ungrant(endpoint: u64, number: u64) -> Result<(), Error> {
+    nacre_stick::client::ungrant(&mut Bare(endpoint), number)
+}
+
+/// A link with a buffer of its own: a program's, through the capability it was
+/// handed for folders of a stick, which `Client::attach` takes; and the
+/// shell's to `usbput`.
+pub fn link(endpoint: u64) -> Result<Shared, crate::Error> {
+    shared(endpoint)
+}
+
+fn shared(endpoint: u64) -> Result<Shared, crate::Error> {
+    let memory = allocate(PAGES)?;
+    let shared = Shared { endpoint, memory };
+    map(memory, AT.at(PAGES * 4096))?;
+    Ok(shared)
+}
+
 /// Opens the stick through `endpoint`.
 pub fn open(endpoint: u64) -> Result<Session, Error> {
     look(endpoint).map_err(|(error, _)| error)
@@ -57,11 +110,7 @@ pub fn open(endpoint: u64) -> Result<Session, Error> {
 
 /// The same, and with a refusal the USB port it was said of (0: none).
 pub fn look(endpoint: u64) -> Result<Session, (Error, u32)> {
-    let failed = |_| (Error::Call(Failed::Other), 0);
-    let memory = allocate(PAGES).map_err(failed)?;
-    let shared = Shared { endpoint, memory };
-    map(memory, AT.at(PAGES * 4096)).map_err(failed)?;
-    Client::look(shared)
+    Client::look(shared(endpoint).map_err(|_| (Error::Call(Failed::Other), 0))?)
 }
 
 impl Link for Shared {
@@ -73,12 +122,7 @@ impl Link for Shared {
         }
         // What was put in the buffer is there before the call says so.
         fence(Ordering::Release);
-        match call(self.endpoint, &message, 0, clock().saturating_add(ANSWER_WAIT_NS)) {
-            Ok(answer) => Ok((answer.label, answer.words)),
-            Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
-            Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
-            Err(_) => Err(Failed::Other),
-        }
+        answered(self.endpoint, &message, answer_wait_ns(label))
     }
 
     fn put(&mut self, from: &[u8]) {

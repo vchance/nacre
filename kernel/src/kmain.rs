@@ -38,6 +38,10 @@ compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options 
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
 #[cfg(all(feature = "full", any(not(target_arch = "x86_64"), feature = "usb", feature = "usb-write", feature = "nvme-write", feature = "nvme-zero", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "igb", feature = "block", feature = "scale", feature = "nvme-report", feature = "net", feature = "net-service")))]
 compile_error!("full is the x86-64 kernel that is used: not with usb, usb-write, nvme-write, nvme-zero, nvme-report, a restart test, block, scale or net; it carries igb already");
+// `full-save` can write a stick: no other writer, no test's trust or fault but
+// the one test build of its own.
+#[cfg(all(feature = "full-save", any(feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
+compile_error!("full-save saves files to a stick: not with a build that writes a drive, another that writes a stick, or a test kernel");
 #[cfg(all(feature = "usb-report", any(feature = "usb-write", feature = "usb-restart-test")))]
 compile_error!("usb-report only reads: not with usb-write, nor with usb-restart-test");
 #[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
@@ -226,7 +230,7 @@ mod programs {
     /// both network drivers, both disk drivers, and the USB keyboard's, stick's
     /// and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 17] = [
+    pub const IMAGES: [(&str, &[u8]); 17 + cfg!(feature = "full-save") as usize] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
@@ -248,6 +252,9 @@ mod programs {
         ("usbkbd", program!("usbkbd")),
         ("usbdisk", program!("usbdisk")),
         ("usbread", program!("usbread")),
+        // Writes one file to a stick, in `usbread`'s place.
+        #[cfg(feature = "full-save")]
+        ("usbput", program!("usbput")),
         // The driver of a USB network adapter, in place of the card's.
         ("usbnet", program!("usbnet")),
     ];
@@ -484,7 +491,7 @@ pub fn secondary(core: usize) -> ! {
 /// (docs/devices.md), and a budget of all the memory that is free.
 fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
-        CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT,
+        CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, ENTRY_WORDS, PRINT_SLOT, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT,
         MAGIC, MAX_IMAGES, SCREEN_WORD, SEED_SLOT,
     };
     use nacre_core::object::Service;
@@ -531,8 +538,10 @@ fn start_root(scheduler: &Scheduler) {
     const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
     // The images' places end below the budget's, whatever the list holds.
     const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES < abi::BUDGET_SLOT);
-    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 5);
-    const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4);
+    // ... and below the slot programs keep their print capability in.
+    const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES <= abi::PRINT_SLOT);
+    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 6);
+    const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4 && PRINT_SLOT == 5);
 
     let mut info = [0u64; HEADER_WORDS + (COUNT + LOG) * ENTRY_WORDS];
     info[..SCREEN_WORD].copy_from_slice(&[MAGIC, kmain as *const () as u64, (count + LOG) as u64]);
@@ -541,8 +550,8 @@ fn start_root(scheduler: &Scheduler) {
     }
     // The information is in slot 0, the device control in slot 1, the random
     // number generator, the wall clock and the boot seed in slots 2 to 4
-    // (docs/entropy-and-time.md), and the images it lists in the slots from 5
-    // upwards.
+    // (docs/entropy-and-time.md), the print service in slot 5, and the images
+    // it lists in the slots from 6 upwards.
     for (i, (name, image)) in images.iter().take(count).enumerate() {
         let [low, high] = abi::pack_name(name);
         let entry = HEADER_WORDS + i * ENTRY_WORDS;
@@ -583,6 +592,9 @@ fn start_root(scheduler: &Scheduler) {
         if slot == CLOCK_SLOT {
             return scheduler.create(Object::Service(Service::WallClock));
         }
+        if slot == PRINT_SLOT {
+            return scheduler.create(Object::Service(Service::Print));
+        }
         if slot == SEED_SLOT {
             // The seed's only other copy is wiped once the page holds it.
             return crate::services::boot_seed(scheduler, |seed| {
@@ -603,11 +615,17 @@ fn start_root(scheduler: &Scheduler) {
             CONTROL_SLOT => rights::CONTROL,
             ENTROPY_SLOT => rights::READ | rights::WRITE | rights::CONTROL,
             CLOCK_SLOT => rights::READ | rights::WRITE,
+            PRINT_SLOT => rights::WRITE,
             _ => rights::READ,
         };
         (handles[slot].id(), rights, 0)
     });
     // After the boot objects, which took their frames from the pool.
+    // A program that is split a budget has a domain and four threads, and no DMA
+    // space, until the root task sets more (`abi::call::LIMITS`). The test
+    // kernels without the shell keep what they had: a copy of the parent's.
+    #[cfg(feature = "shell")]
+    scheduler.set_default_share(Some(abi::limits::DEFAULT as u32));
     let budget = scheduler.create(nacre_core::scheduler::root_budget(frames::free_count()));
     // A USB kernel's root task has no slot to spare for the page of an options
     // file that is not there: the empty entry is last, and is not given. A

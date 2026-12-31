@@ -1269,6 +1269,7 @@ fn run_service<D: Rewirable>(
     let mut attachment: Attachment<Waiting> = Attachment::new();
     // Whether it was said that there is no pool any more.
     let mut told = false;
+    let mut told_room = false;
     let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     if announce {
@@ -1284,10 +1285,16 @@ fn run_service<D: Rewirable>(
                 println!("files: the storage driver did not come back in time: ending, so that the supervisor starts the service afresh");
                 return Err(Error::TimedOut);
             }
-        } else if !told && !server.service.detached() && server.service.fs().is_none() {
-            // Nothing else says it: the program runs on, and refuses.
-            told = true;
-            println!("files: the pool failed and did not open again: every request is refused until the service is started again");
+        } else {
+            if !told_room && server.service.fs().is_some_and(|fs| fs.given_up_for_room() > 0) {
+                told_room = true;
+                println!("files: the drive is short of room; the oldest history is being given up to make it");
+            }
+            if !told && !server.service.detached() && server.service.fs().is_none() {
+                // Nothing else says it: the program runs on, and refuses.
+                told = true;
+                println!("files: the pool failed and did not open again: every request is refused until the service is started again");
+            }
         }
         reap(&mut server.service, &mut server.shared);
         for ticket in server.service.take_orphans() {

@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, AtomicBool, Ordering::Relaxed};
 use loader::place::{BLOCK, Place};
 use loader::{
     Access, Builder, ElfError, Limits, Plan, PlanError, Relocations, SpawnError, SpawnRequest,
-    Spawned, Stack, execute, parse,
+    Spawned, Stack, execute, parse, parse_needing,
 };
 
 pub use loader::{Give, Stage};
@@ -194,18 +194,6 @@ pub fn spawn_with(
     })
 }
 
-/// `spawn_with`, whose `ready` also makes what the child is to find at its
-/// start: it answers the child's argument, in place of `program.argument`. If
-/// it fails, the child does not start.
-pub fn spawn_prepared(
-    program: &Program<'_>,
-    budget: u64,
-    stack_pages: u64,
-    ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
-) -> Result<Spawned<u64, u64>, Failure> {
-    spawn_in(program, budget, stack_pages, None, ready)
-}
-
 /// `spawn_with`, the child's first thread bound to scheduling context
 /// `context` before it runs, so that it never runs without it.
 pub fn spawn_bound(
@@ -216,20 +204,52 @@ pub fn spawn_bound(
     ready: &mut dyn FnMut(u64),
 ) -> Result<Spawned<u64, u64>, Failure> {
     let argument = program.argument;
-    spawn_in(program, budget, stack_pages, Some(context), &mut |child| {
+    start(program, budget, stack_pages, None, Some(context), &mut |child| {
         ready(child);
         Ok(argument)
     })
 }
 
-fn spawn_in(
+/// `spawn_with`, whose `ready` also makes what the child is to find at its
+/// start: it answers the child's argument, in place of `program.argument`. If
+/// it fails, the child does not start.
+pub fn spawn_prepared(
     program: &Program<'_>,
     budget: u64,
     stack_pages: u64,
+    ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
+) -> Result<Spawned<u64, u64>, Failure> {
+    start(program, budget, stack_pages, None, None, ready)
+}
+
+/// What the caller of [`spawn_linked`] writes into its program: the table, for
+/// a program moved by the slide given.
+pub type Link<'l> = &'l mut dyn FnMut(u64) -> Result<alloc::vec::Vec<u8>, Error>;
+
+/// [`spawn_prepared`] of a program that needs shared libraries: `link`, told
+/// how far the program is moved, answers the words to write into it
+/// (`loader::Image::with_relocations`), before anything is made for it.
+pub fn spawn_linked(
+    program: &Program<'_>,
+    budget: u64,
+    stack_pages: u64,
+    link: Link<'_>,
+    ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
+) -> Result<Spawned<u64, u64>, Failure> {
+    start(program, budget, stack_pages, Some(link), None, ready)
+}
+
+fn start(
+    program: &Program<'_>,
+    budget: u64,
+    stack_pages: u64,
+    link: Option<Link<'_>>,
     context: Option<u64>,
     ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
 ) -> Result<Spawned<u64, u64>, Failure> {
-    let mut image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
+    let read = if link.is_some() { parse_needing } else { parse };
+    let mut image = read(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
+    let table;
     let mut stack = Stack::at_default(&Limits::NACRE, stack_pages);
     // Where the child goes: somewhere of its own if this program has a seed
     // and the image can move, or where it was linked (`aslr.rs`).
@@ -252,6 +272,11 @@ fn spawn_in(
     if let Some(place) = placed {
         image = image.slid(place.slide).map_err(Failure::Image)?;
         stack.top = place.stack_top;
+    }
+    if let Some(link) = link {
+        table = link(placed.map_or(0, |place| place.slide))
+            .map_err(|_| Failure::Image(loader::ElfError::RelocationTable))?;
+        image = image.with_relocations(&table).map_err(Failure::Image)?;
     }
     let mut plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
     if placed.is_some() {

@@ -72,6 +72,24 @@ fn a_report_that_is_not_whole_never_ends_as_one() {
 }
 
 #[test]
+fn a_report_that_is_not_whole_says_so_under_its_first_line() {
+    let limit = format!("nvr: {} of 360 s\n", nacre_report::AT_LIMIT);
+    let cut = whole().split("nvr: controller reset").next().unwrap().to_string() + &limit;
+    let (text, look) = compose(&cut, false, None, 8192);
+    assert!(matches!(look, Look::Incomplete(why) if why.contains("time limit")), "{look:?}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "nacre NVMe read-only report, revision abc1234");
+    assert!(lines[1].starts_with("INCOMPLETE: the NVMe driver was ended at its time limit"), "{text}");
+    assert!(lines.contains(&"status: STOPPED: the NVMe driver was ended at its time limit of 360 s"), "{text}");
+    assert!(lines.last().unwrap().starts_with("INCOMPLETE: ") && !text.contains("report: end"), "{text}");
+    // A driver that had said its last line and not ended is no whole report either.
+    let (text, look) = compose(&(whole() + &limit), false, None, 8192);
+    assert!(matches!(look, Look::Incomplete(_)) && !text.contains("report: end"), "{text}");
+    // A whole report has no such line.
+    assert!(!compose(&whole(), false, None, 8192).0.contains("INCOMPLETE"));
+}
+
+#[test]
 fn a_drive_that_was_not_touched_is_said_whole_and_without_a_status_of_complete() {
     let log = "pci 0000:01:00.0: not handed out (reason 6)\nnvr: status: nothing written: no drive; the drive was \
                not touched\nnvr: end\n";

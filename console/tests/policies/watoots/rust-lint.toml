@@ -1,0 +1,22 @@
+# Policy for examples/plugins/rust-lint.
+#
+# A Rust guest built for wasm32-wasip2 needs the monotonic clock and the
+# environment because std imports them, and nothing else. That is the whole
+# capability cost of a Rust plugin.
+
+[permissions]
+clocks = "monotonic"
+env    = {}
+
+[limits]
+memory  = "64MiB"
+fuel    = 200_000_000
+timeout = "5s"
+
+# These samples are built from source by `tools/build-plugins.sh`, not shipped
+# by a publisher, so there is nobody to verify against and no key to list. A
+# real deployment lists `keys` here instead; this file has to say which it is,
+# because "nobody thought about signing" and "we decided not to" must not look
+# the same to whoever reviews the policy.
+[signature]
+required = false

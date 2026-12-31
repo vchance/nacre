@@ -552,6 +552,41 @@ struct Owed {
     ran: Vec<(usize, u64, u64)>,
 }
 
+/// A thread that was made and never started has its slot back when it is
+/// stopped (`docs/threads.md`: `THREAD_STOP` of it frees the slot at once);
+/// deleting its capability does not, until its domain ends. There are only
+/// `MAX_THREADS` slots (16 under Miri), and three times that many are made.
+#[test]
+fn a_thread_never_started_gives_its_slot_back_when_it_is_stopped() {
+    for bound in [false, true] {
+        let (mut rig, p, _) = one();
+        for _ in 0..crate::scheduler::MAX_THREADS * 3 {
+            let (cap, _) = thread(&mut rig, p);
+            if bound {
+                let context = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+                assert_eq!(set(&mut rig, p, context, 0, MS, 10 * MS), OK);
+                rig.ok(p, call::CONTEXT_BIND, [context, cap, 0, 0]);
+                rig.ok(p, call::DELETE, [context, 0, 0, 0]);
+            }
+            rig.ok(p, call::THREAD_STOP, [cap, 0, 0, 0]);
+            rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        }
+    }
+}
+
+/// Says where a failing run was, and what was left of the machine, when the
+/// test panics (the calls inside it do not know the seed).
+struct Where<'a>(&'a core::cell::Cell<[u64; 5]>);
+
+impl Drop for Where<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let [seed, step, what, sandbox, kernel] = self.0.get();
+            eprintln!("at seed {seed}, step {step}, {what}: {sandbox} frames free, {kernel} of the kernel's");
+        }
+    }
+}
+
 /// Domains that come and go set, run, move and delete contexts at random.
 /// After every step each core, and the shares together, count at least what
 /// is owed: for each context the larger of what it is set to and what has
@@ -561,7 +596,10 @@ struct Owed {
 fn what_is_owed_is_counted_through_any_order_of_changes() {
     const CONTEXTS: usize = 12;
     const CHILDREN: usize = 2;
-    for seed in 1..=300u64 {
+    // Miri takes about a second a step: two short runs there, 300 of 300 steps
+    // natively.
+    let (seeds, steps): (u64, usize) = if cfg!(miri) { (2, 60) } else { (300, 300) };
+    for seed in 1..=seeds {
         let (mut rig, p, _) = one();
         // Only the hold matters to a rate: 100 us unless set.
         let limits = crate::admit::Limits { hold: 100_000, reserve: 0 };
@@ -572,6 +610,8 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
             state ^= state << 17;
             state % n
         };
+        let at = core::cell::Cell::new([seed, 0, 0, 0, 0]);
+        let _where = Where(&at);
         let mut owed: Vec<Owed> = (0..CONTEXTS).map(|_| Owed::default()).collect();
         // Each child's capability to it, and the slot of its thread.
         let mut children: [Option<(u64, u64, usize)>; CHILDREN] = [None; CHILDREN];
@@ -583,11 +623,13 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
         for o in &mut owed {
             make(&mut rig, o);
         }
-        for step in 0..300 {
+        for step in 0..steps {
             let k = random(CONTEXTS as u64) as usize;
             let c = random(CHILDREN as u64) as usize;
             // What was done, for a failure to say.
             let what = random(24);
+            let (sandbox, kernel) = (rig.world.free_count(), rig.world.kernel_free_count());
+            at.set([seed, step as u64, what, sandbox as u64, kernel as u64]);
             match what {
                 // A child starts, or ends.
                 0 => match children[c].take() {
@@ -664,6 +706,9 @@ fn what_is_owed_is_counted_through_any_order_of_changes() {
                         rig.ok(*q, call::DELETE, [9 + k as u64, 0, 0, 0]);
                     }
                     rig.ok(p, call::DELETE, [owed[k].cap, 0, 0, 0]);
+                    // Stopped as well as deleted: only that gives the slot of a
+                    // thread never started back (16 of them under Miri).
+                    rig.ok(p, call::THREAD_STOP, [owed[k].thread, 0, 0, 0]);
                     rig.ok(p, call::DELETE, [owed[k].thread, 0, 0, 0]);
                     let mut o = core::mem::take(&mut owed[k]);
                     make(&mut rig, &mut o);

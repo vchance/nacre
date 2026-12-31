@@ -89,6 +89,22 @@ impl<D: Device> Volume<D> {
         self.change(path, data, Mode::Create)
     }
 
+    /// Whether [`Volume::create`] would find a new file's name at `path` free
+    /// and to be had, its data aside. Nothing is written.
+    pub fn can_create(&mut self, path: &[&str]) -> Result<(), Error> {
+        self.plan(path, 0, Mode::Create).map(drop)
+    }
+
+    /// Whether new files of these `sizes` have room together, before the first
+    /// of them is written: [`Error::Full`] if not. What the directory may have
+    /// to grow by is not counted, so [`Volume::create`] can still say it.
+    pub fn room_for(&mut self, sizes: &[u32]) -> Result<(), Error> {
+        let cluster = self.layout.cluster_bytes() as u64;
+        let count = sizes.iter().map(|&size| u64::from(size).div_ceil(cluster)).sum();
+        let hint = self.info()?.map_or(UNKNOWN, |info| info.next);
+        if self.has_free(count, hint)? { Ok(()) } else { Err(Error::Full) }
+    }
+
     /// Writes `data` as the file at `path`, in place of one that is there or
     /// as a new one. As [`Volume::create`] otherwise. A file marked read-only,
     /// hidden or system is not replaced.

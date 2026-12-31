@@ -54,6 +54,7 @@
 
 use super::*;
 use crate::metrics::Reclaimed;
+use crate::object::Table;
 use allocate::Reclaim;
 use mapping::{Drops, Freeing, MapWork, RegionWork};
 
@@ -257,10 +258,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 Flow::Ended
             }
             Step::OwnThread => {
-                let paid = s.thread(t).budget.take();
-                if let Some(paid) = paid {
-                    self.release(paid);
-                }
+                self.release_payer(t);
                 while self.teardown_step(Some(t), root) == Step::More {
                     s.metrics.teardown_step();
                 }
@@ -269,6 +267,22 @@ impl<H: Host> Locked<'_, '_, H> {
                 let d = s.domain_of(t);
                 self.thread_exit(t, d)
             }
+        }
+    }
+
+    /// Thread `t` lets go of the budget that pays for it before it ends,
+    /// because that budget goes first: its slot of the thread table is given
+    /// back with it.
+    fn release_payer(&mut self, t: usize) {
+        let (paid, slot_paid) = {
+            let mut thread = self.s.thread(t);
+            (thread.budget.take(), core::mem::take(&mut thread.slot_paid))
+        };
+        if let Some(paid) = paid {
+            if slot_paid {
+                self.g.objects.refund_slot(paid, Table::Threads);
+            }
+            self.release(paid);
         }
     }
 
@@ -309,10 +323,7 @@ impl<H: Host> Locked<'_, '_, H> {
             self.release(root);
             // This thread is paid for by what goes: it lets go first, as a
             // thread that destroys the budget that paid for it does.
-            let paid = self.s.thread(t).budget.take();
-            if let Some(paid) = paid {
-                self.release(paid);
-            }
+            self.release_payer(t);
             self.finish_teardown(root);
         }
         self.clear_work(t);

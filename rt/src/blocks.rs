@@ -33,6 +33,30 @@ struct Large {
     pages: usize,
 }
 
+/// The size of the next object the heap is mapped as: `first` pages, or
+/// `needed` if that is more, and where `take` cannot map so many, half, half
+/// again, and so on down to `needed`. None is over `room`. What `take` mapped,
+/// or nothing.
+///
+/// Every object costs its program a capability slot, so near the end of a
+/// budget the heap must take what is left in few large objects and not in one
+/// for each request.
+pub fn largest_object(first: usize, needed: usize, room: usize, mut take: impl FnMut(usize) -> bool) -> Option<usize> {
+    if needed > room {
+        return None;
+    }
+    let mut pages = first.max(needed);
+    loop {
+        if pages <= room && take(pages) {
+            return Some(pages);
+        }
+        if pages == needed {
+            return None;
+        }
+        pages = (pages / 2).max(needed);
+    }
+}
+
 /// The heap's books: what is handed out, and what is free.
 pub struct Blocks {
     /// Everything below is handed out or in a free list.

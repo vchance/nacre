@@ -306,10 +306,17 @@ fn self_test() {
     for (name, ns) in nacre_tls::known_answers::cipher_speed(&clock, 4 << 20) {
         println!("tls: cipher speed: {name} 4 MiB in {} ms", ns / 1_000_000);
     }
-    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", nacre_rt::stack::used(STACK_PAGES), STACK_PAGES * 4096, nacre_rt::heap::mapped());
+    // Other words than the helper's line, which the matrix counts as the figures of a fetch.
+    println!("tls: self-test used {} of {} bytes of stack, heap mapped {} bytes", nacre_rt::stack::used(STACK_PAGES), STACK_PAGES * 4096, nacre_rt::heap::mapped());
 }
 
 fn main(argument: usize) {
+    // `run tls` is a program of the shell like any other: what it says goes to the console it was lent. The
+    // fetching helper is lent none, except in the test image (the shell's feature `tls-test-console`),
+    // where the slot holds the console and the measurements are said; elsewhere a write finds nothing and is dropped.
+    if argument != FETCH || cfg!(feature = "test-image") {
+        nacre_rt::set_sink(nacre_rt::lent_console_write);
+    }
     if argument != FETCH {
         self_test();
         return;

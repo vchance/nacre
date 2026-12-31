@@ -66,6 +66,18 @@ pub mod kind {
     /// them: the n-th handle of this kind of one slot is the handle `n` of a
     /// session opened through it. The rights are the file service's.
     pub const PATH: u32 = 4;
+    /// As [`PATH`], handed over to be written too. What may be done with it is
+    /// the grant's to say; this only tells the program what to expect.
+    pub const PATH_WRITE: u32 = 5;
+    /// A folder of a stick, the name its path: the slot holds the badged
+    /// capability of the stick's reader, the same for all of them, and the
+    /// n-th handle of this kind is the folder `n` of the grant
+    /// (`docs/design-posix.md` 8.2). Read only.
+    pub const STICK_PATH: u32 = 6;
+    /// A page of memory, to be written, in which the C library notes the
+    /// files it holds open under a hidden name (`docs/design-posix.md` 8.1),
+    /// for the shell to remove if the program does not. Given with `--write`.
+    pub const NOTES: u32 = 7;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
