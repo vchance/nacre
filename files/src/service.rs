@@ -1889,7 +1889,17 @@ impl<D: BlockDevice + Clone> Service<D> {
                         return refuse(status::DENIED);
                     }
                     alive(fs, None, &handle)?;
-                    roots.push(handle.derive(Rights(rights as u16)));
+                    // What is written to a never-purge file is kept for
+                    // good: not by a program it is named to.
+                    let handed = handle.derive(Rights(rights as u16));
+                    let stat = fs.stat(None, &handle)?;
+                    if handed.rights().has(Rights::WRITE)
+                        && handle.kind() != Kind::Dir
+                        && u64::from(stat.flags.0) & mark::NEVER_PURGE != 0
+                    {
+                        return refuse(status::NEVER_PURGE);
+                    }
+                    roots.push(handed);
                 }
                 let badge = proto::derived(instance, *derived_made, d);
                 *derived_made += 1;

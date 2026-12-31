@@ -446,6 +446,10 @@ dependencies = [
 [[package]]
 name = "nacre-posix"
 version = "0.1.0"
+dependencies = [
+ "nacre-files",
+ "nacre-fs",
+]
 
 [[package]]
 name = "nacre-report"
