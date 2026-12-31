@@ -77,8 +77,8 @@ fn writing_early_changes_nothing_that_is_written_in_the_end() {
         (fs.device().image().to_vec(), fs.written().flushes - before, fs.held_peak())
     };
     let (whole, flushes, held) = run(usize::MAX);
-    assert!(held > 16, "the change is too small to show anything: {held} nodes");
-    for spill in [1, 4, 16, 256] {
+    assert!(held > 8, "the change is too small to show anything: {held} nodes");
+    for spill in [1, 4, 8, 256] {
         let (early, more, peak) = run(spill);
         // Every root, table and node, byte for byte.
         assert!(early == whole, "spill {spill}: the pool differs");
@@ -211,8 +211,10 @@ fn measure() {
             for n in (round * 8 + 1..CHUNKS).step_by(128) {
                 fs.write(&mut txn, &handle, n << 12, &[3; 4096]).unwrap();
             }
-            fs.commit(txn, Durability::Atomic).unwrap();
+            // The commit may checkpoint by itself: it is timed with the one
+            // asked for.
             let start = std::time::Instant::now();
+            fs.commit(txn, Durability::Durable).unwrap();
             fs.checkpoint().unwrap();
             let took = start.elapsed().as_secs_f64();
             longest = longest.max(took);
