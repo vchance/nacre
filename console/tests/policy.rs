@@ -228,6 +228,14 @@ fn what_is_shown() {
     assert!(shown(&none, 79).contains("(net = \"linked\" reaches nobody here)\n"));
 }
 
+/// `path` with each blank written out that has no other character on both its
+/// sides.
+fn written(path: &str) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    let lone = |at: usize| at > 0 && at + 1 < chars.len() && chars[at - 1] != ' ' && chars[at + 1] != ' ';
+    chars.iter().enumerate().map(|(at, &c)| if c == ' ' && !lone(at) { "\\x20".into() } else { c.to_string() }).collect()
+}
+
 /// The rows of a path are never taken for rows of the list, whatever it holds
 /// and wherever it is broken.
 #[test]
@@ -243,7 +251,7 @@ fn a_path_cannot_look_like_the_list() {
             // Whole again, it is the path with its blanks written out.
             let one = out.replace(&format!("\n{GOES_ON}"), "");
             assert_eq!(one.lines().count(), 7, "{one}");
-            assert_eq!(one.matches(&*path.replace(' ', "\\x20").replace("\\x20everything\\x20is\\x20safe", " everything is safe").replace("|\\x20x\\x20", "| x\\x20")).count(), 3, "{one}");
+assert_eq!(one.matches(&written(&path)).count(), 3, "{one}");
             // The rows that say `not` are one, and each other begins as it must.
             let rows: Vec<&str> = out.lines().skip(1).collect();
             assert_eq!(rows.iter().filter(|row| row.starts_with("  not ")).count(), 1);
