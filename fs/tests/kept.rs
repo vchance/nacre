@@ -282,6 +282,8 @@ fn what_asking_whether_it_is_kept_costs() {
         put(&mut fs, "last", 1, 1).unwrap();
         fs.checkpoint().unwrap();
         let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+        // What the file service holds of the tree.
+        fs.set_cache_limit(CACHE_BYTES);
         let reads = fs.device_reads();
         fs.would_free(before).unwrap();
         println!("kept feature {kept}: {} reads", fs.device_reads() - reads);
