@@ -13796,11 +13796,26 @@ def save_works(s, wanted):
     s.finish(line, mark, ["interrupted; nothing was written to the stick"], 120)
     s.listed(called, "ODD.BIN", "FOUR.BIN", "NONE.BIN")
     save("odd", "LAST.BIN")
+    # Ctrl-C while a save waits for the driver's limit of resets, which is so after two at the most.
+    for n in range(3):
+        away, line = len(b.lines(SAVE_AWAY)), f"copy none {called}:W{n}.BIN"
+        mark = len(b.output())
+        b.serial(line + "\r")
+        b.wait(lambda: said_in("was just saved to: waiting up to a minute", b.output()[mark:]) or said_in("copied 0 bytes", b.output()[mark:]),
+               f"'{line}' to wait or to end")
+        if said_in("was just saved to", b.output()[mark:]):
+            time.sleep(1)
+            b.serial("\x03")
+            said = s.finish(line, mark, ["interrupted; nothing was written to the stick"], 10)
+            break
+        prompt_after(b.output, b.wait, b.serial, mark, line)
+        saved[f"W{n}.BIN"] = b""
+    else:
+        raise OSError("three saves in a row, and none waited")
+    if said_in("too many saves", said) or len(b.lines(SAVE_AWAY)) != away:
+        raise OSError(f"Ctrl-C while a save waited: {said[-600:]!r}")
     s.once(f"copy {called}:FOUR.BIN four-back", f"copied {4 << 20} bytes", wait=120)
     s.once(f"show {called}:KEEP.TXT", "somebody's file")
-    # So many within a few minutes waited for the driver's limit of resets, and said so.
-    if not said_in("was just saved to: waiting up to a minute", b.output()):
-        raise OSError("no save was said to wait after the ones before it")
     # More of them than the port may list the stick for: refused in time, and the stick is still there and read.
     for n in range(9):
         away, line = len(b.lines(SAVE_AWAY)), f"copy none {called}:N{n}.BIN"
