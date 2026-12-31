@@ -43,6 +43,7 @@ jobs:
       ACTOR: ${{ github.triggering_actor }}
     outputs:
       outside: ${{ steps.needs.outputs.outside }}
+      ruststd: ${{ steps.needs.outputs.ruststd }}
       posix: ${{ steps.needs.outputs.posix }}
       loom: ${{ steps.needs.outputs.loom }}
       secureboot: ${{ steps.needs.outputs.secureboot }}
@@ -271,7 +272,7 @@ jobs:
     name: Outside code in third_party/
     timeout-minutes: 30
     needs: placement
-    if: needs.placement.outputs.outside == 'true'
+    if: needs.placement.outputs.outside == 'true' || needs.placement.outputs.ruststd == 'true'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     # `shell: bash` is `bash -eo pipefail`; the default, `bash -e`, lets a failure on the
     # left of a pipe pass. No step below pipes a build into anything.
@@ -334,23 +335,11 @@ jobs:
       # docs/third-party.md, "std's own crates": nothing of rust-std/ is in the tree, so it is held here, advisories
       # included, when the change is to it: before anything of it is merged. daily.yml holds it the rest of the time.
       - name: The outside crates of std's programs, when the change is to them
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+        if: needs.placement.outputs.ruststd == 'true'
         run: |
-          changed=yes
-          if [ -n "$BASE" ]; then
-            case "$(git diff --name-only "$BASE" HEAD)" in
-              *rust-std*|*deny.toml*) ;;
-              *) changed=no ;;
-            esac
-          fi
-          if [ "$changed" = yes ]; then
-            python3 -I scripts/rust-std.py self-test
-            python3 scripts/rust-std.py verify
-            python3 scripts/rust-std.py deny
-          else
-            echo "the change does not touch rust-std/: daily.yml checks it"
-          fi
+          python3 -I scripts/rust-std.py self-test
+          python3 scripts/rust-std.py verify
+          python3 scripts/rust-std.py deny
       - name: A disassembler for x86-64 and AArch64 (GNU objdump reads only its own machine)
         run: |
           sudo apt-get update -qq

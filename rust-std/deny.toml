@@ -1,0 +1,64 @@
+# cargo-deny for `std`'s library and the programs built with it (docs/third-party.md, "std's own crates"):
+# `scripts/rust-std.py deny` passes this file, and no other is read.
+#
+# **No `targets`:** a list would leave out a crate that only `target_os = "nacre"` asks for, and naming Nacre's triple
+# would not bring it back. So every crate of the lock, for whatever system, is held to these rules. The rules are
+# those of ../deny.toml; an exception for a program is made here.
+
+[graph]
+all-features = false
+
+[advisories]
+# The database is fetched fresh; a crate that is yanked fails too.
+yanked = "deny"
+# Every advisory fails, unmaintained ones too (informational advisories have no severity).
+unmaintained = "all"
+unsound = "all"
+# Nothing is ignored. An exception is a line here with the advisory, the reason and the
+# stage by which it goes, looked at again at every update (docs/third-party.md).
+ignore = []
+
+[licenses]
+# What the crates in the tree may be under. A crate with `A OR B` needs one of them.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    # Wasmtime's own crates (and Cranelift's): Apache-2.0 with the LLVM exception, which only adds permissions.
+    "Apache-2.0 WITH LLVM-exception",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Our own crates name each other by path alone (workspace.dependencies); nothing here is published.
+allow-wildcard-paths = true
+# Crates that must not be in the tree, whichever crate asks for them (design 11).
+# `cc` and `getrandom` are named with `wrappers = []`: no crate may depend on them.
+deny = [
+    { crate = "ring", reason = "C and assembly; no bare-metal build (design-tls.md 3)" },
+    { crate = "aws-lc-rs", reason = "C; same" },
+    { crate = "aws-lc-sys", reason = "C; same" },
+    { crate = "openssl", reason = "C library" },
+    { crate = "openssl-sys", reason = "C library" },
+    { crate = "native-tls", reason = "an operating system's TLS" },
+    # Wasmtime's runtime names `cc` as a build dependency, for the assembly of its fibers on Windows. It is compiled, and the build
+    # scripts of `wasmtime` and `wasmtime-internal-fiber` call its `Build::new`; no C is compiled on the targets we build for.
+    # CI builds `wasm/` with CC and CXX set to /bin/false, which fails the build if a script tries (docs/third-party.md, "Wasmtime").
+    # No other crate may ask for it.
+    { crate = "cc", reason = "no crate compiles C: nothing may need a C compiler", wrappers = ["wasmtime", "wasmtime-internal-fiber"] },
+    { crate = "getrandom", reason = "entropy comes from the kernel through the provider's hook, not from the OS API", wrappers = [] },
+]
+
+[sources]
+# Only crates.io; cargo's source replacement then takes them from third_party/crates/
+# (tls/.cargo/config.toml, wasm/.cargo/config.toml), which scripts/third-party.py verify proves is crates.io's.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

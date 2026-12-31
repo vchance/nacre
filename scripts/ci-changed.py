@@ -12,17 +12,32 @@ A change to the checks themselves needs every check, and so does one whose files
 cannot be read.
 """
 
+import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
 
 ALL = r"^\.github/workflows/ci\.yml$|^scripts/ci-(changed|parts)\.py$|^rust-toolchain\.toml$"
 
+
+
+def std_files():
+    """The files of the repository that go into `std` from outside rust-std/, by the list the build goes by."""
+    spec = importlib.util.spec_from_file_location("rust_std", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rust-std.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(module)
+    return [name for name in module.COPIED if not name.startswith("rust-std/")]
+
+
 # A check, and the files (a regular expression, searched for) that need it.
 PARTS = {
+    # `std` for Nacre: its programs, their outside crates, and what of the repository goes into it.
+    "ruststd": r"^rust-std/|^scripts/rust-std\.py$|" + "|".join(f"^{re.escape(name)}$" for name in std_files()),
     # The crates.io tree, and the TLS client that is built from it.
-    "outside": r"^(third_party|tls|tls-host|tlswire|wasm|rust-std)/|^scripts/rust-std\.py$|^deny\.toml$|^THIRD-PARTY-NOTICES$"
+    "outside": r"^(third_party|tls|tls-host|tlswire|wasm)/|^deny\.toml$|^THIRD-PARTY-NOTICES$"
                r"|^scripts/(third-party|check-tls|make-vectors|mutate-tls)\.py$|^scripts/update-roots",
     # The C programs: the outside C they are built from, and the build of it.
     "posix": r"^posix(-logic)?/|^scripts/posix-(third-party|float|toolchain)\.py$",
@@ -79,7 +94,9 @@ def self_test():
     every = set(PARTS) | {"daily"}
     assert on("docs/a.md", "README.md", "files/src/service.rs") == set()
     assert on("third_party/crates/x/src/lib.rs") == on("deny.toml") == on("tls/Cargo.lock") == on("wasm/Cargo.lock") == {"outside"}
-    assert on("rust-std/hello/Cargo.lock") == on("scripts/rust-std.py") == {"outside"}
+    assert on("rust-std/hello/Cargo.lock") == on("rust-std/deny.toml") == on("scripts/rust-std.py") == {"ruststd"}
+    assert all("ruststd" in on(name) for name in ("abi/src/lib.rs", "start/src/lib.rs", "rt/src/blocks.rs", "loader/src/place.rs"))
+    assert "ruststd" not in on("abi/Cargo.toml", "start/tests/start.rs", "rt/src/heap.rs", "loader/src/elf.rs")
     assert on("posix/third_party/lua/src/lvm.c") == on("scripts/posix-third-party.py") == {"posix"}
     assert on("ring/src/doorbell.rs") == on("core/src/scheduler/budget.rs") == {"loom"}
     assert on("core/src/elf.rs") == set()
