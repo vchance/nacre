@@ -12100,6 +12100,7 @@ def run_full_versions(machine, name, log, timeout):
     texts, problems = [], []
     small = COPY_SMALL
     kept = {}
+    program = startcheck_elf()
 
     def numbers(said):
         """The number of the newest version of each size that `versions` said."""
@@ -12165,16 +12166,17 @@ def run_full_versions(machine, name, log, timeout):
             b.answered(line, answer)
         # What a running program was given.
         b.answered("access", "no running program was given any file")
+        b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(program)} bytes")
         mark = len(b.output())
         # One that stays when the console is taken from it.
-        b.serial("run --read docs --read note startcheck wait\r")
+        b.serial("run --read docs --read note /check wait\r")
         b.until(r"startcheck: waiting.*$")
         time.sleep(1)
         b.serial("\x1d")
         # What is typed before the shell has the console again is its.
         b.until(r"console taken back: \d+ is still running$")
         number = re.search(r"started (\d+)", b.output()[mark:]).group(1)
-        b.answered("access", f"{number} startcheck", "read  docs", "read  note")
+        b.answered("access", f"{number} check", "read  docs", "read  note")
         b.ended(b.start(f"end {number}"))
         b.answered("access", "no running program was given any file")
 
@@ -12189,7 +12191,8 @@ def run_full_versions(machine, name, log, timeout):
             f.write(virtio_gpt())
         for step, script in (("made", first), ("after a restart", second)):
             try:
-                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script,
+                                      more_files={"STARTCHK": program})
             except OSError as error:
                 problems.append(f"{step}: {error}")
                 said = log_text(log)
