@@ -195,7 +195,6 @@ So: this first, then L4.
 ## 9. Owner's questions, and what is not verified
 1. `LIMITS` in ABI 6.0, with the new default for programs built before (4 threads, not 64)?
 2. Default 1/4/0 for a `run` program? 3. Root's reserve (1, 15, 5): keep, or give `run` more?
-
 Checked: chunk assert; `PRINT` is 68, so `LIMITS` is 69; only root holds `DeviceControl`, and gives it
 to drivers (`root.rs` 485, 2275, 2288, `supervise_storage` 236, `usbsave` 346), never to `run`.
 Not verified: real thread counts (read from the boot's `slots:` lines); the new code has been compiled only by CI.
