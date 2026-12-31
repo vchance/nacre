@@ -188,8 +188,8 @@ extern "C" fn taker(_: usize) -> ! {
 }
 
 /// A waiting call, taken, on a caller's context of `callers` in each period,
-/// by a server whose own has `servers`; with `elsewhere`, the two are on core 1
-/// and the loan is taken back by a thread on core 0. What `SEEN` then holds.
+/// by a server whose own has `servers`; with `elsewhere`, the loan is taken
+/// back by a thread on core 1. What `SEEN` then holds.
 fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error> {
     for seen in &SEEN {
         seen.store(0, SeqCst);
@@ -222,12 +222,8 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     let contexts = [create_context(BUDGET)?, create_context(BUDGET)?, create_context(BUDGET)?];
     CALLERS.store(contexts[0], SeqCst);
     SERVERS.store(contexts[1], SeqCst);
-    // With `elsewhere` the server runs on core 1, where nothing else waits to
-    // run: on core 0 a time slice ends every 10 ms and would tell a core that
-    // nobody else had.
-    let (home, away) = if elsewhere { (1, 0) } else { (0, 1) };
-    context_set_reservation(contexts[0], home, callers, PERIOD_NS)?;
-    context_set_reservation(contexts[1], home, servers, PERIOD_NS)?;
+    context_set_reservation(contexts[0], 0, callers, PERIOD_NS)?;
+    context_set_reservation(contexts[1], 0, servers, PERIOD_NS)?;
     let threads = [thread_create(BUDGET)?, thread_create(BUDGET)?];
     context_bind(contexts[0], threads[0])?;
     context_bind(contexts[1], threads[1])?;
@@ -235,7 +231,7 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     thread_start(threads[0], caller, top(1), 0)?;
     let mut ending = 2;
     if elsewhere {
-        context_set_reservation(contexts[2], away, LARGE_NS, PERIOD_NS)?;
+        context_set_reservation(contexts[2], 1, LARGE_NS, PERIOD_NS)?;
         let third = thread_create(BUDGET)?;
         context_bind(contexts[2], third)?;
         thread_start(third, taker, top(3), 0)?;
