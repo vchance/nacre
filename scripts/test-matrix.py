@@ -2585,14 +2585,19 @@ class TlsServer:
         self.process.wait()
 
 
-def tls_stack_problems(text):
+# Of the helper's figure lines, the least a green boot had: `hostile` 9 (the fetches that ended by themselves), `crash` 2 (the one that crashed says none).
+TLS_FIGURES = {"hostile": 9, "crash": 2}
+
+
+def tls_stack_problems(text, least=1):
     """The test image of `tls` says what it used of its stack, and of its heap, when it ends. A guard that
     reads no figure passes nothing: the figures must be there (a program of the shell has no right to the
     log; the test image is lent the console for this, `docs/design-tls.md`)."""
     problems = []
     figures = re.findall(r"tls: stack used (\d+) of (\d+) bytes, heap mapped (\d+) bytes", text)
-    if not figures:
-        problems.append("`tls` did not say what it used of its stack and heap: the guards have no figures")
+    # `least` is the number of the helper's lines a green boot of the variant had (the self-test's own line has other words).
+    if len(figures) < least:
+        problems.append(f"`tls` said what it used of its stack and heap {len(figures)} times, not {least}: the guards have too few figures")
     for used, total, heap in figures:
         if int(used) * 4 > int(total) * 3:
             problems.append(f"tls used {used} of {total} bytes of its stack: more than three quarters")
@@ -2946,7 +2951,7 @@ def run_tls(machine, name, log, timeout):
         problems.append("the test image does not say that it is one")
     # The stack `tls` is given must hold what it used with room to spare (a quarter of it at least): the figures are the program's own, from its
     # last words before it ends (test image only).
-    problems += tls_stack_problems(text)
+    problems += tls_stack_problems(text, TLS_FIGURES.get(variant, 1))
     if variant == "tls" and text.count("the list of authorities in this image is from") != 1:
         problems.append("the line about an old list of authorities was not printed exactly once")
     if variant in ("tls", "crash", "hostile", "redirect") and ".incoming-" in text:
@@ -2966,6 +2971,9 @@ def run_tls(machine, name, log, timeout):
             problems.append("the limit of the content in `tls` spoke before the shell's: the boot's check of which limit it was needs a look")
         # The hostile chain does not take the heap of its size: the line `tls` prints after it says what it mapped.
         heaps = [int(h) for h in re.findall(r"heap mapped (\d+) bytes", text)]
+        # The fetch with the long chain (10 500 certificates) is the one whose line says more than 196608: a boot without it checks nothing.
+        if max(heaps, default=0) <= 196608:
+            problems.append("no figure of the fetch with the long chain: its line says more heap than the others'")
         if max(heaps, default=0) > 512 * 1024:
             problems.append(f"`tls` mapped {max(heaps)} bytes of heap in a boot of hostile servers")
     elif variant == "redirect":
