@@ -11,6 +11,7 @@ wasmtime = { version = "=48.0.12", default-features = false, features = ["std", 
 
 [features]
 runtime = ["wasmtime/runtime"]
+custom-virtual-memory = ["wasmtime/custom-virtual-memory"]
 
 [profile.release]
 panic = "abort"

@@ -39,15 +39,22 @@ jobs:
           # A name `target-lexicon` reads: an unknown vendor, no OS. `target_os` still comes from the file.
           cp rust-std/x86_64-unknown-nacre.json rust-std/x86_64-nacre-none.json
           sed -i "s/x86_64-unknown-nacre.json/x86_64-nacre-none.json/" scripts/rust-std.py
-          for features in "" runtime; do
+          for features in custom-virtual-memory runtime,custom-virtual-memory; do
             echo "=== features: [$features]"
-            if python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going; then
-              b=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release/w0-compile
-              ls -l $b; size $b
-              CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features"
+            if python3 scripts/rust-std.py build rust-std-trial --features "$features" --keep-going > build.log 2>&1; then
+              echo BUILT
+              d=target/rust-std/build/rust-std-trial/x86_64-nacre-none/release
+              ls -l $d/w0-compile; size $d/w0-compile
+              CARGO_PROFILE_RELEASE_STRIP=false python3 scripts/rust-std.py build rust-std-trial --features "$features" >/dev/null 2>&1
+              ls -l $d/w0-compile
               echo "--- std functions in it"
-              nm -C --defined-only $b | grep -E ' [tTwW] .*(std::(sys|fs|net|thread|process|time|sync|env|path|io)::)' | cut -d' ' -f3- | sort | tee "std-$features.txt" | wc -l
-              grep -E 'std::(sys::)?(fs|net|thread|process|time|sync|env|random|pipe)' "std-$features.txt" | head -200
+              nm -C --defined-only $d/w0-compile | grep -E " [tTwWdDbB] .*std::" | cut -d" " -f3- | sort > std.txt
+              wc -l < std.txt
+              grep -E "std::(sys::)?(fs|net|thread|process|time|sync|env|random|pipe|io::stdio|stdio)" std.txt | cut -c1-200 | head -150
+              echo "--- called from"
+              nm -C $d/w0-compile | grep -E "Instant.*now|SystemTime|available_parallelism" | cut -c1-200
+            else
+              grep -E "^error|undefined symbol|^ +-->|panicked|rust-lld" build.log | cut -c1-250 | head -80
             fi
           done
   trial-linux:

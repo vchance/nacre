@@ -9,7 +9,7 @@ rustup target add --toolchain stable wasm32-wasip2 wasm32-wasip3
 mkdir -p "$t/in"
 cp "$t"/guests/target/wasm32-wasip3/release/w0_guest_{calc,wait}.wasm "$t/in/"
 big() { # functions name
-    python3 "$t/generate.py" "$1" > "$t/big/src/main.rs"
+    mkdir -p "$t/big/src"; python3 "$t/generate.py" "$1" > "$t/big/src/main.rs"
     (cd "$t/big" && cargo +stable build -q --release --target wasm32-wasip2)
     cp "$t/big/target/wasm32-wasip2/release/big.wasm" "$t/in/$2.wasm"
     ls -l "$t/in/$2.wasm"
