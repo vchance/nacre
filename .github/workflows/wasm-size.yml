@@ -1,0 +1,50 @@
+name: Wasm size (temporary, to be removed before merge)
+
+# Where the size of `w2` comes from, and what the cheap ways down give. Runs only when this file changes, on branch wasm-fs.
+on:
+  push:
+    branches: [wasm-fs]
+    paths: [.github/workflows/wasm-size.yml]
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the test programs
+        run: scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+      - name: Sizes and the biggest functions by crate
+        run: |
+          out="$RUNNER_TEMP/w1"
+          ls -l "$out"
+          echo "runner alone: $(( $(stat -c%s "$out/w2") - $(stat -c%s "$out/cli.cwasm") )) bytes (w2 minus its component)"
+          nm -S -C --size-sort "$out/w2" | tail -n 60 | awk '{print strtonum("0x"$2), $4, $5, $6, $7}' | sort -rn | head -40
+          nm -S -C "$out/w2" | python3 -c '
+          import sys, re, collections
+          by = collections.Counter()
+          for line in sys.stdin:
+              p = line.split(None, 3)
+              if len(p) < 4: continue
+              try: size = int(p[1], 16)
+              except ValueError: continue
+              name = p[3].strip()
+              name = re.sub(r"^<(.*?) as .*", r"\1", name)
+              m = re.match(r"([A-Za-z0-9_]+)::", name)
+              key = m.group(1) if m else name.split("<")[0][:30]
+              by[key] += size
+          print("BY CRATE")
+          for k, v in by.most_common(25): print(v, k)
+          '
+          size "$out/w2"
+      - name: Variants
+        run: |
+          root=$PWD; out="$RUNNER_TEMP/w1"
+          build() {  # name, config flags...
+            name=$1; shift
+            (cd wasm && W1_PROBE="$out/probe.cwasm" W2_CLI="$out/cli.cwasm" CARGO_TARGET_DIR="$RUNNER_TEMP/t-$name" cargo rustc --locked --offline --release --target x86_64-unknown-none -p nacre-wasm-runner --bin w2 "$@" -- "-Clink-arg=-T$root/user/user.ld" >/dev/null 2>&1)
+            echo "$name: $(stat -c%s "$RUNNER_TEMP/t-$name/x86_64-unknown-none/release/w2") bytes"
+          }
+          build s --config 'profile.release.opt-level="s"'
+          build z --config 'profile.release.opt-level="z"'
+          build s-pulley3 --config 'profile.release.opt-level="s"' --config 'profile.release.package.pulley-interpreter.opt-level=3'
+          build s-nooverflow --config 'profile.release.opt-level="s"' --config 'profile.release.overflow-checks=false'
