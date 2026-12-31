@@ -7113,7 +7113,7 @@ end
 for _, path in ipairs {{ "/.nacre/libraries", ".nacre/libraries", "/{REACH}", "{REACH}",
                         "/out/../.nacre/libraries", "/out/../{REACH}", "../{REACH}",
                         "/out/./../.nacre/libraries", "//.nacre//libraries",
-                        "/vol/disk/.nacre/libraries", "/vol/disk/{REACH}", "disk:{REACH}" }} do
+                        "/vol/pool/.nacre/libraries", "/vol/pool/{REACH}", "pool:{REACH}" }} do
   for _, mode in ipairs {{ "r", "w", "a", "r+" }} do
     local file, why = io.open(path, mode)
     try(mode .. " " .. path, file, why)
@@ -7129,9 +7129,22 @@ print("reached: " .. reached)
 # folder" by its end (`/`, `..`, a volume alone) is no name `--write` takes, and
 # every spelling of the top folder is one of those.
 REACH_REFUSED = [(f"run --write {path} /bin/lua\r", "what is in .nacre is the shell's") for path in (
-    "/.nacre", ".nacre", "//.nacre", "/./.nacre", "/out/../.nacre", "disk:.nacre", "disk:x/../.nacre",
-    "/.nacre/libraries")] + [(f"run --write {path} /bin/lua\r", "no / at its end") for path in (
-    "/.nacre/", "disk:/.nacre/", "/", "/out/..", "disk:", "/.nacre/..", "disk:out/..")]
+    "/.nacre", ".nacre", "//.nacre", "/./.nacre", "/out/../.nacre", "/.nacre/libraries")] + [(f"run --write {path} /bin/lua\r", "no / at its end") for path in (
+    "/.nacre/", "/", "/out/..", "/.nacre/..")]
+
+
+def reach_by_name(path):
+    """The command for `path` of the pool by its volume name, which `volumes` said."""
+    def typed(log):
+        pool = re.findall(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", log)[-1]
+        return f"run --write {pool}:{path} /bin/lua\r"
+    return typed
+
+
+# The same with the pool named.
+REACH_NAMED = [(reach_by_name(path), answer) for path, answer in (
+    (".nacre", "what is in .nacre is the shell's"), ("x/../.nacre", "what is in .nacre is the shell's"),
+    ("/.nacre/", "no / at its end"), ("", "no / at its end"))]
 
 
 def lib_list_boots(built):
@@ -7190,8 +7203,13 @@ def lib_list_boots(built):
     ]
     for (_, answer), (command, _) in zip(REACH_REFUSED, REACH_REFUSED[1:]):
         second.append(([answer, "> "], command))
+    second.append(([REACH_REFUSED[-1][1], "> "], "volumes\r"))
+    answered = ["Nacre pool", "> "]
+    for command, answer in REACH_NAMED:
+        second.append((answered, command))
+        answered = [answer, "> "]
     second += [
-        ([REACH_REFUSED[-1][1], "> "], "run --write /out --read /reach.lua /bin/lua /reach.lua\r"),
+        (answered, "run --write /out --read /reach.lua /bin/lua /reach.lua\r"),
         # The list is as it was: what it allows still starts.
         (["control: written", "reached: 0", posix_said(5, "lua", 0), "> "], run),
         (lib_list_said(6), "off\r"),
@@ -14614,6 +14632,9 @@ def type_script(process, log, timeout, type_text=None, script=None):
                     return "the host waited in vain"
                 time.sleep(0.05)
         elif typed is not None:
+            # Or made from what was said so far.
+            if callable(typed):
+                typed = typed(text)
             line = typed.rstrip("\r\x03")
             send(typed)
     return None
