@@ -713,7 +713,7 @@ pub mod call {
     /// badged capability's text goes out as lines of its own: see `print`.
     /// The first result word is how many bytes the call took, and it may be
     /// fewer than asked: with a badge the text up to and including the first
-    /// line break, or all of it if there is none; with none, all. The caller
+    /// line break, or all of it if there is none; with none, all in this kernel. The caller
     /// sends the rest with the next call (a kernel may take fewer bytes a call
     /// without a new ABI); a count of 0 for text that is not empty is an error.
     /// Empty text takes 0. Anything but printable ASCII, tab and newline is

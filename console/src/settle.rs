@@ -17,7 +17,8 @@
 //! always held. That is at most a tenth more time (50 of every 550 ms).
 
 /// How long after the cut the line waits: a line of 100 characters takes
-/// about 10 ms at 115200 baud, and a driver's longest, 256, about 22 ms.
+/// about 10 ms at 115200 baud, and a driver's longest, 256 bytes with its tag and the
+/// end of another's open line, about 24 ms.
 pub const QUIET: u64 = 50_000_000;
 /// After a line held with output behind it was let go, how long no such line
 /// is held again.

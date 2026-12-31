@@ -1334,13 +1334,17 @@ fn a_line_of_200_characters_goes_in_one_call_and_nobody_breaks_it() {
     want.extend_from_slice(&line);
     assert!(output.starts_with(&want), "the line is whole and first");
     assert!(output.ends_with(b"[other] b\nb\n"));
-    // A line of 200 with no end stays open, and the next badge ends it whole.
-    drop(rig);
+}
+
+#[test]
+fn a_line_of_200_with_no_end_stays_open_and_an_unbadged_print_ends_it_whole() {
     let (mut rig, p) = printer();
     put(&rig, p, &[b'c'; 200]);
     assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 200, 0])[1], 200);
-    rig.ok(p, call::PRINT, [0, TEXT, 0, 0]);
+    // An unbadged print, empty or not, is someone else writing: it ends the line.
+    put(&rig, p, b"z\n");
+    rig.ok(p, call::PRINT, [0, TEXT, 2, 0]);
     let output = rig.world.output();
     assert!(output.starts_with(b"[shell] cccc"));
-    assert!(output.ends_with(b"cc\r\n"));
+    assert!(output.windows(6).any(|w| w == b"cc\r\nz\n"), "ended whole");
 }
