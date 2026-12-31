@@ -37,11 +37,20 @@ fn verifier() -> &'static Arc<WebPkiServerVerifier> {
     V.get_or_init(|| {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(certs()[0].clone())).unwrap();
-        let provider = Arc::new(nacre_tls_provider::provider(|b| {
-            b.iter_mut().enumerate().for_each(|(i, x)| *x = i as u8);
-            true
-        }));
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap()
+        // The provider leaks its random source and key groups on purpose
+        // (`nacre_tls_provider::provider`: rustls wants `&'static`), once for
+        // the process. The verifier keeps only its algorithms and lets the
+        // provider go, so the leak checker finds the three objects with
+        // nothing pointing at them: this keeps the provider in a static, and
+        // they stay reachable, as in a program that holds its provider.
+        static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        let provider = PROVIDER.get_or_init(|| {
+            Arc::new(nacre_tls_provider::provider(|b| {
+                b.iter_mut().enumerate().for_each(|(i, x)| *x = i as u8);
+                true
+            }))
+        });
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().unwrap()
     })
 }
 

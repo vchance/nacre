@@ -2,7 +2,7 @@ name: Fuzz look (temporary, daily-1231)
 on:
   push:
     branches: [daily-1231]
-    paths: [.github/workflows/fuzz-look.yml, fuzz/fuzz_targets/files.rs]
+    paths: [.github/workflows/fuzz-look.yml, fuzz/fuzz_targets/tls_chain.rs]
 permissions:
   contents: read
 jobs:
