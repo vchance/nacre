@@ -252,6 +252,10 @@ pub trait Host: Arch + crate::dma::DmaHost {
     }
     /// Writes `bytes` to it, and nowhere else, before a line of the log.
     fn serial_break(_bytes: &[u8]) {}
+    /// Before a line of the kernel's, or of a program under its name, starts:
+    /// a screen that has a row begun ends it, by what the screen itself shows
+    /// (its own column), and does nothing for a row that is empty.
+    fn screen_break() {}
 
     /// Mixes into `entropy` what the machine can give at this moment, with
     /// the credit it deserves: called by the core that does a reseed, with no
@@ -2312,6 +2316,7 @@ impl<H: Host> Scheduler<H> {
         self.console_write();
         let mut console = self.console.lock();
         H::serial_break(console.kernel().bytes());
+        H::screen_break();
         H::log(message);
     }
 

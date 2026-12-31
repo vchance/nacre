@@ -1123,3 +1123,28 @@ fn an_open_line_is_ended_at_256_bytes_and_the_next_has_its_name() {
     assert_eq!(output.windows(7).filter(|w| *w == b"[shell]").count(), 2);
     assert!(output.ends_with(b"\r\n[shell] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
 }
+
+#[test]
+fn a_line_ends_at_256_bytes_of_text_not_after_them() {
+    let (mut rig, p) = printer();
+    put(&rig, p, &[b'y'; 32]);
+    // Eight pieces of 30 are 240; the next may take only the 16 that are left.
+    for _ in 0..8 {
+        assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 30, 0])[1], 30);
+    }
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 16);
+    // The next starts a line with its name and takes its 32.
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 32, 0])[1], 32);
+    let output = rig.world.output();
+    assert_eq!(output.windows(7).filter(|w| *w == b"[shell]").count(), 2);
+    let first = output.split(|&b| b == b'\n').next().unwrap();
+    // The tag is "[shell] ": 8 bytes, then exactly 256 of text.
+    assert_eq!(first.len(), 8 + 256);
+}
+
+#[test]
+fn empty_text_through_a_print_capability_takes_nothing() {
+    let (mut rig, p) = printer();
+    assert_eq!(rig.ok(p, call::PRINT, [4, TEXT, 0, 0])[1], 0);
+    assert_eq!(rig.ok(p, call::PRINT, [0, TEXT, 0, 0])[1], 0);
+}

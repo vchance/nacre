@@ -715,6 +715,14 @@ pub mod call {
     /// The first result word is how many bytes the call took: with a badge the
     /// text up to and including the first line break, or all of it if there is
     /// none (the caller sends the rest with the next call); with none, all.
+    /// Empty text takes 0. Anything but printable ASCII, tab and newline is
+    /// written as `?`. A badged line that does not end in a newline stays open:
+    /// the next call with the same badge goes on in it, with no tag, until
+    /// anyone else writes or the line has 256 bytes of text, when the call that
+    /// reaches 256 takes only what is left and the next starts a line with its
+    /// name. `BAD_ADDRESS` for a length above `print::MAX` is how a program
+    /// learns that its capability has a badge. A program started by a supervisor
+    /// prints under the supervisor's badge.
     pub const PRINT: u64 = 68;
 }
 
