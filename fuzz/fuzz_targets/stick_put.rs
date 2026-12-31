@@ -109,7 +109,7 @@ fuzz_target!(|data: &[u8]| {
         if label == op::COMMIT && who % 4 == 3 {
             stick.mem.fail_after = Some(usize::from(a));
         }
-        let (status, answer) = put.handle(&mut stick, badge, label, words, brought, 77);
+        let (status, answer) = put.handle(&mut stick, badge, label, words, brought, || 77);
         memory.1.set(false);
         assert!(stick.wide);
         if badge != 0 {
