@@ -219,6 +219,26 @@ pub fn free_ram(mut f: impl FnMut(usize, usize)) {
     }
 }
 
+/// Every range the firmware's memory map calls RAM of any kind, as base and
+/// bytes (`pci::ram_like`). With `cached_reserved`, a reserved range that can
+/// be cached write-back counts too: for a function's BARs, which a device
+/// names. What the firmware's own tables name (an I/O APIC, an IOMMU unit, the
+/// configuration window) is judged without it, as a window that is listed as
+/// reserved is where firmware puts such registers.
+pub fn ram_spans(cached_reserved: bool) -> impl Iterator<Item = (u64, u64)> {
+    map_entries()
+        .filter(move |entry| pci::ram_like(entry[0] as u32, if cached_reserved { entry[4] } else { 0 }))
+        .map(|entry| (entry[1], entry[3].saturating_mul(4096)))
+}
+
+/// Registers or a window that firmware's tables name (`base`, `bytes`): why
+/// it cannot be, if it lies on RAM (as `ram_spans(false)` has it) or on the
+/// interrupt window (`0xfee0_0000` up to 1 MiB). Whoever is refused counts the
+/// device as not there.
+pub fn firmware_window(base: u64, bytes: u64) -> Result<(), pci::Refusal> {
+    pci::judge((base, bytes), ram_spans(false), [(0xfee0_0000, 0x10_0000)], [])
+}
+
 /// Whether every range the firmware's runtime services use lies below `limit`.
 #[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 pub fn runtime_below(limit: u64) -> bool {
