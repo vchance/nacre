@@ -6,15 +6,27 @@ on:
 permissions:
   contents: read
 jobs:
-  seeds:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linker, net_dhcp]
     steps:
       - uses: actions/checkout@v4
-      - run: NACRE_FUZZ_SEEDS=$PWD/seeds cargo test -p nacre-linker --test link -- --ignored seeds
-      - run: ls -la seeds
-      - uses: actions/upload-artifact@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: linker-seeds
-          path: seeds
-          retention-days: 1
+          cache-bin: false
+          workspaces: "fuzz -> target"
+          key: fuzz-look
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - name: Fuzz
+        run: |
+          set -o pipefail
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300 2>&1 | tee fuzz.log
+      - if: always()
+        run: grep -aE "Done [0-9]+ runs|INITED|DONE +cov|SUMMARY|panicked" fuzz.log | tail -6
