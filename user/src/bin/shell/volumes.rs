@@ -170,7 +170,7 @@ pub enum Place {
     /// The stick, with the session that was asked what it is: **what follows is
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
-    /// A stick's Pearl partition, read through its own file service: read only. The place holds a capability of its own on that
+    /// A stick's Pearl partition, read through its own file service: read only except in the `pearl-writes` build. The place holds a capability of its own on that
     /// service, derived from the one grant the shell holds (`user::stick::grant()`), so that a later `place` (which brings a newer grant and
     /// deletes the older slot) does not take it from under whoever holds this one: several places can be held at once, as a program's
     /// several folders need.
@@ -379,7 +379,16 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
     held.load(sources, out)?;
     stopped(interrupt)?;
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there, typed, "", out)?;
+    let at = match which(sources, held, &there, typed, "", out) {
+        Ok(at) => at,
+        Err(failure) => {
+            if held.interrupted_eject.take().is_some_and(|was| was.eq_ignore_ascii_case(typed)) {
+                writeln!(out, "{typed}: the eject that Ctrl-C interrupted went on: a stick that is not listed any more was put away by it (or was pulled out); one that could not be made safe stays listed")?;
+            }
+            return Err(failure);
+        }
+    };
+    held.interrupted_eject = None;
     if there.pearl != Some(at) {
         if at == 0 && there.pool {
             writeln!(out, "{typed}: is the pool, which is put away by off")?;
@@ -398,7 +407,7 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
         match user::stick::eject(endpoint, repeat) {
             Ok(Ejecting::Working) => {}
             // The root task may be busy making the stick safe: the time this waits is its own.
-            Err(Error::Call(Failed::TimedOut)) if repeat => {}
+            Err(Error::Call(Failed::TimedOut)) => {}
             Ok(Ejecting::Safe { lost: false }) => {
                 writeln!(out, "safe to remove {typed}; wait a few seconds before plugging it in again")?;
                 return Ok(());
@@ -421,14 +430,26 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
             }
         }
         repeat = true;
-        stopped(interrupt)?;
+        if stopped(interrupt).is_err() {
+            return Err(interrupted_eject(held, out, typed));
+        }
         if user::clock() >= until {
             writeln!(out, "{typed}: NOT safe to remove yet: it takes too long; type eject {typed} to ask again")?;
             return Err(Failure::Reported);
         }
         if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
-            return Err(Failure::Said("interrupted"));
+            return Err(interrupted_eject(held, out, typed));
         }
+    }
+}
+
+/// What is said when Ctrl-C stops the wait of `eject`: root goes on with the eject by itself, so the stick may be ended and gone from `volumes` by
+/// the time the person types `eject` again (which then says there is no such volume, and not that it is safe).
+fn interrupted_eject(held: &mut Held, out: &mut impl Write, typed: &str) -> Failure {
+    held.interrupted_eject = Some(typed.into());
+    match writeln!(out, "interrupted: the eject of {typed} goes on; when volumes does not list {typed} any more, it can be removed") {
+        Ok(()) => Failure::Reported,
+        Err(error) => error.into(),
     }
 }
 
@@ -442,7 +463,7 @@ pub fn eject_served(endpoint: u64, interrupt: u64, out: &mut impl Write) -> Resu
     loop {
         match user::stick::eject(endpoint, asked) {
             Ok(Ejecting::Working) => asked = true,
-            Err(Error::Call(Failed::TimedOut)) if asked => {}
+            Err(Error::Call(Failed::TimedOut)) => asked = true,
             Ok(Ejecting::Safe { lost }) => {
                 let loss = if lost { "; the last changes to it were lost" } else { "" };
                 writeln!(out, "the stick is safe to remove{loss}")?;

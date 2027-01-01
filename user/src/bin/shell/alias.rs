@@ -27,6 +27,8 @@ const NOT_READ: &str = "files are off, and the aliases were not read";
 #[derive(Default)]
 pub struct Held {
     pub list: Vec<Alias>,
+    /// The name a person typed to `eject` when Ctrl-C ended the wait: root goes on with it, so a later `eject` of it may find the stick gone.
+    pub interrupted_eject: Option<alloc::string::String>,
     state: State,
     /// The attachment each volume was last asked for on.
     seen: Vec<(Identity, u64)>,

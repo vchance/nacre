@@ -185,3 +185,28 @@ mod tests {
         assert!(Report::from_words(&words).unwrap().read_only);
     }
 }
+
+/// How long root gives a file service to make its stick safe, in all (nanoseconds): each pass of the supervisor waits for the answer for
+/// [`QUIESCE_ROUND_NS`] at most and then goes on supervising (`xhci`, the keyboard, the network adapter); the next pass asks again, which the
+/// service answers once its checkpoint is done (a repeated quiesce is safe: it makes durable what the pool holds).
+pub const QUIESCE_NS: u64 = 20_000_000_000;
+/// How long one round waits for the answer of the service.
+pub const QUIESCE_ROUND_NS: u64 = 300_000_000;
+
+/// What root does after a round of a quiesce that was not answered in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterBusy {
+    /// Ask again at the next pass; `say` is true for the first round only (root says once that it is waiting).
+    Again {
+        /// Whether to say that the service is still busy.
+        say: bool,
+    },
+    /// The time is up: the stick could not be made safe and stays served.
+    GiveUp,
+}
+
+/// The decision after an unanswered round of a quiesce that was first asked at `started` (nanoseconds on the clock), `now`; `first` is
+/// whether this round was the first ask.
+pub fn after_busy(started: u64, now: u64, first: bool) -> AfterBusy {
+    if now.saturating_sub(started) < QUIESCE_NS { AfterBusy::Again { say: first } } else { AfterBusy::GiveUp }
+}
