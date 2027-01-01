@@ -455,7 +455,8 @@ def build(program, more=()):
     # A program with test targets is built as its tests: std's own, built with libtest (`-Zpanic-abort-tests` keeps
     # the abort strategy; the tests run in the program, see rust-std/std-tests).
     import tomllib
-    tests = [t["name"] for t in tomllib.loads(read(os.path.join(program, "Cargo.toml"))).get("test", [])]
+    manifest = tomllib.loads(read(os.path.join(program, "Cargo.toml")))
+    tests = [t["name"] for t in manifest.get("test", [])]
     if tests:
         command = ["cargo", "test", "--no-run", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
                    "-Zbuild-std=std,test,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zpanic-abort-tests",
@@ -464,6 +465,11 @@ def build(program, more=()):
         command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
                    "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
                    "--target-dir", target_dir, *more]
+    # A program that is only the place to build a crate of crates.io from (rust-std/hexyl): that package's binaries are built,
+    # as its archive has them.
+    of_crate = manifest.get("package", {}).get("metadata", {}).get("nacre", {}).get("package")
+    if of_crate:
+        command += ["-p", of_crate]
     # What would be compiled, asked first: no build script or macro has run.
     graph = subprocess.run([*command, "--unit-graph", "-Zunstable-options"], cwd=program, env=env,
                            stdout=subprocess.PIPE, text=True)

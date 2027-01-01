@@ -1,0 +1,24 @@
+# `hexyl` 0.17.0 from crates.io, built unchanged (docs/plan-rust-std.md, 10.2: a tool of crates.io). This package is only the place
+# cargo builds it from: it has the crate as its one dependency and `scripts/rust-std.py` builds that package's binary
+# (`[package.metadata.nacre] package`). The lock file is a fresh one, resolved by cargo on a runner, not the archive's own.
+[package]
+name = "hexyl-program"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata.nacre]
+package = "hexyl@0.17.0"
+
+[dependencies]
+hexyl = "=0.17.0"
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = true
+
+[workspace]
