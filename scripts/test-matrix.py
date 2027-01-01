@@ -7804,7 +7804,7 @@ def policy_allow_boots(elf):
         (["/bin/lua has an allowed policy, not used with options on the line"] + bare + [posix_said(3, "lua", 7), "> "],
          "copy /bin/lua /bin/lua2\r"),
         (["copied", "> "], "run --read /tool.lua /bin/lua2 /tool.lua\r"),
-        (["allowed at /bin/lua, not here (/bin/lua2): starts with the console alone"] + bare + [posix_said(4, "lua", 7), "> "], "off\r"),
+        (["allowed at /bin/lua, not here (/bin/lua2): starts with the console alone"] + bare + [posix_said(4, "lua2", 7), "> "], "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     second = [
