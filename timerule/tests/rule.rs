@@ -170,11 +170,11 @@ fn a_person_overrules_what_was_used_up() {
 
 #[test]
 fn a_report_has_every_word_checked() {
-    let report = Report { offset: T, bound: B };
+    let sent = Report::new(T, B).expect("a bound that is taken");
     let read = |label, words| Report::unpack(label, words, 5, T, T + DAY);
-    assert_eq!(read(REPORT, report.pack()), Some(report));
-    assert_eq!(read(REPORT + 1, report.pack()), None);
-    let [kind, offset, bound, spare] = report.pack();
+    assert_eq!(read(REPORT, sent.pack()), Some(sent));
+    assert_eq!(read(REPORT + 1, sent.pack()), None);
+    let [kind, offset, bound, spare] = sent.pack();
     for words in [
         [kind + 1, offset, bound, spare],
         [kind, u64::MAX, bound, spare],
