@@ -211,7 +211,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         .status()
         .expect("could not run cargo");
     assert!(status.success(), "building the user programs failed");
-    check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write || stick_save);
+    check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write || stick_save || cfg!(feature = "full-pearl"), cfg!(feature = "full-pearl"));
     if cfg!(feature = "shell") {
         // The shell lends the helper a console (and holds this line) in the test image of `tls` and in no other build.
         let shell = std::fs::read(target_dir.join(target).join("release").join("shell")).expect("missing user program");
@@ -615,7 +615,7 @@ fn check_loads(program: &std::path::Path, arch: &str) {
 /// exactly its build's line and no other, `usbdisk` the mark of the code that
 /// sends `WRITE` to a stick in a `usb-write` or `full-save` kernel and in no
 /// other.
-fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, writes_sticks: bool) {
+fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, writes_sticks: bool, pearl: bool) {
     let held = |program: &str, line: &str| {
         let data = std::fs::read(built.join(program)).expect("missing user program");
         data.windows(line.len()).filter(|at| *at == line.as_bytes()).count()
@@ -629,6 +629,9 @@ fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, writes_st
     assert_eq!(found, wanted, "the nvme driver's build lines (read-only, write, zero) are not the ones this kernel calls for");
     let sends = held("usbdisk", "nacre-usbstor: this image can send WRITE(10) to a stick") != 0;
     assert_eq!(sends, writes_sticks, "usbdisk can write a stick in a kernel that does not ask for it, or cannot in one that does");
+    // The Pearl write build's mark is in `usbdisk` exactly once in `full-pearl` and in no other kernel, beside the code that uses the right.
+    let marks = held("usbdisk", "nacre-pearl: writes inside an existing pool only;");
+    assert_eq!(marks, usize::from(pearl), "usbdisk holds the Pearl write mark in a kernel that does not ask for it, or not exactly once in one that does");
 }
 
 /// `nacre-fat`'s feature `own-volume` lets a program replace a file, and
