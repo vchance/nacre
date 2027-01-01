@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The official WASI test suite (https://github.com/WebAssembly/wasi-testsuite), the prebuilt tests for `wasm32-wasip1` of its
-assemblyscript and C directories, at one commit and with the SHA-256 of every file, for the boot `x86-full-wasm-testsuite`
+assemblyscript, C and Rust directories, at one commit and with the SHA-256 of every file, for the boot `x86-full-wasm-testsuite`
 (docs/design-wasm-programs.md, stage W2). For GitHub's runners: the files are downloaded from raw.githubusercontent.com at the
 commit named below (a commit names its whole tree), and a file whose SHA-256 is not the one in the table ends the run. Nothing is
 executed from the download here, and no secret or token is used or sent.
@@ -65,6 +65,95 @@ FILES = {
     "c/testsuite/wasm32-wasip1/sock_shutdown-not_sock.wasm": "56fc3340145d6dd0b3b1bcbef2e5ebf26bad4af3932f245dd78446536766e3fe",
     "c/testsuite/wasm32-wasip1/stat-dev-ino.json": "de68d6ae0e28dec1eb27a56a01a9fb95827e4fb48e74d5c43e52ca1809bb8ed0",
     "c/testsuite/wasm32-wasip1/stat-dev-ino.wasm": "6f27b3b7afc0012c0a00a448336447bbf6cb01b6f2ffb1f00e59f4daecbf427f",
+    "rust/testsuite/wasm32-wasip1/big_random_buf.wasm": "8320840bf525ffc64b6398b57423708a1f96b7f8a66797c429989f1a96e287ec",
+    "rust/testsuite/wasm32-wasip1/clock_time_get.wasm": "d91ddb5b4d6386ceb3f121401fa265f6da0d3814526258375f3f4cf726cd411a",
+    "rust/testsuite/wasm32-wasip1/close_preopen.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/close_preopen.wasm": "0ef9b28a899847f520b63e5266ab9fcfdc09ed1ce8488a03a0f5b7b3c3e2465e",
+    "rust/testsuite/wasm32-wasip1/dangling_fd.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/dangling_fd.wasm": "62c299f001f25f5baef2280db12fbf6e6c3ba3f1ef79cef599ddd52ef2955d99",
+    "rust/testsuite/wasm32-wasip1/dangling_symlink.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/dangling_symlink.wasm": "7ec924ec35ed9da6012a4bf5fc7e7c7d59a425bb563d1dda4d2ddc97330cd54a",
+    "rust/testsuite/wasm32-wasip1/dir_fd_op_failures.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/dir_fd_op_failures.wasm": "dc1a0d4351f2728e029489fb5ef7e37364e1413430f88b33f84394238e63d455",
+    "rust/testsuite/wasm32-wasip1/directory_seek.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/directory_seek.wasm": "4b6020ece01d40972b9f3999bca108d22d2e4252b61d64765806969074a5ffc5",
+    "rust/testsuite/wasm32-wasip1/fd_advise.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/fd_advise.wasm": "84518a4c82657ad56ab881303de4cfa4c263ff855b413fd6e50f57f9075bd7a7",
+    "rust/testsuite/wasm32-wasip1/fd_fdstat_set_rights.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/fd_fdstat_set_rights.wasm": "587a42c60e4e480c521b67abb8c937f365d1c491fe71d5a4f6a7380acc0fe116",
+    "rust/testsuite/wasm32-wasip1/fd_filestat_set.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/fd_filestat_set.wasm": "73dc0d61f3224b99e09ca45969ea485b645814196ca45b1541fcb6433f870fcd",
+    "rust/testsuite/wasm32-wasip1/fd_flags_set.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/fd_flags_set.wasm": "06649cef0d83bc04bc2d51977012da107454dac58ced27ecb5176dff51ffa8e4",
+    "rust/testsuite/wasm32-wasip1/fd_readdir.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/fd_readdir.wasm": "d63f50d3fc6d2c9ee48926078b180af40daad1d1aa74e12f77c32642544e0617",
+    "rust/testsuite/wasm32-wasip1/file_allocate.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/file_allocate.wasm": "729fa0c0b0e3abb2b885af102fb2eeeab0594000c7430dab14298aaa0aa48a9e",
+    "rust/testsuite/wasm32-wasip1/file_pread_pwrite.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/file_pread_pwrite.wasm": "52e834dd0d1eba3685f709c0be5e4eedcd31b515d0edd292781738f224dfce55",
+    "rust/testsuite/wasm32-wasip1/file_seek_tell.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/file_seek_tell.wasm": "3f73c21f244c3a70c423635c2e8f8234546b0d3c5c7e25e7f5838d20ff598ed2",
+    "rust/testsuite/wasm32-wasip1/file_truncation.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/file_truncation.wasm": "e406e5b8c0f802994fc3f93fdc02f55423aea4299c2f3a8118f469841e2b574a",
+    "rust/testsuite/wasm32-wasip1/file_unbuffered_write.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/file_unbuffered_write.wasm": "017d34241301075ed21ae78d18527027c39592a2085ad47f9d2c547e6b6830e7",
+    "rust/testsuite/wasm32-wasip1/fs-tests.dir/.keep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "rust/testsuite/wasm32-wasip1/fstflags_validate.json": "e2a1da5d27afa217538785f472bf79183eb3caa7ea527cc85d038fd7048167cc",
+    "rust/testsuite/wasm32-wasip1/fstflags_validate.wasm": "67a3954e13a778a898b453a235135529e43adb1c61fbf3fc9273b4804003b535",
+    "rust/testsuite/wasm32-wasip1/interesting_paths.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/interesting_paths.wasm": "ab523920bcc7ffaf5e8536c004acaa177e5f2a888e9b86c3c6ade195ec82c916",
+    "rust/testsuite/wasm32-wasip1/isatty.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/isatty.wasm": "4b3252cb937ee5b83fc6a0720b6bfb37546b197166a1a17aaab840db0dde3aef",
+    "rust/testsuite/wasm32-wasip1/nofollow_errors.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/nofollow_errors.wasm": "cc3b229e71d65ca5c773c3c6bf5bf36d01061f2b84ed1f3cba3444375b9b6890",
+    "rust/testsuite/wasm32-wasip1/overwrite_preopen.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/overwrite_preopen.wasm": "b1c835f98b7f70478c0adecb3322e990e7fd660d45f170e0a8be2fce2a8e7767",
+    "rust/testsuite/wasm32-wasip1/path_exists.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_exists.wasm": "30efd783d9768697c5ab3275512a982cc96b0bde878a8045b69e29fe1a6dcdfe",
+    "rust/testsuite/wasm32-wasip1/path_filestat.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_filestat.wasm": "d2558965d6912c22e22ad66c77730c2ca4a196eea00dd71ffe30a41af2ea8792",
+    "rust/testsuite/wasm32-wasip1/path_link.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_link.wasm": "34544eeaf5392f57aca7df05d068e1b27119edc0c81cc91f70b6ce4dfddd48b1",
+    "rust/testsuite/wasm32-wasip1/path_open_create_existing.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_open_create_existing.wasm": "9f16843b707cff7aaac734cd9c7b1ce29aacef2b38c976c975720bf7bdba8abc",
+    "rust/testsuite/wasm32-wasip1/path_open_dirfd_not_dir.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_open_dirfd_not_dir.wasm": "b6c7cc5ad3f9c6195cd954adfa8dca5cc8ef79404a7c8420784b4ee79795e387",
+    "rust/testsuite/wasm32-wasip1/path_open_missing.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_open_missing.wasm": "48d29326646378d0bbdeec923f7e3b66b6faebfe07e7fdf88af54cf930d6254e",
+    "rust/testsuite/wasm32-wasip1/path_open_nonblock.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_open_nonblock.wasm": "75179ba3ca7a31854b46d79f953a95e22b575892d788fa9093913fa33d37676c",
+    "rust/testsuite/wasm32-wasip1/path_open_preopen.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_open_preopen.wasm": "e90478d3d52e31bfcce92264d285a41ca164ac1411c95f9cf25ee0031d9a9793",
+    "rust/testsuite/wasm32-wasip1/path_open_read_write.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_open_read_write.wasm": "c0678d6d5e5a94f8d232eb74b09a7fc7fb2e85fd97daadc67e9cd02ff702ab58",
+    "rust/testsuite/wasm32-wasip1/path_rename.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_rename.wasm": "5d81b345de8f47d22d4cecd0d54cd7f9ea2e875f17b45f9c201658d8c81a8f66",
+    "rust/testsuite/wasm32-wasip1/path_rename_dir_trailing_slashes.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_rename_dir_trailing_slashes.wasm": "f4581f001603b62595caad2209b5f39a9bf373d92fa4e214b6224ac29f2f3131",
+    "rust/testsuite/wasm32-wasip1/path_symlink_trailing_slashes.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/path_symlink_trailing_slashes.wasm": "3ee2dbc172a9374b988f1e6edb20faf339012647e203606f4a54817903b0702a",
+    "rust/testsuite/wasm32-wasip1/poll_oneoff_stdio.wasm": "b28b3b204a75712c641e638d2e19e20d0ea238603479f276822a720dbb352cce",
+    "rust/testsuite/wasm32-wasip1/readlink.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/readlink.wasm": "89c9b9092e877c77ca1cb56f2f71a101210c85bcac9f58f437a7f4e2bb87b53f",
+    "rust/testsuite/wasm32-wasip1/remove_directory_trailing_slashes.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/remove_directory_trailing_slashes.wasm": "81ffd606742e00b2bbe76ae403a79cab0e9c9893b07baf35d67db7b2f17b0407",
+    "rust/testsuite/wasm32-wasip1/remove_nonempty_directory.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/remove_nonempty_directory.wasm": "8f0b989cfbe171c6101597702e6ec8dea018e3ef1929d7e3168f45f7cf355016",
+    "rust/testsuite/wasm32-wasip1/renumber.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/renumber.wasm": "8460a2176f01216d96bccf5f9648b92368f9b42d99de27082a9f6084779f6b79",
+    "rust/testsuite/wasm32-wasip1/sched_yield.wasm": "edf27b2ed7211563fff74c5e5edebe9110c50a1957aba5e4405678f68bd4f979",
+    "rust/testsuite/wasm32-wasip1/stdio.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/stdio.wasm": "44f647139bb4e26fcf5759ac5710cef82ae86493f28ab27544ee556e6d7d72a7",
+    "rust/testsuite/wasm32-wasip1/symlink_create.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/symlink_create.wasm": "7077b0423b2ec80d3a821d8cb50bd46b884254992ed9c37944657c8678ea2ff3",
+    "rust/testsuite/wasm32-wasip1/symlink_filestat.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/symlink_filestat.wasm": "47f733eafc29981fffe515ce427caeb7ec76d98989904d8b31555275e40fed6b",
+    "rust/testsuite/wasm32-wasip1/symlink_loop.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/symlink_loop.wasm": "58371727f9300aa8a0b5cbcc76732da9885fe5032f1c33153733913821c3f5dc",
+    "rust/testsuite/wasm32-wasip1/truncation_rights.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/truncation_rights.wasm": "d706633f958de49304c9d3550416e9e08fd4436bab25e0e54f2051cec988e3c3",
+    "rust/testsuite/wasm32-wasip1/unlink_file_trailing_slashes.json": "aa5bc17cab12ed0c3fc20bc95ee1017d2b50b551882e3ec82e9e8f60dc407b11",
+    "rust/testsuite/wasm32-wasip1/unlink_file_trailing_slashes.wasm": "03ee5cbbf13be61a88252d3c2b8c05ed28a01239387266d8704892beb5ef77d4",
 }
 
 
@@ -80,9 +169,9 @@ def get(path):
             time.sleep(5 * attempt)
 
 
-def wasm_count():
-    """How many modules the table holds: a run that has fewer is not the suite."""
-    return sum(path.endswith(".wasm") for path in FILES)
+def wasm_count(*langs):
+    """How many modules the table holds (of these languages, or all): a run that has fewer is not the suite."""
+    return sum(path.endswith(".wasm") and (not langs or path.split("/")[0] in langs) for path in FILES)
 
 
 def main(argv):

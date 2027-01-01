@@ -10034,13 +10034,17 @@ TESTSUITE_EXPECTED_FAILURES = {
     "clock_gettime-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused", "asked for the time of day, which no program is given yet"),
 }
 
+# The Rust tests of the suite that do not pass yet (the same kinds and reasons), from the first table of their boot.
+TESTSUITE_RUST_EXPECTED_FAILURES = {
+}
+
 TESTSUITE = "/bin/suite"
 
 
-def testsuite_cases(folder):
+def testsuite_cases(folder, langs=("assemblyscript", "c")):
     """The tests in `folder` (`suite/` of scripts/wasm-build.sh), in order: (language, name, its JSON as a dict, compiled or the reason it is not)."""
     cases = []
-    for lang in ("assemblyscript", "c"):
+    for lang in langs:
         here = os.path.join(folder, "suite", lang)
         names = sorted({os.path.splitext(n)[0] for n in os.listdir(here) if n.endswith((".cwasm", ".refused"))})
         for name in names:
@@ -10077,8 +10081,15 @@ def wasm_testsuite_machine():
     machine = shell_files_machine()
     machine["command"] = machine["command"] + ["-cpu", "max"]
     return dict(machine, name="x86-full-wasm-testsuite", runner=run_wasm_testsuite, timeout=900, what="testsuite", wasm=True, suite=True,
-                entropy=("seed", "generator"),
+                entropy=("seed", "generator"), langs=("assemblyscript", "c"), expected=TESTSUITE_EXPECTED_FAILURES, fs_dir="fs-tests.dir",
                 note="the official WASI 0.1 tests (assemblyscript and C, a pinned commit): each passes or is on the list of what does not, which only shrinks")
+
+
+def wasm_testsuite_rust_machine():
+    """The Rust tests of the same suite (`tests/rust/testsuite/wasm32-wasip1`, 44 modules: the calls of WASI 0.1 on files and folders), as
+    `wasm_testsuite_machine` runs the others, with their own list."""
+    return dict(wasm_testsuite_machine(), name="x86-full-wasm-testsuite-rust", langs=("rust",), expected=TESTSUITE_RUST_EXPECTED_FAILURES,
+                fs_dir="rust-fs-tests.dir", note="the official WASI 0.1 tests in Rust (files and folders, a pinned commit): each passes or is on the list, which only shrinks")
 
 
 def run_wasm_testsuite(machine, name, log, timeout):
@@ -10089,12 +10100,12 @@ def run_wasm_testsuite(machine, name, log, timeout):
             raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh (WASI_SUITE=1)")
         with open(os.path.join(folder, "wasm-run"), "rb") as f:
             files = {"bin/wasm-run": f.read()}
-        cases = testsuite_cases(folder)
+        cases = testsuite_cases(folder, machine["langs"])
         for lang, case, _, why in cases:
             if why is None:
                 with open(os.path.join(folder, "suite", lang, case + ".cwasm"), "rb") as f:
                     files[f"bin/suite/{lang}/{case}.cwasm"] = f.read()
-        base = os.path.join(folder, "suite", "fs-tests.dir")
+        base = os.path.join(folder, "suite", machine["fs_dir"])
         for here, _, names in os.walk(base):
             for n in names:
                 with open(os.path.join(here, n), "rb") as f:
@@ -10168,14 +10179,14 @@ def run_wasm_testsuite(machine, name, log, timeout):
     print(f"wasi-testsuite: {passing} of {len(results)} pass; the others:", flush=True)
     for case, (kind, why) in results.items():
         if kind != "pass":
-            print(f"wasi-testsuite:   {case}: {kind}: {why}" + ("   (on the list)" if case in TESTSUITE_EXPECTED_FAILURES else ""), flush=True)
+            print(f"wasi-testsuite:   {case}: {kind}: {why}" + ("   (on the list)" if case in machine["expected"] else ""), flush=True)
     spec = importlib.util.spec_from_file_location("wasi_testsuite", os.path.join(os.path.dirname(os.path.abspath(__file__)), "wasi-testsuite.py"))
     table = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(table)
-    if len(results) != table.wasm_count():
-        problems.append(f"{len(results)} tests were found, and the pinned commit has {table.wasm_count()}")
+    if len(results) != table.wasm_count(*machine["langs"]):
+        problems.append(f"{len(results)} tests were found, and the pinned commit has {table.wasm_count(*machine["langs"])}")
     for case, (kind, why) in results.items():
-        listed = TESTSUITE_EXPECTED_FAILURES.get(case)
+        listed = machine["expected"].get(case)
         if kind != "pass" and listed is None:
             problems.append(f"the test {case} fails and is not on the list: {kind}: {why}")
         elif kind == "pass" and listed is not None:
@@ -10184,7 +10195,7 @@ def run_wasm_testsuite(machine, name, log, timeout):
             problems.append(f"the test {case} is on the list as `{listed[0]}` ({listed[1]}) and now fails as `{kind}`: {why}")
         elif listed is not None and len(listed) > 2 and listed[2] not in parts.get(case, ""):
             problems.append(f"the test {case} fails as listed, but its part of the log does not say `{listed[2]}`")
-    for case in TESTSUITE_EXPECTED_FAILURES:
+    for case in machine["expected"]:
         if case not in results:
             problems.append(f"{case} is on the list of failures, and the pinned commit has no such test")
     if "WRONG" in text:
@@ -20166,7 +20177,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
