@@ -6,6 +6,7 @@ features and environment, and which kernel image they accept
 
 Usage: scripts/test-write-stick.py
 """
+import hashlib
 import tempfile
 import importlib.util
 import os
@@ -507,6 +508,84 @@ class FullWrite(unittest.TestCase):
                                   capture_output=True, text=True)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("--nvme-off is for --full", done.stderr)
+
+
+class FullWasm(unittest.TestCase):
+    """`--full-wasm`: the plain `full` with the hashes of the two WebAssembly files that go beside it (docs/design-wasm-direct.md section 7)."""
+
+    def files(self, top, runner=b"runner", translator=b"translator"):
+        paths = []
+        for name, data in (("run", runner), ("tr", translator)):
+            paths.append(os.path.join(top, name))
+            with open(paths[-1], "wb") as f:
+                f.write(data)
+        return paths
+
+    def image(self, extra=b""):
+        return b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", extra, b"more"))
+
+    def test_the_hashes_are_of_the_files_as_read(self):
+        with tempfile.TemporaryDirectory() as top:
+            runner, translator, hashes = stick.wasm_files(*self.files(top))
+        self.assertEqual((runner, translator), (b"runner", b"translator"))
+        self.assertEqual(hashes, (hashlib.sha256(b"runner").hexdigest(), hashlib.sha256(b"translator").hexdigest()))
+
+    def test_a_file_that_cannot_be_put_beside_the_image_is_refused(self):
+        with tempfile.TemporaryDirectory() as top:
+            for runner, translator in ((b"", b"t"), (b"r", b""), (b"same", b"same"),
+                                       (b"r" * ((8 << 20) + 1), b"t"), (b"r", b"t" * ((8 << 20) + 1))):
+                with self.assertRaises(stick.Refused, msg=(len(runner), len(translator))):
+                    stick.wasm_files(*self.files(top, runner, translator))
+            with self.assertRaises(stick.Refused):
+                stick.wasm_files(os.path.join(top, "none"), os.path.join(top, "none too"))
+            # The largest the shell reads is taken.
+            stick.wasm_files(*self.files(top, b"r" * (8 << 20), b"t"))
+
+    def test_the_environment_has_these_hashes_and_no_other_of_nacre(self):
+        hashes = ("a" * 64, "b" * 64)
+        saved = dict(os.environ)
+        try:
+            os.environ.update({"NACRE_WASM_RUNNER_SHA256": "c" * 64, "NACRE_WASM_TRANSLATE_SHA256": "d" * 64, "NACRE_NVME_SERIAL": "S",
+                               "NACRE_BOOT_OPTIONS": "x", "RUSTFLAGS": "y"})
+            environment = stick.wasm_environment(hashes)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertEqual((environment["NACRE_WASM_RUNNER_SHA256"], environment["NACRE_WASM_TRANSLATE_SHA256"]), hashes)
+        self.assertEqual({k for k in environment if k.startswith("NACRE_")}, set(stick.WASM_VARIABLES))
+        self.assertNotIn("RUSTFLAGS", environment)
+
+    def test_the_image_must_hold_exactly_the_hashes_of_the_files(self):
+        matrix = stick.load_matrix()
+        hashes = ("a" * 64, "b" * 64)
+        mark = stick.wasm_mark(hashes)
+        stick.check_full_image(self.image(mark), matrix, wasm=hashes)
+        other = stick.wasm_mark(("a" * 64, "c" * 64))
+        for image in (self.image(), self.image(other), self.image(mark + b"\0" + mark), self.image(mark + b"\0" + other),
+                      self.image(b"nacre-wasm: none;")):
+            with self.assertRaises(stick.Refused):
+                stick.check_full_image(image, matrix, wasm=hashes)
+
+    def test_no_other_stick_holds_these_hashes(self):
+        matrix = stick.load_matrix()
+        mark = stick.wasm_mark(("a" * 64, "b" * 64))
+        with self.assertRaises(stick.Refused):
+            stick.check_full_image(self.image(mark), matrix)
+        stick.check_full_image(self.image(b"nacre-wasm: none;"), matrix)
+        self.assertIn(matrix.WASM_MARK_HASHED, stick.never_in_full(matrix))
+        self.assertNotIn(matrix.WASM_MARK_HASHED, stick.never_in_full(matrix, True))
+
+    def test_the_stick_is_refused_by_its_arguments_before_anything_is_built(self):
+        script = os.path.join(ROOT, "scripts", "laptop-stick.py")
+        with tempfile.TemporaryDirectory() as top:
+            runner, translator = self.files(top)
+            empty = self.files(top, b"", b"t")[0]
+            for arguments in (["--full-wasm", runner, "HEAD"], ["--full-wasm", "--nvme-off", runner, translator, "HEAD"],
+                              ["--full-wasm", runner, translator, "HEAD", "extra"], ["--full-wasm", empty, translator, "HEAD"],
+                              ["--full-wasm", os.path.join(top, "none"), translator, "HEAD"]):
+                done = subprocess.run([sys.executable, script, *arguments], capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(done.returncode, 0, arguments)
+                self.assertNotIn("building", done.stdout, arguments)
 
 
 class Source(unittest.TestCase):

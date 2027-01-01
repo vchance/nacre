@@ -380,7 +380,13 @@ kernel of that boot alone (`fullwasm`); `make_stick` refuses the hashes in any o
 `NACRE_*` variable, and whose check refuses the mark) never makes a stick that holds them, which `scripts/test-build-env.py` shows with a stray
 value in a dirty environment. A compiled component (`.cwasm`) is not touched: it runs from `/bin/wasm-run` in every build, as before.
 The command for copying the two files from a stick is **`wasm setup`** (the word `install` is the ESP's alone, `kernel/build.rs`).
-**Not yet built:** the release assembly that puts the two files beside a hashed image on an ordinary FAT32 stick.
+**As built in T3b:** `scripts/laptop-stick.py --full-wasm RUNNER TRANSLATOR REVISION` reads the two files once, hashes them, builds the plain
+read-only `full` with exactly those hashes (`wasm_environment`: no other `NACRE_*` of the caller's), refuses an image that does not hold that
+pair exactly once (`check_full_image(..., wasm=hashes)`; `--full` still refuses any image that holds a pair), and leaves `WASMRUN.BIN` and
+`TRANSLAT.BIN` beside `EFI` in `fullwasm-<rev>/`; the `.img` holds neither. The writing build (`--full-write`) is not touched and takes no such
+files. Host tests in `scripts/test-write-stick.py`; the boot `x86-full-translate-torn` (a runner of the right name with half the bytes, a
+half-written translator copy, files whole on the stick: the runner is refused by its hash and `wasm setup` mends both and sweeps what the cut left).
+The full pool and the read-only pool (`wasm setup` on a pool that cannot be written) are not a separate boot: they are one refusal in words.
 
 **How A would be built (for the record, if chosen).** The runner needs the pinned toolchain of `wasm/` (Rust 1.101, Wasmtime 48),
 the translator the patched `std` (`scripts/rust-std.py`, nightly, `-Z build-std`): neither should run inside `kernel/build.rs`, which

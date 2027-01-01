@@ -697,13 +697,15 @@ def make_arm_files():
 C_PROGRAM_MARK = b"NACRE-C-PROGRAM"
 
 
-def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None):
+def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None, may_wasm=False):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
     EFI/BOOT/NACRE.CFG. Written here in Python, so that the same image
     comes out on macOS and Linux with no tool but Python. `may_write`: the
     caller has checked a kernel that can write a USB stick. `may_nvme`: the
-    caller has checked one whose NVMe driver can write. `data`: the kernel's
+    caller has checked one whose NVMe driver can write. `may_wasm`: the caller
+    has checked that the kernel holds the hashes of the two files it puts beside
+    the image (`laptop-stick.py --full-wasm`). `data`: the kernel's
     bytes as the caller checked them, in place of reading `kernel`."""
     kernel = kernel or X86_KERNEL
     stick = stick or STICK
@@ -750,7 +752,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # check of what is booted, or written to a stick).
     # Nor does any kernel but this one hold the hashes of a WebAssembly runner and translator: a value that got into a build from its environment
     # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
-    if (WASM_MARK_HASHED in data) != (kernel == in_nvme_target(X86_KERNEL, "fullwasm")):
+    if (WASM_MARK_HASHED in data) != (may_wasm or kernel == in_nvme_target(X86_KERNEL, "fullwasm")):
         raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
@@ -7348,6 +7350,37 @@ def translate_run_case(_elf):
 
 
 
+def torn_incoming():
+    """Where a translator copy that a power cut left half written is (`.incoming-` and the name, as `Incoming` makes it)."""
+    folder, name = wasm_tool_path("tr").rsplit("/", 1)
+    return f"{folder}/.incoming-{name}"
+
+
+def translate_torn_case(_elf):
+    """The pool has a runner whose file is there with the wrong bytes (half of them: a file that was changed) and a half-written copy of the
+    translator (`.incoming-`, what a power cut leaves); the stick has both files whole. `run x.wasm` refuses the runner by its hash and
+    says `wasm setup`; `wasm setup` copies both by hash and sweeps what the power cut left; the next `run` works (run_posix reads the pool on
+    the host)."""
+    runner, translator = wasm_tool_files()
+    inputs = translate_inputs()
+    files = {wasm_tool_path("run"): runner[:len(runner) // 2], torn_incoming(): translator[:4096]}
+    files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("run /in/CLI.WSM hello", ["is not the runner this Nacre was made with", "type `wasm setup`"])
+    run("wasm setup", ["the runner of this Nacre (", ") is copied from ", "the translator of this Nacre ("])
+    run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
 def translate_setup_case(_elf):
     """A fresh pool (no `.nacre`) and the runner and translator on an ordinary stick: the first `run x.wasm` copies them by itself, `wasm setup` copies
     them again (a file that is not the image's is refused by hash: a boot of its own, T3b)."""
@@ -8854,7 +8887,7 @@ def posix_output_more_case(elf):
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
-               "translate-run": translate_run_case, "translate-setup": translate_setup_case}
+               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
 
 
 
@@ -8998,6 +9031,12 @@ def translate_setup_machine():
                 places=((FULL_USB_PLACES, SHELL_FREE), (FULL_USB_PLACES, SHELL_FREE)),
                 note="a fresh pool: the runner and translator are copied from an ordinary stick by the first run of a .wasm and by `wasm setup`, only if they are the image's")
 
+def translate_torn_machine():
+    """As `translate_setup_machine`, on a pool a power cut left with a half-written runner and a half-written translator copy."""
+    return dict(translate_setup_machine(), name="x86-full-translate-torn", what="translate-torn",
+                note="a runner of the right name and half the bytes and a half-written translator copy (`.incoming-`) are mended at the first start of a .wasm: whole files, nothing left over")
+
+
 def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would.
@@ -9010,7 +9049,7 @@ def run_posix(machine, name, log, timeout):
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -9026,7 +9065,7 @@ def run_posix(machine, name, log, timeout):
         if callable(script):
             script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
-        if what == "translate-setup":
+        if what in ("translate-setup", "translate-torn"):
             on_stick = dict(zip(("WASMRUN.BIN", "TRANSLAT.BIN"), wasm_tool_files()))
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
@@ -9046,7 +9085,7 @@ def run_posix(machine, name, log, timeout):
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
         ] + stick_script
-    elif what in ("plugin", "policy", "translate-setup"):
+    elif what in ("plugin", "policy", "translate-setup", "translate-torn"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -9096,9 +9135,12 @@ def run_posix(machine, name, log, timeout):
                 problems += host_file_is(disk, f"out/{name}", compiled)
         problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
-    if what == "translate-setup":
+    if what in ("translate-setup", "translate-torn"):
         runner, translator = wasm_tool_files()
         problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+    if what == "translate-torn":
+        # What a power cut left half written is gone, and the whole file is in its place.
+        problems += [f"{path} is still there" for path in (torn_incoming(),) if not host_reads_nothing(disk, path)]
     if what == "translate-run":
         free = re.findall(r"capability places free: (\d+)", text)
         if len(free) != 2 or free[0] != free[1]:
@@ -9112,7 +9154,7 @@ def run_posix(machine, name, log, timeout):
             problems.append("a broken file was kept")
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
-    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup"):
+    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
@@ -19049,6 +19091,7 @@ def main():
         translate_machine(),
         translate_run_machine(),
         translate_setup_machine(),
+        translate_torn_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),
