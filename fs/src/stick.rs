@@ -1341,17 +1341,27 @@ pub fn raw_path(path: PathBuf) -> PathBuf {
 /// macOS: has the system eject exactly the disk that was confirmed, which empties its
 /// cache and keeps the system from mounting the new boot volume and writing to it.
 /// The disk is looked at again first: it must be what was shown.
-fn eject(disk: &Path, confirmed: Probe) -> Result<(), String> {
-    let now = probe_system(disk);
+pub fn eject(disk: &Path, confirmed: Probe) -> Result<(), String> {
+    eject_by(disk, confirmed, probe_system, "diskutil")
+}
+
+/// [`eject`] with the look at the disk and the program that ejects put in, so that what happens when the disk has changed, or the
+/// program fails or is not there, is tried where no real eject can be.
+pub fn eject_by(disk: &Path, confirmed: Probe, look: fn(&Path) -> Probe, program: &str) -> Result<(), String> {
+    let now = look(disk);
     // What it holds and whether it is mounted have changed; what the disk is has not.
     let same = (now.bytes, now.block, now.removable, now.usb) == (confirmed.bytes, confirmed.block, confirmed.removable, confirmed.usb);
     if !same || confirmed.bytes.is_none() {
         return Err("the disk is not what was confirmed any more, so nothing is ejected".to_string());
     }
-    match std::process::Command::new("diskutil").arg("eject").arg(disk).output() {
+    match std::process::Command::new(program).arg("eject").arg(disk).output() {
         Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        Err(e) => Err(format!("`diskutil` did not run: {e}")),
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // A program that fails without a word still says that it did.
+            Err(if said.is_empty() { format!("`{program}` failed: {}", out.status) } else { said })
+        }
+        Err(e) => Err(format!("`{program}` did not run: {e}")),
     }
 }
 

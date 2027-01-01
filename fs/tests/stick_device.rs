@@ -66,4 +66,44 @@ fn a_virtual_disk_is_refused_as_it_is_and_made_when_the_system_is_told_it_is_a_s
     // refusal of its own. On Linux nothing mounts the disk, so only the refusal for what it holds can come.
     let busy = cfg!(target_os = "macos") && matches!(&again, Err(MakeError::Refused(Refusal::Busy)));
     assert!(busy || matches!(again, Err(MakeError::Refused(Refusal::HasEfi(_)))), "{again:?}");
+    if cfg!(target_os = "macos") {
+        // What the program does by itself at the end of a made stick: the system ejects exactly this disk, which the second look at it
+        // agrees is what was confirmed (`real` is what the system said of it when the test began).
+        eject(&canonical, real).unwrap_or_else(|why| panic!("the disk was not ejected: {why}"));
+        // It is gone: nothing answers for it, and a second eject finds nothing of what was confirmed.
+        assert_eq!(probe_device(&canonical).bytes, None, "the disk is still there");
+        let again = eject(&canonical, real);
+        assert!(again.is_err(), "a disk that is gone was ejected: {again:?}");
+    }
+    if cfg!(target_os = "linux") {
+        mounted_partition_is_refused(&canonical, &mut o);
+    }
 }
+
+/// A partition of the disk that is mounted makes the whole disk refused, as the system says it (the loop device was made with
+/// `--partscan`, so it has its partitions).
+fn mounted_partition_is_refused(disk: &std::path::Path, o: &mut Options) {
+    use std::process::Command;
+    let run = |program: &str, args: &[&str]| {
+        let done = Command::new(program).args(args).output().unwrap_or_else(|e| panic!("{program}: {e}"));
+        assert!(done.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    };
+    let name = disk.file_name().unwrap().to_string_lossy().to_string();
+    run("blockdev", &["--rereadpt", disk.to_str().unwrap()]);
+    run("udevadm", &["settle"]);
+    let partition = format!("/dev/{name}p1");
+    assert!(std::path::Path::new(&partition).exists(), "the loop device has no partition {partition}: was it made with --partscan?");
+    let at = std::env::temp_dir().join("nacre-stick-device-mounted");
+    std::fs::create_dir_all(&at).unwrap();
+    run("mount", &["-t", "vfat", &partition, at.to_str().unwrap()]);
+    let mounted = probe_device(disk);
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(mounted.mounted, Some(true), "the system does not say that a partition is mounted: {mounted:?}");
+        o.probe = Probe { removable: Some(true), usb: Some(true), ..mounted };
+        make(o, &mut |_| panic!("no question is asked of a disk with a mounted partition"))
+    }));
+    // Unmounted whatever happened, so that the disk can be detached.
+    run("umount", &[at.to_str().unwrap()]);
+    assert_eq!(refused.unwrap(), Err(MakeError::Refused(Refusal::Mounted)));
+}
+
