@@ -29,6 +29,9 @@ pub struct Held {
     pub list: Vec<Alias>,
     /// The name a person typed to `eject` when Ctrl-C ended the wait: root goes on with it, so a later `eject` of it may find the stick gone.
     pub interrupted_eject: Option<alloc::string::String>,
+    #[cfg(feature = "pearl-writes")]
+    /// The newest sequence of the newest root this start has seen of each Pearl stick's pool, by its identifier (`docs/design-pearl-sticks.md` 7.2).
+    stick_seen: Vec<([u8; 16], u64)>,
     state: State,
     /// The attachment each volume was last asked for on.
     seen: Vec<(Identity, u64)>,
@@ -42,6 +45,21 @@ pub struct Held {
 }
 
 impl Held {
+    #[cfg(feature = "pearl-writes")]
+    /// The newest sequence this start has seen of the pool `pool` of a Pearl stick.
+    pub fn seen_stick(&self, pool: &[u8; 16]) -> Option<u64> {
+        self.stick_seen.iter().find(|(one, _)| one == pool).map(|&(_, sequence)| sequence)
+    }
+
+    #[cfg(feature = "pearl-writes")]
+    /// Notes that the pool `pool` was seen at `sequence`: never lower than before.
+    pub fn saw_stick(&mut self, pool: [u8; 16], sequence: u64) {
+        match self.stick_seen.iter_mut().find(|(one, _)| *one == pool) {
+            Some((_, seen)) => *seen = (*seen).max(sequence),
+            None => self.stick_seen.push((pool, sequence)),
+        }
+    }
+
     /// The alias of `identity`, if it has one.
     pub fn of(&self, identity: Identity) -> Option<&Alias> {
         self.list.iter().find(|alias| alias.identity == identity)

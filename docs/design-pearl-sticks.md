@@ -370,6 +370,24 @@ Written against `5f52db60` (`master`, after PS2c); revised after a93f's first re
 
 **Stops for the owner:** none found that needs the kernel's interface, the disk format or a higher kernel table. The right (a, 1) is narrower than the approved writer's badge and is reported, not asked.
 
+### 7.2 The writer of a stick (PS4 (c), the check before the first write)
+
+**What it is for.** Three cases, and the check is made before a change to a Pearl stick is sent to its file service.
+
+1. **The same stick, written elsewhere in between.** A stick is pulled, another computer writes to it, it is plugged in again within one start of this machine. Nothing of this start's may be taken for what the stick holds: a plug-in is a new attachment (the file service for it is started afresh and reads the roots from the medium, `docs/design-pearl-sticks.md` 7.1), so its state is the stick's and nothing of an earlier attachment is written over it. Shown by a boot with swapped images: what the other computer wrote is what the shell reads, and a write keeps it.
+2. **A stick last written by another start: the normal case of a stick that travels.** It must **not** be refused. It is said, once, before the first change ("was last written by another start, its newest state is number N"), and written.
+3. **A stick rolled back or cloned.** Its newest root has a lower sequence than this start has seen of the same pool (same pool identifier): a copy of an earlier state was restored over it, or it is a clone that the other one has left behind. It is **refused**, in plain words, and nothing is written; it is still read. This start notes the newest sequence it sees of each stick's pool (when a place of the stick is made, and after each change), never lower than before.
+
+**The request.** `WRITER` (op 42, `docs/filesystem-service.md`): who wrote the newest root this opening of the pool found (the pool identifier, the sequence, the writer's boot identifier, its wall seconds) and flags: the writer is this start, this opening has written a root since, the pool was opened at an older root, nothing will be written. It **reads only**: the open already holds the root record (the root is "in doubt" until this opening writes one, `docs/filesystem-format.md` 12), so nothing is read from the medium and nothing is written; a held pool stays untouched. "This start" is the boot identifier the service is stamped with now, nonzero and equal to the root's. No disk format change and no kernel interface change: the record and the identifier were there.
+
+**Who may ask.** Only a session on the root folder with `HISTORY`: the shell's own grant has it (`SHELL_GRANT`), a program's grant never does, and a folder below the root is refused. It is not `ADMIN` (as `COMMITS` needs), which the shell's grant has not and which is not given to it for this. Tested: a session without `HISTORY` and a non-root folder get `DENIED`.
+
+**Two sticks of one pool.** If two sticks have the same pool identifier and both were written on since they were one (two copies of a stick, each used), the one with the higher sequence raises what this start has seen, and the other, which may be the person's real stick, is refused until Nacre starts again (a restart forgets what was seen). Nothing is lost and the stick is still read; the refusal says so. The rule stays: it cannot tell which of the two is the right one.
+
+**What it does not do.** It stops a mistake, not a forger (a forged root can say anything): the same limit as `docs/design-volumes.md` 5.3. The sequence this start notes is the last durable checkpoint at the time; a stick that is put back exactly to a state this start saw at that time is not told from the stick itself. The newest root an opening finds may be one read from the drive's cache that the drive never flushed, so what this start has seen may be a number the medium does not keep: the right stick is then refused after a pull, rarely, and nothing is lost. Equal sequences with different writers (two copies each written on by the same number of roots) are not told apart: the boot identifier is there to compare, and is not. A stick that was never seen by this start (first contact) has nothing to compare: case 2 applies.
+
+**Where.** The rule is `nacre_stick::pearl::may_write` (host tests: `stick/tests/writer_rules.rs`); the service's answer is tested by `files/tests/writer.rs`; the shell calls it in `volumes::before_write` before every change in the `pearl-writes` build (`copy` to the stick, `folder`, `rename`, `remove`, `restore`).
+
 ## 8. Question 5: joining Pearl parts
 
 **What the format already allows** *(read: `docs/filesystem-format.md` 2, 5, 12)*. Version 1 is one device: label, ring A,

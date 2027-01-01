@@ -1494,6 +1494,50 @@ impl Rig {
                 need(&h, Rights::ADMIN, "the whole volume");
                 assert!(h.object == ROOT && h.at.is_none(), "the whole volume from below");
             }
+            op::WRITER => {
+                let h = held(&client, a);
+                need(&h, Rights::HISTORY, "who wrote the newest root");
+                assert!(h.object == ROOT && h.at.is_none(), "the writer of the pool from below");
+                assert!(out.len() == proto::WRITER_BYTES && words[1] & !15 == 0, "the writer of the pool: {} bytes, flags {:#x}", out.len(), words[1]);
+            }
+            // Looks at two commits of a folder and changes nothing: the answer parses and has no more names than a page of each side. Only where the
+            // two sides are one commit, with no ONLY and one path, is more known: every name listed is a folder (a folder is always listed, and
+            // nothing else differs), with the same on both sides.
+            op::COMPARE => {
+                let h = held(&client, a);
+                need(&h, Rights::HISTORY.with(Rights::LIST).with(Rights::LOOKUP), "compare");
+                assert!(h.at.is_none(), "the changes of a past folder");
+                let answer = nacre_files::changes::answer(&out).expect("a COMPARE answer that does not parse");
+                let of = |length: u64| if length == nacre_files::changes::NO_PATH { 0 } else { length as usize };
+                let (la, lb) = (d & 0xffff, d >> 16 & 0xffff);
+                let same_sides = d & nacre_files::changes::ONLY == 0
+                    && b == c
+                    && b != 0
+                    && la == lb
+                    && call.input.get(..of(la)) == call.input.get(of(la)..of(la) + of(lb));
+                let (mut rest, mut count) = (answer.entries, 0usize);
+                while !rest.is_empty() {
+                    let (entry, next) = nacre_files::changes::entry(rest).expect("a COMPARE entry that does not parse");
+                    assert!(entry.was.is_some() || entry.is.is_some(), "a COMPARE entry with neither side");
+                    assert!(!entry.name.is_empty(), "a COMPARE entry with no name");
+                    if same_sides {
+                        assert!(entry.was == entry.is && entry.was.is_some_and(|side| u64::from(side.kind) == kind::DIR), "a COMPARE of a folder with itself lists {:?}, which is not a folder the same on both sides", entry.name);
+                    }
+                    rest = next;
+                    count += 1;
+                }
+                assert!(count <= 2 * nacre_files::changes::NAMES, "a COMPARE of {count} names");
+                assert!(words[0] as usize == count, "a COMPARE that counts {} of {count}", words[0]);
+            }
+            // A grant for a program (`a` = 1: a watch); the handles it names were checked by the service, which this model does not follow.
+            op::DERIVE => {
+                assert!(a <= 1, "a DERIVE with {a} as its kind");
+                assert!(!call.input.is_empty() && call.input.len() % 16 == 0, "a DERIVE of {} bytes", call.input.len());
+            }
+            // Ends a grant: the filter of a watch comes back, whole or not at all.
+            op::UNDERIVE => {
+                assert!(words[0] == out.len() as u64 && (out.is_empty() || out.len() == nacre_files::changes::FILTER_BYTES), "an UNDERIVE of {} bytes, saying {}", out.len(), words[0]);
+            }
             op::SYNC => {
                 assert!(a == 0 || a == self.generation, "SYNC of another generation");
                 if reply.is_some() {
@@ -2303,6 +2347,29 @@ fn call(rig: &Rig, input: &mut Input, slot: usize) -> Call {
         }),
         248 => (op::INFO, [0; 4]),
         249 => (op::CLOSE, [0; 4]),
+        _ if input.byte() % 6 == 0 => {
+            // `COMPARE` of any two commits and paths (with or without the side, only one name, or in a transaction), `WRITER`, and `QUIESCE`
+            // on a session's badge, which is `UNSUPPORTED`.
+            let h = handle(input, rig, slot, Some(true));
+            match input.byte() % 6 {
+                0 => (op::WRITER, [h, 0, 0, 0]),
+                1 => (op::QUIESCE, [u64::from(input.byte() % 3), 0, 0, 0]),
+                _ => {
+                    let side = |input: &mut Input<'_>| if input.byte() < 60 { None } else { Some(String::from_utf8_lossy(&input.name()).into_owned()) };
+                    let (first, second) = (side(input), side(input));
+                    let name = if input.byte() < 128 { String::new() } else { String::from_utf8_lossy(&input.name()).into_owned() };
+                    let mut last = nacre_files::changes::lengths(first.as_deref(), second.as_deref(), &name);
+                    if input.byte() < 90 {
+                        last |= nacre_files::changes::ONLY;
+                    }
+                    let tip = rig.service.pool_sequence();
+                    let commit = |input: &mut Input<'_>| if input.byte() < 50 { 0 } else { tip.saturating_sub(u64::from(input.byte() % 8)) };
+                    let (x, y) = (commit(input), if input.byte() < 40 { 0 } else { tip });
+                    bytes = [first.unwrap_or_default().into_bytes(), second.unwrap_or_default().into_bytes(), name.into_bytes()].concat();
+                    (op::COMPARE, [h, x, y, last])
+                }
+            }
+        }
         _ => {
             // Anything at all.
             let label = u32::from(input.byte()) | u32::from(input.byte() % 4) << 8;

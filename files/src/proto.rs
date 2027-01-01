@@ -108,6 +108,21 @@ pub const VERSION_BYTES: usize = 24;
 /// See `VERSION_BYTES`.
 pub const COMMIT_BYTES: usize = 32;
 
+/// Bytes of the buffer `WRITER` answers: the pool's identifier, the boot identifier of the writer of its newest root, and that root's wall seconds.
+pub const WRITER_BYTES: usize = 40;
+
+/// The flags `WRITER` answers.
+pub mod writer {
+    /// The writer of the newest root is this start of the machine (its boot identifier is nonzero and the service's own).
+    pub const THIS_START: u64 = 1;
+    /// This opening of the pool has written a root of its own: the newest is its.
+    pub const WRITTEN_HERE: u64 = 2;
+    /// The pool was opened at an older root because the newest did not read.
+    pub const ROLLED_BACK: u64 = 4;
+    /// Nothing will be written to this pool.
+    pub const READ_ONLY: u64 = 8;
+}
+
 /// Bytes of one entry of `PAST`.
 pub const PAST_BYTES: usize = 48;
 /// Bytes of one entry of `GONE` before its name.
@@ -389,6 +404,11 @@ pub mod op {
     /// every folder, [`crate::changes::NAMES`] looked at most
     /// (`docs/design-run-undo.md` 2). Needs `HISTORY`, `LIST` and `LOOKUP`.
     pub const COMPARE: u32 = 41;
+    /// (the root folder with `HISTORY`) -> (sequence, [`super::writer`] flags, wall seconds or `i64::MIN`, generation), and [`super::WRITER_BYTES`] in the
+    /// buffer: the pool's identifier (16), the writer's boot identifier (16), its wall seconds (8). Who wrote the **newest root** this opening of
+    /// the pool found, and whether this opening has written one since. **Reads only**; needs the root folder with `HISTORY`, which a program's
+    /// grant never has (`docs/design-pearl-sticks.md` 7.2, the writer of a stick).
+    pub const WRITER: u32 = 42;
 }
 
 /// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:
