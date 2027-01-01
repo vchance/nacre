@@ -14,151 +14,17 @@ mod volume;
 #[path = "../../wasm/engine/src/wasi1.rs"]
 mod wasi1;
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use volume::{Entry, Errno, Root, Stat, Volume};
+#[path = "wasm_fake/mod.rs"]
+mod fake;
+
+use fake::{Fake, Node};
+use volume::Root;
 use wasi1::{Host, Io, Mem, Polled, e, rights};
 
 // ---- A service in memory ------------------------------------------------------------------------------------------------------
-
-struct Node {
-    parent: u64,
-    name: String,
-    folder: bool,
-    data: Vec<u8>,
-}
-
-#[derive(Default)]
-struct State {
-    nodes: BTreeMap<u64, Node>,
-    next: u64,
-}
-
-#[derive(Clone)]
-struct Fake(Arc<Mutex<State>>);
-
-impl Fake {
-    fn new() -> Fake {
-        let mut s = State { next: 2, ..State::default() };
-        s.nodes.insert(1, Node { parent: 0, name: String::new(), folder: true, data: Vec::new() });
-        Fake(Arc::new(Mutex::new(s)))
-    }
-
-    fn add(&self, path: &str, data: &[u8]) {
-        let mut v = self.clone();
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let parent = if dir.is_empty() { 1 } else { v.lookup(1, dir).unwrap() };
-        let h = v.create(parent, name, data.is_empty() && path.ends_with('/')).unwrap();
-        v.write(h, 0, data).unwrap();
-    }
-
-    fn child(s: &State, dir: u64, name: &str) -> Option<u64> {
-        s.nodes.iter().find(|(_, n)| n.parent == dir && n.name == name).map(|(id, _)| *id)
-    }
-
-    fn bytes(&self, path: &str) -> Option<Vec<u8>> {
-        let mut v = self.clone();
-        let h = v.lookup(1, path).ok()?;
-        self.0.lock().unwrap().nodes.get(&h).map(|n| n.data.clone())
-    }
-}
-
-impl Volume for Fake {
-    fn lookup(&mut self, dir: u64, path: &str) -> Result<u64, Errno> {
-        let s = self.0.lock().unwrap();
-        let mut at = dir;
-        for name in path.split('/') {
-            if !s.nodes.get(&at).ok_or(Errno::BadDescriptor)?.folder {
-                return Err(Errno::NotDirectory);
-            }
-            at = Fake::child(&s, at, name).ok_or(Errno::NoEntry)?;
-        }
-        Ok(at)
-    }
-    fn stat(&mut self, h: u64) -> Result<Stat, Errno> {
-        let s = self.0.lock().unwrap();
-        let n = s.nodes.get(&h).ok_or(Errno::BadDescriptor)?;
-        Ok(Stat { folder: n.folder, size: n.data.len() as u64, links: 1, created: 1 })
-    }
-    fn create(&mut self, dir: u64, name: &str, folder: bool) -> Result<u64, Errno> {
-        let mut s = self.0.lock().unwrap();
-        if Fake::child(&s, dir, name).is_some() {
-            return Err(Errno::Exist);
-        }
-        let id = s.next;
-        s.next += 1;
-        s.nodes.insert(id, Node { parent: dir, name: name.to_string(), folder, data: Vec::new() });
-        Ok(id)
-    }
-    fn read(&mut self, f: u64, offset: u64, into: &mut [u8]) -> Result<usize, Errno> {
-        let s = self.0.lock().unwrap();
-        let d = &s.nodes.get(&f).ok_or(Errno::BadDescriptor)?.data;
-        let from = (offset as usize).min(d.len());
-        let n = into.len().min(d.len() - from);
-        into[..n].copy_from_slice(&d[from..from + n]);
-        Ok(n)
-    }
-    fn write(&mut self, f: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        let d = &mut s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data;
-        let end = offset as usize + data.len();
-        if d.len() < end {
-            d.resize(end, 0);
-        }
-        d[offset as usize..end].copy_from_slice(data);
-        Ok(())
-    }
-    fn append(&mut self, f: u64, data: &[u8]) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.extend_from_slice(data);
-        Ok(())
-    }
-    fn truncate(&mut self, f: u64, size: u64) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.resize(size as usize, 0);
-        Ok(())
-    }
-    fn remove(&mut self, dir: u64, name: &str) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        let id = Fake::child(&s, dir, name).ok_or(Errno::NoEntry)?;
-        if s.nodes.values().any(|n| n.parent == id) {
-            return Err(Errno::NotEmpty);
-        }
-        s.nodes.remove(&id);
-        Ok(())
-    }
-    fn rename(&mut self, from: u64, name: &str, to: u64, new: &str) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        let id = Fake::child(&s, from, name).ok_or(Errno::NoEntry)?;
-        let n = s.nodes.get_mut(&id).unwrap();
-        n.parent = to;
-        n.name = new.to_string();
-        Ok(())
-    }
-    fn rename_over(&mut self, from: u64, name: &str, to: u64, new: &str) -> Result<(), Errno> {
-        let old = Fake::child(&self.0.lock().unwrap(), to, new);
-        if let Some(old) = old {
-            self.0.lock().unwrap().nodes.remove(&old);
-        }
-        self.rename(from, name, to, new)
-    }
-    fn list(&mut self, dir: u64, after: &[u8], most: usize) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno> {
-        let s = self.0.lock().unwrap();
-        let mut all: Vec<(&String, bool)> = s.nodes.values().filter(|n| n.parent == dir).map(|n| (&n.name, n.folder)).collect();
-        all.sort();
-        let rest: Vec<_> = all.into_iter().filter(|(n, _)| n.as_bytes() > after).collect();
-        let more = rest.len() > most;
-        let shown: Vec<Entry> = rest.into_iter().take(most).map(|(n, folder)| Entry { name: n.clone(), folder }).collect();
-        let next = if more { shown.last().map(|e| e.name.clone().into_bytes()) } else { None };
-        Ok((shown, next))
-    }
-    fn sync(&mut self) -> Result<(), Errno> {
-        Ok(())
-    }
-    fn release(&mut self, _: u64) {}
-}
 
 // ---- The program's side -------------------------------------------------------------------------------------------------------
 

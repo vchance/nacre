@@ -54,4 +54,6 @@ usb_control_filter 10000000 430
 usb_descriptors 3700000 610
 usbstor_answers 380000 590
 vnet_used 240000 130
+# wasi1: NOT MEASURED, a guess that a night is to replace.
+wasi1 20000 100
 xhci_events 13000 3200

@@ -357,3 +357,10 @@ path = "fuzz_targets/policy.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wasi1"
+path = "fuzz_targets/wasi1.rs"
+test = false
+doc = false
+bench = false
