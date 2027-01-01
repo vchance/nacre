@@ -42,8 +42,9 @@ Nothing of the disk format or of the kernel changes. In the file service:
    *and of the object*; for `WRITE`, `APPEND`, `TRUNCATE`, `SET_NEVER_PURGE`,
    `MAP_STORE`, `WRITE_BACK`, of the object. Noted whether or not it succeeds.
    A transaction keeps its own keys from its first change, whether or not any
-   filter exists yet, and adds them to every filter at `COMMIT`, so one begun
-   before `DERIVE` and committed during the run does not escape. `UNDERIVE`
+   filter exists yet, and adds them to every filter but its own grant's when
+   `COMMIT` is asked for, whether or not it succeeds, so one begun before
+   `DERIVE` and committed during the run does not escape. `UNDERIVE`
    answers the filter. A filter says "yes" for keys never added, never "no" for
    one that was: the shell says "may have".
 3. `DERIVE` with `a` = 1 makes a **watch**, whose filter is of every change but
@@ -83,11 +84,15 @@ parent folder with `ONLY` its name. Hidden temporary names are neither listed
 nor undone. If a handed folder is not the same object at its name in `b`, `e`
 and now, that is said and nothing of it is undone.
 
-Files and folders are told apart by object and creation stamp:
+Files and folders are told apart by object and creation stamp, and a place by
+**the object of its folder and its name**, not by its path. Folders are paired by
+object: the contents of `H` are compared with those of the same object in `b`,
+wherever it was, so a renamed folder is one rename and the files in it are not.
+Only a folder with no partner is walked as made or removed.
 
-- the same name and object, another stamp: **changed**;
-- an object **created at or before `b`** that is now at another name it was not
-  at: **renamed or moved** from where it was among the handed folders, and also
+- the same place and object, another stamp: **changed**;
+- an object **created at or before `b`** at another folder or name:
+  **renamed or moved** from where it was among the handed folders, and also
   changed if its stamp differs. If it was nowhere among them it was **moved in**
   from elsewhere, and is never removed;
 - an object that was at a name in `b`, is nowhere now: **removed** (also when
@@ -96,9 +101,11 @@ Files and folders are told apart by object and creation stamp:
 - an object **created after `b`**: **made**. Made at a name whose old object is
   removed: **replaced** (a save by writing anew and renaming over).
 
-Memory: only renames and moves are held (4,096; with more, `undo` refuses and
-says why). Everything else is handled as the walk passes it, so `undo` does all
-changes however many, and `changes` prints the first 200 and counts the rest.
+Telling "removed" from "renamed" needs the arrivals first, so the walk takes two
+passes. Memory: only renames, moves and objects moved in are held (4,096; with
+more, `undo` refuses and says why). Everything else is handled as the walk passes
+it, so `undo` does all changes however many, and `changes` prints the first 200
+and counts the rest.
 
 ## 4. Undo
 
@@ -115,32 +122,41 @@ object with the same stamp as in `e`. Left alone and named otherwise, also: a
 kept file (`keep off` first); a file that keeps no versions; a removal of a file
 too large to remove in one transaction.
 
-Order, and what each does:
+**Bring back before removing**: a program that "moved" `a` by copying it to `c`
+and removing `a` must never leave a person with neither. Order, and what each
+does:
 
-1. **Made files** are removed. **Replaced** files get the content of `b`
-   written over them.
-2. **Removed folders** are made again, parents first.
-3. **Renames and moves** are renamed back, no copy, in whatever order frees the
-   old names (so `a`→`b`→`c` works). A folder is moved back only if nothing in
-   it changed since `e`. Two files that exchanged names are each written with
-   their old content instead; such folders are left.
-4. **Changed** files (also after their move back) and **removed** files get the
-   content of `b`.
+1. **Removed folders** are made again, parents first.
+2. **Renames and moves** are renamed back, no copy, in whatever order frees the
+   old names (so `a`→`b`→`c` works). A made file that holds a needed name is
+   removed here, and only such a one. A folder is moved back only if nothing in
+   it was changed since `e` **by anyone but this undo**; what is already back
+   does not count. Two files that exchanged names are each written with their
+   old content instead; such folders are left.
+3. **Changed** files (also after their move back), **replaced** and **removed**
+   files get the content of `b`.
+4. **Made files** are removed, last, and **none if anything of step 3 could not
+   be brought back** (no room, `b` given up, stopped).
 5. **Made folders** are removed, deepest first, only if empty by then.
 
-- **Each step looks and acts in one transaction** (`COMPARE` with `ONLY` in it),
+- **Each step looks and acts in one transaction** (`COMPARE` with `ONLY` in it,
+  which reads the name and the object's record and nothing else of the folder),
   so a save made after the list was shown is not overwritten: `CONFLICT` is
   "left alone".
 - **Already back** is not "changed since": the name holds what `b` held, the
   same object and stamp, or (a file written again, which is a new object) the
-  same content.
+  same content. **Any folder at the name of a removed folder** counts as back,
+  and its files go into it.
 - **Ctrl-C and a full disk** leave each file whole, as the run left it or as it
   was; `undo` again does the rest. **After a power cut** each file is whole but
   the runs are forgotten: the rest is brought back with `restore`.
 - **History can be given up during the undo** (writing makes room): a step that
   finds `b` gone says so and stops.
 - **Undo is a new change**, and is remembered as a run of its own (with a
-  watch), so it can be undone.
+  watch), so it can be undone. All its writing is done through the one session
+  that made the watch (not `Incoming`, which opens its own); if that session is
+  lost, who else wrote is not known. Only the shell holds a watch's capability,
+  and takes it away at the end: meanwhile it is one of the 16 derived grants.
 
 ## 5. What is said in help
 
@@ -158,7 +174,9 @@ until the next start."
 - Host, the walk and undo against the real service (`files/src/undo.rs`, which
   the shell drives): each rule above, a save between plan and step, a changed
   generation, not knowing who wrote, many changes, chains and exchanges, a
-  stopped undo taken up again, undo of the undo.
+  renamed folder with a file made in it, a stopped undo taken up again (also
+  after the folders were made), copy-and-remove on a full disk, undo of the
+  undo.
 - One boot machine: a test program renames, changes, removes and creates; the
   shell edits one file; `undo`; a restart; the files are checked from the host.
 
