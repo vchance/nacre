@@ -55,6 +55,19 @@ fn main() {
             println!("held: {} {text}", kind(File::open("/out/held")));
             std::process::exit(0);
         }
+        // The file service ends under a write (the test build `full-crash` ends it at a write that begins `END.FS!`), and is
+        // started again: what the program holds of the old one answers `EIO`, what it opens afterwards is the new one's, and
+        // the loss is said once by `sync_all` (docs/plan-rust-std.md, section 10). The copied guarded read runs here.
+        Some("lost") => {
+            let old = File::open("/out/keep").unwrap();
+            let mut target = File::create("/out/l").unwrap();
+            println!("lost: write {}", kind(target.write_all(b"END.FS!\n")));
+            println!("old handle: {}", kind((&old).read(&mut [0u8; 4])));
+            show("reopened", fs::read_to_string("/out/keep"));
+            let again = OpenOptions::new().write(true).create(true).open("/out/l").unwrap();
+            println!("sync after a loss: {} {} {}", kind(target.sync_all()), kind(again.sync_all()), kind(again.sync_all()));
+            return;
+        }
         Some("after") => {
             println!("after: {:?}", list("/out"));
             return;
