@@ -3889,6 +3889,13 @@ def self_test():
             parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
             assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
     assert shard_of("2/6") == (2, 6)
+    # A run of plain machines builds the kernels they name, and any other run builds everything.
+    arm_one = dict(name="a", command=["qemu-system-aarch64", "-kernel", ARM_IMAGE])
+    assert plain_named([arm_one]) == {ARM_IMAGE}
+    assert plain_named([arm_one, dict(name="b", command=["q", "-drive", f"file={shell_file(STICK)},format=raw"])]) == {ARM_IMAGE, shell_file(STICK)}
+    assert plain_named([arm_one, dict(name="c", command=["q", STICK], block=True)]) is None
+    assert plain_named([arm_one, dict(name="d", command=["q", "-kernel", "unknown.img"])]) is None
+    assert plain_named([dict(name="e", command=["q", f"file={STICK_RELEASE},x"])]) == {STICK_RELEASE}
     refuse_mac_boots("linux", {})
     refuse_mac_boots("darwin", {"NACRE_MAC_BOOTS": "allowed"})
     for environ in ({}, {"NACRE_MAC_BOOTS": ""}, {"NACRE_MAC_BOOTS": "1"}):
@@ -20335,6 +20342,8 @@ def main():
     if x86_only and others and not (block_only or net_only):
         block_only = net_only = True
     usb_only = bool(others) and all(m.get("usb") for m in others)
+    # Machines that are a kernel and nothing else need only the kernels they boot.
+    plain = plain_named(others) if others and not (block_only or net_only or usb_only) else None
     needed = ["qemu-system-x86_64"] if x86_only or usb_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
     if any(m.get("log") and m["log"][0] == ARM_TARGET for m in chosen):
         needed.append("qemu-system-aarch64")
@@ -20368,6 +20377,8 @@ def main():
             build_usbjoin(kind)
         if usb_only:
             build_usb()
+        elif others and plain is not None:
+            build_plain(plain)
         elif others:
             build(block_only, net_only, services, kernels if block_only else None,
                   restart=any(m.get("restart") for m in chosen))
@@ -20378,6 +20389,8 @@ def main():
         os.makedirs(OUT, exist_ok=True)
         if usb_only:
             make_stick(in_usb_target(X86_KERNEL), usb_file(STICK))
+        elif others and plain is not None:
+            make_plain(plain)
         elif others:
             make_files(block_only, net_only, services, kernels if block_only else None)
     if not args.ci:
@@ -20398,6 +20411,88 @@ def main():
             print(m["name"], "" if m["gating"] else "(not gating)")
         return 0
     return run_all(chosen, args)
+
+
+# What a run of plain machines needs: kernels booted as a stick or an image, with no disk, network or USB stick of their own.
+# A part is built, and its files made, only if a machine chosen names one of its files in its command. A run that has a machine
+# this cannot tell about (no file named, or one that makes its own kernels) builds and makes everything, as before.
+PLAIN_DENIED = ("block", "net", "usb", "nvme", "restart", "crash", "kernel", "also", "service", "usbfat", "log", "usbsave",
+                "nvmesave", "message_test")
+
+
+def plain_parts():
+    return {
+        "arm": (ARM_IMAGE,),
+        "arm-release": (ARM_IMAGE_RELEASE,),
+        "arm-shell": (shell_file(ARM_IMAGE),),
+        "arm-release-shell": (shell_file(ARM_IMAGE_RELEASE),),
+        "arm-scale": (scale_file(ARM_IMAGE),),
+        "x86": (STICK, STICK_TRUSTED, STICK_VIRTIO_TRUSTED, STICK_UNSHARED, STICK_CUT),
+        "x86-release": (STICK_RELEASE,),
+        "x86-shell": (shell_file(STICK),),
+        "x86-release-shell": (shell_file(STICK_RELEASE),),
+        "x86-scale": (scale_file(STICK),),
+    }
+
+
+def plain_named(chosen):
+    """The files of `plain_parts` that the commands of `chosen` name, or None if a machine is not plain."""
+    named = set()
+    for m in chosen:
+        if any(m.get(k) for k in PLAIN_DENIED):
+            return None
+        text = " ".join(str(a) for a in m["command"])
+        found = {p for files in plain_parts().values() for p in files if re.search(re.escape(p) + r"(?![\w.-])", text)}
+        if RASPI_DTB in text:
+            found.add(RASPI_DTB)
+        if not found:
+            return None
+        named |= found
+    return named
+
+
+def build_plain(named):
+    """The kernels of the parts that have a file in `named`."""
+    parts = {part for part, files in plain_parts().items() if named & set(files)}
+    cargo = ["cargo", "build", "-q", "-p", "kernel"]
+    for part in sorted(parts):
+        target = ARM_TARGET if part.startswith("arm") else X86_TARGET
+        flags = ["--release"] if "release" in part else []
+        if part.endswith("scale"):
+            subprocess.run([*cargo, "--target", target, "--features", "scale", "--target-dir", SCALE_TARGET],
+                           cwd=ROOT, check=True)
+        elif part.endswith("shell"):
+            subprocess.run([*cargo, "--target", target, *flags, "--features", "shell", "--target-dir", SHELL_TARGET],
+                           cwd=ROOT, check=True)
+        else:
+            subprocess.run([*cargo, "--target", target, *flags], cwd=ROOT, check=True)
+
+
+def make_plain(named):
+    """The files of `named`, from the kernels `build_plain` built."""
+    make_image = os.path.join(ROOT, "scripts", "make-image.py")
+    for kernel, image in ((ARM_KERNEL, ARM_IMAGE), (ARM_KERNEL_RELEASE, ARM_IMAGE_RELEASE)):
+        if image in named:
+            subprocess.run([sys.executable, make_image, kernel, image], check=True)
+        if shell_file(image) in named:
+            subprocess.run([sys.executable, make_image, in_shell_target(kernel), shell_file(image)], check=True)
+    if scale_file(ARM_IMAGE) in named:
+        subprocess.run([sys.executable, make_image, in_scale_target(ARM_KERNEL), scale_file(ARM_IMAGE)], check=True)
+    if RASPI_DTB in named:
+        subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", RASPI_DTB,
+                        os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
+    for stick, options in ((STICK, None), (STICK_TRUSTED, TRUSTED_OPTIONS), (STICK_VIRTIO_TRUSTED, VIRTIO_TRUSTED_OPTIONS),
+                           (STICK_UNSHARED, UNSHARED_OPTIONS), (STICK_CUT, CUT_OPTIONS)):
+        if stick in named:
+            make_stick(stick=stick, options=options)
+    if STICK_RELEASE in named:
+        make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
+    for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
+        if shell_file(stick) in named:
+            make_stick(in_shell_target(kernel), shell_file(stick))
+    if scale_file(STICK) in named:
+        make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
+
 
 
 def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, kernels=None):
