@@ -559,6 +559,8 @@ pub fn crash_image(base: &[u8], log: &[Event], upto: usize, fate: &mut dyn FnMut
 #[cfg(feature = "std")]
 pub struct FileDevice {
     file: std::fs::File,
+    /// Bytes from the start of the file to the device's block 0.
+    offset: u64,
     blocks: u64,
     read_only: bool,
 }
@@ -569,7 +571,7 @@ impl FileDevice {
     pub fn open(path: &std::path::Path, read_only: bool) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(!read_only).open(path)?;
         let blocks = file.metadata()?.len() / BLOCK as u64;
-        Ok(Self { file, blocks, read_only })
+        Ok(Self { file, offset: 0, blocks, read_only })
     }
 
     /// Makes (or cuts to nothing and remakes) an image file of `blocks` zeroed
@@ -584,9 +586,17 @@ impl FileDevice {
         file.set_len(blocks * BLOCK as u64)?;
         Ok(Self {
             file,
+            offset: 0,
             blocks,
             read_only: false,
         })
+    }
+
+    /// `blocks` blocks of an open file, from `offset` bytes on: a partition of
+    /// a disk, or a pool inside an image. The window is where blocks 0 to
+    /// `blocks - 1` are; nothing outside it is read or written.
+    pub fn window(file: std::fs::File, offset: u64, blocks: u64, read_only: bool) -> Self {
+        Self { file, offset, blocks, read_only }
     }
 }
 
@@ -607,7 +617,7 @@ impl BlockDevice for FileDevice {
         use std::io::{Read, Seek, SeekFrom};
         span(self.blocks, block, buffer.len())?;
         self.file
-            .seek(SeekFrom::Start(block * BLOCK as u64))
+            .seek(SeekFrom::Start(self.offset + block * BLOCK as u64))
             .and_then(|_| self.file.read_exact(buffer))
             .map_err(|_| DeviceError::Medium(block))
     }
@@ -619,7 +629,7 @@ impl BlockDevice for FileDevice {
         }
         span(self.blocks, block, data.len())?;
         self.file
-            .seek(SeekFrom::Start(block * BLOCK as u64))
+            .seek(SeekFrom::Start(self.offset + block * BLOCK as u64))
             .and_then(|_| self.file.write_all(data))
             .map_err(|_| DeviceError::Medium(block))
     }
