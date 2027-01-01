@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use nacre_fs::format::NAME_MAX;
 
-use crate::changes::{self, Filter, ONLY, Side, TXN_SHIFT};
+use crate::changes::{self, Filter, IN_TXN, ONLY, Side};
 use crate::proto::{BUFFER, DURABLE, ROOT_HANDLE, kind, mark, op, status};
 
 /// The most renames, moves and objects moved in that are held: past it a run
@@ -327,7 +327,8 @@ impl<L: Link> Engine<'_, L> {
     /// What `path` names now, read in the transaction `txn` if it is not 0.
     fn now(&mut self, path: &str, txn: u64) -> Result<Option<Side>, Failed> {
         let (folder, name) = split(path);
-        let page = self.page(self.run.before, 0, None, Some(folder), name, ONLY | txn << TXN_SHIFT)?;
+        let flags = if txn == 0 { ONLY } else { ONLY | IN_TXN };
+        let page = self.page(self.run.before, txn, None, Some(folder), name, flags)?;
         Ok(page.entries.first().and_then(|entry| entry.2))
     }
 
