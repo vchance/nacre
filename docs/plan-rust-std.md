@@ -273,11 +273,16 @@ smallest. The compiler's stack is still not measured (512 KiB today).
 "`std`'s own crates").
 
 The memory limits (D2) and the program file's (D1) are in the shell (`docs/filesystem-service.md`, "The shell's memory").
-The start block's object for the result (D3) is not built yet. `translate` (`rust-std/translate`) compiles a file that
-was handed over and, until there is that object, says the length and SHA-256 of the result; `x86-full-translate` holds
-them to what the compiler tool on Linux makes of the same components.
+`translate` (`rust-std/translate`) is started as
 
-**What is trusted.** `translate` itself holds no right but its input, and a fault in it ends it alone. **Its output is not
+    run --mem 56M --input FILE.wasm --output FILE.cwasm /bin/translate
+
+and writes into the start block's object for the result (D3) what the compiler tool on Linux makes of the same component;
+`x86-full-translate` holds the two to each other byte for byte, and runs one. Before it starts it says when the memory is
+too little for the input (an estimate: 1 MiB and 48 bytes of heap for a byte of input, besides its 2 MiB stack) and when
+the result will probably not fit the 4 MiB an output holds. It does not say what `--mem` running the result will need.
+
+**What is trusted.** `translate` itself holds no right but its input and its one output, and a fault in it ends it alone. **Its output is not
 like other data.** The runner runs a compiled file as native code is run, trusting the compiler that made it: a compiler
 led astray by a hostile input could make a file that, run, does whatever the rights of **that later run** allow, whatever
 the component itself could have done. So the system never keeps or shares a compiled file by itself: one exists because a
