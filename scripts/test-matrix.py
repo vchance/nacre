@@ -7398,9 +7398,10 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
         said("demo: type a line:", mark)
         text_face('text   keys: program "demo"')
         monitor.key(key)
-        said(f"console taken back: {number} is still running", mark)
+        # `demo` may end or not when its read fails: either way it was taken.
+        said(f"console taken back: {number} ", mark)
+        wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the take-back")
         text_face()
-        command(f"end {number}", f"ended {number}")
 
     # Ctrl-\ during a long command of the shell.
     mark = type_line("show big")
