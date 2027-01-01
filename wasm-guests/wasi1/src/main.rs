@@ -200,13 +200,16 @@ fn time() {
         say("process time", clock_time_get(2, 1, &mut t));
         say("a clock that is not one", clock_time_get(77, 1, &mut t));
     }
-    // Random numbers are not given (`std`'s `HashMap` would stop the program: it insists on them).
-    let mut buf = [0u8; 8];
-    // SAFETY: `buf` is ours.
+    // Random numbers are the real generator's (the owner's decision of 2027-01-01): two draws of 32 bytes are both given and differ, and a
+    // draw of nothing is given too.
+    let (mut one, mut two) = ([0u8; 32], [0u8; 32]);
+    // SAFETY: `one` and `two` are ours.
     unsafe {
-        say("random numbers", random_get(buf.as_mut_ptr(), 8));
-        say("random numbers again", random_get(buf.as_mut_ptr(), 8));
+        say("random numbers", random_get(one.as_mut_ptr(), 32));
+        say("random numbers again", random_get(two.as_mut_ptr(), 32));
+        say("random numbers of nothing", random_get(one.as_mut_ptr(), 0));
     }
+    println!("w1: the two draws differ: {}", one != two && two != [0u8; 32]);
 }
 
 fn main() {
@@ -243,6 +246,10 @@ fn main() {
         }
         Some("trap") => std::process::abort(),
         Some("std") => {
+            // `std`'s `HashMap` draws its keys with `random_get` when it is first made; with no generator it stops the program.
+            let mut map = std::collections::HashMap::new();
+            map.insert("k", 1);
+            println!("w1: std HashMap: {}", map.len());
             let mut a = String::new();
             println!("w1: std read /in/a: {:?}", std::fs::File::open("/in/a").and_then(|mut f| f.read_to_string(&mut a)).map(|_| a.trim_end().to_string()));
             println!("w1: std write /out/w: {:?}", std::fs::File::create("/out/w").and_then(|mut f| f.write_all(b"via std")).is_ok());

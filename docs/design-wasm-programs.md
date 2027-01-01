@@ -300,7 +300,7 @@ says "survived").
 | Exit status | `exit-with-code`, or `run` returning `ok` (0) or `error` (1), written on the start block's status page | `exit 7` shows `exited with code 7` |
 | Refusal | an import that is not given, a trap, or a file with no `wasi:cli/run`: **one line first**, `NAME: refused: ...`, and exit code `0x7fff_fe01` (2147483137), above anything a component can say (0 to 255), beside `VERSION_MISMATCH` (`0x7fff_fe00`); the shell shows it as a number for a native program, and in words for a component (part 3). Before the line the runner cancels a half-written line of the component (CAN, colours reset, a newline unless the last byte was one). An `exit` while the component is made ready is an exit, not a refusal | `w2: refused: the component asked for 'wasi:clocks/system-clock@0.3.0#now', which it is not given`; `w2: refused: wasm trap: wasm 'unreachable' instruction executed` |
 
-Not given in 2b, so a refusal when asked for: the date and time, the secret random generator, files, the network, terminal handles.
+Not given in 2b, so a refusal when asked for: the date and time, the secret random generator (**changed by the owner's decision of 2027-01-01: every program gets real random numbers; 2b is not yet changed to give them, see Part 5 for WASI 0.1**), files, the network, terminal handles.
 The environment is empty and there is no initial directory. What ends a component, as it ends any program (`docs/terminal.md`: a program that neither reads nor watches is not ended by Ctrl-C):
 
 | Where it is | What ends it | Code |
@@ -448,8 +448,8 @@ is not is named, all of it at once, in one line (`the module asked for `env::x`,
 |---|---|
 | Console, arguments | `fd_write`, `fd_read` on 0, 1 and 2; `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get` (empty); `proc_exit` (a code above 255 is 255) |
 | Folders | `fd_prestat_get`, `fd_prestat_dir_name` (the folders of `--read` and `--write`, from fd 3, in order), `path_open`, `fd_close`, `fd_read`, `fd_pread`, `fd_write`, `fd_pwrite`, `fd_seek`, `fd_tell`, `fd_readdir`, `fd_filestat_get`, `path_filestat_get`, `fd_filestat_set_size`, `fd_allocate` (growth only), `fd_sync`, `fd_datasync`, `fd_advise` (accepted, no effect), `fd_renumber`, `fd_fdstat_get`, `fd_fdstat_set_flags` (`append` only), `fd_fdstat_set_rights` (narrows only), `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_rename` |
-| Time, waiting, numbers | `clock_time_get` and `clock_res_get` of the monotonic clock; `poll_oneoff` (clock subscriptions wait on the runner's own pause, which the interrupt key ends; a descriptor is ready at once, and standard input is taken as ready: its read then waits; a *length* of time on the realtime clock is counted by the monotonic clock, since it is no time of day, and wasi-libc's `sleep` and `nanosleep` ask that way; only an *absolute* time on it is `notsup`); `sched_yield` |
-| Refused with an errno | `random_get` (`notsup`, one line at the first ask, see below); `clock_*` of the time of day (`notsup`, and **one line to the person at the first ask**: "this program asked for the time of day, which no program is given yet"), of the CPU clocks (`notsup`); `fd_filestat_set_times`, `path_filestat_set_times`, `path_link`, `path_symlink`, `path_readlink`, `proc_raise` (`notsup`); `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` (`notsock` for a descriptor that is there, `badf` for one that is not: there is no network for WebAssembly) |
+| Time, waiting, numbers | `random_get` (the real generator, see below); `clock_time_get` and `clock_res_get` of the monotonic clock; `poll_oneoff` (clock subscriptions wait on the runner's own pause, which the interrupt key ends; a descriptor is ready at once, and standard input is taken as ready: its read then waits; a *length* of time on the realtime clock is counted by the monotonic clock, since it is no time of day, and wasi-libc's `sleep` and `nanosleep` ask that way; only an *absolute* time on it is `notsup`); `sched_yield` |
+| Refused with an errno | `clock_*` of the time of day (`notsup`, and **one line to the person at the first ask**: "this program asked for the time of day, which no program is given yet"), of the CPU clocks (`notsup`); `fd_filestat_set_times`, `path_filestat_set_times`, `path_link`, `path_symlink`, `path_readlink`, `proc_raise` (`notsup`); `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` (`notsock` for a descriptor that is there, `badf` for one that is not: there is no network for WebAssembly) |
 
 **What holds.** Every pointer, length and iovec is checked before use (`fault`, or `inval` for more than 1,024 iovecs), never a fault of the
 runner. A path goes down from its folder: `..` and a leading `/` are `notcapable`, `.nacre` is not there. A folder given for reading is
@@ -459,11 +459,12 @@ widens nothing (the folder decides; asking to write in a folder given for readin
 tables are limited (`wasi1_link.rs`: 128 MiB of linear memory in all, 8 memories, 8 tables, a million elements each), so that too much is a
 `memory.grow` of -1 or a refusal to start, not the runner running out.
 
-**`random_get` is `notsup`, for now.** WASI 0.1 promises good random numbers there and a module cannot tell a predictable answer from a good
-one, so none is given: a key or a password made from predictable numbers would be guessable, and a printed line does not repair that. Nacre
-has no generator a program may be given (the secret generator belongs to stage 2 of the permission file, which is not approved). The person
-is told once, at the first call. **Tools that insist on random numbers (Rust's `HashMap` does) stop; the owner decides whether programs may
-be given the real generator.** The answer is in one place (`RANDOM_GIVEN` in `wasi1.rs`).
+**`random_get` is the real generator (the owner's decision of 2027-01-01).** Every program on Nacre is given real random numbers, without a
+question each time. They come from Nacre's generator (`ENTROPY_READ`, read only) and from nothing else: if there is no generator, or it is not
+seeded, or a draw fails, the call is the error `io` with the buffer zeroed and one line to the person ("this program asked for random numbers,
+and Nacre has no generator ready to give them"), never numbers that could be guessed. A request is served whole or not at all, and the guest's
+pointer and length are checked before a byte is drawn. So Rust's `HashMap` and the tools that insist on random numbers run. The answer is in
+one place (`RANDOM_GIVEN` in `wasi1.rs`, and `generator` in the runner's `command.rs`).
 
 **Tests.** `start/tests/wasm_wasi1.rs` (a hostile guest over a service in memory), `start/tests/wasm_file.rs` (headers), and the boot
 `x86-full-wasm-wasi1` (a module of `wasm-guests/wasi1` built for `wasm32-wasip1`, and one that asks for what it is not given).
