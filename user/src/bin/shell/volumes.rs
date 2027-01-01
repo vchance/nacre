@@ -170,7 +170,7 @@ pub enum Place {
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
     /// A stick's Pearl partition, read through its own file service, `user::stick::grant()`: read only.
-    Pearl { called: String },
+    Pearl { called: String, grant: u64 },
 }
 
 /// What a stick is, as an alias keeps it: the same that `alias` is made from.
@@ -457,7 +457,11 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
         return Ok(Place::Pool);
     }
     if there.pearl == Some(at) {
-        return Ok(Place::Pearl { called });
+        // The grant is taken here, once: what is read through this place is read through it, whichever stick is served by then.
+        let Some(grant) = user::stick::grant() else {
+            return Err(Failure::Said("the Pearl stick was taken out: try again"));
+        };
+        return Ok(Place::Pearl { called, grant });
     }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));

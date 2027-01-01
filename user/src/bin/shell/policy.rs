@@ -127,7 +127,7 @@ fn whereis(place: &Place) -> String {
 fn shown(place: &Place, path: &str) -> String {
     match place {
         Place::Pool => alloc::format!("/{path}"),
-        Place::Stick { called, .. } | Place::Pearl { called } => alloc::format!("{called}:{path}"),
+        Place::Stick { called, .. } | Place::Pearl { called, .. } => alloc::format!("{called}:{path}"),
     }
 }
 

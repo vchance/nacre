@@ -513,6 +513,9 @@ Each needs the owner's word first, as the laptop runs did (`docs/design-laptop-w
    a FAT stick's, `super::stick::read_program`), so a stick changed during the start cannot change what runs. A remembered policy or a
    translation is not kept for a program on a Pearl stick until the stick has an identity a policy can name (`whereis` says only "pearl" today).
    A stick's `.nacre` is never a source of a program, a library, a policy or a translation.
+   **A WebAssembly component on a Pearl stick is refused for now, not for good**: it is not built yet. Its translation is kept in the pool under
+   the component's hash and started under a policy, and both need a name for where the file is that a stick does not have yet. Until then the
+   refusal says "copy it to the pool", which works today (part 1) and gives the component the pool's name and its ordinary policy.
 3. **Folders of a Pearl stick handed to programs**: READ only (no write or create grant is ever made from a Pearl service). A program handed
    folders of two file services is refused while the grant-per-path rule of `posix/libc/src/fd.rs` holds, and the refusal holds also for a
    remembered permission (it is checked when the permission is used, not only when it is made). The wasm engine hides `.nacre` wherever it is in a
