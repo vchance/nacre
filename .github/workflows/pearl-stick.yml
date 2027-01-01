@@ -8,10 +8,6 @@ name: Pearl stick
 # Each artifact holds its files, SHA256SUMS (as `shasum -a 256 -c` reads it) and REVISION; the two belong to one run. Kept three days.
 on:
   workflow_dispatch:
-  # Until this file is on the default branch a run cannot be started by hand: a push to the branch of the work starts it.
-  push:
-    branches: [pearl-real]
-    paths: [.github/workflows/pearl-stick.yml, scripts/laptop-stick.py]
 
 permissions:
   contents: read
