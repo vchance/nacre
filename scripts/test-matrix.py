@@ -7351,6 +7351,13 @@ def run_pearl_read(machine, name, log, timeout):
         put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
         if put.returncode != 0:
             return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    # Two folders of the stick, each with a file, to hand to a program.
+    with open(text, "wb") as f:
+        f.write(b"a file in a folder of the stick\n")
+    for where in ("data/a", "more/b"):
+        put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
+        if put.returncode != 0:
+            return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
     with open(cut, "rb") as source, open(made, "r+b") as out:
         out.seek(partition[0])
         out.write(source.read())
@@ -7454,6 +7461,34 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"run {volume}STARTCHK exit 6", [f"started STARTCHK from {said}", "exited with code 6"])
             answered(f"run {volume}.nacre/STARTCHK exit 6", ["not started from a stick's .nacre"], absent=("started STARTCHK",))
             answered(f"run {volume}hello.txt", [], absent=("started hello",))
+            # Folders of the stick, read only: two of them at once (each a place of its own, and the program a third), and what is refused.
+            answered(f"run --read {volume}data --read {volume}more {volume}STARTCHK exit 4", [f"started STARTCHK from {said}", f"/vol/{said}/data", f"/vol/{said}/more", "exited with code 4"])
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
+            answered(f"run --read {volume}.nacre {volume}STARTCHK exit 4", ["not handed over to a program"], absent=("started STARTCHK",))
+            answered(f"run --read {volume} {volume}STARTCHK exit 4", ["a whole stick is not handed over"], absent=("started STARTCHK",))
+            answered(f"run --read {volume}data --read /copied.txt {volume}STARTCHK exit 4", ["one file service"], absent=("started STARTCHK",))
+            # A program reading the folder when the stick is pulled: its next read fails (it does not hang), it ends by itself with 3, and
+            # the shell is not held. The stick is plugged in again and served as before.
+            line = f"run --read {volume}data {volume}STARTCHK reading a"
+            mark = len(output())
+            gone = len(lines_found(USB_GONE, whole()))
+            serial(line + "\r")
+            until(r"startcheck: reading a: ok )
+            monitor.command("device_del pearl")
+            until(USB_GONE, gone + 1)
+            prompt_after(output, wait, serial, mark, line)
+            ended = output()[mark:]
+            if "startcheck: the read failed after" not in ended or "exited with code 3" not in ended or "the file system failed" in ended:
+                raise OSError(f"the program was not told that its folder is gone, or did not end: {ended[-600:]!r}")
+            time.sleep(3.5)
+            said_plug = monitor.command("device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on")
+            if "Error" in said_plug:
+                raise OSError(f"the stick was not plugged in again: {said_plug!r}")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$", 2)
+            time.sleep(3.5)
+            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None).rstrip(":") + ":"
+            answered(f"files {volume}data", ["a "])
             # A copy of 6 MiB, with an older file of the name in the pool, cut off by pulling the stick after its first progress line
             # (the stick is read at 1 MiB a second, and a line comes every 2 s): the older file stays whole, and no part of the new one does.
             line = f"copy {volume}big.bin copied.txt"

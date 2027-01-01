@@ -1583,6 +1583,11 @@ impl Jobs {
         if nacre_posix::path::kept_inside(pairs).is_some() {
             return Err(Refusal::Said("what --read names is inside what --write names, where it could not be kept from being changed: leave one out"));
         }
+        // A program holds one file service for all its folders (`posix/libc/src/fd.rs`): the pool's and a stick's are not handed to one. Said
+        // before anything is granted.
+        if !there.is_empty() && !pearl_folders.is_empty() {
+            return Err(Refusal::Said("folders of the pool and of a Pearl stick are not handed to one program: it holds one file service"));
+        }
         if !there.is_empty() {
             // Those that wait to be taken away may be what has no room.
             self.ungrant();
@@ -1597,10 +1602,6 @@ impl Jobs {
             *folders = Some(Folders { capability, number, paths: opened_as, pearl: false });
         }
         if let Some((_, _, called, volume, path)) = pearl_folders.first() {
-            // A program holds one file service for all its folders (`posix/libc/src/fd.rs`): the pool's and a stick's are not handed to one.
-            if folders.is_some() {
-                return Err(Refusal::Said("folders of the pool and of a Pearl stick are not handed to one program: a program holds one file service"));
-            }
             if pearl_folders.iter().any(|(_, _, other, _, _)| other != called) {
                 return Err(Refusal::Said("folders of two sticks are not handed to one program"));
             }
