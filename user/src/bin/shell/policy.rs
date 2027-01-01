@@ -119,6 +119,7 @@ fn whereis(place: &Place) -> String {
     match place {
         Place::Pool => String::from("pool"),
         Place::Stick { session, .. } => super::remembered::identity_text(&super::volumes::named_of(session)),
+        Place::Pearl { .. } => String::from("pearl"),
     }
 }
 
@@ -126,7 +127,7 @@ fn whereis(place: &Place) -> String {
 fn shown(place: &Place, path: &str) -> String {
     match place {
         Place::Pool => alloc::format!("/{path}"),
-        Place::Stick { called, .. } => alloc::format!("{called}:{path}"),
+        Place::Stick { called, .. } | Place::Pearl { called } => alloc::format!("{called}:{path}"),
     }
 }
 

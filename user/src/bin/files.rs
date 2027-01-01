@@ -78,6 +78,14 @@ fn main(argument: usize) {
             let error = serve_disk_range(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
+        wiring::ROLE_DISK_STICK => {
+            slots::reserve(DISK);
+            slots::reserve(RANGE);
+            slots::reserve(wiring::ALIVE);
+            BEATING.store(true, Ordering::Relaxed);
+            let error = serve_stick(instance);
+            println!("files: WRONG, the service stopped: {error:?}");
+        }
         wiring::ROLE_NOTE => match note(argument) {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
@@ -138,6 +146,27 @@ const PAGE: usize = 4096;
 /// What the service's heap is given at the start: the pool's nodes in
 /// memory, what is committed and not yet written, and the sessions' state.
 const HEAP_BYTES: usize = 12 << 20;
+/// A stick's Pearl partition gets less: its budget is 2,048 pages, and the pool is read only.
+const STICK_HEAP_BYTES: usize = 4 << 20;
+/// Set in the service on a stick: it signals the root task that it is alive ([`beat`]).
+static BEATING: AtomicBool = AtomicBool::new(false);
+/// When it last did, on the clock.
+static BEAT_AT: AtomicU64 = AtomicU64::new(0);
+/// How often at most, and the longest a wait goes on without one.
+const BEAT_NS: u64 = 1_000_000_000;
+
+/// Tells the root task, in the service on a stick, that it is alive: at most once a second, and from every disk
+/// call, so that the opening of a large pool and a long request are not silence.
+fn beat() {
+    if !BEATING.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = clock();
+    if now.saturating_sub(BEAT_AT.load(Ordering::Relaxed)) >= BEAT_NS {
+        BEAT_AT.store(now, Ordering::Relaxed);
+        let _ = user::signal(wiring::ALIVE);
+    }
+}
 
 static ZEROS: [u8; BUFFER] = [0; BUFFER];
 
@@ -374,6 +403,7 @@ impl DiskDevice {
     }
 
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
+        beat();
         let label = if write { nacre_blk::op::WRITE } else { nacre_blk::op::READ };
         let started = clock();
         let answer = disk_raw(&Message::new(label, [relative, count, 0, 0]), self.range);
@@ -849,7 +879,7 @@ fn serve(instance: u32) -> Error {
         Ok(device) => device,
         Err(error) => return error,
     };
-    match run_service(device, POOL_BLOCKS, "in memory", None, instance, false) {
+    match run_service(device, POOL_BLOCKS, "in memory", None, instance, false, HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -880,7 +910,7 @@ fn serve_disk(instance: u32) -> Error {
         }
     };
     let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition", Some(may_format(device.nacre)), instance, false) {
+    match run_service(device, blocks, "on the data partition", Some(may_format(device.nacre)), instance, false, HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -911,7 +941,36 @@ fn serve_disk_range(instance: u32) -> Error {
     }
     let blocks = device.fs_blocks;
     // The pool is there already, or the first start refused the partition.
-    match run_service(device, blocks, "on the data partition through the driver", Some(false), instance, true) {
+    match run_service(device, blocks, "on the data partition through the driver", Some(false), instance, true, HEAP_BYTES) {
+        Ok(never) => match never {},
+        Err(error) => error,
+    }
+}
+
+/// The service on a stick's Pearl partition: the range the root task made is read only and covers that partition
+/// alone, and the pool is opened on it and never formatted. Its opening is as long as the pool is large, and beats.
+fn serve_stick(instance: u32) -> Error {
+    let device = match DiskDevice::open_on(RANGE) {
+        Ok(device) => device,
+        Err(error) => return error,
+    };
+    if !device.read_only {
+        // Asked for a range that reads, and given one that writes: nothing is served.
+        println!("files: WRONG, the range of a stick's partition is not read only");
+        return Error::Invalid;
+    }
+    // The driver binds this session to the partition (`nacre_blk::op::PIN`): a read of block 0, which no partition of a GPT
+    // disk holds, with no range presented, must be refused. If it is not, nothing is served.
+    match disk_call(&Message::new(nacre_blk::op::READ, [0, 1, 0, 0]), None) {
+        Err(Error::Invalid) => println!("files: a block outside the stick's partition was refused"),
+        _ => {
+            println!("files: WRONG, a block outside the stick's partition was served");
+            return Error::Invalid;
+        }
+    }
+    let blocks = device.fs_blocks;
+    beat();
+    match run_service(device, blocks, "on a stick's Pearl partition", Some(false), instance, true, STICK_HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -1246,6 +1305,7 @@ fn run_service<D: Rewirable>(
     disk: Option<bool>,
     instance: u32,
     announce: bool,
+    heap: usize,
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
@@ -1270,8 +1330,8 @@ fn run_service<D: Rewirable>(
     // The heap in one object, before the count: it takes a slot, and this
     // program has few, which are the sessions' (`docs/filesystem-service.md`,
     // "Slots").
-    if !user::heap::reserve(HEAP_BYTES) {
-        println!("files: the budget does not pay for a heap of {} KiB in one piece", HEAP_BYTES / 1024);
+    if !user::heap::reserve(heap) {
+        println!("files: the budget does not pay for a heap of {} KiB in one piece", heap / 1024);
     }
     // Room for a full set of sessions first: the reply objects of parked calls
     // are made later, from what is left, and given up when it runs short.
@@ -1400,6 +1460,8 @@ fn run_service<D: Rewirable>(
         // service ending (`slots::free` is the library's own count).
         make_room(&mut server, &mut attachment);
         let accept = u64::from(slots::free() > 0);
+        beat();
+        let deadline = if BEATING.load(Ordering::Relaxed) { deadline.min(clock().saturating_add(BEAT_NS)) } else { deadline };
         let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
             Ok(incoming) => incoming,
             Err(Error::TimedOut) => {
