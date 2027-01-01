@@ -6,7 +6,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nacre_start::{Handle, Libraries, Library, MAGIC, MOST, VERSION, WITH_LIBRARIES, parse, write_with};
+use nacre_start::{Handle, Libraries, Library, MAGIC, MOST, VERSION, WITH_LIBRARIES, WITH_OUTPUT, parse, write_with};
 
 fuzz_target!(|data: &[u8]| {
     // The same bytes as a program file: what `run` tells of it must not panic (part 3, `nacre_start::wasm`).
@@ -19,7 +19,11 @@ fuzz_target!(|data: &[u8]| {
     if block.len() >= 40 && block[0] & 1 == 1 {
         let total = block.len() as u32;
         block[..8].copy_from_slice(&MAGIC.to_le_bytes());
-        let version = if block[0] & 2 == 0 { VERSION } else { WITH_LIBRARIES };
+        let version = match block[0] >> 1 & 3 {
+            0 => VERSION,
+            1 => WITH_LIBRARIES,
+            _ => WITH_OUTPUT,
+        };
         block[8..12].copy_from_slice(&version.to_le_bytes());
         block[12..16].copy_from_slice(&total.to_le_bytes());
     }

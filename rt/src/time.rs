@@ -8,11 +8,11 @@
 //! cannot.
 
 use abi::call;
-use abi::time::{SOURCE_MASK, STEPS_SHIFT};
+use abi::time::{BOUND_UNKNOWN, SOURCE_MASK, STEPS_SHIFT, ZONE_CLEAR, zone_minutes, zone_word};
 
 use crate::{Error, check, syscall8};
 
-pub use abi::time::source;
+pub use abi::time::{source, standing};
 
 /// One reading of the wall clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,12 @@ pub struct Time {
     /// two readings knows it did not step between them: a reading's time and
     /// count are of one moment.
     pub steps: u64,
+    /// How far off the time may be, in nanoseconds, if anything says.
+    pub bound: Option<u64>,
+    /// The zone the owner gave, in minutes east of UTC.
+    pub zone: Option<i16>,
+    /// What a boot reading rests on: one of `standing`.
+    pub standing: u64,
 }
 
 impl Time {
@@ -42,9 +48,11 @@ impl Time {
 /// The time now. `NotReady` if the machine has no clock the kernel reads and
 /// nothing has set one. Needs the read right.
 pub fn now(clock: u64) -> Result<Time, Error> {
-    let [status, wall, monotonic, info, boot, ..] = syscall8(call::TIME_READ, [clock, 0, 0, 0, 0, 0, 0, 0]);
+    let [status, wall, monotonic, info, boot, bound, zone, standing] = syscall8(call::TIME_READ, [clock, 0, 0, 0, 0, 0, 0, 0]);
     check(status)?;
-    Ok(Time { wall, monotonic, boot, source: info & SOURCE_MASK, steps: info >> STEPS_SHIFT })
+    let bound = (bound != BOUND_UNKNOWN).then_some(bound);
+    let zone = zone_minutes(zone);
+    Ok(Time { wall, monotonic, boot, source: info & SOURCE_MASK, steps: info >> STEPS_SHIFT, bound, zone, standing })
 }
 
 /// Sets the clock: it is `wall` nanoseconds since 1970 UTC now. Needs the
@@ -52,5 +60,25 @@ pub fn now(clock: u64) -> Result<Time, Error> {
 /// before 2024 or from the year 2262 (2^63 ns) on.
 pub fn set(clock: u64, wall: u64) -> Result<(), Error> {
     let [status, ..] = syscall8(call::TIME_SET, [clock, wall, 0, 0, 0, 0, 0, 0]);
+    check(status)
+}
+
+/// As `set`, saying where the time came from (`source::SET`, `NETWORK`,
+/// `UNPROVEN` or `ZONE`), how far off it may be in nanoseconds if that is
+/// known, and the zone; `None` leaves the zone as it is. `Invalid` also for a
+/// `ZONE` time with no zone.
+pub fn set_from(clock: u64, wall: u64, from: u64, bound: Option<u64>, zone: Option<i16>) -> Result<(), Error> {
+    // A bound of no nanoseconds would read as unknown.
+    let bound = bound.map_or(BOUND_UNKNOWN, |bound| bound.max(1));
+    let zone = zone.map_or(0, zone_word);
+    let [status, ..] = syscall8(call::TIME_SET_FROM, [clock, wall, from, bound, zone, 0, 0, 0]);
+    check(status)
+}
+
+/// Gives the zone, or with `None` takes it away; the time stays. `NotReady` if
+/// there is no time yet. Needs the write right.
+pub fn set_zone(clock: u64, zone: Option<i16>) -> Result<(), Error> {
+    let zone = zone.map_or(ZONE_CLEAR, zone_word);
+    let [status, ..] = syscall8(call::TIME_SET_FROM, [clock, 0, 0, 0, zone, 0, 0, 0]);
     check(status)
 }

@@ -6,16 +6,18 @@
 //! `offset`, the wall-clock time at which the monotonic clock read 0. So it
 //! never goes back unless it is set (`set`), which replaces the offset and
 //! counts a step. Nothing here slews, disciplines or knows of leap seconds:
-//! that is a time service's work, through `TIME_SET`.
+//! that is a time service's work, through `TIME_SET_FROM`.
 //!
-//! **A reading is one moment's.** The clock is two words, the offset and the
-//! info word (the source and the count of steps), and `TIME_READ` gives both:
-//! a reader that sees the same count in two readings must be able to take
-//! the difference of their times as time that passed. So the two are read as
-//! a pair, by a sequence count (as Linux's `seqcount`): a writer makes the
-//! count odd, replaces both words and makes it even again; a reader loads the
-//! count, the words, and the count again, and tries again if the count was
-//! odd or has changed. Writers exclude each other with a lock. A reader
+//! **A reading is one moment's.** The clock is a few words (the offset, the
+//! info word of source and count of steps, the bound and when it was given,
+//! the zone and the boot's standing), and `TIME_READ` gives them together: a
+//! reader that sees the same count in two readings must be able to take the
+//! difference of their times as time that passed, and no reading may pair a
+//! time with the bound of another. So they are read as one, by a sequence
+//! count (as Linux's `seqcount`): a writer makes the count odd, replaces the
+//! words and makes it even again; a reader loads the count, the words, and
+//! the count again, and tries again if the count was odd or has changed.
+//! Writers exclude each other with a lock. A reader
 //! takes no lock and writes nothing shared unless a writer was in its way
 //! `TRIES` times running, and then it takes the writers' lock once, so a
 //! read is bounded whatever writers do.
@@ -24,7 +26,8 @@ use crate::sync::SpinLock;
 use crate::sync::atomic::AtomicU64;
 use crate::sync::atomic::Ordering::{Relaxed, SeqCst};
 
-pub use abi::time::{EARLIEST, SOURCE_MASK, STEPS_SHIFT, source};
+pub use abi::time::{BOUND_UNKNOWN, EARLIEST, SOURCE_MASK, STEPS_SHIFT, ZONE_CLEAR, source, standing};
+use abi::time::{BOUND_GROWTH, zone_minutes};
 
 /// The first time `TIME_SET` does not take: 2^63 ns, in the year 2262. Past
 /// it a reading could not be carried forward by the monotonic clock without
@@ -43,16 +46,45 @@ pub struct Reading {
     pub info: u64,
     /// The wall-clock time when the monotonic clock read 0.
     pub boot: u64,
+    /// How far off the time may be, in nanoseconds, grown to `monotonic`; or
+    /// `BOUND_UNKNOWN`.
+    pub bound: u64,
+    /// A zone word (`abi::time::zone_word`), or 0.
+    pub zone: u64,
+    /// `standing`.
+    pub standing: u64,
 }
 
-pub struct WallClock {
-    /// Even while `offset` and `info` are a pair; odd while a writer is
-    /// replacing them. Changed with `writer` held.
-    sequence: AtomicU64,
+/// The words a writer replaces together.
+#[derive(Clone, Copy)]
+struct Words {
     /// Wall-clock time less monotonic time. Meaningless while `info` is 0.
-    offset: AtomicU64,
+    offset: u64,
     /// 0 until the clock is first given a time: then the source and steps.
-    info: AtomicU64,
+    info: u64,
+    /// The bound as it was given, and what the monotonic clock read then.
+    bound: u64,
+    since: u64,
+    /// The zone word, and the standing above `STANDING_SHIFT`.
+    rests: u64,
+}
+
+const STANDING_SHIFT: u32 = 16;
+const ZONE_MASK: u64 = (1 << STANDING_SHIFT) - 1;
+
+/// The words' places in `WallClock::words`.
+const OFFSET: usize = 0;
+const INFO: usize = 1;
+const BOUND: usize = 2;
+const SINCE: usize = 3;
+const RESTS: usize = 4;
+
+pub struct WallClock {
+    /// Even while `words` belong together; odd while a writer is replacing
+    /// them. Changed with `writer` held.
+    sequence: AtomicU64,
+    /// `Words`, each at its place.
+    words: [AtomicU64; 5],
     reads: AtomicU64,
     /// One writer at a time.
     writer: SpinLock<()>,
@@ -62,8 +94,7 @@ macro_rules! wall_clock_new {
     () => {
         WallClock {
             sequence: AtomicU64::new(0),
-            offset: AtomicU64::new(0),
-            info: AtomicU64::new(0),
+            words: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             reads: AtomicU64::new(0),
             writer: SpinLock::new(()),
         }
@@ -81,70 +112,149 @@ impl WallClock {
         wall_clock_new!()
     }
 
-    /// Replaces the offset, and the info word with what `next` makes of it,
-    /// as one change to every reader.
-    ///
-    /// Every access to the three words is `SeqCst`: the sequence count's
-    /// argument is about one order of all of them (a reader whose two loads
-    /// of the count are equal and even has no writer's stores between them
-    /// in that order), and that is the ordering that gives one.
-    fn replace(&self, offset: u64, next: impl FnOnce(u64) -> u64) {
-        let _writer = self.writer.lock();
-        let sequence = self.sequence.load(SeqCst);
-        self.sequence.store(sequence.wrapping_add(1), SeqCst);
-        self.offset.store(offset, SeqCst);
-        self.info.store(next(self.info.load(SeqCst)), SeqCst);
-        self.sequence.store(sequence.wrapping_add(2), SeqCst);
+    fn load(&self) -> Words {
+        Words {
+            offset: self.words[OFFSET].load(SeqCst),
+            info: self.words[INFO].load(SeqCst),
+            bound: self.words[BOUND].load(SeqCst),
+            since: self.words[SINCE].load(SeqCst),
+            rests: self.words[RESTS].load(SeqCst),
+        }
     }
 
-    /// The offset and the info word of one moment.
-    fn pair(&self) -> (u64, u64) {
+    /// Replaces the words with what `next` makes of them, as one change to
+    /// every reader; nothing changes, and false, if it makes `None`.
+    ///
+    /// Every access to the words and the count is `SeqCst`: the sequence
+    /// count's argument is about one order of all of them (a reader whose two
+    /// loads of the count are equal and even has no writer's stores between
+    /// them in that order), and that is the ordering that gives one.
+    fn replace(&self, next: impl FnOnce(Words) -> Option<Words>) -> bool {
+        let _writer = self.writer.lock();
+        let Some(new) = next(self.load()) else {
+            return false;
+        };
+        let sequence = self.sequence.load(SeqCst);
+        self.sequence.store(sequence.wrapping_add(1), SeqCst);
+        self.words[OFFSET].store(new.offset, SeqCst);
+        self.words[INFO].store(new.info, SeqCst);
+        self.words[BOUND].store(new.bound, SeqCst);
+        self.words[SINCE].store(new.since, SeqCst);
+        self.words[RESTS].store(new.rests, SeqCst);
+        self.sequence.store(sequence.wrapping_add(2), SeqCst);
+        true
+    }
+
+    /// The words of one moment.
+    fn snapshot(&self) -> Words {
         for _ in 0..TRIES {
             let before = self.sequence.load(SeqCst);
             if before & 1 == 0 {
-                let pair = (self.offset.load(SeqCst), self.info.load(SeqCst));
+                let words = self.load();
                 if self.sequence.load(SeqCst) == before {
-                    return pair;
+                    return words;
                 }
             }
             core::hint::spin_loop();
         }
         // Writers kept coming: wait for them, once.
         let _writer = self.writer.lock();
-        (self.offset.load(SeqCst), self.info.load(SeqCst))
+        self.load()
     }
 
     /// The hardware clock `from` read `wall` when the monotonic clock read
-    /// `monotonic`. At boot, once. False, and nothing changes, if the reading
-    /// is before `EARLIEST`: a clock that has lost its battery is no clock.
-    pub fn start(&self, from: u64, wall: u64, monotonic: u64) -> bool {
+    /// `monotonic`, and `standing` is what that rests on. At boot, once.
+    /// False, and nothing changes, if the reading is before `EARLIEST`: a
+    /// clock that has lost its battery is no clock.
+    pub fn start(&self, from: u64, wall: u64, monotonic: u64, standing: u64) -> bool {
         if wall < EARLIEST || from == source::NONE {
             return false;
         }
-        self.replace(wall - monotonic.min(wall), |_| from);
-        true
+        self.replace(|_| {
+            Some(Words {
+                offset: wall - monotonic.min(wall),
+                info: from,
+                bound: BOUND_UNKNOWN,
+                since: monotonic,
+                rests: standing << STANDING_SHIFT,
+            })
+        })
     }
 
-    /// `TIME_SET`: it is `wall` now, at `monotonic`. False for a time before
-    /// `EARLIEST` or not before `LATEST`.
+    /// `TIME_SET`: it is `wall` now, at `monotonic`, and nothing says how good
+    /// that is. False for a time before `EARLIEST` or not before `LATEST`.
     pub fn set(&self, wall: u64, monotonic: u64) -> bool {
-        if !(EARLIEST..LATEST).contains(&wall) {
+        self.set_from(wall, monotonic, source::SET, BOUND_UNKNOWN, 0)
+    }
+
+    /// `TIME_SET_FROM` with a time: as `set`, with where it is from, how far
+    /// off it may be and the zone word (0 leaves the zone, `ZONE_CLEAR` takes
+    /// it away). False, and nothing changes, for what the call refuses.
+    pub fn set_from(&self, wall: u64, monotonic: u64, from: u64, bound: u64, zone: u64) -> bool {
+        let settable = [source::SET, source::NETWORK, source::UNPROVEN, source::ZONE];
+        if !(EARLIEST..LATEST).contains(&wall) || !settable.contains(&from) || !zone_to_set(zone) {
             return false;
         }
-        self.replace(wall - monotonic.min(wall), |info| ((info >> STEPS_SHIFT) + 1) << STEPS_SHIFT | source::SET);
-        true
+        self.replace(|old| {
+            let zone = zoned(old.rests, zone);
+            if from == source::ZONE && zone == 0 {
+                return None;
+            }
+            Some(Words {
+                offset: wall - monotonic.min(wall),
+                info: ((old.info >> STEPS_SHIFT) + 1) << STEPS_SHIFT | from,
+                bound,
+                since: monotonic,
+                rests: zone,
+            })
+        })
+    }
+
+    /// `TIME_SET_FROM` with no time: the zone word alone. `Err` says why not:
+    /// `NoZone` for a word that is no zone, or that would change the zone of a
+    /// time worked out with it (source `ZONE`: the caller sets the time again,
+    /// with `set_from`), `NoTime` if there is no time yet.
+    pub fn set_zone(&self, zone: u64) -> Result<(), ZoneRefused> {
+        if zone == 0 || !zone_to_set(zone) {
+            return Err(ZoneRefused::NoZone);
+        }
+        let mut why = ZoneRefused::NoTime;
+        let done = self.replace(|old| {
+            if old.info & SOURCE_MASK == source::NONE {
+                return None;
+            }
+            let new = zoned(old.rests, zone);
+            if old.info & SOURCE_MASK == source::ZONE && new != old.rests & ZONE_MASK {
+                why = ZoneRefused::NoZone;
+                return None;
+            }
+            Some(Words { rests: old.rests & !ZONE_MASK | new, ..old })
+        });
+        if done { Ok(()) } else { Err(why) }
     }
 
     /// The time at `monotonic` on the monotonic clock; `None` if the clock
-    /// was never started or set. The time and the count of steps are of one
-    /// moment: no reading has the time of after a step with the count of
-    /// before it, or the other way round.
+    /// was never started or set. Everything in it is of one moment: no
+    /// reading has the time of after a step with the count, the bound or the
+    /// source of before it, or the other way round.
     pub fn read(&self, monotonic: u64) -> Option<Reading> {
-        let (boot, info) = self.pair();
-        if info & SOURCE_MASK == source::NONE {
+        let words = self.snapshot();
+        if words.info & SOURCE_MASK == source::NONE {
             return None;
         }
-        Some(Reading { wall: boot.saturating_add(monotonic), monotonic, info, boot })
+        let bound = match words.bound {
+            BOUND_UNKNOWN => BOUND_UNKNOWN,
+            given => given.saturating_add(monotonic.saturating_sub(words.since) / BOUND_GROWTH),
+        };
+        Some(Reading {
+            wall: words.offset.saturating_add(monotonic),
+            monotonic,
+            info: words.info,
+            boot: words.offset,
+            bound,
+            zone: words.rests & ZONE_MASK,
+            standing: words.rests >> STANDING_SHIFT,
+        })
     }
 
     /// A `TIME_READ` was answered. Counted with a read-modify-write: the
@@ -158,13 +268,34 @@ impl WallClock {
     }
 
     pub fn steps(&self) -> u64 {
-        self.info.load(SeqCst) >> STEPS_SHIFT
+        self.words[INFO].load(SeqCst) >> STEPS_SHIFT
     }
 }
 
 impl Default for WallClock {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Why `set_zone` changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneRefused {
+    NoZone,
+    NoTime,
+}
+
+/// Whether `word` is a zone word a caller may give: 0, `ZONE_CLEAR` or a zone.
+fn zone_to_set(word: u64) -> bool {
+    word == 0 || word == ZONE_CLEAR || zone_minutes(word).is_some()
+}
+
+/// The zone word after `word` is set over `rests`.
+fn zoned(rests: u64, word: u64) -> u64 {
+    match word {
+        0 => rests & ZONE_MASK,
+        ZONE_CLEAR => 0,
+        word => word,
     }
 }
 
@@ -274,6 +405,19 @@ pub enum Standing {
 }
 
 impl Standing {
+    /// Its number in `TIME_READ`'s eighth result.
+    pub fn code(self) -> u64 {
+        match self {
+            Standing::CmosAlone => standing::CMOS_ALONE,
+            Standing::Confirmed => standing::CONFIRMED,
+            Standing::Unconfirmed => standing::UNCONFIRMED,
+            Standing::FirmwareZoned => standing::FIRMWARE_ZONED,
+            Standing::FirmwareUnzoned => standing::FIRMWARE_UNZONED,
+            Standing::DisagreesZoned => standing::DISAGREES_ZONED,
+            Standing::DisagreesUnzoned => standing::DISAGREES_UNZONED,
+        }
+    }
+
     /// What follows the source's name in the boot log. "confirmed" is said
     /// only when the firmware gave a zone.
     pub fn note(self) -> &'static str {

@@ -7,6 +7,23 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 6.1 (2026-12-31): how good the time is
+
+**Approved by the owner 2026-12-31** with the time design
+(`docs/design-time.md`). Additive: nothing of 6.0 changes meaning.
+
+- New `TIME_SET_FROM (clock, wall, source, bound, zone)`, call 70, feature bit
+  `feature::TIME_QUALITY` (524288). It needs `rights::WRITE` on the clock, the
+  right `TIME_SET` needs, so nobody gains anything. With `wall` 0 it changes
+  the zone alone, without a step.
+- `TIME_READ` answers three more words: the bound (nanoseconds, 0 unknown; the
+  kernel grows a given one by 100 parts per million of its age), the zone
+  (0 none, else minutes east of UTC plus 2000) and the standing of a boot
+  reading (`abi::time::standing`). They were zero before.
+- New sources `NETWORK` (5), `UNPROVEN` (6) and `ZONE` (7). `TIME_SET` still
+  gives `SET`, with no bound, and leaves the zone.
+- The metrics bucket of number 70 is `TIME_SET`'s.
+
 ## 6.0 (2026-12-31): printing needs a capability
 
 **Approved by the owner 2026-12-31:** "Printing through the kernel needs a
