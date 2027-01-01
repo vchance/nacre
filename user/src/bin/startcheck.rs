@@ -146,6 +146,8 @@ const IN: Spot = user::spot!(0x7_4100_0000, 1 << 20);
 const OUT: Spot = user::spot!(0x7_4200_0000, (4 << 20) + 4096);
 
 fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, core::fmt::Error> {
+    // Before the object is mapped, which the budget of the run is asked to pay for first.
+    let asleep = if matches!(what, b"hold" | b"brief") { never()? } else { 0 };
     let Some(handle) = start.handle_of("output", start::kind::OUTPUT) else {
         writeln!(console, "startcheck: no handle named output")?;
         return Ok(3);
@@ -188,7 +190,6 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
             put(text);
             say(text.len());
             writeln!(console, "startcheck: holding")?;
-            let asleep = never()?;
             if what == b"hold" {
                 hold(console, asleep);
                 return Ok(0);
