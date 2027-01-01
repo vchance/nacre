@@ -77,6 +77,29 @@ const RUNNING: usize = 8;
 /// The most in a kernel with the USB programs, which leave that many of the
 /// kernel's domains (`docs/design-one-kernel.md` 4.3).
 const RUNNING_WITH_USB: usize = 2;
+/// What became of a file of settings that was to be saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Yes,
+    No,
+    /// The last step got no answer that says either.
+    Unknown,
+}
+/// Said of it then.
+const SAVE_UNKNOWN: &str = "saving got no answer: it may or may not be saved on the pool; it holds until the next start at least";
+/// With a desktop, how long the shell waits for the answer of one call to the
+/// file service. Above the 135 s the root task allows a `SYNC`, which is
+/// several calls of the driver (`docs/storage-waits.md`), so that a slow disk
+/// or a stick does not meet it. A restart of the disk's driver can take
+/// longer: the command then says that it is not known what became of it.
+#[cfg(not(feature = "desk-test"))]
+const FILE_PATIENCE_NS: u64 = 150_000_000_000;
+/// The test build's, shorter than its file service stalls.
+#[cfg(feature = "desk-test")]
+const FILE_PATIENCE_NS: u64 = 10_000_000_000;
+/// After a call that was given up on, how long the next command waits to hear
+/// whether the service answers again.
+const FILE_PROBE_NS: u64 = 5_000_000_000;
 /// How often the shell looks whether its foreground program has ended: there
 /// is no way to wait for that and for the attention key at once.
 const LOOK_NS: u64 = 20_000_000;
@@ -539,6 +562,9 @@ struct Jobs {
     faults: u64,
     /// The capability the foreground program's console derives from.
     lent: Option<u64>,
+    /// There is a desktop (`WITH_DESK`): the console is told who has the
+    /// terminal.
+    desktop: bool,
     started: u64,
     ended: u64,
     failed: u64,
@@ -744,24 +770,40 @@ impl Jobs {
         nettime::give(nettime::Named { on: self.net_time.on, names: self.net_time.names(), last: self.net_time.last });
     }
 
-    /// Writes the file of network time: whether it was.
-    fn write_network_time(&mut self) -> bool {
+    /// Writes the file of network time: what became of it.
+    fn write_network_time(&mut self) -> Kept {
         let names = self.net_time.servers.clone();
         let servers = match &names {
             Some(names) => [names[0].as_str(), names[1].as_str()],
             None => SERVERS,
         };
         let text = alloc::format!("{}", Network { on: self.net_time.on, servers, last: self.net_time.last });
-        self.files_there().is_ok() && storage::replace(FILES, SHELLS, NETWORK_FILE, text.as_bytes()).is_ok()
+        self.keep_settings(NETWORK_FILE, text.as_bytes())
+    }
+
+    /// Replaces the file of settings `name` of the shell's folder.
+    fn keep_settings(&mut self, name: &str, bytes: &[u8]) -> Kept {
+        if self.files_there().is_err() {
+            return Kept::No;
+        }
+        match storage::replace(FILES, SHELLS, name, bytes) {
+            Ok(()) => Kept::Yes,
+            Err(Refusal::Said(storage::UNCERTAIN)) => Kept::Unknown,
+            Err(_) => Kept::No,
+        }
     }
 
     /// Keeps the settings of network time on the pool, or says that they are not kept.
     fn save_network_time(&mut self) -> Result<(), Refusal> {
         let saved = self.write_network_time();
-        if saved {
+        if saved == Kept::Yes {
             self.net_time.damaged = false;
         }
-        let said = if saved { "saved on the pool" } else { "not saved (no file system that can be written): it holds until the next start" };
+        let said = match saved {
+            Kept::Yes => "saved on the pool",
+            Kept::No => "not saved (no file system that can be written): it holds until the next start",
+            Kept::Unknown => SAVE_UNKNOWN,
+        };
         writeln!(self, "{said}").map_err(|_| Refusal::Print)
     }
 
@@ -810,7 +852,7 @@ impl Jobs {
         if let Some((_, Some(agreed))) = nettime::floor_and_agreed(self.net_time.last) {
             let before = self.net_time.last;
             self.net_time.last = agreed;
-            if !self.write_network_time() {
+            if self.write_network_time() != Kept::Yes {
                 self.net_time.last = before;
                 // A pool that is full or cannot be written is not tried at every key: in a minute.
                 self.net_time.retry = nettime::monotonic().saturating_add(60_000_000_000);
@@ -821,14 +863,18 @@ impl Jobs {
     /// Keeps the settings on the pool, or says that they are not kept.
     fn save_time(&mut self) -> Result<(), Refusal> {
         let text = alloc::format!("{}", self.time.settings);
-        let saved = self.files_there().is_ok() && storage::replace(FILES, SHELLS, TIME_FILE, text.as_bytes()).is_ok();
-        self.time.saved = saved;
-        let said = match (saved, core::mem::replace(&mut self.time.damaged, false)) {
-            (true, false) => "saved on the pool",
-            (true, true) => "saved on the pool, over the damaged file that was there",
-            (false, damaged) => {
+        let kept = self.keep_settings(TIME_FILE, text.as_bytes());
+        self.time.saved = kept == Kept::Yes;
+        let said = match (kept, core::mem::replace(&mut self.time.damaged, false)) {
+            (Kept::Yes, false) => "saved on the pool",
+            (Kept::Yes, true) => "saved on the pool, over the damaged file that was there",
+            (kept, damaged) => {
                 self.time.damaged = damaged;
-                "not saved (no file system that can be written): it holds until the next start"
+                if kept == Kept::Unknown {
+                    SAVE_UNKNOWN
+                } else {
+                    "not saved (no file system that can be written): it holds until the next start"
+                }
             }
         };
         writeln!(self, "{said}").map_err(|_| Refusal::Print)
@@ -1001,6 +1047,10 @@ impl Jobs {
                 let done = Self::exit_code(&job, place) == Some(0);
                 self.say_exit(job, place);
                 if let Some(output) = self.outputs[place].take() {
+                    // A program's output is not thrown away unasked because
+                    // an earlier call was given up: the service is asked,
+                    // briefly if it has not answered since.
+                    user::files::new_command();
                     self.write_output(output, done, job.name.text());
                 }
                 if let Err(error) = reclaim(job) {
@@ -1180,6 +1230,9 @@ impl Jobs {
         // A read of the program's ends here, and its watch goes.
         if self.console.reset().is_err() || self.console.watch(self.interrupt, 1).is_err() {
             println!("shell: WRONG, could not reset the console");
+        }
+        if self.desktop {
+            let _ = self.console.holder("");
         }
         // The reset is of the modes; colours the program left are ours to end.
         let _ = self.console.write_str(console::shell::PLAIN);
@@ -1363,6 +1416,11 @@ impl Jobs {
         };
         // Set by `link`, which cannot write while `ready` holds the console.
         let no_place = core::cell::Cell::new(false);
+        // The console's line names the program before it can read or write.
+        let named = start.console && self.desktop;
+        if named {
+            let _ = self.console.holder(name);
+        }
         let only = nettime::starting();
         let started = match needing {
             None => spawn_prepared(&program, budget, stack, &mut ready),
@@ -1393,6 +1451,9 @@ impl Jobs {
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
+                if named {
+                    let _ = self.console.holder("");
+                }
                 if no_place.get() {
                     let _ = writeln!(console, "{ERROR}{NO_PLACE}{PLAIN}");
                 }
@@ -3445,9 +3506,12 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
         }
         // What one start of a machine says of how fast its screen is written.
-        if let Ok(([width, height, stride, bytes], [blank, copy])) = self.console.screen()
+        if let Ok(([width, height, stride, bytes], [blank, copy, picture])) = self.console.screen()
             && bytes != 0
         {
+            if picture != 0 {
+                writeln!(self, "console: screen program's picture copied whole in {picture} us")?;
+            }
             // Bytes in `copy` microseconds, as MiB a second.
             let rate = bytes.saturating_mul(1_000_000) / copy.max(1) / (1 << 20);
             writeln!(
@@ -3478,6 +3542,11 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
+    }
+    // With a desktop a file call that is never answered must not keep the
+    // prompt away (docs/design-ui.md 1.3).
+    if argument & user::link::shell::WITH_DESK != 0 {
+        user::files::set_patience(FILE_PATIENCE_NS, FILE_PROBE_NS);
     }
     for (name, slot) in boot.entries() {
         if !boot.image(name).is_empty() {
@@ -3518,6 +3587,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         taken_back: 0,
         argument,
         files: argument & WITH_FILES != 0,
+        desktop: argument & user::link::shell::WITH_DESK != 0,
         off: State::On,
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
@@ -3592,6 +3662,9 @@ fn main(argument: usize) {
         }
         said = match console.read() {
             Ok(Input::Data(data)) => {
+                // A command may ask the file service, whatever the one
+                // before it heard (`user::files::set_patience`).
+                user::files::new_command();
                 jobs.keep_last();
                 shell.input(data.as_bytes(), &mut jobs)
             }

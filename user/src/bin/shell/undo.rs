@@ -13,7 +13,7 @@ use core::fmt::Write;
 use console::shell::{Failure as Refusal, print_bytes, split_path as split};
 use nacre_files::changes::{FILTER_BYTES, Filter};
 use nacre_files::proto::{ROOT_HANDLE, kind, op, status};
-use nacre_files::undo::{self, Failed, Line, Link, Outcome, Root, Run, What, Why};
+use nacre_files::undo::{self, Failed, Line, Link, Outcome, Root, Run, UNANSWERED, What, Why};
 use user::files::{Error, Session};
 use user::link::shell::FILES;
 use user::{delete, wait_until};
@@ -90,6 +90,7 @@ struct Asked {
 fn number_of(error: Error) -> u32 {
     match error {
         Error::Status(status) => status,
+        Error::Call(user::Error::TimedOut) => UNANSWERED,
         _ => status::FAILED,
     }
 }
@@ -186,6 +187,7 @@ fn why(failed: Failed) -> &'static str {
         Failed::NoShelf => "a file is called .nacre: rename it",
         Failed::Stopped => "interrupted",
         Failed::Status(status::DENIED) => "not allowed",
+        Failed::Status(UNANSWERED) => "the file system did not answer: whether the last step was done is not known",
         Failed::Status(_) => "the file system refused it",
     }
 }

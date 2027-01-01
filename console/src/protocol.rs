@@ -16,6 +16,13 @@
 //! | 7 keys | length, 24 bytes of scan codes | 0 | caps lock on |
 //! | 8 stream | the memory's bytes | 1 | |
 //! | 9 drain | then: 0, 1 close, 2 drop | 0 | bytes not taken |
+//! | 10 picture | session, the memory's bytes, width \| height << 32 | 1 | |
+//! | 11 holder | session << 32 \| length, 24 bytes of a name | 0 | |
+//!
+//! `picture` is the screen program's alone ([`DESK_BADGE`],
+//! docs/design-ui.md 2.2) and `holder` the lender's alone: the name of the
+//! program that has the terminal, empty when none has, for the console's own
+//! line. A session is the one there is, 0.
 //!
 //! `stream` hands the console a ring of text ([`crate::stream`],
 //! docs/design-console-stream.md), and `drain` has it take what the rings
@@ -48,6 +55,18 @@ const INTERRUPTED: u64 = 2;
 /// task and the shell, which are what is typed to.
 pub const KEYS_BADGE: u64 = 2;
 
+/// The badge of the capability the root task gives the screen program, which
+/// may send [`Request::Picture`] and nothing else.
+pub const DESK_BADGE: u64 = 3;
+
+/// The bit of every badge of a program's window (docs/design-ui.md 2.3): a
+/// range of their own, so that no window's number is a lent console's badge or
+/// the keys'. Nothing it may ask exists yet: every request is refused.
+pub const WINDOW_BADGE: u64 = 1 << 63;
+
+/// The one session there is (docs/design-ui.md 8a.1).
+pub const SESSION: u64 = 0;
+
 /// A message as it is sent or received.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Message {
@@ -70,6 +89,8 @@ pub enum Op {
     Keys = 7,
     Stream = 8,
     Drain = 9,
+    Picture = 10,
+    Holder = 11,
 }
 
 impl Op {
@@ -84,6 +105,8 @@ impl Op {
             Op::Keys,
             Op::Stream,
             Op::Drain,
+            Op::Picture,
+            Op::Holder,
         ]
         .into_iter()
         .find(|&op| op as u64 == byte)
@@ -273,6 +296,16 @@ pub enum Request {
     Drain {
         then: Then,
     },
+    /// The memory the message carries, of `bytes` bytes, is the screen
+    /// program's picture of `width` by `height` pixels
+    /// ([`picture`](crate::picture)).
+    Picture {
+        bytes: u64,
+        width: u32,
+        height: u32,
+    },
+    /// The program that has the terminal is `name`; empty when none has.
+    Holder(Chunk),
 }
 
 /// What the console answers.
@@ -305,6 +338,10 @@ pub enum Reply {
     Drained {
         pending: u32,
     },
+    /// The picture was taken on.
+    Pictured,
+    /// The name was noted.
+    Held,
     /// `op` is `None` if the request's operation was not known.
     Failed {
         op: Option<Op>,
@@ -345,6 +382,8 @@ impl Request {
             Request::Keys(_) => Op::Keys,
             Request::Stream => Op::Stream,
             Request::Drain { .. } => Op::Drain,
+            Request::Picture { .. } => Op::Picture,
+            Request::Holder(_) => Op::Holder,
         }
     }
 
@@ -371,6 +410,14 @@ impl Request {
                 caps = 1;
             }
             Request::Drain { then } => words[0] = then as u64,
+            Request::Picture { bytes, width, height } => {
+                words = [SESSION, bytes, u64::from(width) | u64::from(height) << 32, 0];
+                caps = 1;
+            }
+            Request::Holder(name) => {
+                words[0] = name.len() as u64 | SESSION << 32;
+                name.encode(&mut words);
+            }
         }
         Message {
             info: label(self.op() as u64, 0),
@@ -387,7 +434,7 @@ impl Request {
             return Err(DecodeError::Value);
         }
         let w = &message.words;
-        let caps = u8::from(op == Op::Watch && w[0] | w[1] != 0 || op == Op::Stream);
+        let caps = u8::from(op == Op::Watch && w[0] | w[1] != 0 || op == Op::Stream || op == Op::Picture);
         if message.caps != caps {
             return Err(DecodeError::Capabilities);
         }
@@ -436,6 +483,23 @@ impl Request {
                     _ => return Err(DecodeError::Value),
                 };
                 Request::Drain { then }
+            }
+            Op::Picture => {
+                zero(&w[3..])?;
+                if w[0] != SESSION {
+                    return Err(DecodeError::Value);
+                }
+                Request::Picture {
+                    bytes: w[1],
+                    width: w[2] as u32,
+                    height: (w[2] >> 32) as u32,
+                }
+            }
+            Op::Holder => {
+                if w[0] >> 32 != SESSION {
+                    return Err(DecodeError::Value);
+                }
+                Request::Holder(Chunk::decode(w[0] & 0xffff_ffff, w)?)
             }
         })
     }
@@ -487,6 +551,8 @@ impl Reply {
                 words[0] = u64::from(pending);
                 Some(Op::Drain)
             }
+            Reply::Pictured => Some(Op::Picture),
+            Reply::Held => Some(Op::Holder),
             Reply::Failed { op, error: e } => {
                 error = e as u64;
                 op
@@ -577,6 +643,14 @@ impl Reply {
                 Reply::Drained {
                     pending: u32::try_from(w[0]).map_err(|_| DecodeError::Value)?,
                 }
+            }
+            Op::Picture => {
+                zero(w)?;
+                Reply::Pictured
+            }
+            Op::Holder => {
+                zero(w)?;
+                Reply::Held
             }
         })
     }
