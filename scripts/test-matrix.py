@@ -17682,7 +17682,8 @@ def run_full_save(machine, name, log, timeout):
         low = [int(n) for _, n in said_places]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
-        problems.extend(flat_places(said_places))
+        # The boot ends with the stick read again, which takes its places (33 of the 36 that are free around a save).
+        problems.extend(flat_places(said_places, served=True))
 
     try:
         with open(disk, "wb") as f:
