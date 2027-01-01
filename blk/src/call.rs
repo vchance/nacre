@@ -224,9 +224,27 @@ pub const fn badge_allows(badge: u64, label: u32) -> bool {
 /// disk. Not a [`client_badge`] of any instance (it is the last but three of the top numbers).
 pub const PINNED_BADGE: u64 = client_badge(0x7fff_fffc);
 
-/// Whether the session a call with `badge` opens must be bound first.
+/// The first of the badges of sessions that read the whole disk on purpose and are never bound: the range client's and the
+/// other tests' clients, and `usbdisk`'s reader of a whole stick ([`whole_badge`]). Every [`client_badge`] of an instance
+/// below it is a file service's, and is bound ([`needs_pin`]).
+pub const WHOLE_FIRST: u32 = 0x7fff_fff0;
+
+/// The badge of the `n`th (below 8) session that reads the whole disk on purpose: not a file service's, never bound.
+pub const fn whole_badge(n: u32) -> u64 {
+    client_badge(WHOLE_FIRST + n)
+}
+
+/// Whether the session a call with `badge` opens must be bound first ([`op::PIN`]): the file service's of a stick's Pearl
+/// partition, the first start of the internal file service, and every supervised instance of it (a [`client_badge`] of
+/// an instance from 1 to below [`WHOLE_FIRST`]). It is so by default, in every driver and every build: a badge
+/// that is not listed here (`store`'s, the range client's, the writer's, [`whole_badge`]) opens the whole disk, and
+/// nothing a caller leaves out can make one of these do so.
 pub const fn needs_pin(badge: u64) -> bool {
-    badge == PINNED_BADGE
+    if badge == PINNED_BADGE || badge == FIRST_FILES_BADGE {
+        return true;
+    }
+    let instance = badge >> 32;
+    badge & 0xffff_ffff == CLIENT_BADGE && instance >= 1 && instance < WHOLE_FIRST as u64
 }
 
 /// One entry of [`Pins`]: the blocks a badge's session is bound to.
@@ -239,14 +257,16 @@ pub struct Pin {
     pub write: bool,
 }
 
-/// The driver's bindings: a fixed number, [`PINS_MAX`]. A stick has one file service at a time.
+/// The driver's bindings: a fixed number, [`PINS_MAX`]. A stick has one file service at a time; the internal pool's driver
+/// has one instance and, for the time its predecessor's release is retried, a second. A binding ends with its badge's
+/// `RELEASE`; a full table refuses a new one (`FULL`) and drops none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Pins {
     held: [Option<Pin>; PINS_MAX],
 }
 
 /// How many bindings a driver holds.
-pub const PINS_MAX: usize = 1;
+pub const PINS_MAX: usize = 2;
 
 impl Pins {
     pub const fn new() -> Self {
@@ -974,7 +994,7 @@ mod badge_tests {
         assert_eq!(pins.get(PINNED_BADGE), Some(Pin { badge: PINNED_BADGE, start: 100, blocks: 50, write: false }));
         // The last block of the disk is inside.
         assert_eq!(pins.pin(&none, PINNED_BADGE, disk - 1, 1, false, disk, false), Ok(()));
-        assert_eq!(PINS_MAX, 1);
+        assert_eq!(PINS_MAX, 2);
     }
 
     #[test]
@@ -991,11 +1011,59 @@ mod badge_tests {
         assert!(sessions.release(PINNED_BADGE).is_some());
         pins.clear(PINNED_BADGE);
         assert_eq!(pins.get(PINNED_BADGE), None);
-        assert!(needs_pin(PINNED_BADGE) && !needs_pin(CLIENT_BADGE) && !needs_pin(client_badge(1)));
+        assert!(needs_pin(PINNED_BADGE) && !needs_pin(CLIENT_BADGE));
         // Without a session a new pin replaces the old, and nothing else holds its place.
         assert_eq!(pins.pin(&sessions, PINNED_BADGE, 5, 5, false, 1 << 20, true), Ok(()));
         assert_eq!(pins.pin(&sessions, PINNED_BADGE, 7, 5, false, 1 << 20, true), Ok(()));
         assert_eq!(pins.get(PINNED_BADGE).map(|p| p.start), Some(7));
+    }
+
+    #[test]
+    fn every_file_service_badge_needs_a_pin_and_no_other_does() {
+        // By default, in every driver: the first start, each supervised instance, the stick's.
+        assert!(needs_pin(FIRST_FILES_BADGE) && needs_pin(PINNED_BADGE));
+        for instance in [1, 2, 3, 1000, WHOLE_FIRST - 1] {
+            assert!(needs_pin(client_badge(instance)), "{instance}");
+        }
+        // The sessions that read the whole disk on purpose.
+        assert!(!needs_pin(CLIENT_BADGE) && !needs_pin(PROBE_BADGE) && !needs_pin(WRITER_BADGE));
+        assert!(!needs_pin(SHUTDOWN_BADGE) && !needs_pin(RANGE_BADGE));
+        for n in 0..8 {
+            assert!(!needs_pin(whole_badge(n)), "{n}");
+            assert_ne!(whole_badge(n), PINNED_BADGE);
+            assert_ne!(whole_badge(n), WRITER_BADGE);
+            assert_ne!(whole_badge(n), PROBE_BADGE);
+            assert_ne!(whole_badge(n), FIRST_FILES_BADGE);
+        }
+        // A badge of another kind (a low word that is not the client's) is not one of these.
+        assert!(!needs_pin(0x5348_5554 | 1 << 32));
+    }
+
+    #[test]
+    fn a_pin_ends_with_its_instance_and_a_full_table_refuses_the_next_and_drops_none() {
+        let mut sessions = Sessions::new();
+        let mut pins = Pins::new();
+        let disk = 1 << 20;
+        // Restart after restart: each instance is pinned, has its session, is released, and the next one comes.
+        for instance in 1..=10u32 {
+            let badge = client_badge(instance);
+            assert_eq!(pins.pin(&sessions, badge, 100, 50, instance % 2 == 0, disk, true), Ok(()), "{instance}");
+            sessions.assign(0, badge);
+            assert_eq!(pins.get(badge).map(|p| p.write), Some(instance % 2 == 0));
+            assert!(sessions.release(badge).is_some());
+            pins.clear(badge);
+            assert_eq!(pins.get(badge), None);
+        }
+        // Two at once (an instance whose release is retried and its successor); a third is refused, and nothing is dropped.
+        assert_eq!(pins.pin(&sessions, client_badge(11), 100, 50, false, disk, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, client_badge(12), 100, 50, false, disk, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, client_badge(13), 100, 50, false, disk, true), Err(answer::FULL));
+        assert!(pins.get(client_badge(11)).is_some() && pins.get(client_badge(12)).is_some());
+        assert_eq!(pins.get(client_badge(13)), None);
+        // When the old one is taken back, the next fits.
+        pins.clear(client_badge(11));
+        assert_eq!(pins.pin(&sessions, client_badge(13), 100, 50, false, disk, true), Ok(()));
+        assert!(pins.get(client_badge(12)).is_some());
     }
 
     #[test]

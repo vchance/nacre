@@ -2074,6 +2074,10 @@ fn virtio_steps(
     // range, in a session of its own badge; the storage manager is its source
     // of the partition's facts and of that range, and is on no data path
     // (`docs/design-storage-perf.md` S2).
+    // The driver binds the file service's first session to the partition before the service starts: without it the
+    // `OPEN` is refused, and the whole disk is never opened to it (`nacre_blk::op::PIN`). What `store` says of the
+    // partition is what is bound; a disk with no partition of the pool type has none, and the service opens nothing.
+    pin_first(data_cap, driver_ep)?;
     let first_driver = derive(driver_ep, SEND | GRANT, nacre_blk::FIRST_FILES_BADGE)
         .map_err(|_| "could not badge the driver for the file service's first start")?;
     let mut service = [
@@ -2274,6 +2278,25 @@ fn virtio_steps(
     Ok(())
 }
 
+/// Asks `store` what the data partition is (`INFO`) and has the driver bind the first file service's session to it. Writes
+/// are bound only where the partition and the driver both take them.
+fn pin_first(data_cap: u64, driver_ep: u64) -> Result<(), &'static str> {
+    use nacre_blk::info_flag;
+    let asked = call(data_cap, &Message::new(nacre_blk::op::INFO, [0; 4]), 0, clock().saturating_add(VIRTIO_PATIENCE));
+    let info = match asked {
+        Ok(answer) if answer.label == nacre_blk::answer::OK => answer,
+        // No partition of the pool type: there is nothing to bind, and nothing to open.
+        Ok(_) => return Ok(()),
+        Err(_) => return Err("the storage manager did not say what the data partition is"),
+    };
+    let write = info.words[3] & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) == 0;
+    if supervise_storage::pin_session(driver_ep, nacre_blk::FIRST_FILES_BADGE, info.words[2], info.words[0], write) {
+        Ok(())
+    } else {
+        Err("the driver would not bind the file service's first session to its partition")
+    }
+}
+
 /// The second start of the file service as it was before R3: no supervision,
 /// the client is the bench's reopening one (`bench`) or the second reader. Both
 /// the service and the client are given up (deleted) when the client has ended.
@@ -2288,7 +2311,8 @@ fn unsupervised_files(boot: &Boot, files_ep: u64, grants: u64, driver_ep: u64, r
         give(files_ep, 0, 0, 0),
     ];
     let count = disktime::give_to(&mut direct, 3);
-    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1), &direct[..count])
+    // Whole-disk on purpose: the badge it holds is `store`'s, which reads the disk to find the partition. Test kernels with no shell only.
+    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1) | wiring::WHOLE_DISK, &direct[..count])
         .ok_or("the file service did not start again")?;
     delete(files_driver).map_err(|_| "could not release the file service's capability")?;
     let reread = start(

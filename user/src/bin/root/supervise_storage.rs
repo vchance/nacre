@@ -392,6 +392,17 @@ fn supervisor_call(driver_ep: u64, label: u32, words: [u64; 4]) -> bool {
     matches!(answer, Ok(a) if a.label == answer::OK)
 }
 
+/// Binds the session of the file service's `badge` at the driver to the partition (`op::PIN`), before that service is
+/// started or put on a new driver: without it the driver refuses the service's `OPEN` and never opens the whole disk.
+/// `false` is a start that does not happen.
+pub fn pin_session(driver_ep: u64, badge: u64, start: u64, blocks: u64, write: bool) -> bool {
+    let bound = supervisor_call(driver_ep, op::PIN, [badge, start, blocks, u64::from(write)]);
+    if !bound {
+        println!("root: the driver would not bind the file service's session (badge {badge:#x}) to the partition's blocks {start} to {}", start.saturating_add(blocks));
+    }
+    bound
+}
+
 /// Ends the driver's session of the client `badge` if it holds one, so that
 /// the successor may open its own. The driver finishes any request of the dead
 /// client first: it serves one at a time.
@@ -819,6 +830,10 @@ fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
             println!("root: {left} sessions at the driver are still not released");
         }
     }
+    // The partition it may read and write, whichever is less of the partition's and what the driver and the boot allow.
+    if !pin_session(driver_ep, nacre_blk::client_badge(instance), st.extent.start, st.extent.blocks, st.latch.write_right(st.extent.write)) {
+        return None;
+    }
     start_files_instance(st.boot, st.files_ep, st.driver_ep, st.range, st.events, instance, &mut st.pending)
 }
 
@@ -1163,7 +1178,7 @@ fn driver_died(
                         restart_files(st, policy, action, Cause::Driver, restarts, given_up);
                         return;
                     }
-                    if st.rewire == Rewire::On && rewire_files(st, instance) {
+                    if st.rewire == Rewire::On && st.files.as_ref().is_some_and(|f| pin_session(st.driver_ep, nacre_blk::client_badge(f.instance), st.extent.start, st.extent.blocks, st.latch.write_right(st.extent.write))) && rewire_files(st, instance) {
                         policy.rewired(FILES);
                         println!("root: files rewired (driver instance {instance})");
                         return;

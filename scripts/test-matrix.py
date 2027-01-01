@@ -6678,6 +6678,13 @@ def check_rewires(text, kills):
     flushed = text.count("files: flushed the device before the pool was opened again")
     if flushed != kills:
         problems.append(f"the service flushed before reopening {flushed} times, wanted {kills}")
+    # The session is bound on each new driver too: the service looked, before it reattached, at the blocks around its partition
+    # and at block 0, and every one was refused (`nacre_blk::op::PIN`).
+    refused = text.count("files: the blocks just outside the data partition and block 0 were refused by the new driver")
+    if refused != kills:
+        problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills}")
+    if "files: WRONG, block" in text:
+        problems.append("a block outside the partition was served")
     reattached = len(re.findall(r"^files: reattached \(driver instance \d+, generation", text, re.MULTILINE))
     if reattached != kills:
         problems.append(f"the service reattached {reattached} times, wanted {kills}")

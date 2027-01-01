@@ -103,6 +103,10 @@ pub mod wiring {
     /// under a plain request, W2's in-flight path, needs it: grouped, every
     /// such end lands under the group's checkpoint.
     pub const UNGROUPED: u64 = 1 << 50;
+    /// The argument bit of a file service that is started on a whole-disk session on purpose (`unsupervised_files`, in the
+    /// kernels of `block` with no shell only: the bench's second start and the second reader). It is the one service that does not
+    /// look for the partition's bound (`check_bound`): the driver does not bind the session of the badge it holds.
+    pub const WHOLE_DISK: u64 = 1 << 49;
     /// The argument bit of `ROLE_NOTE` in a restart or rewire line (the stick
     /// has options): the second client commits 20 times, not
     /// the full run, so that the four boots of a line cost less.
