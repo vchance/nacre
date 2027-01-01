@@ -4996,7 +4996,7 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 29  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
+FULL_USB_PLACES = 27  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
 USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
@@ -6743,7 +6743,7 @@ SHELL_FREE = 39
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((29, SHELL_FREE), (29, SHELL_FREE))
+FULL_PLACES = ((27, SHELL_FREE), (29, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -14182,8 +14182,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
-# The fewest free places of root's, one under `full`'s on this machine (29), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 28
+# The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
+SAVE_PLACES = 26
 SAVE_USBROOT_PLACES = 32
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
