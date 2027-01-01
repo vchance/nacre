@@ -7306,7 +7306,7 @@ PEARL_READ_TEXT = b"read from a Pearl stick\n"
 
 def pearl_read_machine():
     machine = full_stick_machine("x86-full-pearl-read", "full", "")
-    return dict(machine, runner=run_pearl_read,
+    return dict(machine, runner=run_pearl_read, timeout=420,
                 note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
                      "writing is refused, copying from it goes to the pool and one cut off by pulling the stick leaves nothing; pulled, it is gone; the image is not changed")
 
@@ -7467,39 +7467,44 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"run --read {volume}.nacre {volume}STARTCHK exit 4", ["not handed over to a program"], absent=("started STARTCHK",))
             answered(f"run --read {volume} {volume}STARTCHK exit 4", ["a whole stick is not handed over"], absent=("started STARTCHK",))
             answered(f"run --read {volume}data --read /copied.txt {volume}STARTCHK exit 4", ["one file service"], absent=("started STARTCHK",))
-            # A program of the pool holds a file and runs on, while a start of a program with a folder of the stick fails (more memory than
-            # there is, asked after the folder's grant was made): what is taken back after the failed start is the stick's number, not the pool's,
-            # so the pool's program reads to its end.
-            line = "run --read /copied.txt " + f"{volume}STARTCHK reading -@1 steady"
+            # Grant numbers are (instance, count of grants that service has made, 0). In this boot the stick's first service has made one
+            # grant (the two-folder run above, number 0); the pool has made none before the next run. A later step that makes a grant changes
+            # these counts and may blind what follows: keep them.
+            # A program of the pool holds a file and runs on, while a start of a program with a folder of the stick fails after the folder's
+            # grant was made (the program is not there: `hand_over` runs before its file is read). The failed start's number is the stick's
+            # 1, and the pool's program has 1 too (a short run made its 0): what is taken back after the failed start must be asked of the
+            # stick's service, or the pool's program loses its folder. The console of a program is taken back with Ctrl-], after which it
+            # cannot print: its end is judged by the shell's line `N STARTCHK exited with code C` (0 if it read to its end, 5 if a read failed).
+            answered("run --read /copied.txt " + f"{volume}STARTCHK exit 0", ["exited with code 0"])
             mark = len(output())
-            serial(line + "\r")
+            serial(f"run --read /copied.txt {volume}STARTCHK reading -@1 steady\r")
             until(r"startcheck: reading -: ok$")
-            serial("\x03")
+            serial("\x1d")
             until(r"console taken back: \d+ is still running$")
-            answered(f"run --mem 4000M --read {volume}data {volume}STARTCHK exit 4", [], absent=("started STARTCHK", "the pool failed"))
-            answered("files", [])
-            for _ in range(30):
-                if "startcheck: steady: ok" in output()[mark:]:
+            pool_job = re.search(r"console taken back: (\d+) is still running", output()[mark:]).group(1)
+            answered(f"run --read {volume}data {volume}none", ["no such file or folder"], absent=("started none",))
+            for _ in range(60):
+                answered("files", [])
+                if f"{pool_job} STARTCHK exited with code" in output()[mark:]:
                     break
                 time.sleep(1)
-                answered("files", [])
-            ended = output()[mark:]
-            if "startcheck: steady: ok" not in ended or "startcheck: the read failed" in ended:
-                raise OSError(f"a failed start with a folder of the stick took the pool's program's folder: {ended[-600:]!r}")
-            # A program reading the folder when the stick is pulled: its next read fails (it does not hang), and it keeps its place for 25 s
-            # (`linger`). The stick is plugged in again and served as before; a second program is handed a folder of it, with the number the
-            # first had (each stick's service is an instance of its own, so the number differs), and when the first ends the second
-            # reads on to its end.
+            if f"{pool_job} STARTCHK exited with code 0" not in output()[mark:]:
+                raise OSError(f"a failed start with a folder of the stick took the pool's program's folder, or it did not end: {output()[mark:][-600:]!r}")
+            # A program reading the folder when the stick is pulled: its next read fails (it does not hang), and it keeps its place for 40 s
+            # (`linger`); its number is 2 on the first service. The stick is plugged in again; two short runs with a folder make the second
+            # service's counts 0 and 1, so that a second program gets 2: the same number as the first had. Each stick's service is an instance
+            # of its own, so the numbers differ; when the first ends, the second must read on to its end.
             line = f"run --read {volume}data {volume}STARTCHK reading a linger"
             mark = len(output())
             gone = len(lines_found(USB_GONE, whole()))
             serial(line + "\r")
             until(r"startcheck: reading a: ok$", 2)
-            serial("\x03")
-            until(r"console taken back: \d+ is still running$", 2)
             monitor.command("device_del pearl")
             until(USB_GONE, gone + 1)
             until(r"startcheck: the read failed after")
+            serial("\x1d")
+            until(r"console taken back: \d+ is still running$", 2)
+            first_job = re.search(r"console taken back: (\d+) is still running", output()[mark:]).group(1)
             time.sleep(3.5)
             said_plug = monitor.command("device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on")
             if "Error" in said_plug:
@@ -7511,25 +7516,24 @@ def run_pearl_read(machine, name, log, timeout):
             if not found:
                 raise OSError(f"no Pearl volume in the listing after the stick was plugged in again: {listed[-400:]!r}")
             volume = found.rstrip(":") + ":"
-            mark = len(output())
-            line = f"run --read {volume}data {volume}STARTCHK reading a steady"
-            serial(line + "\r")
+            for _ in range(2):
+                answered(f"run --read {volume}data {volume}STARTCHK exit 0", ["exited with code 0"])
+            between = len(output())
+            serial(f"run --read {volume}data {volume}STARTCHK reading a steady\r")
             until(r"startcheck: reading a: ok$", 3)
-            serial("\x03")
+            serial("\x1d")
             until(r"console taken back: \d+ is still running$", 3)
-            for _ in range(40):
+            second_job = re.findall(r"console taken back: (\d+) is still running", output()[between:])[-1]
+            if f"{first_job} STARTCHK exited" in output()[mark:]:
+                raise OSError("the first program ended before the second was started: the test would prove nothing")
+            for _ in range(80):
                 answered("files", [])
-                if "exited with code 3" in output()[mark:]:
+                if f"{second_job} STARTCHK exited" in output()[between:]:
                     break
                 time.sleep(1)
-            for _ in range(40):
-                if "startcheck: steady: ok" in output()[mark:]:
-                    break
-                time.sleep(1)
-                answered("files", [])
             ended = output()[mark:]
-            if "exited with code 3" not in ended or "startcheck: steady: ok" not in ended or "startcheck: the read failed" in ended or "the file system failed" in ended:
-                raise OSError(f"the older program's end took the newer one's folder, or one did not end: {ended[-700:]!r}")
+            if f"{first_job} STARTCHK exited with code 3" not in ended or f"{second_job} STARTCHK exited with code 0" not in ended or ended.find(f"{first_job} STARTCHK exited") > ended.find(f"{second_job} STARTCHK exited"):
+                raise OSError(f"the older program's end took the newer one's folder, or one did not end as it should (3 and 0): {ended[-700:]!r}")
             answered(f"files {volume}data", ["a "])
             # A copy of 6 MiB, with an older file of the name in the pool, cut off by pulling the stick after its first progress line
             # (the stick is read at 1 MiB a second, and a line comes every 2 s): the older file stays whole, and no part of the new one does.
