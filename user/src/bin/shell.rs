@@ -2213,6 +2213,7 @@ impl System for Jobs {
     }
 
     fn run(&mut self, name: &str) -> Result<u32, RunError> {
+        self.next_io = (None, None);
         self.reap();
         let Some((image, index)) = self.embedded(name) else {
             return Err(RunError::NoSuchProgram);
@@ -2225,14 +2226,9 @@ impl System for Jobs {
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
+        // What an earlier run read for its `--input` and `--output` and did not start with is of no other: every start begins with none
+        // (`take_on`, which takes it, is reached from here and from `run` alone).
         self.next_io = (None, None);
-        let result = self.launch_run(launch);
-        // What was read for this run is of this run alone: a start that was not made leaves nothing for the next program.
-        self.next_io = (None, None);
-        result
-    }
-
-    fn launch_run(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
         let embedded = if launch.is_file() {
             None
