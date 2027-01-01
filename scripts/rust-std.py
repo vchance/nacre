@@ -640,7 +640,7 @@ def notices(program):
         lenders = [lent[key] for key in families(folder, name) if key in lent] if not files else []
         if lenders:
             lender = lenders[0]
-            source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same project)"
+            source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same project or family of crates)"
             files = files_of(source)
         if not files:
             missing.append(f"{name} {version}")
@@ -652,7 +652,8 @@ def notices(program):
     for folder in (os.path.join(sysroot, "share", "doc", "rust"), os.path.dirname(library), library):
         if os.path.isdir(folder):
             for f in sorted(os.listdir(folder)):
-                if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)):
+                # COPYRIGHT.html is the compiler's and the documentation's (17 MB): the library's own is COPYRIGHT-library.html.
+                if LICENCE_FILE.match(f) and f != "COPYRIGHT.html" and os.path.isfile(os.path.join(folder, f)):
                     found.setdefault(f, os.path.join(folder, f))
     if not found:
         missing.append("the Rust standard library (no licence file in the toolchain)")
