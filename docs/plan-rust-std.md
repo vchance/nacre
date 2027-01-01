@@ -364,3 +364,17 @@ asked from here yet.
 `x86-full-std-files-lost` (the `full-crash` kernel) ends the file service itself under a write: the write, the handles held and
 every later open answer `EIO` for the rest of that run, because a program's folders are grants derived from the instance that
 ended and the new instance does not know them (docs/design-restart.md). Only the root grants, such as the shell's, survive.
+
+### 10.1 std's own tests (`rust-std/std-tests`)
+
+The test files of the pinned library are built as they are, with its libtest, and run in one program on Nacre, one after
+another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). There are two edits to libtest:
+`target_os = "nacre"` is a platform without threads, as wasm and UEFI are (it runs a test on the main thread, where it
+would start a thread for each), and it takes `-Zunstable-options` on a stable release, as it has no environment to say
+`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). First `library/std/tests/path.rs` (the `#[test]`s of the file that are built for Nacre; the `io` tests are `alloctests/tests/io` and
+`coretests/tests/io`, which need their own crates). Daily only (`x86-full-std-path`, and `verify --tests`): a pull request
+builds none of it. A test that fails ends the run, as all are `panic=abort`; the boot names the last test begun. The tests
+left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
+tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
+of the folder; it is in the library's own lock file).
+

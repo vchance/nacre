@@ -265,7 +265,9 @@ stick.
   `cfg-if`, `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and
   SHA-256 are in the library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. A program (a
   folder directly in `rust-std/` with a `Cargo.toml`) lists those of its own in `crates.txt` beside it, held by its own
-  `Cargo.lock`; one of `std`'s that the program uses itself is in both lists. `compiler_builtins`, `std_detect` and the
+  `Cargo.lock`; one of `std`'s that the program uses itself is in both lists. A program that is std's own tests (it has
+  `[[test]]` targets, built with libtest) also lists in `std-crates.txt` what `test` takes beyond `crates.txt` (`getopts`), and
+  a pull request's `verify` leaves such programs out: `verify --tests`, in the daily, builds them. `compiler_builtins`, `std_detect` and the
   rest of the library are part of `rust-src`, under the digest.
 - **Before anything is compiled**, so before any build script or macro of an outside crate runs on the machine that
   builds, `scripts/rust-std.py` refuses:
