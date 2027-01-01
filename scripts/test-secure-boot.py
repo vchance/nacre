@@ -98,6 +98,8 @@ def build():
     target = os.path.join(OUT, "build")
     for kind, options in (("plain", None), ("options", OPTIONS)):
         environment = {k: v for k, v in os.environ.items() if k != "NACRE_BOOT_OPTIONS"}
+        # No public time server is asked by a test's build (docs/design-time.md 5).
+        environment["NACRE_TIME_SERVERS"] = "none"
         if options:
             environment["NACRE_BOOT_OPTIONS"] = options
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--features", "shell", "--target", matrix.X86_TARGET,

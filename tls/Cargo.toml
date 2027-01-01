@@ -8,7 +8,7 @@
 # `workspace = true`. The versions are those of the design's trial (docs/design-tls.md 12).
 [workspace]
 resolver = "3"
-members = ["nacre-tls-provider", "nacre-tls", "nacre-nts", "program"]
+members = ["nacre-tls-provider", "nacre-tls", "nacre-nts", "program", "time"]
 
 
 [workspace.package]
@@ -47,6 +47,8 @@ nacre-rt = { path = "../rt" }
 nacre-tlswire = { path = "../tlswire" }
 nacre-net = { path = "../net" }
 nacre-nts = { path = "nacre-nts" }
+# What `time` and the shell say to each other, and the rule that decides whether the clock moves (it is also a member of the repository's workspace).
+nacre-timerule = { path = "../timerule" }
 nacre-tls-provider = { path = "nacre-tls-provider" }
 
 # The repository's release profile (Cargo.toml in the root), because programs are built
