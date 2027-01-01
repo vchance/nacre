@@ -117,11 +117,18 @@ const COMPONENT: &str = "component";
 /// The least `--mem` the runner has been seen to run a component in (hello world and the benchmark of `wasm-guests/cli`: 8 MiB ran,
 /// 7 MiB did not: the runner's 1.4 MiB, a fiber stack of 512 KiB, and about 4.4 MiB of heap). A run with less is refused before it starts.
 const COMPONENT_LEAST: usize = 8 << 20;
-/// The most of a compiled component the runner maps (`wasm/runner/src/run.rs`, `AT`): less than a program may be (`storage::PROGRAM_MOST`).
-const COMPONENT_MOST: usize = 4 << 20;
+/// The most of a compiled component the runner maps (`wasm/runner/src/run.rs`, `AT`): one number with the runner's, and as much as a program
+/// may be (`storage::PROGRAM_MOST`).
+const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
+const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
+/// A lower bound of what a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap. A
+/// component of 0.75 MiB ran in 8 MiB and not in 7 (`COMPONENT_LEAST`), so at least 6.25 MiB; jaq needed 7.5 to 8.5 MiB over its file. The engine
+/// copies the file into its heap, so a run holds the file twice (the shell's object, and the runner's copy) and this much more. The shell
+/// refuses a program that cannot be held by the shell it has at all.
+const COMPONENT_FIXED: usize = 6_400 << 10;
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
 const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
-/// The most of a file `--input` takes: as much as a compiled component may be, and so as much as the translator reads.
+/// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::OUTPUT_MOST`).
 const INPUT_MOST: usize = 4 << 20;
 /// The name the file of `--input` is handed over under: a `start::kind::FILE`, told from one a person gave with `--read` by the shell,
 /// which refuses a `--read` of that name beside it.
@@ -375,7 +382,7 @@ struct OnStick {
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
-const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB (twice its file and 4 MiB for a large one) when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
 const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
 
@@ -2204,7 +2211,7 @@ impl Jobs {
             needing: needing.as_ref(),
             folders,
             on_stick,
-            // A component that was given no memory has its 8 MiB counted as if it had been asked for, under a policy too: the person
+            // A component that was given no memory has its default counted (8 MiB, more for a large file) as if it had been asked for, under a policy too: the person
             // says yes to the question that shows the number. The memory a permission file names counts the same, once the person has
             // confirmed that file in this start (`counts_as_asked`); `pages` is the amount that was shown.
             asked: if console::shell::counts_as_asked(component, launch.mem.is_some(), by_policy, confirmed) { pages } else { 0 },
@@ -2829,22 +2836,49 @@ impl System for Jobs {
                         shell.component_fits(&launch, &made)?;
                         // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
+                        // The least `--mem` for this file: the engine copies the file into its heap, and the fixed part (`COMPONENT_FIXED`) is a lower bound.
+                        let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
+                        let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
-                            pages = COMPONENT_LEAST / 4096;
+                            // Said nothing: twice the file and 4 MiB (8 MiB for a file up to 1.75 MiB, so hexyl, 1.5 MiB, keeps its 8 MiB; jaq, 6.5 MiB, gets
+                            // 17 MiB, with 2 over the 15 MiB it needed when measured), but not more than the shell has left after the file
+                            // and the runner's own file (2 MiB for the runner and its start; programs already running are not counted, so with some running the default may
+                            // be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
+                            let wanted = (COMPONENT_LEAST.max(2 * file.bytes + (4 << 20))).div_ceil(1 << 20) << 20;
+                            let room = (total.saturating_sub(file.bytes + (2 << 20)) >> 20) << 20;
+                            pages = wanted.min(room).max(least) / 4096;
                         }
-                        if pages < COMPONENT_LEAST / 4096 {
+                        if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
-                            let how = if shell.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
+                            let how = if shell.showing.is_some() {
+                                alloc::format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
+                            } else {
+                                alloc::format!("give it --mem {}M or more", least >> 20)
+                            };
                             return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
+                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks, its heap and a copy of the file do not fit in less; a larger program needs more)",
                                 pages * 4
                             )));
                         }
+                        // A guard: the read of the file refuses first, at the same number (`storage::PROGRAM_MOST`).
                         if file.bytes > COMPONENT_MOST {
                             return Err(shell.cannot(format_args!(
-                                "this compiled WebAssembly program is {} bytes; the runner takes at most {COMPONENT_MOST} (4 MiB), though a program may be {} bytes",
+                                "this compiled WebAssembly program is {} bytes; the runner takes at most {COMPONENT_MOST} ({} MiB)",
                                 file.bytes,
-                                storage::PROGRAM_MOST
+                                COMPONENT_MOST >> 20
+                            )));
+                        }
+                        // The shell holds the file, and the runner holds it again with its own: what the shell has in all is 16 MiB, or 64 on a
+                        // machine with much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
+                        let holds = 2 * file.bytes + COMPONENT_FIXED;
+                        if holds > total {
+                            return Err(shell.cannot(format_args!(
+                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held twice (by the shell and by the runner), with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
+                                 at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
+                                file.bytes,
+                                COMPONENT_FIXED >> 10,
+                                holds >> 10,
+                                total >> 20
                             )));
                         }
                         runner = Some(shell.read_runner()?);
