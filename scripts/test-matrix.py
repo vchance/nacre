@@ -9455,7 +9455,7 @@ def run_wasm_wasi1(machine, name, log, timeout):
           "exited with code 0", "> "], f"{run} sleep\r"),
         (["w1: slept at least 60 ms: true", "exited with code 0", "> "], f"{folders} std\r"),
         (["w1: std HashMap: 1", 'w1: std read /in/a: Ok("first line")', "w1: std write /out/w: true", 'w1: std read /out/w: "via std"', "w1: std write /in/x: true",
-          "w1: std list /in: 2", "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
+          "w1: std list /in: 2", 'w1: std list /in: names ["a", "sub"]', "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
         (["w1: waiting for a line"], "typed line\r"),
         (["w1: read 11 bytes [typed line]", "exited with code 0", "> "], f"{run} trap\r"),
         (["wasi1.cwasm: refused: ", "was refused or stopped by the WebAssembly runner", "> "], "run --mem 12M /bin/wasi1-bad.cwasm\r"),
