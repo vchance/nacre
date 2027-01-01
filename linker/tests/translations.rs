@@ -79,7 +79,7 @@ fn a_list_that_breaks_a_rule_is_damaged() {
         format!("other {w} {t} {c} 10 2 a.wasm\n"),
         format!(" tr {w} {t} {c} 10 2 a.wasm\n"),
         // Hashes: capitals, a wrong length, a wrong digit.
-        format!("tr {} {t} {c} 10 2 a.wasm\n", w.to_uppercase()),
+        format!("tr {} {t} {c} 10 2 a.wasm\n", hex(&h(0xab)).to_uppercase()),
         format!("tr {} {t} {c} 10 2 a.wasm\n", &w[1..]),
         format!("tr {w}0 {t} {c} 10 2 a.wasm\n"),
         format!("tr {} {t} {c} 10 2 a.wasm\n", w.replacen('0', "g", 1)),
