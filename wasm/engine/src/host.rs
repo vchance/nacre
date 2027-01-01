@@ -113,7 +113,11 @@ pub struct Loaded {
 /// `bytes` must be a file made by our compiler tool (`nacre_wasm_engine::config`, Pulley), or one a person chose to trust:
 /// Wasmtime runs it as native code is run, with all the rights of the program, and checks nothing of it
 /// (docs/design-wasm-programs.md section 1). It is not sandboxed by WebAssembly.
-pub unsafe fn load(engine: &Engine, bytes: &[u8], cli: Option<&Arc<Cli>>, extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
+///
+/// The bytes are not copied: the engine runs from them where they are (`Component::deserialize_raw`). They must stay mapped, and must
+/// not be written by anyone, for as long as the component or anything made from it lives: hence `'static`, and the runner's mapping is of
+/// a capability that has no right to write (and the shell that made the object has given up its own, `seal_component` in the shell).
+pub unsafe fn load(engine: &Engine, bytes: &'static [u8], cli: Option<&Arc<Cli>>, extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
     // SAFETY: the caller's.
     unsafe { load_with(engine, bytes, cli, None, extra) }
 }
@@ -124,14 +128,16 @@ pub unsafe fn load(engine: &Engine, bytes: &[u8], cli: Option<&Arc<Cli>>, extra:
 /// As [`load`].
 pub unsafe fn load_with(
     engine: &Engine,
-    bytes: &[u8],
+    bytes: &'static [u8],
     cli: Option<&Arc<Cli>>,
     fs: Option<&Arc<Fs>>,
     extra: &dyn Fn(&mut Linker<()>) -> Result<()>,
 ) -> Result<Loaded> {
     let start = now();
-    // SAFETY: the caller's: the file is trusted as a native program is.
-    let component = unsafe { Component::deserialize(engine, bytes)? };
+    // SAFETY: the caller's: the file is trusted as a native program is, and it is not copied: the engine runs from these very bytes, which the
+    // caller keeps mapped and unwritten for as long as the component lives (the contract of `deserialize_raw`; `'static` is the type's way of
+    // saying so). Pulley needs no executable mapping and no relocation, so nothing of the engine writes them either.
+    let component = unsafe { Component::deserialize_raw(engine, core::ptr::NonNull::from(bytes))? };
     let imports: Vec<String> = component.component_type().imports(engine).map(|(name, _)| name.to_string()).collect();
     let mut linker = Linker::<()>::new(engine);
     add_clocks_and_random(&mut linker, &imports)?;

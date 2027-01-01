@@ -22,6 +22,10 @@ use user::link::shell::FILES;
 use user::{clock, delete, derive, destroy, rights, wait_until};
 
 use super::storage;
+use user::mapping::Spot;
+
+// The translator's output and a program file have the same header (the length), which `seal_component` maps after.
+const _: () = assert!(nacre_start::OUTPUT_HEADER == storage::HEADER);
 use super::volumes::{self, Place};
 use super::{COMPONENT_LEAST, INPUT_MOST, Job, Jobs, LOOK_NS, Name, OUTPUT_AT, RunError, SETTLE_NS, Start, TOOL, ended, reclaim};
 
@@ -175,6 +179,55 @@ enum Waited {
 }
 
 impl Jobs {
+    /// Takes away, for good, the right of this shell to write a compiled program's object, and gives back a capability that can only read it. The
+    /// runner runs the program where it lies (`deserialize_raw`): nobody may write it from the moment the runner starts to use it.
+    ///
+    /// `memory` is the object the shell made and filled, with its length word and then the file, mapped at `at`. It is consumed: the
+    /// capability that can write it is deleted (and the writable mapping with it), on success and on failure alike, and what is returned is a
+    /// capability of the same object with `READ` alone, which the caller deletes when the runner has started and which is mapped read only at `at`
+    /// here. The translator, if there was one, has ended (`translate_now` waits for it), so no other holder of a right to write is left.
+    ///
+    /// Then the bytes are looked at again, through the mapping that cannot be written: they are a compiled component or module that fits, and, if
+    /// `expected` says a digest (a program allowed its policy), they are the file that was allowed. The shell also asks for the right to write
+    /// back, and must be refused (`stats` counts them).
+    pub(super) fn seal_component(&mut self, memory: u64, at: Spot, bytes: usize, component: bool, expected: Option<Hash>) -> Result<u64, Refusal> {
+        let through = derive(memory, rights::READ, 0);
+        // The capability that writes is gone whatever follows, with the mapping that was made through it.
+        let _ = delete(memory);
+        let Ok(read) = through else {
+            return Err(self.cannot(format_args!("the compiled program could not be sealed: it was not started")));
+        };
+        // Asked for, through the slot it was written through, and refused: that capability is gone, and the one that is left cannot give a right it lacks.
+        match derive(memory, rights::READ | rights::WRITE, 0) {
+            // What it shows: the old place is empty. Another error (a full table) is not a refusal and is not counted as one.
+            Err(user::Error::NoCapability) => self.write_refused += 1,
+            Err(_) => {
+                let _ = delete(read);
+                return Err(self.cannot(format_args!("the compiled program could not be sealed: it was not started")));
+            }
+            Ok(writer) => {
+                let _ = delete(writer);
+                let _ = delete(read);
+                return Err(self.cannot(format_args!("the compiled program could not be sealed: a right to write it is still to be had, so it was not started")));
+            }
+        }
+        if user::map(read, at.at(storage::HEADER + bytes)).is_err() {
+            let _ = delete(read);
+            return Err(self.cannot(format_args!("the compiled program could not be looked at again after it was sealed: it was not started")));
+        }
+        // SAFETY: the object is mapped at `at`, read only, and nobody can write it now: the shell's capability that could was deleted above.
+        let again = unsafe { core::slice::from_raw_parts((at.here() + storage::HEADER) as *const u8, bytes) };
+        let same = expected.is_none_or(|digest| hash(again) == digest);
+        if !same || !fitted(again, component) {
+            let _ = delete(read);
+            return Err(self.cannot(format_args!(
+                "the compiled program is not what it was when it was read: it has changed, or is not whole: it was not started (`policy allow` it again, or `run --bare`)"
+            )));
+        }
+        self.sealed += 1;
+        Ok(read)
+    }
+
     fn wr_say(&mut self, line: core::fmt::Arguments<'_>) -> Result<(), Refusal> {
         writeln!(self, "{line}").map_err(|_| Refusal::Print)
     }
@@ -351,7 +404,7 @@ impl Jobs {
     /// The object that holds the compiled component of `plain`, and whether it was made just now. Nothing is done before this is asked
     /// for: the refusals and the person's yes are behind it. A whole copy that was kept is taken, else the file is translated and the
     /// result kept where that can be.
-    pub(super) fn translation_of(&mut self, plain: &Plain, place: usize) -> Result<(u64, bool), Refusal> {
+    pub(super) fn translation_of(&mut self, plain: &Plain, place: usize) -> Result<(u64, usize, bool), Refusal> {
         let Some((_, translator)) = hashes() else { return Err(self.cannot(format_args!("{WITHOUT}"))) };
         let name = printable(&plain.name);
         // An unreadable list is said once, and nothing is kept into it (`translation remove all`).
@@ -371,7 +424,7 @@ impl Jobs {
                                     let _ = delete(file.memory);
                                     return Err(stopped);
                                 }
-                                return Ok((file.memory, false));
+                                return Ok((file.memory, file.bytes, false));
                             }
                             let _ = delete(file.memory);
                             self.wr_say(format_args!("{name}: its kept translation is not whole: translating it again"))?
@@ -385,13 +438,13 @@ impl Jobs {
                 self.wr_say(format_args!("{name}: the list of kept translations cannot be read: the result is not kept (translation remove all)"))?;
             }
         }
-        let made = self.translate_now(plain, place, &translator, keep)?;
+        let (made, length) = self.translate_now(plain, place, &translator, keep)?;
         // A Ctrl-C typed while the result was kept stops the start too.
         if let Err(stopped) = self.unstopped() {
             let _ = delete(made);
             return Err(stopped);
         }
-        Ok((made, true))
+        Ok((made, length, true))
     }
 
     /// A new output object for the translator: 4 MiB and its length word, which holds the object's whole size, so that a translator
@@ -418,7 +471,7 @@ impl Jobs {
     }
 
     /// The translation, done now, in this job's place: the object of the compiled file. Nothing is kept unless `keep`.
-    fn translate_now(&mut self, plain: &Plain, place: usize, translator: &Hash, keep: bool) -> Result<u64, Refusal> {
+    fn translate_now(&mut self, plain: &Plain, place: usize, translator: &Hash, keep: bool) -> Result<(u64, usize), Refusal> {
         let name = printable(&plain.name);
         let tool = self.read_wasm_tool(TOOL, false)?;
         // SAFETY: `read_wasm_tool` left `bytes` bytes mapped at `TOOL` after the length, which nothing writes until the capability is deleted.
@@ -509,11 +562,13 @@ impl Jobs {
             let _ = delete(output);
             return Err(self.cannot(format_args!("{name}: its output could not be read")));
         };
+        let mut made_length = 0usize;
         let checked = if user::map(through, OUTPUT_AT.at(object)).is_ok() {
             // SAFETY: the object is mapped at `OUTPUT_AT`, at least 8 bytes of it, and this is the one read of the length.
             let length = u64::from_le(unsafe { core::ptr::read_volatile(OUTPUT_AT.here() as *const u64) });
             // A length that is not one (the word as the shell left it, or more than an output holds) is no words and no result.
             let length = if length > nacre_start::OUTPUT_MOST as u64 { 0 } else { length as usize };
+            made_length = length;
             // SAFETY: the object is mapped there, `length` bytes after its length word, and the translator's domain has ended.
             let bytes = unsafe { core::slice::from_raw_parts((OUTPUT_AT.here() + nacre_start::OUTPUT_HEADER) as *const u8, length) };
             self.checked_translation(plain, translator, code, bytes, secs, keep, &name)
@@ -522,7 +577,7 @@ impl Jobs {
         };
         let _ = delete(through);
         match checked {
-            Ok(()) => Ok(output),
+            Ok(()) => Ok((output, made_length)),
             Err(refusal) => {
                 let _ = delete(output);
                 Err(refusal)

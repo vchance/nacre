@@ -123,7 +123,7 @@ const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
 const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
 /// A lower bound of what a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap. A
 /// component of 0.75 MiB ran in 8 MiB and not in 7 (`COMPONENT_LEAST`), so at least 6.25 MiB; jaq needed 7.5 to 8.5 MiB over its file. The engine
-/// copies the file into its heap, so a run holds the file twice (the shell's object, and the runner's copy) and this much more. The shell
+/// runs the file where it lies (no copy), so a run holds the file once and this much more (the bound on what the shell needs still counts it twice, until measured). The shell
 /// refuses a program that cannot be held by the shell it has at all.
 const COMPONENT_FIXED: usize = 6_400 << 10;
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
@@ -535,6 +535,10 @@ struct Jobs {
     started: u64,
     ended: u64,
     failed: u64,
+    /// Compiled programs whose object was sealed before the runner used it (`seal_component`), and how many times the shell then tried to get the right to
+    /// write it back and was refused.
+    sealed: u64,
+    write_refused: u64,
     /// Whether the last start was refused for what is kept for `--mem`.
     kept_back: bool,
     taken_back: u64,
@@ -2799,6 +2803,12 @@ impl System for Jobs {
         // A plain WebAssembly component, which is translated after the person's yes (`wasm_run.rs`).
         let mut plain: Option<wasm_run::Plain> = None;
         let mut plain_run = false;
+        // Whether a compiled file is a component (or a core module), once it is looked at.
+        let mut compiled_component = true;
+        // A compiled program's object after `seal_component` took the right to write it from the shell: the read only capability that is
+        // deleted in its place (the capability that wrote it is gone at the first step, whatever follows, and is not deleted again).
+        let sealed = core::cell::Cell::new(false);
+        let sealed_read = core::cell::Cell::new(None::<u64>);
         // `--input`, read, and `--output`, made: the shell's capability of it and the file's path.
         let mut input: Option<storage::ProgramFile> = None;
         let mut output: Option<Output> = None;
@@ -2868,9 +2878,10 @@ impl System for Jobs {
                             )));
                         }
                         shell.component_fits(&launch, &made)?;
+                        compiled_component = made.component;
                         // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
-                        // The least `--mem` for this file: the engine copies the file into its heap, and the fixed part (`COMPONENT_FIXED`) is a lower bound.
+                        // The least `--mem` for this file: the runner runs the file where it lies; the fixed part (`COMPONENT_FIXED`) is a lower bound.
                         let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
                         let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
@@ -2902,12 +2913,13 @@ impl System for Jobs {
                                 COMPONENT_MOST >> 20
                             )));
                         }
-                        // The shell holds the file, and the runner holds it again with its own: what the shell has in all is 16 MiB, or 64 on a
+                        // The shell holds the file, and the runner runs it where it lies (no second copy); this bound still counts the file twice, more than
+                        // is held, until the runner's memory is measured. What the shell has in all is 16 MiB, or 64 on a
                         // machine with much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
                         let holds = 2 * file.bytes + COMPONENT_FIXED;
                         if holds > total {
                             return Err(shell.cannot(format_args!(
-                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held twice (by the shell and by the runner), with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
+                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held by the shell, with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
                                  at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
                                 file.bytes,
                                 COMPONENT_FIXED >> 10,
@@ -3003,7 +3015,10 @@ impl System for Jobs {
                     self.wanted(showing, &[], pages)?;
                 }
                 // Watched as a command is: Ctrl-C stops the translation (the watch of the reading ended with it).
-                let (translated, _fresh) = self.attended(|shell| shell.translation_of(plain, place))?;
+                let (translated, length, _fresh) = self.attended(|shell| shell.translation_of(plain, place))?;
+                // The runner runs it where it lies: nobody may be able to write it from here on (`seal_component`); this shell gives up its own right, and
+                // the translator has ended.
+                let translated = self.seal_component(translated, OUTPUT_AT, length, plain.component, None)?;
                 self.from_remembered = remembered;
                 // SAFETY: as for the program's file, at `RUNNER`.
                 let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
@@ -3020,7 +3035,13 @@ impl System for Jobs {
             if let Some(runner) = &runner {
                 // SAFETY: as for the program's file, at `RUNNER`.
                 let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
-                let mut with = alloc::vec![(COMPONENT, file.memory)];
+                // The runner runs the file where it lies (`deserialize_raw`): from here on nobody can write it, this shell included. What is
+                // looked at again afterwards, through a mapping that cannot be written, is the file that was allowed (the digest, if one was taken).
+                let digest = self.showing.as_ref().and_then(|showing| showing.program_hash);
+                sealed.set(true);
+                let read = self.seal_component(file.memory, IMAGE, file.bytes, compiled_component, digest)?;
+                sealed_read.set(Some(read));
+                let mut with = alloc::vec![(COMPONENT, read)];
                 with.extend_from_slice(&held);
                 return self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true, None);
             }
@@ -3031,7 +3052,12 @@ impl System for Jobs {
         // back whether or not it was started: a library left mapped would
         // leave no room for the next one.
         if let Some(file) = program {
-            let _ = delete(file.memory);
+            // A sealed program's object has no capability of the shell's that writes it: its read only one is deleted instead.
+            if !sealed.get() {
+                let _ = delete(file.memory);
+            } else if let Some(read) = sealed_read.take() {
+                let _ = delete(read);
+            }
         }
         if let Some(file) = input {
             let _ = delete(file.memory);
@@ -3377,6 +3403,8 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
         writeln!(self, "console take-backs: {taken_back}")?;
+        let (sealed, refused) = (self.sealed, self.write_refused);
+        writeln!(self, "compiled programs sealed: {sealed}, writes refused: {refused}")?;
         // What is left of this program's own table of capabilities: what each helper the shell starts must give back (`translate`, `wasm_run.rs`).
         writeln!(self, "capability places free: {}", free_places())?;
         if let Some((bytes, hash, nanoseconds)) = self.runner {
@@ -3465,6 +3493,8 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         started: 0,
         ended: 0,
         failed: 0,
+        sealed: 0,
+        write_refused: 0,
         kept_back: false,
         taken_back: 0,
         argument,
