@@ -2882,7 +2882,7 @@ impl System for Jobs {
                         // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
                         // The least `--mem` for this file: the runner runs the file where it lies; the fixed part (`COMPONENT_FIXED`) is a lower bound.
-                        let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
+                        let least = 1usize << 20; // DIAGNOSTIC: the floor is lowered to measure, not for merge
                         let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
                             // Said nothing: twice the file and 4 MiB (8 MiB for a file up to 1.75 MiB, so hexyl, 1.5 MiB, keeps its 8 MiB; jaq, 6.5 MiB, gets

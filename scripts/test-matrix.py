@@ -11468,7 +11468,26 @@ def wasm_testsuite_rust_machine():
 TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
 
 
-SWEEP = (14, 15)  # measured (run 53176948669, 13M..16M): 14M fails in the engine's heap, 15M runs
+SWEEP = tuple(range(6, 16))  # diagnostic: 6M..15M
+HEXYL_SWEEP = tuple(range(2, 9))  # diagnostic: 2M..8M
+
+
+def hexyl_sweep_at(megabytes):
+    return f"run --mem {megabytes}M --read /in /bin/tools/hexyl.cwasm --plain /in/sample.bin\r"
+
+
+def hexyl_sweep_said(text):
+    """What each `run --mem NM` of the sweep of hexyl said: its first words."""
+    said = []
+    for m in HEXYL_SWEEP:
+        part = text.split(hexyl_sweep_at(m).strip(), 1)
+        if len(part) < 2:
+            said.append(f"--mem {m}M: not run")
+            continue
+        after = part[1].split("\n> ", 1)[0]
+        words = " / ".join(line.strip() for line in after.strip().splitlines() if line.strip() and not line.startswith("files:"))
+        said.append(f"--mem {m}M: {words[:200]}")
+    return said
 
 
 def sweep_said(text):
@@ -11538,12 +11557,10 @@ def run_wasm_tools(machine, name, log, timeout):
         commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
                     f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP] + [f'{jaq} -n "1 + 2"']
         expected = [["nacre shell; type help", "> "], ["42", "jaq.cwasm exited with code 0", "> "], ['{"d":[2,4,6]}', "jaq.cwasm exited with code 0", "> "],
-                    ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "],
-                    # 14M: what it says is printed, not required (it failed in the engine's heap when measured; 15M is the least that ran).
-                    ["> "], ["3", "jaq.cwasm exited with code 0", "> "]]  # the last: 15M ran; then with no --mem at all, the shell's default for 6.5 MiB (17M) must run it
+                    ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "]] + [["> "] for _ in SWEEP[1:]] + [["3", "jaq.cwasm exited with code 0", "> "]]
         script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["3", "jaq.cwasm exited with code 0", "> "], "stats\r"),
                                                                          # Seven runs started (each sealed); the last, with nothing said for --mem, is the default that runs it.
-                                                                         (["compiled programs sealed: 7, writes refused: 7", "> "], None)]
+                                                                         (["compiled programs sealed: 15, writes refused: 15", "> "], None)]
     else:
         # On the shell of 16 MiB jaq is refused before anything starts, and the words say that this computer has too little memory.
         jaq = "run --read /in /bin/tools/jaq.cwasm"
@@ -11554,9 +11571,12 @@ def run_wasm_tools(machine, name, log, timeout):
             # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
             # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
             # and the character panel).
-            (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], "stats\r"),
-            # Two runs were sealed (jaq was refused before it was read): the shell gave up its right to write each object, asked for it back and was refused.
-            (["compiled programs sealed: 2, writes refused: 2", "> "], None),
+            (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], hexyl_sweep_at(HEXYL_SWEEP[0])),
+            # Diagnostic: each --mem of the sweep; what each said is printed from the log.
+            *[(["> "], hexyl_sweep_at(m)) for m in HEXYL_SWEEP[1:]],
+            (["> "], "stats\r"),
+            # The runs sealed (jaq was refused before it was read): the shell gave up its right to write each object, asked for it back and was refused.
+            ([f"compiled programs sealed: {2 + len(HEXYL_SWEEP)}, writes refused: {2 + len(HEXYL_SWEEP)}", "> "], None),
         ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -11569,6 +11589,8 @@ def run_wasm_tools(machine, name, log, timeout):
     problems = [problem] if problem else []
     if large:
         print(f"{name}: measured: " + "; ".join(sweep_said(text)), flush=True)
+    else:
+        print(f"{name}: measured: " + "; ".join(hexyl_sweep_said(text)), flush=True)
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
