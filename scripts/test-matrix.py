@@ -21225,6 +21225,10 @@ def stack_checked(result):
             result["problems"].append(f"a stack went deeper than three quarters: {used} of {size} bytes (root has 24576, a supervisor 65536)")
     if result["machine"]["name"] in STACK_MEASURED and not lines_found(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
         result["problems"].append("the root task said nothing about how deep its stack went")
+    # Root's own deepest line, said on a pass too, so that the number needs no failure to be read (the last one is the deepest).
+    own = re.findall(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", text)
+    if own and result["machine"]["name"] in STACK_MEASURED:
+        result["stack_line"] = f"root: stack: {own[-1][0]} of {own[-1][1]} bytes used at the deepest"
     return result
 
 
@@ -21264,6 +21268,8 @@ def run_all(chosen, args):
         print(f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}")
         if r.get("note"):
             print(f"    {r['note']}")
+        if r.get("stack_line"):
+            print(f"    {r['stack_line']}")
         for problem in r["problems"][:3]:
             print(f"    {problem}")
     print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")
