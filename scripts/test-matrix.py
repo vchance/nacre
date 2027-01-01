@@ -9086,6 +9086,9 @@ def translate_run_machine():
     return dict(machine, name="x86-full-translate-run", command=command, kernel="fullwasm", what="translate-run",
                 note="a .wasm is translated at its first start and the result kept, the second start takes the kept one; a broken file, too little memory and Ctrl-C leave nothing kept")
 
+WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
+
+
 def translate_policy_machine():
     """`policy allow` of a `.wasm`, and what is pinned by it (docs/design-wasm-direct.md T4), on two kernels that hold hashes of different runners and translators."""
     machine = translate_run_machine()
@@ -9112,7 +9115,9 @@ def run_policy_plain(machine, name, log, timeout):
     body = ("nacre translations 1\n" + entry).encode()
     base = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator,
             wasm_tool_path("run", True): other_runner, wasm_tool_path("tr", True): other_translator,
-            "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+            # No memory in the policy: a component has its 8 MiB counted as asked for. With one, a start by a policy on a machine where the shell has
+            # 64 MiB waits for 48 MiB more to be free (the rest is kept for programs that were asked for), which is this shell's rule for every program.
+            "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY_NO_MEMORY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
             ".nacre/translations": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode(),
             translate_run_kept(wasm): b"\xa5" * len(compiled)}
     start = ["nacre shell; type help", "> "]
