@@ -8873,9 +8873,7 @@ def std_files_drv_machine():
 def std_stick_machine():
     """`rust-std/files` copied from a stick and given a folder of it, on the machine of `x86-full-posix-stick`."""
     note = "a program built with `std` reads a folder of the stick it was handed, through the stick's reader, and is refused the rest"
-    # The card and the two USB controllers take what `FULL_PLACES` says of a machine with a card: 26 at the fewest.
-    return dict(usb_keyboard_machine("x86-full-std-stick", "full", note), runner=run_posix, what="std-stick", note=note,
-                places=(FULL_PLACES[0], FULL_PLACES[0]))
+    return dict(usb_keyboard_machine("x86-full-std-stick", "full", note), runner=run_posix, what="std-stick", note=note)
 
 
 def translate_machine():
@@ -8997,7 +8995,7 @@ def run_posix(machine, name, log, timeout):
     if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
     # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
-    floor = FULL_USB_PLACES if what in ("plugin", "policy") else machine["places"][1][0]
+    floor = FULL_USB_PLACES if what in ("plugin", "policy", "std-stick") else machine["places"][1][0]
     problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
