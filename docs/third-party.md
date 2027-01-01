@@ -410,7 +410,9 @@ see that what people really use runs on Nacre. Nothing of them is in the reposit
 - **How they are built:** the crate is downloaded without a token, its SHA-256 is checked against the table (a crate that is not the one ends the
   run before anything is built), and it is built with `cargo install --locked --path`: the crates it depends on are those of the crate's own
   `Cargo.lock`, each checked by the checksum in it. Nothing of the source is changed; the only choice is jaq's feature set, `--no-default-features`,
-  which leaves out `mimalloc` (a C allocator; the build would need a C compiler for `wasm32-wasip1`). The compiler is that of `wasm-guests/`.
+  which leaves out `mimalloc` (a C allocator; the build would need a C compiler for `wasm32-wasip1`), and the optimisation level for size
+  (`CARGO_PROFILE_RELEASE_OPT_LEVEL=s`, an environment variable of the build, not a change of the source): jaq's compiled program was 8.66 MB with
+  the crate's own level, and the shell reads 8 MiB at most. The compiler is that of `wasm-guests/`.
   The step has the workflow's read-only permission. If a tool needed a patch, it would be left out, with the reason.
 - **What is kept:** nothing. The boot reads the result from the runner's temporary folder; the tools are not a program of Nacre, are not
   handed out, and their dependencies are not in `Cargo.lock`, `deny.toml` or `THIRD-PARTY-NOTICES`. Whoever hands such a program out needs the notices
