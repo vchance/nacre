@@ -7576,41 +7576,79 @@ STD_TESTS_SKIPPED = {
         "test_push": "chooses its expected results by `cfg!(unix)`, else Windows': Nacre is not `unix` and its separator is `/`",
         "test_set_file_name": "as `test_push`: `cfg!(unix)` or Windows' results",
     },
+    # `alloctests/tests/io` and `coretests/tests/io`, as the library has them. The tests that need a thread would be here;
+    # none does (`buffered.rs` asks `thread::panicking`, which is there).
+    "alloc_io": {
+        "io::buffered::dont_panic_in_drop_on_panicked_flush": "`#[should_panic]`: a panic ends the program (panic=abort)",
+        "io::borrowed_cursor_advance_overflow": "`#[should_panic]`, as above",
+        "io::test_take_wrong_length": "`#[should_panic]`, as above",
+        "io::read_buf_broken_read": "`#[should_panic]`, as above",
+    },
+    "core_io": {
+        "io::io_slice::io_slice_mut_advance_slices_empty_slice": "`#[should_panic]`, as above",
+        "io::io_slice::io_slice_mut_advance_slices_beyond_total_length": "`#[should_panic]`, as above",
+        "io::io_slice::io_slice_advance_slices_empty_slice": "`#[should_panic]`, as above",
+        "io::io_slice::io_slice_advance_slices_beyond_total_length": "`#[should_panic]`, as above",
+    },
 }
+# The boots of std's tests: each runs its programs one after another. A program is built for each test target.
+STD_TESTS_BOOTS = {"path": ("path",), "io": ("alloc_io", "core_io")}
 # How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
 # Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
-STD_TESTS_PASSED = {"path": 29}
+# `alloc_io`: 42+6+29+41+6 `#[test]`s (one more is for 32-bit pointers) and 8 `#[bench]`s, which libtest runs once each without
+# `--bench`: 132, less the four `#[should_panic]` left out: 128 run, of which two are ignored (`ignore` unless
+# `panic = "unwind"`: they use `catch_unwind`); `core_io`: 26+1+8, less four. Counted by reading the files.
+STD_TESTS_PASSED = {"path": 29, "alloc_io": 126, "core_io": 31}
+STD_TESTS_IGNORED = {"path": 0, "alloc_io": 2, "core_io": 0}
+# The programs that leave every `#[should_panic]` out by the flag, not by name: the shell takes a line of 256 bytes.
+STD_TESTS_BY_FLAG = ("alloc_io", "core_io")
 STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
 
 
-def std_tests_elf(name):
-    """The test program `name` of rust-std/std-tests, built with `std` for Nacre."""
+def std_tests_elves(group):
+    """The test programs of the boot `group`, by name, built with `std` for Nacre (one build makes them all)."""
     with STD_HELLO:
         made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
                                os.path.join(ROOT, "rust-std", "std-tests")],
                               cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()
+    found = {}
     for line in made:
-        if os.path.basename(line).startswith(name + "-"):
+        name = os.path.basename(line).rsplit("-", 1)[0]
+        if name in STD_TESTS_BOOTS[group]:
             with open(line, "rb") as f:
-                return f.read()
-    raise OSError(f"no test program {name} among {made}")
+                found[name] = f.read()
+    if sorted(found) != sorted(STD_TESTS_BOOTS[group]):
+        raise OSError(f"the test programs of {group} are not among {made}")
+    return found
 
 
-def std_tests_case(name):
-    def case(elf):
-        skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
-        script = [(["nacre shell; type help", "> "], f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
-                  (["running %d tests" % STD_TESTS_PASSED[name],
-                   "test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; %d filtered out"
-                   % (STD_TESTS_PASSED[name], len(STD_TESTS_SKIPPED[name])), posix_said(1, name, 0), "> "], None)]
-        return {f"bin/{name}": elf}, script
+def std_tests_case(group):
+    def case(elves):
+        script, files = [], {}
+        for number, name in enumerate(STD_TESTS_BOOTS[group], 1):
+            skipped = " --exclude-should-panic" if name in STD_TESTS_BY_FLAG else "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
+            passed, ignored = STD_TESTS_PASSED[name], STD_TESTS_IGNORED[name]
+            # Without the number asserted, "ok. 0 passed" would be green.
+            said = ["running %d tests" % (passed + ignored),
+                    "test result: ok. %d passed; 0 failed; %d ignored; 0 measured; %d filtered out" % (passed, ignored, len(STD_TESTS_SKIPPED[name]))]
+            first = ["nacre shell; type help", "> "] if number == 1 else ["> "]
+            line = f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}"
+            # The shell's line is 256 bytes and the rest of what is typed is dropped (console/src/line.rs).
+            assert len(line) <= 256, f"{line!r} is too long for the shell"
+            script += [(first, line + "\r"),
+                       (said + [posix_said(number, name, 0)], None)]
+            files[f"bin/{name}"] = elves[name]
+        script[-1] = (script[-1][0] + ["> "], None)
+        return files, script
     return case
 
 
 def std_tests_failed(text):
     """What a red run of std's tests says: the test it ended in, which is the last one begun."""
-    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", text)
-    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in text else []
+    # Of the last program that started only: an earlier one's "ok" says nothing of it.
+    last = text[text.rfind("running "):] if "running " in text else text
+    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", last)
+    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in last else []
 
 
 def std_files_case(elf):
@@ -7634,7 +7672,13 @@ def std_files_lost_case(elf):
               (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
                 "reopened: error InputOutputError",
                 # The lost write is counted and the descriptor has not said it: an error, once; then ok.
-                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], "run --mem 8M --write /out /bin/files late\r"),
+              # The shell's grants outlive the service, so a program started now has folders again. Its service answers a
+              # write and ends; root says it has restarted the service (it revoked the old one's grants first) before the
+              # program's next write starts with a copy into a buffer that is no longer mapped. The program is still here
+              # afterwards, and the write is EIO: `guarded` recovered the fault (docs/plan-rust-std.md, section 10).
+              (["late: first write ok", "late: waited", "late: second write InputOutputError",
+                "late: still here", posix_said(2, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
@@ -8809,7 +8853,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_SKIPPED}, "translate": translate_case,
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case}
 
 
@@ -8912,9 +8956,10 @@ def std_files_machine():
 
 
 def std_tests_machine(name):
-    """std's own test file `name`, on the machine of the other programs that are files."""
+    """std's own tests of the boot `name`, on the machine of the other programs that are files: one program for each test target."""
     return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
-                note=f"std's own tests of `{name}`, run one after another in one program, less the list of those left out")
+                note=f"std's own tests of `{name}` ({', '.join(STD_TESTS_BOOTS[name])}), each program running them one after another, "
+                     "less the list of those left out")
 
 
 def std_files_lost_machine():
@@ -8960,9 +9005,9 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
-    elif what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
-        elf = std_tests_elf(what[4:])
-        print(f"std-{what[4:]}: the test program is {len(elf)} bytes", flush=True)
+    elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
+        elf = std_tests_elves(what[4:])
+        print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv"):
         elf = std_files_elf()
     elif what in ("translate", "translate-run", "translate-setup"):
@@ -9027,6 +9072,22 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "std-files-lost":
+        if "files: ending after the answer, as the test asks" not in text:
+            problems.append("the file service did not end after its answer")
+        # Its second restart is the `late` program's: root has revoked the ended instance's grants before it says so, so the
+        # program's second write meets a buffer that is gone only if the line stands before that write.
+        restarts = [m.start() for m in re.finditer(r"root: files restarted \(instance ", text)]
+        waited = text.find("late: waited")
+        if len(restarts) < 2 or (waited >= 0 and restarts[1] > waited):
+            problems.append("root had not said that it restarted the file service before `late` wrote again "
+                            "(the 2 s of waiting were not enough): that write did not start with a copy into a buffer that was gone")
+        # The proof: the kernel counts the faults a recovery range took, in the program's exit line. The copy into the buffer
+        # that was gone is the one fault `late` had, taken and recovered.
+        after = text[text.find("late: second write"):] if "late: second write" in text else ""
+        recovered = re.search(r"\[kernel\] files exited, [^\n]*?(\d+) faults recovered", after)
+        if not recovered or int(recovered.group(1)) != 1:
+            problems.append("the kernel did not count one recovered fault in the exit line of `late`: the copy did not fault")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
@@ -9056,7 +9117,7 @@ def run_posix(machine, name, log, timeout):
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
             problems.append("`library deny` did not read a program of 8 MiB")
-    if what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
+    if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
     # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
     floor = FULL_USB_PLACES if what in ("plugin", "policy") else machine["places"][1][0]
@@ -18982,7 +19043,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
-        *[std_tests_machine(name) for name in STD_TESTS_SKIPPED],
+        *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),
         std_files_drv_machine(),
         translate_machine(),

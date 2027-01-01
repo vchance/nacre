@@ -340,7 +340,14 @@ as `user/src/files.rs`), the few calls it makes (`rt.rs`, and `slots.rs` and `gu
 
 **The guarded read** is the C library's: the first session arms `guarded` (the `RECOVER` call, one range a domain), so a buffer
 the service takes back from under a read ends that session and nothing else. No thread is needed and there is no fallback that
-reads the buffer unguarded. `std`'s heap takes its capability slots from the same bitmap now (`slots.rs`), so that the two never
+reads the buffer unguarded. **Its recovery is taken in `x86-full-std-files-lost`.** It is taken when a copy meets a buffer whose mapping the kernel has
+already taken away: root revokes the ended instance's grants, and the memory derived from them, before it says that it
+restarted the service. A second program of that boot, `files late`, writes `END.ANS!` (the `full-crash` service answers and
+ends), waits 2 s, and writes again: the write starts with a copy into the buffer (`request_once`: the copy first, the call
+second), which faults, and `guarded` answers `Lost`, so the write is `EIO` and the program goes on. A fault with no recovery
+would have ended it, and the kernel counts the recovered fault in the program's exit line (`1 faults recovered`), which the boot
+requires. The boot also holds that root's line stands before `late: waited`, so that a red run names its cause.
+The other boots end the service inside a call (`Gone`) or keep the mapping (the driver). `std`'s heap takes its capability slots from the same bitmap now (`slots.rs`), so that the two never
 hand out one slot twice.
 
 | `std` | Here |
@@ -373,8 +380,10 @@ The test files of the pinned library are built as they are, with its libtest, an
 another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). There are two edits to libtest:
 `target_os = "nacre"` is a platform without threads, as wasm and UEFI are (it runs a test on the main thread, where it
 would start a thread for each), and it takes `-Zunstable-options` on a stable release, as it has no environment to say
-`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). First `library/std/tests/path.rs` (the `#[test]`s of the file that are built for Nacre; the `io` tests are `alloctests/tests/io` and
-`coretests/tests/io`, which need their own crates). Daily only (`x86-full-std-path`, and `verify --tests`): a pull request
+`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). The boot `x86-full-std-path` runs
+`library/std/tests/path.rs`; `x86-full-std-io` runs two programs, `alloc_io` and `core_io`: `alloctests/tests/io/` and
+`coretests/tests/io/`, the `io` traits and types that `std::io` re-exports, each taken as it is from the copy as a module of a
+file that `scripts/rust-std.py` makes (with the feature lines of the folder's own `lib.rs`). Daily only (`x86-full-std-path`, `x86-full-std-io` and `verify --tests`): a pull request
 builds none of it. A test that fails ends the run, as all are `panic=abort`; the boot names the last test begun. The tests
 left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
 tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
