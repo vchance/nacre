@@ -7788,8 +7788,8 @@ def policy_allow_boots(elf):
     allow, plain = "policy allow /etc/tool.toml /bin/lua\r", "run /bin/lua /tool.lua\r"
     bare = ["src: not there", "out: not there"]
     question = ["/bin/lua may", "read             /src\n", "read             /tool.lua\n", "read and change  /out\n",
-                "library          /lib/vector.so\n", "in all           2 read, 1 may be changed: /out",
-                "run /bin/lua with any arguments", "allow it, with any arguments? y/n "]
+                "library          /lib/vector.so\n", "run /bin/lua with any arguments",
+                "in all           2 read, 1 may be changed: /out", "allow it, with any arguments? y/n "]
     first = [
         (start, allow),
         (question, "n\r"),
