@@ -13,7 +13,7 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
    on Nacre under QEMU without hardware help **[M]**), prints one line saying so, and Ctrl-C stops it. Every later start is as fast as a
    compiled component's is today.
 2. The shell does it all. It reads the file once, hashes it, looks in a **store in `.nacre`** of the pool, and if nothing is there it
-   starts `/bin/translate` on the bytes it holds, keeps what comes out, and starts the runner.
+   starts the translator on the bytes it holds, keeps what comes out, and starts the runner.
 3. The store is the shell's alone, like the library list and the remembered policies: no program, and no command but its own,
    can write in `.nacre`. Its list is sealed with the same code.
 4. `translate` has no right but its input (read only) and one output object, **not even the console** (as `tls`), and no place of
@@ -43,7 +43,7 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
 | D2 | After an update, a remembered policy for a `.wasm` needs a new yes (as a compiled component's does today) | **Keep strict**; add `policy renew` later if it is a nuisance |
 | D3 | A machine whose shell has 16 MiB (under 512 MiB free at start) cannot translate: a sentence, no fallback | **Accept** |
 | D4 | A `.wasm` over about 2 MB is refused (the 4 MiB an output holds): no limit is raised now | **Accept**; raising is a later, separate yes |
-| D5 | How the runner and translator reach a machine and an update: **A** inside `BOOTX64.EFI`, **B** pool files copied by a command, **C** only their hashes in the image, files on the stick or pool | **C** (section 7); A later if sticks prove a burden. Without one of them a fresh machine cannot run a `.wasm` |
+| D5 | How the runner and translator reach a machine and an update: **A** inside `BOOTX64.EFI`, **B** pool files copied by a command, **C** only their hashes in the image, files on the stick (the shell copies them to the pool by itself). The real choice: C needs the stick once on a fresh machine and after each update; only A asks nothing, for about 12.6 MiB of RAM and Cranelift in the signed file | **C** (section 7); A later if sticks prove a burden |
 | D6 | Raw core modules (WASI 0.1) come in stage T5, when `wasi-01` lands | **Yes**; until then most raw files are refused in words |
 | D7 | A translation is given up after 10 minutes | **Yes** (a guess; a number I chose) |
 | D8 | Speed: Pulley is 11 to 21 times slower than native, so "first class" is not reached by T1 to T4 | Accept for now; W5 (section 11a) only when a workload needs it |
@@ -138,7 +138,7 @@ boot of T3 prints it.
 | Can write the `.wasm` only (a file in an ordinary folder, a download, a stick) | Make a file that is translated and run with **the rights the person gives that start** | The person starts it, with the options or the policy they choose. A changed file is another hash: a remembered policy for the old one is refused (`it has changed since`). They cannot name a store entry: the key is the file's own hash |
 | Can write ordinary folders (a program given `--write`) | Replace or add `.wasm` files; make the person's next start of a known name a different program | Same as for native programs: the same `run /bin/tool` is replaced by a new ELF today. The store is not reachable: `.nacre` is never handed for writing **[R]** |
 | Makes the person run very many different `.wasm` | Push good entries out of the store (the cap, section 8) | Costs a translation again. Nothing else |
-| Writes the drive from another system | Replace an entry and the list's digest, or `/bin/wasm-run` itself | **Not stopped**, and no worse than replacing any program or the runner: the library list says the same (`design-shared-libraries.md` 12.3). Signed boot (`design-signed-boot.md`) is the answer for all of them together, not for this store alone |
+| Writes the drive from another system | Replace an entry and the list's digest (the runner that runs it is held by hash under way C, so it is not what they change) | **Not stopped**, and no worse than replacing any program: the library list says the same (`design-shared-libraries.md` 12.3). Signed boot (`design-signed-boot.md`) is the answer for all of them together, not for this store alone |
 | Compromises `translate` (a bug in Cranelift reached by a crafted `.wasm`) | See 3.4 | See 3.4 |
 
 ### 3.4 A compromised translator, plainly
@@ -299,12 +299,12 @@ copied two files by hand, and after every kernel update a stale runner would mee
 - **Limits of the image: a count, `abi::boot::MAX_IMAGES = 24` (`abi/src/lib.rs` 1655), and no byte limit in the code I read.** **Every embedded image is copied into a
   memory object at boot** (`Object::memory_holding`, `core/src/object.rs` line 490, called from `kernel/src/kmain.rs` line 610), so 6.3 MiB in the
   file are at least 6.3 MiB of RAM for as long as the machine runs, and about 12.6 MiB while the firmware's copy of the file is
-  also held (a93f's reading; not checked by me). Root can give an image up (`forget_images`, `user/src/bin/root.rs` line 1510, as it does for `tls`
+  also held (for the whole uptime: the image's own bytes are `include_bytes!` in the running kernel, nothing gives them back, and `memory_holding` makes the second copy; `forget_images` frees neither while the shell holds its capability). Root can give an image up (`forget_images`, `user/src/bin/root.rs` line 1510, as it does for `tls`
   and `shell`), so both images would have to be on its list. An embedded program gets a **16 KiB stack** (`user::spawn::STACK_PAGES = 4`); only `tls` is given more
   (`shell.rs` near 991), and `translate` was measured at **132 KiB** of 512 KiB **[M]**, so it needs that exception too. A program that is
   a *file* already gets `FILE_STACK_PAGES` (same place). What I did not find: the size of today's `BOOTX64.EFI`, or of the boot partition
   (`scripts/laptop-stick.py` copies an `EFI` folder to a FAT32 stick). **[G]** `full` is near 19 of the 24 (it was 18 of 18 when the
-  limit was raised, `design-cap-table.md` line 27); a93f counts 22 or 23 of 24 with two more. Tight, and **any** more would be an ABI change. **Count it at T3.**
+  limit was raised, `design-cap-table.md` line 27); A reviewer counts 22 or 23 of 24 with two more, leaving two or one. Tight, and **any** more would be an ABI change. **Count it at T3.**
 - **Sizes:** runner 1.4 MiB **[M]**; translator 4.9 MiB at `opt-level s`, 7.7 MiB at 2, stripped **[M]** `plan-rust-std.md` section 8. Together
   **6.3 MiB** (the `s` build), 9.1 MiB at 2. A program file on the pool may be 8 MiB (`PROGRAM_MOST`), so either fits as a file too.
 - **The shell already starts a program from the image** without a file: the `tls` helper (`self.boot.image("tls")`, `shell.rs`
@@ -313,14 +313,14 @@ copied two files by hand, and after every kernel update a stale runner would mee
 - **The shell already copies files between volumes:** `copy` from a stick to the pool, any size a program may be (`design-volumes.md`
   line 271; a 5 MiB case in `x86-full-copy`).
 
-**C (a93f's addition): the image holds only the expected SHA-256 of the runner and of the translator** (64 bytes in the signed file).
+**C (a reviewer's addition): the image holds only the expected SHA-256 of the runner and of the translator** (64 bytes in the signed file).
 The two files lie on the boot stick (or the pool); the shell starts **only bytes whose hash is that constant**, and starts those very bytes.
 
 | | **A. Inside `BOOTX64.EFI`** | **B. Pool files, copied by a command, hash checked by a list in the pool** | **C. Hashes in the image, files on the stick or pool** | **M. Mixture: runner in the image, translator by hash** |
 |---|---|---|---|---|
-| Fresh machine | nothing to do | a command, by hand | nothing if the boot stick is in; else one copy (below) | as C for the translator |
+| Fresh machine | nothing to do | a command, by hand | **the stick with the two files must be in once**; the shell then copies them by itself at the first `run x.wasm`, with one line (T3), no question | as C for the translator |
 | Update | one file, the system, the runner and the translator always agree | the command again; until then a sentence | a new `BOOTX64.EFI` brings new hashes; old files are refused in words until the new ones are put; **cannot drift apart** | the runner agrees, the translator may lag |
-| Swap by an attacker | signature covers it | a program with `--write` over `/bin`, or a raw write, can swap them; the list is the pool's, not signed | **nobody can swap them**: the hash is in the signed file, the files need no trust | as C for the translator |
+| Swap by an attacker | signature covers it | a program with `--write` over `/bin`, or a raw write, can swap them; the list is the pool's, not signed | **the programs cannot be swapped** as far as the image itself is checked (without signed boot, whoever writes the boot partition changes the constants too). **The store is not covered**: whoever writes the drive from another system can replace a `tr-` copy and the list's digest, and the trusted runner runs it (3.3) | as C for the translator |
 | Signed file | +6.3 MiB, **Cranelift in the signed file** | unchanged | +64 bytes | +1.4 MiB |
 | RAM for the whole uptime | +6.3 to +12.6 MiB (copied at boot) | none | none | +1.4 to 2.8 MiB |
 | Images of the 24 | 22 or 23 of 24: any more is an ABI change | 0 | 0 | 1 more |
@@ -331,22 +331,34 @@ The two files lie on the boot stick (or the pool); the shell starts **only bytes
 
 **Recommendation (D5): C.** It keeps the one property that matters most ("the runner, the translator and the shell are one
 version, and nobody can swap them") at 64 bytes of signed image and no RAM, no image slot and no ABI risk, and it keeps Cranelift out of
-the signed file. A is simpler to use and costs image slots, RAM and a heavier signed file, with the last free image slots gone. B lacks the
-property. M buys little over C. **If sticks prove a burden, A is the later step**, and nothing else in this design changes.
+the signed file. A is simpler to use and costs image slots, RAM and a heavier signed file, with one or two free image slots left. B lacks the
+property. M buys little over C. **The one real choice in D5:** C needs a stick once on a fresh machine and after each update that changes these two
+files (the shell does the copy); **only A asks nothing of the person after an update**, for about 12.6 MiB of RAM for the whole uptime,
+Cranelift in the signed file and one or two image slots left. If sticks prove a burden, A is the later step, and nothing else changes.
 
-**How the files get there (C).** The stick builder (`scripts/laptop-stick.py`, which copies the `EFI` folder to a FAT32 stick
-**[R]**) puts two more files next to it, e.g. `NACRE/WASMRUN` and `NACRE/TRANSLAT`, about 40 lines **[G]**. The shell already reads
+**How the files get there (C).** `scripts/laptop-stick.py` writes `target/laptop/<name>/EFI` and an `.img` (from
+`matrix.make_stick`), and a person copies the folder to the top of a FAT32 stick **[R]**. Both outputs need the two files
+beside `EFI`; the model is `put_program` (line 806), which already puts a program "beside EFI" for `--full-write`. About 60 lines **[G]**. The shell already reads
 files from a stick volume (`run STICK:/bin/x`, `copy` from a stick to the pool) **[R]**; that it reads *this* stick, the one the machine
 booted from, when it boots from USB is **[G], to be shown by a boot in T3**, and a machine that boots from its own drive's boot
-partition has no such stick at all. So: a command **`wasm install`** copies both from a stick into **`.nacre/wasm/`** of the pool after checking each against
-the image's hash (a file of another version is refused, naming both hashes), so that a later start needs no stick. Where they are
-missing, `run x.wasm` says once: `a WebAssembly file needs the runner and translator of this Nacre (1a2b...): put the stick it
-was made with in, and type wasm install`. Offering the copy at that moment (one y/n) is a later nicety. They live in `.nacre`, so no
-`--write` can even delete them; a swapped file is refused by hash in any case.
+partition has no such stick at all. So: **the shell copies them by itself, as part of T3.** On the first `run x.wasm`, if the
+files of the image's hashes are not in the pool and a stick that holds them is in, the shell copies both into **`.nacre/wasm/`**
+(after checking each against the image's hash; the hash is the trust, so no question is asked) and says one line. A command
+**`wasm install`** does the same by hand. Where no stick has them, `run x.wasm` says once: `a WebAssembly file needs the runner and
+translator of this Nacre (1a2b...): put the stick it was made with in, and run it again`. **So C needs the stick once on a fresh machine and
+once after every update that changes the runner or translator; that is the one thing it asks of the person, and where A asks nothing.**
+The files are named by their hash (`.nacre/wasm/run-<hash>`, `tr-<hash>`), **two versions are kept** (so going back to an older stick
+needs no copy) and older ones are removed at the next copy; each is written with `NO_HISTORY`, so an update does not leave 6.3 MiB
+of old versions in the pool. They live in `.nacre`, so no `--write` can even delete them; a swapped file is refused by hash in any case.
+**A kernel built without the hashes** (feature `wasm` off) refuses a `.wasm` in words and **never falls back to a `/bin` file**.
+The boots that put a runner in `/bin` (`scripts/test-matrix.py` near lines 6981, 8426, 8788 to 8844) are changed in T3 to the new place, or
+stay with their own kernel that has the runner path (named in T3).
 
-**How the image gets the hashes.** A kernel feature `wasm`, off by default; two environment variables with the hashes (made by
-`scripts/wasm-build.sh` and `rust-std.py` on a GitHub runner, as the files are); `build.rs` fails in words if the feature is on and a
-hash is not set. **[G]** about 60 lines. No Wasmtime source is compiled by the kernel's build.
+**How the image gets the hashes.** A kernel feature `wasm`, off by default; two environment variables with the **paths** of the two built
+files (made by `scripts/wasm-build.sh` and `rust-std.py` on a GitHub runner); **`build.rs` checks each file as it checks any program
+(position independent, `loader::parse`, under 8 MiB), hashes it, and puts the hash in the image**, so a hash and a file cannot be of
+two builds. It declares `rerun-if-env-changed` for both (they change the image), and a release build fails in words if the
+feature is on and a path is not set. **[G]** about 80 lines. No Wasmtime source is compiled by the kernel's build.
 
 **How A would be built (for the record, if chosen).** The runner needs the pinned toolchain of `wasm/` (Rust 1.101, Wasmtime 48),
 the translator the patched `std` (`scripts/rust-std.py`, nightly, `-Z build-std`): neither should run inside `kernel/build.rs`, which
@@ -450,7 +462,7 @@ Lines are **[G]**, counted from the size of the comparable pieces (`linker/src/l
 Total about 2,300 lines of code here plus tests; about 2,700 with them. **Each PR is useful alone** (T1 and T2 change nothing a
 person sees but `translation list`; T3 is the feature).
 
-When T2 builds the exit code 3 of `translate` (memory ran out), the agent that owns `rust-std/translate` (a667c57a17474b63f) is to be told then, not before.
+When T2 builds the exit code 3 of `translate` (memory ran out), the owner of `rust-std/translate` is to be told then, not before.
 
 **No kernel code change, no ABI change, no disk-format change, no limit raised, in any stage** (way C of section 7 adds a build feature that puts two hashes in the image; way A would use 2 of the last free image slots and is an ABI change beyond them). `.nacre` and its files are ordinary
 files of the pool; the new list is a new file in a folder that exists. If the owner wants the result larger than 4 MiB, a program
