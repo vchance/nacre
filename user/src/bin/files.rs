@@ -27,10 +27,9 @@ use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
 use nacre_files::service::group::{self, Replies, Submitted};
-use nacre_files::service::{Clock, Config, Interrupted, Service};
+use nacre_files::service::{Clock, Config, Interrupted, Service, said_of};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention};
-use nacre_fs::format::TimeKind;
 use user::files::{Error as Refused, Session, wiring};
 use user::rights::{GRANT, READ, SEND, WRITE};
 use user::{
@@ -709,17 +708,8 @@ impl DiskDevice {
 fn now(boot: [u8; 16]) -> Clock {
     let read = time::now(wiring::CLOCK).ok();
     let seconds = read.as_ref().map(|read| read.seconds() as i64);
-    let kind = read.map_or(TimeKind::Unknown, |read| kind_of(read.source));
-    Clock::from_wall(clock(), boot, seconds, kind)
-}
-
-/// What a commit says of a time from this source (format note, 5.3).
-fn kind_of(source: u64) -> TimeKind {
-    match source {
-        time::source::FIRMWARE | time::source::CMOS | time::source::PL031 => TimeKind::Hardware,
-        time::source::SET => TimeKind::Hand,
-        _ => TimeKind::Unknown,
-    }
+    let said = read.map(|read| said_of(read.source, read.standing, read.bound)).unwrap_or_default();
+    Clock::from_wall(clock(), boot, seconds, said)
 }
 
 /// The identifier of this boot, as the root task made it; zero, which says nothing, for a start that was given none (a pool in

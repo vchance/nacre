@@ -12,7 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
-use nacre_fs::format::TimeKind;
+use abi::time::{source, standing};
+use nacre_fs::format::{TimeKind, TimeSaid};
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -113,6 +114,26 @@ impl Config {
     };
 }
 
+/// What is said of a time the kernel gave (`TIME_READ`): where it came from (`abi::time::source`), what a boot reading rests on
+/// (`abi::time::standing`) and the bound in nanoseconds. A source this build does not know claims nothing, and nothing here makes
+/// a time better than its source: a zone somebody gave is not a check, and a number a standing does not know leaves the machine's
+/// clock with its zone unknown.
+pub fn said_of(from: u64, rests: u64, bound: Option<u64>) -> TimeSaid {
+    let kind = match from {
+        source::FIRMWARE | source::CMOS => match rests {
+            standing::CONFIRMED | standing::FIRMWARE_ZONED => TimeKind::HardwareZone,
+            _ => TimeKind::Hardware,
+        },
+        source::PL031 => TimeKind::Hardware,
+        source::ZONE => TimeKind::HardwareZone,
+        source::SET => TimeKind::Hand,
+        source::NETWORK => TimeKind::Network,
+        source::UNPROVEN => TimeKind::Unproven,
+        _ => TimeKind::Unknown,
+    };
+    TimeSaid { kind, bound: bound.map(|ns| ns.div_ceil(1_000_000_000)) }
+}
+
 /// The time, as the program around the engine read it.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
@@ -124,7 +145,7 @@ pub struct Clock {
     pub stamp: Stamp,
     /// What the stamp's wall clock rested on, for the commit's note (format note, 5.3). It travels with the stamp: a time is not
     /// stored with another's.
-    pub time: TimeKind,
+    pub time: TimeSaid,
 }
 
 impl Clock {
@@ -135,7 +156,7 @@ impl Clock {
     /// a wrong year. A year 40 ahead would thin the history (101 commits to 33 in ten passes, and only the head after thirty), and putting the date back does not bring it back. So
     /// the program does not map the source to confirmation, and there is no way here to confirm. The commits are stamped with the time read,
     /// right or wrong: the stamp is what was read, not a statement that it was true.
-    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>, time: TimeKind) -> Clock {
+    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>, time: TimeSaid) -> Clock {
         Clock { monotonic, wall: WallClock::Unconfirmed, stamp: Stamp { boot, monotonic, wall: seconds }, time }
     }
 }
@@ -365,7 +386,7 @@ pub struct Service<D: BlockDevice + Clone> {
     alarm: bool,
     /// The time of the last clock seen, for a root made where none is given.
     stamp: Stamp,
-    time_kind: TimeKind,
+    time_said: TimeSaid,
     /// The pool's identity and last checkpoint when the driver went: the pool
     /// a rewire must find again, at that checkpoint or past it. Kept apart
     /// from `fs`, which is dropped when a reopen on the lost device fails.
@@ -616,7 +637,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             reopened_flushed: true,
             alarm: false,
             stamp: Stamp::default(),
-            time_kind: TimeKind::Unknown,
+            time_said: TimeSaid::default(),
             lost_at: None,
         }
     }
@@ -851,7 +872,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// out, which is when nobody is calling.
     pub fn tick(&mut self, clock: &Clock) {
         let now = clock.monotonic;
-        (self.stamp, self.time_kind) = (clock.stamp, clock.time);
+        (self.stamp, self.time_said) = (clock.stamp, clock.time);
         for session in self.sessions.iter_mut().flatten() {
             session.txns.retain(|open| now.saturating_sub(open.born) < self.config.txn_age);
         }
@@ -1204,7 +1225,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let outcome = match self.fs.as_mut() {
             None => Err(status::FAILED),
             Some(fs) => {
-                (self.stamp, self.time_kind) = (clock.stamp, clock.time);
+                (self.stamp, self.time_said) = (clock.stamp, clock.time);
                 fs.set_time(clock.stamp);
                 fs.set_time_kind(clock.time);
                 let before = fs.checkpointed();
@@ -1285,7 +1306,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     fn make_durable(&mut self) -> bool {
         let Some(fs) = self.fs.as_mut() else { return false };
         fs.set_time(self.stamp);
-        fs.set_time_kind(self.time_kind);
+        fs.set_time_kind(self.time_said);
         let before = fs.checkpointed();
         let made = fs.checkpoint();
         !self.settle(before, self.last_checkpoint) && made.is_ok()

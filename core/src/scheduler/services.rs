@@ -3,10 +3,10 @@
 //! at boot and given to the root task, which hands on capabilities with fewer
 //! rights.
 //!
-//! None of the four calls takes the world lock. Each looks its capability up
+//! None of the five calls takes the world lock. Each looks its capability up
 //! in the caller's table, lets the table go, and then works on state that has
 //! its own synchronisation: a core's generator, behind a lock only that core
-//! takes on this path, or the clock's two atomic words. A capability deleted
+//! takes on this path, or the clock's words, read as one. A capability deleted
 //! by another thread between the check and the answer was held when the call
 //! was made, which is all a call promises. Nothing reads or writes the
 //! caller's memory: the bytes are argument and result words.
@@ -14,7 +14,7 @@
 use super::*;
 use crate::entropy::Entropy;
 use crate::object::Service;
-use crate::wallclock::WallClock;
+use crate::wallclock::{WallClock, ZoneRefused};
 
 impl<H: Host> Scheduler<H> {
     /// The random number generator, for the kernel's boot code to seed.
@@ -265,7 +265,7 @@ impl<H: Host> Scheduler<H> {
             match self.wall_clock.read(H::now()) {
                 Some(time) => {
                     self.wall_clock.count_read();
-                    [status::OK, time.wall, time.monotonic, time.info, time.boot, 0, 0, 0]
+                    [status::OK, time.wall, time.monotonic, time.info, time.boot, time.bound, time.zone, time.standing]
                 }
                 None => short([status::NOT_READY, 0, 0, 0]),
             }
@@ -281,6 +281,31 @@ impl<H: Host> Scheduler<H> {
                 return Err(status::INVALID);
             }
             DONE
+        });
+        self.complete(i, reply)
+    }
+
+    /// `TIME_SET_FROM`.
+    pub(super) fn time_set_from(&self, i: usize, args: [u64; WORDS]) -> Flow {
+        let [slot, wall, from, bound, zone, rest @ ..] = args;
+        let reply = self.service(i, slot, rights::WRITE, Service::WallClock).and_then(|_| {
+            if rest.iter().any(|&word| word != 0) {
+                return Err(status::INVALID);
+            }
+            if wall != 0 {
+                if !self.wall_clock.set_from(wall, H::now(), from, bound, zone) {
+                    return Err(status::INVALID);
+                }
+                return DONE;
+            }
+            if from != 0 || bound != 0 {
+                return Err(status::INVALID);
+            }
+            match self.wall_clock.set_zone(zone) {
+                Ok(()) => DONE,
+                Err(ZoneRefused::NoTime) => Err(status::NOT_READY),
+                Err(ZoneRefused::NoZone) => Err(status::INVALID),
+            }
         });
         self.complete(i, reply)
     }

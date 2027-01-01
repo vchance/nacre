@@ -2298,6 +2298,7 @@ impl<H: Host> Scheduler<H> {
             call::CONSOLE_WRITE => self.console_program(i, args),
             call::TIME_READ => self.time_read(i, args[0]),
             call::TIME_SET => self.time_set(i, args[0], args[1]),
+            call::TIME_SET_FROM => self.time_set_from(i, args),
             call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
             call::CREATE if !create_flags(args[1], args[3]) => {
                 self.complete(i, Err(status::INVALID))

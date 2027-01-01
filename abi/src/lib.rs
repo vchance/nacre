@@ -442,13 +442,16 @@ pub mod call {
     /// but zero in the bytes of the words past `length` or in the two
     /// argument words after them, which are kept for later use.
     pub const ENTROPY_ADD: u64 = 40;
-    /// (clock) -> (wall, monotonic, info: bits of `super::time`, boot): the
+    /// (clock) -> (wall, monotonic, info: bits of `super::time`, boot, bound,
+    /// zone, standing): the
     /// wall-clock time, in nanoseconds of UTC since 1970-01-01T00:00:00 not
     /// counting leap seconds (Unix time); what `CLOCK` read at the same
     /// moment; where the time came from and how many times it was set; and
     /// the wall-clock time at which the monotonic clock read 0, as now
     /// believed. Needs `rights::READ`. `NOT_READY` if the machine has no
-    /// clock the kernel reads and none was set.
+    /// clock the kernel reads and none was set. The last three words are of
+    /// version 6.1 (`bound`, a zone word, `super::time::standing`); each is 0,
+    /// which says nothing is known, on a kernel before it.
     pub const TIME_READ: u64 = 41;
     /// (clock, wall): sets the wall-clock time to `wall` (as `TIME_READ`
     /// gives it) at this moment. Needs `rights::WRITE`, which a time service
@@ -756,6 +759,28 @@ pub mod call {
     /// table of domains or threads gave before; a full table of DMA spaces still
     /// answers `FULL`.
     pub const LIMITS: u64 = 69;
+
+    /// (clock, wall, source, bound, zone): `TIME_SET` that says where the time
+    /// came from and how good it is (version 6.1, feature
+    /// `super::feature::TIME_QUALITY`). The same right, `rights::WRITE`.
+    ///
+    /// `source` is `super::time::source::SET` (a person typed it), `NETWORK`,
+    /// `UNPROVEN` or `ZONE`; the sources of a boot reading are the kernel's and
+    /// are refused. `bound` is how far off the time may be, in nanoseconds, or
+    /// `super::time::BOUND_UNKNOWN`; the kernel grows it with age. `zone` is a
+    /// zone word (`super::time::zone_word`), `ZONE_CLEAR`, or 0 to leave the
+    /// zone as it is; with source `ZONE` there must be one afterwards. The
+    /// clock steps and counts the step as for `TIME_SET`.
+    ///
+    /// With `wall` 0, only the zone changes: `source` and `bound` are 0 and
+    /// `zone` is not; the time, its source and the count of steps stay.
+    /// `NOT_READY` if there is no time to keep. The zone of a time with source
+    /// `ZONE` was used to work it out and is not changed this way: set the
+    /// time again with the new zone, in one call (source `ZONE` with both).
+    ///
+    /// `INVALID` for anything else, a time `TIME_SET` does not take, or a
+    /// nonzero word past the fifth.
+    pub const TIME_SET_FROM: u64 = 70;
 }
 
 /// `call::PRINT`.
@@ -1039,7 +1064,8 @@ pub mod entropy {
     }
 }
 
-/// `call::TIME_READ` and `call::TIME_SET` (`docs/entropy-and-time.md`).
+/// `call::TIME_READ`, `call::TIME_SET` and `call::TIME_SET_FROM`
+/// (`docs/entropy-and-time.md`).
 pub mod time {
     /// The low bits of the info word: where the time came from.
     pub const SOURCE_MASK: u64 = 0xff;
@@ -1053,8 +1079,63 @@ pub mod time {
         pub const CMOS: u64 = 2;
         /// An Arm PL031 named by the device tree, read once at boot.
         pub const PL031: u64 = 3;
-        /// `TIME_SET`.
+        /// `TIME_SET`, or `TIME_SET_FROM` for a time a person typed.
         pub const SET: u64 = 4;
+        /// An authenticated network time (`TIME_SET_FROM`, version 6.1).
+        pub const NETWORK: u64 = 5;
+        /// A network time anyone on the way could have changed.
+        pub const UNPROVEN: u64 = 6;
+        /// The machine's clock, read with a zone the owner gave. Given is not
+        /// checked.
+        pub const ZONE: u64 = 7;
+    }
+    /// The sixth result of `TIME_READ` when nothing says how far off the time
+    /// may be.
+    pub const BOUND_UNKNOWN: u64 = 0;
+    /// How fast a known bound grows: one part in this many of its age, 100
+    /// parts per million.
+    pub const BOUND_GROWTH: u64 = 10_000;
+    /// A zone is at most this many minutes either side of UTC.
+    pub const ZONE_MINUTES_MAX: i64 = 1440;
+    /// What a zone word adds to the minutes, so that 0 says none was given.
+    pub const ZONE_BIAS: i64 = 2000;
+    /// The zone word of `TIME_SET_FROM` that takes the zone away.
+    pub const ZONE_CLEAR: u64 = 1;
+
+    /// The zone word of `minutes` east of UTC.
+    pub const fn zone_word(minutes: i16) -> u64 {
+        (minutes as i64 + ZONE_BIAS) as u64
+    }
+
+    /// The minutes east of UTC a zone word says; `None` for a word that says
+    /// none.
+    pub const fn zone_minutes(word: u64) -> Option<i16> {
+        if word >= (ZONE_BIAS - ZONE_MINUTES_MAX) as u64 && word <= (ZONE_BIAS + ZONE_MINUTES_MAX) as u64 {
+            Some((word as i64 - ZONE_BIAS) as i16)
+        } else {
+            None
+        }
+    }
+
+    /// The eighth result of `TIME_READ`: what a boot reading rests on, as the
+    /// kernel's log says it. `NONE` for a clock that has nothing to say (an
+    /// Arm PL031) and once the time has been set.
+    pub mod standing {
+        pub const NONE: u64 = 0;
+        /// The CMOS clock alone: no firmware time to hold against it.
+        pub const CMOS_ALONE: u64 = 1;
+        /// The CMOS clock; the firmware's time had a zone and agrees.
+        pub const CONFIRMED: u64 = 2;
+        /// The CMOS clock; the firmware's time agrees and had no zone.
+        pub const UNCONFIRMED: u64 = 3;
+        /// The firmware's time, with its zone.
+        pub const FIRMWARE_ZONED: u64 = 4;
+        /// The firmware's time, which had no zone.
+        pub const FIRMWARE_UNZONED: u64 = 5;
+        /// The firmware's zoned time; the CMOS clock does not agree.
+        pub const DISAGREES_ZONED: u64 = 6;
+        /// The firmware's unzoned time; the CMOS clock does not agree.
+        pub const DISAGREES_UNZONED: u64 = 7;
     }
     /// Where the count of `TIME_SET` calls is in the info word.
     pub const STEPS_SHIFT: u32 = 8;
@@ -1118,7 +1199,7 @@ pub mod message {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 6;
-pub const VERSION_MINOR: u64 = 0;
+pub const VERSION_MINOR: u64 = 1;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1202,6 +1283,9 @@ pub mod feature {
     /// `LIMITS` (call 69), and the counts of the fixed tables a budget has
     /// (version 6.0).
     pub const LIMITS: u64 = 262144;
+    /// `TIME_SET_FROM` (call 70), and the bound, zone and standing of
+    /// `TIME_READ` (version 6.1).
+    pub const TIME_QUALITY: u64 = 524288;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -1221,7 +1305,8 @@ pub mod feature {
         | REGIONS
         | DEADLINE
         | DONATION
-        | LIMITS;
+        | LIMITS
+        | TIME_QUALITY;
 }
 
 /// `call::LIMITS`: a word of three counts.

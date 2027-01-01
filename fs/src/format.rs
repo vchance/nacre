@@ -6,6 +6,7 @@
 //! reads outside its input, and each refuses what the format note's section
 //! 13 says a reader must refuse.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -403,6 +404,35 @@ impl TimeKind {
     /// Whether a time of this kind is to be shown with a mark.
     pub fn doubtful(self) -> bool {
         !matches!(self, Self::HardwareZone | Self::Network)
+    }
+}
+
+/// What is to be said of a commit's time: its kind, and where something says one, how far off it may be in seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeSaid {
+    /// What the clock rested on.
+    pub kind: TimeKind,
+    /// The bound on its error.
+    pub bound: Option<u64>,
+}
+
+impl From<TimeKind> for TimeSaid {
+    fn from(kind: TimeKind) -> Self {
+        Self { kind, bound: None }
+    }
+}
+
+/// The largest bound a note holds: ten digits.
+const BOUND_MOST: u64 = 9_999_999_999;
+
+impl TimeSaid {
+    /// The note of the commit; empty where nothing is known.
+    pub fn note(self) -> String {
+        let word = self.kind.note();
+        match self.bound {
+            Some(bound) if !word.is_empty() => format!("{word},±{}s", bound.min(BOUND_MOST)),
+            _ => word.into(),
+        }
     }
 }
 

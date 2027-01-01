@@ -284,8 +284,10 @@ the host tool's, do not):
 | `time=net` | from the network, authenticated |
 
 After the word may stand `,±Ns`, a bound on the error: `N` is 1 to 10 decimal
-digits, in seconds (`time=net,±1s`; `±` is U+00B1). Nothing else may. Nothing
-writes a bound yet, and today's reader checks its form and does not use it.
+digits, in seconds (`time=net,±1s`; `±` is U+00B1). Nothing else may. The disk's
+file service writes it where the clock's reading has a bound (rounded up to a
+second, and no more than 9999999999); a reader checks its form and today does
+not use it. A source of time that the writer does not know gets no note.
 
 - The note is a claim by whoever wrote the commit, not proof. No decision that
   drops or keeps data rests on it.

@@ -38,10 +38,10 @@ impl<D: nacre_fs::BlockDevice + Clone> Rig<D> {
     fn clock(&self) -> Clock {
         let wall = EPOCH + (self.now / SECOND) as i64;
         if let Some(ahead) = self.read_ahead {
-            return Clock::from_wall(self.now, [7; 16], Some(wall + ahead), TimeKind::Hand);
+            return Clock::from_wall(self.now, [7; 16], Some(wall + ahead), TimeKind::Hand.into());
         }
         Clock {
-            time: self.kind,
+            time: self.kind.into(),
             monotonic: self.now,
             wall: if self.confirmed { WallClock::Confirmed(wall) } else { WallClock::Unconfirmed },
             stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(wall) },
@@ -2178,6 +2178,41 @@ fn gone(rig: &mut Rig<MemDevice>, slot: usize, dir: u64) -> Vec<String> {
         }
         after = if words[2] & proto::GONE_CUT == 0 { String::new() } else { last };
         cursor = words[2];
+    }
+}
+
+/// Every source `TIME_READ` can give has its note, and one it cannot give yet claims nothing.
+#[test]
+fn every_source_of_the_clock_has_its_note() {
+    use abi::time::{source, standing};
+    use nacre_files::service::said_of;
+    let note = |from, rests, bound| said_of(from, rests, bound).note();
+    for from in [source::FIRMWARE, source::CMOS] {
+        for rests in [standing::NONE, standing::CMOS_ALONE, standing::UNCONFIRMED, standing::FIRMWARE_UNZONED, standing::DISAGREES_ZONED, standing::DISAGREES_UNZONED, 99] {
+            assert_eq!(note(from, rests, None), "time=hw", "{from} {rests}");
+        }
+        for rests in [standing::CONFIRMED, standing::FIRMWARE_ZONED] {
+            assert_eq!(note(from, rests, None), "time=hw-zone", "{from} {rests}");
+        }
+    }
+    for (from, said) in [
+        (source::PL031, "time=hw"),
+        (source::ZONE, "time=hw-zone"),
+        (source::SET, "time=hand"),
+        (source::NETWORK, "time=net"),
+        (source::UNPROVEN, "time=net-unproven"),
+        (source::NONE, ""),
+        (8, ""),
+        (255, ""),
+    ] {
+        assert_eq!(note(from, standing::CONFIRMED, None), said, "{from}");
+    }
+    // The bound is said in whole seconds, never less than it is, and what is written is read back.
+    assert_eq!(note(source::NETWORK, 0, Some(1)), "time=net,±1s");
+    assert_eq!(note(source::NETWORK, 0, Some(1_500_000_000)), "time=net,±2s");
+    assert_eq!(note(99, 0, Some(1)), "");
+    for bound in [None, Some(1), Some(u64::MAX)] {
+        assert_eq!(TimeKind::of_note(&note(source::UNPROVEN, 0, bound)), TimeKind::Unproven);
     }
 }
 

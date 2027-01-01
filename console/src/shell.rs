@@ -62,6 +62,9 @@ run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
+run --input <file> </path> a file of the pool, up to 4M, handed to it whole, to read
+run --output <file> </path> a file of the pool it makes of one output, up to 4M,
+                     only if it ends with exit code 0; not with --policy
 run --policy <file> </path> [args]  what it gets is in a policy file, and in no
                      other option: it is shown, and asked about each time
     --var name=value goes with it, for ${name} in the file
@@ -69,8 +72,8 @@ inspect --policy <file> </path>  the same, shown only
 a --lib file, like the program's own, is taken as it is at the start; a library
 on the list is Nacre's own checked copy
 a compiled WebAssembly component (.cwasm, told by its content) is run by
-/bin/wasm-run, with the same options and the rights of this run only; it needs
---mem 8M or more
+/bin/wasm-run, with the same options and the rights of this run only; it has
+8 MiB unless --mem says more (less than 8M is refused)
 ";
 
 /// And with files too: the list of who may use which shared library
@@ -240,6 +243,10 @@ pub struct Launch<'a> {
     pub space: Option<u64>,
     /// `--lib`: the shared libraries it is handed, filled from the front.
     pub libs: [Option<&'a str>; LIBS],
+    /// `--output`: the file of the pool the program's output is made into when it ends with exit code 0, and not otherwise.
+    pub output: Option<&'a str>,
+    /// `--input`: the file of the pool the program is handed whole, to read, under the name `input`.
+    pub input: Option<&'a str>,
 }
 
 impl Launch<'_> {
@@ -392,6 +399,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let mut libs = [None; LIBS];
     let (mut writes, mut mebibytes) = (0u8, None);
     let (mut policy, mut vars) = (None, [None; VARS]);
+    let (mut output, mut input) = (None, None);
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
@@ -412,6 +420,29 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 if program == "--write" {
                     writes |= 1 << n;
                 }
+            }
+            "--output" if output.is_none() => {
+                let path = words.needed()?;
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
+                }
+                // A file of the pool, with a name that may be made: not a volume's, which is the stick's.
+                let at = made(path)?;
+                if at.volume.is_some() {
+                    return Err(ParseError::Output);
+                }
+                output = Some(path);
+            }
+            "--input" if input.is_none() => {
+                let path = words.needed()?;
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
+                }
+                // A file of the pool to be read whole.
+                if a_file(path)?.volume.is_some() {
+                    return Err(ParseError::Output);
+                }
+                input = Some(path);
             }
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
@@ -453,12 +484,16 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     while words.name()?.is_some() {}
     if policy.is_some() || vars[0].is_some() {
         // What was accepted would not be what is in the file.
-        let alone = mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && is_path(program);
+        let alone = mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
         let policy = policy.filter(|_| alone).ok_or(ParseError::Policy)?;
         return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false }));
     }
+    // The output is made by a program of a file: the programs of the image have no start block of their own to carry it.
+    if (output.is_some() || input.is_some()) && !is_path(program) {
+        return Err(ParseError::Output);
+    }
     Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
-        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs })
+        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input })
     } else {
         Command::Run(program)
     })
@@ -669,6 +704,8 @@ pub enum ParseError {
     Var,
     /// `inspect` without a policy.
     Inspect,
+    /// `--output` or `--input` with a volume's name, or for a program of the image.
+    Output,
 }
 
 impl ParseError {
@@ -688,11 +725,12 @@ impl ParseError {
             ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
-            ParseError::Option => "run has --mem and --space, once, --read and --write, 4 together, and --lib, 4 times",
+            ParseError::Option => "run has --mem, --space, --input and --output, once, --read and --write, 4 together, and --lib, 4 times",
             ParseError::Space => "--space goes with --write and is 1M to 4G",
-            ParseError::Policy => "--policy says all a program gets: only --var goes with it, and the program is a file, /path",
+            ParseError::Policy => "--policy says all a program gets: only --var goes with it (not --input or --output either), and the program is a file, /path",
             ParseError::Var => "--var takes name=value, 4 times, each name once; ${plugin_dir} is always the program's folder",
             ParseError::Inspect => "inspect --policy <file> </path> [args]",
+            ParseError::Output => "--output and --input, once each, go with a program that is a file, /path, and name a file of the pool, with no volume's name",
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
