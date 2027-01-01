@@ -392,3 +392,32 @@ tests cannot run and are on it. libtest brings one crate from crates.io that the
 of the folder; it is in the library's own lock file).
 
 
+
+### 10.2 Tools from crates.io: which crates do not know a new system (found 2027-01-01, not decided)
+
+The first tool tried, `hexyl` 0.17.0 (a hex dump of files), was built unchanged as a program of `rust-std/`: the crate from its
+archive, its archive's lock file (less what only its tests use), `--locked` (draft PR #296, closed unmerged, its branch stays).
+It does not compile for `target_os = "nacre"`: `errno` 0.3.9 chooses its `sys` module by `cfg(target_os)` and has no arm for an
+unknown system (`error[E0583]: file not found for module sys`). The build stopped there, so more of the same may follow.
+
+**Which crates.** Those that reach the operating system through a list of the systems they know: `libc` (which names each
+system's types and functions), `errno`, `rustix` (and `linux-raw-sys` below it), and what stands on them: `terminal_size` takes
+`rustix` on every system that is not Windows, so clap's `wrap_help` does. A crate that uses only `std` compiles as it is, and so
+do crates that use only `core` and `alloc`; in hexyl's tree the proc macros, `syn`, `quote`, `proc-macro2`, `anyhow`, `thiserror`
+and `unicode-ident` were compiled before the stop (as the build's output showed), and a build script that only probes the
+compiler runs too. A tool that is to build unchanged has no `libc`, `rustix`, `errno`, `nix` or the like in its tree for a
+system that is not Windows, and no crate that asks for one.
+
+**Two more things of that lock**, found on the way and not about Nacre: the archive's lock file is the author's, made long
+before, and has one crate under the licence `Unicode-DFS-2016` (`unicode-ident` 1.0.13, which `deny.toml` does not allow; it
+allows `Unicode-3.0`) and `anyhow` 1.0.91 with an open unsoundness advisory (RUSTSEC-2026-0190). A tool is taken with a lock
+file that passes `cargo-deny` as it is.
+
+**The three ways to get such a crate to build**, not chosen here:
+1. An arm upstream: the crate's owners learn `target_os = "nacre"` (a pull request to `errno`, `rustix`, `libc`). It is the only
+   way that leaves the source as crates.io has it; it depends on them and on the release that carries it.
+2. A patch of ours: a copy of the crate under `third_party/` (or a `[patch]` entry) with an arm for Nacre, checked against its
+   archive apart from the patch (docs/third-party.md). It builds now, and is ours to keep up with each release.
+3. `target_family`: a family that the crates already name (`unix`) for the target, so that they choose their Unix arm. What the
+   arm then asks of the system (`libc`'s names, `rustix`'s system calls or its `libc` backend) is then ours to answer, and a
+   crate that trusts `unix` for more than Nacre has would fail when it runs, not when it is built.

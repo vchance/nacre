@@ -1,14 +1,15 @@
 //! What an operating system error number is: the numbers of C's `errno` that
 //! the file layer gives (`posix-logic/src/errno.rs`, picolibc's values), so that
-//! `std::fs` says what C says (docs/plan-rust-std.md, S2). `errno()` is 0: there
-//! is no variable; every error comes with its number.
+//! `std::fs` says what C says (docs/plan-rust-std.md, S2). Every error comes with its
+//! number; `errno()` (what `io::Error::last_os_error()` reads) is the number of the last one the file layer made, as C's
+//! variable is, and 0 before there was one. A program has one thread, so one number is enough.
 
 use crate::fmt;
 use crate::io::ErrorKind;
 use crate::sys::pal::posix::errno::*;
 
 pub fn errno() -> i32 {
-    0
+    crate::sys::fs::last_errno()
 }
 
 pub fn is_interrupted(code: i32) -> bool {
