@@ -613,7 +613,7 @@ def notices(program):
     def files_of(folder):
         return sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
 
-    def families(folder):
+    def families(folder, name):
         """What says that two crates are of one project: the repository (its host, owner and name, without a path below it), and the authors
         with the licence expression stated."""
         manifest = read(os.path.join(folder, "Cargo.toml"))
@@ -624,6 +624,8 @@ def notices(program):
         authors = re.search(r'(?ms)^authors = (\[.*?\])', manifest)
         if authors:
             found.append((authors[1], licence(folder)))
+        # A crate of a family of crates (`cranelift-…`) that says neither: the name's first word and the licence stated.
+        found.append((name.split("-")[0], licence(folder)))
         return found
 
     # The archive of some crates holds no licence file, because the repository keeps it once for all of its crates (Wasmtime's): such a crate
@@ -631,11 +633,11 @@ def notices(program):
     lent = {}
     for (name, version), folder in compiled:
         if files_of(folder):
-            for key in families(folder):
+            for key in families(folder, name):
                 lent.setdefault(key, (name, version, folder))
     for (name, version), folder in compiled:
         files, source, note = files_of(folder), folder, ""
-        lenders = [lent[key] for key in families(folder) if key in lent] if not files else []
+        lenders = [lent[key] for key in families(folder, name) if key in lent] if not files else []
         if lenders:
             lender = lenders[0]
             source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same project)"
