@@ -473,7 +473,7 @@ impl Reports {
                 continue;
             }
             if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
-                self.answer_eject(true, got.message.words[0] != 0);
+                self.answer_eject(false, got.message.words[0] != 0);
                 continue;
             }
             let status = if got.badge == 0 && got.message.label == nacre_stick::op::OPEN { why } else { Status::NoSession };
@@ -571,7 +571,7 @@ impl Reports {
                 continue;
             }
             if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
-                self.answer_eject(false, got.message.words[0] != 0);
+                self.answer_eject(true, got.message.words[0] != 0);
                 continue;
             }
             let opens = got.badge == 0 && got.message.label == nacre_stick::op::OPEN;
