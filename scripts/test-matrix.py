@@ -7926,7 +7926,107 @@ def limits_case(elf, large):
     return files, script_of
 
 
-POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
+def posix_output_case(elf):
+    """`run --input` and `run --output` (docs/design-posix.md, the start block's version 3): the file is made whole, or not at all."""
+    cap = 4 << 20
+    files = {"bin/check": elf, "bin/wasm-run": b"not a runner, only a name", "in/words": b"hello input\n", "in/huge": bytes(cap + 1),
+             "out/keep": b"kept\n", "out/old": b"old contents\n"}
+    script = [
+        (["nacre shell; type help", "> "], "run --output /out/made /bin/check output ok\r"),
+        ([f"output object {cap + 8} bytes, room {cap}", "check exited with code 0", "check: wrote 13 bytes to /out/made (made)", "> "], "show /out/made\r"),
+        (["hello output", "> "], "run --output /out/made /bin/check output ok\r"),
+        (["check: wrote 13 bytes to /out/made (replaced)", "> "], "run --output /out/x /bin/check output exit\r"),
+        # Any other end writes nothing, and says so.
+        (["check exited with code 1", "check: nothing was written to /out/x: it did not end with exit code 0", "> "], "show /out/x\r"),
+        (["no such file", "> "], "run --output /out/crash /bin/check output crash\r"),
+        (["check crashed", "check: nothing was written to /out/crash", "> "], "run --output /out/over /bin/check output over\r"),
+        (["check exited with code 0", f"it gave a length of {cap + 1} bytes, and the most is {cap}", "> "], "show /out/over\r"),
+        (["no such file", "> "], "run --output /out/none /bin/check output none\r"),
+        # No length put: not a file of zeros.
+        (["check exited with code 0", "check: the program put nothing into its output; nothing was written to /out/none", "> "], "show /out/none\r"),
+        (["no such file", "> "], "run --output /nofolder/x /bin/check output ok\r"),
+        # The target is looked at before the start: nothing started, nothing said of an exit.
+        (["--output /nofolder/x: ", "> "], "run --output /bin/check /bin/check output ok\r"),
+        (["--output /bin/check would replace the program itself: refused", "> "], "run --output /bin/../bin/wasm-run /bin/check output ok\r"),
+        (["would replace the WebAssembly runner: refused", "> "], "run --output /out/keep/ /bin/check output ok\r"),
+        (["a file is wanted", "> "], "run --output /out /bin/check output ok\r"),
+        (["--output /out: ", "> "], "run --input /in/words --output /out/up /bin/check output copy\r"),
+        (["input 12 bytes", "check: wrote 12 bytes to /out/up (made)", "> "], "show /out/up\r"),
+        (["HELLO INPUT", "> "], "run --input /in/words --output /in/words /bin/check output copy\r"),
+        # The same file in and out: read whole before, written at the end, and the file written then is what stays.
+        (["check: wrote 12 bytes to /in/words (replaced)", "> "], "show /in/words\r"),
+        (["HELLO INPUT", "> "], "run --input /in/huge /bin/check output copy\r"),
+        (["--input /in/huge: too large an input: 4 MiB at most", "> "], "run --input /in/words /bin/check output copy\r"),
+        # An input with no output is a start with one more file and the block of version 1.
+        (["no handle named output", "check exited with code 3", "> "], "run --policy /etc/none.toml --output /out/p /bin/check\r"),
+        (["--policy says all a program gets", "> "], None),
+    ]
+    return files, script
+
+
+def posix_output_more_case(elf):
+    """More of `--output` and `--input`: what the shell refuses before a start, and the programs that stay while others go on."""
+    cap = 4 << 20
+    files = {"bin/check": elf, "bin/wasm-run": b"not a runner, only a name", "in/words": b"hello input\n", "in/empty": b"",
+             "in/five": bytes(5 << 20), "out/kept": b"kept\n", "output": b"a file named output", "input": b"a file named input"}
+    held = "console taken back"
+    # The host waits for the whole line, not `type_script`, which finds a line also with other text between its letters: Ctrl-] typed
+    # too early takes the console from the program in the middle of a write, and the write then fails.
+    def stays(text, n):
+        return ([], ("wait", lambda: text().count("startcheck: holding") >= n))
+
+    def later(seconds):
+        """The host waits this long (the program that stays ends by itself, with the console taken back: it can say nothing)."""
+        mark = []
+        def ready():
+            mark.append(time.monotonic()) if not mark else None
+            return time.monotonic() - mark[0] >= seconds
+        return ("wait", ready)
+
+    steps = lambda text: [
+        (["nacre shell; type help", "> "], "keep /out/kept\r"),
+        ([], "run --output /out/kept /bin/check output ok\r"),
+        (["--output /out/kept: that file is kept", "> "], "run --output /.nacre/x /bin/check output ok\r"),
+        (["--output /.nacre/x: what is in .nacre is the shell's", "> "], "run --output /x/../.nacre/x /bin/check output ok\r"),
+        (["--output /x/../.nacre/x: what is in .nacre is the shell's", "> "], "run --input /in/five --output /out/a /bin/check output copy\r"),
+        # A size between 4 MiB and 8 MiB is refused before anything is mapped, as one of 4 MiB + 1 is.
+        (["--input /in/five: too large an input: 4 MiB at most", "> "], "run --input /in/empty --output /out/e /bin/check output copy\r"),
+        (["input 0 bytes", "check: wrote 0 bytes to /out/e (made)", "> "], "run --read output --output /out/n /bin/check output ok\r"),
+        (["--output hands over a handle named output", "> "], "run --read input --input /in/words /bin/check output copy\r"),
+        # A start that is refused leaves nothing for the next program: /in/words is no program, and `access` of the next shows none of it.
+        (["--input hands over a handle named input", "> "], "run --output /out/stale /in/words\r"),
+        (["not a program", "> "], "run --mem 8M --read /in/words /bin/check wait\r"),
+        ([], ("wait", lambda: text().count("startcheck: waiting") >= 1)),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["2 check", "read  /in/words", "> "], "end 2\r"),
+        (["ended 2", "> "], "run --mem 8M --output /out/h /bin/check output hold\r"),
+        # A program that stays: the console is taken back, `access` shows where its output goes, and `end` writes nothing.
+        stays(text, 1),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["3 check", "output (written when it ends with code 0)  /out/h", "> "], "end 3\r"),
+        (["check: nothing was written to /out/h: it did not end with exit code 0", "> "], "run --mem 8M --input /in/words --output /out/w /bin/check output brief\r"),
+        stays(text, 2),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["4 check", "input (read)  /in/words", "output (written when it ends with code 0)  /out/w", "> ",
+          # It ends by itself with the console elsewhere: the file is made by the next command that looks at the files.
+          ], later(9)),
+        ([], "show /out/w\r"),
+        (["check: wrote 13 bytes to /out/w (made)", "hello output", "> "], "run --mem 8M --output /out/p /bin/check output brief\r"),
+        stays(text, 3),
+        ([], "\x1d"),
+        # `off` names what would be lost; a program that ends after it has its output lost, with the reason.
+        ([held, "> "], "off\r"),
+        (["5 check is still running, with an output waiting for a file", "`end 5` loses it too", OFF_SAFE, "> "], later(9)),
+        ([], "access\r"),
+        (["check: its output is lost: files are off until the next start", "> "], None),
+    ]
+    return files, steps
+
+
+POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case}
 
 
@@ -8086,6 +8186,8 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
+        problems.append("`access` showed the output of a start that was refused")
     if what.startswith("limits"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
@@ -17599,6 +17701,8 @@ def main():
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
+        posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
