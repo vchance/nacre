@@ -1191,6 +1191,11 @@ pub trait System: Write {
     /// Starts a program of a file, or one with arguments or memory of its
     /// own choosing, and returns its number. One that could not be started
     /// says why.
+    /// The memory the shell could give now, in MiB, said with a start that it had no room for; none where nobody can tell.
+    fn free_mib(&mut self) -> Option<usize> {
+        None
+    }
+
     fn launch(&mut self, _launch: Launch<'_>) -> Result<u32, Failure> {
         Err(Failure::Said("there is no file system"))
     }
@@ -1385,14 +1390,14 @@ pub fn execute(
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(failed) => outcome(system, Err(failed)),
+            Err(failed) => not_started(system, failed),
         },
         Ok(Command::Policy(asked)) => match system.policy(asked) {
             Ok(number) => {
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(failed) => outcome(system, Err(failed)),
+            Err(failed) => not_started(system, failed),
         },
         Ok(Command::End(number)) => match system.end(number) {
             Ok(()) => writeln!(system, "ended {number}"),
@@ -1446,6 +1451,26 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
 }
 
 /// Prints a line that says something went wrong.
+/// What follows a refusal for memory: how much there is, and what else is paid for out of it.
+pub struct FreeNow(pub usize);
+
+impl core::fmt::Display for FreeNow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, ". {} MiB of the shell's memory is free now: running programs, the program's file, --input and --output come out of the same memory", self.0)
+    }
+}
+
+/// Why `run` started nothing. Every refusal for memory says how much is free, from wherever it came.
+fn not_started(system: &mut impl System, failed: Failure) -> core::fmt::Result {
+    if let Failure::Said(why) = failed
+        && why.starts_with("no room")
+        && let Some(free) = system.free_mib()
+    {
+        return complain(system, format_args!("{why}{}", FreeNow(free)));
+    }
+    outcome(system, Err(failed))
+}
+
 fn complain(system: &mut impl System, what: core::fmt::Arguments<'_>) -> core::fmt::Result {
     writeln!(system, "{ERROR}{what}{PLAIN}")
 }

@@ -21,7 +21,7 @@ use console::policy::Asked;
 use console::date::Settings;
 #[cfg(feature = "stick-save")]
 use console::shell::Sources;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, FreeNow, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -1676,7 +1676,7 @@ impl Jobs {
             console::policy::resolve(typed, &mut at).map_err(Refusal::Said)?;
             let file = match storage::read_input(at.trim_start_matches('/'), FILES, interrupt, INPUT_AT, INPUT_MOST as u64) {
                 Ok(file) => file,
-                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}"))),
+                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256)))),
                 Err(Refusal::Said(why)) => return Err(self.cannot(format_args!("--input {typed}: {why}"))),
                 Err(other) => return Err(other),
             };
@@ -1716,11 +1716,11 @@ impl Jobs {
         }
         let bytes = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
         let Ok(memory) = user::allocate(bytes.div_ceil(4096)) else {
-            return Err(self.cannot(format_args!("{no_room}")));
+            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
         };
         if user::map(memory, OUTPUT_AT.at(bytes)).is_err() {
             let _ = delete(memory);
-            return Err(self.cannot(format_args!("{no_room}")));
+            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
         }
         // SAFETY: the object is mapped writable there, and nothing else touches it before the program has it. The size of the whole
         // object is what the program reads first: its room is that less 8, and the word is above any length it may give, so that a
@@ -1730,7 +1730,7 @@ impl Jobs {
         let kept = derive(memory, rights::READ | rights::WRITE, 0);
         let _ = delete(memory);
         let Ok(kept) = kept else {
-            return Err(self.cannot(format_args!("{no_room}")));
+            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
         };
         self.next_io.1 = Some(at.clone());
         *output = Some(Output { memory: kept, path: at });
@@ -1877,19 +1877,12 @@ impl Jobs {
             output,
         };
         self.kept_back = false;
-        match self.take_on(&start) {
-            Ok(number) => Ok(number),
-            Err(RunError::NoRoom) if self.kept_back => Err(Refusal::Said(NOT_ASKED)),
-            Err(RunError::NoRoom) => {
-                let why = if component && launch.mem.is_none() { NO_ROOM_COMPONENT } else { NO_ROOM };
-                let free = free_pages() / 256;
-                match writeln!(self, "{ERROR}{why}. {free} MiB of the shell's memory is free now: running programs, the program's file, --input and --output come out of the same memory{PLAIN}") {
-                    Ok(()) => Err(Refusal::Reported),
-                    Err(_) => Err(Refusal::Print),
-                }
-            }
-            Err(other) => Err(run_said(other)),
-        }
+        self.take_on(&start).map_err(|error| match error {
+            RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
+            RunError::NoRoom if component && launch.mem.is_none() => Refusal::Said(NO_ROOM_COMPONENT),
+            RunError::NoRoom => Refusal::Said(NO_ROOM),
+            other => run_said(other),
+        })
     }
 }
 
@@ -2294,6 +2287,10 @@ impl System for Jobs {
             return Err(RunError::NoRoom);
         };
         self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None })
+    }
+
+    fn free_mib(&mut self) -> Option<usize> {
+        Some(free_pages() / 256)
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
