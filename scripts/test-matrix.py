@@ -11532,7 +11532,7 @@ def run_wasm_tools(machine, name, log, timeout):
     hexyl = "run --mem 10M --read /in /bin/tools/hexyl.cwasm"
     large = machine.get("large_shell")
     if large:
-        # On the shell of 64 MiB jaq runs. What --mem it needs is measured here: the same small program with each of these, and the log says which ran.
+        # On the shell of 64 MiB jaq runs. Its --mem was measured once (9M runs, 8M does not, file in place; design 13.1): here 9M is refused by the shell, 10M runs.
         jaq = "run --read /in /bin/tools/jaq.cwasm -M"  # -M: no colour codes between the bytes of an answer
         at = lambda megabytes: jaq.replace("run ", f"run --mem {megabytes}M ")
         commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
@@ -22808,7 +22808,7 @@ def result_lines(r):
 
 
 PRINTING = threading.Lock()
-# Held while a machine that uses the host's time or TLS server runs.
+# Held while the network-time machine runs.
 HOST_TO_ITSELF = threading.Lock()
 
 
@@ -22817,9 +22817,9 @@ def run_all(chosen, args):
 
     def booted(w):
         machine, attempt = w
-        # A machine with a time or TLS server on the host (`tls`) shares UDP 123, TCP 4460 and /etc/hosts with every other copy of such a machine,
-        # so two of them never run at once, whatever `--jobs` and `--repeat` say.
-        alone = HOST_TO_ITSELF if machine.get("tls") else contextlib.nullcontext()
+        # The network-time machine (`tls="time"`) uses UDP 123, TCP 4460 and /etc/hosts of the host, so two copies of it never run at once,
+        # whatever `--jobs` and `--repeat` say (the other TLS machines report a port of their own).
+        alone = HOST_TO_ITSELF if machine.get("tls") == "time" else contextlib.nullcontext()
         with alone, cores.take(machine["cores"]):
             result = stack_checked(run_caught(machine, attempt, args.timeout if machine["supported"] else 20))
         # Said as soon as it is known (a part that is cut off at its time still says what it had); all of them are said again, together, at the end.

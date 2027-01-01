@@ -121,11 +121,11 @@ const COMPONENT_LEAST: usize = 8 << 20;
 /// may be (`storage::PROGRAM_MOST`).
 const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
 const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
-/// What a run of a compiled component needs in `--mem` beyond a floor (`COMPONENT_LEAST`), as a line through two measured programs (run with the
-/// file where it lies, the floor of the shell lowered to 1 MiB): hexyl, a file of 1.6 MiB, ran in 5M and not in 4M; jaq, 6.5 MiB, ran in 9M and not in 8M
-/// (it needed 15M when the runner copied the file). So `FIXED + 0.9 * file` (4 MiB + 5.85 MiB = 9.85 MiB for jaq, rounded up to 10M, a margin
-/// of one) is the least for a file, and at least `COMPONENT_LEAST`. The line is through two programs only: another may need more, and says so itself.
-/// The file itself is the shell's, and is not in `--mem`.
+/// What a run of a compiled component needs in `--mem`, as a line chosen a little above two measured programs (run with the file where it lies, the
+/// floor of the shell lowered to 1 MiB): hexyl, a file of 1.6 MiB, ran in 5M and not in 4M; jaq, 6.5 MiB, ran in 9M and not in 8M (it needed 15M when
+/// the runner copied the file). `FIXED + 0.9 * file` is 5.4 and 9.85 MiB for them, rounded up to whole MiB, and at least `COMPONENT_LEAST`. The line
+/// rests on two programs, and jaq was measured on `-n "1 + 2"`, which reads nothing: a program with real input needs more heap, and says so itself.
+/// The file is the shell's and is not in `--mem`.
 const COMPONENT_FIXED: usize = 4 << 20;
 /// The runner's own file and its start, read out of the shell's memory, beside the file and `--mem`.
 const RUNNER_START: usize = 2 << 20;
@@ -389,7 +389,7 @@ struct OnStick {
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
-const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB (twice its file and 4 MiB for a large one) when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB (for a large one, 2 MiB more than the least it needs: 4 MiB and nine tenths of its file) when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
 const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
 
@@ -2892,11 +2892,11 @@ impl System for Jobs {
                         let least = component_least(file.bytes);
                         let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
-                            // Said nothing: the least and 2 MiB over it, and not less than 8 MiB (hexyl keeps its 8 MiB; jaq, 6.5 MiB, gets 12 MiB, with 2
+                            // Said nothing: 2 MiB over what the line gives (`component_least` before its floor), and not less than 8 MiB (hexyl keeps its 8 MiB; jaq, 6.5 MiB, gets 12 MiB, with 2
                             // over the 10 that `component_least` gives and 3 over the 9 it needed when measured), but not more than the shell has left
                             // after the file and the runner's own file and start (`RUNNER_START`; programs already running are not counted, so with some
                             // running the default may be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
-                            let wanted = (COMPONENT_LEAST.max(least + (2 << 20))).div_ceil(1 << 20) << 20;
+                            let wanted = (COMPONENT_LEAST.max(COMPONENT_FIXED + file.bytes / 10 * 9 + (2 << 20))).div_ceil(1 << 20) << 20;
                             let room = (total.saturating_sub(file.bytes + RUNNER_START) >> 20) << 20;
                             pages = wanted.min(room).max(least) / 4096;
                         }

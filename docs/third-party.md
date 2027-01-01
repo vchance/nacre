@@ -417,7 +417,7 @@ see that what people really use runs on Nacre. Nothing of them is in the reposit
     `opt-level="s"` given on the command line (`cargo install --config`; the source and the crate's `Cargo.toml` are not changed). As its authors ship it the
     compiled program is 8,662,400 bytes (8.26 MiB), over the 8 MiB that the shell reads and that the WebAssembly runner now takes (`nacre_start::COMPONENT_MOST`);
     built for size it is 6,790,344 bytes (6.48 MiB). The runs that measured it: 53149017596 and 53154418521.
-    Run on a shell of 64 MiB (a machine with 512 MiB or more of memory free at start; run 53176948669, `x86-full-wasm-tools-large`), **the least `--mem` that runs jaq is 15M** (measured at
+    Run on a shell of 64 MiB (a machine with 512 MiB or more of memory free at start; run 53176948669, `x86-full-wasm-tools-large`), **the least `--mem` that runs jaq was 15M** (before #347, when the runner copied the file; 9M since, see design-wasm-direct.md 13.1) (measured at
     1 MiB steps: 14M, 13M and 12M fail with `memory allocation of 12288 bytes failed`). On a shell of 16 MiB it is refused with "this computer has too little memory".
 - **What is kept:** nothing. The boot reads the result from the runner's temporary folder; the tools are not a program of Nacre, are not
   handed out, and their dependencies are not in `Cargo.lock`, `deny.toml` or `THIRD-PARTY-NOTICES`. Whoever hands such a program out needs the notices
