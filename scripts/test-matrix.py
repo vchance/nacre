@@ -7608,7 +7608,14 @@ def run_pearl_cycles(machine, name, log, timeout):
                     answered("alias", ["there are no aliases"], absent=("evil",))
                     answered("policy list", [], absent=("cannot be read", "evil"))
                     answered("library list", [], absent=("cannot be read",))
+                    # An alias given to the stick is the stick's: it names it while it is there, and is not anything else when it is not.
+                    answered(f"alias usbcopy {volume}", ["usbcopy is"])
+                    answered("alias", ["usbcopy"], absent=("evil",))
+                elif cycle > 1:
+                    answered("files usbcopy:", ["hello.txt"])
                 unplug("pearl")
+                if cycle == 1:
+                    answered("files usbcopy:", ["is not here"])
             plug("pearl")
             until(served, PEARL_CYCLES + 1)
             time.sleep(3.5)
@@ -7624,6 +7631,7 @@ def run_pearl_cycles(machine, name, log, timeout):
             until(served, PEARL_CYCLES + 2)
             time.sleep(3.5)
             answered(f"files {volume}", ["hello.txt"])
+            answered("files usbcopy:", ["hello.txt"])
             text = whole()
             if re.search(r"turned off: the stick's driver failed too often", text):
                 problems.append("the port of the Pearl stick was turned off")
@@ -21036,9 +21044,9 @@ def stack_checked(result):
     said_deepest = re.findall(r"root: (?:supervisor )?stack: (\d+) of (\d+) bytes used at the deepest so far", text)
     for used, size in said_deepest:
         if int(used) == 0:
-            result["problems"].append(f"the root task's stack line says 0 of {size} bytes: nothing was measured")
+            result["problems"].append(f"a stack line says 0 of {size} bytes (root has 24576, a supervisor 65536): nothing was measured")
         elif int(used) * 4 > int(size) * 3:
-            result["problems"].append(f"the root task's stack went deeper than three quarters: {used} of {size} bytes")
+            result["problems"].append(f"a stack went deeper than three quarters: {used} of {size} bytes (root has 24576, a supervisor 65536)")
     if result["machine"]["name"] in STACK_MEASURED and not lines_found(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
         result["problems"].append("the root task said nothing about how deep its stack went")
     return result

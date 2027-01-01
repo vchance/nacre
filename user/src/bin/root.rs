@@ -83,8 +83,8 @@ fn check_stack() {
     static SAID: AtomicBool = AtomicBool::new(false);
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
-    let before = HIGH.fetch_max(used as u64, Relaxed);
-    if SAY_MARKS.load(Relaxed) && (before == 0 || (used > 8192 && used as u64 / 1024 > before / 1024)) {
+    let before = HIGH.fetch_max(used, Relaxed);
+    if SAY_MARKS.load(Relaxed) && (before == 0 || (used > 8192 && used / 1024 > before / 1024)) {
         println!("root: {}: {used} of {} bytes used at the deepest so far", whose(), pages * 4096);
     }
     if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {
