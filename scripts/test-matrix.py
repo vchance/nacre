@@ -7136,6 +7136,50 @@ def run_shell_date(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def clock_rate_machine():
+    """How fast the guest's clock runs against the host's: the shell's `date` twice, a host-timed wait between, on five boots
+    (the kernel measures its counter's frequency at each boot against a window of 10 ms of the interval timer)."""
+    return dict(shell_files_machine(), name="x86-full-clock-rate", runner=run_clock_rate, timeout=1200,
+                note="the guest's clock against the host's over 150 s, five boots: a rate that is off by more than 0.1% is said")
+
+
+def run_clock_rate(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    texts, problems = [], []
+    for number in range(1, 6):
+        marks = []
+        script = [
+            (["nacre shell; type help", "> "], "date\r"),
+            (["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)),
+            ([], ("wait", lambda: time.sleep(150) or True)),
+            ([], "date\r"),
+            (["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)),
+            ([], None),
+        ]
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, 600, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        stamps = [calendar.timegm(time.strptime(m, "%Y-%m-%d %H:%M:%S")) for m in re.findall(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC$", text, re.MULTILINE)]
+        if problem:
+            problems.append(f"boot {number}: {problem}")
+        if len(stamps) >= 2 and len(marks) == 2:
+            guest, host = stamps[1] - stamps[0], marks[1] - marks[0]
+            rate = (guest - host) / host * 100
+            calibrated = re.findall(r"(?:TSC|tsc)[^\n]*", text)[:1]
+            problems.append(f"boot {number}: the guest's {guest} s were the host's {host:.2f} s: {rate:+.2f}% {calibrated}")
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def run_shell_files(machine, name, log, timeout):
     """The boots of `shell_files_machine`: the shell's commands on files, each
     boot ended by killing QEMU, and the host's own look at the disk after each."""
@@ -20737,7 +20781,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
