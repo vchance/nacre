@@ -19036,7 +19036,9 @@ def read_screen(picture, console_too=True):
 
 # Typed at a PC with no serial port, each with what the screen then shows.
 SCREEN_SCRIPT = [
-    (None, ["nacre shell; type help\n>"]),
+    # The shell says the time it has, between its banner and the prompt, while the clock is not confirmed (`date.rs`, since 2026-12-31); the
+    # pieces are the banner with the line, and the line's end with the prompt: nothing else may stand between them.
+    (None, ["nacre shell; type help\ntime: ", "not confirmed: zone not known: may be hours off (date)\n>"]),
     ("help\r", ["stats       counters"]),
     # Backspace, on the screen too.
     ("lisx\x08t\r", ["> list\nprograms:"]),
