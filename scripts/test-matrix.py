@@ -7707,6 +7707,128 @@ def lib_little_left(process, log, timeout):
         return str(problem)
 
 
+# `policy allow` (docs/design-policy-file.md, section 5): what a program was allowed is used at a plain `run`, over a restart.
+ALLOW_SCRIPT = b"""local function try(path, mode)
+  local f = io.open(path, mode)
+  if not f then return "not there" end
+  if mode == "w" then f:write("made") f:close() return "written" end
+  local line = f:read("l")
+  f:close()
+  return line
+end
+print("src: " .. try("/src/a", "r"))
+print("out: " .. try("/out/made", "w"))
+os.exit(7)
+"""
+ALLOW_POLICY = ("[permissions]\nfs.read = [\"/src\", \"/tool.lua\"]\nfs.write = [\"/out\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
+ALLOW_USED = "lua runs with its policy: read /src, read /tool.lua, change /out"
+ALLOW_REASON = "the list of allowed policies cannot be read"
+
+
+def policy_allow_boots(elf):
+    """The boots of `x86-full-policy-allow`. The first: a no is nothing, a yes is kept, a plain run has the policy and says so,
+    `--bare` and any option do not, and the same file at another path does not either (and says where it is allowed). The second,
+    after a restart: the list is there; a program that is another file is refused, and the same file at the path is used again;
+    `policy remove` takes it back. The third: a list that cannot be read is said at each start, refuses `policy allow`, and
+    `policy remove all` sets it aside."""
+    files = {"bin/lua": elf, "bin/other": b"another file\n", "tool.lua": ALLOW_SCRIPT, "src/a": b"from src\n", "out/first": b"",
+             "etc/tool.toml": ALLOW_POLICY}
+    start = ["nacre shell; type help", "> "]
+    allow, plain = "policy allow /etc/tool.toml /bin/lua\r", "run /bin/lua /tool.lua\r"
+    bare = ["src: not there", "out: not there"]
+    question = ["/bin/lua may", "read             /src\n", "read             /tool.lua\n", "read and change  /out\n",
+                "if allowed, run /bin/lua starts with exactly this", "allow it from now on, without asking? y/n "]
+    first = [
+        (start, allow),
+        (question, "n\r"),
+        (["not allowed", "> "], "policy list\r"),
+        (["no policy is allowed", "> "], allow),
+        (question, "y\r"),
+        (["/bin/lua is allowed its policy: run /bin/lua uses it", "> "], "policy list\r"),
+        (["/bin/lua\n", "the file is the one that was allowed", "may reach  read /src, read /tool.lua, change /out", "> "], plain),
+        ([ALLOW_USED, "src: from src", "out: written", posix_said(1, "lua", 7), "> "], "run --bare --read /tool.lua /bin/lua /tool.lua\r"),
+        (["/bin/lua has an allowed policy, not used with --bare"] + bare + [posix_said(2, "lua", 7), "> "],
+         "run --read /tool.lua /bin/lua /tool.lua\r"),
+        (["/bin/lua has an allowed policy, not used with options on the line"] + bare + [posix_said(3, "lua", 7), "> "],
+         "copy /bin/lua /bin/lua2\r"),
+        (["copied", "> "], "run --read /tool.lua /bin/lua2 /tool.lua\r"),
+        (["allowed at /bin/lua, not here (/bin/lua2): starts with the console alone"] + bare + [posix_said(4, "lua", 7), "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    second = [
+        (start, "policy list\r"),
+        (["/bin/lua\n", "the file is the one that was allowed", "> "], plain),
+        ([ALLOW_USED, "src: from src", posix_said(1, "lua", 7), "> "], "copy /bin/lua /bin/keep\r"),
+        (["copied", "> "], "copy /bin/other /bin/lua\r"),
+        (["copied", "> "], "policy list\r"),
+        (["the file is not the one that was allowed", "> "], plain),
+        (["/bin/lua is not the file that was allowed its policy: it has changed since", "> "], "copy /bin/keep /bin/lua\r"),
+        (["copied", "> "], plain),
+        ([ALLOW_USED, "src: from src", posix_said(2, "lua", 7), "> "], "policy remove /bin/lua\r"),
+        (["/bin/lua is no longer allowed a policy", "> "], "policy list\r"),
+        (["no policy is allowed", "> "], "run --read /tool.lua /bin/lua /tool.lua\r"),
+        (bare + [posix_said(3, "lua", 7), "> "], "policy remove /bin/lua\r"),
+        (["no policy is allowed for that program", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    damaged = dict(files, **{".nacre/policies": b"nacre policies 1\nend 0000000000000000\n"})
+    third = [
+        (start, "run --read /tool.lua /bin/lua /tool.lua\r"),
+        (["the list of allowed policies cannot be read: starting with the console alone (policy remove all)"] + bare
+         + [posix_said(1, "lua", 7), "> "], allow),
+        ([ALLOW_REASON + ", so none is used", "policy remove all", "> "], "policy remove all\r"),
+        (["the list that could not be read is .nacre/policies.damaged", "> "], allow),
+        (question, "y\r"),
+        (["/bin/lua is allowed its policy", "> "], plain),
+        ([ALLOW_USED, "src: from src", posix_said(2, "lua", 7), "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    return [(files, first), (None, second), (damaged, third)]
+
+
+def run_policy_allow(machine, name, log, timeout):
+    """The boots of `x86-full-policy-allow`, on a scratch disk."""
+    elf = lua_elf()
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    copy = ".nacre/pol-" + hashlib.sha256(ALLOW_POLICY).hexdigest()
+    for number, (files, script) in enumerate(policy_allow_boots(elf), 1):
+        if files is not None:
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            posix_pool(disk, files)
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+        found += host_check(disk)
+        # `policy remove` took the copy, and a power cut leaves none that the list names.
+        if number == 2 and not problem and not host_reads_nothing(disk, copy):
+            found.append(f"{copy} is still there after policy remove")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def policy_allow_machine():
+    return dict(shell_files_machine(), name="x86-full-policy-allow", runner=run_policy_allow, c=True, libs=False,
+                note="`policy allow` keeps a policy: a plain `run` uses it over a restart, a changed program is refused, `--bare` and options do not use it")
+
+
 def lib_machine(what, note):
     name = f"x86-full-lib-{what}"
     # These have a stick too, and so the USB controllers of the `copy` lines.
@@ -18000,7 +18122,7 @@ def main():
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
-        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("policy", "`run --policy` shows what a file gives a program and asks; only `y` starts it"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("policy", "`run --policy` shows what a file gives a program and asks; only `y` starts it"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), policy_allow_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),

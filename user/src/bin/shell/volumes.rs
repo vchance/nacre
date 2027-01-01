@@ -150,6 +150,11 @@ pub enum Place {
     Stick { called: String, session: user::stick::Session },
 }
 
+/// What a stick is, as an alias keeps it: the same that `alias` is made from.
+pub fn named_of(session: &user::stick::Session) -> Named {
+    named_stick(session)
+}
+
 fn named_stick(session: &user::stick::Session) -> Named {
     let facts = session.facts();
     Named { identity: identity(facts), label: clean(chosen(&facts.label, facts.partition.as_bytes())) }

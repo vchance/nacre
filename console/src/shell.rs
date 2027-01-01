@@ -69,6 +69,13 @@ run --policy <file> </path> [args]  what it gets is in a policy file, and in no
                      other option: it is shown, and asked about each time
     --var name=value goes with it, for ${name} in the file
 inspect --policy <file> </path>  the same, shown only
+policy allow [--var name=value] <file> </path>  show it as inspect does, ask once,
+                     and remember: a plain run of that program then has it
+policy list          what was allowed: program, whether it is still that file,
+                     and what it may reach
+policy remove </path>|all  forget it (all also clears a list that cannot be read)
+run --bare </path>   start it with the console alone, whatever was allowed it;
+                     with any other option the remembered policy is not used either
 a --lib file, like the program's own, is taken as it is at the start; a library
 on the list is Nacre's own checked copy
 a compiled WebAssembly component (.cwasm, told by its content) is run by
@@ -148,6 +155,8 @@ pub enum Command<'a> {
     Launch(Launch<'a>),
     /// `run --policy` and `inspect`.
     Policy(Asked<'a>),
+    /// `policy list` and `policy remove`: what the owner said yes to (`docs/design-policy-file.md`, section 5).
+    Remembered(RememberedCommand<'a>),
     End(u32),
     Stats,
     /// Finish the files, before the power goes.
@@ -171,6 +180,14 @@ pub enum Command<'a> {
     /// The volume a path with no name is on from here; with none, the usual
     /// one.
     Default(Option<&'a str>),
+}
+
+/// `policy list` and `policy remove`; `policy allow` is [`Command::Policy`], asked as `inspect` is and remembered at the yes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RememberedCommand<'a> {
+    List,
+    /// The program's path, or `all`.
+    Remove(&'a str),
 }
 
 /// `alias` and `unalias` (`docs/design-volumes.md` 5).
@@ -249,9 +266,16 @@ pub struct Launch<'a> {
     pub output: Option<&'a str>,
     /// `--input`: the file of the pool the program is handed whole, to read, under the name `input`.
     pub input: Option<&'a str>,
+    /// `--bare`: the start is as if nothing were remembered of the program's policy.
+    pub bare: bool,
 }
 
 impl Launch<'_> {
+    /// Whether nothing is said beyond the program and its arguments: the start a remembered policy is used for.
+    pub fn plain(&self) -> bool {
+        self.mem.is_none() && self.reads[0].is_none() && self.libs[0].is_none() && self.space.is_none() && self.output.is_none() && self.input.is_none() && !self.bare
+    }
+
     pub fn is_file(&self) -> bool {
         is_path(self.program)
     }
@@ -386,6 +410,54 @@ pub(crate) fn library_path(path: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// What comes after `policy`.
+fn remembered<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
+    let mut vars = [None; VARS];
+    Ok(match words.next() {
+        None | Some("list") => {
+            words.next().map_or(Ok(()), |_| Err(ParseError::Extra))?;
+            Command::Remembered(RememberedCommand::List)
+        }
+        Some("remove") => {
+            let program = words.needed()?;
+            if words.next().is_some() {
+                return Err(ParseError::Extra);
+            }
+            if program != "all" {
+                a_file(program).ok().filter(|_| is_path(program)).ok_or(ParseError::Remember)?;
+            }
+            Command::Remembered(RememberedCommand::Remove(program))
+        }
+        Some("allow") => {
+            let mut policy = words.needed()?;
+            while policy == "--var" {
+                let (name, value) = words.needed()?.split_once('=').ok_or(ParseError::Var)?;
+                let free = vars.iter().position(Option::is_none).ok_or(ParseError::Var)?;
+                if !is_var(name) || vars.iter().flatten().any(|(before, _)| *before == name) {
+                    return Err(ParseError::Var);
+                }
+                vars[free] = Some((name, value));
+                policy = words.needed()?;
+            }
+            if policy.starts_with("--") {
+                return Err(ParseError::Dashes);
+            }
+            a_file(policy)?;
+            let program = words.needed()?;
+            if !is_path(program) {
+                return Err(ParseError::Policy);
+            }
+            a_file(program)?;
+            // No arguments: they are typed at each start.
+            if words.next().is_some() {
+                return Err(ParseError::Extra);
+            }
+            Command::Policy(Asked { policy, vars, program, arguments: "", look: false, allow: true })
+        }
+        Some(_) => return Err(ParseError::Remember),
+    })
+}
+
 /// What comes after `inspect`: as after `run`, with a policy.
 fn inspect<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     match run(words)? {
@@ -402,6 +474,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let (mut writes, mut mebibytes) = (0u8, None);
     let (mut policy, mut vars) = (None, [None; VARS]);
     let (mut output, mut input) = (None, None);
+    let mut bare = false;
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
@@ -446,6 +519,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 }
                 input = Some(path);
             }
+            "--bare" if !bare => bare = true,
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
@@ -486,16 +560,19 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     while words.name()?.is_some() {}
     if policy.is_some() || vars[0].is_some() {
         // What was accepted would not be what is in the file.
-        let alone = mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
+        let alone = !bare && mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
         let policy = policy.filter(|_| alone).ok_or(ParseError::Policy)?;
-        return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false }));
+        return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false, allow: false }));
+    }
+    if bare && !is_path(program) {
+        return Err(ParseError::Bare);
     }
     // The output is made by a program of a file: the programs of the image have no start block of their own to carry it.
     if (output.is_some() || input.is_some()) && !is_path(program) {
         return Err(ParseError::Output);
     }
     Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
-        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input })
+        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input, bare })
     } else {
         Command::Run(program)
     })
@@ -715,6 +792,10 @@ pub enum ParseError {
     Inspect,
     /// `--output` or `--input` with a volume's name, or for a program of the image.
     Output,
+    /// `--bare` for a program of the image.
+    Bare,
+    /// `policy` with what it does not take.
+    Remember,
 }
 
 impl ParseError {
@@ -740,6 +821,8 @@ impl ParseError {
             ParseError::Var => "--var takes name=value, 4 times, each name once; ${plugin_dir} is always the program's folder",
             ParseError::Inspect => "inspect --policy <file> </path> [args]",
             ParseError::Output => "--output and --input, once each, go with a program that is a file, /path, and name a file of the pool, with no volume's name",
+            ParseError::Bare => "--bare goes with a program that is a file, /path: it starts with the console alone, whatever policy was allowed it",
+            ParseError::Remember => "policy allow [--var name=value] <file> </path>, policy list, policy remove </path>|all",
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
@@ -946,6 +1029,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, ours(made(words.needed()?)?)?)),
         "run" => run(&mut words)?,
         "inspect" => inspect(&mut words)?,
+        "policy" => remembered(&mut words)?,
         "end" => {
             let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -1197,6 +1281,10 @@ pub trait System: Write {
     fn policy(&mut self, _asked: Asked<'_>) -> Result<u32, Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// `policy list` and `policy remove`, where there are files.
+    fn remembered(&mut self, _command: RememberedCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Reports the start of program `number`, after `run`. A system whose
     /// programs may write as soon as they run reports it itself, before they
     /// do, and does nothing here.
@@ -1391,6 +1479,10 @@ pub fn execute(
             }
             Err(failed) => outcome(system, Err(failed)),
         },
+        Ok(Command::Remembered(command)) => {
+            let done = system.remembered(command);
+            outcome(system, done)
+        }
         Ok(Command::End(number)) => match system.end(number) {
             Ok(()) => writeln!(system, "ended {number}"),
             Err(EndError::NoSuchProgram) => complain(system, format_args!("no program {number}")),

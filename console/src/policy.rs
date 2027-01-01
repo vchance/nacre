@@ -28,6 +28,8 @@ pub struct Asked<'a> {
     pub arguments: &'a str,
     /// `inspect`: it is shown, and nothing is started.
     pub look: bool,
+    /// `policy allow`: it is shown as for `inspect`, and asked; a yes is remembered, and nothing is started.
+    pub allow: bool,
 }
 
 /// Whether `name` can be a variable's that `--var` gives.
@@ -223,7 +225,7 @@ impl<'a> Policy<'a> {
                 writes |= 1 << n;
             }
         }
-        Some(Launch { program, arguments, mem: self.memory, reads, writes, space: self.space, libs, output: None, input: None })
+        Some(Launch { program, arguments, mem: self.memory, reads, writes, space: self.space, libs, output: None, input: None, bare: false })
     }
 }
 
@@ -458,6 +460,67 @@ impl Start<'_> {
     }
 }
 
+/// What a program is given, in a line: `read /src, change /out`, or `no files`. Its libraries are not said.
+pub fn say_reach<'g>(out: &mut impl Write, given: impl IntoIterator<Item = (How, &'g str)>) -> fmt::Result {
+    let mut any = false;
+    for (how, at) in given {
+        let how = match how {
+            How::Read => "read",
+            How::Change => "change",
+            How::Library | How::Listed => continue,
+        };
+        out.write_str(if any { ", " } else { "" })?;
+        write!(out, "{how} ")?;
+        path(out, at)?;
+        any = true;
+    }
+    if !any {
+        out.write_str("no files")?;
+    }
+    Ok(())
+}
+
+impl Start<'_> {
+    /// The one line at a start with a remembered policy: `tool runs with its policy: read /src, change /out`.
+    pub fn brief(&self, out: &mut impl Write) -> fmt::Result {
+        let name = self.program.rsplit(['/', ':']).next().unwrap_or(self.program);
+        path(out, name)?;
+        out.write_str(" runs with its policy: ")?;
+        say_reach(out, self.given.iter().map(|given| (given.how, given.path)))?;
+        out.write_str("\n")
+    }
+}
+
+/// A stick volume a policy or its program names.
+#[derive(Clone, Copy, Debug)]
+pub struct Volume<'s> {
+    /// As the policy names it.
+    pub name: &'s str,
+    pub label: &'s str,
+    /// As an alias keeps it (`alias::write_identity`).
+    pub identity: &'s str,
+    /// Plugged in now.
+    pub here: bool,
+}
+
+/// The volumes of a policy, for the question at `policy allow` (`asking`) and for `policy list`: each with its label and identity, and
+/// that a full copy of a stick cannot be told apart from it (`docs/design-volumes.md`, 5.3).
+pub fn say_volumes(out: &mut impl Write, volumes: &[Volume<'_>], asking: bool) -> fmt::Result {
+    for (at, volume) in volumes.iter().enumerate() {
+        write!(out, "  {:<17}", if at == 0 { "volumes" } else { "" })?;
+        path(out, volume.name)?;
+        out.write_str(" = ")?;
+        path(out, volume.label)?;
+        out.write_str(" (")?;
+        path(out, volume.identity)?;
+        out.write_str(if volume.here { "), plugged in now\n" } else { "), not plugged in\n" })?;
+    }
+    if !volumes.is_empty() && asking {
+        writeln!(out, "  {:<17}a stick is known by its label and identity: a full copy of it cannot be told apart from it", "")?;
+    }
+    Ok(())
+}
+
 /// A path as it is shown: whole, what is not printable ASCII as `\xNN`, and
 /// so a blank at either end or beside another, which could be taken for the
 /// list's own. With other blanks it is in quotes.
@@ -520,6 +583,8 @@ impl<W: Write> Write for Rows<'_, W> {
 
 /// The question before a start.
 pub const QUESTION: &str = "start it? y/n ";
+/// And at `policy allow`.
+pub const ALLOW_QUESTION: &str = "allow it from now on, without asking? y/n ";
 /// The one line that is yes to it.
 pub const YES: &[u8] = b"y\n";
 
