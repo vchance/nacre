@@ -7870,6 +7870,98 @@ def std_random_case(elf):
     return {"bin/files": elf}, script
 
 
+def std_jsonxf_elf():
+    """rust-std/jsonxf: jsonxf 1.1.1 from crates.io, unchanged, built with `std` for Nacre (scripts/rust-std.py)."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "jsonxf")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()[-1]
+        with open(made, "rb") as f:
+            return f.read()
+
+
+def std_jsonxf_reference():
+    """The same crate, version and lock file built for this machine: what `jsonxf` says on Linux. Its path."""
+    target = os.path.join(OUT, "jsonxf-host")
+    folder = os.path.join(ROOT, "rust-std", "jsonxf")
+    env = {name: os.environ[name] for name in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR") if name in os.environ}
+    env["RUSTUP_AUTO_INSTALL"] = "0"
+    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "jsonxf@1.1.1", "--target-dir", target], cwd=folder, env=env,
+                   check=True, stdout=subprocess.DEVNULL)
+    return os.path.join(target, "release", "jsonxf")
+
+
+def std_jsonxf_doc():
+    """A JSON document of about 20 KB: nesting, escapes, unicode, numbers and a long list."""
+    return json.dumps({"name": "nacre", "ok": True, "none": None, "pi": 3.14159, "big": 12345678901234567890,
+                       "text": "line\nbreak \"quoted\" tab\t \u00e9\u4e2d\U0001f600 slash\\",
+                       "nested": {"a": [1, 2, {"b": [[], {}, [[]]]}], "empty": {}},
+                       "list": list(range(2000))}, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+# What each run of x86-full-std-jsonxf hands `jsonxf` and what the same version makes of it on this machine, for
+# `std_jsonxf_check`: (name, arguments, file it writes or None, the bytes that go to the console or None).
+STD_JSONXF = {}
+
+STD_JSONXF_SMALL = b'{"a":[1,2,{"b":null}],"c":"x"}'
+
+
+def std_jsonxf_case(elf):
+    """jsonxf 1.1.1 reads a file of a folder and writes one, minimises, indents by a string of its own, takes its input as an
+    argument, and says the file it was not given is not there; each is compared, byte for byte, with the same version
+    run on this machine (`std_jsonxf_check`)."""
+    reference = std_jsonxf_reference()
+    doc = std_jsonxf_doc()
+    # (name, arguments, the file it writes)
+    runs = [("pretty", ["-i", "/in/doc.json", "-o", "/out/pretty.json"], "pretty.json"),
+            ("minimal", ["-m", "-i", "/in/doc.json", "-o", "/out/min.json"], "min.json"),
+            ("tab", ["-t", "ab", "-i", "/in/small.json", "-o", "/out/tab.json"], "tab.json"),
+            ("console", ["-i", "/in/small.json"], None),
+            ("string", ["-s", "[1,2,[3]]"], None),
+            ("missing", ["-i", "/in/none.json"], None)]
+    STD_JSONXF.clear()
+    with tempfile.TemporaryDirectory() as folder:
+        os.makedirs(os.path.join(folder, "in"))
+        for name, data in (("doc.json", doc), ("small.json", STD_JSONXF_SMALL)):
+            with open(os.path.join(folder, "in", name), "wb") as f:
+                f.write(data)
+
+        def here(argument):
+            return (argument.replace("/in/doc.json", f"{folder}/in/doc.json").replace("/in/small.json", f"{folder}/in/small.json")
+                    .replace("/out/", f"{folder}/"))
+
+        for name, args, written in runs:
+            done = subprocess.run([reference, *map(here, args)], capture_output=True, cwd=folder)
+            data = None
+            if written:
+                with open(os.path.join(folder, written), "rb") as f:
+                    data = f.read()
+            STD_JSONXF[name] = (args, written, done.returncode, done.stdout + done.stderr, data)
+    lines = []
+    for number, (name, args, written) in enumerate(runs, 1):
+        prefix = "run --mem 8M /bin/jsonxf " if name == "missing" else "run --mem 8M --read /in --write /out /bin/jsonxf "
+        lines.append((prefix + " ".join(args), posix_said(number, "jsonxf", STD_JSONXF[name][2])))
+    assert all(len(typed) < 250 for typed, _ in lines), "a typed line is at most 256 bytes"
+    # Each run is typed once the one before it has ended and the prompt is back.
+    script = [(["nacre shell; type help", "> "], lines[0][0] + "\r")]
+    for (_, said), following in zip(lines, lines[1:] + [None]):
+        script.append(([said, "> "], following[0] + "\r" if following else None))
+    return {"bin/jsonxf": elf, "in/doc.json": doc, "in/small.json": STD_JSONXF_SMALL, "out/keep": b"kept\n"}, script
+
+
+def std_jsonxf_check(text, disk):
+    """What the boot said and wrote, against the same version on this machine: the files byte for byte, the console's lines
+    as they are (with the console's line ends), and the error of the file it was not given."""
+    problems = []
+    plain = text.replace("\r\n", "\n")
+    for name, (args, written, code, said, data) in STD_JSONXF.items():
+        if written:
+            problems += host_file_is(disk, "out/" + written, data)
+        elif said.decode("utf-8", "replace") not in plain:
+            problems.append(f"jsonxf {' '.join(args)}: the console did not say what the same version says on this machine: {said!r}")
+    return problems
+
+
 def std_files_lost_case(elf):
     """The file service ends under a write of a program built with `std` (the `full-crash` kernel does that at `END.FS!`):
     the write, the old handle and a new open answer EIO, `sync_all` says the loss once, and the program goes on to exit 0.
@@ -9072,7 +9164,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
 
 
@@ -9188,6 +9280,12 @@ def std_random_machine():
                 note="a program built with `std` draws real random bytes from the generator the shell lends it")
 
 
+def std_jsonxf_machine():
+    """jsonxf 1.1.1 (rust-std/jsonxf) from crates.io, unchanged, on the machine of the other programs that are files."""
+    return dict(shell_files_machine(), name="x86-full-std-jsonxf", runner=run_posix, what="std-jsonxf",
+                note="a tool from crates.io, built unchanged with `std`, says what the same version says on Linux, byte for byte")
+
+
 def std_tests_machine(name):
     """std's own tests of the boot `name`, on the machine of the other programs that are files: one program for each test target."""
     return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
@@ -9250,6 +9348,8 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
+    elif what == "std-jsonxf":
+        elf = std_jsonxf_elf()
     elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         elf = std_tests_elves(what[4:])
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
@@ -9374,6 +9474,8 @@ def run_posix(machine, name, log, timeout):
             problems.append("`library deny` did not read a program of 8 MiB")
     if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
+    if what == "std-jsonxf":
+        problems += std_jsonxf_check(text, disk)
     # With the USB controllers of a stick the shell's start has two places fewer (`FULL_USB_PLACES`): any machine that has a stick.
     floor = FULL_USB_PLACES if stick else machine["places"][1][0]
     problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
@@ -19346,6 +19448,7 @@ def main():
         std_machine(),
         std_files_machine(),
         std_random_machine(),
+        std_jsonxf_machine(),
         std_stick_machine(),
         *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),

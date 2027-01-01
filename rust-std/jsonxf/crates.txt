@@ -1,0 +1,5 @@
+# The crates of crates.io that jsonxf 1.1.1 is built from (a lock resolved by cargo on a runner): name, version, licence as each states it.
+getopts 0.2.24 MIT OR Apache-2.0
+jsonxf 1.1.1 MIT
+memchr 2.8.4 Unlicense OR MIT
+unicode-width 0.2.3 MIT OR Apache-2.0
