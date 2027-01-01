@@ -7007,7 +7007,7 @@ def posix_run_case(elf):
         (["ended 7", "> "], "run /bin/check print\r"),
         (["startcheck: print Some(NoCapability), write Some(Invalid)", posix_said(9, "check", 0), "> "], "run /bin/old\r"),
         # One left from before ABI 5.0 says why it does not start.
-        (["abi mismatch: kernel 6.0, program needs 4.5+", "10 old ended at its start; it may be built for another kernel version", "> "], "off\r"),
+        (["abi mismatch: kernel 6.1, program needs 4.5+", "10 old ended at its start; it may be built for another kernel version", "> "], "off\r"),
         ([OFF_SAFE, "> "], "run /bin/check\r"),
         ([OFF_FILES, "> "], None),
     ]
