@@ -7344,6 +7344,13 @@ def run_pearl_read(machine, name, log, timeout):
     put = subprocess.run([NACRE_FS, "put", cut, "big.bin", text], capture_output=True, text=True)
     if put.returncode != 0:
         return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    # A program to run from the stick, as a stick of FAT holds one (`run_full_volumes_run`), and one in a folder called `.nacre`.
+    with open(text, "wb") as f:
+        f.write(startcheck_elf())
+    for where in ("STARTCHK", ".nacre/STARTCHK"):
+        put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
+        if put.returncode != 0:
+            return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
     with open(cut, "rb") as source, open(made, "r+b") as out:
         out.seek(partition[0])
         out.write(source.read())
@@ -7442,7 +7449,11 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"copy {volume}missing.txt other.txt", [], absent=("copied ",))
             answered("files", ["copied.txt"], absent=("other.txt",))
             answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
-            answered(f"run {volume}hello.txt", ["Pearl stick"])
+            # A program of the stick is read once, whole, and started from what was read; not from its `.nacre`, and not a file that is none.
+            said = volume.rstrip(":")
+            answered(f"run {volume}STARTCHK exit 6", [f"started STARTCHK from {said}", "exited with code 6"])
+            answered(f"run {volume}.nacre/STARTCHK exit 6", ["not started from a stick's .nacre"], absent=("started STARTCHK",))
+            answered(f"run {volume}hello.txt", [], absent=("started hello",))
             # A copy of 6 MiB, with an older file of the name in the pool, cut off by pulling the stick after its first progress line
             # (the stick is read at 1 MiB a second, and a line comes every 2 s): the older file stays whole, and no part of the new one does.
             line = f"copy {volume}big.bin copied.txt"
