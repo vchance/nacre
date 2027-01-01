@@ -14629,9 +14629,11 @@ def run_policy_stick(machine, name, log, timeout):
         machine = dict(machine, command=machine["command"] + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
     policy = ("[permissions]\nfs.read = [\"/tool.lua\", \"photos:B.TXT\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
     made = policy.replace(b"photos:", called.encode() + b":")
+    # A path with no volume's name: the default's. The same name is in the pool, with other content.
+    by_default = ("[permissions]\nfs.read = [\"/B.TXT\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
     elf = lua_elf()
     files = {"bin/lua": elf, "bin/lua2": elf, "tool.lua": b"print('hello')\nos.exit(7)\n", "etc/stick.toml": policy, "etc/made.toml": made,
-             "out/first": b""}
+             "etc/default.toml": by_default, "B.TXT": b"from the pool\n", "out/first": b""}
     problems = []
 
     def script(b):
@@ -14678,7 +14680,7 @@ def run_policy_stick(machine, name, log, timeout):
         rights = "lua runs with its policy: read /tool.lua, read photos:B.TXT"
         run = "run /bin/lua /tool.lua"
         b.unnamed = False
-        b.answered("volumes", "Nacre pool, virtio disk")
+        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
         unplug("main")
         plug("s1", "one")
         b.answered(f"alias photos {called}", f"photos is {called}")
@@ -14710,6 +14712,11 @@ def run_policy_stick(machine, name, log, timeout):
         b.answered(f"alias photos {called}", f"photos is {called}")
         allow("policy allow /etc/stick.toml photos:LUA", "photos = ", "plugged in now")
         once("run photos:LUA /tool.lua", "LUA runs with its policy: read /tool.lua, read photos:B.TXT", "hello", "exited with code 7")
+        # The stick is the default when a policy is allowed that reads `/B.TXT`, which is the stick's then and the pool's later.
+        b.answered("default photos", "paths with no name are on")
+        allow(f"policy allow {pool}:etc/default.toml /LUA", "photos = ", "photos:B.TXT")
+        b.answered("default", "paths with no name are on the pool")
+        refused("run photos:LUA", "what its paths mean is not what they meant")
         unplug("s1")
         refused("run photos:LUA /tool.lua", "is not plugged in")
 
