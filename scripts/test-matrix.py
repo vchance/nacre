@@ -7516,7 +7516,13 @@ def std_files_lost_case(elf):
               (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
                 "reopened: error InputOutputError",
                 # The lost write is counted and the descriptor has not said it: an error, once; then ok.
-                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], "run --mem 8M --write /out /bin/files late\r"),
+              # The shell's grants outlive the service, so a program started now has folders again. Its service answers a
+              # write and ends; root says it has restarted the service (it revoked the old one's grants first) before the
+              # program's next write starts with a copy into a buffer that is no longer mapped. The program is still here
+              # afterwards, and the write is EIO: `guarded` recovered the fault (docs/plan-rust-std.md, section 10).
+              (["late: first write ok", "root: files restarted (instance ", "late: waited", "late: second write InputOutputError",
+                "late: still here", posix_said(2, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
@@ -8750,6 +8756,8 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "std-files-lost" and "files: ending after the answer, as the test asks" not in text:
+        problems.append("the file service did not end after its answer")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
