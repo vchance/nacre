@@ -117,7 +117,11 @@ fn fill(memory: u64, offset: u64, data: &[u8], writes: &[(u64, u64)]) -> Result<
     mapped.and(removed)
 }
 
-/// The pages of a child's first stack, as the kernel gives the root task.
+/// The pages of the first stack the kernel gives the root task (`core/src/scheduler.rs`): the USB path of a kernel
+/// without a supervisor of its own (the test kernels) took 15184 bytes of 16 KiB, so it has 24 KiB.
+pub const ROOT_STACK_PAGES: u64 = 6;
+
+/// The pages of a child's first stack.
 pub const STACK_PAGES: u64 = 4;
 
 /// The pages of the first stack of the file service, on a partition and on a

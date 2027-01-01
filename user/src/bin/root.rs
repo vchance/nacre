@@ -20,7 +20,7 @@ use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT, WRITE};
-use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
+use user::spawn::{DEEP_STACK_PAGES, Give, Program, ROOT_STACK_PAGES, STACK_PAGES, spawn_then, spawn_with};
 use user::{
     context_bind, context_set_reservation, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
@@ -50,19 +50,23 @@ const THREADS_SHARE: u64 = 500_000;
 user::program!(main);
 
 /// The pages of this program's first stack: the kernel's first program has
-/// 16 KiB, a supervisor it starts 64 KiB.
-static STACK: AtomicU64 = AtomicU64::new(STACK_PAGES);
+/// 24 KiB, a supervisor it starts 64 KiB.
+static STACK: AtomicU64 = AtomicU64::new(ROOT_STACK_PAGES);
 
 /// The deepest this program's first stack has been at the places that check it (`check_stack`), in bytes.
 static HIGH: AtomicU64 = AtomicU64::new(0);
-/// Set in a kernel with no shell: each new kibibyte of depth above 8 KiB is said, as [`say_stack`] says it, and the last line
+/// Set in a kernel with no shell: the first depth, and each new kibibyte of depth above 8 KiB, is said, as [`say_stack`] says it, and the last line
 /// is the boot's deepest.
 static SAY_MARKS: AtomicBool = AtomicBool::new(false);
 
 /// Says, once, the deepest use of the stack so far (the matrix reads it: `root: stack: N of M bytes`). Called where the
 /// shell starts, so that one line says it for a boot, not one per step.
 fn say_stack() {
-    println!("root: stack: {} of {} bytes used at the deepest so far", HIGH.load(Relaxed), STACK.load(Relaxed) * 4096);
+    // Measured here, not read from what the checks so far found: a boot that had not been checked yet said 0.
+    let pages = STACK.load(Relaxed);
+    let used = user::stack::used(pages);
+    let deepest = HIGH.fetch_max(used, Relaxed).max(used);
+    println!("root: stack: {deepest} of {} bytes used at the deepest so far", pages * 4096);
 }
 
 /// Says, once, that an eighth or less of this program's first stack was left
@@ -73,7 +77,7 @@ fn check_stack() {
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
     let before = HIGH.fetch_max(used as u64, Relaxed);
-    if SAY_MARKS.load(Relaxed) && used > 8192 && used as u64 / 1024 > before / 1024 {
+    if SAY_MARKS.load(Relaxed) && (before == 0 || (used > 8192 && used as u64 / 1024 > before / 1024)) {
         println!("root: stack: {used} of {} bytes used at the deepest so far", pages * 4096);
     }
     if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {

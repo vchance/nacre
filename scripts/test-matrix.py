@@ -20520,10 +20520,18 @@ def stack_checked(result):
     if said:
         result["problems"].append(f"saw '{said.group(0)}'")
     # Where the root task says how deep its first stack went (where the shell starts): three quarters of it at most.
-    # (A kernel with no shell says each new kibibyte above 8 KiB: the last line is its deepest.)
-    said_deepest = re.findall(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", log_text(result["log"]))
-    if said_deepest and int(said_deepest[-1][0]) * 4 > int(said_deepest[-1][1]) * 3:
-        result["problems"].append(f"the root task's stack went deeper than three quarters: {said_deepest[-1][0]} of {said_deepest[-1][1]} bytes")
+    # (A kernel with no shell says its first depth and each new kibibyte above 8 KiB: the last line is its deepest.)
+    # Every such line counts, the supervisors' too. A line that says 0 was not measured, and a boot of the root
+    # program with no such line was not checked: both fail.
+    text = log_text(result["log"])
+    said_deepest = re.findall(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", text)
+    for used, size in said_deepest:
+        if int(used) == 0:
+            result["problems"].append(f"the root task's stack line says 0 of {size} bytes: nothing was measured")
+        elif int(used) * 4 > int(size) * 3:
+            result["problems"].append(f"the root task's stack went deeper than three quarters: {used} of {size} bytes")
+    if not said_deepest and re.search(r"^(?:\S+\s+)?root: ", text, re.M) and result["machine"].get("supported", True):
+        result["problems"].append("the root task said nothing about how deep its stack went")
     return result
 
 
