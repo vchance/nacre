@@ -66,8 +66,6 @@ impl Jobs {
     /// absent and with no versions, then the list, replaced whole in one durable step; what the list throws away goes after. A power cut at
     /// any step leaves a list that is whole and a copy that is whole or absent or does not match its entry (which is then a miss), never
     /// half of either. Nothing is kept into a list that cannot be read.
-    // The first caller is `run` of a `.wasm` (stage T3 of the design).
-    #[allow(dead_code)]
     pub(super) fn keep_translation(&mut self, wasm: Hash, translator: Hash, bytes: &[u8], secs: u32, name: &str) -> Result<(), Refusal> {
         let Some(mut list) = self.load_translations()? else {
             return Err(self.tr_no(format_args!("{UNREADABLE}")));
@@ -98,6 +96,7 @@ impl Jobs {
         match command {
             TranslationCommand::List => self.translation_list(),
             TranslationCommand::Remove(which) => self.translation_remove(which),
+            TranslationCommand::Install => self.wasm_install(),
         }
     }
 
@@ -119,8 +118,9 @@ impl Jobs {
                 Err(other) => return Err(other),
             };
             let (digits, translator) = (list.digits(&entry.wasm), hex(&entry.translator));
+            let current = super::wasm_run::hashes().is_some_and(|(_, now)| now == entry.translator);
             self.tr_say(format_args!("{}  {digits}", entry.name))?;
-            self.tr_say(format_args!("  {} KiB, translated in {} s by translator {}; {state}", entry.size.div_ceil(1024), entry.secs, &translator[..8]))?;
+            self.tr_say(format_args!("  {} KiB, translated in {} s by translator {} ({}); {state}", entry.size.div_ceil(1024), entry.secs, &translator[..8], if current { "this Nacre's" } else { "stale: another translator's, made again at the next start" }))?;
         }
         self.tr_say(format_args!("{} of {ENTRIES_MOST} kept, {} KiB of {} MiB", list.entries().len(), list.bytes().div_ceil(1024), translations::BYTES_MOST >> 20))
     }
@@ -139,6 +139,14 @@ impl Jobs {
         };
         let (after, gone) = if which == "all" {
             (Translations::default(), list.entries().to_vec())
+        } else if which == "stale" {
+            // Those made by another translator than this Nacre's: they are made again at the next start.
+            let Some((_, current)) = super::wasm_run::hashes() else {
+                return Err(Refusal::Said("this Nacre was made without the WebAssembly translator: nothing is stale"));
+            };
+            let mut after = list.clone();
+            let gone = after.remove_stale(&current);
+            (after, gone)
         } else {
             let found = list.find_digits(which);
             let [one] = found.as_slice() else {
@@ -162,6 +170,9 @@ impl Jobs {
         for entry in &gone {
             let _ = storage::discard(FILES, SHELLS, &copy_of(&entry.wasm));
             self.tr_say(format_args!("{} is no longer kept; its next start translates it again", entry.name))?;
+        }
+        if which == "stale" && gone.is_empty() {
+            self.tr_say(format_args!("no kept translation is stale"))?;
         }
         Ok(())
     }

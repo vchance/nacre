@@ -21,6 +21,8 @@ DIRTY = {f"CARGO_FEATURE_{name}": "1" for name in (
     "NVME_WRITE", "FULL_NVME_WRITE", "NVME_ZERO", "FULL_NVME_CRASH", "FULL_CRASH", "USB_RESTART_TEST",
     "RESTART_TEST", "USB_REPORT", "USB_SAVE", "USB_WRITE", "USB_WRITE_TEST",
     "USB_REPORT_TEST", "RAMDISK_TEST", "FULL_NVME_MUTE_TEST")}
+# What a stray value of a caller's would be: the hashes of a WebAssembly runner and translator that no file beside the stick has.
+WASM = dict(NACRE_WASM_RUNNER_SHA256="ab" * 32, NACRE_WASM_TRANSLATE_SHA256="cd" * 32)
 GATE = dict(NACRE_NVME_SERIAL="NACRE-QEMU-0001", NACRE_NVME_NSID="1", NACRE_NVME_BLOCK="512",
             NACRE_NVME_FIRST="2048", NACRE_NVME_COUNT="65536")
 
@@ -52,6 +54,20 @@ def main():
         stick.check_full_image(reading, matrix)
     except stick.Refused as why:
         sys.exit(f"test-build-env: `full` built in a dirty environment: {why}")
+    # The image of a build that took such values from its environment is refused by the stick's check, and the stick's own builder (which keeps
+    # no NACRE_* variable) never takes them.
+    stray = build("full", dict(environment, **WASM))
+    try:
+        stick.check_full_image(stray, matrix)
+    except stick.Refused:
+        pass
+    else:
+        sys.exit("test-build-env: `--full` passed an image that holds the hashes of a WebAssembly runner and translator")
+    clean = build("full", stick.read_only_environment(dict(environment, **WASM)))
+    try:
+        stick.check_full_image(clean, matrix)
+    except stick.Refused as why:
+        sys.exit(f"test-build-env: `full` built as a stick builds it, with stray wasm hashes in the environment: {why}")
     window = dict(serial=GATE["NACRE_NVME_SERIAL"], nsid=1, block=512, first=2048, count=65536)
     writing = build("full-nvme-write", dict(stick.full_write_environment(environment, window), NACRE_FULL_REV=REVISION))
     try:

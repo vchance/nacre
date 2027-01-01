@@ -1022,4 +1022,10 @@ fn translation_commands() {
     }
     assert_eq!(parse(format!("translation remove {}", "a".repeat(65)).as_bytes()), Err(ParseError::Translation));
     assert_eq!(parse(b"translation frob"), Err(ParseError::Translation));
+    assert_eq!(parse(b"translation remove stale"), remove("stale"));
+    let install = Ok(Command::Translation(TranslationCommand::Install));
+    assert_eq!(parse(b"wasm install"), install);
+    assert_eq!(parse(b"wasm install now"), Err(ParseError::Extra));
+    assert_eq!(parse(b"wasm"), Err(ParseError::Missing));
+    assert_eq!(parse(b"wasm frob"), Err(ParseError::Wasm));
 }

@@ -138,6 +138,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // The hashes of the libraries the system ships, which the shell holds.
     println!("cargo:rerun-if-env-changed=NACRE_LIBC_SHA256");
     println!("cargo:rerun-if-env-changed=NACRE_LIBM_SHA256");
+    // And of the WebAssembly runner and translator (`user/src/bin/shell/wasm_run.rs`): set together, from the files that go beside the image.
+    println!("cargo:rerun-if-env-changed=NACRE_WASM_RUNNER_SHA256");
+    println!("cargo:rerun-if-env-changed=NACRE_WASM_TRANSLATE_SHA256");
     if cfg!(feature = "nvme-save") {
         features.extend(["--features", "nvme-save"]);
     }

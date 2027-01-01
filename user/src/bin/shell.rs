@@ -59,6 +59,8 @@ mod policy;
 mod remembered;
 #[path = "shell/translation.rs"]
 mod translation;
+#[path = "shell/wasm_run.rs"]
+mod wasm_run;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -101,6 +103,8 @@ const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 40
 /// Where the WebAssembly runner is while it is loaded (part 3 of `docs/design-wasm-programs.md`): a compiled component is in `IMAGE`, and
 /// is handed to the runner as a file.
 const RUNNER: Spot = user::spot!(0x4c00_0000, storage::PROGRAM_MOST as usize + 4096);
+/// Where the translator is read, to be started (`wasm_run.rs`), and the runner and the translator a stick is asked for.
+const TOOL: Spot = user::spot!(0x4f00_0000, storage::PROGRAM_MOST as usize + 4096);
 /// The one place the runner is found: a fixed path of the pool, never one that a person types or a file names.
 const RUNNER_PATH: &str = "/bin/wasm-run";
 /// The name a compiled component is handed to the runner under (`start::kind::FILE`): the first of the files, and not a path, so that
@@ -525,6 +529,8 @@ struct Jobs {
     /// The list of allowed policies as a plain start of a program found it, when the program's path was not on it: for the one that says
     /// where the same file is allowed (`remembered.rs`).
     policy_seen: Option<(nacre_linker::policies::Policies, alloc::string::String)>,
+    /// A start of a `.wasm` asked its policy question before it translated: whether the memory it has was the policy's, for `launch_file`.
+    policy_done: Option<bool>,
     /// The start being made is by an allowed policy: `access` says so.
     from_remembered: bool,
     /// The runner of compiled components as it was when it was last started in this boot: its size and its SHA-256, and how long
@@ -1863,7 +1869,7 @@ impl Jobs {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
         // Its memory is a policy file's word, not the person's.
-        let by_policy = self.showing.is_some();
+        let by_policy = self.policy_done.take().unwrap_or_else(|| self.showing.is_some());
         // Everything is read and checked, and what is handed over is there.
         if let Some(showing) = self.showing.take() {
             self.from_remembered = showing.remembered.is_some();
@@ -2357,6 +2363,8 @@ impl System for Jobs {
         let mut program = None;
         // The WebAssembly runner, read as a program is, if the file is a compiled component.
         let mut runner: Option<storage::ProgramFile> = None;
+        // A plain WebAssembly component, which is translated after the person's yes (`wasm_run.rs`).
+        let mut plain: Option<wasm_run::Plain> = None;
         // `--input`, read, and `--output`, made: the shell's capability of it and the file's path.
         let mut input: Option<storage::ProgramFile> = None;
         let mut output: Option<Output> = None;
@@ -2436,9 +2444,16 @@ impl System for Jobs {
                             showing.runner = true;
                         }
                     }
-                    nacre_start::wasm::File::Plain { component } => {
-                        let said = if component { nacre_start::wasm::PLAIN } else { nacre_start::wasm::PLAIN_MODULE };
-                        return Err(shell.cannot(format_args!("{said}")));
+                    nacre_start::wasm::File::Plain { component: true } => {
+                        // Every refusal that needs no work, and the runner, before anything is translated or kept.
+                        plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages)?);
+                        runner = Some(shell.read_wasm_tool(RUNNER, true)?);
+                        if let Some(showing) = &mut shell.showing {
+                            showing.runner = true;
+                        }
+                    }
+                    nacre_start::wasm::File::Plain { component: false } => {
+                        return Err(shell.cannot(format_args!("{}", nacre_start::wasm::PLAIN_MODULE)));
                     }
                     nacre_start::wasm::File::Native | nacre_start::wasm::File::Other => {
                         // Those of the owner's list first: they may need the system's.
@@ -2495,6 +2510,25 @@ impl System for Jobs {
                 let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
+            // A plain component: the person's yes first (the policy's question), then the kept translation or a new one, and what was
+            // checked is what the runner is given.
+            if let (Some(plain), Some(runner)) = (&plain, &runner) {
+                let by_policy = self.showing.is_some();
+                if let Some(showing) = self.showing.take() {
+                    self.from_remembered = showing.remembered.is_some();
+                    self.wanted(showing, &[], pages)?;
+                }
+                let (translated, _fresh) = self.translation_of(plain, place)?;
+                // SAFETY: as for the program's file, at `RUNNER`.
+                let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
+                let mut with = alloc::vec![(COMPONENT, translated)];
+                with.extend_from_slice(&held);
+                self.policy_done = Some(by_policy);
+                let done = self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true, None);
+                self.policy_done = None;
+                let _ = delete(translated);
+                return done;
+            }
             // A compiled component is a file handed to the runner, the first of the files: the runner is what starts, with the arguments
             // as typed (the first is the component's path), the folders, the console and the budget of this run, and nothing else.
             if let Some(runner) = &runner {
@@ -2874,6 +2908,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         next_io: (None, None),
         showing: None,
         policy_seen: None,
+        policy_done: None,
         from_remembered: false,
         library_pending: None,
         time: date::State::default(),
