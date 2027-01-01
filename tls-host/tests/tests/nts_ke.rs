@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use nacre_nts::{Key, Secret, ke, seal};
-use nacre_tls::{Io, IoError, Limits, get};
+use nacre_tls::{Io, IoError, Limits, Refusal, get};
 use nacre_tls_host_tests::pki::{Alg, Node, chain};
 use nacre_tls_host_tests::{config_with, unix};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -54,8 +54,8 @@ impl Io for Server {
     }
 }
 
-#[test]
-fn the_keys_are_the_server_s_and_the_secret_is_gone() {
+/// A server for `time.test` that offers `protocols`, and the root that signed it.
+fn server(protocols: &[&[u8]]) -> (Server, Vec<u8>) {
     let root = Node::root("nts root", Alg::P256);
     let leaf = root.leaf(&["time.test"], Alg::P256, |_| {});
     #[allow(deprecated)] // no post-quantum groups: ours has none
@@ -69,11 +69,26 @@ fn the_keys_are_the_server_s_and_the_secret_is_gone() {
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der())),
         )
         .expect("a certificate and its key");
-    server.alpn_protocols = vec![ke::ALPN.to_vec()];
-    let mut server = Server { conn: ServerConnection::new(Arc::new(server)).expect("a server"), asked: Vec::new(), answered: false };
+    server.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    let conn = ServerConnection::new(Arc::new(server)).expect("a server");
+    (Server { conn, asked: Vec::new(), answered: false }, root.der)
+}
+
+#[test]
+fn nothing_is_asked_of_a_server_that_does_not_select_the_protocol() {
+    let (mut server, root) = server(&[]);
+    let config = config_with(&[&root], Some(unix(2027, 3, 1, 0))).for_key_establishment(Arc::new(Secret::new()));
+    let got = get(&config, "time.test", &mut server, &ke::request(), &Limits::DEFAULT, &mut |_| true);
+    assert!(matches!(got, Err(Refusal::Protocol(_))), "{got:?}");
+    assert_eq!(server.asked, b"");
+}
+
+#[test]
+fn the_keys_are_the_server_s_and_the_secret_is_gone() {
+    let (mut server, root) = server(&[ke::ALPN]);
 
     let secret = Arc::new(Secret::new());
-    let config = config_with(&[&root.der], Some(unix(2027, 3, 1, 0))).for_key_establishment(secret.clone());
+    let config = config_with(&[&root], Some(unix(2027, 3, 1, 0))).for_key_establishment(secret.clone());
     let mut got = Vec::new();
     let mut sink = |bytes: &[u8]| {
         got.extend_from_slice(bytes);

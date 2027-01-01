@@ -73,6 +73,7 @@ pub fn get(
         outgoing: vec![0u8; 4096],
         used: 0,
         sent: false,
+        selected: false,
         established: false,
         clear: Clear::new(),
         refusal: None,
@@ -122,6 +123,8 @@ struct Drive<'a> {
     outgoing: Vec<u8>,
     used: usize,
     sent: bool,
+    /// The server selected the protocol the configuration insists on, if any.
+    selected: bool,
     established: bool,
     /// What has come in the clear, judged as it arrived ([`Clear`]).
     clear: Clear,
@@ -160,6 +163,9 @@ impl Drive<'_> {
                 return Err(Refusal::Timeout(Phase::Handshake));
             }
 
+            // Read before the call that takes the connection: the request goes out only from a
+            // later state than the one that learnt the protocol (the Finished goes first).
+            self.selected = self.config.must_select.is_none_or(|wanted| conn.alpn_protocol() == Some(wanted));
             let UnbufferedStatus { discard, state } = conn.process_tls_records(buf.incoming.get_mut(..buf.filled).unwrap_or_default());
             let step = match state {
                 Ok(state) => self.step(state, io, sink),
@@ -265,6 +271,8 @@ impl Drive<'_> {
                 self.established = true;
                 if self.sent {
                     want_read = true;
+                } else if !self.selected {
+                    return Err(Refusal::Protocol("the server did not select the protocol".into()));
                 } else {
                     loop {
                         match st.encrypt(self.request, self.outgoing.get_mut(self.used..).unwrap_or_default()) {

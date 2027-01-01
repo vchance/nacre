@@ -294,6 +294,21 @@ test = false
 doc = false
 bench = false
 
+# NTS (docs/design-time.md 10): the two parsers of what a time server sends.
+[[bin]]
+name = "nts_ke"
+path = "fuzz_targets/nts_ke.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nts_ntp"
+path = "fuzz_targets/nts_ntp.rs"
+test = false
+doc = false
+bench = false
+
 [[bin]]
 name = "start"
 path = "fuzz_targets/start.rs"

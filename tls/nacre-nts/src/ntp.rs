@@ -68,17 +68,29 @@ pub struct Reply {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// Not an answer to this question, or not one at all: wait on.
+    /// Not an answer to this question, or not one at all.
     Other,
     /// Not authentic.
     Forged,
-    /// The server does not take the cookie (`NTSN`): establish keys again.
-    /// It is not authenticated, so it is no reason to give up.
+    /// The server does not take the cookie (`NTSN`). It is not authenticated,
+    /// so it is no reason to give up: if no authentic answer comes in the
+    /// time, establish keys again.
     Cookie,
-    /// A kiss-of-death, authentic: ask this server no more.
+    /// Authentic `DENY` or `RSTR`: ask this server no more.
     Stop,
-    /// The server says it has no good time.
+    /// Authentic `RATE`: ask less often.
+    Slower,
+    /// The server has no good time, or what it says cannot be.
     Unsynchronised,
+}
+
+impl Refused {
+    /// Whether the packet says nothing: anybody on the path can make one (the
+    /// identifier and the transmit time travel in the clear), so the caller
+    /// goes on waiting for the answer until the time for it is up.
+    pub fn wait_on(self) -> bool {
+        matches!(self, Refused::Other | Refused::Forged | Refused::Cookie)
+    }
 }
 
 /// A field at `at`: its kind, its body and where the next begins.
@@ -107,8 +119,8 @@ fn short(bytes: &[u8]) -> u64 {
 
 /// Reads the answer to `asked`.
 pub fn reply(packet: &[u8], asked: &Question, key: &Key) -> Result<Reply, Refused> {
-    // Mode 4 (server), answering our transmit time.
-    if packet.len() < HEADER || packet.len() > ANSWER_MOST || packet[0] & 7 != 4 || packet[24..32] != asked.transmit {
+    // Version 4, mode 4 (server), answering our transmit time.
+    if packet.len() < HEADER || packet.len() > ANSWER_MOST || packet[0] & 0x3f != 0x24 || packet[24..32] != asked.transmit {
         return Err(Refused::Other);
     }
     let kiss = (packet[1] == 0).then(|| &packet[12..16]);
@@ -129,7 +141,7 @@ pub fn reply(packet: &[u8], asked: &Question, key: &Key) -> Result<Reply, Refuse
             let inside = open(key, &[&packet[..at], nonce], sealed).ok_or(Refused::Forged)?;
             let mut within = 0;
             while let Some((kind, body, next)) = field_at(&inside, within) {
-                if kind == COOKIE && body.len() <= crate::ke::COOKIE_MOST && cookies.len() < crate::ke::COOKIES_MOST {
+                if kind == COOKIE && !body.is_empty() && body.len() <= crate::ke::COOKIE_MOST && cookies.len() < crate::ke::COOKIES_MOST {
                     cookies.push(body.to_vec());
                 }
                 within = next;
@@ -146,15 +158,20 @@ pub fn reply(packet: &[u8], asked: &Question, key: &Key) -> Result<Reply, Refuse
     if !authentic {
         return Err(if kiss == Some(b"NTSN") { Refused::Cookie } else { Refused::Forged });
     }
-    if kiss.is_some() {
-        return Err(Refused::Stop);
+    match kiss {
+        Some(b"DENY" | b"RSTR") => return Err(Refused::Stop),
+        Some(b"RATE") => return Err(Refused::Slower),
+        // Any other code: no time in this answer (RFC 5905 section 7.4).
+        Some(_) => return Err(Refused::Unsynchronised),
+        None => {}
     }
     // Leap indicator 3 is an unsynchronised server, as is a stratum past 15.
     if packet[0] >> 6 == 3 || packet[1] > 15 {
         return Err(Refused::Unsynchronised);
     }
     let (received, sent) = (time(&packet[32..40]), time(&packet[40..48]));
-    if sent < received {
+    // A zero timestamp is "none", not a day in 2036.
+    if sent < received || packet[32..40] == [0; 8] || packet[40..48] == [0; 8] {
         return Err(Refused::Unsynchronised);
     }
     let root = short(&packet[4..8]) / 2 + short(&packet[8..12]);

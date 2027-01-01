@@ -360,7 +360,7 @@ until the Pi 4 is a target for `full`.
 | Redirects | **`https` to `https` is followed** since 2026-12-29 ("Redirects as built"): at most 5, each hop a new connection with the whole of the checks. Never from `https` to `http`. A fetch that began with `http://` follows nothing and is told where the file is |
 | Sizes | One handshake message at most 65 535 bytes (rustls's own limit); the whole handshake at most 20 s (the same silence limit as now, and 15 s to connect); a record at most 16 KiB of plaintext; the content at most 16 MiB; the 10 minutes in all. A server that sends one-byte records is stopped by those limits, not by counting records |
 | Truncation | The end of the TCP connection **without** a `close_notify` is the error `Truncated`, not the end of the file. The trial caught this: its first version took the end for success and said "OK" to a cut answer (65 555 bytes of 100 000). With a `Content-Length` that is already complete, the shell may accept the early end; with none, it may not |
-| Other | No client certificates. No resumption, no 0-RTT, no session tickets kept. ALPN `http/1.1`. No certificate compression. No ECH. No logging of keys or of `Debug` of a session |
+| Other | No client certificates. No resumption, no 0-RTT, no session tickets kept. ALPN `http/1.1`. No certificate compression. No ECH. No logging of keys or of `Debug` of a session. One exception: for NTS key establishment only (`Config::for_key_establishment`) the exporter secret is handed, in memory, to `nacre-nts`, which takes no other and wipes it |
 
 ## 9. Tests (question 8)
 

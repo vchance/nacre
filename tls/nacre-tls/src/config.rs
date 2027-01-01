@@ -14,6 +14,8 @@ pub struct Config {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) floor: u64,
     anchors: Vec<rustls::pki_types::TrustAnchor<'static>>,
+    /// The protocol the server must select before anything is sent to it.
+    pub(crate) must_select: Option<&'static [u8]>,
 }
 
 impl Config {
@@ -85,18 +87,25 @@ impl Config {
         config.enable_early_data = false;
         config.enable_secret_extraction = false;
         config.enable_sni = true;
-        Ok(Config { rustls: Arc::new(config), clock, floor, anchors })
+        Ok(Config { rustls: Arc::new(config), clock, floor, anchors, must_select: None })
     }
 
     /// The configuration for NTS key establishment (RFC 8915): this one, with
     /// ALPN `ntske/1`, and the connection's exporter secret given to `secret`
     /// and to nothing else. What is trusted and how it is checked are the
     /// same; `secret` takes no other secret of the connection (`nacre-nts`).
+    /// Nothing is sent to a server that does not select the protocol.
     pub fn for_key_establishment(&self, secret: Arc<nacre_nts::Secret>) -> Config {
         let mut config = (*self.rustls).clone();
         config.alpn_protocols = Vec::from([nacre_nts::ke::ALPN.to_vec()]);
         config.key_log = secret;
-        Config { rustls: Arc::new(config), clock: self.clock.clone(), floor: self.floor, anchors: self.anchors.clone() }
+        Config {
+            rustls: Arc::new(config),
+            clock: self.clock.clone(),
+            floor: self.floor,
+            anchors: self.anchors.clone(),
+            must_select: Some(nacre_nts::ke::ALPN),
+        }
     }
 
     /// The authorities this configuration trusts, which the host tests compare with

@@ -145,6 +145,7 @@ mod protocol {
         let read = reply(&good, &asked, &to_client).expect("authentic");
         assert_eq!(read.sent, u64::from(seconds - 2_208_988_800) * 1_000_000_000);
         assert_eq!(read.cookies, vec![vec![9; 100]]);
+        assert!(Refused::Forged.wait_on() && Refused::Cookie.wait_on() && !Refused::Slower.wait_on());
         for at in 0..good.len() {
             let mut changed = good.clone();
             changed[at] ^= 1;
@@ -159,18 +160,41 @@ mod protocol {
 
     #[test]
     fn the_clock_is_moved_only_as_the_owner_decided() {
-        use policy::{Clock, Verdict, verdict};
+        use policy::{BOUND_MOST, Clock, Verdict, estimate, verdict};
         let second = 1_000_000_000;
         let t = 1_800_000_000 * second;
-        assert_eq!(verdict(Clock::Unproven, None, t, 0), Verdict::Set);
-        assert_eq!(verdict(Clock::Unproven, Some(t + 3600 * second), t, 0), Verdict::Set);
-        assert_eq!(verdict(Clock::Unproven, None, t, t + 1), Verdict::BelowFloor);
-        assert_eq!(verdict(Clock::Typed, Some(t + 60 * second), t, 0), Verdict::Set);
-        assert_eq!(verdict(Clock::Typed, Some(t + 600 * second), t, 0), Verdict::TypedStays);
-        let network = Clock::Network { bound: second };
-        assert_eq!(verdict(network, Some(t + second / 2), t, 0), Verdict::Keep);
-        assert_eq!(verdict(network, Some(t + 2 * second), t, 0), Verdict::Set);
-        assert_eq!(verdict(network, Some(t + 2000 * second), t, 0), Verdict::TooLarge);
-        assert_eq!(policy::estimate(100, 110, 5, 30), (120, 15));
+        let b = second / 10;
+        assert_eq!(verdict(Clock::Unproven, None, t, b, 0), Verdict::Set);
+        assert_eq!(verdict(Clock::Unproven, Some(t + 3600 * second), t, b, 0), Verdict::Set);
+        assert_eq!(verdict(Clock::Unproven, None, t, b, t + 1), Verdict::BelowFloor);
+        assert_eq!(verdict(Clock::Unproven, None, t, BOUND_MOST + 1, 0), Verdict::Uncertain);
+        assert_eq!(verdict(Clock::Typed, Some(t + 60 * second), t, b, 0), Verdict::Set);
+        assert_eq!(verdict(Clock::Typed, Some(t + 600 * second), t, b, 0), Verdict::TypedStays);
+        let good = Clock::Network { bound: second / 5 };
+        assert_eq!(verdict(good, Some(t + second / 4), t, b, 0), Verdict::Keep);
+        assert_eq!(verdict(good, Some(t + 2 * second), t, b, 0), Verdict::Set);
+        assert_eq!(verdict(good, Some(t + 2000 * second), t, b, 0), Verdict::TooLarge);
+        assert_eq!(estimate(100, 110, 5, 30), Some((120, 15)));
+        assert_eq!(estimate(100, 140, 5, 30), None);
+
+        // One direction held back, again and again: the clock is right (`true_now`) and stays.
+        for held in [10, 2, 1] {
+            let mut true_now = t;
+            for _ in 0..100 {
+                true_now += 3600 * second;
+                // The way there is held: the server answers `held` later, and its time is taken as half as old.
+                let (time, bound) = estimate(true_now + held * second, true_now + held * second, 0, held * second).expect("possible");
+                let got = verdict(good, Some(true_now + held * second), time, bound, 0);
+                assert!(matches!(got, Verdict::Keep | Verdict::Uncertain), "held {held} s: {got:?}");
+            }
+        }
+
+        // Days without an answer: the bound has grown by drift, and a good answer is taken, both to
+        // move a clock that has wandered and to make the bound small again.
+        let drifted = Clock::Network { bound: 20 * second };
+        assert_eq!(verdict(drifted, Some(t + 8 * second), t, b, 0), Verdict::Set);
+        assert_eq!(verdict(drifted, Some(t + second / 10), t, b, 0), Verdict::Set);
+        // A poor answer does not move a clock it agrees with.
+        assert_eq!(verdict(good, Some(t + second * 9 / 10), t, BOUND_MOST, 0), Verdict::Keep);
     }
 }
