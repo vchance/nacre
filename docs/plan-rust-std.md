@@ -421,6 +421,10 @@ before, and has one crate under the licence `Unicode-DFS-2016` (`unicode-ident` 
 allows `Unicode-3.0`) and `anyhow` 1.0.91 with an open unsoundness advisory (RUSTSEC-2026-0190). A tool is taken with a lock
 file that passes `cargo-deny` as it is.
 
+**Other tools surveyed** (`cargo tree --target x86_64-unknown-none`, current locks, 60 crate versions with no advisory in OSV): `jsonxf` 1.1.1
+(MIT; 4 crates, `getopts`, `memchr`, `unicode-width`; no libc, rustix or errno) is the smallest; `hashsum` 0.1.0 (31 crates) and `grex` 1.4.6
+(41 crates) have clap and more, and no rustix on that target either. `brotli`'s binary starts threads, and `rustfilt` takes `libc` through `atty`.
+
 **To try first: a current lock file** instead of the archive's (where the tree then has no such crate, as above): the cheapest way,
 and no change to any crate. **If a crate that does not know Nacre is still in the tree, there are three ways** to get it to
 build, not chosen here:
