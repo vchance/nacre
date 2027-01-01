@@ -404,9 +404,9 @@ pub mod op {
     /// every folder, [`crate::changes::NAMES`] looked at most
     /// (`docs/design-run-undo.md` 2). Needs `HISTORY`, `LIST` and `LOOKUP`.
     pub const COMPARE: u32 = 41;
-    /// (the root folder with `ADMIN`) -> (sequence, [`super::writer`] flags, wall seconds or `i64::MIN`, generation), and [`super::WRITER_BYTES`] in the
+    /// (the root folder with `HISTORY`) -> (sequence, [`super::writer`] flags, wall seconds or `i64::MIN`, generation), and [`super::WRITER_BYTES`] in the
     /// buffer: the pool's identifier (16), the writer's boot identifier (16), its wall seconds (8). Who wrote the **newest root** this opening of
-    /// the pool found, and whether this opening has written one since. **Reads only**; needs the root folder with `ADMIN`, which a program's
+    /// the pool found, and whether this opening has written one since. **Reads only**; needs the root folder with `HISTORY`, which a program's
     /// grant never has (`docs/design-pearl-sticks.md` 7.1, the writer of a stick).
     pub const WRITER: u32 = 42;
 }

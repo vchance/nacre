@@ -2145,9 +2145,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Ok(([fs.commit_at_time(b as i64)?.unwrap_or(0), 0, 0, generation], 0))
             }
             op::WRITER => {
-                // Asks about the whole pool: only a grant on the root folder with ADMIN, as `COMMITS` (F-12). Writes nothing.
+                // Asks about the whole pool: only a grant on the root folder with HISTORY, which the shell's grant has and no program's ever does (`ADMIN`,
+                // which COMMITS needs, the shell has not). Writes nothing.
                 let handle = session.handle(a)?;
-                if handle.id() != fs.root().id() || handle.commit().is_some() || !handle.rights().has(Rights::ADMIN) {
+                if handle.id() != fs.root().id() || handle.commit().is_some() || !handle.rights().has(Rights::HISTORY) {
                     return refuse(status::DENIED);
                 }
                 let writer = fs.newest_writer();

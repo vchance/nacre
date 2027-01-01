@@ -1,5 +1,5 @@
 //! `WRITER` (`docs/design-pearl-sticks.md` 7.1, the writer of a stick): who wrote the newest root an opening of the pool found, and whether
-//! this opening has written one since. It reads only, and the root folder's `ADMIN` is needed for it.
+//! this opening has written one since. It reads only, and the root folder's `HISTORY` is needed for it.
 
 use nacre_files::proto::{self, ROOT_HANDLE, kind, op, status, writer};
 use nacre_files::service::{Clock, Config, Service};
@@ -139,9 +139,9 @@ fn an_older_copy_of_the_medium_says_an_older_sequence() {
 }
 
 #[test]
-fn only_the_root_folder_with_admin_may_ask() {
+fn only_the_root_folder_with_history_may_ask() {
     let mut start = Start::format(A);
-    let plain = start.open(Rights::ALL.without(Rights::ADMIN));
+    let plain = start.open(Rights::ALL.without(Rights::HISTORY));
     assert_eq!(start.call(plain, op::WRITER, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::DENIED);
     let admin = start.open(Rights::ALL);
     let (made, ..) = start.call(admin, op::CREATE | proto::DURABLE, [ROOT_HANDLE, 0, 3, kind::DIR], b"sub");
