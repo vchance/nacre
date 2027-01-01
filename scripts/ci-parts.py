@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # What takes minutes has a part of its own: the scheduler's tests, the file
 # system's power cuts, the file service's tests, and the USB controller's hubs.
 # On a pull request the file system's long tests run in a short form
-# (NACRE_SHORT, ci.yml).
+# (NACRE_SHORT, ci.yml), and those of DAILY not at all. ci-changed.py says which
+# parts a pull request has.
 HOST = {
     "core": ["nacre-core"],
     "fs": ["nacre-fs"],
@@ -51,6 +52,23 @@ HOST_MORE = {
     ],
 }
 
+# Tests of 20 seconds to minutes each: random plans, every cut of a sequence. The
+# daily run has them; a pull request (NACRE_SHORT) leaves them out, by these names.
+DAILY = {
+    "core": ["any_state_is_decided_as_before", "faults_to_be_delivered_again_are_decided_as_before",
+             "broken_chains_are_decided_as_before", "revocation_matches_the_search_it_replaced",
+             "random_calls_answers_and_ends_keep_the_loans_whole", "random_calls_in_the_windows_lose_nothing",
+             "random_calls_keep_the_books_and_leak_nothing"],
+    "fs": ["batches_cut_at_every_extent_last_first", "batches_cut_at_every_extent_rotated",
+           "a_write_flush_or_read_that_fails_leaves_the_pool_sound", "every_removal_succeeds_on_a_full_pool",
+           "histories_on_full_pools", "an_append_never_fails_the_pool_when_making_room_ends_a_version",
+           "the_items_taken_over_after_a_change_of_metadata_are_admitted",
+           "making_room_tries_only_a_few_commits_it_cannot_give_up"],
+    "usb": ["a_hub_pulled_at_every_moment", "a_hub_started_again_leaves_no_device_at_the_default_address",
+            "a_hub_whose_requests_fail_or_go_unanswered", "hubs_leave_places_for_the_controllers_ports",
+            "pulled_at_every_moment_of_enumeration"],
+}
+
 UNSAFE = "-- -A clippy::all -D clippy::undocumented_unsafe_blocks"
 HOST_CRATES = """nacre-core nacre-ring abi loader console fdt font pci iommu nacre-fs nacre-files nacre-virtio
     nacre-igb nacre-blk nacre-nvme nacre-gpt nacre-store nacre-fat nacre-net nacre-usb nacre-xhci
@@ -77,9 +95,10 @@ def host_crates():
     return words[1::2]
 
 
-def host(name):
+def host(name, short=False):
     crates = HOST[name] if name in HOST else [c for c in host_crates() if not any(c in p for p in HOST.values())]
-    return ["cargo test " + " ".join(f"-p {c}" for c in crates)] + HOST_MORE[name]
+    skip = " --" + "".join(f" --skip {test}" for test in DAILY[name]) if short and name in DAILY else ""
+    return ["cargo test " + " ".join(f"-p {c}" for c in crates) + skip] + HOST_MORE[name]
 
 
 def unsafe():
@@ -112,6 +131,12 @@ def part(runs, text):
 def self_test():
     tested = [w for name in HOST_MORE for w in host(name)[0].split()[3::2]]
     assert sorted(tested) == sorted(host_crates()), "a crate of host-test is in no part, or in two"
+    # A test of DAILY that is renamed would be back in every pull request, unseen.
+    for name, tests in DAILY.items():
+        source = "".join(f.read_text(encoding="utf-8") for c in HOST[name] for f in (ROOT / c.removeprefix("nacre-")).rglob("*.rs"))
+        for test in tests:
+            assert re.search(rf"\bfn {test}\b", source), f"{test} is in DAILY, but is no test of {name}"
+        assert " --skip " not in host(name)[0] and host(name, True)[0].count(" --skip ") == len(tests)
     runs = unsafe()
     assert len(set(runs)) == len(runs), "a clippy run is there twice"
     for count in range(1, 9):
@@ -124,7 +149,7 @@ def main():
     if args == ["--self-test"]:
         return self_test()
     if len(args) == 2 and args[0] == "host" and args[1] in HOST_MORE:
-        runs = host(args[1])
+        runs = host(args[1], os.environ.get("NACRE_SHORT") == "1")
     elif len(args) == 2 and args[0] == "unsafe":
         runs = part(unsafe(), args[1])
     else:

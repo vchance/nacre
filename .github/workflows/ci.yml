@@ -46,9 +46,7 @@ jobs:
       ruststd: ${{ steps.needs.outputs.ruststd }}
       posix: ${{ steps.needs.outputs.posix }}
       loom: ${{ steps.needs.outputs.loom }}
-      secureboot: ${{ steps.needs.outputs.secureboot }}
-      sticks: ${{ steps.needs.outputs.sticks }}
-      kvm: ${{ steps.needs.outputs.kvm }}
+      host: ${{ steps.needs.outputs.host }}
       daily: ${{ steps.needs.outputs.daily }}
       kernels: ${{ steps.needs.outputs.kernels }}
     steps:
@@ -94,11 +92,14 @@ jobs:
   host-tests:
     name: Host tests, ${{ matrix.part }}
     needs: placement
+    # A pull request has its answer in 15 minutes at most; what takes longer is the daily run's.
+    timeout-minutes: ${{ needs.placement.outputs.daily == 'true' && 120 || 15 }}
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     strategy:
       fail-fast: false
       matrix:
-        part: [core, fs, files, usb, rest]
+        # On a pull request only the parts it touches (scripts/ci-changed.py).
+        part: ${{ fromJSON(needs.placement.outputs.host) }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -173,6 +174,8 @@ jobs:
   kernel:
     name: Kernel ${{ matrix.target }} ${{ matrix.profile }}${{ matrix.part != 'all' && format(', {0}', matrix.part) || '' }}
     needs: placement
+    # A pull request has its answer in 15 minutes at most; what takes longer is the daily run's.
+    timeout-minutes: ${{ needs.placement.outputs.daily == 'true' && 120 || 15 }}
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     strategy:
       fail-fast: false
@@ -180,7 +183,7 @@ jobs:
         # The x86-64 release builds took nine minutes in one job, so they are
         # two parts. Each step names the part it is not in; one that names
         # none runs in both.
-        # The debug builds are the daily run's (scripts/ci-changed.py).
+        # The debug builds, and the builds only tests use, are the daily run's.
         include: ${{ fromJSON(needs.placement.outputs.kernels) }}
     steps:
       - uses: actions/checkout@v4
@@ -200,30 +203,33 @@ jobs:
       # docs/design-usb.md stage U8: the one build with a program that writes
       # a stick. Its boots are the daily run's.
       - name: Build the USB write build
-        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
+        if: needs.placement.outputs.daily == 'true' && matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
         run: cargo build -p kernel --features usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md 7.6: `xhci` and a `usbdisk` that can write, for one
       # client.
       - name: Build the USB write build with the USB driver
-        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
+        if: needs.placement.outputs.daily == 'true' && matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
         run: cargo build -p kernel --features usb-write-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md 7.5: `usbfat` beside `usbdisk`, and the same with a
       # test's sender.
       - name: Build the USB stack that writes reports
-        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
+        if: needs.placement.outputs.daily == 'true' && matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
         run: |
           cargo build -p kernel --features usb,usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features usb-report-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md stage U4: an x86-64 kernel of its own.
-      - name: Build with the USB driver
+      - name: Build the everyday systems, `full` and the one that writes
         if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '1/2'
+        run: |
+          cargo build -p kernel --features full --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+          cargo build -p kernel --features full-nvme-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+      - name: Build the other systems with the USB driver
+        if: needs.placement.outputs.daily == 'true' && matrix.target == 'x86_64-unknown-uefi' && matrix.part != '1/2'
         run: |
           cargo build -p kernel --features usb --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features usb-restart-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features usb-report --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
-          cargo build -p kernel --features full --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features full-crash --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
-          cargo build -p kernel --features full-nvme-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/entropy-and-time.md section 3: the generator's wipes of key
       # material are writes a compiler may drop, so the linked image's
       # disassembly is read for them (the script says what it checks and what
@@ -503,7 +509,7 @@ jobs:
   kvm:
     name: x86 under KVM (crashes and the cost of a system call)
     needs: placement
-    if: needs.placement.outputs.kvm == 'true'
+    if: needs.placement.outputs.daily == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -550,7 +556,7 @@ jobs:
   hardware-report:
     name: The hardware report stick
     needs: placement
-    if: needs.placement.outputs.sticks == 'true'
+    if: needs.placement.outputs.daily == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -599,7 +605,7 @@ jobs:
   nvme-report:
     name: Report sticks, ${{ matrix.part }}
     needs: placement
-    if: needs.placement.outputs.sticks == 'true'
+    if: needs.placement.outputs.daily == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # In parts at once: one after the other they took 13 to 20 minutes.
@@ -675,7 +681,7 @@ jobs:
   secure-boot:
     name: Secure Boot (signed, unsigned and altered images)
     needs: placement
-    if: needs.placement.outputs.secureboot == 'true'
+    if: needs.placement.outputs.daily == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
