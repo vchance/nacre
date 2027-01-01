@@ -101,7 +101,7 @@ fn a_note_changes_nothing_but_the_note_of_a_record() {
     assert_eq!((noted.sequence, noted.stamp, noted.note.as_str(), bare.note.as_str()), (bare.sequence, bare.stamp, "time=hw", ""));
     // The decoder of a record as every build has had it: the note's length at 240 and its bytes after.
     let record = nacre_fs::format::CommitRecord {
-        tree: nacre_fs::format::Pointer::default(),
+        tree: nacre_fs::format::Pointer { address: 7, length: 4096, hash: [2; 32], birth: 1, kind: 1, level: 0 },
         sequence: 2,
         parent: 1,
         parent_id: [1; 32],
