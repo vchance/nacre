@@ -8302,7 +8302,12 @@ def run_pearl_writer(machine, name, log, timeout):
 PULL_X = bytes(range(256)) * 8192
 PULL_Y = bytes(reversed(range(256))) * 8192
 PULL_ROUNDS = 6
-# `xhci` ended more than four times in a row is given up (root: "USB is off until the next boot"): two rounds under a write, two after an eject.
+# The moments of the pulls of a round: ("at", a fraction of the time one copy takes, from the command to "copied") or ("after", seconds after
+# "copied"). Few early ones; the rest in the last writes of the copy (its last write calls, the rename and the commit), and after "copied".
+PULL_MOMENTS = (("at", 0.35), ("at", 0.95), ("at", 0.92), ("after", 0.3), ("after", 0.2), ("at", 0.97))
+CRASH_MOMENTS = (("at", 0.35), None, ("at", 0.94), None)
+# Root gives `xhci` up when it ends a sixth time within ten minutes (`MAX_RESTARTS` is five; "USB is off until the next boot"): two rounds under a
+# write and two after an eject are four ends.
 CRASH_ROUNDS = 4
 
 
@@ -8466,15 +8471,22 @@ def run_pearl_pulls(machine, name, log, timeout):
             answered(f"copy {volume}big2.bin big2.bin", ["copied "])
             generator = random.Random(0x5EED)
             pulled_mid_copy = old_kept = new_made = 0
+            groups = {"early": 0, "last writes": 0, "after copied": 0}
             rounds = CRASH_ROUNDS if crash else PULL_ROUNDS
+            # How long one copy takes here, from the command to "copied": the moments of the pulls are fractions of it, or seconds after "copied".
+            mark = len(output())
+            began = time.monotonic()
+            serial(f"copy big.bin {volume}cal.bin\r")
+            wait(lambda: "copied " in output()[mark:] or None, "the end of the calibrating copy")
+            took = time.monotonic() - began
+            prompt_after(output, wait, serial, mark, f"copy big.bin {volume}cal.bin")
+            print(f"{name}: one copy takes {took:.1f} s", flush=True)
             # `same.bin` is on the stick before the first round, and is written again in every odd round with the content it does not have:
-            # the file is replaced, and a pull must leave the old one or the new. What each look found is there in the next.
+            # the file is replaced. What each look found is there in the next; what was said copied is there whole, the new one.
             same = PULL_Y
             bodies = {}
             for n in range(1, rounds + 1):
-                # Moments of a copy of about 9 s: the seed moves them by half a second. Some are near its end, at the finish and the rename.
-                plan = (3.0, 2.0, 9.0, 8.5, 6.0, 9.4) if not crash else (3.5, 0, 9.4, 0)
-                delay = plan[n - 1] + generator.uniform(-0.5, 0.5)
+                moment = (PULL_MOMENTS, CRASH_MOMENTS)[crash][n - 1]
                 if n % 2:
                     new = PULL_X if same == PULL_Y else PULL_Y
                     source, target = ("big.bin" if new == PULL_X else "big2.bin"), "same.bin"
@@ -8483,8 +8495,10 @@ def run_pearl_pulls(machine, name, log, timeout):
                     source, target = ("big.bin" if new == PULL_X else "big2.bin"), f"f{n}.bin"
                 mark = len(output())
                 line = f"copy {source} {volume}{target}"
+                began = time.monotonic()
                 serial(line + "\r")
-                required, types, cut = {"same.bin": {PULL_X, PULL_Y}, "big.bin": {PULL_X}, "big2.bin": {PULL_Y}}, None, False
+                required, types, cut, group = {"same.bin": {PULL_X, PULL_Y}, "big.bin": {PULL_X}, "big2.bin": {PULL_Y}, "cal.bin": {PULL_X}}, None, False, None
+                delay = 0.0
                 if crash and n % 2 == 0:
                     # The copy ends and the eject says it is safe to remove; then `xhci` ends and the stick is pulled: what was called safe is there.
                     prompt_after(output, wait, serial, mark, line)
@@ -8505,23 +8519,38 @@ def run_pearl_pulls(machine, name, log, timeout):
                             problems.append(f"round {n}: the ejected stick is listed after `xhci` came back")
                     monitor.command("device_del pearl")
                     required[target] = {new}
-                    delay = 0.0
                 else:
-                    time.sleep(delay)
+                    kind, amount = moment
+                    if kind == "after":
+                        # Some time after the copy said it was done: the new file is there, whole.
+                        wait(lambda: "copied " in output()[mark:] or None, "the end of the copy")
+                        delay = amount + generator.uniform(0.0, 0.4)
+                        time.sleep(delay)
+                    else:
+                        delay = min(amount + generator.uniform(-0.02, 0.02), 0.995) * took
+                        time.sleep(max(0.0, began + delay - time.monotonic()))
                     if crash:
                         # `xhci` ends under the write, and the stick is pulled at once.
                         types = end_xhci()
+                    said_before = "copied " in output()[mark:]
                     monitor.command("device_del pearl")
                     prompt_after(output, wait, serial, mark, line)
+                    if said_before:
+                        # It said so before the pull: that is the promise.
+                        required[target] = {new}
+                        group = "after copied"
+                    else:
+                        group = "last writes" if kind == "at" and amount >= 0.85 else "early"
                     if "copied " not in output()[mark:]:
                         pulled_mid_copy += 1
                         cut = True
+                    groups[group] += 1
                 if types is not None:
                     until(KBD_TYPES, types + 1)
                 time.sleep(4)
                 # What the host finds on the medium: the checker is clean, every file is whole, and nothing that was there is gone.
                 found, now = pulled_look(one, partition, required, bodies)
-                problems += [f"round {n} (pulled after {delay:.1f} s): {problem}" for problem in found]
+                problems += [f"round {n} (pulled {delay:.1f} s {('into the copy', 'after the copy said so')[group == 'after copied']}): {problem}" for problem in found]
                 if target == "same.bin" and "same.bin" in now:
                     if now["same.bin"] == new:
                         new_made += 1
@@ -8534,9 +8563,14 @@ def run_pearl_pulls(machine, name, log, timeout):
                 answered(f"files {volume}", ["hello.txt"])
                 # Read again, and written again: a stick that was cut off is not refused as older than what this start saw.
                 answered(f"folder {volume}r{n}", ["made the folder"], absent=("NOT written",))
-            print(f"{name}: {pulled_mid_copy} of {rounds} pulls cut a copy off; same.bin was left as it was {old_kept} times and replaced {new_made} times", flush=True)
+            print(f"{name}: {pulled_mid_copy} of {rounds} pulls cut a copy off; pulls early {groups['early']}, in the last writes {groups['last writes']}, "
+                  f"after copied {groups['after copied']}; same.bin was left as it was {old_kept} times and replaced {new_made} times", flush=True)
             if pulled_mid_copy == 0:
                 problems.append("no copy was cut off by a pull: the moments were all after the copies ended")
+            if groups["after copied"] == 0 and not crash:
+                problems.append("no pull came after the copy said it was done")
+            if groups["last writes"] == 0:
+                problems.append("no pull came in the last writes of a copy, before it said it was done")
             if old_kept == 0:
                 problems.append("no pull that cut a copy left the old same.bin: the replacement was never tested")
             answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
