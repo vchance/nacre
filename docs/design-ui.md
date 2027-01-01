@@ -134,8 +134,10 @@ These are the third mockup's behaviour, written as rules. "Needs" names the mech
 6. **The shell's calls to the file service get a deadline.** Today its sessions wait for ever: a session's deadline
    is `NEVER` unless set (`user/src/files.rs:248`), and the shell does not set it (the reviewer's reading of
    `shell/storage.rs:308` and `shell/undo.rs`). Rule 5 looks only between steps, so one call that is never answered
-   would hold the shell. The deadline is a setting of our own library; after it passes, the command says what it
-   could not finish and the prompt comes.
+   would hold the shell. The deadline is a setting of our own library. It is chosen long enough that a slow but
+   healthy call (a large `SYNC`, a stick) does not hit it, and that wait is part of "a bounded time". A change whose
+   call timed out may still have happened: the command then says **"not known"**, never "not done", and the prompt
+   comes.
 7. **On the text face and on the serial port, Ctrl-] does what it does today**: it takes the terminal back from a
    program that will not give it. Nothing of that is taken away.
 8. The console goes to text **by itself** when `desk` has not counted for two seconds (2.7), when `desk` ends, or
@@ -214,12 +216,16 @@ counter. The console maps both, reads them through guarded copies as it reads a 
 rectangles to the screen, clipped to the part below its line**. No kernel change.
 
 - **The line is protected by construction**: `desk` has no mapping of the screen at all.
-- **Going to text is the console stopping to copy.** There is no revocation and nothing to wait for.
+- **Going to text is the console stopping to copy.** There is no revocation and nothing of another program to wait
+  for. The copy thread may be in the middle of a piece: the text is drawn after that piece has ended, or a strip of
+  `desk`'s picture would stay over it. Stage 1 tests that.
 - **It moves the last copy and adds none.** `desk` would have copied from its picture to the screen; now the
   console does.
 - **The price is the console's time.** The copy runs on a thread of the console that does nothing else, in pieces
   of at most some tens of rows, so the keyboard's thread is never held. The console's share is one domain and three
-  threads (`docs/design-program-limits.md:106`); whether one of the three is free **(not checked)**. The copy's CPU
+  threads (`docs/design-program-limits.md:106`), and it has two today (its first and the one started at
+  `user/src/bin/console.rs:932-934`; the reviewer's reading), so one is free. With the copy thread the share is
+  full: the pointer, the copied text and the watching of `desk`'s counter live on those three. The copy's CPU
   is the console's and has its own budget and period; `desk`'s budget covers only putting the picture together.
 - A rectangle list can lie (a huge rectangle every frame). The console copies at most one screen a frame and at most
   one frame each 16.7 ms, whatever the list says.
@@ -239,7 +245,9 @@ budget and hands a capability to it over a capability it was lent. No kernel cha
    a range of their own**, with a high bit set, so that none is 1 (a lent console, `user/src/terminal.rs:11`) or 2
    (the badge that may send keys, `console/src/protocol.rs:49`): without that, window 2 could type as the person.
    **A window badge may do exactly two things at the console: hand over its event ring, and answer a copy (2.6).**
-   Every other request is refused: no writing to the text face, no reading of what is typed, no watch, no stream.
+   Every other request is refused: no writing to the text face, no reading of what is typed, no watch, and no
+   `Stream`. Handing over the ring is a request of its own, built like `Stream` but not the same one, so that the
+   two cannot be confused.
    Today the console treats every badge but the keys' as an ordinary client (the reviewer's reading of its `gate`),
    so this is a rule to add, with a host test over every request and every kind of badge. Who starts it decides:
    `run --window`, or a policy's `window` line (2.6). A program without them has no way to ask for a window. The
@@ -865,7 +873,7 @@ lock.
   heard while locked is to be decided with it.
 - **The text key while locked** shows the lock's question and nothing else. It is **not a way round the lock**: the
   lock face *is* the console's text face with the prompt held back. And **the person still gets in when `desk`
-  hangs**, because nothing of the lock is `desk`'s: after the right answer the console gives the screen to `desk` if
+  hangs**, because nothing of the lock is `desk`'s: after the right answer the console shows `desk`'s picture again if
   `desk` counts, and shows the text prompt if it does not.
 - **Ctrl-]** while locked does nothing.
 
@@ -978,7 +986,6 @@ work, everything after it changes, and it is better to learn that from 1,500 lin
 ## 11. What I did not check
 
 - What the root task does when the shell ends (2.7, 8a.3).
-- Whether one of the console's three threads is free for the copy (2.2).
 - The facts marked "the reviewer's reading" I took from the review and did not all read myself: the console's
   `gate`, the shell's revocation after Ctrl-], the shell's file sessions, that nothing restarts the console.
 - Which long commands of the shell stop at a key, and their longest step (1.3).
