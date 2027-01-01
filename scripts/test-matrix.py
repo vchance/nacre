@@ -9044,6 +9044,8 @@ def run_full_console(machine, name, log, timeout):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             problems += rings_under_attack(output, wait, serial)
             # How long the pictures of the kernel's strip took is in its log.
+            # Nothing of the answer before is still being written: its prompt would end the wait for this one.
+            settled(output, wait)
             start_of_log = len(output())
             serial("log\r")
             for _ in range(80):
@@ -9098,7 +9100,9 @@ def rings_under_attack(output, wait, serial):
                 if at < 0:
                     return False
                 at += len(want)
-            return "> " in said[at:] and said
+            # The prompt that ends the answer stands at the start of a line: a line of the answer itself (`help` has
+            # `run </path> [args]`) has a "> " inside it, and was taken for it.
+            return "\n> " in said[at:] and said
 
         return wait(there, f"{wanted!r} and a prompt")
 
