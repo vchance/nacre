@@ -2764,9 +2764,9 @@ impl System for Jobs {
                         if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
                             let how = if shell.showing.is_some() {
-                                format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
+                                alloc::format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
                             } else {
-                                format!("give it --mem {}M or more", least >> 20)
+                                alloc::format!("give it --mem {}M or more", least >> 20)
                             };
                             return Err(shell.cannot(format_args!(
                                 "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks, its heap and a copy of the file do not fit in less; a larger program needs more)",
