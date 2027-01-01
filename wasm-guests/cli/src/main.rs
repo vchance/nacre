@@ -1,5 +1,5 @@
 //! The test command of part 2b: says its arguments on standard output, a line on standard error, and does what its first
-//! argument names: `exit N`, `stdin` (reads a line and says it), `wall` (asks for the date, which it is not given), `trap`,
+//! argument names: `exit N`, `stdin` (reads a line and says it), `wall` (asks for the date, which it is not given), `trap`, `random`, `seed`,
 //! `stuck` (waits for what can never come), `flood` (writes for ever) and `pause` (sleeps 30 s).
 use std::io::BufRead;
 
@@ -22,6 +22,14 @@ fn main() {
         }
         Some("wall") => println!("cli: the date is {:?}", std::time::SystemTime::now()),
         Some("trap") => std::process::abort(),
+        // Random bytes from `wasi:random/random`: with no generator on the machine the host traps and says so.
+        Some("random") => println!("cli: random bytes: {}", wasip3::random::random::get_random_bytes(8).len()),
+        // A `HashMap` takes its keys from `insecure-seed`, which falls back to keys that are no secret where there is no generator.
+        Some("seed") => {
+            let mut map = std::collections::HashMap::new();
+            map.insert("k", 1);
+            println!("cli: HashMap seed without a generator: {}", map.len());
+        }
         Some("stuck") => {
             println!("cli: waiting for what cannot come");
             wit_bindgen::block_on(std::future::pending::<()>());
