@@ -7465,7 +7465,7 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"run --read {volume}data --read {volume}more {volume}STARTCHK reading a@1 b@2 once", [f"started STARTCHK from {said}", f"/vol/{said}/data", f"/vol/{said}/more", "startcheck: reading a: ok", "startcheck: reading b: ok", "exited with code 0"])
             answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
             answered(f"run --read {volume}.nacre {volume}STARTCHK exit 4", ["not handed over to a program"], absent=("started STARTCHK",))
-            answered(f"run --read {volume} {volume}STARTCHK exit 4", ["a whole stick is not handed over"], absent=("started STARTCHK",))
+            answered(f"run --read {volume} {volume}STARTCHK exit 4", ["take the path of a file or folder"], absent=("started STARTCHK",))
             answered(f"run --read {volume}data --read /copied.txt {volume}STARTCHK exit 4", ["one file service"], absent=("started STARTCHK",))
             # Grant numbers are (instance, count of grants that service has made, 0). In this boot the stick's first service has made one
             # grant (the two-folder run above, number 0); the pool has made none before the next run. A later step that makes a grant changes
