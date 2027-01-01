@@ -6969,7 +6969,7 @@ def translate_inputs():
 
 
 # The inputs of `x86-full-translate` that are not to be compiled.
-TRANSLATE_REFUSED = ("MEBI.WSM", "DEEPB.WSM", "DEEPV.WSM")
+TRANSLATE_REFUSED = ("DEEPB.WSM", "DEEPV.WSM")
 
 
 def translate_case(elf):
@@ -6996,7 +6996,7 @@ def translate_case(elf):
         translate(name, "48M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes"],
                   [f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
 
-    # The largest comes only to be refused, and the two deep ones need more than the shell has.
+    # The two deep ones need more than the shell has.
     for name in inputs:
         if name not in TRANSLATE_REFUSED:
             same(name)
@@ -7005,7 +7005,7 @@ def translate_case(elf):
               ["translate: nothing was written to /out/BROKEN.WSM"])
     run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
     run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
-    translate("MEBI.WSM", "16M", 3, ["translate: too little memory for an input of"])
+    translate("MEBI.WSM", "16M", 3, ["translate: too little memory for an input of"], out="little")
     # Memory that runs out in the middle is said, and nothing is written.
     for name in ("DEEPB.WSM", "DEEPV.WSM"):
         translate(name, "48M", 3, ["translate: the memory ran out before the work was done"],
@@ -8385,7 +8385,7 @@ def run_posix(machine, name, log, timeout):
         for name, (_, compiled) in translate_inputs().items():
             if name not in TRANSLATE_REFUSED:
                 problems += host_file_is(disk, f"out/{name}", compiled)
-        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
+        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
