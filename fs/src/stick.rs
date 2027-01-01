@@ -51,6 +51,10 @@ pub enum Refusal {
     EspTooLarge(u64),
     /// The folder for the pool cannot be put in.
     Tree(String),
+    /// The boot volume cannot be made from the files given.
+    Boot(String),
+    /// A tool the program needs is not there.
+    NoTool(String),
     /// This is not run from a terminal, and a device is asked for.
     NotATerminal,
     /// A device cannot be made on this system.
@@ -90,6 +94,7 @@ impl std::fmt::Display for Refusal {
                  what the system does not say clearly counts as no)",
             ),
             Refusal::EspTooLarge(most) => write!(f, "a boot partition of this tool is at most {most} MiB"),
+            Refusal::NoTool(what) => write!(f, "{what}"),
             Refusal::Tree(why) => write!(f, "the folder for the pool cannot be put in: {why}"),
             Refusal::NotATerminal => f.write_str("a device is made only with the line typed at a terminal, not piped"),
             Refusal::NoDevices => f.write_str("devices are made on Linux and macOS only (an image file anywhere)"),
@@ -102,7 +107,11 @@ impl std::fmt::Display for Refusal {
                  GParted, on macOS `diskutil eraseDisk MS-DOS X MBR diskN`, on Windows Disk Management or `diskpart clean`), then run this again",
                 lines.join("; ")
             ),
-            Refusal::Unreadable(why) => write!(f, "what it holds could not be looked at: {why}"),
+            Refusal::Unreadable(why) => write!(
+                f,
+                "what it holds could not be looked at: {why}. If a run of this program left it half made, erase it first with the system's own disk tool (as for a stick with an EFI partition), then run this again"
+            ),
+            Refusal::Boot(why) => write!(f, "the boot volume cannot be made: {why}"),
             Refusal::EspTooSmall(least) => write!(f, "a boot partition of this disk's block size has at least {least} MiB"),
             Refusal::PearlTooSmall => f.write_str("there is no room for a Pearl partition of the size asked for"),
             Refusal::TooSmall => f.write_str("the disk is too small"),
@@ -136,8 +145,14 @@ impl std::fmt::Display for MakeError {
             MakeError::Refused(why) => write!(f, "refused, nothing was written: {why}"),
             MakeError::NotConfirmed => f.write_str("not confirmed, nothing was written"),
             MakeError::Changed => f.write_str("the target changed after it was shown, nothing was written"),
-            MakeError::Failed(why) => write!(f, "failed: {why}. The stick is not finished and is not to be used; make it again"),
-            MakeError::NotVerified(why) => write!(f, "NOT FINISHED: {why}. The stick is not to be used"),
+            MakeError::Failed(why) => write!(
+                f,
+                "failed: {why}. The stick is not finished and is not to be used. To make it again, run this again: if it says that what the stick holds cannot be looked at, or that it holds something a computer boots from, erase the stick first with the system's own disk tool"
+            ),
+            MakeError::NotVerified(why) => write!(
+                f,
+                "NOT FINISHED: {why}. The stick is not to be used. To make it again, erase it first with the system's own disk tool"
+            ),
         }
     }
 }
@@ -544,7 +559,7 @@ pub fn plan(total: u64, block: usize, esp_mib: Option<u64>, pearl_mib: Option<u6
         Some(n) => n,
         None => ESP_DEFAULT_MIB.max(least),
     };
-    if esp_mib * per > 1 << 20 {
+    if esp_mib.checked_mul(per).is_none_or(|blocks| blocks > 1 << 20) {
         return Err(Refusal::EspTooLarge((1 << 20) / per));
     }
     let esp_start = first.div_ceil(per) * per;
@@ -1026,12 +1041,20 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
         if existed && !o.overwrite {
             return Err(Refusal::Exists.into());
         }
-        let Some(size) = o.size_mib.or(existed.then_some(0)) else {
-            return Err(Refusal::NeedsSize.into());
+        let size = match (existed, o.size_mib) {
+            (true, _) => 0,
+            (false, Some(mib)) => mib.checked_mul(MIB).ok_or(Refusal::TooSmall)?,
+            (false, None) => return Err(Refusal::NeedsSize.into()),
         };
-        let file = io(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&o.target))?;
+        // A new file must not exist when it is made: one that appeared since the look is not taken for new.
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).write(true);
         if !existed {
-            io(file.set_len(size * MIB))?;
+            open.create_new(true);
+        }
+        let file = io(open.open(&o.target))?;
+        if !existed {
+            io(file.set_len(size))?;
         }
         file
     };
@@ -1067,6 +1090,25 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
     if let Some(folder) = &o.tree {
         tree_entries(folder).map_err(|e| cleanup(Refusal::Tree(e).into()))?;
     }
+    // And everything else that can be known beforehand.
+    if o.name.len() > 255 {
+        return Err(cleanup(Refusal::Tree("the volume's name is longer than 255 bytes".into()).into()));
+    }
+    if let Some(folder) = &o.tree {
+        let total: u64 = tree_entries(folder)
+            .map_err(|e| cleanup(Refusal::Tree(e).into()))?
+            .iter()
+            .filter(|(_, dir, _)| !dir)
+            .map(|(_, _, host)| std::fs::metadata(host).map_or(u64::MAX, |m| m.len()))
+            .fold(0u64, u64::saturating_add);
+        if total > plan.pearl.1 * block as u64 / 2 {
+            return Err(cleanup(Refusal::Tree("the files are more than half of the Pearl partition".into()).into()));
+        }
+    }
+    let esp = build_esp(o, &plan).map_err(|e| cleanup(Refusal::Boot(e).into()))?;
+    if o.device {
+        drop_cache(&o.target).map_err(|e| cleanup(Refusal::NoTool(e).into()))?;
+    }
     if must_confirm(&facts) {
         let line = ask(&question(&facts, &plan));
         if line.trim_end_matches(['\r', '\n']) != typed_line(&facts) {
@@ -1077,7 +1119,8 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
         let now = if o.device { o.reprobe.map_or(o.probe, |probe| probe(&o.target)) } else { Probe::default() };
         let mut bytes = io(disk.file.seek(SeekFrom::End(0)))?;
         if bytes == 0 && o.device {
-            bytes = said.unwrap_or(0);
+            // What the system says now, not what it said before.
+            bytes = now.bytes.unwrap_or(0);
         }
         let again = Facts {
             bytes: bytes / block as u64 * block as u64,
@@ -1092,24 +1135,18 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
         }
     }
     disk.stop_after = o.stop_after;
-    write_stick(o, &mut disk, plan)
+    write_stick(o, &mut disk, plan, esp)
 }
 
 fn read_ok<T>(what: &str, result: Result<T, Fault>) -> Result<T, MakeError> {
     result.map_err(|_| MakeError::NotVerified(format!("{what} could not be read back")))
 }
 
-fn write_stick(o: &Options, disk: &mut Disk, plan: Plan) -> Result<Done, MakeError> {
+/// The boot volume, built in memory: the files of the stick, in the size the plan gives it.
+fn build_esp(o: &Options, plan: &Plan) -> Result<Vec<u8>, String> {
     let block = plan.block;
-    let total = plan.total;
     let (esp_start, esp_blocks) = plan.esp;
-    let (pearl_start, pearl_blocks) = plan.pearl;
     let salt = o.target.to_string_lossy().to_string();
-    let bad = |what: &str| MakeError::NotVerified(format!("{what} does not read back as written"));
-    // What is read back comes from the disk, not from the system's cache.
-    let uncached = || if o.device { drop_cache(&o.target).map_err(MakeError::NotVerified) } else { Ok(()) };
-
-    // The boot volume is built in memory, and written as a whole.
     let mut esp = vec![0u8; esp_blocks as usize * block];
     let mut files: Vec<(&str, &[u8])> = vec![("EFI/BOOT/BOOTX64.EFI", &o.boot[..])];
     if let Some(config) = &o.config {
@@ -1127,7 +1164,18 @@ fn write_stick(o: &Options, disk: &mut Disk, plan: Plan) -> Result<Done, MakeErr
         esp.get_mut(at..at + bytes.len()).ok_or(Fault)?.copy_from_slice(bytes);
         Ok(())
     })
-    .map_err(|e| MakeError::Failed(format!("the boot volume: {e}")))?;
+    .map_err(|e| e.to_string())?;
+    Ok(esp)
+}
+
+fn write_stick(o: &Options, disk: &mut Disk, plan: Plan, esp: Vec<u8>) -> Result<Done, MakeError> {
+    let block = plan.block;
+    let total = plan.total;
+    let (esp_start, esp_blocks) = plan.esp;
+    let (pearl_start, pearl_blocks) = plan.pearl;
+    let bad = |what: &str| MakeError::NotVerified(format!("{what} does not read back as written"));
+    // What is read back comes from the disk, not from the system's cache.
+    let uncached = || if o.device { drop_cache(&o.target).map_err(MakeError::NotVerified) } else { Ok(()) };
 
     // 1. Old signatures: the first and last mebibyte, where an old table, its
     // backup and a boot sector are.

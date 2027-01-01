@@ -587,3 +587,58 @@ fn a_folder_that_cannot_be_put_in_is_found_before_anything_is_written() {
     assert!(!image.path().exists());
     let _ = std::fs::remove_dir_all(tree.path());
 }
+
+/// Answers the question with the line it asks for.
+fn typed(question: &str) -> String {
+    let line = question.split("type exactly:  ").nth(1).unwrap().lines().next().unwrap();
+    format!("{line}\n")
+}
+
+#[test]
+fn a_half_made_stick_is_taken_again_or_the_program_says_what_to_do() {
+    let whole = Tmp::new("again-whole");
+    let total = make(&small(whole.path(), 50), &mut no_question).unwrap().writes;
+    for n in [0, 1, 2, 10, total - 6, total - 3, total - 2, total - 1] {
+        let tmp = Tmp::new(&format!("again-{n}"));
+        let mut cut = small(tmp.path(), 50);
+        cut.stop_after = Some(n);
+        let first = make(&cut, &mut no_question);
+        let message = first.unwrap_err().to_string();
+        assert!(message.contains("erase"), "cut after {n}: {message}");
+        // Run it again on what the failed run left, with a right line.
+        let mut again = small(tmp.path(), 50);
+        again.overwrite = true;
+        let result = make(&again, &mut |q| typed(q));
+        match result {
+            Ok(done) => pool_is_sound(&tmp.path(), 512, &done.plan, done.pool),
+            Err(MakeError::Refused(why @ (Refusal::Unreadable(_) | Refusal::HasEfi(_)))) => {
+                assert!(why.to_string().contains("erase"), "cut after {n}: {why}");
+            }
+            other => panic!("cut after {n}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn what_can_be_known_beforehand_is_checked_before_anything_is_erased() {
+    // A name that the pool refuses.
+    let image = Tmp::new("long-name");
+    let mut o = small(image.path(), 100);
+    o.name = "n".repeat(300);
+    assert!(matches!(make(&o, &mut no_question), Err(MakeError::Refused(Refusal::Tree(_)))));
+    assert!(!image.path().exists());
+    // A boot file that does not fit its partition.
+    let mut o = small(image.path(), 100);
+    o.boot = vec![1u8; 40 * MIB as usize];
+    assert!(matches!(make(&o, &mut no_question), Err(MakeError::Refused(Refusal::Boot(_)))));
+    assert!(!image.path().exists());
+    // The same on a disk that holds something: no question, and nothing written.
+    std::fs::write(image.path(), vec![0u8; 100 * MIB as usize]).unwrap();
+    let mut o = small(image.path(), 0);
+    o.overwrite = true;
+    o.boot = vec![1u8; 40 * MIB as usize];
+    assert!(matches!(make(&o, &mut |_| panic!("no question")), Err(MakeError::Refused(Refusal::Boot(_)))));
+    assert!(std::fs::read(image.path()).unwrap().iter().all(|&b| b == 0));
+    // Sizes that would overflow.
+    assert_eq!(plan(1 << 40, 512, Some(u64::MAX), None), Err(Refusal::EspTooLarge(512)));
+}
