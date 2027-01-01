@@ -2832,6 +2832,8 @@ def run_tls(machine, name, log, timeout):
                 (["the system does not take a time before 2024-01-01 00:00:00 UTC", "> "], "date set 2027-02-30 12:00:00\r"),
                 (["not a time; date set 2027-03-01 12:00:00", "> "], "date set 2027-03-01\r"),
                 (["argument missing", "> "], "date set 2025-06-01 12:00:00\r"),
+                # Before the date of this build, which is the floor: said, and set after a yes (which lowers what is saved).
+                (["is before 2026-", "Type yes to set it", ], "yes\r"),
                 (["it is now 2025-06-01 12:00:00 UTC", "> "], f"fetch {early}/x small\r"),
                 (["the clock is earlier than this system's list of authorities", "> "], "date set 2027-12-15T12:00:00\r"),
                 (["it is now 2027-12-15 12:00:00 UTC", "> "], "date\r"), (["2027-12-15 12:0", "from set by hand", "set 2 time(s)", "> "], f"fetch {late1}/x small\r"),
@@ -3159,9 +3161,9 @@ def run_time_prepared(machine, name, log, timeout):
         ([], f"date server {a} {b}\r"), ([f"time servers: {a}, {b}", "> "], None),
         ([f"time: set from the network, within"], "date\r"),
         (["from the network, authenticated", f"network time: {a} and {b} agree:", "ms", "> "], None),
-        # A typed time that differs from the network's by half an hour stays, and is said with both; `date auto` takes the network's.
+        # A typed time that differs from the network's by about ten minutes (more than 3, less than the 1000 s a step may be) stays, and is said with both; `date auto` takes the network's.
         serve(("normal", "normal")),
-        ([], "date set 2027-03-01 12:30:00\r"), (["it is now 2027-03-01 12:30:00 UTC", "> "], "date network on\r"),
+        ([], "date set 2027-03-01 12:12:00\r"), (["it is now 2027-03-01 12:12:00 UTC", "> "], "date network on\r"),
         (["network time is on", "> "], None), seen(f"ntp {b} normal", 8),
         ([], "date\r"), (["the time you typed stays", "date auto takes the network's", "> "], None),
         serve(("normal", "normal")),
