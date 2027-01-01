@@ -16526,6 +16526,98 @@ def run_full_versions(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def full_undo_machine():
+    return dict(full_nvme_machine("x86-full-shell-undo", "full", "undo",
+                                  "what a run changed, at the shell, on a virtio disk: a Lua program renames, removes, "
+                                  "changes and makes files; the line after it, `changes`, a later edit by the shell, `undo`, "
+                                  "and the files after a restart"), runner=run_full_undo, c=True, libs=False)
+
+
+# What the program of `run_full_undo` does, on one line of `write`.
+UNDO_LUA = ('assert(os.rename("/in/b","/in/renamed")) assert(os.remove("/in/c")) '
+            'for _,p in ipairs{"a","made","made2"} do local f=io.open("/in/"..p,"w") f:write("by-lua") f:close() end')
+
+
+def run_full_undo(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk: a run, undone, and what is there after a restart."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    lua = lua_elf()
+
+    def holds(said, what, *lines):
+        missing = [line for line in lines if line not in said]
+        if missing:
+            raise OSError(f"{what} does not say {missing}: {said[-900:]!r}")
+
+    def there(b):
+        """The files as before the run, but `made`, which was changed after it."""
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/b", "\nbravo")
+        b.answered("show in/c", "\ncharlie")
+        b.answered("show in/made", "\nmine")
+        b.answered("show in/renamed", "no such file or folder")
+        b.answered("show in/made2", "no such file or folder")
+
+    def first(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("help", "changes [run]", "undo [run]")
+        b.answered("folder in", "made the folder in")
+        for line, answer in (("write in/a alpha", "wrote 6 bytes"), ("write in/b bravo", "wrote 6 bytes"),
+                             ("write in/c charlie", "wrote 8 bytes"), (f"write do.lua {UNDO_LUA}", "wrote "),
+                             ("copy VOLUME-0000:LUA lua", "copied ")):
+            b.answered(line, answer)
+        # Entered once: a run entered again would be another run.
+        said = b.ended(b.start("run --read /do.lua --write /in /lua /do.lua"))
+        holds(said, "the line after the run", "changed 5 files in in: 1 renamed, 1 removed, 1 changed, 2 made (run ")
+        number = re.search(r"\(run (\d+);", said).group(1)
+        b.answered("write in/made mine", "wrote 5 bytes")
+        b.answered(f"changes {number}", "in/b -> in/renamed", "removed   in/c", "changed   in/a", "made      in/made2")
+
+        def undo(answer):
+            mark = len(b.output())
+            b.serial(f"undo {number}\r")
+            b.wait(lambda: "type yes to do it: " in b.output()[mark:], "the question of `undo`")
+            plan = b.output()[mark:]
+            return plan, b.ended(b.start(answer))
+
+        # Anything but yes changes nothing.
+        _, said = undo("no")
+        holds(said, "a refused undo", "nothing was changed")
+        b.answered("show in/a", "\nby-lua")
+        plan, said = undo("yes")
+        holds(plan, "the plan", "remove      in/made2, which the run made", "rename      in/renamed back to in/b",
+              "bring back  in/c", "put back    in/a as it was", "left alone  in/made: changed since the run")
+        holds(said, "the undo", "put back 4; 1 left alone", "takes this back")
+        there(b)
+
+    def second(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        there(b)
+        b.answered("undo", "no run that changed something is remembered")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("run and undone", first), ("after a restart", second)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script, more_files={"LUA": lua})
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -17880,6 +17972,7 @@ def full_machines():
         *full_save_machines(),
         full_folders_machine(),
         full_versions_machine(),
+        full_undo_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
