@@ -186,6 +186,8 @@ fn a_start_is_told_from_what_was_allowed() {
     // What the paths mean: the same names on another volume (the default was the stick at the yes and is the pool now, or an alias
     // turned to another volume) is another reach, though the sticks handed over are the same.
     assert_eq!(e.differs(&libs, Some(h(52)), &h(99), &stick), Some(Difference::Reach));
+    // Another stick under the name changes the reach too: the stick is what is said.
+    assert_eq!(e.differs(&libs, Some(h(52)), &h(99), &["fat 9 2 3 -".to_string()]), Some(Difference::Stick("fat 9 2 3 -".into())));
     // A stick by its identity, whatever it is called: another one, one more, and none.
     let other = vec!["fat 9 2 3 -".to_string()];
     assert_eq!(e.differs(&libs, Some(h(52)), &reach, &other), Some(Difference::Stick("fat 9 2 3 -".into())));

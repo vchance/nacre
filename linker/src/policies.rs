@@ -112,11 +112,12 @@ impl Entry {
         if self.runner != runner {
             return Some(Difference::Runner);
         }
-        if self.reach != *reach {
-            return Some(Difference::Reach);
-        }
+        // Another stick is the plainer sentence, and is said before the paths' meaning, which it changes too.
         if let Some(stick) = sticks.iter().find(|stick| !self.volumes.iter().any(|(_, identity)| identity == *stick)) {
             return Some(Difference::Stick(stick.clone()));
+        }
+        if self.reach != *reach {
+            return Some(Difference::Reach);
         }
         self.volumes.iter().find(|(_, identity)| !sticks.contains(identity)).map(|(_, identity)| Difference::Missing(identity.clone()))
     }

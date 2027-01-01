@@ -14663,7 +14663,8 @@ def run_policy_stick(machine, name, log, timeout):
             mark = len(b.output())
             b.serial(line + "\r")
             b.wait(lambda: "y/n " in b.output()[mark:], "the question")
-            said = b.output()[mark:]
+            # A row that goes on begins with 17 blanks and `|`: the rows are joined, as the list's own words are whole.
+            said = b.output()[mark:].replace("\n" + " " * 17 + "| ", "")
             if missing := [e for e in expected if e not in said]:
                 raise OSError(f"'{line}' did not say {missing}: {said[-900:]!r}")
             b.serial("y\r")
