@@ -212,10 +212,13 @@ That sentence is a test (section 9).
 **A partition that is prepared for this volume and is not in its table** is judged by its stamps too. Joining writes stamp
 `k`, then root `k`, and stamp `k + 1` only when root `k` is on the medium.
 
-| Stamps on it | Meaning | What happens |
+What is counted is the slots that are **not zero**, readable or not: both rings are all zero before every try, so a
+damaged stamp errs on the safe side.
+
+| Slots that are not zero | Meaning | What happens |
 |---|---|---|
-| None, or all of one number | The joining was cut before it counted, or nothing but its own first checkpoint was ever made | The volume opens without it. It may be joined again |
-| Of two or more numbers | **It was joined, and may hold files.** The first part is an older copy, or its newer roots do not read | The volume opens read-only. The partition is **never** taken again |
+| None, or one (in either ring or both) | The joining was cut before it counted, or nothing but its own first checkpoint was ever made | The volume opens without it. It may be joined again |
+| Two or more | **It was joined, and may hold files.** The first part is an older copy, or its newer roots do not read | The volume opens read-only. The partition is **never** taken again |
 | A ring does not read | Not known | As if it had been joined |
 
 The second row is what keeps a second `join` from wiping live files.
@@ -298,7 +301,9 @@ are read. The partition is refused if any of them
 - begins with the magic of a root record, in any slot, also when both labels are gone;
 - does not read.
 
-The one exception is a partition prepared for this very volume that 3.5 allows to be joined again. A volume smaller or
+Two exceptions, so that a joining that was cut can be tried again: a partition prepared for this very volume, by a label
+whose hash is right, that 3.5 allows to be joined; and a label with our magic and a *wrong* hash (torn in step 3) when
+both rings are zero in every block. A label with a right hash that is not for this volume stays refused. A volume smaller or
 larger than the partition is found by its start. What is *not* found: a volume whose start was overwritten and whose end
 lies elsewhere. Another tool has then already destroyed it in part, and only the question (4.4) stands before the rest.
 
@@ -313,8 +318,9 @@ lies elsewhere. Another tool has then already destroyed it in part, and only the
 **What is rewritten of the volume:** a few nodes of its own tables, and four roots. No file, no folder, no version. The
 time does not depend on how much is on it.
 
-**A power cut undoes it up to step 4, and nothing undoes it after.** Doing it again after a cut starts at step 1, and only
-where the stamps show that it never counted (3.5).
+**A power cut undoes it up to step 4, and nothing undoes it after.** It can be done again after a cut at any
+write, where the stamps show that it never counted (3.5). If the partition has a good label for this volume, the second
+try skips step 1 and zeroes only the rings: the label must stay, as it is what allows the next try.
 
 **A full volume can be joined too**, which is when people want it. The checkpoint of step 4 needs room for a few nodes,
 and it may take it from the new part: nothing counts until the root is there. *(guess: the allocator has to be given
@@ -465,7 +471,9 @@ that rule. So the session is ended and a new one opened:
    `user/src/bin/files.rs`)*, so a planned form of it is needed, which only the root task's badge may ask for.
 4. The service opens the volume again, with a new generation, checks the new partition itself, and does the steps of 4.2.
 5. The root task keeps the new place once the answer is "joined". If no answer comes, it asks the service what the volume
-   holds, and does not guess. If the joining was refused, it repeats 2 and 3 with the old areas only.
+   holds, and does not guess. If the service refused before its first write, it repeats 2 and 3 with the old areas only.
+   Once step 3 of 4.2 has begun, the new area stays with the service, and the volume's own root says whether it is joined:
+   after a failed last flush the root may be there all the same.
 
 *Weighed and left:* a second session for the new area needs no release, but takes more of the driver's four places and a
 buffer for each part. Letting an open session grow would weaken a security rule to save a second.
