@@ -7248,6 +7248,158 @@ def run_made_stick(machine, name, log, timeout):
     return said + text, problems
 
 
+# PS2a (docs/design-pearl-sticks.md 5): a stick that `nacre-fs mkstick` made, with a file put in its Pearl partition on the host, is
+# plugged into the running `full` kernel as a data stick, which is an image file on the runner. The shell lists it as a Pearl volume,
+# lists its folder and shows a file; what would write to it, copy from it or run from it is refused; pulled, it is gone. The image is
+# the same byte for byte after the boot, and its partition passes `nacre-fs check` before and after.
+PEARL_READ_TEXT = b"read from a Pearl stick\n"
+
+
+def pearl_read_machine():
+    machine = full_stick_machine("x86-full-pearl-read", "full", "")
+    return dict(machine, runner=run_pearl_read,
+                note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
+                     "writing, copying from it and running from it are refused; pulled, it is gone; the image is not changed")
+
+
+def run_pearl_read(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    made = os.path.join(OUT, name + "-pearl.img")
+    if os.path.exists(made):
+        os.remove(made)
+    done = subprocess.run([NACRE_FS, "mkstick", made, "--size-mib", "256", "--boot-file", kernel], capture_output=True, text=True)
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        return done.stdout + done.stderr, [f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}"]
+    with open(made, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    if [entries[:16], entries[128:144]] != [ESP_TYPE_GUID, PEARL_TYPE_GUID]:
+        return "", ["the table of the stick is not the one that was asked for"]
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    # A file is put in the partition, cut out and put back, on the host.
+    cut, text = made + ".pearl", made + ".text"
+    with open(made, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        out.write(source.read(partition[1]))
+    with open(text, "wb") as f:
+        f.write(PEARL_READ_TEXT)
+    put = subprocess.run([NACRE_FS, "put", cut, "hello.txt", text], capture_output=True, text=True)
+    if put.returncode != 0:
+        return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    with open(cut, "rb") as source, open(made, "r+b") as out:
+        out.seek(partition[0])
+        out.write(source.read())
+    os.remove(cut)
+    os.remove(text)
+    problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    with open(made, "rb") as f:
+        before = hashlib.sha256(f.read()).hexdigest()
+    deadline = time.monotonic() + timeout
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(kernel, boot, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    capture = os.path.join(OUT, f"stick-pearl-{name}.pcap")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(capture)
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        # Not a snapshot: what QEMU wrote to it would be in the file, and the hash below would say so.
+        "-drive", f"if=none,id=pearl,format=raw,file={made}",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$",
+                                                               whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                return said
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            said = monitor.command(f"device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on,pcap={capture}")
+            if "Error" in said:
+                raise OSError(f"the stick was not plugged: {said!r}")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$")
+            time.sleep(3.5)
+            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+            if not volume:
+                raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+            volume = volume.rstrip(":") + ":"
+            answered(f"files {volume}", ["hello.txt"])
+            answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered(f"copy {volume}hello.txt copied.txt", ["Pearl stick"])
+            answered(f"run {volume}hello.txt", ["Pearl stick"])
+            gone = len(lines_found(USB_GONE, whole()))
+            monitor.command("device_del pearl")
+            until(USB_GONE, gone + 1)
+            time.sleep(3.5)
+            answered(f"files {volume}", ["no volume"])
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    with open(made, "rb") as f:
+        after = hashlib.sha256(f.read()).hexdigest()
+    if after != before:
+        problems.append("the stick's image was written")
+    problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    for path in (disk, boot):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return said, problems
+
+
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
 # `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
 # How the kernel's build links a program (kernel/build.rs `PIE`).
@@ -19212,7 +19364,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
