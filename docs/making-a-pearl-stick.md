@@ -125,29 +125,37 @@ Nothing here is built for or written to a real stick until the owner says so, fo
 **Which build.** `full-pearl` (`cargo build -p kernel --release --target x86_64-unknown-uefi --features full-pearl`), and no other: not `full`, not a test
 kernel (`full-pearl-crash` and the rest are refused by the image checks: `check_pearl_image` in `scripts/laptop-stick.py` asks for the write mark exactly
 once and for none of the test hooks). Its `usbdisk` may write inside an existing Pearl pool and nothing else: no FAT stick writer, no make program, no table
-writer. The stick is the one this program makes; the image check is not yet behind a command of `laptop-stick.py`, so wiring it is a step of its own.
+writer. The image check is not yet behind a command of `laptop-stick.py`, so wiring it is a step of its own.
 
-**What is written where.** A stick that is a spare one, with nothing on it that matters (the program erases it). `nacre-fs mkstick DEVICE --device
---boot-file <the full-pearl kernel.efi> --pearl-dir DIR`: the boot partition (FAT32, `EFI/BOOT/BOOTX64.EFI`) and the Pearl partition with a formatted pool
-that holds `DIR`. Only the stick is written; the computer's own drives are not opened. The program shows the device and asks for the typed line.
+**What the computer needs.** In `full-pearl` a file goes to a Pearl stick **only from the computer's own Nacre pool** (`copy` from one stick to another is
+refused: "a file goes to a Pearl stick from the pool: copy it to the pool first"), and `full` cannot write that pool. So the computer must have a Nacre pool
+that this build reads, with the files to copy already in it, put there on the host or by a build that writes the pool: one of about 2 MiB, and two different
+contents of one name for the replace. A computer with no such pool cannot run this list; which commands could be tried without one has not been read out
+and is not part of it.
 
-**What to copy.** Little, and what is known: a few small files, one of about 2 MiB (`big.bin` of the boots), a folder. Nothing that exists nowhere else.
-Keep a copy of the whole stick image before the first boot (`dd` of the device to a file), so that the host can compare.
+**What is written where.** A spare stick with nothing on it that matters (the program erases it). `nacre-fs mkstick DEVICE --device --boot-file <the
+full-pearl kernel.efi> --pearl-dir DIR`: the boot partition (FAT32, `EFI/BOOT/BOOTX64.EFI`) and the Pearl partition with a formatted pool that holds `DIR`
+(files to read back, and the ones to be replaced by the copies). Only the stick is written; the computer's own drives are not opened. The program shows the
+device and asks for the typed line. Take a copy of the stick (`dd`, both partitions unmounted) before the first boot, and one straight after it is made.
 
-**On Nacre, in this order.** Boot from the stick. `volumes` shows the Pearl stick as writable (or says why it is read only). Write a small file and a folder
-(`copy`, `folder`); replace a file (`copy` of a file over one of the same name); remove one; `eject NAME` and wait for "safe to remove"; then pull.
-Plug it in again and read it. Repeat the eject and the pull a few times, and once pull it without `eject`, between two commands.
+**On Nacre, in this order.** Boot from the stick. `volumes` shows the Pearl partition as writable (or says why it is read only). Copy a small file and a
+folder from the pool; copy a file over one of the same name (the replace); remove one; `eject NAME` and wait for "safe to remove"; then pull. Plug it in
+again and read it. Repeat the eject and the pull a few times, and once pull it without `eject`, between two commands. The boot stick is also the stick under
+test here: that Nacre goes on after its boot stick is pulled is not shown (design 4 marks it a guess), so the first run may use a second stick for the test.
 
-**On the host afterwards.** `nacre-fs check` of the Pearl partition is clean; `nacre-fs ls` and `nacre-fs cat` show every file whole, the old content or the
-new, and every file that was said "copied" or that `eject` called safe is there; the boot partition is byte for byte what `mkstick` wrote; nothing is written
-outside the two partitions (the table, and the blocks before the first and after the last, are as they were in the copy of the image).
+**On the host afterwards.** Unmount everything, copy the stick again (`dd`) and compare with the copy taken before the first boot: outside the Pearl
+partition nothing is as it was but what the computer that looks at it wrote (a FAT volume may be mounted and written by the system that reads it: compare
+those two copies, not the stick with what `mkstick` wrote). `nacre-fs check` of the Pearl partition is clean; `nacre-fs ls` and `nacre-fs cat` show every
+file whole, the old content or the new, and every file that was said "copied" or that `eject` called safe is there, whole, the new one.
 
 **What is still unproven on real hardware.** The boots show all of this on QEMU only. Not shown on any real stick:
 - **The cache flush of cheap sticks.** The file service is told a write is durable only after `SYNCHRONIZE CACHE` passed; a stick or a USB-to-SATA bridge that
-  says it did and did not is not caught by any test here (design 6, the table of what is assumed of a stick). A pull right after "safe to remove" is the only real test.
+  says it did and did not is not caught by any test here (design 6, the table of what is assumed of a stick). A pull right after "safe to remove" is the best
+  that can be done, and it can only find a fault: a clean result does not show that the flush is honest.
 - **A USB3 stick coming back on the other side of the port after an eject.** After `eject` the port stays off until a new connection after it has been empty;
   QEMU's stick comes back when it is added again, and a real one may re-enumerate at once, on another speed or port, or not at all until it is unplugged.
-- Timings: QEMU throttles the stick to a fixed rate and takes a copy of 2 MiB for about nine seconds; a real stick is faster or slower, and the moments of a
-  pull against a checkpoint are not those of the boots.
+- **Going on after the boot stick is pulled** (design 4): no boot in the matrix does it.
+- Timings: QEMU throttles the stick to a fixed rate and takes a copy of 2 MiB about ten seconds; a real stick is faster or slower, and the moments of a pull
+  against a checkpoint are not those of the boots.
 - What a stick does on losing power in the middle of a write (internal remapping, a write that is half done in a block): the checkpoint's order (flush, root,
   flush) is meant for that, and is shown on the images only by pulls.

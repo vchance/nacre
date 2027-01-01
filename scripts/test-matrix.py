@@ -8294,8 +8294,8 @@ def run_pearl_writer(machine, name, log, timeout):
     return said, problems
 
 
-# PS4 (d), pulls at seeded moments while a Pearl stick is written (docs/design-pearl-sticks.md 7.1): a copy of a file is made, and the stick is pulled
-# out at a moment drawn from a fixed seed, several times, the slow stick taking about 8 s for one copy. After each pull the host's checker is clean and
+# PS4 (d), pulls at moments while a Pearl stick is written (docs/design-pearl-sticks.md 7.1): a copy of a file is made, and the stick is pulled
+# out at a moment drawn from a fixed seed, several times, the slow stick taking about ten seconds for one copy. After each pull the host's checker is clean and
 # every file on the medium is whole, of the old content or the new; the stick plugged in again is read, and written again (it is not refused as older
 # than what this start saw). `x86-full-pearl-crash` is the same rounds on a test kernel (`full-pearl-crash`), where `xhci` also ends: under the write, and in
 # the rounds between the eject and the pull.
@@ -8314,7 +8314,7 @@ CRASH_ROUNDS = 4
 def pearl_pulls_machine():
     machine = full_stick_machine("x86-full-pearl-pulls", "fullpearl", "")
     return dict(machine, runner=run_pearl_pulls, timeout=900,
-                note="`full-pearl`: a stick pulled out at seeded moments while a file is written to it: the checker is clean and every file is whole, old or new")
+                note="`full-pearl`: a stick pulled out while a file is written to it, at moments aimed at the end of a copy and after copied: the checker is clean, every file is whole (old or new before copied, the new one after it)")
 
 
 def pearl_crash_machine():
