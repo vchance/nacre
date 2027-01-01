@@ -12,7 +12,8 @@ nacre-nts = { path = "../../tls/nacre-nts" }
 nacre-tls = { path = "../../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../../tls/nacre-tls-provider" }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
-rustls = { version = "=0.23.49", default-features = false }
+# `std` and `ring`: the server end of tests/nts_ke.rs, whose exporter is compared with ours.
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
 webpki-roots = "=1.0.12"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rsa = { version = "0.9", features = ["sha2"] }

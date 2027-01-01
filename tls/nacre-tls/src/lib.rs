@@ -2,7 +2,8 @@
 //!
 //! What is here, and nothing more:
 //! - [`Config`]: the one configuration a program gets. TLS 1.3 only; the trust anchors are
-//!   `webpki-roots`' and nobody else's; no client certificate, no resumption, no early data.
+//!   `webpki-roots`' and nobody else's; no client certificate, no resumption, no early data
+//!   (for NTS key establishment only, the exporter secret is handed to `nacre-nts`).
 //! - [`Refusal`]: every reason a connection ends without the file, named, with the clock it
 //!   saw when the reason is a date.
 //! - the clock rules ([`clock`]): no clock, or a clock earlier than the list of authorities
