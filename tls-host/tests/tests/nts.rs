@@ -159,42 +159,25 @@ mod protocol {
     }
 
     #[test]
-    fn the_clock_is_moved_only_as_the_owner_decided() {
-        use policy::{BOUND_MOST, Clock, Verdict, estimate, verdict};
+    fn an_estimate_is_the_server_s_time_and_half_the_path() {
+        assert_eq!(policy::estimate(100, 110, 5, 30), Some((120, 15)));
+        assert_eq!(policy::estimate(100, 140, 5, 30), None);
+    }
+
+    #[test]
+    fn the_first_time_wants_two_that_agree_within_their_certificates() {
+        use policy::{Disagreement, Estimate, agree};
         let second = 1_000_000_000;
         let t = 1_800_000_000 * second;
-        let b = second / 10;
-        assert_eq!(verdict(Clock::Unproven, None, t, b, 0), Verdict::Set);
-        assert_eq!(verdict(Clock::Unproven, Some(t + 3600 * second), t, b, 0), Verdict::Set);
-        assert_eq!(verdict(Clock::Unproven, None, t, b, t + 1), Verdict::BelowFloor);
-        assert_eq!(verdict(Clock::Unproven, None, t, BOUND_MOST + 1, 0), Verdict::Uncertain);
-        assert_eq!(verdict(Clock::Typed, Some(t + 60 * second), t, b, 0), Verdict::Set);
-        assert_eq!(verdict(Clock::Typed, Some(t + 600 * second), t, b, 0), Verdict::TypedStays);
-        let good = Clock::Network { bound: second / 5 };
-        assert_eq!(verdict(good, Some(t + second / 4), t, b, 0), Verdict::Keep);
-        assert_eq!(verdict(good, Some(t + 2 * second), t, b, 0), Verdict::Set);
-        assert_eq!(verdict(good, Some(t + 2000 * second), t, b, 0), Verdict::TooLarge);
-        assert_eq!(estimate(100, 110, 5, 30), Some((120, 15)));
-        assert_eq!(estimate(100, 140, 5, 30), None);
-
-        // One direction held back, again and again: the clock is right (`true_now`) and stays.
-        for held in [10, 2, 1] {
-            let mut true_now = t;
-            for _ in 0..100 {
-                true_now += 3600 * second;
-                // The way there is held: the server answers `held` later, and its time is taken as half as old.
-                let (time, bound) = estimate(true_now + held * second, true_now + held * second, 0, held * second).expect("possible");
-                let got = verdict(good, Some(true_now + held * second), time, bound, 0);
-                assert!(matches!(got, Verdict::Keep | Verdict::Uncertain), "held {held} s: {got:?}");
-            }
-        }
-
-        // Days without an answer: the bound has grown by drift, and a good answer is taken, both to
-        // move a clock that has wandered and to make the bound small again.
-        let drifted = Clock::Network { bound: 20 * second };
-        assert_eq!(verdict(drifted, Some(t + 8 * second), t, b, 0), Verdict::Set);
-        assert_eq!(verdict(drifted, Some(t + second / 10), t, b, 0), Verdict::Set);
-        // A poor answer does not move a clock it agrees with.
-        assert_eq!(verdict(good, Some(t + second * 9 / 10), t, BOUND_MOST, 0), Verdict::Keep);
+        let valid = (t - 1000 * second, t + 1000 * second);
+        let a = Estimate { at: 5 * second, time: t, bound: second / 10, valid };
+        // Asked two seconds later, so two seconds later in both.
+        let b = Estimate { at: 7 * second, time: t + 2 * second + second / 5, bound: second / 5, valid };
+        assert_eq!(agree(&a, &b), Ok(a));
+        assert_eq!(agree(&b, &a), Ok(a));
+        assert_eq!(agree(&a, &Estimate { time: b.time + second, ..b }), Err(Disagreement::Apart));
+        let past = (t - 1000 * second, t - second);
+        assert_eq!(agree(&a, &Estimate { valid: past, ..b }), Err(Disagreement::OutsideCertificate));
+        assert_eq!(agree(&Estimate { valid: past, ..a }, &b), Err(Disagreement::OutsideCertificate));
     }
 }

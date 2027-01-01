@@ -94,7 +94,13 @@ fn the_keys_are_the_server_s_and_the_secret_is_gone() {
         got.extend_from_slice(bytes);
         true
     };
-    get(&config, "time.test", &mut server, &ke::request(), &Limits::DEFAULT, &mut sink).expect("key establishment");
+    let outcome = get(&config, "time.test", &mut server, &ke::request(), &Limits::DEFAULT, &mut sink).expect("key establishment");
+    let leaf = outcome.certificate.expect("the server's certificate");
+    let dates = (unix(2026, 12, 1, 0) * 1_000_000_000, unix(2030, 1, 1, 0) * 1_000_000_000);
+    assert_eq!(nacre_nts::cert::validity(&leaf), Some(dates));
+    for cut in 0..leaf.len() {
+        assert_eq!(nacre_nts::cert::validity(&leaf[..cut]), None, "{cut}");
+    }
     assert_eq!(ke::answer(&got).expect("an answer").cookies, vec![vec![7; 100]]);
     assert_eq!(server.conn.alpn_protocol(), Some(ke::ALPN));
 

@@ -34,6 +34,9 @@ pub trait Io {
 pub struct Outcome {
     /// Bytes of plaintext given to the sink.
     pub bytes: u64,
+    /// The server's own certificate, as verified. Only of a key establishment
+    /// (`Config::for_key_establishment`), which needs its dates.
+    pub certificate: Option<Vec<u8>>,
 }
 
 /// The largest thing we ever hold to send: the ClientHello, or one record of the request.
@@ -87,7 +90,12 @@ pub fn get(
     if !matches!(result, Err(Refusal::Io | Refusal::Timeout(_) | Refusal::Usage(_))) {
         d.farewell(&mut conn, &mut buf, io);
     }
-    result
+    result.map(|mut outcome| {
+        if config.must_select.is_some() {
+            outcome.certificate = conn.peer_certificates().and_then(|chain| chain.first()).map(|leaf| leaf.to_vec());
+        }
+        outcome
+    })
 }
 
 /// The bytes read and not yet used up. rustls keeps positions in this buffer between calls, so the
@@ -291,7 +299,7 @@ impl Drive<'_> {
             }
             ConnectionState::PeerClosed | ConnectionState::Closed => {
                 // A close_notify that comes before our request went out ends nothing we asked for.
-                return if self.sent { Ok(Step::Done(Outcome { bytes: self.content })) } else { Err(Refusal::Closed) };
+                return if self.sent { Ok(Step::Done(Outcome { bytes: self.content, certificate: None })) } else { Err(Refusal::Closed) };
             }
             _ => return Err(Refusal::Protocol("a state we do not use".into())),
         }
