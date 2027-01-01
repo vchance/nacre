@@ -27,7 +27,7 @@ use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
 use nacre_files::service::group::{self, Replies, Submitted};
-use nacre_files::service::{Clock, Config, Interrupted, Service};
+use nacre_files::service::{Clock, Config, Interrupted, Service, said_of};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention};
 use user::files::{Error as Refused, Session, wiring};
@@ -57,6 +57,7 @@ fn main(argument: usize) {
         wiring::ROLE_DISK_SERVICE => {
             slots::reserve(DISK);
             slots::reserve(STORE);
+            slots::reserve(wiring::BOOT_ID);
             let error = serve_disk(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
@@ -64,6 +65,7 @@ fn main(argument: usize) {
             slots::reserve(DISK);
             slots::reserve(RANGE);
             slots::reserve(wiring::SERVING);
+            slots::reserve(wiring::BOOT_ID);
             #[cfg(feature = "usb-crash-test")]
             slots::reserve(wiring::END_DRIVER);
             let error = serve_disk_range(instance);
@@ -198,6 +200,8 @@ const RANGE: u64 = 3;
 /// In the first start, the storage manager's endpoint for the data partition.
 const STORE: u64 = 3;
 const DISK_AT: Spot = user::spot!(0xb000_0000, 64 << 20);
+/// Where the page with the boot identifier is read.
+const BOOT_ID_AT: Spot = user::spot!(0xb800_0000, 4096);
 /// The pages of the buffer the disk is read and written through: as many
 /// filesystem blocks go in one request. One block a request made the check
 /// that a partition is blank, which reads all of it, take thousands of calls.
@@ -702,8 +706,33 @@ impl DiskDevice {
 /// shell's `date set` lets whoever types set it to anything, so a year typed wrong would thin the history by age and not give it back
 /// (`Clock::from_wall`, docs/filesystem-service.md 5). The stamp is the time as read.
 fn now(boot: [u8; 16]) -> Clock {
-    let seconds = time::now(wiring::CLOCK).ok().map(|read| read.seconds() as i64);
-    Clock::from_wall(clock(), boot, seconds)
+    let read = time::now(wiring::CLOCK).ok();
+    let seconds = read.as_ref().map(|read| read.seconds() as i64);
+    let said = read.map(|read| said_of(read.source, read.standing, read.bound)).unwrap_or_default();
+    Clock::from_wall(clock(), boot, seconds, said)
+}
+
+/// The identifier of this boot, as the root task made it; zero, which says nothing, for a start that was given none (a pool in
+/// memory, a test, a page that could not be made).
+fn boot_identifier() -> [u8; 16] {
+    let at = BOOT_ID_AT.at(PAGE);
+    if map(wiring::BOOT_ID, at).is_err() {
+        return [0; 16];
+    }
+    // SAFETY: the page was just mapped, read only, and holds at least these bytes.
+    let boot = unsafe { core::ptr::read(at.get() as *const [u8; 16]) };
+    // The mapping goes with the capability.
+    let _ = delete(wiring::BOOT_ID);
+    boot
+}
+
+/// An identifier for a pool that is made now and has no boot's to take: the times of this start. No secret, it only has to differ.
+fn start_times() -> [u8; 16] {
+    let started = now([0; 16]);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&started.monotonic.to_le_bytes());
+    out[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    out
 }
 
 /// A session's buffer as the service holds it, and the client's token.
@@ -1208,13 +1237,12 @@ fn run_service<D: Rewirable>(
         return Err(Error::Full);
     }
     println!("files: {} slots are free for sessions and the reply objects of calls kept", slots::free());
-    // Neither identifier is a secret: the times of this start will do.
-    let started = now([0; 16]);
-    let mut boot = [0u8; 16];
-    boot[..8].copy_from_slice(&started.monotonic.to_le_bytes());
-    boot[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    // A pool in memory is given none.
+    let boot = if disk.is_some() { boot_identifier() } else { [0; 16] };
+    // The pool's identifier, if one is made now, is the boot's where there is one: no secret either.
+    let pool = if boot == [0; 16] { start_times() } else { boot };
     let options = FormatOptions {
-        pool: boot,
+        pool,
         name: "ram".into(),
         retention: Retention::DEFAULT,
         stamp: now(boot).stamp,
@@ -2955,6 +2983,6 @@ fn victim() -> Refused {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[POOL_AT, BUFFERS_AT, DISK_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
+    &[POOL_AT, BUFFERS_AT, DISK_AT, BOOT_ID_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
     user::files::SPOTS,
 ]));

@@ -12,7 +12,7 @@ fn service(instance: u32) -> Service<MemDevice> {
 }
 
 fn clock() -> Clock {
-    Clock { monotonic: 1, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: 1, wall: None } }
+    Clock { time: Default::default(), monotonic: 1, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: 1, wall: None } }
 }
 
 #[test]

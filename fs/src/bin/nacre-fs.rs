@@ -14,6 +14,7 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
 
   mkfs <image> <MiB> [name]    make a new pool in a new file
   info <image>                 the pool, its space and its commits
+  boots <image>                each commit's boot identifier and note
   check <image>                verify every invariant of the format
   scrub <image>                read and hash every block in use
   ls <image> [path] [@commit]  list a directory, now or at a commit
@@ -321,6 +322,14 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                     commit.note,
                     if names.is_empty() { String::new() } else { format!("  pinned: {}", names.join(", ")) }
                 );
+            }
+            Ok(true)
+        }
+        "boots" => {
+            let mut fs = open(image)?;
+            for commit in fs.commits().map_err(|e| e.to_string())? {
+                let boot: String = commit.stamp.boot.iter().map(|b| format!("{b:02x}")).collect();
+                println!("commit {} boot {boot} note {}", commit.sequence, commit.note.escape_debug());
             }
             Ok(true)
         }

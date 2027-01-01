@@ -12,6 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
+use abi::time::{source, standing};
+use nacre_fs::format::{TimeKind, TimeSaid};
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -112,6 +114,26 @@ impl Config {
     };
 }
 
+/// What is said of a time the kernel gave (`TIME_READ`): where it came from (`abi::time::source`), what a boot reading rests on
+/// (`abi::time::standing`) and the bound in nanoseconds. A source this build does not know claims nothing, and nothing here makes
+/// a time better than its source: a zone somebody gave is not a check, and a number a standing does not know leaves the machine's
+/// clock with its zone unknown.
+pub fn said_of(from: u64, rests: u64, bound: Option<u64>) -> TimeSaid {
+    let kind = match from {
+        source::FIRMWARE | source::CMOS => match rests {
+            standing::CONFIRMED | standing::FIRMWARE_ZONED => TimeKind::HardwareZone,
+            _ => TimeKind::Hardware,
+        },
+        source::PL031 => TimeKind::Hardware,
+        source::ZONE => TimeKind::HardwareZone,
+        source::SET => TimeKind::Hand,
+        source::NETWORK => TimeKind::Network,
+        source::UNPROVEN => TimeKind::Unproven,
+        _ => TimeKind::Unknown,
+    };
+    TimeSaid { kind, bound: bound.map(|ns| ns.div_ceil(1_000_000_000)) }
+}
+
 /// The time, as the program around the engine read it.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
@@ -121,6 +143,9 @@ pub struct Clock {
     pub wall: WallClock,
     /// What commits made now are stamped with.
     pub stamp: Stamp,
+    /// What the stamp's wall clock rested on, for the commit's note (format note, 5.3). It travels with the stamp: a time is not
+    /// stored with another's.
+    pub time: TimeSaid,
 }
 
 impl Clock {
@@ -131,8 +156,8 @@ impl Clock {
     /// a wrong year. A year 40 ahead would thin the history (101 commits to 33 in ten passes, and only the head after thirty), and putting the date back does not bring it back. So
     /// the program does not map the source to confirmation, and there is no way here to confirm. The commits are stamped with the time read,
     /// right or wrong: the stamp is what was read, not a statement that it was true.
-    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>) -> Clock {
-        Clock { monotonic, wall: WallClock::Unconfirmed, stamp: Stamp { boot, monotonic, wall: seconds } }
+    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>, time: TimeSaid) -> Clock {
+        Clock { monotonic, wall: WallClock::Unconfirmed, stamp: Stamp { boot, monotonic, wall: seconds }, time }
     }
 }
 
@@ -361,6 +386,7 @@ pub struct Service<D: BlockDevice + Clone> {
     alarm: bool,
     /// The time of the last clock seen, for a root made where none is given.
     stamp: Stamp,
+    time_said: TimeSaid,
     /// The pool's identity and last checkpoint when the driver went: the pool
     /// a rewire must find again, at that checkpoint or past it. Kept apart
     /// from `fs`, which is dropped when a reopen on the lost device fails.
@@ -425,7 +451,7 @@ fn named<D: BlockDevice>(fs: &mut Fs<D>, at: &Handle, path: &str) -> Result<Opti
     };
     let stat = fs.stat(None, &found)?;
     let (kind, marks) = (kind_word(stat.kind) as u8, stat.flags.0);
-    Ok(Some(proto::Past { commit: 0, wall: i64::MIN, changed: stat.changed, size: stat.size, object: stat.id, kind, marks }))
+    Ok(Some(proto::Past { commit: 0, wall: i64::MIN, changed: stat.changed, size: stat.size, object: stat.id, kind, marks, clock: 0 }))
 }
 
 /// `PAST`: fills `buffer` and answers (entries, bytes, where to go on).
@@ -446,7 +472,7 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
     let read = fs.device_reads();
     let mut last = 0;
     let mut stopped = false;
-    for (sequence, wall) in commits {
+    for (sequence, wall, clock) in commits {
         // One at least, so that the answers go on.
         if last != 0 && fs.device_reads() - read >= reads {
             stopped = true;
@@ -459,7 +485,7 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
             Err(Error::NotFound) => None,
             Err(error) => return Err(error.into()),
         };
-        let here = here.map(|one| proto::Past { commit: sequence, wall: wall.unwrap_or(i64::MIN), ..one });
+        let here = here.map(|one| proto::Past { commit: sequence, wall: wall.unwrap_or(i64::MIN), clock: clock as u8, ..one });
         if let Some(ended) = run
             && !here.is_some_and(|one| one.same(&ended))
         {
@@ -477,7 +503,7 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
 const GONE_NAMES: usize = 64;
 
 /// An entry of an answer to `GONE`.
-fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, name: &str) -> usize {
+fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, name: &str, (wall, clock): (Option<i64>, TimeKind)) -> usize {
     let end = out + proto::GONE_BYTES + name.len();
     let record = &mut buffer[out..end];
     record[..8].copy_from_slice(&commit.to_le_bytes());
@@ -485,6 +511,10 @@ fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, nam
     record[16..proto::GONE_BYTES].fill(0);
     record[16] = kind;
     record[17] = name.len() as u8;
+    record[18] = clock as u8;
+    // Seconds in the five bytes that are left: 0 where not known, or past what they hold.
+    let wall = wall.and_then(|wall| u64::try_from(wall).ok()).filter(|&wall| wall < 1 << 40).unwrap_or(0);
+    record[19..proto::GONE_BYTES].copy_from_slice(&wall.to_le_bytes()[..5]);
     record[proto::GONE_BYTES..].copy_from_slice(name.as_bytes());
     end
 }
@@ -498,7 +528,7 @@ fn cut(buffer: &mut [u8], mut count: u64, mut out: usize, said: &str, after: &st
     }
     // An entry of commit 0 is no name, only where to go on.
     if said != after {
-        out = put_gone(buffer, out, 0, 0, 0, after);
+        out = put_gone(buffer, out, 0, 0, 0, after, (None, TimeKind::Unknown));
         count += 1;
     }
     (count, out, newer | proto::GONE_CUT)
@@ -526,7 +556,7 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
     let whole = older.len() < proto::PAST_BATCH;
     let (mut count, mut out) = (0, 0);
     let read = fs.device_reads();
-    for (nth, (older, _)) in older.into_iter().enumerate() {
+    for (nth, (older, wall, clock)) in older.into_iter().enumerate() {
         if nth != 0 && fs.device_reads() - read >= reads {
             return Ok((count, out, newer));
         }
@@ -555,7 +585,7 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
                 let full = had.is_some() && out + proto::GONE_BYTES + name.len() + MARKER > BUFFER;
                 if !full {
                     if let Some(had) = had {
-                        out = put_gone(buffer, out, older, had.size, had.kind, &name);
+                        out = put_gone(buffer, out, older, had.size, had.kind, &name, (wall, clock));
                         count += 1;
                         said.clone_from(&name);
                     }
@@ -607,6 +637,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             reopened_flushed: true,
             alarm: false,
             stamp: Stamp::default(),
+            time_said: TimeSaid::default(),
             lost_at: None,
         }
     }
@@ -841,7 +872,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// out, which is when nobody is calling.
     pub fn tick(&mut self, clock: &Clock) {
         let now = clock.monotonic;
-        self.stamp = clock.stamp;
+        (self.stamp, self.time_said) = (clock.stamp, clock.time);
         for session in self.sessions.iter_mut().flatten() {
             session.txns.retain(|open| now.saturating_sub(open.born) < self.config.txn_age);
         }
@@ -851,6 +882,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let within = self.checkpoint_within();
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
+        fs.set_time_kind(clock.time);
         let before = fs.checkpointed();
         // What parked requests wait for is made and answered by `flush`, no later:
         // made here, they would wait for another gap.
@@ -1193,8 +1225,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         let outcome = match self.fs.as_mut() {
             None => Err(status::FAILED),
             Some(fs) => {
-                self.stamp = clock.stamp;
+                (self.stamp, self.time_said) = (clock.stamp, clock.time);
                 fs.set_time(clock.stamp);
+                fs.set_time_kind(clock.time);
                 let before = fs.checkpointed();
                 let result = fs.checkpoint();
                 if self.settle(before, clock.monotonic) {
@@ -1273,6 +1306,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     fn make_durable(&mut self) -> bool {
         let Some(fs) = self.fs.as_mut() else { return false };
         fs.set_time(self.stamp);
+        fs.set_time_kind(self.time_said);
         let before = fs.checkpointed();
         let made = fs.checkpoint();
         !self.settle(before, self.last_checkpoint) && made.is_ok()
@@ -1377,6 +1411,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             return fail(status::FAILED);
         };
         fs.set_time(clock.stamp);
+        fs.set_time_kind(clock.time);
         fs.clear_commit_target();
         let (before, checkpointed) = (fs.info().sequence, fs.checkpointed());
         self.owed = None;

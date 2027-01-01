@@ -96,6 +96,8 @@ jobs:
             esac
           done
           test "$yes" -ge 1
+      - name: The matrix's line matcher
+        run: python3 scripts/test-find.py
 
   # In parts at once: together they took a quarter of an hour. What is in which
   # part, and that nothing is left out, is scripts/ci-parts.py.

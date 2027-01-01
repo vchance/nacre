@@ -132,6 +132,7 @@ impl Rig {
         self.now += 1000;
         self.buffer[..input.len()].copy_from_slice(input);
         let clock = Clock {
+            time: Default::default(),
             monotonic: self.now,
             wall: WallClock::Unconfirmed,
             stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: None },

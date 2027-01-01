@@ -340,7 +340,7 @@ Rules, each of which the engine's tests hold it to:
   first took "confirmed" to mean that the clock was set (`TIME_SET`, source
   `SET`), meaning a time service. Since the shell's `date set`
   (docs/design-tls.md T3) anybody who types can set it (and the root task sets
-  it at every boot as a test); the disk service is given no clock today, so this is for the day it is; a year typed forty ahead would thin the history
+  it at every boot as a test); the disk service has the clock to read since 2026-12-31 (`docs/design-time.md`), and with a confirmed `SET` a year typed forty ahead would thin the history
   (the reviewer's host test: 101 commits to 33 in ten passes, and only the head
   after thirty), and putting the date back would not bring it back. So the program (`nacre_files::service::Clock::from_wall`) makes every
   reading unconfirmed, whatever its source, and there is no way to confirm: **age

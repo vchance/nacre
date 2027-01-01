@@ -91,6 +91,9 @@ pub mod wiring {
     /// notification the root task waits on. A signal asks it to end the
     /// storage driver.
     pub const END_DRIVER: u64 = 5;
+    /// In the service on a partition: a page to read that begins with the 16 random bytes that identify this boot, the
+    /// same for every start of the service in it. The service reads it and deletes the capability.
+    pub const BOOT_ID: u64 = 6;
     /// In a restart client's argument: the storage driver is ended and the
     /// file service is to keep its session across each end (`docs/restart-w2.md`).
     pub const KEEP_SESSION: u64 = 1 << 48;

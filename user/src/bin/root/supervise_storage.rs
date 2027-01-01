@@ -349,18 +349,23 @@ fn start_files_instance(
         let _ = delete(node);
         return None;
     };
-    let gives = [
+    let mut gives = [
         give(node, wiring::SERVICE, ALL, 0),
         give(driver_node, 2, SEND | GRANT, 0),
         give(range, 3, READ, 0),
         give(events, wiring::SERVING, SIGNAL, ev::SERVING),
         #[cfg(feature = "usb-crash-test")]
         give(events, wiring::END_DRIVER, SIGNAL, ev::END_DRIVER),
+        give(node, 0, 0, 0),
+        give(node, 0, 0, 0),
     ];
+    // The places before the last two are what every instance has; the clock and the boot identifier go into those.
+    let fixed = gives.len() - 2;
+    let count = super::disktime::give_to(&mut gives, fixed);
     let ungrouped = !kills::parse_files_group(test_options(boot)).unwrap_or(true);
     let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance) | if ungrouped { wiring::UNGROUPED } else { 0 };
     let Some((domain, budget)) =
-        start_on_kept(boot, "files", argument, &gives, files_pages(), DEEP_STACK_PAGES, &mut |_| {})
+        start_on_kept(boot, "files", argument, &gives[..count], files_pages(), DEEP_STACK_PAGES, &mut |_| {})
     else {
         let _ = delete(node);
         let _ = delete(driver_node);
