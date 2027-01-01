@@ -1,6 +1,9 @@
 # `run tool.wasm`: a raw WebAssembly file, translated on the first start and kept
 
-Status: **a design, for the owner to read and decide; nothing is built.** Written 2026-12-31 for the owner's goal: *"I want to
+Status: **decided by the owner on 2026-12-31: built this way, translated files kept automatically, each step merged once it
+passes. All recommendations of the table below hold (D1 to D9); D5 is way C (hashes of the runner and translator in the image, the
+files on the stick, copied by the shell itself at the first need). Not approved: native code (W5), a higher limit, a kernel, ABI or
+disk-format change, any looser right.** Nothing was built when this was written. Written 2026-12-31 for the owner's goal: *"I want to
 make wasm a first class citizen in nacre. No different then running any other program."* It is stage W4 of
 `docs/design-wasm-programs.md` (section 3, "the translator, as a program with no rights"), now that its two parts exist:
 `translate` (`rust-std/translate`, `docs/plan-rust-std.md` section 9) and the runner (`wasm/runner`, `/bin/wasm-run`). Nothing was
@@ -35,7 +38,7 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
 10. Still lacking afterwards: core modules with WASI 0.1 (most `.wasm` files in the world **[G]**), a name without a path,
     libraries, and speed (Pulley is 11 to 21 times slower than native **[M]**).
 
-### Decisions for the owner (each with my recommendation; the sections after it give the reasons)
+### Decisions for the owner (each with my recommendation; the sections after it give the reasons). **Owner, 2026-12-31: every recommendation taken.**
 
 | # | Decision | Recommendation |
 |---|---|---|
