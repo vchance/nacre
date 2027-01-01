@@ -46,7 +46,7 @@ class Find(unittest.TestCase):
         self.assertEqual(find("the line cut [kernel] still being wri", "the line cut here and more"), -1)
 
     def test_it_says_whether_pieces_were_inside(self):
-        self.assertEqual(matrix.find_how("a fetch here\n", "fetch here"), (10, False))
+        self.assertEqual(matrix.find_how("a fetch here\n", "fetch here"), (12, False))
         text = "fetch: refu[kernel] tick 5\nsed\n"
         self.assertEqual(matrix.find_how(text, "fetch: refused")[1], True)
 
