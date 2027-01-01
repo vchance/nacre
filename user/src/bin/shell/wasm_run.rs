@@ -99,7 +99,6 @@ pub(super) fn hashes() -> Option<(Hash, Hash)> {
     Some((unhex(RUNNER_SHA256?)?, unhex(TRANSLATE_SHA256?)?))
 }
 
-/// The folder that holds them: `.nacre` itself, in names of their own (`wasm-run-<hash>`, `wasm-tr-<hash>`: not `tr-`, which the kept translations sweep).
 /// What a policy pins of a `.wasm`'s start in the place of the runner's hash (`policy.rs`, `remembered.rs`): one value that is made of the
 /// hash of the runner and that of the translator of this image, with a fixed head and two fields of 32 bytes. A compiled component's entry holds
 /// the hash of the file `/bin/wasm-run`, so the two kinds of entry are never equal, whatever the files are; and the value changes with either
@@ -118,6 +117,7 @@ pub(super) fn tool_paths() -> alloc::vec::Vec<String> {
     }
 }
 
+/// The folder that holds them: `.nacre` itself, in names of their own (`wasm-run-<hash>`, `wasm-tr-<hash>`: not `tr-`, which the kept translations sweep).
 const DIR: &str = ".nacre";
 const PREFIX: &str = "wasm-";
 /// What they are called on a stick, beside `EFI`.

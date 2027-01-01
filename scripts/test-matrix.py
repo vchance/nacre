@@ -9063,7 +9063,7 @@ def translate_run_machine():
 def translate_policy_machine():
     """`policy allow` of a `.wasm`, and what is pinned by it (docs/design-wasm-direct.md T4), on two kernels that hold hashes of different runners and translators."""
     machine = translate_run_machine()
-    return dict(machine, name="x86-full-translate-policy", runner=run_policy_plain, timeout=900,
+    return dict(machine, name="x86-full-translate-policy", runner=run_policy_plain, timeout=900, also=("fullwasmother",),
                 note="a .wasm is allowed a policy and starts by it; a changed .wasm is refused; a kept translation whose bytes are not its entry's is made again; another version of Nacre is refused")
 
 
@@ -9094,7 +9094,8 @@ def run_policy_plain(machine, name, log, timeout):
     allow = "policy allow --var dir=/in/sub /etc/c.toml /in/CLI.WSM\r"
     first = [
         (start, allow),
-        (["/in/CLI.WSM may", "the WebAssembly runner and translator of this Nacre", "a new version of Nacre ends this permission for .wasm programs",
+        # Each piece lies in one row of the screen, which goes on with a line break and blanks at 79 columns (`GOES_ON`).
+        (["/in/CLI.WSM may", "translator of this Nacre", "a new version of Nacre ends this permission for .wasm",
           "allow it, with any arguments? y/n "], "y\r"),
         (["/in/CLI.WSM is allowed its policy", "> "], "translation list\r"),
         # `policy allow` translated nothing: the entry is there, and its copy is not whole.

@@ -258,6 +258,10 @@ impl Jobs {
             };
             let state = match (&volumes, &file) {
                 (Volumes::Not(why), _) => why.clone(),
+                // It names a runner (a component, or a `.wasm` with its translator): another version of Nacre has another, and the start is refused then.
+                (_, File::Same) if entry.runner.is_some() => {
+                    String::from("the file is the one that was allowed (if this version of Nacre runs it with another runner, the start is refused and says so)")
+                }
                 (_, File::Same) => String::from("the file is the one that was allowed"),
                 (_, File::Changed) => String::from("the file is not the one that was allowed: it runs with the console alone until `policy allow` again"),
                 (_, File::Unread(why)) => alloc::format!("the file cannot be read: {why}"),

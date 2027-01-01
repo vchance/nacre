@@ -340,6 +340,10 @@ impl Jobs {
         let reach = nacre_linker::list::hash(reach_text.as_bytes());
         // A `.wasm` pins the one value of its runner and translator; a compiled component the hash of the runner file that was read.
         let runner = if showing.runner { showing.pin.or(self.runner_read.map(|(_, hash, _)| hash)) } else { None };
+        // A `.wasm` that has no pin is never given the hash of a file in its place: it is refused (it cannot happen, `plain_first` refuses first).
+        if showing.runner && showing.tools.is_empty() != showing.pin.is_none() {
+            return Err(self.cannot(format_args!("refused: what starts this .wasm is not named")));
+        }
         let mut notes = String::new();
         if let Some(allowing) = showing.allow.take() {
             let allowing = Allowing { libs: libs.clone(), runner, reach, ..allowing };
