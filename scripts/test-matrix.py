@@ -7966,6 +7966,15 @@ def std_jsonxf_check(text, disk):
     for name, (args, written, code, said, data) in STD_JSONXF.items():
         if written:
             problems += host_file_is(disk, "out/" + written, data)
+            if problems:
+                # What the pool holds, to see a file that was never written from one that is empty.
+                image = disk + ".pool"
+                with open(image, "wb") as f:
+                    f.write(pool_partition(disk))
+                for folder in ("", "out"):
+                    listed = subprocess.run([NACRE_FS, "ls", image, folder], capture_output=True, text=True)
+                    problems.append(f"the pool's {folder or 'root'}: {listed.stdout.strip()} {listed.stderr.strip()}")
+                os.remove(image)
         elif not said or said.decode("utf-8", "replace") not in plain:
             problems.append(f"jsonxf {' '.join(args)}: the console did not say what the same version says on this machine: {said!r}")
     return problems
