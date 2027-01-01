@@ -244,9 +244,9 @@ fn one_operator_alone_only_makes_the_clock_surer() {
     let alone = |offset: u64, bound: u64| Report::alone(offset, bound).expect("a bound that is taken");
     // Within its bound, and surer: the clock stays where it is, with the smaller bound.
     let verdict = guard.report(network(T, S / 5), alone(T - 100 * S + S / 100, S / 20), 100 * S);
-    assert_eq!(verdict, Verdict::Set { time: T + 100 * S, bound: S / 20 + S / 100 });
+    assert_eq!(verdict, Verdict::Set { time: T, bound: S / 20 + S / 100 });
     // Not surer, or not containing the clock: nothing moves.
-    assert_eq!(guard.report(network(T + 200 * S, S / 20), alone(T + 100 * S, S / 5), 200 * S), Verdict::Keep);
+    assert_eq!(guard.report(network(T + 200 * S, S / 20), alone(T, S / 5), 200 * S), Verdict::Keep);
     assert_eq!(guard.report(network(T + 300 * S, S / 5), alone(T + 100 * S, S / 20), 300 * S), Verdict::Keep);
     // Never a first time, and never where the clock is not the network's.
     for clock in [Clock::None, Clock::Unproven(T), Clock::Typed(T)] {
