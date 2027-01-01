@@ -1078,12 +1078,17 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
             folders.push(is.clone());
             return Ok(());
         }
-        let outcome = if engine.others(&[is]) {
+        let path = now_of_after(&is.path, arrivals);
+        // A file that was in the way of a rename back went with it.
+        let gone = engine.now(&path, 0)?.is_some_and(|there| arrivals.get(&there.object).is_some_and(|arrival| arrival.back));
+        let outcome = if gone {
+            Outcome::Already
+        } else if engine.others(&[is]) {
             Outcome::Left(Why::Others)
         } else if left {
             Outcome::Left(Why::NotBroughtBack)
         } else {
-            engine.unmake(&now_of_after(&is.path, arrivals), is.side, dry)?
+            engine.unmake(&path, is.side, dry)?
         };
         report(engine.line_of(&change, outcome));
         Ok(())
