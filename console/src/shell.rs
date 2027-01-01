@@ -220,9 +220,10 @@ fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> 
 /// The least and the most `--mem` may ask for.
 pub const MEM_LEAST: u64 = 64 << 10;
 /// The shell's own budget, which a program's comes out of, is 16 MiB, or 64 on
-/// a machine with much memory. What the shell holds itself comes out of it too, so
-/// 56 MiB is the most that has started (52 with `--input` and `--output`); what cannot
-/// be given now, the start says.
+/// a machine with much memory. What the shell holds comes out of it too, the
+/// program's file while it starts among it: 56 MiB leaves room for a file of a few
+/// MiB (52 with `--input` and `--output`), though a very small program could have
+/// had a little more. What cannot be given now, the start says.
 pub const MEM_MOST: u64 = 56 << 20;
 /// The most a policy file's `memory` gives: more is asked for by the person,
 /// with `--mem`.
