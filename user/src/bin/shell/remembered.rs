@@ -132,6 +132,7 @@ impl Jobs {
             program: [0; 32],
             copy: [0; 32],
             volumes: sticks.iter().zip(&identities).map(|((name, _), identity)| (name.clone(), identity.clone())).collect(),
+            reach: allowing.reach,
             libs: allowing.libs.clone(),
             runner: allowing.runner,
             vars: allowing.vars.clone(),
@@ -153,6 +154,7 @@ impl Jobs {
         say_volumes(&mut text, &volumes, true).map_err(|_| Refusal::Print)?;
         let at = printable(&allowing.key);
         let _ = writeln!(text, "  {:<17}run {at} with any arguments, as long as the program, this policy, its libraries by path{} are these files", "if allowed", if allowing.runner.is_some() { " and the runner" } else { "" });
+        let _ = writeln!(text, "  {:<17}that holds until the file, the policy, a library or the runner changes, or policy remove {at}", "");
         let _ = writeln!(text, "  {:<17}it starts without asking; policy list shows it, policy remove {at} takes it back, run --bare starts it with the console alone", "");
         Ok(text)
     }
@@ -169,6 +171,7 @@ impl Jobs {
             program,
             copy,
             volumes: stick.iter().map(|(name, named)| (name.clone(), identity_text(named))).collect(),
+            reach: allowing.reach,
             libs: allowing.libs,
             runner: allowing.runner,
             vars: allowing.vars,
@@ -177,9 +180,14 @@ impl Jobs {
         if list.put(entry).is_err() {
             return Err(Refusal::Said("this cannot be remembered"));
         }
+        // What is written must read back as what it is.
+        let sealed = list.write();
+        if Policies::read(&sealed).as_ref() != Ok(&list) {
+            return Err(Refusal::Said("this cannot be remembered: the list would not read back"));
+        }
         self.unstopped()?;
         storage::replace(FILES, SHELLS, &copy_of(&copy), &allowing.copy)?;
-        storage::replace(FILES, SHELLS, FILE, &list.write())?;
+        storage::replace(FILES, SHELLS, FILE, &sealed)?;
         // What the entry named before, if nothing names it now.
         if let Some(before) = before.filter(|before| !list.names(before)) {
             let _ = storage::discard(FILES, SHELLS, &copy_of(&before));
@@ -366,8 +374,10 @@ impl Jobs {
         let started = self.policy_start(&at, &text, None, &program, launch.arguments, &given, interrupts, Kind::Remembered(entry.clone()));
         // A stick that is not there fails where the start looks for it, in that volume's words: this says which one was allowed.
         if started.is_err() && !entry.volumes.is_empty() {
-            let sticks: Vec<&str> = entry.volumes.iter().map(|(_, identity)| identity.as_str()).collect();
-            let _ = writeln!(self, "{shown} was allowed with the stick{} {}: plug {} in, or run --bare", if sticks.len() == 1 { "" } else { "s" }, sticks.join(", "), if sticks.len() == 1 { "it" } else { "them" });
+            let here = self.plugged().unwrap_or_default();
+            if let Volumes::Not(why) = check_volumes(&entry, &here) {
+                let _ = writeln!(self, "{shown}: {why}: plug it in, or run --bare");
+            }
         }
         Ok(Some(started))
     }
@@ -400,14 +410,18 @@ impl Jobs {
 
     /// At a remembered start, after what runs has been read: each library by path and the runner are the files that were allowed, and each
     /// stick that is handed over is one that was, by its identity, and no other.
-    pub(super) fn same_as_allowed(&mut self, entry: &Entry, showing: &Showing, libs: &[(String, Hash)], runner: Option<Hash>) -> Result<(), Refusal> {
+    pub(super) fn same_as_allowed(&mut self, entry: &Entry, showing: &Showing, libs: &[(String, Hash)], runner: Option<Hash>, reach: &Hash) -> Result<(), Refusal> {
         let shown = printable(&entry.path);
         let sticks: Vec<String> = showing.stick().iter().map(|(_, named)| identity_text(named)).collect();
         let again = "`policy allow` it again, or `run --bare`";
-        let why = match entry.differs(libs, runner, &sticks) {
+        let why = match entry.differs(libs, runner, reach, &sticks) {
             None => return Ok(()),
             Some(Difference::Library(path)) => alloc::format!("{} is not the file that was allowed with it: it has changed since", printable(&path)),
             Some(Difference::Libraries(path)) => alloc::format!("its libraries are not those that were allowed: {}", printable(&path)),
+            Some(Difference::Reach) => {
+                let now: Vec<String> = showing.paths_now().into_iter().map(|(path, at)| alloc::format!("{} on {at}", printable(&path))).collect();
+                alloc::format!("what its paths mean is not what they meant: now {}", now.join(", "))
+            }
             Some(Difference::Runner) => alloc::format!("{} is not the runner that was allowed: another build has another", super::RUNNER_PATH),
             Some(Difference::Stick(identity)) => alloc::format!("a stick that is handed over ({identity}) is not one that was allowed"),
             Some(Difference::Missing(identity)) => alloc::format!("the stick that was allowed ({identity}) is not handed over"),
@@ -427,7 +441,7 @@ fn check_volumes(entry: &Entry, here: &[Named]) -> Volumes {
 }
 
 /// What a volume is, as the list keeps it.
-fn identity_text(named: &Named) -> String {
+pub(super) fn identity_text(named: &Named) -> String {
     let mut text = String::new();
     let _ = write_identity(&mut text, named.identity);
     text

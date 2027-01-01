@@ -68,6 +68,9 @@ pub struct Entry {
     pub copy: Hash,
     /// Each volume named, by the name or alias the policy uses, and its identity as an alias keeps it.
     pub volumes: Vec<(String, String)>,
+    /// The SHA-256 of what the start hands over and where each thing really is: for the program and for each path of the policy, whether it
+    /// is read or changed, the identity of its volume (or the pool), and the path there. A name that means another volume later changes it.
+    pub reach: Hash,
     /// Each library the policy names by path, with the SHA-256 of the file that was allowed: it runs with the program's rights.
     pub libs: Vec<(String, Hash)>,
     /// For a compiled component, the SHA-256 of the runner that was allowed.
@@ -85,6 +88,8 @@ pub enum Difference {
     Libraries(String),
     /// The runner is not the one allowed.
     Runner,
+    /// What the policy's paths mean is not what they meant: one is on another volume.
+    Reach,
     /// A stick handed over, by its identity, that was not allowed.
     Stick(String),
     /// A stick that was allowed, by its identity, and is not handed over.
@@ -93,7 +98,7 @@ pub enum Difference {
 
 impl Entry {
     /// What a start with these libraries (by path), this runner and these sticks (by identity) differs in from what was allowed.
-    pub fn differs(&self, libs: &[(String, Hash)], runner: Option<Hash>, sticks: &[String]) -> Option<Difference> {
+    pub fn differs(&self, libs: &[(String, Hash)], runner: Option<Hash>, reach: &Hash, sticks: &[String]) -> Option<Difference> {
         for (path, hash) in libs {
             match self.libs.iter().find(|(allowed, _)| allowed == path) {
                 Some((_, was)) if was == hash => {}
@@ -107,6 +112,9 @@ impl Entry {
         if self.runner != runner {
             return Some(Difference::Runner);
         }
+        if self.reach != *reach {
+            return Some(Difference::Reach);
+        }
         if let Some(stick) = sticks.iter().find(|stick| !self.volumes.iter().any(|(_, identity)| identity == *stick)) {
             return Some(Difference::Stick(stick.clone()));
         }
@@ -119,6 +127,10 @@ impl Entry {
             && self.vars.len() <= VARS_MOST
             && self.libs.len() <= LIBS_MOST
             && self.libs.iter().all(|(path, _)| keepable(path))
+            // What `read` refuses is not put: a name, or a path, twice.
+            && self.volumes.iter().enumerate().all(|(at, (name, _))| self.volumes[..at].iter().all(|(had, _)| had != name))
+            && self.libs.iter().enumerate().all(|(at, (path, _))| self.libs[..at].iter().all(|(had, _)| had != path))
+            && self.vars.iter().enumerate().all(|(at, (name, _))| self.vars[..at].iter().all(|(had, _)| had != name))
             && self.volumes.iter().all(|(name, identity)| word(name) && line(identity, IDENT_MOST) && !identity.is_empty())
             && self.vars.iter().all(|(name, value)| word(name) && !name.contains('=') && line(value, VALUE_MOST))
     }
@@ -182,6 +194,7 @@ impl Policies {
             for (name, identity) in &entry.volumes {
                 let _ = writeln!(out, "volume {name} {identity}");
             }
+            let _ = writeln!(out, "reach {}", hex(&entry.reach));
             for (path, hash) in &entry.libs {
                 let _ = writeln!(out, "lib {} {path}", hex(hash));
             }
@@ -217,7 +230,7 @@ impl Policies {
                 if self.entries.len() == ENTRIES_MOST || self.at(&path).is_some() {
                     return None;
                 }
-                let entry = Entry { path, program, copy, volumes: Vec::new(), libs: Vec::new(), runner: None, vars: Vec::new() };
+                let entry = Entry { path, program, copy, volumes: Vec::new(), reach: [0; 32], libs: Vec::new(), runner: None, vars: Vec::new() };
                 if !entry.fits() {
                     return None;
                 }
@@ -226,13 +239,20 @@ impl Policies {
             "volume" => {
                 let (name, identity) = rest.split_once(' ')?;
                 let entry = self.entries.last_mut()?;
-                if !entry.vars.is_empty() || !entry.libs.is_empty() || entry.runner.is_some() || entry.volumes.len() == VOLUMES_MOST || entry.volumes.iter().any(|(had, _)| had == name) {
+                if !entry.vars.is_empty() || !entry.libs.is_empty() || entry.runner.is_some() || entry.reach != [0; 32] || entry.volumes.len() == VOLUMES_MOST || entry.volumes.iter().any(|(had, _)| had == name) {
                     return None;
                 }
                 entry.volumes.push((String::from(name), String::from(identity)));
                 if !entry.fits() {
                     return None;
                 }
+            }
+            "reach" => {
+                let entry = self.entries.last_mut()?;
+                if !entry.vars.is_empty() || !entry.libs.is_empty() || entry.runner.is_some() || entry.reach != [0; 32] {
+                    return None;
+                }
+                entry.reach = unhex(rest)?;
             }
             "lib" => {
                 let (hash, path) = rest.split_once(' ')?;

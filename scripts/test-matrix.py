@@ -7789,7 +7789,7 @@ def policy_allow_boots(elf):
     bare = ["src: not there", "out: not there"]
     question = ["/bin/lua may", "read             /src\n", "read             /tool.lua\n", "read and change  /out\n",
                 "library          /lib/vector.so\n", "in all           2 read, 1 may be changed: /out",
-                "run /bin/lua with any arguments", "allow it, with any arguments, until the file changes or policy remove? y/n "]
+                "run /bin/lua with any arguments", "allow it, with any arguments? y/n "]
     first = [
         (start, allow),
         (question, "n\r"),
@@ -9003,7 +9003,7 @@ def run_wasm4(machine, name, log, timeout):
 def policy_wasm_machine():
     """`policy allow` of a compiled component: the runner is pinned with the rest, a `--var` is fixed at the yes, and a copy that is gone
     is said."""
-    return dict(shell_files_machine(), name="x86-full-policy-wasm", runner=run_policy_wasm, timeout=900, what="cli", wasm=True,
+    return dict(shell_files_machine(), name="x86-full-wasm-policy", runner=run_policy_wasm, timeout=900, what="cli", wasm=True,
                 note="a remembered policy of a compiled component: the runner is pinned, `--var` fixed at the yes, a missing copy said")
 
 
@@ -9032,7 +9032,7 @@ def run_policy_wasm(machine, name, log, timeout):
     first = [
         (start, "policy allow --var dir=/in/sub /etc/c.toml /bin/cli.cwasm\r"),
         (["/bin/cli.cwasm may", "in all           2 read, 0 may be changed", "and the runner",
-          "allow it, with any arguments, until the file changes or policy remove? y/n "], "y\r"),
+          "allow it, with any arguments? y/n "], "y\r"),
         (["/bin/cli.cwasm is allowed its policy", "> "], "run /bin/cli.cwasm hello\r"),
         ([rights, "cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "remove /bin/wasm-run\r"),
         (["> "], "copy /bin/other /bin/wasm-run\r"),
@@ -14656,6 +14656,18 @@ def run_policy_stick(machine, name, log, timeout):
             if missing := [e for e in expected if e not in text]:
                 raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
 
+        def allow(line, *expected):
+            """Types `line`, waits for the question itself (Enter at it would be no), and says yes."""
+            mark = len(b.output())
+            b.serial(line + "\r")
+            b.wait(lambda: "y/n " in b.output()[mark:], "the question")
+            said = b.output()[mark:]
+            if missing := [e for e in expected if e not in said]:
+                raise OSError(f"'{line}' did not say {missing}: {said[-900:]!r}")
+            b.serial("y\r")
+            b.wait(lambda: " is allowed its policy" in b.output()[mark:], "the yes taken")
+            b.idle()
+
         def refused(line, why):
             """Said in words, and nothing of the program ran."""
             said = b.answered(line, why)
@@ -14670,19 +14682,17 @@ def run_policy_stick(machine, name, log, timeout):
         unplug("main")
         plug("s1", "one")
         b.answered(f"alias photos {called}", f"photos is {called}")
-        b.answered("policy allow /etc/stick.toml /bin/lua", "photos = ", "plugged in now",
-                   "a full copy of it cannot be told apart from it", "in all           2 read, 0 may be changed",
-                   "allow it, with any arguments, until the file changes or policy remove? y/n ")
-        b.answered("y", "/bin/lua is allowed its policy")
+        allow("policy allow /etc/stick.toml /bin/lua", "photos = ", "plugged in now", "a full copy of it cannot be told apart from it",
+              "in all           2 read, 0 may be changed", "allow it, with any arguments? y/n ")
         once(run, rights, "hello", "exited with code 7")
         b.answered("policy list", "photos = ", "plugged in now")
         # Without the stick: in words, and nothing started.
         unplug("s1")
-        refused(run, "was allowed with the stick")
+        refused(run, "is not plugged in")
         b.answered("policy list", "not plugged in")
         # Another stick with the same label: not the one, whatever `photos` is made to mean.
         plug("s2", "other")
-        refused(run, "was allowed with the stick")
+        refused(run, "is not plugged in")
         b.answered("unalias photos", "photos dropped")
         b.answered(f"alias photos {called_other}", f"photos is {called_other}")
         refused(run, "is not one that was allowed")
@@ -14694,16 +14704,14 @@ def run_policy_stick(machine, name, log, timeout):
         once(run, rights, "hello", "exited with code 7")
         # Named by its made name, with no alias.
         b.answered("unalias photos", "photos dropped")
-        b.answered("policy allow /etc/made.toml /bin/lua2", f"{called} = ", "plugged in now")
-        b.answered("y", "/bin/lua2 is allowed its policy")
+        allow("policy allow /etc/made.toml /bin/lua2", f"{called} = ", "plugged in now")
         once("run /bin/lua2 /tool.lua", f"lua2 runs with its policy: read /tool.lua, read {called}:B.TXT", "hello", "exited with code 7")
         # A program that is on the stick.
         b.answered(f"alias photos {called}", f"photos is {called}")
-        b.answered("policy allow /etc/stick.toml photos:LUA", "photos = ", "plugged in now")
-        b.answered("y", "photos:LUA is allowed its policy")
+        allow("policy allow /etc/stick.toml photos:LUA", "photos = ", "plugged in now")
         once("run photos:LUA /tool.lua", "LUA runs with its policy: read /tool.lua, read photos:B.TXT", "hello", "exited with code 7")
         unplug("s1")
-        refused("run photos:LUA /tool.lua", "was allowed with the stick")
+        refused("run photos:LUA /tool.lua", "is not plugged in")
 
     try:
         with open(disk, "wb") as f:

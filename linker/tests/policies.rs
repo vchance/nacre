@@ -8,7 +8,7 @@ fn h(n: u8) -> Hash {
 }
 
 fn entry(n: u8, path: &str) -> Entry {
-    Entry { path: path.into(), program: h(n), copy: h(n + 100), volumes: vec![], libs: vec![], runner: None, vars: vec![] }
+    Entry { path: path.into(), program: h(n), copy: h(n + 100), volumes: vec![], reach: h(n + 50), libs: vec![], runner: None, vars: vec![] }
 }
 
 fn two() -> Policies {
@@ -52,12 +52,18 @@ fn a_list_that_breaks_a_rule_is_damaged() {
     let sealed = |lines: &str| seal("nacre policies 1\n", lines);
     let (a, c) = (hex(&h(1)), hex(&h(101)));
     let l = hex(&h(50));
-    let ok = format!("policy {a} {c} /bin/tool\nvolume v fat 1 2 3 -\nlib {l} /lib/a.so\nrunner {l}\nvar n v\n");
+    let ok = format!("policy {a} {c} /bin/tool\nvolume v fat 1 2 3 -\nreach {l}\nlib {l} /lib/a.so\nrunner {l}\nvar n v\n");
     assert!(Policies::read(&sealed(&ok)).is_ok());
     for lines in [
         format!("policy {a} {c} /bin/tool\npolicy {a} {c} /bin/tool\n"),
         "volume v x\n".to_string(),
         "var n v\n".to_string(),
+        // No `reach` line, or one too late or twice.
+        format!("policy {a} {c} /bin/tool\nvolume v fat 1 2 3 -\nlib {l} /lib/a.so\n"),
+        format!("policy {a} {c} /bin/tool\nlib {l} /lib/a.so\nreach {l}\n"),
+        format!("policy {a} {c} /bin/tool\nreach {l}\nreach {l}\n"),
+        format!("policy {a} {c} /bin/tool\nvar n v\nreach {l}\n"),
+        format!("policy {a} {c} /bin/tool\nreach {l}\nvolume v x\n"),
         format!("policy {a} {c} /bin/tool\nvar n v\nlib {l} /lib/a.so\n"),
         format!("policy {a} {c} /bin/tool\nrunner {l}\nlib {l} /lib/a.so\n"),
         format!("policy {a} {c} /bin/tool\nvar n v\nrunner {l}\n"),
@@ -136,24 +142,54 @@ fn the_fullest_list_fits_its_file() {
     assert_eq!(Policies::read(&file), Ok(list));
 }
 
+/// Whatever `put` takes, `read` gives back from what `write` makes.
+#[test]
+fn what_is_put_is_read_back() {
+    let mut list = Policies::default();
+    let mut e = entry(1, "/bin/tool");
+    for (volumes, libs, vars) in [
+        (vec![("v", "fat 1 2 3 -"), ("v", "fat 4 2 3 -")], vec![], vec![]),
+        (vec![], vec![("/a.so", 1), ("/a.so", 2)], vec![]),
+        (vec![], vec![], vec![("n", "1"), ("n", "2")]),
+        (vec![("v", "fat 1 2 3 -"), ("w", "fat 4 2 3 -")], vec![("/a.so", 1), ("/b.so", 2)], vec![("n", "1"), ("m", "2")]),
+    ] {
+        e.volumes = volumes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        e.libs = libs.iter().map(|(a, n)| (a.to_string(), h(*n))).collect();
+        e.vars = vars.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        if list.put(e.clone()).is_ok() {
+            assert_eq!(Policies::read(&list.write()), Ok(list.clone()));
+        }
+    }
+    // The first three are refused, the last taken.
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].volumes.len(), 2);
+}
+
 #[test]
 fn a_start_is_told_from_what_was_allowed() {
     let mut e = entry(1, "/bin/tool");
-    e.libs = vec![("/lib/a.so".into(), h(50))];
+    e.libs = vec![("pool /lib/a.so".into(), h(50))];
     e.runner = Some(h(52));
     e.volumes = vec![("photos".into(), "fat 1 2 3 -".into())];
-    let libs = vec![("/lib/a.so".to_string(), h(50))];
+    let reach = e.reach;
+    let libs = vec![("pool /lib/a.so".to_string(), h(50))];
     let stick = vec!["fat 1 2 3 -".to_string()];
-    assert_eq!(e.differs(&libs, Some(h(52)), &stick), None);
-    assert_eq!(e.differs(&[("/lib/a.so".into(), h(51))], Some(h(52)), &stick), Some(Difference::Library("/lib/a.so".into())));
-    assert_eq!(e.differs(&[], Some(h(52)), &stick), Some(Difference::Libraries("/lib/a.so".into())));
-    let more = vec![libs[0].clone(), ("/lib/b.so".to_string(), h(1))];
-    assert_eq!(e.differs(&more, Some(h(52)), &stick), Some(Difference::Libraries("/lib/b.so".into())));
-    assert_eq!(e.differs(&libs, Some(h(53)), &stick), Some(Difference::Runner));
-    assert_eq!(e.differs(&libs, None, &stick), Some(Difference::Runner));
+    assert_eq!(e.differs(&libs, Some(h(52)), &reach, &stick), None);
+    assert_eq!(e.differs(&[("pool /lib/a.so".into(), h(51))], Some(h(52)), &reach, &stick), Some(Difference::Library("pool /lib/a.so".into())));
+    // The same file on another volume is another path.
+    assert_eq!(e.differs(&[("fat 1 2 3 - /lib/a.so".into(), h(50))], Some(h(52)), &reach, &stick), Some(Difference::Libraries("fat 1 2 3 - /lib/a.so".into())));
+    assert_eq!(e.differs(&[], Some(h(52)), &reach, &stick), Some(Difference::Libraries("pool /lib/a.so".into())));
+    let more = vec![libs[0].clone(), ("pool /lib/b.so".to_string(), h(1))];
+    assert_eq!(e.differs(&more, Some(h(52)), &reach, &stick), Some(Difference::Libraries("pool /lib/b.so".into())));
+    assert_eq!(e.differs(&libs, Some(h(53)), &reach, &stick), Some(Difference::Runner));
+    assert_eq!(e.differs(&libs, None, &reach, &stick), Some(Difference::Runner));
+    // What the paths mean: the same names on another volume (the default was the stick at the yes and is the pool now, or an alias
+    // turned to another volume) is another reach, though the sticks handed over are the same.
+    assert_eq!(e.differs(&libs, Some(h(52)), &h(99), &stick), Some(Difference::Reach));
     // A stick by its identity, whatever it is called: another one, one more, and none.
-    assert_eq!(e.differs(&libs, Some(h(52)), &["fat 9 2 3 -".to_string()]), Some(Difference::Stick("fat 9 2 3 -".into())));
+    let other = vec!["fat 9 2 3 -".to_string()];
+    assert_eq!(e.differs(&libs, Some(h(52)), &reach, &other), Some(Difference::Stick("fat 9 2 3 -".into())));
     let two = vec![stick[0].clone(), "fat 9 2 3 -".to_string()];
-    assert_eq!(e.differs(&libs, Some(h(52)), &two), Some(Difference::Stick("fat 9 2 3 -".into())));
-    assert_eq!(e.differs(&libs, Some(h(52)), &[]), Some(Difference::Missing("fat 1 2 3 -".into())));
+    assert_eq!(e.differs(&libs, Some(h(52)), &reach, &two), Some(Difference::Stick("fat 9 2 3 -".into())));
+    assert_eq!(e.differs(&libs, Some(h(52)), &reach, &[]), Some(Difference::Missing("fat 1 2 3 -".into())));
 }

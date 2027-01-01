@@ -605,7 +605,7 @@ impl<W: Write> Write for Rows<'_, W> {
 /// The question before a start.
 pub const QUESTION: &str = "start it? y/n ";
 /// And at `policy allow`.
-pub const ALLOW_QUESTION: &str = "allow it, with any arguments, until the file changes or policy remove? y/n ";
+pub const ALLOW_QUESTION: &str = "allow it, with any arguments? y/n ";
 /// The one line that is yes to it.
 pub const YES: &[u8] = b"y\n";
 

@@ -50,6 +50,7 @@ pub struct Allowing {
     /// is built.
     pub libs: Vec<(String, Hash)>,
     pub runner: Option<Hash>,
+    pub reach: Hash,
 }
 
 /// How a start with a policy is asked about.
@@ -81,6 +82,8 @@ pub struct Showing {
     policy: Option<String>,
     /// The program's, as it is shown, and if it is in the pool.
     from: String,
+    /// The program's place and path as a remembered policy keeps them.
+    from_key: String,
     program: Option<String>,
     /// The program is a compiled component, which is run by the runner in the pool (`RUNNER_PATH`): a policy may not let it change that
     /// either, wherever the component itself lies (on a stick too).
@@ -96,11 +99,23 @@ pub struct Showing {
 }
 
 struct Shown {
+    /// Where it is: `pool`, or a stick's identity (`remembered::identity_text`), whatever the stick is called.
+    at: String,
+    /// What a remembered policy keeps of it: where it is and its path there (and whether it may be changed), exactly.
+    key: String,
     /// In the pool.
     pool: bool,
     write: bool,
     path: String,
     opened: Option<String>,
+}
+
+/// Where `place` is, by what tells it from another volume.
+fn whereis(place: &Place) -> String {
+    match place {
+        Place::Pool => String::from("pool"),
+        Place::Stick { session, .. } => super::remembered::identity_text(&super::volumes::named_of(session)),
+    }
 }
 
 /// `path` in `place`, as it is shown.
@@ -112,6 +127,11 @@ fn shown(place: &Place, path: &str) -> String {
 }
 
 impl Showing {
+    /// Each path handed over as the policy's paths mean now: the path as shown, and where it is.
+    pub fn paths_now(&self) -> Vec<(String, String)> {
+        self.paths.iter().map(|shown| (shown.path.clone(), if shown.at == "pool" { String::from("the pool") } else { alloc::format!("the stick {}", shown.at) })).collect()
+    }
+
     /// The stick volumes that were handed over, each by the name it has in the policy.
     pub fn stick(&self) -> &[(String, Named)] {
         &self.stick
@@ -131,21 +151,27 @@ impl Showing {
     /// Notes what is handed over: `path` in `place`, opened as `opened`.
     pub fn path(&mut self, place: &Place, path: &str, write: bool, opened: &str) {
         self.volume(place);
+        let raw = path;
         let path = shown(place, path);
         let opened = (opened != path).then(|| opened.into());
-        self.paths.push(Shown { pool: matches!(place, Place::Pool), write, path, opened });
+        let at = whereis(place);
+        let key = alloc::format!("{} {at} {raw}", if write { "w" } else { "r" });
+        self.paths.push(Shown { at, key, pool: matches!(place, Place::Pool), write, path, opened });
     }
 
     /// Notes where the `n`th library is read from.
     pub fn library(&mut self, n: usize, place: &Place, path: &str) {
         self.volume(place);
-        let shown = Shown { pool: matches!(place, Place::Pool), write: false, path: shown(place, path), opened: None };
+        let at = whereis(place);
+        let key = alloc::format!("{at} {path}");
+        let shown = Shown { at, key, pool: matches!(place, Place::Pool), write: false, path: shown(place, path), opened: None };
         self.libraries.push((n, shown));
     }
 
     /// Notes where the program is read from.
     pub fn program(&mut self, place: &Place, path: &str) {
         self.volume(place);
+        self.from_key = alloc::format!("{} {path}", whereis(place));
         self.from = shown(place, path);
         self.program = matches!(place, Place::Pool).then(|| self.from.clone());
     }
@@ -161,7 +187,7 @@ impl Jobs {
             // Before the policy is read, and before anything is asked: a list that cannot be read, or is full, is said first.
             self.attended(|shell| shell.allowable())?;
             let vars = asked.vars.iter().flatten().map(|(name, value)| (String::from(*name), String::from(*value))).collect();
-            Kind::Allow(Allowing { key: self.key_of(asked.program)?, copy: Vec::new(), vars, libs: Vec::new(), runner: None })
+            Kind::Allow(Allowing { key: self.key_of(asked.program)?, copy: Vec::new(), vars, libs: Vec::new(), runner: None, reach: [0; 32] })
         } else if asked.look {
             Kind::Look
         } else {
@@ -217,6 +243,7 @@ impl Jobs {
             linked: policy.linked,
             policy: policy_at,
             from: String::new(),
+            from_key: String::new(),
             program: None,
             runner: false,
             paths: Vec::new(),
@@ -295,11 +322,18 @@ impl Jobs {
         });
         let given = paths.chain(libraries).collect::<Vec<_>>();
         // What runs with these rights and is read by a path: its bytes are hashed as they are mapped, and are those that start.
-        let libs: Vec<(String, Hash)> = showing.libraries.iter().map(|(n, shown)| (shown.path.clone(), super::library::digest(*n, &read[*n].1))).collect();
+        let libs: Vec<(String, Hash)> = showing.libraries.iter().map(|(n, shown)| (shown.key.clone(), super::library::digest(*n, &read[*n].1))).collect();
+        // What each thing handed over is, and where: the same words at the yes and at every start.
+        let mut reach_text = alloc::format!("reach 1\n{}\n", showing.from_key);
+        for shown in &showing.paths {
+            reach_text.push_str(&shown.key);
+            reach_text.push('\n');
+        }
+        let reach = nacre_linker::list::hash(reach_text.as_bytes());
         let runner = if showing.runner { self.runner_read.map(|(_, hash, _)| hash) } else { None };
         let mut notes = String::new();
         if let Some(allowing) = showing.allow.take() {
-            let allowing = Allowing { libs: libs.clone(), runner, ..allowing };
+            let allowing = Allowing { libs: libs.clone(), runner, reach, ..allowing };
             notes = self.allowing_notes(&showing, &allowing)?;
             showing.allow = Some(allowing);
         }
@@ -316,7 +350,7 @@ impl Jobs {
         // What was allowed is not asked about again: the program, the policy, each library by path and the runner are the files that
         // were allowed, and every stick is the one.
         if let Some(entry) = &showing.remembered {
-            self.same_as_allowed(entry, &showing, &libs, runner)?;
+            self.same_as_allowed(entry, &showing, &libs, runner, &reach)?;
             start.brief(self).map_err(|_| Refusal::Print)?;
             return Ok(());
         }
