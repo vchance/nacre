@@ -1,7 +1,7 @@
 //! The `unsafe` of `translate` but for Wasmtime's hooks (hooks.rs): what `std` has no safe way to do, each with why.
 //!
 //! - A system call, to use the two objects below: `std` offers none.
-//! - Mapping the input, a memory object the parent handed over.
+//! - Mapping the input and the output, memory objects the parent handed over.
 //! - A stack of the program's own for the compiler, whose recursion goes with its input and is not bounded by the 512 KiB
 //!   a program is started with. Below it nothing is mapped, so running over it is a fault, not a write into the heap.
 //! - A count of the heap, which needs an allocator of its own around `std`'s.
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 /// 512 GiB of it). A parent places image, stack and heap below 384 GiB and starts the mapping windows below 448 GiB
 /// (`loader::place`); what a program then puts in its windows is near their start.
 const INPUT_AT: usize = 0x4000_0000_0000 + (500 << 30);
+const OUTPUT_AT: usize = 0x4000_0000_0000 + (502 << 30);
 const STACK_AT: usize = 0x4000_0000_0000 + (501 << 30);
 
 /// A page's offset below 512 MiB, as random as where the heap starts, which the parent draws: a start block gives a
@@ -26,6 +27,8 @@ fn shift(which: u32) -> usize {
 }
 /// The most bytes of input: what the shell hands over of files.
 const MOST: usize = 4 << 20;
+/// The most bytes of output: what the object holds after its length, and the most of a component the runner takes.
+pub const OUTPUT_MOST: usize = 4 << 20;
 
 /// One system call: its status.
 ///
@@ -73,17 +76,54 @@ pub fn map_input(slot: u64) -> Result<&'static [u8], &'static str> {
     }
 }
 
+/// Maps the output handed over in `slot` and writes `bytes` to it, their length last: the shell makes the file when the
+/// program ends with code 0. `bytes` are no more than [`OUTPUT_MOST`].
+pub fn write_output(slot: u64, bytes: &[u8]) -> Result<(), &'static str> {
+    let at = OUTPUT_AT + shift(3);
+    // SAFETY: maps at an address where nothing is; once, as `main` calls it.
+    if unsafe { syscall(abi::call::MAP, slot, at as u64, 0) } != abi::status::OK {
+        return Err("the output could not be mapped");
+    }
+    // SAFETY: the parent made the object and wrote its size, header included, into its first eight bytes; it is mapped
+    // with the right to write, and read by the parent only when this program has ended or its console is elsewhere, and
+    // then as it finds it. The room is held to the most an output has.
+    unsafe {
+        let room = (at as *const u64).read().saturating_sub(8).min(OUTPUT_MOST as u64) as usize;
+        if bytes.len() > room {
+            return Err("the output has no room for the result");
+        }
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), (at + 8) as *mut u8, bytes.len());
+        (at as *mut u64).write_volatile(bytes.len() as u64);
+    }
+    Ok(())
+}
+
+/// Whether the program's budget pays for `bytes` more, now: asked by making an object of that size and giving it back.
+pub fn memory_for(bytes: usize) -> bool {
+    let Some(slot) = new_object(bytes.div_ceil(4096)) else { return false };
+    // SAFETY: the object is mapped nowhere.
+    unsafe { syscall(abi::call::DELETE, slot, 0, 0) };
+    true
+}
+
+/// A new memory object of `pages` pages, if the budget pays for it: its slot.
+fn new_object(pages: usize) -> Option<u64> {
+    // A free place in the table: what the parent gave is at its start, and `std`'s heap takes from its end.
+    for slot in 16..abi::BUDGET_SLOT as u64 {
+        // SAFETY: makes a memory object and maps nothing.
+        match unsafe { syscall(abi::call::ALLOCATE, abi::BUDGET_SLOT as u64, pages as u64, slot) } {
+            abi::status::OK => return Some(slot),
+            abi::status::OCCUPIED => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Runs `work` on a stack of `pages` pages of its own; what it gives and the bytes of the stack it went down to. `None` if
 /// the program's budget does not pay for the stack.
 pub fn on_stack<R, F: FnOnce() -> R>(pages: usize, work: F) -> Option<(R, usize)> {
-    // A free place in the table: what the parent gave is at its start, and `std`'s heap takes from its end.
-    let slot = (16..abi::BUDGET_SLOT as u64).find(|&slot| {
-        // SAFETY: makes a memory object and maps nothing.
-        match unsafe { syscall(abi::call::ALLOCATE, abi::BUDGET_SLOT as u64, pages as u64, slot) } {
-            abi::status::OK => true,
-            _ => false,
-        }
-    })?;
+    let slot = new_object(pages)?;
     let bottom = STACK_AT + shift(2);
     // SAFETY: maps new memory where nothing is, with nothing below it.
     if unsafe { syscall(abi::call::MAP, slot, bottom as u64, 0) } != abi::status::OK {
