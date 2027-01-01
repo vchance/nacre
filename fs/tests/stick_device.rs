@@ -111,6 +111,9 @@ fn mounted_partition_is_refused(disk: &std::path::Path, o: &mut Options) {
     }));
     // Unmounted whatever happened, so that the disk can be detached.
     run("umount", &[at.to_str().unwrap()]);
-    assert_eq!(refused.unwrap(), Err(MakeError::Refused(Refusal::Mounted)));
+    // The kernel refuses the exclusive open of a disk with a mounted partition (Busy) before the program's own rule (Mounted) is asked:
+    // either is a refusal, and the disk was not written.
+    let refused = refused.unwrap();
+    assert!(matches!(refused, Err(MakeError::Refused(Refusal::Mounted | Refusal::Busy))), "{refused:?}");
 }
 
