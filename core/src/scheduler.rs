@@ -119,7 +119,8 @@ pub const WORDS: usize = 8;
 /// Where every domain finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
 pub const BUDGET_SLOT: usize = abi::BUDGET_SLOT;
-const STACK_PAGES: usize = 4;
+/// The first stack of the program the kernel starts (the root program): 24 KiB, `user::spawn::ROOT_STACK_PAGES`.
+const STACK_PAGES: usize = 6;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
 
 /// What the scheduler needs from the kernel it runs in. Everything is an

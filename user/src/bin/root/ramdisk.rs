@@ -90,7 +90,7 @@ fn start(boot: &Boot, argument: u64) -> Result<Server, &'static str> {
     let supervisor = badged(nacre_blk::SHUTDOWN_BADGE)?;
     let mut more = [0; nacre_blk::MAX_SESSIONS - 1];
     for (i, slot) in more.iter_mut().enumerate() {
-        *slot = badged(nacre_blk::client_badge(1 + i as u32))?;
+        *slot = badged(nacre_blk::whole_badge(i as u32))?;
     }
     let paused = create_notification(BUDGET).map_err(|_| "no notification")?;
     let go = create_notification(BUDGET).map_err(|_| "no notification")?;
@@ -197,7 +197,7 @@ fn too_large(server: &Server, first: u64) -> Result<(), &'static str> {
         for &another in &server.more[..2] {
             expect(open(another, BUFFER_PAGES as u64, first) == answer::OK, "a large object took a neighbour's place")?;
         }
-        for badge in [OTHER, nacre_blk::client_badge(1), nacre_blk::client_badge(2)] {
+        for badge in [OTHER, nacre_blk::whole_badge(0), nacre_blk::whole_badge(1)] {
             expect(ask(server.supervisor, op::RELEASE, [badge, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
         }
         delete(big).map_err(|_| "could not delete")?;
@@ -336,7 +336,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
         expect(open(another, 2, mine) == answer::OK, "a lost session kept its place")?;
     }
     for i in 0..server.more.len() {
-        let badge = nacre_blk::client_badge(1 + i as u32);
+        let badge = nacre_blk::whole_badge(i as u32);
         expect(ask(server.supervisor, op::RELEASE, [badge, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
     }
     destroy(budget).map_err(|_| "could not destroy")?;

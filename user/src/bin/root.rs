@@ -20,7 +20,7 @@ use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT, WRITE};
-use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
+use user::spawn::{DEEP_STACK_PAGES, Give, Program, ROOT_STACK_PAGES, STACK_PAGES, spawn_then, spawn_with};
 use user::{
     context_bind, context_set_reservation, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
@@ -50,15 +50,43 @@ const THREADS_SHARE: u64 = 500_000;
 user::program!(main);
 
 /// The pages of this program's first stack: the kernel's first program has
-/// 16 KiB, a supervisor it starts 64 KiB.
-static STACK: AtomicU64 = AtomicU64::new(STACK_PAGES);
+/// 24 KiB, a supervisor it starts 64 KiB.
+static STACK: AtomicU64 = AtomicU64::new(ROOT_STACK_PAGES);
+
+/// The deepest this program's first stack has been at the places that check it (`check_stack`), in bytes.
+static HIGH: AtomicU64 = AtomicU64::new(0);
+/// Set in a kernel with no shell: the first depth, and each new kibibyte of depth above 8 KiB, is said, as [`say_stack`] says it, and the last line
+/// is the boot's deepest.
+static SAY_MARKS: AtomicBool = AtomicBool::new(false);
+/// Set in the supervisors this program starts of itself (they have an argument, the first program has none): their stack lines
+/// say so, so that a boot's check can tell whose line it is.
+static SUPERVISOR: AtomicBool = AtomicBool::new(false);
+
+fn whose() -> &'static str {
+    if SUPERVISOR.load(Relaxed) { "supervisor stack" } else { "stack" }
+}
+
+/// Says, once, the deepest use of the stack so far (the matrix reads it: `root: stack: N of M bytes`). Called where the
+/// shell starts, so that one line says it for a boot, not one per step.
+fn say_stack() {
+    // Measured here, not read from what the checks so far found: a boot that had not been checked yet said 0.
+    let pages = STACK.load(Relaxed);
+    let used = user::stack::used(pages);
+    let deepest = HIGH.fetch_max(used, Relaxed).max(used);
+    println!("root: {}: {deepest} of {} bytes used at the deepest so far", whose(), pages * 4096);
+}
 
 /// Says, once, that an eighth or less of this program's first stack was left
 /// at the deepest, which fails a boot of the matrix before the stack is full.
+#[inline(never)]
 fn check_stack() {
     static SAID: AtomicBool = AtomicBool::new(false);
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
+    let before = HIGH.fetch_max(used as u64, Relaxed);
+    if SAY_MARKS.load(Relaxed) && (before == 0 || (used > 8192 && used as u64 / 1024 > before / 1024)) {
+        println!("root: {}: {used} of {} bytes used at the deepest so far", whose(), pages * 4096);
+    }
     if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {
         println!("root: WRONG: {used} of {} bytes of the stack have been used", pages * 4096);
     }
@@ -1301,6 +1329,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // `log`, `tls` and `time` are the shell's alone from here.
     forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls", "time"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
+    say_stack();
     check_stack();
     // The shell is the last of the boot.
     BOOTED.store(true, Relaxed);
@@ -1499,6 +1528,7 @@ const USBROOT_PAGES: usize = 7168;
 
 /// This program as the USB supervisor: until USB is given up.
 #[cfg(not(feature = "usb-report"))]
+#[inline(never)]
 fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
     use user::link::usb as wire;
     usb::serve(
@@ -1612,6 +1642,7 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
 /// The console and the shell; with a `full` kernel the disk, the file
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
+#[inline(never)]
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
     #[cfg(feature = "usb-crash-test")]
     supervise_storage::set_off_fault(boot.image("options"));
@@ -1949,6 +1980,7 @@ const LONGEST_PAUSE: u64 = 100_000_000;
 /// service on the data partition.
 /// `terminal` holds something when the client is to be the shell,
 /// which takes it.
+#[inline(never)]
 fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static str> {
     // The NVMe driver's endpoint, until the drive has been shut down: when
     // something fails on the way, the drive is still shut down before this
@@ -1984,6 +2016,7 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     result
 }
 
+#[inline(never)]
 fn virtio_steps(
     boot: &Boot,
     asked: &mut Option<u64>,
@@ -2075,6 +2108,10 @@ fn virtio_steps(
     // range, in a session of its own badge; the storage manager is its source
     // of the partition's facts and of that range, and is on no data path
     // (`docs/design-storage-perf.md` S2).
+    // The driver binds the file service's first session to the partition before the service starts: without it the
+    // `OPEN` is refused, and the whole disk is never opened to it (`nacre_blk::op::PIN`). What `store` says of the
+    // partition is what is bound; a disk with no partition of the pool type has none, and the service opens nothing.
+    pin_first(data_cap, driver_ep)?;
     let first_driver = derive(driver_ep, SEND | GRANT, nacre_blk::FIRST_FILES_BADGE)
         .map_err(|_| "could not badge the driver for the file service's first start")?;
     let mut service = [
@@ -2275,6 +2312,26 @@ fn virtio_steps(
     Ok(())
 }
 
+/// Asks `store` what the data partition is (`INFO`) and has the driver bind the first file service's session to it. Writes
+/// are bound only where the partition and the driver both take them.
+#[inline(never)]
+fn pin_first(data_cap: u64, driver_ep: u64) -> Result<(), &'static str> {
+    use nacre_blk::info_flag;
+    let asked = call(data_cap, &Message::new(nacre_blk::op::INFO, [0; 4]), 0, clock().saturating_add(VIRTIO_PATIENCE));
+    let info = match asked {
+        Ok(answer) if answer.label == nacre_blk::answer::OK => answer,
+        // No partition of the pool type: there is nothing to bind, and nothing to open.
+        Ok(_) => return Ok(()),
+        Err(_) => return Err("the storage manager did not say what the data partition is"),
+    };
+    let write = info.words[3] & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) == 0;
+    if supervise_storage::pin_session(driver_ep, nacre_blk::FIRST_FILES_BADGE, info.words[2], info.words[0], write) {
+        Ok(())
+    } else {
+        Err("the driver would not bind the file service's first session to its partition")
+    }
+}
+
 /// The second start of the file service as it was before R3: no supervision,
 /// the client is the bench's reopening one (`bench`) or the second reader. Both
 /// the service and the client are given up (deleted) when the client has ended.
@@ -2289,7 +2346,8 @@ fn unsupervised_files(boot: &Boot, files_ep: u64, grants: u64, driver_ep: u64, r
         give(files_ep, 0, 0, 0),
     ];
     let count = disktime::give_to(&mut direct, 3);
-    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1), &direct[..count])
+    // Whole-disk on purpose: the badge it holds is `store`'s, which reads the disk to find the partition. Test kernels with no shell only.
+    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1) | wiring::WHOLE_DISK, &direct[..count])
         .ok_or("the file service did not start again")?;
     delete(files_driver).map_err(|_| "could not release the file service's capability")?;
     let reread = start(
@@ -2347,6 +2405,7 @@ const NET_PATIENCE: u64 = 60_000_000_000;
 /// With `shell`, the endpoint `net` is to serve, all of this goes to a
 /// supervisor of its own (`docs/design-shell-net.md`), and it returns once that
 /// has taken it.
+#[inline(never)]
 fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
     if network_driver(boot) == "igb" {
         let device = claim_igb(CONTROL_SLOT as u64)?;
@@ -2872,6 +2931,9 @@ fn main(argument: usize) {
             return;
         }
     };
+    // A kernel with no shell says how deep the stack goes as it gets deeper (`check_stack`): it has no start to say it at.
+    SAY_MARKS.store(boot.image("shell").is_empty(), Relaxed);
+    SUPERVISOR.store(argument != 0, Relaxed);
     // The kernel gives the first of these no argument.
     if argument as u64 & 0xff == user::link::net::SUPERVISOR {
         use user::link::net as wire;

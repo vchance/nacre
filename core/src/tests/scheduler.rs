@@ -84,7 +84,7 @@ fn a_spawned_process_has_its_capabilities_and_a_budget() {
     assert_eq!(rig.rights_in(p, BUDGET_SLOT as u64), Some(rights::SPEND));
     assert_eq!(rig.object_in(p, 1), None);
     // Its page tables are paid for, and the memory objects its code page and
-    // its four stack pages are in, each with its list, in one chunk.
+    // its six stack pages are in, each with its list, in one chunk.
     let charged = rig.scheduler.inspect(rig.domain(p), |m| m.charged).unwrap();
     let memory = Object::<crate::fake::Fake>::memory_cost(1)
         + Object::<crate::fake::Fake>::memory_cost(STACK_AND_CODE - 1)
@@ -94,8 +94,8 @@ fn a_spawned_process_has_its_capabilities_and_a_budget() {
     rig.check();
 }
 
-/// The least a program's address space costs: four stack pages and a code page.
-const STACK_AND_CODE: usize = 5;
+/// The least a program's address space costs: six stack pages (`STACK_PAGES` of the scheduler) and a code page.
+const STACK_AND_CODE: usize = 7;
 
 #[test]
 fn spawn_refuses_what_it_cannot_start() {
