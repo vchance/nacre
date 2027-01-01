@@ -595,7 +595,7 @@ class FullWasm(unittest.TestCase):
         hashes = ("a" * 64, "b" * 64)
         environment = dict(stick.full_write_environment({"NACRE_WASM_RUNNER_SHA256": "c" * 64, "PATH": "/bin"}, window), NACRE_FULL_REV="abc1234")
         self.assertNotIn("NACRE_WASM_RUNNER_SHA256", environment)
-        environment.update(zip(stick.WASM_VARIABLES, hashes))
+        environment = stick.with_wasm_hashes(environment, hashes)
         self.assertEqual(environment["NACRE_WASM_TRANSLATE_SHA256"], hashes[1])
 
     def test_the_stick_is_refused_by_its_arguments_before_anything_is_built(self):

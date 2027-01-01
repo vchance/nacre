@@ -265,7 +265,7 @@ NVME_KERNELS = {
     # `full` that holds the hashes of the WebAssembly runner and translator it is given beside it (`x86-full-translate-run`, docs/design-wasm-direct.md
     # section 7): in no other kernel, and `make_stick` keeps it from any other boot. The hashes are made in `build_block`, from the files the boot puts on its pool.
     "fullwasm": ("full", {}),
-    # The same hashes in the `full-nvme-write` that writes a drive inside the gate (`x86-full-nvme-wasm`; the laptop's `--full-write --wasm`).
+    # The same hashes in the `full-nvme-write` that writes a drive inside the gate (`x86-full-translate-nvme`; the laptop's `--full-write --wasm`).
     "fullnvmewasm": ("full-nvme-write", NVME_GATE),
     # `full` whose NVMe driver writes inside the gate, and the same whose
     # programs end the driver when asked (`x86-full-nvme*`).
@@ -668,7 +668,7 @@ def build_block(kernels=None):
         if kind in WASM_KERNELS and not os.environ.get("W1_DIR"):
             if kernels is None:
                 continue
-            raise SystemExit("the kernel `fullwasm` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
+            raise SystemExit(f"the kernel `{kind}` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
@@ -13394,7 +13394,11 @@ def run_full_nvme(machine, name, log, timeout):
                     shell_said(b, "files: on the NVMe drive; files on it can be written")
                     b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
                     b.answered("copy VOLUME-0000:CLI.WSM cli.wsm", f"copied {len(wasm)} bytes")
-                    b.answered("run /cli.wsm hello", "first start of this file", "and kept", "cli: argument 1: [hello]", "exited with code 0")
+                    # Typed once: a second start would not say "first start of this file", the translation being kept.
+                    said = b.ended(b.start("run /cli.wsm hello"))
+                    for want in ("first start of this file", "and kept", "cli: argument 1: [hello]", "exited with code 0"):
+                        if not said_in(want, said):
+                            raise OSError(f"'run /cli.wsm hello' did not say {want!r}: {said[-600:]!r}")
                     full_nvme_works(b)
 
                 boot(case, kind, [nvme], script, more_files=on_stick)

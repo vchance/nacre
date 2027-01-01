@@ -287,7 +287,7 @@ impl Jobs {
                 // A pool that takes no writes (an NVMe drive that this build cannot write) cannot hold them: nothing starts, and that is said.
                 if let Err(Refusal::Said("the file system takes no writes")) = &done {
                     return Err(self.cannot(format_args!(
-                        "the runner and translator cannot be copied: the file system takes no writes here, so no .wasm starts (a pool on an NVMe drive needs the stick that writes it)"
+                        "the runner and translator cannot be copied: the file system takes no writes here (a pool on an NVMe drive needs the stick that writes it)"
                     )));
                 }
                 done?;

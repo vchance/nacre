@@ -607,6 +607,11 @@ def wasm_files(runner, translator):
     return found[0], found[1], tuple(hashlib.sha256(data).hexdigest() for data in found)
 
 
+def with_wasm_hashes(environment, hashes):
+    """`environment` with the two hashes the shell is built to hold."""
+    return dict(environment, **dict(zip(WASM_VARIABLES, hashes)))
+
+
 def wasm_environment(hashes):
     """As a read-only stick's environment, with the two hashes the shell is built to hold and nothing else of NACRE_*."""
     return dict(read_only_environment(os.environ, keep=WASM_VARIABLES), **dict(zip(WASM_VARIABLES, hashes)))
@@ -980,7 +985,7 @@ def main():
     if full_write:
         environment = dict(full_write_environment(os.environ, window), NACRE_FULL_REV=short)
         if wasm:
-            environment.update(zip(WASM_VARIABLES, wasm[2]))
+            environment = with_wasm_hashes(environment, wasm[2])
     if usb or save or nvme_save or rt:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
