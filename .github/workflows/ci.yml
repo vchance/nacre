@@ -80,6 +80,22 @@ jobs:
         run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
       - name: The matrix script's own checks
         run: python3 scripts/test-matrix.py --self-test
+      # A full run of the matrix is in six parts; the part that has the machines of the wasm runner must build their programs.
+      - name: A full run's parts ask for the wasm test programs exactly where they have the machines
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes=0
+          for part in 1/6 2/6 3/6 4/6 5/6 6/6; do
+            answer=$(python3 scripts/test-matrix.py --ci --max-cores 4 --needs-wasm --shard "$part" | grep '^wasm=')
+            listed=$(python3 scripts/test-matrix.py --ci --max-cores 4 --list --shard "$part" | grep -cE '^x86-full-(wasm|translate)' || true)
+            echo "part $part: $answer, machines of the runner: $listed"
+            case "$answer:$listed" in
+              wasm=true:0|wasm=false:[1-9]*) echo "::error::part $part: the answer does not match its machines" >&2; exit 1 ;;
+              wasm=true:*) yes=$((yes + 1)) ;;
+            esac
+          done
+          test "$yes" -ge 1
       - name: The matrix's line matcher
         run: python3 scripts/test-find.py
 
@@ -276,11 +292,20 @@ jobs:
   # is fetched to build it; its licences, bans and sources hold; it links for the three
   # bare targets and has no vector code in it. A change to third_party/ also gets the
   # advisories; the rest of the time they are checked daily (daily.yml).
+  #
+  # In parts at once (together they took twelve minutes): the links of `tls/`, a bare
+  # target each, and the build of `wasm/`. Each part holds the tree to `verify` and
+  # `cargo deny` first, before anything of it is compiled.
   third-party:
-    name: Outside code in third_party/
+    name: Outside code in third_party/, ${{ matrix.what }}
     timeout-minutes: 30
     needs: placement
-    if: needs.placement.outputs.outside == 'true' || needs.placement.outputs.ruststd == 'true'
+    if: needs.placement.outputs.outside == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # `links N/3`: `third-party.py build-check --part N/3`; its self-test holds that all are here.
+        what: [links 1/3, links 2/3, links 3/3, wasm]
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     # `shell: bash` is `bash -eo pipefail`; the default, `bash -e`, lets a failure on the
     # left of a pipe pass. No step below pipes a build into anything.
@@ -340,30 +365,23 @@ jobs:
           else
             echo "the change does not touch third_party/ or deny.toml: advisories are daily"
           fi
-      # docs/third-party.md, "std's own crates": nothing of rust-std/ is in the tree, so it is held here, advisories
-      # included, when the change is to it: before anything of it is merged. daily.yml holds it the rest of the time.
-      - name: The outside crates of std's programs, when the change is to them
-        if: needs.placement.outputs.ruststd == 'true'
-        run: |
-          python3 -I scripts/rust-std.py self-test
-          # Before a build script of an outside crate runs: its advisories and licences.
-          python3 scripts/rust-std.py deny
-          python3 scripts/rust-std.py verify
       - name: A disassembler for x86-64 and AArch64 (GNU objdump reads only its own machine)
-        if: needs.placement.outputs.outside == 'true'
+        if: matrix.what != 'wasm'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends llvm
           command -v llvm-objdump
       - name: The program links for the bare targets, from the tree alone, with no vector code
-        if: needs.placement.outputs.outside == 'true'
-        run: python3 -I scripts/third-party.py build-check
+        if: matrix.what != 'wasm'
+        env:
+          WHAT: ${{ matrix.what }}
+        run: python3 -I scripts/third-party.py build-check --part "${WHAT#links }"
       # The engine and the runner's library build, and are linted, for the two bare targets from the tree alone. `cc` is compiled and
       # its `Build::new` is called by Wasmtime's build scripts (no C is compiled, and with CC and CXX set to /bin/false a build
       # script that tried would fail). The programs `w1` and `w1-smash` need a compiled component (`W1_PROBE`) and are built and
       # linked by scripts/wasm-build.sh in the boot tests (daily.yml), not here.
       - name: The wasm/ engine and runner library build and are linted for the bare targets, from the tree alone, with no C compiler
-        if: needs.placement.outputs.outside == 'true'
+        if: matrix.what == 'wasm'
         env:
           CC: /bin/false
           CXX: /bin/false
@@ -378,28 +396,48 @@ jobs:
             fi
             cargo clippy --locked --offline --target "$t" -p nacre-wasm-engine -p nacre-wasm-runner --lib -- -D clippy::undocumented_unsafe_blocks -D warnings
           done
-      # A full run of the matrix is in six parts; the part that has the machines of the wasm runner must build their programs.
-      - name: A full run's parts ask for the wasm test programs exactly where they have the machines
-        run: |
-          set -euo pipefail
-          yes=0
-          for part in 1/6 2/6 3/6 4/6 5/6 6/6; do
-            answer=$(python3 scripts/test-matrix.py --ci --max-cores 4 --needs-wasm --shard "$part" | grep '^wasm=')
-            listed=$(python3 scripts/test-matrix.py --ci --max-cores 4 --list --shard "$part" | grep -cE '^x86-full-(wasm|translate)' || true)
-            echo "part $part: $answer, machines of the runner: $listed"
-            case "$answer:$listed" in
-              wasm=true:0|wasm=false:[1-9]*) echo "::error::part $part: the answer does not match its machines" >&2; exit 1 ;;
-              wasm=true:*) yes=$((yes + 1)) ;;
-            esac
-          done
-          test "$yes" -ge 1
       - name: The existing checks do not see third_party/
+        if: matrix.what == 'wasm'
         run: |
           # Not a workspace member, so no -p list, clippy part or test run names it.
           meta=$(cargo metadata --format-version 1 --no-deps)
           case "$meta" in
             *third_party*) echo "::error::a workspace package is under third_party/" >&2; exit 1 ;;
           esac
+
+  # docs/third-party.md, "std's own crates": nothing of rust-std/ is in the tree, so it is held here, advisories
+  # included, when the change is to it: before anything of it is merged. daily.yml holds it the rest of the time.
+  std-crates:
+    name: Outside code of std's programs
+    timeout-minutes: 30
+    needs: placement
+    if: needs.placement.outputs.ruststd == 'true'
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # A downloaded program: the version and its SHA-256 change together, by hand.
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-deny (fixed version, checked SHA-256)
+        run: |
+          [ "$(uname -m)" = x86_64 ] || { echo "::error::the cargo-deny download below is for x86-64" >&2; exit 1; }
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          dir="$RUNNER_TEMP/cargo-deny"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/cargo-deny.tar.gz" "$url"
+          echo "${CARGO_DENY_SHA256}  $dir/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Advisories and licences, then every program built and held to the archives
+        run: |
+          python3 -I scripts/rust-std.py self-test
+          # Before a build script of an outside crate runs: its advisories and licences.
+          python3 scripts/rust-std.py deny
+          python3 scripts/rust-std.py verify
 
   # docs/design-posix.md 9: the outside C is the releases' own, its notices are accepted
   # ones, and it builds with the pinned compiler with nothing floating taken from Rust.

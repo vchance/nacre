@@ -1074,7 +1074,7 @@ def same_as_shipped(target, target_dir):
     return []
 
 
-def build_check(scan_elf, softfloat):
+def build_check(scan_elf, softfloat, part=None):
     if scan_elf:
         hits = scan(Path(scan_elf), softfloat)
         for h in hits[:20]:
@@ -1095,7 +1095,14 @@ def build_check(scan_elf, softfloat):
     variants = [("release (the repository's profile: lto, panic=abort, overflow checks)", ["--release"], {}),
                 ("release without LTO, cfgs only", ["--release"], dict(only_cfgs, CARGO_PROFILE_RELEASE_LTO="false")),
                 ("debug, cfgs only", [], only_cfgs)]
-    for target in BARE:
+    # A part of the targets, for CI's jobs at once: every N'th from the I'th.
+    bare = BARE
+    if part:
+        index, count = (int(n) for n in part.split("/"))
+        bare = BARE[index - 1::count] if 1 <= index <= count else []
+        if not bare:
+            sys.exit(f"build-check: no target in part {part}")
+    for target in bare:
         for title, flags, extra in variants:
             env = clean_env()
             env.update(extra)
@@ -1136,7 +1143,7 @@ def build_check(scan_elf, softfloat):
     if problems:
         print("\n".join("PROBLEM: " + p for p in problems))
         sys.exit(1)
-    print("build-check: the program links for the three bare targets, three ways each, from the tree alone;")
+    print(f"build-check: the program links for {', '.join(bare)}, three ways each, from the tree alone;")
     print("x86-64 has no vector register, no cpuid, no xgetbv; AArch64 softfloat has no floating-point or vector")
     print("register, AArch64 with floating point has no AES, PMULL, SHA or SM instruction;")
     print("every primitive and library of EXPECTED_SYMBOLS is in the program, with the roots;")
@@ -1176,6 +1183,10 @@ def test_download():
 
 
 def self_test():
+    # CI's parts of `build-check` are all of the targets.
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    listed = re.findall(r"links (\d+)/(\d+)", re.search(r"^ *what: \[(.*)\]$", ci, re.MULTILINE)[1])
+    assert listed == [(str(i), str(len(BARE))) for i in range(1, len(BARE) + 1)], f"ci.yml's parts of build-check: {listed}"
     test_download()
     for text in ('[alias]\nx = "y"', '[build]\njobs = 2', '[target.aarch64-unknown-none-softfloat]\nrunner = "r"', '[profile.dev]\ndebug = 0',
                  '[net]\noffline = true', '[build]\nrustc-wrapper = "x"\ntarget-dir = "y"', '[registries.a]\nindex = "u"', '[registry]\ndefault = "a"'):
@@ -1222,6 +1233,7 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--scan", help="build-check: only look at this ELF (x86-64 or AArch64, by its machine type)")
     ap.add_argument("--softfloat", action="store_true", help="with --scan, an AArch64 ELF for the softfloat target")
+    ap.add_argument("--part", metavar="I/N", help="build-check: only the targets of part I of N")
     ap.add_argument("--toolchain", help="a rustup toolchain NAME for a local build, of the compiler tls/rust-toolchain.toml names "
                     "(the compiler is checked either way)")
     ap.add_argument("--self-test", action="store_true")
@@ -1237,7 +1249,7 @@ def main():
     elif a.command == "notices":
         notices(a.check)
     elif a.command == "build-check":
-        build_check(a.scan, a.softfloat)
+        build_check(a.scan, a.softfloat, a.part)
     else:
         ap.print_help()
         sys.exit(2)
