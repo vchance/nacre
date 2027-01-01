@@ -14,6 +14,7 @@ mod kind;
 mod path;
 mod stacks;
 mod text;
+mod tree;
 mod volume;
 
 use core::ptr::null_mut;

@@ -12,7 +12,7 @@ use crate::path::Refused;
 pub const MOST_OPEN: usize = 16;
 /// The most bytes of one read or write passed to the service at once: a session's buffer.
 pub const STEP: usize = 64 << 10;
-/// Why something could not be done, in what the runner knows; [`ErrorCode`] says it to the component.
+/// Why something could not be done, in what the runner knows; each host says it to its guest in its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Errno {
     Access,
