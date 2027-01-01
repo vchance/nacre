@@ -327,9 +327,32 @@ impl Reports {
             println!("root: usb: port {}: no way to ask the driver for a range", running.place);
             return Ok(refused(running, Status::PearlNoService));
         }
+        // In the build of the Pearl stick's writes the range may write, and the pin with it, when the report passes the stricter check; what does not
+        // is served read only, with the reason said (docs/design-pearl-sticks.md 7.1, (a) 3).
+        #[cfg(feature = "pearl-writes")]
+        let mut writes = match report.check_writable() {
+            Ok(()) => true,
+            Err(why) => {
+                println!("root: usb: port {}: the Pearl partition is served read only: {why:?}", running.place);
+                false
+            }
+        };
+        #[cfg(not(feature = "pearl-writes"))]
+        let writes = false;
         // The range first, while `usbread` still is; a refusal ends it, and the shell is told why.
-        let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, 0, 0]);
-        let range = match call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
+        let ask_range = |write: bool| {
+            let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, u64::from(write), 0]);
+            call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS))
+        };
+        let mut answer = ask_range(writes);
+        #[cfg(feature = "pearl-writes")]
+        if writes && !matches!(&answer, Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT) {
+            // A stick that takes no writes (write protected): the driver gave no writable range. Served read only.
+            println!("root: usb: port {}: the driver gave no writable range: the Pearl partition is served read only", running.place);
+            writes = false;
+            answer = ask_range(false);
+        }
+        let range = match answer {
             Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT => u64::from(a.slots[0]),
             _ => {
                 println!("root: usb: port {}: the driver gave no range for the Pearl partition", running.place);
@@ -339,7 +362,7 @@ impl Reports {
         };
         // The driver binds the badge of the file service's session to this range alone before it opens: a session
         // of that badge with no pin is refused, and none gets past the pin (`nacre_blk::op::PIN`).
-        let pin = Message::new(nacre_blk::op::PIN, [nacre_blk::PINNED_BADGE, report.start, report.blocks, 0]);
+        let pin = Message::new(nacre_blk::op::PIN, [nacre_blk::PINNED_BADGE, report.start, report.blocks, u64::from(writes)]);
         let pinned = matches!(call(ranger, &pin, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)), Ok(a) if a.label == nacre_blk::answer::OK);
         delete(ranger).map_err(|_| "could not delete")?;
         if !pinned {

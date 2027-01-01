@@ -230,7 +230,7 @@ fn pearl(place: nacre_fat::Place, disk: &RefCell<Disk<Driver>>) -> Result<(), &'
         let disk = disk.borrow();
         (disk.blocks(), disk.block_bytes() as u64)
     };
-    let report = nacre_stick::pearl::Report { start: place.start, blocks: place.blocks, total, logical };
+    let report = nacre_stick::pearl::Report { start: place.start, blocks: place.blocks, total, logical, read_only: place.read_only };
     map(wiring::REPORT, REPORT_AT.at(4096)).map_err(|_| "could not map the report")?;
     // The magic last: a page that has it is whole.
     for (n, word) in report.words().iter().enumerate().rev() {

@@ -949,15 +949,32 @@ fn serve_disk_range(instance: u32) -> Error {
 
 /// The service on a stick's Pearl partition: the range the root task made is read only and covers that partition
 /// alone, and the pool is opened on it and never formatted. Its opening is as long as the pool is large, and beats.
+#[allow(unused_mut)]
 fn serve_stick(instance: u32) -> Error {
-    let device = match DiskDevice::open_on(RANGE) {
+    let mut device = match DiskDevice::open_on(RANGE) {
         Ok(device) => device,
         Err(error) => return error,
     };
+    // Asked for a range that reads, and given one that writes: nothing is served, except in the build of the Pearl stick's writes, where root asks
+    // for a writable range on purpose (`docs/design-pearl-sticks.md` 7.1, (a) 1).
+    #[cfg(not(feature = "pearl-writes"))]
     if !device.read_only {
-        // Asked for a range that reads, and given one that writes: nothing is served.
         println!("files: WRONG, the range of a stick's partition is not read only");
         return Error::Invalid;
+    }
+    // One `FLUSH` before the pool is opened for writing, and read only if the stick has none or it fails (7.1, (a) 6): the flag is tested first
+    // and is not taken for a flush, and the driver's own answer is read.
+    #[cfg(feature = "pearl-writes")]
+    if !device.read_only {
+        if !device.flush {
+            println!("files: the stick has no flush: read only");
+            device.read_only = true;
+        } else if disk_raw(&Message::new(nacre_blk::op::FLUSH, [0; 4]), Some(RANGE)).is_err() {
+            println!("files: the stick did not flush: read only");
+            device.read_only = true;
+        } else {
+            println!("files: the stick flushed: the pool is opened for writing");
+        }
     }
     // The driver binds this session to the partition (`nacre_blk::op::PIN`): a read of block 0, which no partition of a GPT
     // disk holds, with no range presented, must be refused. If it is not, nothing is served.
@@ -1381,6 +1398,8 @@ fn run_service<D: Rewirable>(
         println!("files: WRONG, instance {instance} is past the limit");
         return Err(Error::Invalid);
     };
+    // A stick's pool writes nothing by itself until a change is made in this service's time (`docs/design-pearl-sticks.md` 7.1, (a) 5).
+    let service = if BEATING.load(Ordering::Relaxed) { service.hold_until_change() } else { service };
     let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0, maker: None };
     // The device as the pool has it now: the old one is what a rewire is
     // checked against.
