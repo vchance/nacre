@@ -66,6 +66,8 @@ pub struct ReadDir {
     /// The path as it was asked, which each entry's path is below.
     root: PathBuf,
     fd: usize,
+    /// The end was reached or an error was: nothing follows either (as Unix's `std`), so a loop that skips errors ends.
+    ended: bool,
 }
 
 pub struct DirEntry {
@@ -166,6 +168,9 @@ impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;
 
     fn next(&mut self) -> Option<io::Result<DirEntry>> {
+        if self.ended {
+            return None;
+        }
         let mut name = [0u8; 255];
         match with(|files| files.read_folder(self.fd, &mut name)) {
             Ok(Some((length, folder))) => {
@@ -173,8 +178,14 @@ impl Iterator for ReadDir {
                 let name = unsafe { OsString::from_encoded_bytes_unchecked(name[..length].to_vec()) };
                 Some(Ok(DirEntry { root: self.root.clone(), name, folder }))
             }
-            Ok(None) => None,
-            Err(code) => Some(Err(os(code))),
+            Ok(None) => {
+                self.ended = true;
+                None
+            }
+            Err(code) => {
+                self.ended = true;
+                Some(Err(os(code)))
+            }
         }
     }
 }
@@ -398,7 +409,7 @@ impl DirBuilder {
 
 pub fn readdir(p: &Path) -> io::Result<ReadDir> {
     let fd = with(|files| files.open(bytes(p), O_DIRECTORY)).map_err(os)?;
-    Ok(ReadDir { root: p.to_path_buf(), fd })
+    Ok(ReadDir { root: p.to_path_buf(), fd, ended: false })
 }
 
 pub fn set_perm(_p: &Path, _perm: FilePermissions) -> io::Result<()> {

@@ -7231,7 +7231,10 @@ STD_FILES_SAID = [
 def std_files_case(elf):
     """A program built with `std` reads and writes the folders it was handed, and is refused the rest."""
     script = [(["nacre shell; type help", "> "], "run --mem 8M --read /in --write /out --space 1M /bin/files\r"),
-              (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], None)]
+              (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], "run --write /out /bin/files hold\r"),
+              # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
+              (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
+              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
              "secret/s": b"no\n", "out/keep": b"kept\n"}
     return files, script

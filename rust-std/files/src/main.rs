@@ -42,6 +42,25 @@ fn stat(path: &str) -> String {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        // A file removed while it is open, and the program ends with it open: the name it was hidden under
+        // goes with the program (`Files::close_all` at exit), not left in the folder.
+        Some("hold") => {
+            let mut held = OpenOptions::new().read(true).write(true).create(true).truncate(true).open("/out/held").unwrap();
+            held.write_all(b"still here").unwrap();
+            fs::remove_file("/out/held").unwrap();
+            let mut text = String::new();
+            held.seek(SeekFrom::Start(0)).unwrap();
+            held.read_to_string(&mut text).unwrap();
+            println!("held: {} {text}", kind(File::open("/out/held")));
+            std::process::exit(0);
+        }
+        Some("after") => {
+            println!("after: {:?}", list("/out"));
+            return;
+        }
+        _ => {}
+    }
     // What was handed over, read in several ways.
     show("read", fs::read_to_string("/in/a").map(|s| s.trim().to_string()));
     show("relative", fs::read_to_string("in/sub/b").map(|s| s.trim().to_string()));

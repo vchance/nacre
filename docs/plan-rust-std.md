@@ -350,7 +350,12 @@ hand out one slot twice.
 | `current_dir` | `/`: there is no working folder (a path without a `/` at its start is read from the top), so `set_current_dir` is `Unsupported` |
 | `temp_dir` | `/tmp`, which is there only if the run handed it over |
 | `symlink`, `hard_link`, `read_link`, `try_clone`, `lock`, `set_times`, `modified`, `accessed`, `created` | `Unsupported`. The service keeps times with a mark of how far they can be trusted; `SystemTime` has no such mark and there is no time of day yet (docs/design-time.md) |
-| folders of a stick | not yet: they answer as a folder that was not handed over |
 
 At most 16 files and folders are open at once (`EMFILE`, `TooManyOpenFiles`): the C library's number.
+`remove_dir_all` holds a descriptor for each level it is in, so a tree deeper than about 15 fails in the middle with
+`TooManyOpenFiles`, and what it had removed is gone. **A loss noticed only at close is said to nobody**: the drop of a `File` and the
+end of the program say nothing, as Unix's `std` and C's `close` here; a program that must know calls `sync_all` (it says `EIO`
+once, on a file open at the time and on one opened again at that path). If the start block's files or notes page cannot be
+mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick answers `EIO`: its reader is not
+asked from here yet.
 `x86-full-std-files` runs `rust-std/files` with `--read /in --write /out`.

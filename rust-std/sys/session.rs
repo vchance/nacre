@@ -299,6 +299,8 @@ struct State {
     files: Files<'static, Link>,
     /// The start block's handles are taken in.
     adopted: bool,
+    /// They could not be: every call answers `EIO`, as a C program whose start fails does not run.
+    failed: bool,
 }
 
 struct Global {
@@ -311,19 +313,21 @@ unsafe impl Sync for Global {}
 
 static GLOBAL: Global = Global {
     locked: AtomicBool::new(false),
-    state: UnsafeCell::new(State { files: Files::new(Link { grant: 0, session: None }), adopted: false }),
+    state: UnsafeCell::new(State { files: Files::new(Link { grant: 0, session: None }), adopted: false, failed: false }),
 };
 
-/// Maps the files of the start block and notes its paths, as
-/// `posix/libc/src/fd.rs` `adopt`. What cannot be mapped is left out: a path
-/// that was not taken in is a path that is not there.
-fn adopt(state: &mut State) {
-    let Some(block) = started() else { return };
+/// Maps the files of the start block and notes its paths, as `posix/libc/src/fd.rs` `adopt`: `false` if a handed
+/// file or the notes page cannot be mapped (then every call answers `EIO`).
+fn adopt(state: &mut State) -> bool {
+    let Some(block) = started() else { return true };
+    for handle in block.handles() {
+        slots::reserve(handle.slot);
+    }
     let handed = block.handles().filter(|h| h.kind == start::kind::FILE);
     for (i, handle) in handed.take(FILES).enumerate() {
         let at = windows() + HANDED + i * FILE_MOST;
         if rt::map(handle.slot, at).is_err() {
-            continue;
+            return false;
         }
         // SAFETY: the object is mapped there and starts with its length; the
         // parent that made it is this program's authority, and nothing writes
@@ -341,13 +345,21 @@ fn adopt(state: &mut State) {
             state.files.wire().grant = handle.slot;
             state.files.add_root(handle.name.as_bytes(), write);
         }
-        if handle.kind == start::kind::NOTES && rt::map(handle.slot, windows() + NOTES).is_ok() {
+        // A folder of a stick: its reader is not asked from here, so what is below it answers `EIO`, not "not there".
+        if handle.kind == start::kind::STICK_PATH {
+            state.files.add_stick_root(handle.name.as_bytes());
+        }
+        if handle.kind == start::kind::NOTES {
+            if rt::map(handle.slot, windows() + NOTES).is_err() {
+                return false;
+            }
             // SAFETY: a page is mapped there, to be written, for as long as the
             // program runs, and nothing else here refers to it.
             let page = unsafe { crate::slice::from_raw_parts_mut((windows() + NOTES) as *mut u8, notes::BYTES) };
             state.files.set_notes(page);
         }
     }
+    true
 }
 
 /// `f` with the program's files, or `EIO` if another call holds them.
@@ -359,7 +371,11 @@ pub fn with<T>(f: impl FnOnce(&mut Files<'static, Link>) -> Result<T, c_int>) ->
     let state = unsafe { &mut *GLOBAL.state.get() };
     if !state.adopted {
         state.adopted = true;
-        adopt(state);
+        state.failed = !adopt(state);
+    }
+    if state.failed {
+        GLOBAL.locked.store(false, Release);
+        return Err(EIO);
     }
     let result = f(&mut state.files);
     GLOBAL.locked.store(false, Release);
