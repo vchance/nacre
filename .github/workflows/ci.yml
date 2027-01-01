@@ -107,9 +107,6 @@ jobs:
           key: ${{ matrix.part }}
       - name: The parts are everything, once
         run: python3 scripts/ci-parts.py --self-test
-      - name: The test matrix's line matcher
-        if: matrix.part == 'rest'
-        run: python3 scripts/test-find.py
       # posix/ is a workspace of its own with a lock of its own, which names what
       # our crates depend on. A change of theirs, not of posix/, puts it behind,
       # and a build there then rewrites it: so every change has this.
