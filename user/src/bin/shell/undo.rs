@@ -179,6 +179,8 @@ fn why(failed: Failed) -> &'static str {
         Failed::Reopened => "the pool was opened again since",
         Failed::FolderMoved => "a folder that was handed over is not where it was",
         Failed::TooManyMoves => "too many files were renamed or moved",
+        Failed::TooManyFolders => "there are too many folders to look at",
+        Failed::Status(status::TOO_LARGE) => "a path there is longer than the file system takes",
         Failed::NoRoom => "the pool has not room enough",
         Failed::Unknown => "who else wrote there is not known",
         Failed::Stopped => "interrupted",

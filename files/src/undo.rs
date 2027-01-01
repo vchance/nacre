@@ -3,7 +3,7 @@
 //! drives it over its session, and the tests over the service itself.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,6 +16,11 @@ use crate::proto::{BUFFER, DURABLE, ROOT_HANDLE, kind, mark, op, status};
 /// The most renames, moves and objects moved in that are held: past it a run
 /// is listed and not undone.
 pub const MOVES_MOST: usize = 1024;
+/// The most bytes of folders' paths that are held while they wait to be
+/// looked at, or to be removed.
+pub const HELD_MOST: usize = 256 << 10;
+/// What a held path takes beside its bytes.
+const HELD_EACH: usize = 64;
 /// The start of the names on their way in: neither listed nor undone.
 pub const HIDDEN: &str = ".nacre-";
 /// What the undo writes a file as before it takes its place.
@@ -30,6 +35,10 @@ pub trait Link {
     fn call(&mut self, label: u32, words: [u64; 4], input: &[u8], length: Option<usize>, out: &mut Vec<u8>) -> Result<[u64; 4], u32>;
     /// Whether the person asked to stop.
     fn stop(&mut self) -> bool;
+    /// The most bytes of folders' paths to hold.
+    fn room(&self) -> usize {
+        HELD_MOST
+    }
 }
 
 /// Why nothing more could be done.
@@ -43,6 +52,8 @@ pub enum Failed {
     FolderMoved,
     /// More renames and moves than are held.
     TooManyMoves,
+    /// More folders than are held.
+    TooManyFolders,
     /// No room to write what is to be brought back.
     NoRoom,
     /// Who else wrote is not known.
@@ -362,13 +373,23 @@ impl<L: Link> Engine<'_, L> {
             let mut queue = VecDeque::new();
             // Folders that left their place, until it is known where they are.
             let mut left: Vec<(u64, String)> = Vec::new();
+            // The bytes of what the two hold.
+            let mut held = 0;
+            let mut hold = |held: &mut usize, paths: [Option<&String>; 2], room: usize| {
+                *held += paths.iter().flatten().map(|path| path.len()).sum::<usize>() + HELD_EACH;
+                if *held > room { Err(Failed::TooManyFolders) } else { Ok(()) }
+            };
+            let of = |paths: [Option<&String>; 2]| paths.iter().flatten().map(|path| path.len()).sum::<usize>() + HELD_EACH;
             queue.push_back((Some(root.folder.clone()), Some(root.folder.clone())));
+            hold(&mut held, [Some(&root.folder), Some(&root.folder)], usize::MAX)?;
             loop {
                 let Some((before, after)) = queue.pop_front() else {
                     match left.iter().position(|(object, _)| arrivals.contains_key(object)) {
                         Some(at) => {
                             let (object, path) = left.swap_remove(at);
-                            queue.push_back((Some(path), arrivals.get(&object).map(|arrival| arrival.to.path.clone())));
+                            let to = arrivals.get(&object).map(|arrival| arrival.to.path.clone());
+                            hold(&mut held, [to.as_ref(), None], self.link.room())?;
+                            queue.push_back((Some(path), to));
                         }
                         None => match left.pop() {
                             Some((_, path)) => queue.push_back((Some(path), None)),
@@ -377,6 +398,7 @@ impl<L: Link> Engine<'_, L> {
                     }
                     continue;
                 };
+                held = held.saturating_sub(of([before.as_ref(), after.as_ref()]));
                 let mut name = String::from(only.unwrap_or(""));
                 loop {
                     self.stopped()?;
@@ -395,6 +417,7 @@ impl<L: Link> Engine<'_, L> {
                             && was.side.object == is.side.object
                         {
                             if is_dir(was.side) {
+                                hold(&mut held, [Some(&was.path), Some(&is.path)], self.link.room())?;
                                 queue.push_back((Some(was.path.clone()), Some(is.path.clone())));
                             } else if was.side.changed != is.side.changed {
                                 each(self, arrivals, Found::Changed(was.clone(), is.clone()))?;
@@ -411,6 +434,7 @@ impl<L: Link> Engine<'_, L> {
                                 }
                             } else {
                                 if is_dir(is.side) {
+                                    hold(&mut held, [Some(&is.path), None], self.link.room())?;
                                     queue.push_back((None, Some(is.path.clone())));
                                 }
                                 each(self, arrivals, Found::Made(is.clone(), was.clone()))?;
@@ -418,6 +442,7 @@ impl<L: Link> Engine<'_, L> {
                         }
                         if let Some(was) = was {
                             if is_dir(was.side) {
+                                hold(&mut held, [Some(&was.path), None], self.link.room())?;
                                 left.push((was.side.object, was.path.clone()));
                             }
                             each(self, arrivals, Found::Left(was, is))?;
@@ -585,7 +610,7 @@ impl<L: Link> Engine<'_, L> {
 
     /// Writes what `source` named in the first commit into the new file
     /// `into`.
-    fn copy(&mut self, source: &str, into: u64) -> Result<(), Failed> {
+    fn copy(&mut self, source: &str, size: u64, into: u64) -> Result<(), Failed> {
         let top = self.call(op::OPEN_AT, [ROOT_HANDLE, self.run.before, 0, 0], &[], None).map_err(|_| Failed::Dropped)?[0];
         let from = self.lookup(top, source);
         self.release(top);
@@ -600,7 +625,8 @@ impl<L: Link> Engine<'_, L> {
             }
             let piece = core::mem::take(&mut self.out);
             if piece.is_empty() {
-                break Ok(());
+                // A shortened file never takes the place of a whole one.
+                break if offset == size { Ok(()) } else { Err(Failed::Status(status::FAILED)) };
             }
             if let Err(status) = self.call(op::WRITE, [into, 0, offset, piece.len() as u64], &piece, None) {
                 break Err(Failed::Status(status));
@@ -637,6 +663,10 @@ impl<L: Link> Engine<'_, L> {
                 false => Outcome::Left(if matches!(expect, Expect::Nothing) { Why::Taken } else { Why::ChangedSince }),
             });
         }
+        // What is replaced is in no commit if it keeps no versions.
+        if now.is_some_and(|now| now.marks & mark::NO_HISTORY as u8 != 0) {
+            return Ok(Outcome::Left(Why::NoHistory));
+        }
         if dry {
             return Ok(Outcome::Done);
         }
@@ -655,7 +685,7 @@ impl<L: Link> Engine<'_, L> {
         // One left by an undo that was stopped.
         let _ = self.remove(dir, 0, &temporary);
         let done = self.create(dir, &temporary, kind::FILE, 0).map_err(refused).and_then(|file| {
-            let copied = self.copy(&was.path, file);
+            let copied = self.copy(&was.path, was.side.size, file);
             self.release(file);
             copied?;
             self.transaction(|engine, txn| {
@@ -747,6 +777,7 @@ impl<L: Link> Engine<'_, L> {
         let from = arrival.from.as_ref().map_or("", |from| from.path.as_str());
         // Below it: where it was after the run, where that was before, and now.
         let mut folders = Vec::from([(arrival.to.path.clone(), Some(String::from(from)), String::from(current))]);
+        let mut held = 0;
         while let Some((after, before, now)) = folders.pop() {
             let mut name = String::new();
             loop {
@@ -762,6 +793,11 @@ impl<L: Link> Engine<'_, L> {
                     let old = before.as_deref().map(|before| join(before, entry));
                     match (was, is) {
                         (Some(was), Some(is)) if was.object == is.object && is_dir(*was) => {
+                            // Counted as it grows, which is more than is held.
+                            held += after.len() + now.len() + HELD_EACH;
+                            if held > self.link.room() {
+                                return Err(Failed::TooManyFolders);
+                            }
                             folders.push((join(&after, entry), old, join(&now, entry)));
                         }
                         // Anything else differs: it may be only what is back already.
@@ -795,19 +831,14 @@ impl<L: Link> Engine<'_, L> {
     }
 
     /// Renames what arrived back where it was. `None`: its old name is taken by
-    /// something that may yet move.
-    fn move_back(&mut self, arrivals: &Arrivals, object: u64, dry: bool) -> Result<Option<Outcome>, Failed> {
+    /// something that may yet move. `gone`: what a plan takes to have moved.
+    fn move_back(&mut self, arrivals: &Arrivals, object: u64, gone: &BTreeSet<u64>, dry: bool) -> Result<Option<Outcome>, Failed> {
         let Some(arrival) = arrivals.get(&object) else { return Ok(Some(Outcome::Already)) };
         let Some(from) = &arrival.from else { return Ok(Some(Outcome::Left(Why::MovedIn))) };
         let to = &arrival.to;
         let folder = is_dir(to.side);
         let current = now_of_after(&to.path, arrivals);
-        let (parent, name) = split(&from.path);
-        let parent = match parent.is_empty() {
-            true => String::new(),
-            false => now_of_before(parent, arrivals),
-        };
-        let target = join(&parent, name);
+        let target = old_name(&from.path, arrivals);
         if self.others(&[from, to]) {
             return Ok(Some(Outcome::Left(Why::Others)));
         }
@@ -822,11 +853,18 @@ impl<L: Link> Engine<'_, L> {
         }
         // What is in the way: a file the run made is removed with the rename.
         let mut blocker = None;
-        if let Some(there) = self.now(&target, 0)? {
+        if let Some(there) = self.now(&target, 0)?
+            && !(dry && gone.contains(&there.object))
+        {
             let made = !is_dir(there) && there.created > self.run.before && there.created <= self.run.after && there.changed <= self.run.after;
             let noted = self.run.others.as_ref().is_some_and(|others| others.may(changes::object_key(there.object)));
             if !made || noted || there.marks & (mark::NEVER_PURGE | mark::NO_HISTORY) as u8 != 0 {
                 return Ok(None);
+            }
+            // Only where the run left it: one renamed here since is a
+            // person's doing, which the stamp does not show.
+            if !self.then(self.run.after, &after_name(&target, arrivals))?.is_some_and(|left| left.object == there.object) {
+                return Ok(Some(Outcome::Left(Why::Taken)));
             }
             blocker = Some(there);
         }
@@ -846,7 +884,10 @@ impl<L: Link> Engine<'_, L> {
                 self.release(source);
                 return Ok(Some(Outcome::Left(Why::Taken)));
             }
-            Err(status) => return Err(Failed::Status(status)),
+            Err(status) => {
+                self.release(source);
+                return Err(Failed::Status(status));
+            }
         };
         let done = self.transaction(|engine, txn| {
             if !engine.now(&current, txn)?.is_some_and(is_it) {
@@ -870,9 +911,9 @@ impl<L: Link> Engine<'_, L> {
     /// Makes the folders of `path` that the first commit had and that are
     /// missing.
     fn ensure(&mut self, path: &str) -> Result<(), Failed> {
-        let mut end = 0;
+        let mut start = 0;
         loop {
-            end = path[end + 1..].find('/').map_or(path.len(), |at| end + 1 + at);
+            let end = path[start..].find('/').map_or(path.len(), |at| start + at);
             let part = &path[..end];
             if self.now(part, 0)?.is_none() && self.then(self.run.before, part)?.is_some_and(is_dir) {
                 self.remake(part, false)?;
@@ -880,12 +921,67 @@ impl<L: Link> Engine<'_, L> {
             if end == path.len() {
                 return Ok(());
             }
+            start = end + 1;
         }
     }
 
+    /// What is at the old name of what arrived.
+    fn occupant(&mut self, arrivals: &Arrivals, object: u64) -> Result<Option<u64>, Failed> {
+        let Some(from) = arrivals.get(&object).and_then(|arrival| arrival.from.as_ref()) else { return Ok(None) };
+        Ok(self.now(&old_name(&from.path, arrivals), 0)?.map(|side| side.object))
+    }
+
+    /// Files that only wait for each other's names, renamed in one change:
+    /// through hidden names, so that every one stays the object it is and is
+    /// at a name at every moment.
+    fn exchange(&mut self, arrivals: &Arrivals, cycle: &[u64]) -> Result<Outcome, Failed> {
+        let mut steps = Vec::new();
+        let mut handles = Vec::new();
+        let mut taken = false;
+        for &object in cycle {
+            let Some(arrival) = arrivals.get(&object) else { continue };
+            let Some(from) = &arrival.from else { continue };
+            let current = now_of_after(&arrival.to.path, arrivals);
+            let target = old_name(&from.path, arrivals);
+            let mut folder = |engine: &mut Self, path: &str| match engine.lookup(ROOT_HANDLE, split(path).0) {
+                Ok(handle) => {
+                    handles.push(handle);
+                    Ok(Some(handle))
+                }
+                Err(status::NOT_FOUND | status::NOT_DIR) => Ok(None),
+                Err(status) => Err(Failed::Status(status)),
+            };
+            match (folder(self, &current)?, folder(self, &target)?) {
+                (Some(source), Some(into)) => steps.push((object, arrival.to.side.changed, current, target, source, into)),
+                _ => taken = true,
+            }
+        }
+        let done = match taken {
+            true => Ok(Outcome::Left(Why::Taken)),
+            false => self.transaction(|engine, txn| {
+                for (object, changed, current, _, source, _) in &steps {
+                    if !engine.now(current, txn)?.is_some_and(|now| now.object == *object && now.changed == *changed) {
+                        return Ok(Outcome::Left(Why::ChangedSince));
+                    }
+                    let hidden = format!("{TEMPORARY}{object}");
+                    engine.rename(*source, split(current).1, *source, &hidden, txn).map_err(Failed::Status)?;
+                }
+                for (object, _, _, target, source, into) in &steps {
+                    let hidden = format!("{TEMPORARY}{object}");
+                    engine.rename(*source, &hidden, *into, split(target).1, txn).map_err(Failed::Status)?;
+                }
+                Ok(Outcome::Done)
+            }),
+        };
+        for handle in handles {
+            self.release(handle);
+        }
+        done
+    }
+
     /// Renames back what arrived and is a folder, or is not, in whatever order
-    /// frees the old names. Answers the objects that only wait for each other.
-    fn moves(&mut self, arrivals: &mut Arrivals, folders: bool, dry: bool, report: &mut dyn FnMut(Line), left: &mut bool) -> Result<Vec<u64>, Failed> {
+    /// frees the old names; then what only waits for each other.
+    fn moves(&mut self, arrivals: &mut Arrivals, folders: bool, dry: bool, report: &mut dyn FnMut(Line), left: &mut bool) -> Result<(), Failed> {
         let mut waiting: Vec<u64> = arrivals
             .iter()
             .filter(|(_, arrival)| is_dir(arrival.to.side) == folders)
@@ -893,42 +989,88 @@ impl<L: Link> Engine<'_, L> {
             .collect();
         // A folder before what is moved within it.
         waiting.sort_by_key(|object| arrivals[object].from.as_ref().map_or(0, |from| from.path.len()));
+        // What a plan takes to have moved out of the way.
+        let mut gone = BTreeSet::new();
+        let mut told = |engine: &Self, arrivals: &mut Arrivals, object: u64, outcome: Outcome| {
+            *left |= matches!(outcome, Outcome::Left(_));
+            report(engine.arrival_line(&arrivals[&object], outcome));
+            if !dry
+                && matches!(outcome, Outcome::Done | Outcome::Already)
+                && let Some(arrival) = arrivals.get_mut(&object)
+            {
+                arrival.back = true;
+            }
+        };
         loop {
             let mut still = Vec::new();
             let before = waiting.len();
             for object in waiting {
                 self.stopped()?;
-                // A plan takes it that what is in the way will have moved.
-                let outcome = match self.move_back(arrivals, object, dry)? {
-                    Some(outcome) => outcome,
-                    None if dry && self.blocker_moves(arrivals, object)? => Outcome::Done,
-                    None => {
-                        still.push(object);
-                        continue;
-                    }
+                let Some(outcome) = self.move_back(arrivals, object, &gone, dry)? else {
+                    still.push(object);
+                    continue;
                 };
-                *left |= matches!(outcome, Outcome::Left(_));
-                report(self.arrival_line(&arrivals[&object], outcome));
-                if !dry
-                    && matches!(outcome, Outcome::Done | Outcome::Already)
-                    && let Some(arrival) = arrivals.get_mut(&object)
-                {
-                    arrival.back = true;
+                if dry && outcome == Outcome::Done {
+                    gone.insert(object);
                 }
-            }
-            if still.is_empty() || still.len() == before {
-                return Ok(still);
+                told(self, arrivals, object, outcome);
             }
             waiting = still;
+            if waiting.is_empty() || waiting.len() == before {
+                break;
+            }
         }
+        // Each waits for another: a ring of files is exchanged at once. One
+        // that waits for anything that does not wait itself stays.
+        while let Some(&first) = waiting.first() {
+            self.stopped()?;
+            let mut ring = Vec::from([first]);
+            let closed = loop {
+                let last = ring[ring.len() - 1];
+                match self.occupant(arrivals, last)? {
+                    Some(there) if there == first => break true,
+                    Some(there) if waiting.contains(&there) && !ring.contains(&there) => ring.push(there),
+                    _ => break false,
+                }
+            };
+            if !closed {
+                ring.truncate(1);
+            }
+            let outcome = match closed && !folders {
+                true if dry => Outcome::Done,
+                true => self.exchange(arrivals, &ring)?,
+                false => Outcome::Left(Why::Taken),
+            };
+            waiting.retain(|object| !ring.contains(object));
+            for object in ring {
+                told(self, arrivals, object, outcome);
+            }
+        }
+        Ok(())
     }
+}
 
-    /// Whether what is at the old name of `object` is itself to move away.
-    fn blocker_moves(&mut self, arrivals: &Arrivals, object: u64) -> Result<bool, Failed> {
-        let Some(from) = arrivals.get(&object).and_then(|arrival| arrival.from.as_ref()) else { return Ok(false) };
-        let there = self.now(&now_of_before(&from.path, arrivals), 0)?;
-        Ok(there.is_some_and(|there| arrivals.get(&there.object).is_some_and(|arrival| arrival.from.is_some())))
+/// Where the name `path` of the first commit is now.
+fn old_name(path: &str, arrivals: &Arrivals) -> String {
+    let (parent, name) = split(path);
+    match parent.is_empty() {
+        true => String::from(name),
+        false => join(&now_of_before(parent, arrivals), name),
     }
+}
+
+/// Where what is at `path` now was in the second commit: under the folders
+/// that were put back.
+fn after_name(path: &str, arrivals: &Arrivals) -> String {
+    arrivals
+        .values()
+        .filter(|arrival| arrival.back && is_dir(arrival.to.side))
+        .filter_map(|arrival| {
+            let from = &arrival.from.as_ref()?.path;
+            under(path, from, &arrival.to.path).filter(|_| path.len() > from.len()).map(|then| (from.len(), then))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map_or_else(|| String::from(path), |(_, then)| then)
 }
 
 fn refused(status: u32) -> Failed {
@@ -974,14 +1116,30 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
         engine.release(top);
     }
     let mut arrivals = engine.arrivals()?;
-    let mut bytes = 0;
-    engine.changes(&mut arrivals, &mut |_, _, change| {
+    let blocks = |side: Side| side.size.div_ceil(4096) + 1;
+    let (mut bytes, mut held) = (0, 0);
+    engine.changes(&mut arrivals, &mut |engine, _, change| {
         bytes += match change {
-            Change::Changed(was, _) | Change::Replaced(was, _) | Change::Removed(was) if !is_dir(was.side) => was.side.size.div_ceil(4096) + 1,
+            // The folders the run made are all held until the end.
+            Change::Made(is) if is_dir(is.side) => {
+                held += is.path.len() + HELD_EACH;
+                if held > engine.link.room() {
+                    return Err(Failed::TooManyFolders);
+                }
+                0
+            }
+            Change::Changed(was, _) | Change::Replaced(was, _) | Change::Removed(was) if !is_dir(was.side) => blocks(was.side),
             _ => 0,
         };
         Ok(())
     })?;
+    bytes += arrivals
+        .values()
+        .filter_map(|arrival| {
+            let from = arrival.from.as_ref()?;
+            (!is_dir(from.side) && from.side.changed != arrival.to.side.changed).then(|| blocks(from.side))
+        })
+        .sum::<u64>();
     let free = engine.call(op::INFO, [0; 4], &[], None).map_err(Failed::Status)?[2];
     if bytes != 0 && free < bytes + ROOM_SPARE {
         return Err(Failed::NoRoom);
@@ -990,10 +1148,7 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
     // removed then.
     let mut left = false;
     // Folders, so that what is in them is where it was.
-    for object in engine.moves(&mut arrivals, true, dry, report, &mut left)? {
-        left = true;
-        report(engine.arrival_line(&arrivals[&object], Outcome::Left(Why::Taken)));
-    }
+    engine.moves(&mut arrivals, true, dry, report, &mut left)?;
     // Removed folders, a parent before what is in it.
     engine.changes(&mut arrivals, &mut |engine, arrivals, change| {
         let Change::Removed(was) = &change else { return Ok(()) };
@@ -1008,30 +1163,8 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
         report(engine.line_of(&change, outcome));
         Ok(())
     })?;
-    // Files back to their names; those that only exchanged theirs are written.
-    let exchanged = engine.moves(&mut arrivals, false, dry, report, &mut left)?;
-    for &object in &exchanged {
-        let arrival = arrivals[&object].clone();
-        let outcome = match &arrival.from {
-            Some(from) if !engine.others(&[from, &arrival.to]) => {
-                let target = now_of_before(&from.path, &arrivals);
-                match engine.now(&target, 0)? {
-                    // What is there came from another of these.
-                    Some(there) if exchanged.contains(&there.object) || arrivals.contains_key(&there.object) => {
-                        let expect = arrivals.get(&there.object).map_or(there, |other| other.to.side);
-                        engine.restore(from, &target, Expect::File(expect), dry)?
-                    }
-                    _ => match engine.same_content(&from.path, &target)? {
-                        true => Outcome::Already,
-                        false => Outcome::Left(Why::Taken),
-                    },
-                }
-            }
-            _ => Outcome::Left(Why::Others),
-        };
-        left |= matches!(outcome, Outcome::Left(_));
-        report(engine.arrival_line(&arrival, outcome));
-    }
+    // Files back to their names.
+    engine.moves(&mut arrivals, false, dry, report, &mut left)?;
     // The old contents.
     engine.changes(&mut arrivals, &mut |engine, arrivals, change| {
         let outcome = match &change {

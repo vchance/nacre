@@ -23,6 +23,8 @@ struct World {
     shell: usize,
     /// Requests the undo may make before the person presses Ctrl-C.
     allowed: Option<usize>,
+    /// The most bytes of folders the walk may hold, if less than usual.
+    room: Option<usize>,
     meddle: Option<Meddle>,
 }
 
@@ -48,13 +50,17 @@ impl Link for World {
     fn stop(&mut self) -> bool {
         self.allowed == Some(0)
     }
+
+    fn room(&self) -> usize {
+        self.room.unwrap_or(undo::HELD_MOST)
+    }
 }
 
 impl World {
     fn new() -> World {
         let options = FormatOptions { pool: *b"run undo pool !!", ..FormatOptions::default() };
         let fs = Fs::format(MemDevice::new(32 << 10), options).unwrap();
-        let mut world = World { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1_000_000_000, shell: 0, allowed: None, meddle: None };
+        let mut world = World { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1_000_000_000, shell: 0, allowed: None, room: None, meddle: None };
         world.shell = world.open(0x1_0000 | u64::from(Rights::ALL.0));
         world
     }
@@ -458,12 +464,31 @@ fn a_save_by_writing_anew_and_renaming_over_is_one_change() {
     assert_eq!(world.tree(), before);
 }
 
+/// An exchange of two, changed too, and a ring of three.
+fn rings(world: &mut World, program: usize) {
+    world.edit(program, "a", "changed before it moved");
+    world.mv(program, "a", "t");
+    world.mv(program, "b", "a");
+    world.mv(program, "t", "b");
+    world.mv(program, "c", "t");
+    world.mv(program, "sub/d", "c");
+    world.put(program, "e", "made");
+    world.mv(program, "e", "sub/d");
+    world.mv(program, "t", "e");
+}
+
 #[test]
 fn an_undo_stopped_at_any_point_is_finished_by_the_next() {
+    for act in [everything as fn(&mut World, usize), rings] {
+        stopped_everywhere(act);
+    }
+}
+
+fn stopped_everywhere(act: fn(&mut World, usize)) {
     // Every place it can stop at, until it is not stopped any more.
-    for allowed in (1..2000).step_by(3) {
+    for allowed in (1..3000).step_by(3) {
         let (mut world, before) = world();
-        let run = world.run(everything);
+        let run = world.run(act);
         world.allowed = Some(allowed);
         let stopped = undo::undo(&mut world, &run, false, &mut |_| {});
         world.allowed = None;
@@ -477,6 +502,132 @@ fn an_undo_stopped_at_any_point_is_finished_by_the_next() {
         assert_eq!(world.tree(), before, "stopped after {allowed}: {lines:#?}");
     }
     panic!("it never finished");
+}
+
+#[test]
+fn an_exchange_never_takes_a_file_that_was_moved_in() {
+    let (mut world, _) = world();
+    let shell = world.shell;
+    world.mkdir(shell, "out");
+    world.put(shell, "out/theirs", "a person's own");
+    let run = world.run(|world, program| {
+        let shell = world.shell;
+        world.mv(shell, "out/theirs", "in/x");
+        world.mv(program, "b", "c2");
+        world.mv(program, "x", "b");
+    });
+    let lines = world.undo(&run);
+    assert!(matches!(outcome(&lines, "in/b"), Outcome::Left(_)), "{lines:#?}");
+    let tree = world.tree();
+    assert_eq!(tree["in/b"], Some(b"a person's own".to_vec()));
+    assert_eq!(tree["in/c2"], Some(b"bravo".to_vec()));
+}
+
+#[test]
+fn a_ring_is_exchanged_without_writing_and_keeps_its_objects() {
+    let (mut world, before) = world();
+    let run = world.run(rings);
+    all_done(&world.undo(&run));
+    assert_eq!(world.tree(), before);
+}
+
+#[test]
+fn a_file_that_keeps_no_versions_is_not_replaced() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| {
+        world.rm(program, "a");
+        let file = world.make(program, "a", kind::FILE | proto::mark::NO_HISTORY << 8);
+        world.ok(program, op::WRITE, [file, 0, 0, 4], b"only");
+        world.done(program, file);
+    });
+    let lines = world.undo(&run);
+    assert_eq!(outcome(&lines, "in/a"), Outcome::Left(Why::NoHistory));
+    assert_eq!(world.tree()["in/a"], Some(b"only".to_vec()));
+}
+
+#[test]
+fn a_made_file_renamed_to_an_old_name_by_a_person_stays() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| {
+        world.mv(program, "b", "c2");
+        world.put(program, "made", "made");
+    });
+    let shell = world.shell;
+    world.mv(shell, "in/made", "in/b");
+    let lines = world.undo(&run);
+    assert_eq!(outcome(&lines, "in/b"), Outcome::Left(Why::Taken), "{lines:#?}");
+    assert_eq!(world.tree()["in/b"], Some(b"made".to_vec()));
+}
+
+#[test]
+fn an_old_folder_with_any_first_letter_is_made_again() {
+    let (mut world, _) = world();
+    let shell = world.shell;
+    world.mkdir(shell, "in/Übung");
+    world.mkdir(shell, "in/Übung/sub");
+    world.put(shell, "in/Übung/sub/x", "ex");
+    let before = world.tree();
+    let run = world.run(|world, program| {
+        world.mv(program, "Übung/sub/x", "x");
+        world.rm(program, "Übung/sub");
+        world.rm(program, "Übung");
+    });
+    all_done(&world.undo(&run));
+    assert_eq!(world.tree(), before);
+}
+
+#[test]
+fn more_folders_than_are_held_are_said_before_anything_changes() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| {
+        for n in 0..20 {
+            world.mkdir(program, &format!("folder{n:02}"));
+        }
+    });
+    let after = world.tree();
+    world.room = Some(512);
+    assert_eq!(undo::undo(&mut world, &run, false, &mut |_| {}), Err(Failed::TooManyFolders));
+    assert_eq!(undo::list(&mut world, &run, &mut |_| {}), Err(Failed::TooManyFolders));
+    assert_eq!(world.tree(), after);
+}
+
+#[test]
+fn a_made_file_saved_just_before_its_removal_stays() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| world.put(program, "made", "by the program"));
+    world.meddle = Some(Box::new(|world, label| {
+        if label != op::BEGIN {
+            return false;
+        }
+        let shell = world.shell;
+        world.edit(shell, "in/made", "saved just now");
+        true
+    }));
+    let lines = world.undo(&run);
+    assert_eq!(outcome(&lines, "in/made"), Outcome::Left(Why::ChangedSince));
+    assert_eq!(world.tree()["in/made"], Some(b"saved just now".to_vec()));
+}
+
+#[test]
+fn a_blocker_saved_just_before_the_rename_back_stays() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| {
+        world.mv(program, "b", "c2");
+        world.put(program, "b", "made");
+    });
+    world.meddle = Some(Box::new(|world, label| {
+        if label != op::BEGIN {
+            return false;
+        }
+        let shell = world.shell;
+        world.edit(shell, "in/b", "saved just now");
+        true
+    }));
+    let lines = world.undo(&run);
+    assert!(lines.iter().any(|line| matches!(line.outcome, Outcome::Left(Why::ChangedSince))), "{lines:#?}");
+    let tree = world.tree();
+    assert_eq!(tree["in/b"], Some(b"saved just now".to_vec()));
+    assert_eq!(tree["in/c2"], Some(b"bravo".to_vec()));
 }
 
 #[test]
