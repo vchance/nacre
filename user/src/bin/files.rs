@@ -41,6 +41,8 @@ user::program!(main);
 
 /// The service does not group durable commits (`wiring::UNGROUPED`).
 static UNGROUPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The service is on a whole-disk session on purpose (`wiring::WHOLE_DISK`): a test path, never `full`.
+static WHOLE_DISK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Test only, in `full-crash`: set by a write of bytes that begin `END.ANS!`, which this program answers and then ends
 /// (the client's next copy into the buffer meets memory that the revoke has taken away).
 #[cfg(feature = "usb-crash-test")]
@@ -53,6 +55,7 @@ fn main(argument: usize) {
     slots::reserve(wiring::CLOCK);
     let instance = (argument >> wiring::ROLE_BITS) as u32;
     UNGROUPED.store(argument as u64 & wiring::UNGROUPED != 0, Ordering::Relaxed);
+    WHOLE_DISK.store(argument as u64 & wiring::WHOLE_DISK != 0, Ordering::Relaxed);
     match argument & ((1 << wiring::ROLE_BITS) - 1) {
         wiring::ROLE_SERVICE => {
             let error = serve(instance);
@@ -341,6 +344,9 @@ impl DiskDevice {
                 return Err(Error::Invalid);
             }
         }
+        if !check_bound(info.words[1], view.start, view.blocks, "") {
+            return Err(Error::Invalid);
+        }
         println!("files: a block past the data partition was refused");
         Ok(device)
     }
@@ -478,6 +484,9 @@ impl DiskDevice {
                 return Err(status::INVALID);
             }
         }
+        if !check_bound(info.words[1], view.start, view.blocks, " by the new driver") {
+            return Err(status::INVALID);
+        }
         // Whatever the last driver left in the drive's cache is unknown, in
         // either direction: stable first, as an instance that starts after a
         // crash does (`docs/design-restart.md` 5.4).
@@ -504,6 +513,32 @@ enum Probe {
     Gone,
     /// No answer in time: a hung instance, which is not known to be gone.
     Silent,
+}
+
+/// The session is bound to the partition (`nacre_blk::op::PIN`): the block before it, the one after it and block 0, read
+/// with no range, are refused, where they exist (`total` is the disk's blocks). Reads only. `false`, after a line, if one
+/// was served. A service on a whole-disk session on purpose (`wiring::WHOLE_DISK`) is not looked at.
+fn check_bound(total: u64, start: u64, blocks: u64, whose: &str) -> bool {
+    if WHOLE_DISK.load(Ordering::Relaxed) {
+        return true;
+    }
+    let end = start.saturating_add(blocks);
+    let around = [(start > 0).then_some(0), start.checked_sub(1), (end < total).then_some(end)];
+    for block in around.into_iter().flatten() {
+        match disk_call(&Message::new(nacre_blk::op::READ, [block, 1, 0, 0]), None) {
+            Err(Error::Invalid) => {}
+            Ok(_) => {
+                println!("files: WRONG, block {block} outside the data partition was served{whose}");
+                return false;
+            }
+            Err(_) => {
+                println!("files: WRONG, block {block} outside the data partition could not be checked{whose}");
+                return false;
+            }
+        }
+    }
+    println!("files: the blocks just outside the data partition and block 0 were refused{whose}");
+    true
 }
 
 /// A call to the disk, counted and timed (`user::storetime`).

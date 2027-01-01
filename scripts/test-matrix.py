@@ -6701,6 +6701,16 @@ def check_rewires(text, kills):
     flushed = text.count("files: flushed the device before the pool was opened again")
     if flushed != kills:
         problems.append(f"the service flushed before reopening {flushed} times, wanted {kills}")
+    # The session is bound on each new driver too: the service looked, before it reattached, at the blocks around its partition
+    # and at block 0, and every one was refused (`nacre_blk::op::PIN`).
+    # And at the first start, once (a `WHOLE_DISK` that is set by mistake is silent otherwise).
+    if not re.search(r"block 0 were refused(?! by the new driver)", text):
+        problems.append("the service did not see the blocks outside its partition refused at its first start")
+    refused = text.count("files: the blocks just outside the data partition and block 0 were refused by the new driver")
+    if refused != kills:
+        problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills}")
+    if "files: WRONG, block" in text:
+        problems.append("a block outside the partition was served")
     reattached = len(re.findall(r"^files: reattached \(driver instance \d+, generation", text, re.MULTILINE))
     if reattached != kills:
         problems.append(f"the service reattached {reattached} times, wanted {kills}")
@@ -20714,6 +20724,10 @@ class Cores:
                 self.changed.notify_all()
 
 
+# The boots that are there to measure root's first stack: each must say it.
+STACK_MEASURED = {"x86-usb-read", "x86-full-nvme-laptop-use", "x86-full-save", "x86-full-pearl-read"}
+
+
 def stack_checked(result):
     """Any boot fails in which the root program or `usbroot` came near the end
     of its stack and said so (user/src/bin/root.rs `check_stack`): a change
@@ -20721,6 +20735,19 @@ def stack_checked(result):
     said = re.search(r"root: WRONG: \d+ of \d+ bytes of the stack have been used", log_text(result["log"]))
     if said:
         result["problems"].append(f"saw '{said.group(0)}'")
+    # Where the root task says how deep its first stack went (where the shell starts): three quarters of it at most.
+    # (A kernel with no shell says its first depth and each new kibibyte above 8 KiB: the last line is its deepest.)
+    # Every such line counts, root's and the supervisors' (which say "supervisor stack"). A line that says 0 was not measured. A line
+    # cut by other output does not match and is ignored. In the boots listed in STACK_MEASURED root's own line must be there.
+    text = log_text(result["log"])
+    said_deepest = re.findall(r"root: (?:supervisor )?stack: (\d+) of (\d+) bytes used at the deepest so far", text)
+    for used, size in said_deepest:
+        if int(used) == 0:
+            result["problems"].append(f"the root task's stack line says 0 of {size} bytes: nothing was measured")
+        elif int(used) * 4 > int(size) * 3:
+            result["problems"].append(f"the root task's stack went deeper than three quarters: {used} of {size} bytes")
+    if result["machine"]["name"] in STACK_MEASURED and not lines_found(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
+        result["problems"].append("the root task said nothing about how deep its stack went")
     return result
 
 

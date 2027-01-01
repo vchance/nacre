@@ -66,7 +66,7 @@ const OTHER: u64 = nacre_blk::PROBE_BADGE;
 const PROGRESS: u64 = 4 << 20;
 /// The one request of the largest size, its buffer, and its client.
 const LARGE_PAGES: usize = 512;
-const LARGE: u64 = nacre_blk::client_badge(1);
+const LARGE: u64 = nacre_blk::whole_badge(0);
 /// Its requests, in blocks.
 const OTHER_BLOCKS: u64 = 64;
 /// How far apart two clients may learn that the disk is gone.
