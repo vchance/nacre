@@ -8302,6 +8302,8 @@ def run_pearl_writer(machine, name, log, timeout):
 PULL_X = bytes(range(256)) * 8192
 PULL_Y = bytes(reversed(range(256))) * 8192
 PULL_ROUNDS = 6
+# `xhci` ended more than four times in a row is given up (root: "USB is off until the next boot"): two rounds under a write, two after an eject.
+CRASH_ROUNDS = 4
 
 
 def pearl_pulls_machine():
@@ -8460,7 +8462,8 @@ def run_pearl_pulls(machine, name, log, timeout):
             answered(f"copy {volume}big2.bin big2.bin", ["copied "])
             generator = random.Random(0x5EED)
             pulled_mid_copy = 0
-            for n in range(1, PULL_ROUNDS + 1):
+            rounds = CRASH_ROUNDS if crash else PULL_ROUNDS
+            for n in range(1, rounds + 1):
                 # Each round writes `same.bin` (the one content and the other in turn, so that a whole old or a whole new file is told) or a new
                 # file, with the stick pulled out at a moment drawn from the seed, 8 s or so being the whole of one copy.
                 source = "big.bin" if n % 4 in (1, 2) else "big2.bin"
@@ -8499,7 +8502,7 @@ def run_pearl_pulls(machine, name, log, timeout):
                 answered(f"files {volume}", ["hello.txt"])
                 # Read again, and written again: a stick that was cut off is not refused as older than what this start saw.
                 answered(f"folder {volume}r{n}", ["made the folder"], absent=("NOT written",))
-            print(f"{name}: {pulled_mid_copy} of {PULL_ROUNDS} pulls cut a copy off", flush=True)
+            print(f"{name}: {pulled_mid_copy} of {rounds} pulls cut a copy off", flush=True)
             if pulled_mid_copy == 0:
                 problems.append("no copy was cut off by a pull: the seeded moments were all after the copies ended")
             answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
