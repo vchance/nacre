@@ -38,6 +38,8 @@ compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options 
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
 #[cfg(all(feature = "full", any(not(target_arch = "x86_64"), feature = "usb", feature = "usb-write", feature = "nvme-write", feature = "nvme-zero", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "igb", feature = "block", feature = "scale", feature = "nvme-report", feature = "net", feature = "net-service")))]
 compile_error!("full is the x86-64 kernel that is used: not with usb, usb-write, nvme-write, nvme-zero, nvme-report, a restart test, block, scale or net; it carries igb already");
+#[cfg(all(feature = "full-desk", any(feature = "full-nvme-write", feature = "full-save", feature = "full-pearl", feature = "full-crash", feature = "full-tls-test")))]
+compile_error!("full-desk is a kernel of its own: no writer of a drive or a stick, no network and no USB");
 // `full-save` can write a stick: no other writer, no test's trust or fault but
 // the one test build of its own.
 #[cfg(all(feature = "full-save", any(feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
@@ -95,7 +97,7 @@ mod programs {
     pub const ROOT: &[u8] = program!("root");
     /// The driver under the network service: `igb` in a kernel built for it
     /// (docs/design-laptop-network.md), else `vnet`.
-    #[cfg(all(any(feature = "net-service", feature = "full"), not(feature = "igb")))]
+    #[cfg(all(any(feature = "net-service", feature = "full"), not(feature = "igb"), not(feature = "full-desk")))]
     const DRIVER: (&str, &[u8]) = ("vnet", program!("vnet"));
     #[cfg(all(any(feature = "net-service", feature = "full"), feature = "igb"))]
     const DRIVER: (&str, &[u8]) = ("igb", program!("igb"));
@@ -232,7 +234,7 @@ mod programs {
     /// and a program for it to run, the disk its commands on files work on,
     /// both network drivers, both disk drivers, and the USB keyboard's, stick's
     /// and network adapter's.
-    #[cfg(feature = "full")]
+    #[cfg(all(feature = "full", not(feature = "full-desk")))]
     pub const IMAGES: [(&str, &[u8]); 18 + cfg!(feature = "full-save") as usize] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
@@ -262,6 +264,21 @@ mod programs {
         ("usbput", program!("usbput")),
         // The driver of a USB network adapter, in place of the card's.
         ("usbnet", program!("usbnet")),
+    ];
+    /// The first desktop (docs/design-ui.md 6.2, kernel A): the console, the
+    /// shell, the screen program, the disk and the files. No network and no
+    /// USB.
+    #[cfg(feature = "full-desk")]
+    pub const IMAGES: [(&str, &[u8]); 8] = [
+        ("console", program!("console")),
+        ("shell", program!("shell")),
+        ("desk", program!("desk")),
+        ("demo", program!("demo")),
+        ("block", program!("block")),
+        // Or this one: root keeps the one whose disk is there.
+        ("nvme", program!("nvme")),
+        ("store", program!("store")),
+        ("files", program!("files")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.

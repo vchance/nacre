@@ -253,3 +253,28 @@ pub fn terminal(script: &[u8]) {
         terminal.flush(&mut |_, _, _, _, _, _| panic!("nothing changed"));
     }
 }
+
+/// The screen program's header is anything: every rectangle read out of it is
+/// inside the picture and not empty, and together they are at most a picture.
+pub fn picture(data: &[u8]) {
+    use console::picture::{Header, READ, RECTS};
+    let mut raw = [0; READ];
+    let side = data.first().copied().unwrap_or(1);
+    let (width, height) = (usize::from(side & 15) * 40 + 1, usize::from(side >> 4) * 30 + 1);
+    let rest = data.get(1..).unwrap_or_default();
+    let len = rest.len().min(READ);
+    raw[..len].copy_from_slice(&rest[..len]);
+    // The count is made small half the time, so that the rectangles are read.
+    if side & 1 == 0 {
+        raw[17..20].fill(0);
+    }
+    let header = Header::parse(&raw, width, height);
+    assert!(header.rects().len() <= RECTS);
+    let mut area = 0;
+    for rect in header.rects() {
+        assert!(rect.width != 0 && rect.height != 0);
+        assert!(rect.x + rect.width <= width && rect.y + rect.height <= height);
+        area += rect.width * rect.height;
+    }
+    assert!(area <= width * height);
+}

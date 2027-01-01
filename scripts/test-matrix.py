@@ -255,6 +255,9 @@ NVME_KERNELS = {
     # and USB programs fault when asked. Their NVMe driver only reads, and so
     # they have no gate.
     "full": ("full", {}),
+    # The first desktop (docs/design-ui.md stage 1), whose screen program changes, hangs or ends at a key and whose file service
+    # answers one marked change late (`x86-full-desk`). Never a kernel a stick is made from.
+    "fulldesk": ("full-desk-test", {}),
     "fullcrash": ("full-crash", {}),
     # `full` that saves files to a marked stick, and the same whose programs end or hang in the middle of a save when
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
@@ -7227,6 +7230,204 @@ def run_clock_rate(machine, name, log, timeout):
             problems.append(f"{said}, more than {CLOCK_RATE_BOUND * 100:.1f}% off")
     os.remove(disk)
     return "\n".join(texts), problems
+
+
+def desk_machine():
+    """The first desktop (docs/design-ui.md stage 1): typed at on the PS/2
+    keyboard, its screen read back from dumps and compared with the picture
+    that the same drawing code makes on the host."""
+    machine = dict(shell_files_machine(), name="x86-full-desk", kernel="fulldesk", runner=run_desk,
+                   note="a desktop: the console's line, the screen program's picture, Ctrl-\\ and Ctrl-], a program that hangs and ends")
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fulldesk")) for a in machine["command"] if a != "-nographic"]
+    return dict(machine, command=command + ["-display", "none", "-serial", "stdio"])
+
+
+def desk_rendered(width, height, mark):
+    """The pixels of the console's part in the space, from the host's drawing."""
+    out = os.path.join(OUT, f"desk-picture-{width}x{height}{'-mark' if mark else ''}.ppm")
+    subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height), out]
+                   + (["mark"] if mark else []), cwd=ROOT, check=True)
+    with open(out, "rb") as f:
+        return ppm_pixels(f.read())[2]
+
+
+def ppm_pixels(picture):
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+    return int(header.group(1)), int(header.group(2)), picture[header.end():]
+
+
+def run_desk(machine, name, log, timeout):
+    """Two boots: in the first the screen program is made to hang while its
+    picture is shown, in the second to end."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    format_pool(disk)
+    # A file long enough that showing it is still going on when the text key is pressed.
+    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(40000))
+    host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
+    texts, problems, seen_size = [], [], {}
+    for boot, ending in enumerate(("f11", "f12"), 1):
+        deadline = time.monotonic() + timeout / 2
+        with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+            path = os.path.join(sockets, "monitor")
+            process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                       stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                monitor = Monitor(path, process)
+                desk_session(monitor, process, log, deadline, boot, ending, seen_size)
+            except OSError as error:
+                problems.append(f"boot {boot}: {error}")
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {boot} =====\n{text}")
+        if PANIC.search(text):
+            problems.append(f"boot {boot}: saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            problems.append(f"boot {boot}: saw 'WRONG'")
+    problems += [f"on the host: {p}" for p in host_check(disk)]
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
+    """One boot of `desk_machine`; raises OSError at the first thing not seen."""
+    def output():
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+    def wait(ready, what, seconds=120):
+        until = min(deadline, time.monotonic() + seconds)
+        while True:
+            found = ready()
+            if found:
+                return found
+            if PANIC.search(output()) or process.poll() is not None or time.monotonic() > until:
+                raise OSError(f"no {what}")
+            time.sleep(0.1)
+
+    def said(text, since):
+        return wait(lambda: text in output()[since:], f"'{text}' on the serial port")
+
+    def type_line(line):
+        """Types a line on the screen's keyboard; where the log stood before."""
+        mark = len(output())
+        monitor.type(line + "\r")
+        return mark
+
+    def command(line, expected):
+        mark = type_line(line)
+        said(expected, mark)
+        wait(lambda: output()[mark:].rstrip(" ").endswith(">"), f"a prompt after '{line}'")
+
+    def top():
+        return monitor.screen()[0].split("\n")[0].strip()
+
+    def text_face(line="text   keys: Nacre"):
+        """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
+        def ready():
+            picture = monitor.picture()
+            console = read_screen(picture)[0].split("\n")
+            if console[0].strip() != line or "?" * 4 in "".join(console):
+                return False
+            width, _, pixels = ppm_pixels(picture)
+            height = seen_size["height"]
+            scale = min(max(width // 960, 1), 4)
+            cells = 32 * scale + (height - 32 * scale) // (16 * scale) * 16 * scale
+            # Below the last line of text nothing is ever drawn.
+            return not any(pixels[cells * width * 3:height * width * 3])
+        wait(ready, f"the text face with the line '{line}'", 30)
+
+    def space(mark=False):
+        """The console's part is, pixel for pixel, what the host draws."""
+        want = seen_size["mark" if mark else "plain"]
+        wait(lambda: ppm_pixels(monitor.picture())[2][:len(want)] == want,
+             "the picture the host drew" + (" with the mark" if mark else ""), 30)
+
+    said("nacre shell; type help", 0)
+    wait(lambda: output().rstrip(" ").endswith(">"), "the first prompt")
+    mark = type_line("stats")
+    found = wait(lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", output()[mark:], re.S),
+                 "the screen's size in `stats`")
+    width, height = int(found.group(1)), int(found.group(2))
+    if "plain" not in seen_size:
+        seen_size.update(height=height, plain=desk_rendered(width, height, False), mark=desk_rendered(width, height, True))
+    text_face()
+
+    # Ctrl-] at the prompt goes to the picture, below the console's line.
+    monitor.key("ctrl-bracket_right")
+    space()
+    if boot == 2:
+        # The program ends while its picture is shown: the console goes to the
+        # text by itself, says so, and the prompt works.
+        monitor.key(ending)
+        text_face("text   keys: Nacre   the screen program does not answer")
+        command("list", "running:")
+        monitor.key("ctrl-bracket_right")
+        time.sleep(1)
+        text_face("text   keys: Nacre   the screen program does not answer")
+        command("list", "running:")
+        return
+
+    # A frame of one small rectangle is copied.
+    monitor.key("f10")
+    space(mark=True)
+    # What is typed in the picture, which cannot be seen, goes nowhere.
+    before = len(output())
+    monitor.type("list\r")
+    time.sleep(2)
+    space(mark=True)
+    if "running:" in output()[before:]:
+        raise OSError("a line typed in the picture reached the shell")
+    # Ctrl-\ always ends at the text, also pressed twice.
+    monitor.key("ctrl-backslash")
+    text_face()
+    monitor.key("ctrl-backslash")
+    text_face()
+    command("stats", "picture copied whole in")
+    monitor.key("ctrl-bracket_right")
+    space(mark=True)
+    monitor.key("ctrl-backslash")
+    text_face()
+
+    # A program that has the terminal is named in the line, and either key takes it back.
+    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 1):
+        mark = type_line("run demo")
+        said("demo: type a line:", mark)
+        text_face('text   keys: program "demo"')
+        monitor.key(key)
+        said(f"console taken back: {number} is still running", mark)
+        text_face()
+        command(f"end {number}", f"ended {number}")
+
+    # Ctrl-\ during a long command of the shell.
+    mark = type_line("show big")
+    said("line 000050 ", mark)
+    monitor.key("ctrl-backslash")
+    said("interrupted", mark)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the long command")
+    if "line 039999 " in output()[mark:]:
+        raise OSError("the long command was not interrupted")
+
+    # A change whose call is answered too late: not "not done", and the prompt
+    # comes. It was made, which the next command shows.
+    mark = type_line("keep big")
+    said("the change may or may not be on the disk", mark)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the call that was given up")
+    time.sleep(7)
+    command("remove big", "is kept")
+
+    # The program hangs while its picture is shown.
+    monitor.key("ctrl-bracket_right")
+    space(mark=True)
+    monitor.key(ending)
+    text_face("text   keys: Nacre   the screen program does not answer")
+    command("list", "running:")
+    monitor.key("ctrl-bracket_right")
+    time.sleep(1)
+    text_face("text   keys: Nacre   the screen program does not answer")
 
 
 def run_shell_files(machine, name, log, timeout):
@@ -20351,7 +20552,7 @@ SCRIPT += [(["no room to start it", "> "], None)]
 
 
 KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
-        "\x08": "backspace", "-": "minus", "_": "shift-minus"}
+        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus"}
 
 
 def key_of(character):
@@ -22191,7 +22392,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), desk_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

@@ -14,7 +14,28 @@
 //! rule of `guarded`: the capability is deleted and nothing is waited for.
 
 use crate::mapping::{Addr, Spot};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+/// How long one call of a session waits for its answer, in nanoseconds; 0
+/// for as long as the session's deadline allows.
+static PATIENCE: AtomicU64 = AtomicU64::new(0);
+
+/// From now on every call of every session of this program is given up `ns`
+/// after it was made, and the session with it ([`Session::silent`]): the
+/// service closes a session whose caller has stopped waiting, and aborts what
+/// it had open (docs/filesystem-service.md). **A change whose call was given
+/// up may still have been made.**
+pub fn set_patience(ns: u64) {
+    PATIENCE.store(ns, Relaxed);
+}
+
+/// The deadline of a call made now by one whose own is `deadline`.
+fn until(deadline: u64) -> u64 {
+    match PATIENCE.load(Relaxed) {
+        0 => deadline,
+        patience => deadline.min(clock().saturating_add(patience)),
+    }
+}
 
 pub use nacre_files::proto;
 use proto::{BUFFER, DURABLE, op, status};
@@ -282,6 +303,9 @@ pub struct Session {
     /// number of an earlier generation is `LOST` to `SYNC`. `generation` then
     /// holds the new one. Cleared by the program that has looked.
     pub reopened: bool,
+    /// A call was not answered within [`set_patience`]'s time: the session
+    /// is gone, and whether that call's change was made is not known.
+    pub silent: bool,
 }
 
 /// The generation an answer to `label` carries, if it carries one: word 0 of
@@ -458,7 +482,7 @@ impl Session {
             return Err(Error::Gone);
         }
         let request = Message::new(op::MAP_VERSION, [file, 0, offset, length as u64]);
-        let answer = call(self.endpoint, &request, 1, self.deadline).map_err(Error::Call)?;
+        let answer = self.ask(&request, 1).map_err(Error::Call)?;
         if answer.label != status::OK {
             return Err(Error::Status(answer.label));
         }
@@ -487,7 +511,7 @@ impl Session {
         }
         let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
         let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
-        let answer = match call(grant, &asked, 2, deadline) {
+        let answer = match call(grant, &asked, 2, until(deadline)) {
             Ok(answer) => answer,
             Err(error) => {
                 // It was not sent, and is still here.
@@ -519,6 +543,7 @@ impl Session {
             deadline,
             restarted: false,
             reopened: false,
+            silent: false,
         })
     }
 
@@ -551,6 +576,16 @@ impl Session {
 
     fn base(&self) -> usize {
         AT.here() + self.place * SPAN
+    }
+
+    /// One call on the session, given up as [`set_patience`] says.
+    fn ask(&mut self, message: &Message, accept: u64) -> Result<Message, crate::Error> {
+        let answer = call(self.endpoint, message, accept, until(self.deadline));
+        if PATIENCE.load(Relaxed) != 0 && matches!(answer, Err(crate::Error::TimedOut)) {
+            self.silent = true;
+            self.drop_side();
+        }
+        answer
     }
 
     /// Gives up this program's side of the session.
@@ -609,7 +644,7 @@ impl Session {
         if let Err(lost) = unsafe { guarded::copy_out(input, self.base() as *mut u8) } {
             return Err(self.lost(lost));
         }
-        let answer = match call(self.endpoint, &Message::new(label, words), 0, self.deadline) {
+        let answer = match self.ask(&Message::new(label, words), 0) {
             Ok(answer) => answer,
             Err(crate::Error::Gone | crate::Error::NoCapability) => {
                 // The instance ended with this request in flight, or already
@@ -901,7 +936,7 @@ impl Session {
             return Err(self.lost(lost));
         }
         let asked = Message::new(op::DERIVE, [u64::from(watch), 0, bytes as u64, mebibytes]);
-        let answer = match call(self.endpoint, &asked, 1, self.deadline) {
+        let answer = match self.ask(&asked, 1) {
             Ok(answer) => answer,
             Err(crate::Error::Gone | crate::Error::NoCapability) => {
                 self.drop_side();
@@ -930,7 +965,7 @@ impl Session {
 
     fn close_inner(&mut self) -> Result<(), Error> {
         let result = if self.open {
-            call(self.endpoint, &Message::new(op::CLOSE, [0; 4]), 0, self.deadline).map(drop).map_err(Error::Call)
+            self.ask(&Message::new(op::CLOSE, [0; 4]), 0).map(drop).map_err(Error::Call)
         } else {
             Ok(())
         };

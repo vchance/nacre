@@ -77,6 +77,16 @@ const RUNNING: usize = 8;
 /// The most in a kernel with the USB programs, which leave that many of the
 /// kernel's domains (`docs/design-one-kernel.md` 4.3).
 const RUNNING_WITH_USB: usize = 2;
+/// With a desktop, how long the shell waits for the answer of one call to the
+/// file service. Above the 135 s the root task allows a `SYNC`, which is
+/// several calls of the driver (`docs/storage-waits.md`), so that a slow disk
+/// or a stick does not meet it. A restart of the disk's driver can take
+/// longer: the command then says that it is not known what became of it.
+#[cfg(not(feature = "desk-test"))]
+const FILE_PATIENCE_NS: u64 = 150_000_000_000;
+/// The test build's, shorter than its file service stalls.
+#[cfg(feature = "desk-test")]
+const FILE_PATIENCE_NS: u64 = 10_000_000_000;
 /// How often the shell looks whether its foreground program has ended: there
 /// is no way to wait for that and for the attention key at once.
 const LOOK_NS: u64 = 20_000_000;
@@ -539,6 +549,9 @@ struct Jobs {
     faults: u64,
     /// The capability the foreground program's console derives from.
     lent: Option<u64>,
+    /// There is a desktop (`WITH_DESK`): the console is told who has the
+    /// terminal.
+    desktop: bool,
     started: u64,
     ended: u64,
     failed: u64,
@@ -1181,6 +1194,9 @@ impl Jobs {
         if self.console.reset().is_err() || self.console.watch(self.interrupt, 1).is_err() {
             println!("shell: WRONG, could not reset the console");
         }
+        if self.desktop {
+            let _ = self.console.holder("");
+        }
         // The reset is of the modes; colours the program left are ours to end.
         let _ = self.console.write_str(console::shell::PLAIN);
     }
@@ -1385,6 +1401,9 @@ impl Jobs {
                 let _ = delete(spawned.thread);
                 if start.console {
                     self.lent = Some(lent);
+                    if self.desktop {
+                        let _ = self.console.holder(name);
+                    }
                 } else {
                     // Nobody was lent it: a slot of the shell's own table is not kept for each helper.
                     let _ = revoke(lent);
@@ -3445,9 +3464,12 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
         }
         // What one start of a machine says of how fast its screen is written.
-        if let Ok(([width, height, stride, bytes], [blank, copy])) = self.console.screen()
+        if let Ok(([width, height, stride, bytes], [blank, copy, picture])) = self.console.screen()
             && bytes != 0
         {
+            if picture != 0 {
+                writeln!(self, "console: screen program's picture copied whole in {picture} us")?;
+            }
             // Bytes in `copy` microseconds, as MiB a second.
             let rate = bytes.saturating_mul(1_000_000) / copy.max(1) / (1 << 20);
             writeln!(
@@ -3478,6 +3500,11 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
+    }
+    // With a desktop a file call that is never answered must not keep the
+    // prompt away (docs/design-ui.md 1.3).
+    if argument & user::link::shell::WITH_DESK != 0 {
+        user::files::set_patience(FILE_PATIENCE_NS);
     }
     for (name, slot) in boot.entries() {
         if !boot.image(name).is_empty() {
@@ -3518,6 +3545,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         taken_back: 0,
         argument,
         files: argument & WITH_FILES != 0,
+        desktop: argument & user::link::shell::WITH_DESK != 0,
         off: State::On,
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,

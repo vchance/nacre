@@ -683,9 +683,14 @@ impl<'a> Incoming<'a> {
     pub fn abandon(mut self) {
         let _ = self.session.abort(self.txn);
         let removed = remove_if_there(&mut self.session, self.dir, 0, self.temporary.name());
+        // A service that did not answer is not asked again: that would be the
+        // same wait over. What is left has the name that the next write of
+        // this file removes.
+        let silent = self.session.silent;
         let _ = self.session.close();
         // The service was restarted under it: what was committed is there still.
-        if removed.is_err_and(|error| error.session_lost())
+        if !silent
+            && removed.is_err_and(|error| error.session_lost())
             && let Ok(mut session) = open(self.grant)
         {
             if let Ok(dir) = folder(&mut session, 0, self.parent) {

@@ -1,0 +1,243 @@
+//! The console's side of a desktop (docs/design-ui.md 1.3 and 2.2): its line
+//! at the top, and the screen program's picture below it. The picture's
+//! memory is another program's, which may change it or take it away at any
+//! time: it is reached only by guarded copies, its header is checked by
+//! `console::picture`, and nothing is decided from a pixel.
+
+use console::bar::{self, COLUMNS, Face};
+use console::draw::Rect;
+use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
+use console::protocol::Chunk;
+use console::render::{Format, Surface};
+use user::{clock, delete, guarded, map};
+
+use super::{Framebuffer, PICTURE, SPAN};
+
+/// What is left of the frame being copied.
+#[derive(Default)]
+struct Work {
+    rects: [Rect; RECTS],
+    count: usize,
+    next: usize,
+    /// Lines of the rectangle `next` that are copied.
+    line: usize,
+}
+
+impl Work {
+    fn of(rects: &[Rect]) -> Work {
+        let mut work = Work { count: rects.len().min(RECTS), ..Work::default() };
+        work.rects[..work.count].copy_from_slice(&rects[..work.count]);
+        work
+    }
+
+    fn is_done(&self) -> bool {
+        self.next >= self.count
+    }
+}
+
+/// What a turn of copying came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing to do until a frame or the next look at the beat.
+    Idle,
+    /// More of this frame is left.
+    More,
+    /// The screen program does not answer, or its memory is gone: the
+    /// picture is given up.
+    Gone,
+}
+
+pub struct Desktop {
+    format: Format,
+    /// The picture's size: the console's part below the line.
+    width: usize,
+    area: usize,
+    /// The program that has the terminal, empty for none.
+    holder: Chunk,
+    /// The capability the picture's memory is mapped through.
+    memory: Option<u64>,
+    shown: bool,
+    /// It stopped answering: said in the line until it hands in a picture.
+    silent: bool,
+    alive: Alive,
+    frame: u64,
+    work: Work,
+    /// The copy under way is of the whole picture, and the time spent on it.
+    whole: Option<u64>,
+    /// Microseconds the last copy of the whole picture took.
+    pub took: u64,
+}
+
+impl Desktop {
+    pub fn new(format: Format, width: usize, area: usize) -> Desktop {
+        Desktop {
+            format,
+            width,
+            area,
+            holder: Chunk::default(),
+            memory: None,
+            shown: false,
+            silent: false,
+            alive: Alive::new(0, 0),
+            frame: 0,
+            work: Work::default(),
+            whole: None,
+            took: 0,
+        }
+    }
+
+    /// Whether the picture is shown, and not the text.
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Draws the console's line.
+    pub fn line(&self) {
+        let mut text = [0; COLUMNS];
+        let face = if self.shown { Face::Space } else { Face::Text };
+        // In the space no program has the keys.
+        let holder = (!self.shown && !self.holder.is_empty()).then(|| self.holder.as_bytes());
+        let words = if self.silent { bar::NO_ANSWER } else { "" };
+        let len = bar::compose(face, holder, words, &mut text);
+        bar::draw(&self.format, &mut Framebuffer(0), self.width, &text[..len]);
+    }
+
+    pub fn set_holder(&mut self, name: Chunk) {
+        self.holder = name;
+        self.line();
+    }
+
+    /// Takes on the picture in the memory in `memory`, of `bytes` bytes, if
+    /// it is the size of the part below the line: whether it was. The
+    /// capability is the desktop's then, and the one before it is deleted.
+    pub fn take(&mut self, memory: u64, bytes: u64, width: u32, height: u32) -> bool {
+        let wanted = picture::bytes(self.width, self.area);
+        if (width as usize, height as usize) != (self.width, self.area) || wanted != usize::try_from(bytes).ok() {
+            return false;
+        }
+        let Some(wanted) = wanted.filter(|&wanted| wanted < super::PICTURE_MOST) else {
+            return false;
+        };
+        // The one before goes first: they are mapped at one address.
+        if let Some(old) = self.memory.take() {
+            let _ = delete(old);
+        }
+        // What is longer than a picture meets the page mapped behind it.
+        if map(memory, PICTURE.at(wanted)).is_err() {
+            return false;
+        }
+        self.memory = Some(memory);
+        self.silent = false;
+        // The new one is copied whole, if the picture is what is shown.
+        if self.shown {
+            self.begin(clock());
+        }
+        true
+    }
+
+    fn header(&self) -> Option<Header> {
+        self.memory?;
+        let mut raw = [0; READ];
+        // SAFETY: the picture is mapped there, longer than the header is
+        // read, or gone, which the copy answers; `raw` is this program's own.
+        unsafe { guarded::copy_in(PICTURE.here() as *const u8, &mut raw) }.ok()?;
+        Some(Header::parse(&raw, self.width, self.area))
+    }
+
+    /// Sets up the copy of the whole picture; false if there is none to read.
+    fn begin(&mut self, now: u64) -> bool {
+        let Some(header) = self.header() else {
+            return false;
+        };
+        self.alive = Alive::new(header.beat, now);
+        self.frame = header.frame;
+        self.work = Work::of(&[Rect::new(0, 0, self.width, self.area)]);
+        self.whole = Some(0);
+        true
+    }
+
+    /// Goes from the text to the picture, if there is a program that may
+    /// still answer: whether it did. The copying is the caller's to start.
+    pub fn show(&mut self, now: u64) -> bool {
+        if self.shown || self.silent || !self.begin(now) {
+            return false;
+        }
+        self.shown = true;
+        self.line();
+        true
+    }
+
+    /// Stops showing the picture: whether it was shown. The text and the
+    /// line are the caller's to draw.
+    pub fn hide(&mut self) -> bool {
+        self.work = Work::default();
+        self.whole = None;
+        core::mem::replace(&mut self.shown, false)
+    }
+
+    /// Gives the picture up.
+    fn gone(&mut self) -> Step {
+        if let Some(memory) = self.memory.take() {
+            let _ = delete(memory);
+        }
+        self.silent = true;
+        Step::Gone
+    }
+
+    /// Copies a piece of what changed, for at most about `most` nanoseconds.
+    pub fn piece(&mut self, most: u64) -> Step {
+        if !self.shown {
+            return Step::Idle;
+        }
+        let started = clock();
+        if self.work.is_done() {
+            let Some(header) = self.header() else {
+                return self.gone();
+            };
+            if !self.alive.seen(header.beat, started) {
+                return self.gone();
+            }
+            if header.frame == self.frame {
+                return Step::Idle;
+            }
+            self.frame = header.frame;
+            self.work = Work::of(header.rects());
+            if self.work.is_done() {
+                return Step::Idle;
+            }
+        }
+        let mut pixels = [0u32; SPAN];
+        while !self.work.is_done() && clock().saturating_sub(started) < most {
+            let rect = self.work.rects[self.work.next];
+            let y = rect.y + self.work.line;
+            for x in (rect.x..rect.x + rect.width).step_by(SPAN) {
+                let count = SPAN.min(rect.x + rect.width - x);
+                // SAFETY: the pixels' bytes, of this program's own.
+                let into = unsafe { core::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), count * 4) };
+                let from = PICTURE.here() + HEADER + (y * self.width + x) * 4;
+                // SAFETY: a line of the picture, which is mapped (`take`) or
+                // gone, which the copy answers; `into` is not part of it.
+                if unsafe { guarded::copy_in(from as *const u8, into) }.is_err() {
+                    return self.gone();
+                }
+                let top = bar::height(self.width);
+                Framebuffer(0).write((top + y) * self.format.stride + x, &pixels[..count]);
+            }
+            self.work.line += 1;
+            if self.work.line >= rect.height {
+                self.work.next += 1;
+                self.work.line = 0;
+            }
+        }
+        if let Some(spent) = &mut self.whole {
+            *spent += clock().saturating_sub(started);
+        }
+        if !self.work.is_done() {
+            return Step::More;
+        }
+        if let Some(spent) = self.whole.take() {
+            self.took = (spent / 1000).max(1);
+        }
+        Step::Idle
+    }
+}

@@ -87,9 +87,14 @@ struct Asked {
     stopped: bool,
 }
 
+/// No status of the service's: a call that was not answered in time, whose
+/// change may or may not have been made (`user::files::set_patience`).
+const UNANSWERED: u32 = u32::MAX;
+
 fn number_of(error: Error) -> u32 {
     match error {
         Error::Status(status) => status,
+        Error::Call(user::Error::TimedOut) => UNANSWERED,
         _ => status::FAILED,
     }
 }
@@ -186,6 +191,7 @@ fn why(failed: Failed) -> &'static str {
         Failed::NoShelf => "a file is called .nacre: rename it",
         Failed::Stopped => "interrupted",
         Failed::Status(status::DENIED) => "not allowed",
+        Failed::Status(UNANSWERED) => "the file system did not answer: whether the last step was done is not known",
         Failed::Status(_) => "the file system refused it",
     }
 }

@@ -95,6 +95,10 @@ fixed-layout = ["nacre-rt/fixed-layout"]
 # Test only: the root task's storage code reads its test options out of the
 # `options` image. The kernel's `restart-test` turns it on.
 restart-test = []
+# Test only (docs/design-ui.md stage 1): the console passes F10 to F12 on to the screen program, which then changes its picture, hangs or
+# ends; the file service answers one marked change late; and the shell gives up on a file call sooner. The kernel's `full-desk-test`
+# turns it on.
+desk-test = []
 # Test only: `block` can serve a disk out of its own memory, with no device,
 # and root is its client. The kernel's `ramdisk-test` turns it on.
 ramdisk-test = []
@@ -192,6 +196,11 @@ bench = false
 
 [[bin]]
 name = "console"
+test = false
+bench = false
+
+[[bin]]
+name = "desk"
 test = false
 bench = false
 
