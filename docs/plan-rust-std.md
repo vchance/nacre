@@ -121,7 +121,7 @@ folders, refuses to climb out, and holds removed-but-open files. `std::fs` sits 
 | `process` | the parent's side of `spawn`: a budget to split, the seed for addresses | start anything without `--spawn` (`design-posix.md` 6); no `fork`; no other processes are visible | `Unsupported` until built |
 | `net` | the network service, by a grant for addresses and ports | anything not granted; no IPv6; no Unix sockets. No start-block handle gives a grant today | `Unsupported`, later `PermissionDenied` outside the grant |
 | signals | nothing; `std` has no signal API | | a program ends by `end`, as any |
-| random | `hashmap_random_keys`: from the places of the stack and heap, as `std` does for systems without a source **[R]** `sys/random/unsupported.rs`, or from bytes in the start block | cryptographic bytes without a source | weak keys against a chosen-collision input. For the translator that costs time only, in a domain with no rights |
+| random | `fill_bytes` and `hashmap_random_keys` from the generator the shell lends every program it starts for a person (`start::kind::ENTROPY`, read only; `sys/random.rs`); without a handle or a seeded generator `fill_bytes` panics and the keys fall back to the addresses of a stack and heap value, as `std` does for systems without a source **[R]** `sys/random/unsupported.rs` | weak numbers are never given | the fall-back keys only slow down an attacker's chosen collisions: they are no secret |
 
 ## 4. Thread locals, panics, stacks, the allocator, W^X
 
@@ -376,6 +376,17 @@ ended and the new instance does not know them (docs/design-restart.md). Only the
 `x86-full-std-files-drv` ends the storage driver instead (`END.DRV!`): the service, the session and the folders survive it
 (docs/design-rewire.md), so the program reads again, `sync_all` says the loss once (`EIO`, then ok) and a new file is written.
 
+**Random numbers (S2, after the shell lends the generator).** Every program a person starts has the handle `entropy` (kind
+`ENTROPY`, read only; docs/design-posix.md 4.2). `std::random::SystemRng::fill_bytes` draws from it, 32 bytes a call, and never asks for
+weak bytes: a program with no handle (no start block, or a kernel without a generator), or a generator that is not seeded, **panics** with
+a sentence that says which, as `std` does where a system cannot give random data. `HashMap`'s keys (`hashmap_random_keys`) come from it
+too; if there is none to draw from they keep what `std` did before, the addresses of a stack and a heap value, so that a `HashMap` does not
+end a program that worked. **Those fall-back keys are no secret:** they only make an attacker's chosen collisions a little harder. Tested by two boots. `x86-full-std-files` has no random source, so the generator is never seeded: `files map` (a `HashMap` of 1000 entries)
+works on the fall-back keys, and `files random` ends with the panic sentence "the generator is not seeded, and weak numbers are not
+given". `x86-full-std-random` is the same machine with `-cpu max`, which has a source: two draws of 100 bytes differ, are not zero, and the
+last chunk of 4 bytes is filled. The boots cannot tell the fall-back from the generator for the keys (both use the same `draw`); the draws,
+which panic without the handle, show that the handle is found. A handle that does not answer as a generator panics with a sentence of its own.
+
 ### 10.1 std's own tests (`rust-std/std-tests`)
 
 The test files of the pinned library are built as they are, with its libtest, and run in one program on Nacre, one after
@@ -392,3 +403,46 @@ tests cannot run and are on it. libtest brings one crate from crates.io that the
 of the folder; it is in the library's own lock file).
 
 
+
+### 10.2 Tools from crates.io: which crates do not know a new system (found 2027-01-01, not decided)
+
+The first tool tried, `hexyl` 0.17.0 (a hex dump of files), was built unchanged as a program of `rust-std/`: the crate from its
+archive, its archive's lock file (less what only its tests use), `--locked` (draft PR #296, closed unmerged, its branch stays).
+It does not compile for `target_os = "nacre"`: `errno` 0.3.9 chooses its `sys` module by `cfg(target_os)` and has no arm for an
+unknown system (`error[E0583]: file not found for module sys`). The build stopped there, so more of the same may follow.
+
+**Which crates.** Those that reach the operating system through a list of the systems they know: `libc` (which names each
+system's types and functions), `errno`, `rustix` (and `linux-raw-sys` below it), and what stands on them: `terminal_size` 0.4.0 took
+`rustix` on every system that is not Windows, so clap's `wrap_help` did (see the lock file, below). A crate that uses only `std` compiles as it is, and so
+do crates that use only `core` and `alloc`; in hexyl's tree the proc macros, `syn`, `quote`, `proc-macro2`, `anyhow`, `thiserror`
+and `unicode-ident` were compiled before the stop (as the build's output showed), and a build script that only probes the
+compiler runs too. A tool that is to build unchanged has no `rustix`, `errno`, `nix` or the like in its tree for a system that is not Windows.
+`libc` is a case of its own: it compiles for an unknown system but has few names there, so what decides is whether the tool uses a
+name that is missing.
+
+**The lock file decides, for one crate.** The stop came from the archive's old lock: `terminal_size` 0.4.0 in it takes `rustix` on
+every system that is not Windows. A current release (0.4.4) takes it on `unix` only. `cargo tree` for `x86_64-unknown-none` (a
+system that is neither `unix` nor Windows, as Nacre is; its `target_os` is `none`, not `nacre`, so a dependency chosen by
+`target_os` can still differ) with a current lock gives hexyl no `rustix`, `errno` or `linux-raw-sys`;
+its own dependency on `libc` stays, and `libc` is compiled for Nacre already by `std`, which shows that the crate compiles, not
+that the names hexyl uses are there. So hexyl may build with a current lock (not its own); that has not been tried.
+
+**Two more things of that lock**, found on the way and not about Nacre: the archive's lock file is the author's, made long
+before, and has one crate under the licence `Unicode-DFS-2016` (`unicode-ident` 1.0.13, which `deny.toml` does not allow; it
+allows `Unicode-3.0`) and `anyhow` 1.0.91 with an open unsoundness advisory (RUSTSEC-2026-0190). A tool is taken with a lock
+file that passes `cargo-deny` as it is.
+
+**Other tools surveyed** (`cargo tree --target x86_64-unknown-none`, current locks, 60 crate versions with no advisory in OSV): `jsonxf` 1.1.1
+(MIT; 4 crates, `getopts`, `memchr`, `unicode-width`; no libc, rustix or errno) is the smallest; `hashsum` 0.1.0 (31 crates) and `grex` 1.4.6
+(41 crates) have clap and more, and no rustix on that target either. `brotli`'s binary starts threads, and `rustfilt` takes `libc` through `atty`.
+
+**To try first: a current lock file** instead of the archive's (where the tree then has no such crate, as above): the cheapest way,
+and no change to any crate. **If a crate that does not know Nacre is still in the tree, there are three ways** to get it to
+build, not chosen here:
+1. An arm upstream: the crate's owners learn `target_os = "nacre"` (a pull request to `errno`, `rustix`, `libc`). It is the only
+   way that leaves the source as crates.io has it; it depends on them and on the release that carries it.
+2. A patch of ours: a copy of the crate under `third_party/` (or a `[patch]` entry) with an arm for Nacre, checked against its
+   archive apart from the patch (docs/third-party.md). It builds now, and is ours to keep up with each release.
+3. `target_family`: a family that the crates already name (`unix`) for the target, so that they choose their Unix arm. What the
+   arm then asks of the system (`libc`'s names, `rustix`'s system calls or its `libc` backend) is then ours to answer, and a
+   crate that trusts `unix` for more than Nacre has would fail when it runs, not when it is built.

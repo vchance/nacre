@@ -202,3 +202,15 @@ pub fn call_endpoint(endpoint: u64, message: &Message, accept: u64, deadline: u6
     }
     answer
 }
+
+/// `rt::entropy`'s one call: 32 bytes from the generator through `entropy`, or why not (`NotReady` while it is not seeded: it
+/// never gives weak bytes, as no flag is asked).
+pub fn entropy_read(entropy: u64) -> Result<[u8; abi::entropy::BYTES], Error> {
+    let [code, _quality, words @ ..] = syscall8(call::ENTROPY_READ, [entropy, 0, 0, 0, 0, 0, 0, 0]);
+    check(code)?;
+    let mut bytes = [0; abi::entropy::BYTES];
+    for (chunk, word) in bytes.chunks_exact_mut(8).zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(bytes)
+}

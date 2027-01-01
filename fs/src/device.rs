@@ -559,8 +559,35 @@ pub fn crash_image(base: &[u8], log: &[Event], upto: usize, fate: &mut dyn FnMut
 #[cfg(feature = "std")]
 pub struct FileDevice {
     file: std::fs::File,
+    /// Bytes from the start of the file to the device's block 0.
+    offset: u64,
     blocks: u64,
     read_only: bool,
+    /// A raw character device (a raw disk of macOS), which does not take a flush of the file.
+    raw: bool,
+}
+
+/// Whether a failed flush only says that a raw disk does not take the call
+/// (`ENOTTY`, or `ENOTSUP`): that passes. Any other error, an I/O error or a
+/// disk that is gone, does not.
+#[cfg(feature = "std")]
+pub fn flush_not_taken(raw: bool, error: &std::io::Error) -> bool {
+    raw && matches!(error.raw_os_error(), Some(25) | Some(45))
+}
+
+/// Whether `file` is a character device.
+#[cfg(feature = "std")]
+fn is_raw(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        file.metadata().is_ok_and(|m| m.file_type().is_char_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 #[cfg(feature = "std")]
@@ -569,7 +596,8 @@ impl FileDevice {
     pub fn open(path: &std::path::Path, read_only: bool) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(!read_only).open(path)?;
         let blocks = file.metadata()?.len() / BLOCK as u64;
-        Ok(Self { file, blocks, read_only })
+        let raw = is_raw(&file);
+        Ok(Self { file, offset: 0, blocks, read_only, raw })
     }
 
     /// Makes (or cuts to nothing and remakes) an image file of `blocks` zeroed
@@ -583,10 +611,20 @@ impl FileDevice {
             .open(path)?;
         file.set_len(blocks * BLOCK as u64)?;
         Ok(Self {
+            raw: is_raw(&file),
             file,
+            offset: 0,
             blocks,
             read_only: false,
         })
+    }
+
+    /// `blocks` blocks of an open file, from `offset` bytes on: a partition of
+    /// a disk, or a pool inside an image. The window is where blocks 0 to
+    /// `blocks - 1` are; nothing outside it is read or written.
+    pub fn window(file: std::fs::File, offset: u64, blocks: u64, read_only: bool) -> Self {
+        let raw = is_raw(&file);
+        Self { file, offset, blocks, read_only, raw }
     }
 }
 
@@ -607,7 +645,7 @@ impl BlockDevice for FileDevice {
         use std::io::{Read, Seek, SeekFrom};
         span(self.blocks, block, buffer.len())?;
         self.file
-            .seek(SeekFrom::Start(block * BLOCK as u64))
+            .seek(SeekFrom::Start(self.offset + block * BLOCK as u64))
             .and_then(|_| self.file.read_exact(buffer))
             .map_err(|_| DeviceError::Medium(block))
     }
@@ -619,12 +657,17 @@ impl BlockDevice for FileDevice {
         }
         span(self.blocks, block, data.len())?;
         self.file
-            .seek(SeekFrom::Start(block * BLOCK as u64))
+            .seek(SeekFrom::Start(self.offset + block * BLOCK as u64))
             .and_then(|_| self.file.write_all(data))
             .map_err(|_| DeviceError::Medium(block))
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
-        self.file.sync_data().map_err(|_| DeviceError::Gone)
+        match self.file.sync_data() {
+            Ok(()) => Ok(()),
+            // A raw disk does not take the call; what is read from it is from the disk.
+            Err(e) if flush_not_taken(self.raw, &e) => Ok(()),
+            Err(_) => Err(DeviceError::Gone),
+        }
     }
 }
