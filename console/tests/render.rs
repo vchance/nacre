@@ -129,6 +129,21 @@ fn blanking_leaves_what_is_past_the_width() {
     }
 }
 
+#[test]
+fn tiling_repeats_the_run_in_each_line_up_to_the_width() {
+    let run: Vec<u32> = (1..=7).collect();
+    for (width, stride) in [(1, 1), (7, 9), (8, 8), (30, 31)] {
+        let format = Format { stride, scale: 1, layout: Layout::Bgr };
+        let mut memory = Memory::new(stride * 3);
+        format.tile(&mut memory, &run, width, 3);
+        assert_eq!(memory.written, width * 3);
+        for (at, &pixel) in memory.pixels.iter().enumerate() {
+            let x = at % stride;
+            assert_eq!(pixel, if x < width { run[x % run.len()] } else { UNTOUCHED });
+        }
+    }
+}
+
 fn step() -> impl Strategy<Value = Step> {
     let byte = prop_oneof![
         any::<u8>(),

@@ -20514,7 +20514,8 @@ SCREEN_SCRIPT = [
     ("help\r", []),
     ("frobnicate\r", ["unknown command; try help"]),
     # How long drawing takes (docs/terminal.md).
-    ("stats\r", ["console: screen drawn "]),
+    # And, once at the start, how long the screen took to blank and to be copied to (docs/design-ui.md stage 0).
+    ("stats\r", ["console: screen drawn ", "bytes): blank "]),
     ("run demo\r", ["demo: type a line:"]),
     ("scrolled\r", ["demo: you typed: scrolled\n"]),
 ]
