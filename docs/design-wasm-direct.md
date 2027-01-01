@@ -30,7 +30,7 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
 10. Still lacking afterwards: core modules with WASI 0.1 (most `.wasm` files in the world **[G]**), a name without a path,
     libraries, and speed (Pulley is 11 to 21 times slower than native **[M]**).
 
-### Decisions for the owner (each with my recommendation; section 10 gives the reasons)
+### Decisions for the owner (each with my recommendation; the sections after it give the reasons)
 
 | # | Decision | Recommendation |
 |---|---|---|
@@ -281,7 +281,7 @@ run with the run's rights. So: **one decision for both**. The changes that follo
   the numbers: a typical copy is 0.2 to 3 MiB **[M]**; the pool's size is not assumed.
 - **Thrown away:** the **oldest insert first** (a first-in-first-out order, kept by the order of the lines). There is no "least
   recently used": it would write the list at every fast start. Stale entries (another translator) go first, at the next insert.
-  Nothing is removed by age: this system has no clock it may trust (`docs/design-accurate-time` is a separate matter).
+  Nothing is removed by age: the shell has no clock it may trust for that.
 - **Commands** (the shell's, refused to everything else; each rewrites the list whole):
 
 ```
