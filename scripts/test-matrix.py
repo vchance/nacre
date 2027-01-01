@@ -7481,9 +7481,14 @@ def std_files_drv_case(elf):
     what `sync_all` says first, depend on when the driver went; a second `sync_all` is ok (a loss is said once)."""
     script = [(["nacre shell; type help", "> "], "run --mem 8M --write /out /bin/files drv\r"),
               (["files: asking for the storage driver to be ended, as the test asks", "drv: write ",
-                'drv: read again: Some("kept\\n")', "drv: sync said: ", "drv: sync settled: true", "drv: new file: ok ok",
+                'drv: read again: Some("kept\\n")', "drv: sync said: InputOutputError", "drv: sync settled: true", "drv: new file: ok ok",
                 'drv: read back: "after\\n"', posix_said(1, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
+
+
+# What `std-files-drv` must have said, wherever in the text: that the driver did end, and that the service went on with the
+# new one. The line the program's own write prints comes before the signal, so it shows nothing of that.
+STD_FILES_DRV_SAID = ("root: ended the storage driver, as the test asks", "files: reattached (driver instance ")
 
 
 # What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
@@ -8689,6 +8694,8 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "std-files-drv":
+        problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
         for name, (_, compiled) in translate_inputs().items():
             if name not in TRANSLATE_REFUSED:
