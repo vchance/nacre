@@ -500,7 +500,7 @@ fn a_listing_read_as_rust_std_reads_it_finds_every_name_from_any_buffer() {
     fake.add("z", b"x");
     let mut v = vec![0u8; SIZE];
     // What std does: a buffer of the size it starts with; "bytes used < buffer" is the end; a cut name is read again from the cookie of the
-    // start of that batch with a buffer that holds it; the cookie of each whole entry is the next start.
+    // last whole entry with a buffer that holds it; the cookie of each whole entry is the next start.
     for first in 1..=140usize {
         let mut h = host(&fake, &[("/in", false)]);
         let (buf, mut len, mut start, mut names) = (1000u32, first, 0u64, Vec::new());
@@ -512,8 +512,9 @@ fn a_listing_read_as_rust_std_reads_it_finds_every_name_from_any_buffer() {
             while len - at >= 24 && at < used {
                 let n = u32_at(&v, buf as usize + at + 16) as usize;
                 if at + 24 + n > used {
-                    // Cut: read again from where this batch started, with room for this name.
+                    // Cut: read again from the cookie of the last whole entry (std keeps it as it goes), with room for this name.
                     len = len.max(24 + n);
+                    start = cookie;
                     continue 'batches;
                 }
                 names.push(String::from_utf8(v[buf as usize + at + 24..buf as usize + at + 24 + n].to_vec()).unwrap());
