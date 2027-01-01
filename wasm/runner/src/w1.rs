@@ -109,7 +109,11 @@ fn overflow(engine: &Engine) {
     }
 }
 
-fn main(_: usize) {
+fn main(argument: usize) {
+    // SAFETY: the shell starts this program with a start block or with 0.
+    let block = unsafe { nacre_wasm_runner::start::adopt(argument) };
+    // The generator the shell gave it (`start::kind::ENTROPY`): the random numbers of the component are Nacre's and nothing else.
+    nacre_wasm_runner::command::give_generator(block.as_ref());
     let start = clock();
     println!("w1 start; the probe is {} bytes", PROBE.len());
     let engine = match setup() {

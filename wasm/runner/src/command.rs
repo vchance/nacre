@@ -75,7 +75,7 @@ pub fn give_generator(start: Option<&nacre_start::Start<'_>>) {
 
 /// Nacre's generator, the only source of `random_get`: the whole buffer, or `false`. With no generator handle, or one that is not seeded, this
 /// fails and nothing weaker is given.
-fn generator(out: &mut [u8]) -> bool {
+pub fn generator(out: &mut [u8]) -> bool {
     match GENERATOR.load(core::sync::atomic::Ordering::Relaxed) {
         u64::MAX => false,
         slot => nacre_rt::entropy::fill(slot, out).is_ok(),

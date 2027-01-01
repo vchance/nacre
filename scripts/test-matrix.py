@@ -9573,10 +9573,16 @@ def wasm1_machine(smash=False):
     """The WebAssembly runner, part 2a (docs/design-wasm-programs.md): `w1` is read from the pool and run once, and says what the
     clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
     host frame on purpose and the domain must end with the shell at its prompt again. Built by scripts/wasm-build.sh (W1_DIR)."""
-    return dict(shell_files_machine(), name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
+    machine = shell_files_machine()
+    if not smash:
+        # The component's random numbers are Nacre's generator's: a CPU with RDSEED seeds it (the default, qemu64, has no source and the numbers
+        # are then an error, never weaker ones).
+        machine["command"] = machine["command"] + ["-cpu", "max"]
+        machine["entropy"] = ("seed", "generator")
+    return dict(machine, name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
                 what="smash" if smash else "w1", wasm=True,
                 note="the runner: a host frame that overflows its fiber stack ends the domain, not the heap beside it" if smash
-                else "the runner: a component is given the monotonic clock and insecure random numbers, and refused the date; the depth of host frames")
+                else "the runner: a component is given the monotonic clock and the random numbers of Nacre's generator, and refused the date; the depth of host frames")
 
 
 def run_wasm1(machine, name, log, timeout):

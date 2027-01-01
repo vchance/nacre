@@ -65,6 +65,9 @@ pub struct Hooks {
     pub idle: fn(until: u64),
     /// The number of the thread that is running.
     pub thread: fn() -> usize,
+    /// Fills the whole buffer from Nacre's generator and says `true`, or says `false` (and what is in the buffer is not used): there is no
+    /// weaker source to fall back on.
+    pub random: fn(&mut [u8]) -> bool,
 }
 
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(null_mut());
