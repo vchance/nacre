@@ -7173,7 +7173,6 @@ def clock_rate_machine():
 
 
 # The fit: 42 readings of whole seconds, each uncertain by up to 1 s (the guest's truncation). The step is 4.33 s of waiting and the harness's own time, far from
-# a whole number of seconds, so the truncation goes round the second about 15 times and is noise (a step near 5 s would not: the line is then off by up to 0.5%). The slope's error is about 0.09% (uniform noise of 0.29 s, a spread of 52 s in the times, 42 readings); 0.3% leaves room for 0.1% of calibration, and is well under the 1.1% of the old one.
 # a whole number of seconds, so the truncation goes round the second about 15 times and is noise (a step near 5 s would not: the line is then off by up to 0.5%).
 # The slope's error is about 0.09% (uniform noise of 0.29 s, a spread of 52 s in the times, 42 readings); 0.3% leaves room for 0.1% of calibration, and is
 # well under the 1.1% of the old calibration.
