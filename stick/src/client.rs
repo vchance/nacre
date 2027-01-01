@@ -57,9 +57,9 @@ pub enum Ejecting {
     Not,
 }
 
-/// One round of `EJECT`: no session and no buffer. A stick that is not a served Pearl volume answers with another status, which is an error.
-pub fn eject(link: &mut impl Link) -> Result<Ejecting, Error> {
-    let (label, words) = link.call(op::EJECT, [0; 4], false).map_err(Error::Call)?;
+/// One round of `EJECT`: no session and no buffer. `repeat`: this asks again for an eject that an earlier ask of the same command began; a first ask drops an answer that nobody fetched. A stick that is not a served Pearl volume answers with another status, which is an error.
+pub fn eject(link: &mut impl Link, repeat: bool) -> Result<Ejecting, Error> {
+    let (label, words) = link.call(op::EJECT, [u64::from(repeat), 0, 0, 0], false).map_err(Error::Call)?;
     match Status::of(label) {
         Some(Status::Working) => Ok(Ejecting::Working),
         Some(Status::Ejected) => Ok(Ejecting::Safe { lost: words[0] != 0 }),

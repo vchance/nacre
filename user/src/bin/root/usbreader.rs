@@ -473,8 +473,7 @@ impl Reports {
                 continue;
             }
             if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
-                let (status, words) = self.eject_round(false).unwrap_or((Status::NoStick, 0));
-                let _ = reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0]));
+                self.answer_eject(true, got.message.words[0] != 0);
                 continue;
             }
             let status = if got.badge == 0 && got.message.label == nacre_stick::op::OPEN { why } else { Status::NoSession };
@@ -484,7 +483,11 @@ impl Reports {
 
     /// One round of the shell's `EJECT`. `serving`: a Pearl stick is served now. `None`: there is nothing to say of it (the stick is gone, and
     /// the shell is told so as to any other call).
-    fn eject_round(&mut self, serving: bool) -> Option<(Status, u64)> {
+    fn eject_round(&mut self, serving: bool, repeat: bool) -> Option<(Status, u64)> {
+        // A first ask of a command drops an answer that nobody fetched: it was of another eject.
+        if !repeat && matches!(self.eject, Eject::Done(..)) {
+            self.eject = Eject::Idle;
+        }
         match self.eject {
             Eject::Done(status, words) => {
                 self.eject = Eject::Idle;
@@ -499,6 +502,16 @@ impl Reports {
                 self.eject = Eject::Idle;
                 None
             }
+        }
+    }
+
+    /// Answers an `EJECT` that is waiting. If the caller is not there to take the answer (it gave up waiting), a finished eject's answer stays for the
+    /// ask that comes next.
+    fn answer_eject(&mut self, serving: bool, repeat: bool) {
+        let before = self.eject;
+        let (status, words) = self.eject_round(serving, repeat).unwrap_or((Status::NoStick, 0));
+        if reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0])).is_err() && matches!(before, Eject::Done(..)) && repeat {
+            self.eject = before;
         }
     }
 
@@ -558,8 +571,7 @@ impl Reports {
                 continue;
             }
             if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
-                let (status, words) = self.eject_round(true).unwrap_or((Status::NoStick, 0));
-                let _ = reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0]));
+                self.answer_eject(false, got.message.words[0] != 0);
                 continue;
             }
             let opens = got.badge == 0 && got.message.label == nacre_stick::op::OPEN;
@@ -660,8 +672,7 @@ impl Reports {
                 let _ = delete(u64::from(got.message.slots[0]));
             }
             if got.message.called() && got.badge == 0 && got.message.label == nacre_stick::op::EJECT && endpoint == SUPERVISOR_STICK {
-                let (status, words) = self.eject_round(false).unwrap_or((Status::NoStick, 0));
-                let _ = reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0]));
+                self.answer_eject(false, got.message.words[0] != 0);
                 continue;
             }
             if got.message.called() {

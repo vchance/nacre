@@ -393,9 +393,12 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
         return Err(Failure::Reported);
     };
     let until = user::clock().saturating_add(EJECT_WAIT_NS);
+    let mut repeat = false;
     loop {
-        match user::stick::eject(endpoint) {
+        match user::stick::eject(endpoint, repeat) {
             Ok(Ejecting::Working) => {}
+            // The root task may be busy making the stick safe: the time this waits is its own.
+            Err(Error::Call(Failed::TimedOut)) if repeat => {}
             Ok(Ejecting::Safe { lost: false }) => {
                 writeln!(out, "safe to remove {typed}; wait a few seconds before plugging it in again")?;
                 return Ok(());
@@ -417,6 +420,7 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
                 return Err(Failure::Reported);
             }
         }
+        repeat = true;
         stopped(interrupt)?;
         if user::clock() >= until {
             writeln!(out, "{typed}: NOT safe to remove yet: it takes too long; type eject {typed} to ask again")?;
@@ -436,8 +440,9 @@ pub fn eject_served(endpoint: u64, interrupt: u64, out: &mut impl Write) -> Resu
     let until = user::clock().saturating_add(EJECT_WAIT_NS);
     let mut asked = false;
     loop {
-        match user::stick::eject(endpoint) {
+        match user::stick::eject(endpoint, asked) {
             Ok(Ejecting::Working) => asked = true,
+            Err(Error::Call(Failed::TimedOut)) if asked => {}
             Ok(Ejecting::Safe { lost }) => {
                 let loss = if lost { "; the last changes to it were lost" } else { "" };
                 writeln!(out, "the stick is safe to remove{loss}")?;

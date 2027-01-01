@@ -2561,7 +2561,7 @@ impl System for Jobs {
         // A Pearl stick that is served is put away first, so that its line comes before the pool's and "safe to power off" is the last.
         if let Some(endpoint) = self.sources().stick {
             let interrupt = self.interrupt;
-            volumes::eject_served(endpoint, interrupt, self)?;
+            volumes::eject_served(endpoint, interrupt, self).map_err(|_| Refusal::Said("interrupted while the stick was put away: the files were NOT finished; type off again"))?;
         }
         if self.argument & WITH_OFF == 0 {
             writeln!(self, "there are no files to finish")?;

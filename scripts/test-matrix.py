@@ -7627,7 +7627,7 @@ def pearl_eject_machine():
                      "holding a folder gets its error), of a write-protected one, refusals, and `off` with a stick in: the stick first, the pool after")
 
 
-def pearl_eject_image(kernel, path, protected):
+def pearl_eject_image(kernel, path):
     with contextlib.suppress(FileNotFoundError):
         os.remove(path)
     done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel], capture_output=True, text=True)
@@ -7662,8 +7662,8 @@ def run_pearl_eject(machine, name, log, timeout):
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
     one, two = os.path.join(OUT, name + "-one.img"), os.path.join(OUT, name + "-two.img")
     try:
-        partition = pearl_eject_image(kernel, one, False)
-        pearl_eject_image(kernel, two, True)
+        partition = pearl_eject_image(kernel, one)
+        pearl_eject_image(kernel, two)
     except OSError as error:
         return "", [str(error)]
     problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
@@ -7762,7 +7762,6 @@ def run_pearl_eject(machine, name, log, timeout):
             answered(f"eject {pool.rstrip(':')}", ["pool"], absent=("safe to remove",))
             answered("eject nosuchstick", ["no volume"], absent=("safe to remove",))
             said = volume.rstrip(":")
-            mark = len(output())
             serial(f"run --read {volume}data {volume}STARTCHK reading a linger\r")
             until(r"startcheck: reading a: ok$")
             serial("\x1d")
@@ -7802,9 +7801,9 @@ def run_pearl_eject(machine, name, log, timeout):
             serial("off\r")
             until(r"safe to power off$")
             ended = output()[mark:]
-            first, second = ended.find("the stick is safe to remove"), ended.find("safe to power off")
+            first, second = ended.find("the stick is safe to remove"), ended.rfind("safe to power off")
             files = ended.find("finishing the files")
-            if first < 0 or files < 0 or not first < second or ended.rfind("safe to power off") < ended.rfind("finishing the files"):
+            if first < 0 or files < 0 or not first < files < second:
                 raise OSError(f"off did not put the stick away before the pool, or did not end with 'safe to power off': {ended[-800:]!r}")
         except OSError as error:
             problems.append(str(error))
@@ -7816,8 +7815,9 @@ def run_pearl_eject(machine, name, log, timeout):
         problems.append("a file service said the pool failed")
     if PANIC.search(said):
         problems.append(f"saw '{PANIC.search(said).group(0)}'")
-    if "is not a planned end" in said or "turned off: the stick's driver failed" in said:
-        problems.append("an eject was counted as a failure of the stick")
+    for counted in ("the stick's driver ended", "turned off: the stick's driver failed", "after the failure was noticed"):
+        if counted in said:
+            problems.append(f"an eject looks like a failure of the stick: {counted}")
     for path in (one, two):
         with open(path, "rb") as f:
             if hashlib.sha256(f.read()).hexdigest() != hashes[path]:
