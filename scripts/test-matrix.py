@@ -9752,6 +9752,145 @@ def run_wasm_wasi1(machine, name, log, timeout):
     return text, problems
 
 
+# The tests of the official WASI test suite (scripts/wasi-testsuite.py: assemblyscript and C, `wasm32-wasip1`) that do not pass on Nacre yet,
+# and why. The list only shrinks: a test that fails and is not here is red, and so is a test that is here and passes (take it out).
+# A test that is here must stay a test that exists in the pinned commit.
+TESTSUITE_EXPECTED_FAILURES = {
+}
+
+TESTSUITE = "/bin/suite"
+
+
+def testsuite_cases(folder):
+    """The tests in `folder` (`suite/` of scripts/wasm-build.sh), in order: (language, name, its JSON as a dict, compiled or the reason it is not)."""
+    cases = []
+    for lang in ("assemblyscript", "c"):
+        here = os.path.join(folder, "suite", lang)
+        names = sorted({os.path.splitext(n)[0] for n in os.listdir(here) if n.endswith((".cwasm", ".refused"))})
+        for name in names:
+            described = {}
+            path = os.path.join(here, name + ".json")
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    described = json.loads(f.read().decode("utf-8"))
+            compiled = os.path.exists(os.path.join(here, name + ".cwasm"))
+            why = None if compiled else open(os.path.join(here, name + ".refused"), "rb").read().decode("utf-8", "replace").strip()
+            cases.append((lang, name, described, why))
+    return cases
+
+
+def shell_word(text):
+    """One argument as the shell of Nacre reads it: in double quotes, or in single quotes if it has a double one."""
+    if text and not re.search(r"[\s\"'\\]", text):
+        return text
+    return "'" + text + "'" if '"' in text else '"' + text + '"'
+
+
+def wasm_testsuite_machine():
+    """The official WASI test suite (docs/design-wasm-programs.md, stage W2), the prebuilt `wasm32-wasip1` tests of its assemblyscript and C
+    directories at a pinned commit (scripts/wasi-testsuite.py, SHA-256 of every file): each is run as the suite says (arguments, folders,
+    exit status, standard output) and what fails is the list `TESTSUITE_EXPECTED_FAILURES`, which only shrinks."""
+    machine = shell_files_machine()
+    machine["command"] = machine["command"] + ["-cpu", "max"]
+    return dict(machine, name="x86-full-wasm-testsuite", runner=run_wasm_testsuite, timeout=900, what="testsuite", wasm=True, suite=True,
+                entropy=("seed", "generator"),
+                note="the official WASI 0.1 tests (assemblyscript and C, a pinned commit): each passes or is on the list of what does not, which only shrinks")
+
+
+def run_wasm_testsuite(machine, name, log, timeout):
+    """One boot of `wasm_testsuite_machine`: every module of the suite on the pool and its folder, run one after the other."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh (WASI_SUITE=1)")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            files = {"bin/wasm-run": f.read()}
+        cases = testsuite_cases(folder)
+        for lang, case, _, why in cases:
+            if why is None:
+                with open(os.path.join(folder, "suite", lang, case + ".cwasm"), "rb") as f:
+                    files[f"bin/suite/{lang}/{case}.cwasm"] = f.read()
+        base = os.path.join(folder, "suite", "fs-tests.dir")
+        for here, _, names in os.walk(base):
+            for n in names:
+                with open(os.path.join(here, n), "rb") as f:
+                    files["fs-tests.dir/" + os.path.relpath(os.path.join(here, n), base)] = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    script, typed = [], []
+    for lang, case, described, why in cases:
+        if why is not None:
+            continue
+        line = "run --mem 12M " + "".join(f"--write /{d} " for d in described.get("dirs", [])) + f"{TESTSUITE}/{lang}/{case}.cwasm"
+        line += "".join(" " + shell_word(a) for a in described.get("args", []))
+        typed.append(line)
+    for n, line in enumerate(typed):
+        script.append((["nacre shell; type help", "> "] if n == 0 else ["> "], line + "\r"))
+    script.append((["> "], None))
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    # Each test's part of the log: from its command to the next one.
+    marks = []
+    at = 0
+    for lang, case, described, why in cases:
+        if why is not None:
+            marks.append((lang, case, described, why, None))
+            continue
+        found = text.find(f"{TESTSUITE}/{lang}/{case}.cwasm", at)
+        marks.append((lang, case, described, why, found))
+        if found >= 0:
+            at = found + 1
+    results = {}
+    for n, (lang, case, described, why, found) in enumerate(marks):
+        if why is not None:
+            results[case] = f"not compiled: {why.splitlines()[-1] if why else 'the compiler said nothing'}"
+            continue
+        if found < 0:
+            results[case] = "not run: its command is not in the log"
+            continue
+        ends = [m[4] for m in marks[n + 1:] if m[4] is not None and m[4] > found]
+        part = text[found:(ends[0] if ends else len(text))]
+        want = described.get("exit_code", 0)
+        said = re.findall(r"exited with code (\d+)", part)
+        if "was refused or stopped by the WebAssembly runner" in part:
+            results[case] = "refused: " + (re.findall(r"refused: ([^\n]*)", part) or ["?"])[0][:160]
+        elif not said or int(said[-1]) != want:
+            results[case] = f"exit status {said[-1] if said else 'none'}, not {want}"
+        elif "stdout" in described and described["stdout"] not in part:
+            results[case] = f"its standard output does not say {described['stdout']!r}"
+        else:
+            results[case] = "pass"
+    print(f"wasi-testsuite: {sum(r == 'pass' for r in results.values())} of {len(results)} pass; the others:", flush=True)
+    for case, result in results.items():
+        if result != "pass":
+            print(f"wasi-testsuite:   {case}: {result}" + ("   (on the list)" if case in TESTSUITE_EXPECTED_FAILURES else ""), flush=True)
+    for case, result in results.items():
+        if result != "pass" and case not in TESTSUITE_EXPECTED_FAILURES:
+            problems.append(f"the test {case} fails and is not on the list: {result}")
+        if result == "pass" and case in TESTSUITE_EXPECTED_FAILURES:
+            problems.append(f"the test {case} passes and is on the list of failures ({TESTSUITE_EXPECTED_FAILURES[case]}): take it off")
+    for case in TESTSUITE_EXPECTED_FAILURES:
+        if case not in results:
+            problems.append(f"{case} is on the list of failures, and the pinned commit has no such test")
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def wasm_large_machine():
     """Two components held at once, each with no `--mem`, on the machine whose shell has 64 MiB (1 GiB of RAM): each is given 8 MiB,
     counted as asked (paid from the extra 48 MiB first). Red if the automatic 8 MiB were not counted as asked."""
@@ -19703,7 +19842,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -19912,6 +20051,8 @@ def main():
         return 0
     if args.needs_wasm:
         print(f"wasm={str(any(m.get('wasm') for m in chosen)).lower()}")
+        # The official WASI test suite is fetched and compiled only for the part that runs its machine.
+        print(f"suite={str(any(m.get('suite') for m in chosen)).lower()}")
         return 0
     if args.list:
         for m in chosen:

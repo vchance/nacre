@@ -22,6 +22,28 @@ g1=$root/wasm-guests/target/wasm32-wasip1/release
   && ./target/release/nacre-wasm-compile "$g/w3-guest-tool.wasm" "$out/tool.cwasm" >&2 \
   && ./target/release/nacre-wasm-compile "$g1/w2-guest-wasi1.wasm" "$out/wasi1.cwasm" >&2 \
   && ./target/release/nacre-wasm-compile "$g1/w2-guest-wasi1-bad.wasm" "$out/wasi1-bad.cwasm" >&2)
+# The official WASI test suite (scripts/wasi-testsuite.py: a pinned commit, every file checked by its SHA-256), when WASI_SUITE=1 (the part
+# that runs x86-full-wasm-testsuite): each module compiled like the others, into $out/suite/{assemblyscript,c}/NAME.cwasm beside its NAME.json and
+# the folder the tests are given. A module the compiler does not take leaves NAME.refused with what it said, and the boot says so.
+if [ "${WASI_SUITE:-}" = 1 ]; then
+  fetched=$(mktemp -d)
+  python3 "$root/scripts/wasi-testsuite.py" fetch "$fetched" >&2
+  for lang in assemblyscript c; do
+    from=$fetched/$lang/testsuite/wasm32-wasip1
+    mkdir -p "$out/suite/$lang"
+    for module in "$from"/*.wasm; do
+      name=$(basename "$module" .wasm)
+      if ! (cd "$root/wasm-tools" && ./target/release/nacre-wasm-compile "$module" "$out/suite/$lang/$name.cwasm") > "$out/suite/$lang/$name.refused" 2>&1; then
+        rm -f "$out/suite/$lang/$name.cwasm"
+      else
+        rm -f "$out/suite/$lang/$name.refused"
+      fi
+      if [ -f "$from/$name.json" ]; then cp "$from/$name.json" "$out/suite/$lang/$name.json"; fi
+    done
+  done
+  cp -r "$fetched/c/testsuite/wasm32-wasip1/fs-tests.dir" "$out/suite/fs-tests.dir"
+  rm -rf "$fetched"
+fi
 (cd "$root/wasm" && rustup toolchain install --no-self-update)
 # `$locked` is empty or one word.
 for bin in w1 w1-smash w2 wasm-run; do

@@ -385,3 +385,13 @@ one file that is code and not text: `wit-component-0.254.2/libdl.so`, a WebAssem
 fails if a full crate gains a build script, becomes a proc-macro or brings in code, or if one on the list is gone, so that an update
 that adds one is read before it is let in. The proc-macros and their helpers (`syn` in two versions, `quote`, `proc-macro2`,
 `wit-parser`, `wit-component`, `wasm-encoder`, ...) run on the build machine and are in no program.
+
+## The official WASI test suite (test programs, not code of Nacre's)
+
+`scripts/wasi-testsuite.py` downloads the prebuilt `wasm32-wasip1` tests of the assemblyscript and C directories of
+<https://github.com/WebAssembly/wasi-testsuite> (Apache-2.0) for the boot `x86-full-wasm-testsuite`, in the daily run only.
+They are run as test input by the WebAssembly runner, never built into Nacre or its programs, and none is kept in the repository.
+The commit is named in the script (a commit names its whole tree) and the SHA-256 of every file is in its table: a file that is
+not the one in the table ends the run before anything of it is compiled. The download uses no token and no secret, and the
+step that makes it has the workflow's read-only permission (`contents: read`). Moving to another commit is a change of the
+table, read like any other change.
