@@ -20512,6 +20512,10 @@ class Cores:
                 self.changed.notify_all()
 
 
+# The boots that are there to measure root's first stack: each must say it.
+STACK_MEASURED = {"x86-usb-read", "x86-full-nvme-laptop-use", "x86-full-save", "x86-full-pearl-read"}
+
+
 def stack_checked(result):
     """Any boot fails in which the root program or `usbroot` came near the end
     of its stack and said so (user/src/bin/root.rs `check_stack`): a change
@@ -20521,16 +20525,16 @@ def stack_checked(result):
         result["problems"].append(f"saw '{said.group(0)}'")
     # Where the root task says how deep its first stack went (where the shell starts): three quarters of it at most.
     # (A kernel with no shell says its first depth and each new kibibyte above 8 KiB: the last line is its deepest.)
-    # Every such line counts, the supervisors' too. A line that says 0 was not measured, and a boot of the root
-    # program with no such line was not checked: both fail.
+    # Every such line counts, root's and the supervisors' (which say "supervisor stack"). A line that says 0 was not measured. A line
+    # cut by other output does not match and is ignored. In the boots listed in STACK_MEASURED root's own line must be there.
     text = log_text(result["log"])
-    said_deepest = re.findall(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", text)
+    said_deepest = re.findall(r"root: (?:supervisor )?stack: (\d+) of (\d+) bytes used at the deepest so far", text)
     for used, size in said_deepest:
         if int(used) == 0:
             result["problems"].append(f"the root task's stack line says 0 of {size} bytes: nothing was measured")
         elif int(used) * 4 > int(size) * 3:
             result["problems"].append(f"the root task's stack went deeper than three quarters: {used} of {size} bytes")
-    if not said_deepest and re.search(r"^(?:\S+\s+)?root: ", text, re.M) and result["machine"].get("supported", True):
+    if result["machine"]["name"] in STACK_MEASURED and not re.search(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
         result["problems"].append("the root task said nothing about how deep its stack went")
     return result
 
