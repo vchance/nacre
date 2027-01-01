@@ -354,8 +354,11 @@ pub mod op {
     /// as its handles 1, 2 and so on, and nothing else
     /// (`docs/filesystem-service.md` 3.1).
     pub const DERIVE: u32 = 36;
-    /// (the grant's number) -> (). The derived grant is gone, and every
-    /// session opened through it. Only for a session of the grant that made it.
+    /// (the grant's number) -> (bytes, -, -, generation). The derived grant is
+    /// gone, and every session opened through it. Only for a session of the
+    /// grant that made it. The buffer: for a grant that could change
+    /// something, or a watch, the [`crate::changes::Filter`] of what others
+    /// changed since it was made; `bytes` is 0 for any other.
     pub const UNDERIVE: u32 = 37;
     /// (folder, commit to look below or 0, path bytes) -> (entries, bytes, the
     /// commit to go on below or 0, generation). What the path named from that
@@ -372,6 +375,20 @@ pub mod op {
     /// since the last checkpoint is not said: `SYNC` first. Needs `HISTORY`
     /// and `LIST`.
     pub const GONE: u32 = 39;
+    /// [generation, 0, 0, 0] -> (0 durable, 1 untouched, 2 takes no writes): **only on [`super::REWIRE_BADGE`]**, the root task's. The stick that
+    /// this service serves is to be taken out: the calls parked for a group checkpoint are answered, and what the pool holds is made durable
+    /// ([`crate::service::Service::quiesce`]). `LOST`: the generation is not the service's (0 is "as it is now"), or the checkpoint failed.
+    /// `FAILED`: the service waits for its driver. Any other badge: `UNSUPPORTED`.
+    pub const QUIESCE: u32 = 40;
+    /// (folder, commit a, commit b or 0 for now, [`crate::changes::lengths`])
+    /// -> (entries, bytes, more, generation). With
+    /// [`crate::changes::IN_TXN`] in the last word the third is a
+    /// transaction, in which "now" is read. The buffer going in: the path of
+    /// the folder in a, its path in b, the name to start after. Coming out:
+    /// [`crate::changes::answer`]. The names of one folder that differ, and
+    /// every folder, [`crate::changes::NAMES`] looked at most
+    /// (`docs/design-run-undo.md` 2). Needs `HISTORY`, `LIST` and `LOOKUP`.
+    pub const COMPARE: u32 = 41;
 }
 
 /// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:
@@ -484,15 +501,27 @@ pub mod mark {
     pub const NEVER_PURGE: u64 = 2;
 }
 
+/// A length of `COMPARE` that says the side has no path.
+pub const NO_PATH: u64 = 0xffff;
+
+/// How many bytes of the buffer a `COMPARE` brings, by its fourth word: the
+/// lengths of the two paths (or [`NO_PATH`]) and of the name after them.
+fn compare_input(word: u64) -> u64 {
+    let of = |length: u64| if length == NO_PATH { 0 } else { length };
+    of(word & 0xffff) + of(word >> 16 & 0xffff) + (word >> 32 & 0xffff)
+}
+
 /// How many bytes of the buffer a request brings, which the service copies
 /// out before it looks at them. `None` for a request that says more than
 /// the buffer holds.
 pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
+    // `d` is the last word; `COMPARE`'s holds the lengths.
     let [_, _, c, d] = words;
     let bytes = match label & OP_MASK {
         op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::LIST_STAT | op::DERIVE | op::PAST | op::GONE => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
         op::WRITE | op::APPEND | op::MAP_STORE => d,
+        op::COMPARE => compare_input(d),
         _ => 0,
     };
     usize::try_from(bytes).ok().filter(|&bytes| bytes <= BUFFER)

@@ -170,7 +170,7 @@ pub enum Place {
     /// The stick, with the session that was asked what it is: **what follows is
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
-    /// A stick's Pearl partition, read through its own file service: read only. The place holds a capability of its own on that
+    /// A stick's Pearl partition, read through its own file service: read only except in the `pearl-writes` build. The place holds a capability of its own on that
     /// service, derived from the one grant the shell holds (`user::stick::grant()`), so that a later `place` (which brings a newer grant and
     /// deletes the older slot) does not take it from under whoever holds this one: several places can be held at once, as a program's
     /// several folders need.
@@ -371,6 +371,132 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
     }
     Ok(at)
 }
+
+/// `eject NAME`: the Pearl stick of that name is made safe to remove (`docs/design-pearl-sticks.md` 7.1, (b) 2). Asked round by round: the root task
+/// answers "working" until the stick's file service has made it safe, and the interrupt key ends the waiting alone (what was asked goes on).
+pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    use nacre_stick::client::Ejecting;
+    held.load(sources, out)?;
+    stopped(interrupt)?;
+    let there = ask_all(sources, interrupt)?;
+    let at = match which(sources, held, &there, typed, "", out) {
+        Ok(at) => at,
+        Err(failure) => {
+            if held.interrupted_eject.take().is_some_and(|was| was.eq_ignore_ascii_case(typed)) {
+                writeln!(out, "{typed}: the eject that Ctrl-C interrupted went on: a stick that is not listed any more was put away by it (or was pulled out); one that could not be made safe stays listed")?;
+            }
+            return Err(failure);
+        }
+    };
+    held.interrupted_eject = None;
+    if there.pearl != Some(at) {
+        if at == 0 && there.pool {
+            writeln!(out, "{typed}: is the pool, which is put away by off")?;
+        } else {
+            writeln!(out, "{typed}: is not a Pearl stick: this kind of stick is read, and is safe to remove as it is")?;
+        }
+        return Err(Failure::Reported);
+    }
+    let Some(endpoint) = sources.stick else {
+        writeln!(out, "{typed}: there is no stick to ask")?;
+        return Err(Failure::Reported);
+    };
+    let until = user::clock().saturating_add(EJECT_WAIT_NS);
+    let mut repeat = false;
+    loop {
+        match user::stick::eject(endpoint, repeat) {
+            Ok(Ejecting::Working) => {}
+            // The root task may be busy making the stick safe: the time this waits is its own.
+            Err(Error::Call(Failed::TimedOut)) => {}
+            Ok(Ejecting::Safe { lost: false }) => {
+                writeln!(out, "safe to remove {typed}; wait a few seconds before plugging it in again")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Safe { lost: true }) => {
+                writeln!(out, "{typed} can be removed; the last changes to it were lost")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Lost) => {
+                writeln!(out, "{typed}: changes to it were lost, and it is NOT safe to remove; type eject {typed} again to remove it all the same")?;
+                return Err(Failure::Reported);
+            }
+            Ok(Ejecting::Not) => {
+                writeln!(out, "{typed}: NOT safe to remove: it could not be made safe, and is still served")?;
+                return Err(Failure::Reported);
+            }
+            Err(error) => {
+                writeln!(out, "{typed}: NOT ejected: {}", error.say())?;
+                return Err(Failure::Reported);
+            }
+        }
+        repeat = true;
+        if stopped(interrupt).is_err() {
+            return Err(interrupted_eject(held, out, typed));
+        }
+        if user::clock() >= until {
+            writeln!(out, "{typed}: NOT safe to remove yet: it takes too long; type eject {typed} to ask again")?;
+            return Err(Failure::Reported);
+        }
+        if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
+            return Err(interrupted_eject(held, out, typed));
+        }
+    }
+}
+
+/// What is said when Ctrl-C stops the wait of `eject`: root goes on with the eject by itself, so the stick may be ended and gone from `volumes` by
+/// the time the person types `eject` again (which then says there is no such volume, and not that it is safe).
+fn interrupted_eject(held: &mut Held, out: &mut impl Write, typed: &str) -> Failure {
+    held.interrupted_eject = Some(typed.into());
+    match writeln!(out, "interrupted: the eject of {typed} goes on; when volumes does not list {typed} any more, it can be removed") {
+        Ok(()) => Failure::Reported,
+        Err(error) => error.into(),
+    }
+}
+
+/// `off`: a Pearl stick that is served is ejected first, before the pool is put away (`docs/design-pearl-sticks.md` 7.1, (b) 2). Nothing is said
+/// of a stick that is not a served Pearl volume. What cannot be made safe is said, and `off` goes on: the power is going, and what cannot be made
+/// safe is told, not waited on beyond a minute.
+pub fn eject_served(endpoint: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    use nacre_stick::client::Ejecting;
+    let until = user::clock().saturating_add(EJECT_WAIT_NS);
+    let mut asked = false;
+    loop {
+        match user::stick::eject(endpoint, asked) {
+            Ok(Ejecting::Working) => asked = true,
+            Err(Error::Call(Failed::TimedOut)) => asked = true,
+            Ok(Ejecting::Safe { lost }) => {
+                let loss = if lost { "; the last changes to it were lost" } else { "" };
+                writeln!(out, "the stick is safe to remove{loss}")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Lost) => {
+                writeln!(out, "the stick: changes to it were lost, and it is NOT safe to remove")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Not) => {
+                writeln!(out, "the stick could not be made safe to remove")?;
+                return Ok(());
+            }
+            // Not a Pearl stick, or none: nothing to eject.
+            Err(_) if !asked => return Ok(()),
+            Err(_) => {
+                writeln!(out, "the stick: not confirmed safe to remove")?;
+                return Ok(());
+            }
+        }
+        if user::clock() >= until {
+            writeln!(out, "the stick: NOT safe to remove yet: it takes too long")?;
+            return Ok(());
+        }
+        if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
+    }
+}
+
+/// How long the shell asks for an eject, and how long it waits between two asks.
+const EJECT_WAIT_NS: u64 = 60_000_000_000;
+const EJECT_ROUND_NS: u64 = 200_000_000;
 
 /// Every volume that is there now, the pool first: to tell by identity which of them a remembered policy names.
 pub fn plugged(sources: Sources, interrupt: u64) -> Result<alloc::vec::Vec<Named>, Failure> {

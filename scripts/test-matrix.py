@@ -410,16 +410,16 @@ def make_virtio_disk():
         disk.write(virtio_gpt())
 
 
-def virtio_gpt(pool_type=None):
+def virtio_gpt(pool_type=None, pool=POOL_SECTORS):
     """A GPT disk of 34 MiB. The EFI partition is a small FAT32 volume. The data
-    partition is 32 MiB."""
+    partition is 32 MiB, or `pool` sectors (then `host_check` is told)."""
     block = 512
-    sectors = POOL_FIRST + POOL_SECTORS + 2048
+    sectors = POOL_FIRST + pool + 2048
     disk = bytearray(block * sectors)
     disk[34 * block:34 * block + 128 * block] = fat_esp(b"boot-a")
     write_gpt(disk, (
         (ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi"),
-        (pool_type or NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + POOL_SECTORS - 1, 0, "data"),
+        (pool_type or NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + pool - 1, 0, "data"),
     ))
     return disk
 
@@ -3832,6 +3832,10 @@ def said_in(text, said):
     follow each other, or another number, are not taken for it."""
     if text in said:
         return True
+    # A line of the log that began in the middle ends with a bare newline of its own: after a space, a number that follows is the whole number.
+    said = re.sub(r"(?<= )\n(?=\d)", "", said)
+    if text in said:
+        return True
     # Every way of cutting keeps both ends.
     if text[:2] not in said or text[-2:] not in said:
         return False
@@ -3938,7 +3942,8 @@ def self_test():
         raise AssertionError(bad)
     for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
                        ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
-                       ("there is no stick", "there is [kernel] usbread ended\nno stick")):
+                       ("there is no stick", "there is [kernel] usbread ended\nno stick"),
+                       ("copied 0 bytes", "waiting for the stickcopied \n0 bytes from VOLUME-C379:none to GOOD-5E07:N0.BIN")):
         assert said_in(text, said), (text, said)
     # Letters that only follow each other are not a shell's line.
     for text, said in (
@@ -3946,7 +3951,8 @@ def self_test():
             ("copied 28 bytes", "root: usb: ending usbdisk, as the test asks\nfiles: 2 bytes, writes 8"),
             ("the stick is gone", "root: usb: the stick is served, 69112 blocks, gone"),
             ("there is no stick", "usbread: the stick's driver ended: there is no USB"),
-            ("copied 28 bytes", "copied 5242880 bytes\n")):
+            ("copied 28 bytes", "copied 5242880 bytes\n"),
+            ("copied 0 bytes", "copied \n10 bytes"), ("copied 0 bytes", "copied 1\n0 bytes")):
         assert not said_in(text, said), (text, said)
     def missing(*steps):
         lives, text, start = UsbLives(), "", time.monotonic() - 1000
@@ -6907,10 +6913,10 @@ def expect_lines(text, lines):
     return problems
 
 
-def pool_partition(disk):
+def pool_partition(disk, sectors=POOL_SECTORS):
     with open(disk, "rb") as f:
         f.seek(POOL_FIRST * 512)
-        return f.read(POOL_SECTORS * 512)
+        return f.read(sectors * 512)
 
 
 def write_pool_partition(disk, data):
@@ -6932,13 +6938,13 @@ def format_pool(disk):
     os.remove(image)
 
 
-def host_check(disk, boot=None):
+def host_check(disk, boot=None, sectors=POOL_SECTORS):
     """`nacre-fs check` on the pool partition of `disk`, on the host: an oracle
     that does not share the boot's way to the disk. With `boot`, the pool's
     boot counter must be that."""
     image = disk + ".pool"
     with open(image, "wb") as f:
-        f.write(pool_partition(disk))
+        f.write(pool_partition(disk, sectors))
     problems = []
     checked = subprocess.run([NACRE_FS, "check", image], capture_output=True, text=True)
     if checked.returncode != 0:
@@ -7531,6 +7537,19 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"copy {volume}missing.txt other.txt", [volume.rstrip(":"), "no such file or folder"], absent=("copied ",))
             answered("files", ["copied.txt"], absent=("other.txt",))
             answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
+            # A rename is within one volume, whatever the two names are: each refused one leaves both files under their old names. The built-in drive's own
+            # name for the second name of a file of the pool is the same volume, and goes through.
+            drive = next((l.split()[0].rstrip(":") for l in unmarked(listed).splitlines() if "Nacre pool" in l), None)
+            if not drive:
+                raise OSError(f"no drive name in the listing: {listed[-400:]!r}")
+            for line in (f"rename copied.txt {volume}r.txt", f"rename {volume}hello.txt h2.txt", f"rename {volume}hello.txt {volume}h3.txt"):
+                answered(line, ["one volume"] if "h3" not in line else [])
+            answered("files", ["copied.txt"], absent=("r.txt", "h2.txt"))
+            answered(f"files {volume}", ["hello.txt"], absent=("r.txt", "h2.txt", "h3.txt"))
+            answered(f"rename copied.txt {drive}:c2.txt", [], absent=("one volume",))
+            answered("files", ["c2.txt"], absent=("copied.txt",))
+            answered(f"rename {drive}:c2.txt copied.txt", [], absent=("one volume",))
+            answered("files", ["copied.txt"], absent=("c2.txt",))
             # A program of the stick is read once, whole, and started from what was read; not from its `.nacre`, and not a file that is none.
             said = volume.rstrip(":")
             answered(f"run {volume}STARTCHK exit 6", [f"started STARTCHK from {said}", "exited with code 6"])
@@ -7647,6 +7666,441 @@ def run_pearl_read(machine, name, log, timeout):
     if after != before:
         problems.append("the stick's image was written")
     problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    for path in (disk, boot):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return said, problems
+
+
+# PS4 (b) (docs/design-pearl-sticks.md 7.1): `eject NAME` on the `full-pearl` kernel. A Pearl stick that nothing wrote is ejected: its service says untouched, ends, and the
+# stick is not served again until it was seen to leave (and come back); a program that holds a folder of it gets its error; the pool, a name that
+# is none are refused; a write-protected stick is ejected as one that takes no writes; and `off` with a stick in puts the stick away before the pool,
+# "safe to power off" last. The image of the stick is byte for byte as it was. Not in this boot: a stick that something wrote (comes with (c)), a FAT
+# stick (refused by the shell, not run), and `xhci` killed between the eject and the pull (`full-pearl` holds no test hook).
+def pearl_eject_machine():
+    machine = full_stick_machine("x86-full-pearl-eject", "fullpearl", "")
+    return dict(machine, runner=run_pearl_eject, timeout=600,
+                note="`full-pearl`: eject of an untouched Pearl stick (service ended, not served again before it was pulled and plugged in again, a program "
+                     "holding a folder gets its error), of a write-protected one, refusals, and `off` with a stick in: the stick first, the pool after")
+
+
+def pearl_eject_image(kernel, path, extra=()):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+    done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel], capture_output=True, text=True)
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        raise OSError(f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}")
+    with open(path, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    cut, text = path + ".pearl", path + ".text"
+    with open(path, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        out.write(source.read(partition[1]))
+    for where, body in (("hello.txt", PEARL_READ_TEXT), ("STARTCHK", startcheck_elf()), ("data/a", b"a file in a folder of the stick\n"), *extra):
+        with open(text, "wb") as f:
+            f.write(body)
+        put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
+        if put.returncode != 0:
+            raise OSError(f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}")
+    with open(cut, "rb") as source, open(path, "r+b") as out:
+        out.seek(partition[0])
+        out.write(source.read())
+    os.remove(cut)
+    os.remove(text)
+    return partition
+
+
+def run_pearl_eject(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    one, two = os.path.join(OUT, name + "-one.img"), os.path.join(OUT, name + "-two.img")
+    try:
+        partition = pearl_eject_image(kernel, one)
+        pearl_eject_image(kernel, two)
+    except OSError as error:
+        return "", [str(error)]
+    problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
+    hashes = {}
+    for path in (one, two):
+        with open(path, "rb") as f:
+            hashes[path] = hashlib.sha256(f.read()).hexdigest()
+    deadline = time.monotonic() + timeout
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(kernel, boot, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-blockdev", f"driver=file,node-name=onefile,filename={one}",
+        "-blockdev", "driver=raw,node-name=one,file=onefile",
+        "-blockdev", f"driver=file,node-name=twofile,filename={two},read-only=on",
+        "-blockdev", "driver=raw,node-name=two,file=twofile,read-only=on",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$", whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected, absent=()):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
+                return said
+
+            def plug(drive, count):
+                said = monitor.command(f"device_add usb-storage,id=pearl,drive={drive},bus=usb.0,port=1,removable=on")
+                if "Error" in said:
+                    raise OSError(f"the stick was not plugged: {said!r}")
+                until(served, count)
+                until(r"files: a block outside the stick's partition was refused$", count)
+                time.sleep(3.5)
+
+            def volume_of():
+                listed = answered("volumes", ["Pearl, USB stick"])
+                found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+                if not found:
+                    raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+                return found.rstrip(":") + ":"
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            # 1. A stick that nothing wrote, with a program holding a folder of it.
+            plug("one", 1)
+            volume = volume_of()
+            pool = next((l.split()[0] for l in unmarked(answered("volumes", [])).splitlines() if "Nacre pool" in l), None)
+            if not pool:
+                raise OSError("no pool in the listing")
+            answered(f"eject {pool.rstrip(':')}", ["pool"], absent=("safe to remove",))
+            answered("eject nosuchstick", ["no volume"], absent=("safe to remove",))
+            said = volume.rstrip(":")
+            mark = len(output())
+            serial(f"run --read {volume}data {volume}STARTCHK reading a linger\r")
+            until(r"startcheck: reading a: ok$")
+            serial("\x1d")
+            until(r"console taken back: \d+ is still running$")
+            job = re.search(r"console taken back: (\d+) is still running", output()[mark:]).group(1)
+            answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
+            until(r"root: usb: port [\d.]+: the stick's file service is made safe: untouched$")
+            until(r"root: usb: port [\d.]+: ejected; wait a few seconds before plugging it in again$")
+            # The program holding a folder gets its error at its next read, not a hang: its console is taken back, so its end is judged by the
+            # shell's line (3: its read failed, 0: it read on to its end).
+            for _ in range(80):
+                answered("files", [])
+                if f"{job} STARTCHK exited" in output()[mark:]:
+                    break
+                time.sleep(1)
+            if f"{job} STARTCHK exited with code 3" not in output()[mark:]:
+                raise OSError(f"the program holding a folder of an ejected stick did not fail its read: {output()[mark:][-500:]!r}")
+            # Not served again while it stays plugged in: no second service, no Pearl volume.
+            time.sleep(8)
+            if len(lines_found(served, whole())) != 1:
+                raise OSError("the stick was served again before it was pulled")
+            answered("volumes", [], absent=("Pearl, USB stick",))
+            answered(f"files {volume}", ["no volume"])
+            # Pulled: the port was already off, so the pull is not waited for by a line; the port must be empty for a few seconds.
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            # 2. Plugged in again after it was seen to leave: served as a new attachment, and ejected again.
+            plug("one", 2)
+            volume = volume_of()
+            said = volume.rstrip(":")
+            answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            # 3. A stick that takes no writes.
+            plug("two", 3)
+            volume = volume_of()
+            said = volume.rstrip(":")
+            answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
+            until(r"root: usb: port [\d.]+: the stick's file service is made safe: (?:takes no writes|untouched)$", 3)
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            # 4. `off` with a stick in: the stick first, the pool after, "safe to power off" last.
+            plug("one", 4)
+            mark = len(output())
+            serial("off\r")
+            until(r"safe to power off$")
+            ended = output()[mark:]
+            first, second = ended.find("the stick is safe to remove"), ended.rfind("safe to power off")
+            files = ended.find("finishing the files")
+            if first < 0 or files < 0 or not first < files < second:
+                raise OSError(f"off did not put the stick away before the pool, or did not end with 'safe to power off': {ended[-800:]!r}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if "the pool failed" in said:
+        problems.append("a file service said the pool failed")
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    for counted in ("the stick's driver ended", "turned off: the stick's driver failed", "after the failure was noticed"):
+        if counted in said:
+            problems.append(f"an eject looks like a failure of the stick: {counted}")
+    for path in (one, two):
+        with open(path, "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != hashes[path]:
+                problems.append(f"the image {os.path.basename(path)} was written")
+    problems += [f"after the boot: {p}" for p in made_stick_check(one, partition)]
+    for path in (disk, boot):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return said, problems
+
+
+# PS4 (c), the first writing boot (docs/design-pearl-sticks.md 7.1): the `full-pearl` kernel writes a Pearl stick. A file goes to it from the pool, a folder
+# is made, a file is renamed and one removed; the stick is written slowly (64 KiB a second), so that a copy that is stopped has written
+# something; Ctrl-C after `eject` then `eject` again (the rounds themselves: stick/tests/quiesce_rounds.rs); after the eject the stick is not served until it was pulled;
+# plugged in again it holds what was done, and the image passes `nacre-fs check`. Not in this boot: the check of "last written by another start",
+# a stick pulled in the middle of a write ((d)), `xhci` killed, and a FAT stick's refusal.
+def pearl_write_machine():
+    machine = full_stick_machine("x86-full-pearl-write", "fullpearl", "")
+    return dict(machine, runner=run_pearl_write, timeout=600,
+                note="`full-pearl`: copy to a Pearl stick, a folder made, a file renamed and one removed; eject says durable, not untouched; "
+                     "plugged in again it holds the changes, and the image checks clean")
+
+
+def run_pearl_write(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    one = os.path.join(OUT, name + "-one.img")
+    try:
+        partition = pearl_eject_image(kernel, one, (("big.bin", bytes(range(256)) * 8192),))
+    except OSError as error:
+        return "", [str(error)]
+    problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
+    with open(one, "rb") as f:
+        before = hashlib.sha256(f.read()).hexdigest()
+    deadline = time.monotonic() + timeout
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(kernel, boot, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        # Written to, and slowly: the writes of a checkpoint take seconds.
+        "-object", "throttle-group,id=slowwrite,x-bps-write=65536",
+        "-blockdev", f"driver=file,node-name=onefile,filename={one}",
+        "-blockdev", "driver=throttle,node-name=one,throttle-group=slowwrite,file=onefile",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$", whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected, absent=()):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
+                return said
+
+            def plug(count):
+                said = monitor.command("device_add usb-storage,id=pearl,drive=one,bus=usb.0,port=1,removable=on")
+                if "Error" in said:
+                    raise OSError(f"the stick was not plugged: {said!r}")
+                until(served, count)
+                until(r"files: a block outside the stick's partition was refused$", count)
+                time.sleep(3.5)
+
+            def stopped_copy(volume):
+                # A copy written slowly and stopped by Ctrl-C (a `folder`, `rename`, `remove` or the end of a `copy` is durable when it answers, and
+                # what a stopped copy wrote is flushed: there is no slow quiesce to be had from the shell).
+                if "big.bin" not in answered("files", []):
+                    answered(f"copy {volume}big.bin big.bin", ["copied "])
+                mark = len(output())
+                line = f"copy big.bin {volume}big2.bin"
+                serial(line + "\r")
+                time.sleep(3.0)
+                serial("\x03")
+                prompt_after(output, wait, serial, mark, line)
+                if "interrupted" not in output()[mark:]:
+                    raise OSError(f"the copy was not interrupted: {output()[mark:][-400:]!r}")
+
+            def volume_of():
+                listed = answered("volumes", ["Pearl, USB stick"])
+                found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+                if not found:
+                    raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+                return found.rstrip(":") + ":"
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            plug(1)
+            volume = volume_of()
+            said = volume.rstrip(":")
+            # A file of the stick goes to the pool and from the pool back to the stick under another name; a folder is made, the copy renamed into it,
+            # and a second copy removed.
+            answered(f"copy {volume}hello.txt pool.txt", ["copied "])
+            answered(f"copy pool.txt {volume}back.txt", ["copied ", f"to {said}"], absent=("cannot be written",))
+            answered(f"copy pool.txt {volume}gone.txt", ["copied "])
+            answered(f"files {volume}", ["back.txt", "gone.txt", "hello.txt"])
+            answered(f"show {volume}back.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered(f"folder {volume}made", [])
+            answered(f"rename {volume}back.txt {volume}made/", [])
+            answered(f"remove {volume}gone.txt", [])
+            answered(f"files {volume}", ["made", "hello.txt"], absent=("gone.txt",))
+            # A program is not handed a folder of the stick to write (its `undo` and `changes` are of the pool): refused before anything is granted.
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a program is not given a Pearl stick to write"], absent=("started STARTCHK",))
+            answered(f"files {volume}made", ["back.txt"])
+            # Eject at once: the service says durable (not untouched: something was written) and the stick is ended.
+            answered(f"folder {volume}late", [])
+            answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
+            until(r"root: usb: port [\d.]+: the stick's file service is made safe: durable$")
+            until(r"root: usb: port [\d.]+: ejected; wait a few seconds before plugging it in again$")
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            plug(2)
+            volume = volume_of()
+            answered(f"files {volume}", ["made", "late", "hello.txt"], absent=("gone.txt", "back.txt"))
+            answered(f"files {volume}made", ["back.txt"])
+            answered(f"show {volume}made/back.txt", [PEARL_READ_TEXT.decode().strip()])
+            # Ctrl-C right after `eject`, then `eject` again: never "safe" before the service said "durable".
+            said = volume.rstrip(":")
+            stopped_copy(volume)
+            mark = len(output())
+            serial(f"eject {said}\r")
+            # Whether root had to wait (a "still making its changes durable" line) is not asked: nothing a shell does leaves the pool with anything
+            # not durable (each command is durable when it answers, and a copy that is stopped has flushed what it wrote), so the quiesce here is
+            # one round. The rounds are the host test `stick/tests/quiesce_rounds.rs`; what the keys do is what this boot shows.
+            time.sleep(0.2)
+            serial("\x03")
+            time.sleep(2.5)
+            # (The key may also come before the shell has asked anything, on a slow machine: the first `eject` is then only "interrupted", and the second
+            # is the one that puts the stick away. Every case has one eject that ended the stick, and nothing said safe before "durable".)
+            # The eject goes on after the key (root quiesces in the pass of the first ask), so the stick may be gone before the second `eject`: then the shell
+            # said "interrupted: the eject goes on" and the second says there is no volume; or the key came after the answer and "safe to remove" was
+            # printed. Either way the service said "durable" and root ended the stick before anything said it safe.
+            answered(f"eject {said}", [], absent=("lost",))
+            until(r"root: usb: port [\d.]+: the stick's file service is made safe: durable$", 2)
+            until(r"root: usb: port [\d.]+: ejected; wait a few seconds before plugging it in again$", 2)
+            shown = output()[mark:]
+            made, safe = shown.find("made safe: durable"), shown.find("safe to remove")
+            if made < 0 or (safe >= 0 and not made < safe):
+                raise OSError(f"the shell said safe before the stick was made durable: {shown[-700:]!r}")
+            if safe < 0 and not ("interrupted: the eject of" in shown and "there is no volume" in shown and "the eject that Ctrl-C interrupted went on" in shown):
+                raise OSError(f"neither safe to remove, nor an interrupted eject and no volume: {shown[-700:]!r}")
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            # The same with `off`: interrupted while the stick is put away, typed again: the pool is put away after the stick, "safe to power off" last.
+            plug(3)
+            volume = volume_of()
+            stopped_copy(volume)
+            mark = len(output())
+            serial("off\r")
+            time.sleep(0.2)
+            serial("\x03")
+            time.sleep(2.5)
+            serial("off\r")
+            until(r"safe to power off$")
+            shown = output()[mark:]
+            made, safe, power = shown.find("made safe: durable"), shown.find("the stick is safe to remove"), shown.rfind("safe to power off")
+            # (A stick that was put away before the key was typed is not named again by the second `off`: `safe` is then from the first, or none.)
+            if made < 0 or power < 0 or not made < power or (safe >= 0 and not made < safe < power):
+                raise OSError(f"off said the stick safe before it was made durable, or did not end with safe to power off: {shown[-800:]!r}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if "the pool failed" in said:
+        problems.append("a file service said the pool failed")
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    with open(one, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() == before:
+            problems.append("the stick's image was not written")
+    problems += [f"after the boot: {p}" for p in made_stick_check(one, partition)]
     for path in (disk, boot):
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
@@ -16569,6 +17023,383 @@ def run_full_versions(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def full_undo_machine():
+    return dict(full_nvme_machine("x86-full-shell-undo", "full", "undo",
+                                  "what a run changed, at the shell, on a virtio disk: a Lua program renames, removes, "
+                                  "changes and makes files; the line after it, `changes`, a later edit by the shell, `undo`, "
+                                  "and the files after a restart"), runner=run_full_undo, c=True, libs=False)
+
+
+# What the program of `run_full_undo` does, on one line of `write`.
+UNDO_LUA = ('assert(os.rename("/in/b","/in/renamed")) assert(os.remove("/in/c")) '
+            'for _,p in ipairs{"a","made","made2"} do local f=io.open("/in/"..p,"w") f:write("by-lua") f:close() end')
+
+
+def run_full_undo(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk: a run, undone, and what is there after a restart."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    lua = lua_elf()
+
+    def holds(said, what, *lines):
+        missing = [line for line in lines if line not in said]
+        if missing:
+            raise OSError(f"{what} does not say {missing}: {said[-900:]!r}")
+
+    def there(b):
+        """The files as before the run, but `made`, which was changed after it."""
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/b", "\nbravo")
+        b.answered("show in/c", "\ncharlie")
+        b.answered("show in/made", "\nmine")
+        b.answered("show in/renamed", "no such file or folder")
+        b.answered("show in/made2", "no such file or folder")
+
+    def first(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("help", "changes [run]", "undo [run]")
+        b.answered("folder in", "made the folder in")
+        for line, answer in (("write in/a alpha", "wrote 6 bytes"), ("write in/b bravo", "wrote 6 bytes"),
+                             ("write in/c charlie", "wrote 8 bytes"), (f"write do.lua {UNDO_LUA}", "wrote "),
+                             ("copy VOLUME-0000:LUA lua", "copied ")):
+            b.answered(line, answer)
+        # Entered once: a run entered again would be another run.
+        said = b.ended(b.start("run --read /do.lua --write /in /lua /do.lua"))
+        holds(said, "the line after the run", "changed 5 files in in: 1 renamed, 1 removed, 1 changed, 2 made (run ")
+        number = re.search(r"\(run (\d+);", said).group(1)
+        b.answered("write in/made mine", "wrote 5 bytes")
+        b.answered(f"changes {number}", "in/b -> in/renamed", "removed   in/c", "changed   in/a", "made      in/made2")
+
+        def undo(answer):
+            mark = len(b.output())
+            b.serial(f"undo {number}\r")
+            b.wait(lambda: "type yes to do it: " in b.output()[mark:], "the question of `undo`")
+            plan = b.output()[mark:]
+            return plan, b.ended(b.start(answer))
+
+        # Anything but yes changes nothing.
+        _, said = undo("no")
+        holds(said, "a refused undo", "nothing was changed")
+        b.answered("show in/a", "\nby-lua")
+        plan, said = undo("yes")
+        holds(plan, "the plan", "remove      in/made2, which the run made", "rename      in/renamed back to in/b",
+              "bring back  in/c", "put back    in/a as it was", "left alone  in/made: changed since the run")
+        holds(said, "the undo", "put back 4; 1 left alone", "takes this back")
+        there(b)
+
+    def second(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        there(b)
+        b.answered("undo", "no run that changed something is remembered")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("run and undone", first), ("after a restart", second)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script, more_files={"LUA": lua})
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
+# A pool with room for thousands of files and the history of them.
+UNDO_POOL = 256 * 1024 * 1024 // 512
+
+
+def full_undo_machines():
+    """`undo` when it is stopped, and where runs do not end well. Boots of a few
+    minutes each."""
+    def machine(case, runner, note):
+        return dict(full_nvme_machine(f"x86-full-shell-undo-{case}", "full", f"undo-{case}", note),
+                    runner=runner, c=True, libs=False, timeout=900)
+    return [
+        machine("stop", run_undo_stop, "Ctrl-C in the middle of `undo` of a run of 2,000 files, again and again; every "
+                                       "file whole at each look, and at the end as before the run"),
+        machine("kill", run_undo_kill, "QEMU killed at seeded moments of `undo`: after the restart each file is the "
+                                       "run's or the old one, no hidden name is listed and the pool checks"),
+        machine("cases", run_undo_cases, "a single file, `undo` of an `undo`, a run ended with `end`, one that faults, "
+                                         "and two programs with overlapping folders"),
+    ]
+
+
+def undo_scripts(files):
+    """Lua programs over `files` numbered files of /in: `old` writes each, `new` changes nine in ten, removes the
+    tenth and makes a file for it, and `check` counts those as before, as `new` left them, neither, and made."""
+    each = f"for i=1,{files} do local p=\"/in/\"..i local m=\"/in/m\"..i "
+    write = "local f=assert(io.open({},\"w\")) f:write({}) f:close()"
+    return {
+        "OLD": each + write.format("p", "\"old\"..i") + " if i%10==0 then os.remove(m) end end",
+        "NEW": each + "if i%10==0 then assert(os.remove(p)) " + write.format("m", "\"m\"")
+               + " else " + write.format("p", "\"new\"..i") + " end end",
+        "CHECK": "local o,n,x,made=0,0,0,0 " + each +
+                 "local f=io.open(p) local s=f and f:read(\"a\") if f then f:close() end "
+                 "if s==\"old\"..i then o=o+1 "
+                 "elseif (i%10==0 and s==nil) or (i%10~=0 and s==\"new\"..i) then n=n+1 else x=x+1 end "
+                 "if i%10==0 then local g=io.open(m) if g then made=made+1 g:close() end end end "
+                 "print(\"whole\",o,n,x,made)",
+    }
+
+
+def long_line(b, line, done):
+    """Enters `line`, which may be silent for long, and waits for `done` and then a prompt."""
+    mark = len(b.output())
+    b.serial(line + "\r")
+    b.wait(lambda: re.search(done + r"[\s\S]*\n> ", b.output()[mark:]), f"the end of '{line}'")
+    return b.output()[mark:]
+
+
+def undo_asked(b, number):
+    """`undo number` up to its question; what it says it will do."""
+    mark = len(b.output())
+    b.serial(f"undo {number}\r")
+    b.wait(lambda: "type yes to do it: " in b.output()[mark:], "the question of `undo`")
+    return b.output()[mark:]
+
+
+def says(said, what, *lines):
+    missing = [line for line in lines if line not in said]
+    if missing:
+        raise OSError(f"{what} does not say {missing}: {said[-900:]!r}")
+
+
+def run_number(said):
+    found = re.findall(r"\(run (\d+);", said)
+    if not found:
+        raise OSError(f"no line of a run: {said[-900:]!r}")
+    return found[-1]
+
+
+def undo_setup(b, files):
+    """The folder, Lua and the scripts of `undo_scripts`, from the stick."""
+    b.answered("folder in", "made the folder in")
+    long_line(b, "copy VOLUME-0000:LUA lua", "copied ")
+    for name in files:
+        b.answered(f"copy VOLUME-0000:{name} {name.lower()}.lua", "copied ")
+
+
+def lua_run(b, script, done, write="/in"):
+    return long_line(b, f"run --read /{script}.lua --write {write} /lua /{script}.lua", done)
+
+
+def undo_look(b, files):
+    """What `check` counts: (old, new, neither, made)."""
+    said = long_line(b, "run --read /check.lua --read /in /lua /check.lua", r"whole\s+\d+\s+\d+\s+\d+\s+\d+")
+    counts = tuple(int(n) for n in re.search(r"whole\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", said).groups())
+    if counts[2] or counts[0] + counts[1] != files:
+        raise OSError(f"not every file is whole: (old, new, neither, made) = {counts}")
+    return counts
+
+
+def undo_boots(machine, name, log, timeout, boots, more_files, sectors=POOL_SECTORS):
+    """The `boots` (step, script) in turn on one virtio disk, each ended by
+    killing QEMU, with the pool checked on the host after each."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt(pool=sectors))
+        for step, script in boots:
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script, more_files=more_files)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk, sectors=sectors)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def run_undo_stop(machine, name, log, timeout):
+    files = 2000
+    scripts = {key: text.encode() for key, text in undo_scripts(files).items()}
+    before, after = (files, 0, 0, 0), (0, files, 0, files // 10)
+
+    def boot(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        undo_setup(b, scripts)
+        lua_run(b, "old", r"\(run \d+;")
+        number = run_number(lua_run(b, "new", r"\(run \d+;"))
+        if (counts := undo_look(b, files)) != after:
+            raise OSError(f"after the run: {counts}")
+        partly, done = 0, False
+        # Longer each time, until twice it was stopped with some files back and some not.
+        for delay in (4, 6, 9, 13, 19, 28):
+            undo_asked(b, number)
+            mark = len(b.output())
+            b.serial("yes\r")
+            time.sleep(delay)
+            b.serial("\x03")
+            b.wait(lambda: re.search(r"put back \d+[\s\S]*\n> ", b.output()[mark:]), "the end of a stopped undo")
+            said = b.output()[mark:]
+            counts = undo_look(b, files)
+            print(f"stopped after {delay} s: (old, new, neither, made) = {counts}", flush=True)
+            if "stopped: interrupted" not in said:
+                done = True
+                break
+            partly += 0 < counts[0] < files
+            if partly == 2:
+                break
+        if not partly:
+            raise OSError("Ctrl-C never came in the middle of the undo")
+        # One that finished has put everything back, and there is no question of another.
+        if not done:
+            undo_asked(b, number)
+            started = time.monotonic()
+            said = long_line(b, "yes", r"put back \d+")
+            print(f"the last undo took {time.monotonic() - started:.0f} s", flush=True)
+            counts = undo_look(b, files)
+        if "left alone" in said or "stopped" in said or counts != before:
+            raise OSError(f"the last undo did not put everything back: {counts}, {said[-900:]!r}")
+
+    return undo_boots(machine, name, log, timeout, [("run and stopped", boot)],
+                      {"LUA": lua_elf(), **scripts}, sectors=UNDO_POOL)
+
+
+def run_undo_kill(machine, name, log, timeout):
+    files = 600
+    scripts = {key: text.encode() for key, text in undo_scripts(files).items()}
+    rng = random.Random(20270101)
+    moments = [rng.uniform(low, low + 1.5) for low in (1.5, 3.5, 6.0)]
+    seen = []
+
+    def after_restart(b):
+        counts = undo_look(b, files)
+        print(f"after the kill: (old, new, neither, made) = {counts}", flush=True)
+        listed = b.answered("files in", "> ")
+        if "undo-" in listed or ".nacre" in listed:
+            raise OSError(f"a hidden name is listed: {listed[-900:]!r}")
+        seen.append(counts)
+
+    def boot(turn):
+        def script(b):
+            b.until(r"files: opened a pool .* sessions at most.*$")
+            if turn:
+                after_restart(b)
+            else:
+                undo_setup(b, scripts)
+            if turn == len(moments):
+                return
+            lua_run(b, "old", r"exited with code 0")
+            number = run_number(lua_run(b, "new", r"\(run \d+;"))
+            undo_asked(b, number)
+            b.serial("yes\r")
+            # The kill is the end of this boot.
+            time.sleep(moments[turn])
+        return f"boot {turn + 1}", script
+
+    said, problems = undo_boots(machine, name, log, timeout, [boot(turn) for turn in range(len(moments) + 1)],
+                                {"LUA": lua_elf(), **scripts}, sectors=UNDO_POOL)
+    if not problems and not any(0 < counts[0] < files for counts in seen):
+        problems.append(f"no kill came in the middle of an undo: {seen} after {moments} s")
+    return said, problems
+
+
+def run_undo_cases(machine, name, log, timeout):
+    one = b'local f=assert(io.open("/in/a","w")) f:write("solo") f:close()'
+    other = b'local f=assert(io.open("/in/sub/c","w")) f:write("other") f:close()'
+
+    def undo(b, number, *expected):
+        undo_asked(b, number)
+        said = long_line(b, "yes", r"put back \d+")
+        says(said, f"undo {number}", *expected)
+        return said
+
+    def as_before(b):
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/made", "no such file or folder")
+
+    def held(b):
+        """Starts a program that changes `a`, makes `made` and stays; its number."""
+        mark = len(b.output())
+        b.serial("run --write /in /check halfway\r")
+        b.wait(lambda: "startcheck: halfway" in b.output()[mark:], "the program's changes")
+        b.serial("\x1d")
+        found = b.wait(lambda: re.search(r"console taken back: (\d+) is still running", b.output()[mark:]),
+                       "the console taken back")
+        return found.group(1)
+
+    def end(b, job):
+        mark = len(b.output())
+        b.ended(b.start(f"end {job}"))
+        # The shell looks for ended programs when it is given a line.
+        b.ended(b.start("files in"))
+        b.wait(lambda: re.search(r"\(run \d+;", b.output()[mark:]), "the line of the run")
+        return b.output()[mark:]
+
+    def boot(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        undo_setup(b, ("ONE", "OTHER"))
+        long_line(b, "copy VOLUME-0000:CHECK check", "copied ")
+        b.answered("folder in/sub", "made the folder in/sub")
+        b.answered("write in/a alpha", "wrote 6 bytes")
+        b.answered("write in/sub/c charlie", "wrote 8 bytes")
+
+        # A single file handed over, and an undo undone.
+        said = lua_run(b, "one", r"\(run \d+;", write="/in/a")
+        says(said, "the line of one file", "changed 1 file in a: 1 changed (run ")
+        said = undo(b, run_number(said), "put back 1", "takes this back")
+        b.answered("show in/a", "\nalpha")
+        again = re.search(r"\(`undo (\d+)` takes this back\)", said).group(1)
+        undo(b, again, "put back 1")
+        b.answered("show in/a", "\nsolo")
+        b.answered("write in/a alpha", "wrote 6 bytes")
+
+        # Ended with `end`.
+        job = held(b)
+        said = end(b, job)
+        says(said, "the line after `end`", "changed 2 files in in: 1 changed, 1 made (run ")
+        number = run_number(said)
+        says(b.answered(f"changes {number}", "made      in/made"), "`changes`", "changed   in/a")
+        undo(b, number, "put back 2")
+        as_before(b)
+
+        # One that faults.
+        said = long_line(b, "run --write /in /check halfway 1", r"\(run \d+;")
+        says(said, "the line after a fault", "changed 2 files in in: 1 changed, 1 made (run ")
+        number = run_number(said)
+        says(b.answered(f"changes {number}", "made      in/made"), "`changes`", "changed   in/a")
+        undo(b, number, "put back 2")
+        as_before(b)
+
+        # Two programs at once: the second writes into a folder inside the first's.
+        job = held(b)
+        lua_run(b, "other", r"\(run \d+;", write="/in/sub")
+        said = end(b, job)
+        says(said, "the line of the first program", "something else may have written there too")
+        number = run_number(said)
+        says(b.answered(f"changes {number}", "in/sub/c"), "`changes`", "(something else may have written it)")
+        # What the run made stays too, since not everything could be put back.
+        undo(b, number, "put back 1; 2 left alone", "left alone  in/sub/c", "left alone  in/made")
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/made", "half made")
+        b.answered("show in/sub/c", "\nother")
+
+    return undo_boots(machine, name, log, timeout, [("cases", boot)],
+                      {"LUA": lua_elf(), "CHECK": startcheck_elf(), "ONE": one, "OTHER": other})
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -17496,7 +18327,8 @@ def run_full_save(machine, name, log, timeout):
         low = [int(n) for _, n in said_places]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
-        problems.extend(flat_places(said_places))
+        # The boot ends with the stick read again, which takes its places (33 of the 36 that are free around a save).
+        problems.extend(flat_places(said_places, served=True))
 
     try:
         with open(disk, "wb") as f:
@@ -17923,6 +18755,8 @@ def full_machines():
         *full_save_machines(),
         full_folders_machine(),
         full_versions_machine(),
+        full_undo_machine(),
+        *full_undo_machines(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
@@ -20804,7 +21638,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -21439,7 +22273,7 @@ class Cores:
 
 
 # The boots that are there to measure root's first stack: each must say it.
-STACK_MEASURED = {"x86-usb-read", "x86-full-nvme-laptop-use", "x86-full-save", "x86-full-pearl-read"}
+STACK_MEASURED = {"x86-usb-read", "x86-full-nvme-laptop-use", "x86-full-save", "x86-full-pearl-read", "x86-full-pearl-eject", "x86-full-pearl-write"}
 
 
 def stack_checked(result):

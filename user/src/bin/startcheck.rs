@@ -123,6 +123,21 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             let _ = user::wait_until(asleep, 1, user::clock() + u64::from(number.unwrap_or(0)) * 1_000_000_000);
             Ok(u32::from(!change(start, name)))
         }
+        // Changes `a` and makes `made` in the folder it may write, and then
+        // faults (with 1) or stays: a run that does not end by itself.
+        b"halfway" => {
+            if !halfway(start) {
+                return Ok(1);
+            }
+            writeln!(console, "startcheck: halfway")?;
+            if number == Some(1) {
+                // SAFETY: none: nothing is mapped at 0, and the write faults.
+                unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut::<u8>(0), 0) };
+            }
+            let asleep = never()?;
+            hold(console, asleep);
+            Ok(0)
+        }
         // Reads a line, so that it runs until it is given one or ended.
         b"wait" => {
             let asleep = never()?;
@@ -718,6 +733,20 @@ fn change(start: &Start<'_>, name: &str) -> bool {
     } else {
         session.lookup(ROOT_HANDLE, 0, name).and_then(|file| session.write(file, 0, 0, b"changed", true))
     };
+    done.is_ok() && session.close().is_ok()
+}
+
+/// Changes `a` and makes `made` in the folder that may be written.
+fn halfway(start: &Start<'_>) -> bool {
+    let grant = start.handles().find(|h| h.kind == start::kind::PATH_WRITE).map(|h| h.slot);
+    let Some(Ok(mut session)) = grant.map(Session::open) else {
+        return false;
+    };
+    let done = session
+        .lookup(ROOT_HANDLE, 0, "a")
+        .and_then(|file| session.write(file, 0, 0, b"half done", true))
+        .and_then(|_| session.create(ROOT_HANDLE, 0, "made", kind::FILE, 0, true))
+        .and_then(|file| session.write(file, 0, 0, b"half made", true));
     done.is_ok() && session.close().is_ok()
 }
 

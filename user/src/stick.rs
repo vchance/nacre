@@ -137,6 +137,11 @@ fn answered(endpoint: u64, message: &Message, within: u64) -> Result<(u32, [u64;
     }
 }
 
+/// One round of an eject of the Pearl stick served behind `endpoint`.
+pub fn eject(endpoint: u64, repeat: bool) -> Result<nacre_stick::client::Ejecting, Error> {
+    nacre_stick::client::eject(&mut Bare(endpoint), repeat)
+}
+
 /// Takes the grant `number` back.
 pub fn ungrant(endpoint: u64, number: u64) -> Result<(), Error> {
     nacre_stick::client::ungrant(&mut Bare(endpoint), number)

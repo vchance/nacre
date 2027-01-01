@@ -418,6 +418,16 @@ impl Jobs {
     /// before it is an answer, and Ctrl-C since there were `interrupts` of it,
     /// Ctrl-D and Ctrl-] are no.
     pub(super) fn ask(&mut self, question: &str, yes: &'static [u8], interrupts: u64) -> Result<bool, Refusal> {
+        let answer = self.answer_to(question, yes, interrupts);
+        // What was typed before was taken with a reset, and the watch with it:
+        // Ctrl-C is to stop what follows a yes.
+        if self.watched {
+            self.watch_keys();
+        }
+        answer
+    }
+
+    fn answer_to(&mut self, question: &str, yes: &'static [u8], interrupts: u64) -> Result<bool, Refusal> {
         let _ = self.out.flush();
         if self.forget_typed()? || self.interrupts()? != interrupts || self.unstopped().is_err() {
             return Ok(false);

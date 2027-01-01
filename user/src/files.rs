@@ -840,6 +840,16 @@ impl Session {
     /// amount). Answers the capability to open a session of it with, and its
     /// number for [`Session::underive`].
     pub fn derive(&mut self, roots: &[(u64, u64)], mebibytes: u64) -> Result<(u64, u64), Error> {
+        self.derive_as(roots, mebibytes, false)
+    }
+
+    /// A watch (`docs/design-run-undo.md` 2): a grant nobody is to be given,
+    /// which notes every change to come but this session's.
+    pub fn watch(&mut self, roots: &[(u64, u64)]) -> Result<(u64, u64), Error> {
+        self.derive_as(roots, 0, true)
+    }
+
+    fn derive_as(&mut self, roots: &[(u64, u64)], mebibytes: u64, watch: bool) -> Result<(u64, u64), Error> {
         let mut input = [0; proto::ROOTS * proto::ROOT_BYTES];
         if roots.len() > proto::ROOTS {
             return Err(Error::Status(status::INVALID));
@@ -856,7 +866,7 @@ impl Session {
         if let Err(lost) = unsafe { guarded::copy_out(&input[..bytes], self.base() as *mut u8) } {
             return Err(self.lost(lost));
         }
-        let asked = Message::new(op::DERIVE, [0, 0, bytes as u64, mebibytes]);
+        let asked = Message::new(op::DERIVE, [u64::from(watch), 0, bytes as u64, mebibytes]);
         let answer = match call(self.endpoint, &asked, 1, self.deadline) {
             Ok(answer) => answer,
             Err(crate::Error::Gone | crate::Error::NoCapability) => {
