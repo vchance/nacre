@@ -57,6 +57,12 @@ mod alias;
 mod volumes;
 #[path = "shell/policy.rs"]
 mod policy;
+#[path = "shell/remembered.rs"]
+mod remembered;
+#[path = "shell/translation.rs"]
+mod translation;
+#[path = "shell/wasm_run.rs"]
+mod wasm_run;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -99,6 +105,8 @@ const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 40
 /// Where the WebAssembly runner is while it is loaded (part 3 of `docs/design-wasm-programs.md`): a compiled component is in `IMAGE`, and
 /// is handed to the runner as a file.
 const RUNNER: Spot = user::spot!(0x4c00_0000, storage::PROGRAM_MOST as usize + 4096);
+/// Where the translator is read, to be started (`wasm_run.rs`), and the runner and the translator a stick is asked for.
+const TOOL: Spot = user::spot!(0x4f00_0000, storage::PROGRAM_MOST as usize + 4096);
 /// The one place the runner is found: a fixed path of the pool, never one that a person types or a file names.
 const RUNNER_PATH: &str = "/bin/wasm-run";
 /// The name a compiled component is handed to the runner under (`start::kind::FILE`): the first of the files, and not a path, so that
@@ -327,6 +335,9 @@ struct Start<'a> {
     component: bool,
     /// The memory object of `--output`, which the program is handed to write (`start::kind::OUTPUT`).
     output: Option<u64>,
+    /// Whether it is lent the console and told of it. The translator is not: it parses what a stranger wrote, and its words come back in
+    /// its output, which the shell cleans before it says them (`wasm_run.rs`).
+    console: bool,
 }
 
 /// Whether `--write` works in the laptop's writing build. The owner decided
@@ -378,11 +389,31 @@ fn free_pages() -> usize {
     least
 }
 
+/// How many places of this program's table of capabilities hold nothing: found by deriving the budget into every one that will take it, and
+/// deleting those again.
+fn free_places() -> usize {
+    let mut made = [0u64; abi::SLOTS];
+    let mut count = 0;
+    while count < made.len() {
+        let Ok(slot) = derive(BUDGET, abi::rights::ALL, 0) else { break };
+        made[count] = slot;
+        count += 1;
+    }
+    for &slot in &made[..count] {
+        let _ = delete(slot);
+    }
+    count
+}
+
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
 /// of a program: both are taken and given back at once.
 fn room_for(heap: usize, pages: usize) -> bool {
     // And what the heap's objects take beside their pages.
     let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
+    // No pages of a program's own: the kernel refuses 0 pages, so only the heap is asked for.
+    if pages == 0 {
+        return user::delete(ours).is_ok();
+    }
     let theirs = user::allocate(pages);
     let _ = user::delete(ours);
     theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
@@ -414,6 +445,8 @@ struct Handed {
     output: Option<alloc::string::String>,
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     libraries: alloc::vec::Vec<alloc::string::String>,
+    /// It was started with a policy that was allowed it.
+    remembered: bool,
 }
 
 /// The bytes of addresses a program's image and its libraries take.
@@ -513,6 +546,13 @@ struct Jobs {
     /// What a policy gives the program that `launch` is to start: with it, that
     /// is shown and asked about first.
     showing: Option<policy::Showing>,
+    /// The list of allowed policies as a plain start of a program found it, when the program's path was not on it: for the one that says
+    /// where the same file is allowed (`remembered.rs`).
+    policy_seen: Option<(nacre_linker::policies::Policies, alloc::string::String)>,
+    /// A start of a `.wasm` asked its policy question before it translated: whether the memory it has was the policy's, for `launch_file`.
+    policy_done: Option<bool>,
+    /// The start being made is by an allowed policy: `access` says so.
+    from_remembered: bool,
     /// The runner of compiled components as it was when it was last started in this boot: its size and its SHA-256, and how long
     /// the hash took (`user::clock`, nanoseconds). A runner that is not that one when it is started again is said.
     runner: Option<(usize, nacre_linker::list::Hash, u64)>,
@@ -1136,20 +1176,10 @@ impl Jobs {
         };
         // The console, the budget and the files of the command line, and
         // nothing else.
-        let mut capabilities = alloc::vec![
-            Give {
-                from: lent,
-                to: LENT_CONSOLE,
-                rights: SEND | GRANT,
-                badge: 0,
-            },
-            Give {
-                from: budget,
-                to: abi::BUDGET_SLOT as u64,
-                rights: SPEND,
-                badge: 0,
-            },
-        ];
+        let mut capabilities = alloc::vec![Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 }];
+        if start.console {
+            capabilities.push(Give { from: lent, to: LENT_CONSOLE, rights: SEND | GRANT, badge: 0 });
+        }
         for (i, &(_, memory)) in start.files.iter().enumerate() {
             capabilities.push(Give { from: memory, to: FIRST_FILE + i as u64, rights: rights::READ, badge: 0 });
         }
@@ -1175,8 +1205,11 @@ impl Jobs {
         };
         // Typed before the program had the console: not for it to act on. The
         // reset forgets an interrupt key the console kept for the next read.
-        let _ = wait_until(self.interrupt, 0, 0);
-        let _ = self.console.reset();
+        // A helper with no console leaves the watch as it is: a Ctrl-C typed during its work is for the person's wait.
+        if start.console {
+            let _ = wait_until(self.interrupt, 0, 0);
+            let _ = self.console.reset();
+        }
         let (mut console, number, faults) = (self.console, self.number + 1, self.faults);
         // `tls` does big-number arithmetic, whose frames are deeper than 16 KiB (the stack of a fetch is the same: network.rs).
         // A file's program is a stranger: it gets room for what deep code asks.
@@ -1199,10 +1232,11 @@ impl Jobs {
             }
             let mut argument = 0;
             if let Some(arguments) = arguments {
-                let mut handles = alloc::vec![
-                    start::Handle { name: "console", kind: start::kind::CONSOLE, slot: LENT_CONSOLE, rights: (SEND | GRANT) as u32 },
-                    start::Handle { name: "budget", kind: start::kind::BUDGET, slot: abi::BUDGET_SLOT as u64, rights: SPEND as u32 },
-                ];
+                let mut handles = alloc::vec::Vec::new();
+                if start.console {
+                    handles.push(start::Handle { name: "console", kind: start::kind::CONSOLE, slot: LENT_CONSOLE, rights: (SEND | GRANT) as u32 });
+                }
+                handles.push(start::Handle { name: "budget", kind: start::kind::BUDGET, slot: abi::BUDGET_SLOT as u64, rights: SPEND as u32 });
                 for (i, &(path, _)) in files.iter().enumerate() {
                     let slot = FIRST_FILE + i as u64;
                     handles.push(start::Handle { name: path, kind: start::kind::FILE, slot, rights: rights::READ as u32 });
@@ -1260,9 +1294,11 @@ impl Jobs {
                 argument = address;
                 status = Some(held);
             }
-            let _ = writeln!(console, "started {number}");
-            if let Some(line) = start.said {
-                let _ = writeln!(console, "{line}");
+            if start.console {
+                let _ = writeln!(console, "started {number}");
+                if let Some(line) = start.said {
+                    let _ = writeln!(console, "{line}");
+                }
             }
             Ok(argument)
         };
@@ -1288,7 +1324,13 @@ impl Jobs {
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
-                self.lent = Some(lent);
+                if start.console {
+                    self.lent = Some(lent);
+                } else {
+                    // Nobody was lent it: a slot of the shell's own table is not kept for each helper.
+                    let _ = revoke(lent);
+                    let _ = delete(lent);
+                }
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
@@ -1362,8 +1404,9 @@ impl Jobs {
         // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
-        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() {
-            self.handed.push((self.number, Handed { input, output, paths: handed, libraries }));
+        let remembered = core::mem::take(&mut self.from_remembered);
+        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() || remembered {
+            self.handed.push((self.number, Handed { input, output, paths: handed, libraries, remembered }));
         }
         self.jobs[start.place] = Some(Job {
             number: self.number,
@@ -2029,9 +2072,10 @@ impl Jobs {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
         // Its memory is a policy file's word, not the person's.
-        let by_policy = self.showing.is_some();
+        let by_policy = self.policy_done.take().unwrap_or_else(|| self.showing.is_some());
         // Everything is read and checked, and what is handed over is there.
         if let Some(showing) = self.showing.take() {
+            self.from_remembered = showing.remembered.is_some();
             self.wanted(showing, read, pages)?;
         }
         let start = Start {
@@ -2053,6 +2097,7 @@ impl Jobs {
             asked: if (component && launch.mem.is_none()) || (launch.mem.is_some() && !by_policy) { pages } else { 0 },
             component,
             output,
+            console: true,
         };
         self.kept_back = false;
         self.take_on(&start).map_err(|error| match error {
@@ -2460,6 +2505,7 @@ impl System for Jobs {
 
     fn run(&mut self, name: &str) -> Result<u32, RunError> {
         self.next_io = (None, None);
+        self.from_remembered = false;
         self.reap();
         let Some((image, index)) = self.embedded(name) else {
             return Err(RunError::NoSuchProgram);
@@ -2468,7 +2514,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None, console: true })
     }
 
     fn free_mib(&mut self) -> Option<usize> {
@@ -2476,6 +2522,15 @@ impl System for Jobs {
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
+        self.policy_seen = None;
+        self.from_remembered = false;
+        // A program that is a file has what the owner allowed it, if anything (`remembered.rs`); a start that says its own policy, or is
+        // being asked about, goes on as it is.
+        if launch.is_file() && self.showing.is_none() {
+            if let Some(started) = self.remembered_start(&launch)? {
+                return started;
+            }
+        }
         // What an earlier run read for its `--input` and `--output` and did not start with is of no other: every start begins with none
         // (`take_on`, which takes it, is reached from here and from `run` alone).
         self.next_io = (None, None);
@@ -2515,6 +2570,9 @@ impl System for Jobs {
         let mut program = None;
         // The WebAssembly runner, read as a program is, if the file is a compiled component.
         let mut runner: Option<storage::ProgramFile> = None;
+        // A plain WebAssembly component, which is translated after the person's yes (`wasm_run.rs`).
+        let mut plain: Option<wasm_run::Plain> = None;
+        let mut plain_run = false;
         // `--input`, read, and `--output`, made: the shell's capability of it and the file's path.
         let mut input: Option<storage::ProgramFile> = None;
         let mut output: Option<Output> = None;
@@ -2558,6 +2616,8 @@ impl System for Jobs {
                 // bytes of it after the length that goes before them, which
                 // nothing writes until it has started.
                 let image = unsafe { core::slice::from_raw_parts((IMAGE.here() + storage::HEADER) as *const u8, file.bytes) };
+                // Of the same bytes: whether it is the file that was allowed a policy, or where the same file is.
+                shell.hashed(image)?;
                 // What it is is told by its bytes, once: the same that are handed over or started.
                 match nacre_start::wasm::classify(image) {
                     nacre_start::wasm::File::Compiled(made) => {
@@ -2592,9 +2652,23 @@ impl System for Jobs {
                             showing.runner = true;
                         }
                     }
-                    nacre_start::wasm::File::Plain { component } => {
-                        let said = if component { nacre_start::wasm::PLAIN } else { nacre_start::wasm::PLAIN_MODULE };
-                        return Err(shell.cannot(format_args!("{said}")));
+                    nacre_start::wasm::File::Plain { component: true } => {
+                        // Until the policy names the runner that is started (T4), a permission is not remembered for a .wasm: it is asked each time.
+                        if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some() || showing.remembered.is_some()) {
+                            return Err(shell.cannot(format_args!(
+                                "a permission is not remembered for a .wasm yet: its policy does not name the runner that is started, so it is asked each time: use run --policy FILE instead of policy allow"
+                            )));
+                        }
+                        // Every refusal that needs no work, and the runner, before anything is translated or kept.
+                        plain_run = true;
+                        plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages)?);
+                        runner = Some(shell.read_wasm_tool(RUNNER, true)?);
+                        if let Some(showing) = &mut shell.showing {
+                            showing.runner = true;
+                        }
+                    }
+                    nacre_start::wasm::File::Plain { component: false } => {
+                        return Err(shell.cannot(format_args!("{}", nacre_start::wasm::PLAIN_MODULE)));
                     }
                     nacre_start::wasm::File::Native | nacre_start::wasm::File::Other => {
                         // Those of the owner's list first: they may need the system's.
@@ -2634,7 +2708,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None, console: true };
                 self.kept_back = false;
                 return self.take_on(&start).map_err(|error| match error {
                     RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
@@ -2651,6 +2725,28 @@ impl System for Jobs {
                 let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
+            // A plain component: the person's yes first (the policy's question), then the kept translation or a new one, and what was
+            // checked is what the runner is given.
+            if let (Some(plain), Some(runner)) = (&plain, &runner) {
+                let by_policy = self.showing.is_some();
+                let mut remembered = false;
+                if let Some(showing) = self.showing.take() {
+                    remembered = showing.remembered.is_some();
+                    self.wanted(showing, &[], pages)?;
+                }
+                // Watched as a command is: Ctrl-C stops the translation (the watch of the reading ended with it).
+                let (translated, _fresh) = self.attended(|shell| shell.translation_of(plain, place))?;
+                self.from_remembered = remembered;
+                // SAFETY: as for the program's file, at `RUNNER`.
+                let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
+                let mut with = alloc::vec![(COMPONENT, translated)];
+                with.extend_from_slice(&held);
+                self.policy_done = Some(by_policy);
+                let done = self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true, None);
+                self.policy_done = None;
+                let _ = delete(translated);
+                return done;
+            }
             // A compiled component is a file handed to the runner, the first of the files: the runner is what starts, with the arguments
             // as typed (the first is the component's path), the folders, the console and the budget of this run, and nothing else.
             if let Some(runner) = &runner {
@@ -2682,7 +2778,8 @@ impl System for Jobs {
         }
         if let Some(file) = runner {
             let _ = delete(file.memory);
-            if started.is_ok() {
+            // The runner of a .wasm is the image's own, not /bin/wasm-run: what is said of that one is not changed by it.
+            if started.is_ok() && !plain_run {
                 self.runner = self.runner_read;
             }
         }
@@ -2714,6 +2811,10 @@ impl System for Jobs {
 
     fn policy(&mut self, asked: Asked<'_>) -> Result<u32, Refusal> {
         self.run_policy(asked)
+    }
+
+    fn remembered(&mut self, command: console::shell::RememberedCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.remembered_watched(command))
     }
 
     /// `start` has said it, before the program could write.
@@ -2789,9 +2890,12 @@ impl System for Jobs {
         for n in 0..self.handed.len() {
             let number = self.handed[n].0;
             let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
-            let handed = core::mem::replace(&mut self.handed[n].1, Handed { input: None, output: None, paths: Default::default(), libraries: Default::default() });
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { input: None, output: None, paths: Default::default(), libraries: Default::default(), remembered: false });
             let said = (|| {
                 writeln!(self, "{number} {}", job.name.text())?;
+                if handed.remembered {
+                    writeln!(self, "  from a remembered policy (policy list)")?;
+                }
                 if let Some(path) = &handed.input {
                     write!(self, "  input (read)  ")?;
                     print_bytes(self, path.as_bytes(), false)?;
@@ -2875,6 +2979,10 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
 
     fn library(&mut self, command: LibraryCommand<'_>) -> Result<(), Refusal> {
         self.attended(|shell| shell.library_watched(command))
+    }
+
+    fn translation(&mut self, command: console::shell::TranslationCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.translation_watched(command))
     }
 
     fn volumes(&mut self) -> Result<(), Refusal> {
@@ -2980,6 +3088,8 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
         writeln!(self, "console take-backs: {taken_back}")?;
+        // What is left of this program's own table of capabilities: what each helper the shell starts must give back (`translate`, `wasm_run.rs`).
+        writeln!(self, "capability places free: {}", free_places())?;
         if let Some((bytes, hash, nanoseconds)) = self.runner {
             writeln!(
                 self,
@@ -3077,6 +3187,9 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         outputs: (0..RUNNING).map(|_| None).collect(),
         next_io: (None, None),
         showing: None,
+        policy_seen: None,
+        policy_done: None,
+        from_remembered: false,
         library_pending: None,
         time: date::State::default(),
         net_time: NetTime::default(),
@@ -3154,7 +3267,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE, RUNNER, INPUT_AT, OUTPUT_AT, NOTED],
+    &[STACK, STATUSES, IMAGE, RUNNER, TOOL, INPUT_AT, OUTPUT_AT, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,

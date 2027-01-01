@@ -100,8 +100,31 @@ pub fn map_output(slot: u64) -> Result<Output, Unusable> {
     let at = OUTPUT_AT + shift(3);
     // Once, as `main` calls it, so nothing is there.
     map(slot, at, "the output could not be mapped")?;
+    OUTPUT_MAPPED.store(at, core::sync::atomic::Ordering::Relaxed);
     Ok(Output { at })
 }
+
+/// Where the output was mapped, 0 before it was.
+static OUTPUT_MAPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Puts `text`, of what went wrong, in the output in the place of a result, for the parent to say: it has no console of its own to
+/// say it on. Only with an exit code that is not 0 does the parent take it for words (and it cleans them). Nothing if the output was not
+/// mapped yet. At most [`SAID_MOST`] bytes.
+pub fn say(text: &str) {
+    let at = OUTPUT_MAPPED.load(core::sync::atomic::Ordering::Relaxed);
+    if at != 0 {
+        let text = &text.as_bytes()[..text.len().min(SAID_MOST)];
+        // SAFETY: as in `Output::write`: the object is mapped at `at` with the right to write, its first eight bytes hold its size, and the
+        // bytes go after them; at most `SAID_MOST` of them, far less than any output holds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(text.as_ptr(), (at + 8) as *mut u8, text.len());
+            (at as *mut u64).write_volatile(text.len() as u64);
+        }
+    }
+}
+
+/// The most bytes of words put in the output.
+pub const SAID_MOST: usize = 2000;
 
 impl Output {
     /// Writes `bytes`, their length last: the shell makes the file when the program ends with code 0. `bytes` are no more

@@ -12,10 +12,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use console::policy::{Answer, Asked, Given, How, Policy, QUESTION, Start, Vars, YES, folder_of, reaches, resolve, say_refused};
+use console::policy::{ALLOW_QUESTION, Answer, Asked, Given, How, Policy, QUESTION, Start, VARS, Vars, YES, folder_of, reaches, resolve, say_refused};
 use console::protocol::Mode;
 use console::shell::{At, ERROR, Failure as Refusal, MORE, PLAIN, print_bytes};
 use console::toml::MOST;
+use console::volume::Named;
+use nacre_linker::list::Hash;
+use nacre_linker::policies::Entry;
 use user::terminal::{Failed, Input};
 use user::{Error, clock, delete};
 
@@ -35,16 +38,52 @@ const QUIET_NS: u64 = 200_000_000;
 /// What Ctrl-C gives where it interrupts nothing.
 const CTRL_C: u8 = 3;
 
+/// What `policy allow` keeps when the answer is yes.
+pub struct Allowing {
+    /// The program's path as the list keeps it.
+    pub key: String,
+    /// The policy as it was read, which is what is shown and what is kept.
+    pub copy: Vec<u8>,
+    /// Each `--var` given.
+    pub vars: Vec<(String, String)>,
+    /// Each library read by path, and the runner of a component, with the SHA-256 of the bytes that are mapped: set when the question
+    /// is built.
+    pub libs: Vec<(String, Hash)>,
+    pub runner: Option<Hash>,
+    pub reach: Hash,
+}
+
+/// How a start with a policy is asked about.
+pub enum Kind {
+    Ask,
+    /// `inspect`: shown, nothing is started.
+    Look,
+    /// `policy allow`.
+    Allow(Allowing),
+    /// A plain `run` of a program that was allowed its policy.
+    Remembered(Entry),
+}
+
 /// What is noted of a start with a policy.
 pub struct Showing {
     /// It is shown, and nothing is started.
     look: bool,
+    /// `policy allow`: a yes is kept.
+    pub(super) allow: Option<Allowing>,
+    /// A start by what was allowed: nothing is asked.
+    pub remembered: Option<Entry>,
+    /// The SHA-256 of the program's file, once it is read.
+    pub program_hash: Option<Hash>,
+    /// The stick volumes that were handed over, by the name each has in the policy.
+    stick: Vec<(String, Named)>,
     said_memory: bool,
     linked: bool,
     /// The policy's path, if it is in the pool.
     policy: Option<String>,
     /// The program's, as it is shown, and if it is in the pool.
     from: String,
+    /// The program's place and path as a remembered policy keeps them.
+    from_key: String,
     program: Option<String>,
     /// The program is a compiled component, which is run by the runner in the pool (`RUNNER_PATH`): a policy may not let it change that
     /// either, wherever the component itself lies (on a stick too).
@@ -60,11 +99,23 @@ pub struct Showing {
 }
 
 struct Shown {
+    /// Where it is: `pool`, or a stick's identity (`remembered::identity_text`), whatever the stick is called.
+    at: String,
+    /// What a remembered policy keeps of it: where it is and its path there (and whether it may be changed), exactly.
+    key: String,
     /// In the pool.
     pool: bool,
     write: bool,
     path: String,
     opened: Option<String>,
+}
+
+/// Where `place` is, by what tells it from another volume.
+fn whereis(place: &Place) -> String {
+    match place {
+        Place::Pool => String::from("pool"),
+        Place::Stick { session, .. } => super::remembered::identity_text(&super::volumes::named_of(session)),
+    }
 }
 
 /// `path` in `place`, as it is shown.
@@ -76,21 +127,51 @@ fn shown(place: &Place, path: &str) -> String {
 }
 
 impl Showing {
+    /// Each path handed over as the policy's paths mean now: the path as shown, and where it is.
+    pub fn paths_now(&self) -> Vec<(String, String)> {
+        self.paths.iter().map(|shown| (shown.path.clone(), if shown.at == "pool" { String::from("the pool") } else { alloc::format!("the stick {}", shown.at) })).collect()
+    }
+
+    /// The stick volumes that were handed over, each by the name it has in the policy.
+    pub fn stick(&self) -> &[(String, Named)] {
+        &self.stick
+    }
+
+    /// Notes the volume of `place`, if it is a stick's.
+    fn volume(&mut self, place: &Place) {
+        if let Place::Stick { called, session } = place {
+            // A second stick under the name is looked at too: there is one entry for each identity.
+            let named = super::volumes::named_of(session);
+            if !self.stick.iter().any(|(name, had)| name == called && had.identity == named.identity) {
+                self.stick.push((called.clone(), named));
+            }
+        }
+    }
+
     /// Notes what is handed over: `path` in `place`, opened as `opened`.
     pub fn path(&mut self, place: &Place, path: &str, write: bool, opened: &str) {
+        self.volume(place);
+        let raw = path;
         let path = shown(place, path);
         let opened = (opened != path).then(|| opened.into());
-        self.paths.push(Shown { pool: matches!(place, Place::Pool), write, path, opened });
+        let at = whereis(place);
+        let key = alloc::format!("{} {at} {raw}", if write { "w" } else { "r" });
+        self.paths.push(Shown { at, key, pool: matches!(place, Place::Pool), write, path, opened });
     }
 
     /// Notes where the `n`th library is read from.
     pub fn library(&mut self, n: usize, place: &Place, path: &str) {
-        let shown = Shown { pool: matches!(place, Place::Pool), write: false, path: shown(place, path), opened: None };
+        self.volume(place);
+        let at = whereis(place);
+        let key = alloc::format!("{at} {path}");
+        let shown = Shown { at, key, pool: matches!(place, Place::Pool), write: false, path: shown(place, path), opened: None };
         self.libraries.push((n, shown));
     }
 
     /// Notes where the program is read from.
     pub fn program(&mut self, place: &Place, path: &str) {
+        self.volume(place);
+        self.from_key = alloc::format!("{} {path}", whereis(place));
         self.from = shown(place, path);
         self.program = matches!(place, Place::Pool).then(|| self.from.clone());
     }
@@ -102,25 +183,67 @@ impl Jobs {
         let (mut file, mut program) = (String::new(), String::new());
         resolve(asked.policy, &mut file).map_err(Refusal::Said)?;
         resolve(asked.program, &mut program).map_err(Refusal::Said)?;
-        let (text, policy_at) = self.attended(|shell| shell.read_policy(&file))?;
-        let policy = match Policy::read(&text) {
-            Ok(policy) => policy,
-            Err(why) => return Err(self.policy_refused(&file, &why)),
+        let kind = if asked.allow {
+            // Before the policy is read, and before anything is asked: a list that cannot be read, or is full, is said first.
+            self.attended(|shell| shell.allowable())?;
+            let vars = asked.vars.iter().flatten().map(|(name, value)| (String::from(*name), String::from(*value))).collect();
+            Kind::Allow(Allowing { key: self.key_of(asked.program)?, copy: Vec::new(), vars, libs: Vec::new(), runner: None, reach: [0; 32] })
+        } else if asked.look {
+            Kind::Look
+        } else {
+            Kind::Ask
         };
-        let vars = Vars { plugin_dir: folder_of(&program), given: &asked.vars };
+        let (text, policy_at) = self.attended(|shell| shell.read_policy(&file))?;
+        let kind = match kind {
+            Kind::Allow(allowing) => Kind::Allow(Allowing { copy: text.clone(), ..allowing }),
+            other => other,
+        };
+        self.policy_start(&file, &text, policy_at, &program, asked.arguments, &asked.vars, interrupts, kind)
+    }
+
+    /// Starts `program` with the policy in `text` (from the file `file`, for what is said of it): shown and asked about, or by what was
+    /// allowed. The one way every start with a policy goes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn policy_start(
+        &mut self,
+        file: &str,
+        text: &[u8],
+        policy_at: Option<String>,
+        program: &str,
+        arguments: &str,
+        given: &[Option<(&str, &str)>; VARS],
+        interrupts: u64,
+        kind: Kind,
+    ) -> Result<u32, Refusal> {
+        let policy = match Policy::read(text) {
+            Ok(policy) => policy,
+            Err(why) => return Err(self.policy_refused(file, &why)),
+        };
+        let vars = Vars { plugin_dir: folder_of(program), given };
         let mut paths = Vec::new();
         if let Err(why) = policy.paths(&vars, &mut |which, path| paths.push((which, String::from(path)))) {
-            return Err(self.policy_refused(&file, &why));
+            return Err(self.policy_refused(file, &why));
         }
         let launch = policy
-            .launch(&program, asked.arguments, paths.iter().map(|(which, path)| (*which, path.as_str())))
+            .launch(program, arguments, paths.iter().map(|(which, path)| (*which, path.as_str())))
             .ok_or(Refusal::Said("the policy has too many paths"))?;
+        let (look, allow, remembered) = match kind {
+            Kind::Ask => (false, None, None),
+            Kind::Look => (true, None, None),
+            Kind::Allow(allowing) => (false, Some(allowing), None),
+            Kind::Remembered(entry) => (false, None, Some(entry)),
+        };
         self.showing = Some(Showing {
-            look: asked.look,
+            look,
+            allow,
+            remembered,
+            program_hash: None,
+            stick: Vec::new(),
             said_memory: launch.mem.is_some(),
             linked: policy.linked,
             policy: policy_at,
             from: String::new(),
+            from_key: String::new(),
             program: None,
             runner: false,
             paths: Vec::new(),
@@ -176,7 +299,7 @@ impl Jobs {
 
     /// Shows what the program is about to be started with, and asks. An error
     /// is every answer but yes. `read` are its libraries, `pages` its memory.
-    pub fn wanted(&mut self, showing: Showing, read: &[(Cow<'_, str>, ProgramFile)], pages: usize) -> Result<(), Refusal> {
+    pub fn wanted(&mut self, mut showing: Showing, read: &[(Cow<'_, str>, ProgramFile)], pages: usize) -> Result<(), Refusal> {
         // A program that can write its own policy, or what it is made of,
         // gives itself more the next time. By where each is, not by how it was
         // typed.
@@ -198,6 +321,22 @@ impl Jobs {
             None => Given { how: How::Listed, path: name, opened: None },
         });
         let given = paths.chain(libraries).collect::<Vec<_>>();
+        // What runs with these rights and is read by a path: its bytes are hashed as they are mapped, and are those that start.
+        let libs: Vec<(String, Hash)> = showing.libraries.iter().map(|(n, shown)| (shown.key.clone(), super::library::digest(*n, &read[*n].1))).collect();
+        // What each thing handed over is, and where: the same words at the yes and at every start.
+        let mut reach_text = alloc::format!("reach 1\n{}\n", showing.from_key);
+        for shown in &showing.paths {
+            reach_text.push_str(&shown.key);
+            reach_text.push('\n');
+        }
+        let reach = nacre_linker::list::hash(reach_text.as_bytes());
+        let runner = if showing.runner { self.runner_read.map(|(_, hash, _)| hash) } else { None };
+        let mut notes = String::new();
+        if let Some(allowing) = showing.allow.take() {
+            let allowing = Allowing { libs: libs.clone(), runner, reach, ..allowing };
+            notes = self.allowing_notes(&showing, &allowing)?;
+            showing.allow = Some(allowing);
+        }
         let start = Start {
             program: &showing.from,
             given: &given,
@@ -205,7 +344,16 @@ impl Jobs {
             memory: pages as u64 * 4096,
             said_memory: showing.said_memory,
             linked: showing.linked,
+            notes: &notes,
+            summary: showing.allow.is_some(),
         };
+        // What was allowed is not asked about again: the program, the policy, each library by path and the runner are the files that
+        // were allowed, and every stick is the one.
+        if let Some(entry) = &showing.remembered {
+            self.same_as_allowed(entry, &showing, &libs, runner, &reach)?;
+            start.brief(self).map_err(|_| Refusal::Print)?;
+            return Ok(());
+        }
         // A screen may say its size, but a terminal at the serial port shows
         // the same and does not: no more than the smallest of those has.
         let (rows, columns) = match self.console.size() {
@@ -219,7 +367,8 @@ impl Jobs {
             let all = start.say(self, columns - 1, from, page).map_err(|_| Refusal::Print)?;
             from += page;
             if from >= all {
-                break showing.look || self.ask(QUESTION, YES, showing.interrupts)?;
+                let question = if showing.allow.is_some() { ALLOW_QUESTION } else { QUESTION };
+                break showing.look || self.ask(question, YES, showing.interrupts)?;
             }
             if !self.ask(MORE, b"\n", showing.interrupts)? {
                 break false;
@@ -229,7 +378,17 @@ impl Jobs {
             return Err(Refusal::Reported);
         }
         if wanted {
-            return Ok(());
+            return match showing.allow {
+                Some(allowing) => {
+                    self.remember(&showing.stick, showing.program_hash, allowing)?;
+                    Err(Refusal::Reported)
+                }
+                None => Ok(()),
+            };
+        }
+        if showing.allow.is_some() {
+            writeln!(self, "not allowed").map_err(|_| Refusal::Print)?;
+            return Err(Refusal::Reported);
         }
         writeln!(self, "not started").map_err(|_| Refusal::Print)?;
         Err(Refusal::Reported)

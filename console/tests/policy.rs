@@ -207,7 +207,7 @@ fn what_is_shown() {
         Given { how: How::Library, path: "/lib/z.so", opened: None },
         Given { how: How::Listed, path: "y.so", opened: None },
     ];
-    let start = Start { program: "/bin/tool", given: &given, store: Some(64), memory: 8 << 20, said_memory: true, linked: false };
+    let start = Start { program: "/bin/tool", given: &given, store: Some(64), memory: 8 << 20, said_memory: true, linked: false, notes: "", summary: false };
     assert_eq!(
         shown(&start, 79),
         "/bin/tool may\n\
@@ -222,7 +222,7 @@ fn what_is_shown() {
          \x20 clock            time since the start (every program can read it)\n\
          \x20 not              date and time, random numbers, network\n"
     );
-    let none = Start { given: &[], store: None, memory: 244 << 12, said_memory: false, linked: true, ..start };
+    let none = Start { given: &[], store: None, memory: 244 << 12, said_memory: false, linked: true, notes: "", summary: false, ..start };
     assert!(shown(&none, 79).contains("  files            none\n"));
     assert!(shown(&none, 79).contains("  memory           976 KiB, as the policy names none\n"));
     assert!(shown(&none, 79).contains("(net = \"linked\" reaches nobody here)\n"));
@@ -245,7 +245,7 @@ fn a_path_cannot_look_like_the_list() {
         for pad in 0..columns {
             let path = format!("/a{}{line}{}| x {GOES_ON}/b ", " ".repeat(pad), " ".repeat(columns - pad));
             let given = [Given { how: How::Change, path: &path, opened: Some(&path) }];
-            let start = Start { program: &path, given: &given, store: Some(1), memory: 1 << 20, said_memory: true, linked: false };
+            let start = Start { program: &path, given: &given, store: Some(1), memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
             let out = shown(&start, columns);
             assert!(out.lines().all(|row| row.len() <= columns), "{out}");
             // Whole again, it is the path with its blanks written out.
@@ -260,7 +260,7 @@ assert_eq!(one.matches(&written(&path)).count(), 3, "{one}");
         }
     }
     let blanks = |path: &str| {
-        let start = Start { program: path, given: &[], store: None, memory: 1 << 20, said_memory: true, linked: false };
+        let start = Start { program: path, given: &[], store: None, memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
         shown(&start, 79).lines().next().unwrap().to_string()
     };
     assert_eq!(blanks("/a b"), "\"/a b\" may");
@@ -272,7 +272,7 @@ assert_eq!(one.matches(&written(&path)).count(), 3, "{one}");
 fn a_list_is_shown_a_screenful_at_a_time() {
     let long = format!("/{}", "n".repeat(500));
     let given = [Given { how: How::Read, path: &long, opened: None }];
-    let start = Start { program: "/t", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false };
+    let start = Start { program: "/t", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
     let whole = shown(&start, 79);
     let all = whole.lines().count();
     // A page of all rows, of all but one, and small ones: together they are
@@ -351,4 +351,24 @@ fn values() {
     // Not the same key.
     assert!(Document::read(b"[t]\nfs = 1\nfsx.read = 1").is_ok());
     assert_eq!(Document::read(b"[t]\nk = \"a\"\n\xff").unwrap_err().line, 3);
+}
+
+/// What `policy allow` adds goes through the rows of the list, and what may be changed is the last thing said, by name.
+#[test]
+fn the_summary_is_last_and_the_notes_are_paged() {
+    let given = [
+        Given { how: How::Read, path: "/src", opened: None },
+        Given { how: How::Change, path: "/out", opened: None },
+        Given { how: How::Change, path: "/more", opened: None },
+    ];
+    let plain = Start { program: "/bin/tool", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
+    let with = Start { notes: "  volumes          photos = X (fat)\n  if allowed       it runs\n", summary: true, ..plain };
+    let (mut a, mut b) = (String::new(), String::new());
+    let (rows_plain, rows_with) = (plain.say(&mut a, 79, 0, 100).unwrap(), with.say(&mut b, 79, 0, 100).unwrap());
+    assert_eq!(rows_with, rows_plain + 3);
+    assert!(b.ends_with("  in all           1 read, 2 may be changed: /out, /more\n"), "{b}");
+    // The last page, of as many rows as the screen leaves, holds the summary and the notes before it.
+    let mut last = String::new();
+    with.say(&mut last, 79, rows_with - 3, 3).unwrap();
+    assert!(last.starts_with("  volumes") && last.contains("if allowed") && last.contains("2 may be changed"), "{last}");
 }
