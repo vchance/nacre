@@ -7500,6 +7500,7 @@ def lib_needed_case(_):
 
 # A copy of a library that no list names.
 LIB_ORPHAN = ".nacre/lib-" + "0" * 64
+TR_ORPHAN = ".nacre/tr-" + "0" * 64
 
 
 def lib_list_said(number, name="example", code=1):
@@ -7660,6 +7661,14 @@ def lib_list_boots(built):
     # And a copy that no list names, as a power cut can leave.
     damaged_list = dict(files, **{".nacre/libraries": listed[:-9], f".nacre/lib-{z}": built["lib/libz.so.1.4"],
                                   LIB_ORPHAN: b"nobody names this"})
+    # The store of translated WebAssembly files (`docs/design-wasm-direct.md`, section 8) has a list cut short too, and a copy that
+    # nothing names: `translation list` says it cannot be read, `translation remove all` sets it aside and sweeps the copy, and the list
+    # is then empty. Nothing was translated: the commands are the shell's own, and have run here on Nacre once.
+    wasm = hashlib.sha256(b"a file").hexdigest()
+    entry = f"tr {wasm} {hashlib.sha256(b'a translator').hexdigest()} {hashlib.sha256(b'a copy').hexdigest()} 10 2 a.wasm\n"
+    tbody = ("nacre translations 1\n" + entry).encode()
+    tlisted = tbody + f"end {hashlib.sha256(tbody).hexdigest()[:16]}\n".encode()
+    damaged_list = dict(damaged_list, **{".nacre/translations": tlisted[:-9], TR_ORPHAN: b"nobody names this"})
     fourth = [
         (start, run),
         (["the library list cannot be read, so nothing on it is allowed", "library remove all", "> "],
@@ -7667,7 +7676,10 @@ def lib_list_boots(built):
         (["the one that could not be read is .nacre/libraries.damaged", "> "], "library add /lib/libz.so.1.4\r"),
         (["libz.so.1.4 is added", "> "], allow),
         (["may use libz.so.1.4", "> "], run),
-        (lib_list_said(1), "off\r"),
+        (lib_list_said(1), "translation list\r"),
+        (["the list of kept translations cannot be read", "translation remove all", "> "], "translation remove all\r"),
+        (["the list that could not be read is .nacre/translations.damaged", "> "], "translation list\r"),
+        (["no translation is kept", "> "], "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     # What each boot's disk holds; `None`: what the boot before left.
@@ -7708,6 +7720,8 @@ def run_lib_list(machine, name, log, timeout):
         if number == 2 and not problem and not host_reads_nothing(disk, REACH):
             found.append(f"a program put {REACH} there")
         # `library remove all` took every copy, the one nothing named too.
+        if number == 4 and not problem and not host_reads_nothing(disk, TR_ORPHAN):
+            found.append(f"{TR_ORPHAN} is still there")
         if number == 4 and not problem and not host_reads_nothing(disk, LIB_ORPHAN):
             found.append(f"{LIB_ORPHAN} is still there")
         problems.extend(f"boot {number}: {p}" for p in found)

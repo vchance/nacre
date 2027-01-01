@@ -16,12 +16,14 @@ use nacre_linker::translations::{self, COPY_MOST, ENTRIES_MOST, Entry, FILE_MOST
 use user::link::shell::FILES;
 
 use super::storage;
-use super::{Jobs, NO_ROOM, room_for};
+use super::{Jobs, room_for};
 
 /// The list's file, in [`SHELLS`].
 const FILE: &str = "translations";
 /// Where `translation remove all` puts one that cannot be read.
 const DAMAGED: &str = "translations.damaged";
+/// What is said where nothing is started: the shell has not the memory for the list or a copy now.
+const NO_ROOM_HERE: &str = "no room: the shell has not the memory for this now (end a program, or wait for one to end)";
 const UNREADABLE: &str = "the list of kept translations cannot be read, so none is used and none is kept\n    translation remove all";
 
 impl Jobs {
@@ -41,7 +43,7 @@ impl Jobs {
         self.files_there()?;
         // For the file, the list read from it, and what is made of it.
         if !room_for(translations::ROOM.div_ceil(4096), 0) {
-            return Err(Refusal::Said(NO_ROOM));
+            return Err(Refusal::Said(NO_ROOM_HERE));
         }
         let path = alloc::format!("{SHELLS}/{FILE}");
         Ok(match storage::read_whole(FILES, &path, FILE_MOST)? {
@@ -54,7 +56,7 @@ impl Jobs {
     pub(super) fn translation_copy(&mut self, entry: &Entry) -> Result<Option<Vec<u8>>, Refusal> {
         // The file as it is read, with one byte more by which a longer one is seen.
         if !room_for((COPY_MOST as usize).div_ceil(4096) + 2, 0) {
-            return Err(Refusal::Said(NO_ROOM));
+            return Err(Refusal::Said(NO_ROOM_HERE));
         }
         let path = alloc::format!("{SHELLS}/{}", copy_of(&entry.wasm));
         Ok(storage::read_whole(FILES, &path, COPY_MOST as usize)?.filter(|bytes| bytes.len() == entry.size as usize && hash(bytes) == entry.copy))
@@ -109,9 +111,12 @@ impl Jobs {
         }
         for entry in list.entries() {
             self.unstopped()?;
-            let state = match self.translation_copy(entry)? {
-                Some(_) => "the copy is whole",
-                None => "the copy is missing or damaged: the file is translated again at its next start",
+            let state = match self.translation_copy(entry) {
+                Ok(Some(_)) => "the copy is whole",
+                Ok(None) => "the copy is missing or damaged: the file is translated again at its next start",
+                // The rest of the list is still shown.
+                Err(Refusal::Said(NO_ROOM_HERE)) => "the copy was not looked at: no memory for it now",
+                Err(other) => return Err(other),
             };
             let (digits, translator) = (list.digits(&entry.wasm), hex(&entry.translator));
             self.tr_say(format_args!("{}  {digits}", entry.name))?;
