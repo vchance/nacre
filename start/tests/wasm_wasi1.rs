@@ -809,26 +809,43 @@ fn truncating_is_a_right_of_the_folder_given_for_writing_and_once_given_up_it_is
     let (b4, _) = rights_of(&mut h, &mut v, 4);
     assert!(b3 & rights::PATH_FILESTAT_SET_SIZE != 0 && b4 & rights::PATH_FILESTAT_SET_SIZE == 0, "only the folder for writing has it");
     assert!(b3 & rights::FD_FILESTAT_SET_SIZE == 0, "a folder has no right to set its own size");
-    // Giving up the right that a file inherits leaves the folder's own.
-    assert_eq!(h.fd_fdstat_set_rights(3, b3, i3 & !rights::FD_FILESTAT_SET_SIZE), Ok(()));
-    let fd = open(&mut h, &mut v, "a", 8, rights::FD_WRITE).unwrap();
-    assert_eq!(h.fd_close(fd), Ok(()));
-    // Giving up the folder's: truncating fails, and the right does not come back.
-    assert_eq!(h.fd_fdstat_set_rights(3, b3 & !rights::PATH_FILESTAT_SET_SIZE, 0), Ok(()));
-    assert_eq!(open(&mut h, &mut v, "a", 8, rights::FD_WRITE), Err(e::NOTCAPABLE));
-    assert_eq!(h.fd_fdstat_set_rights(3, b3, 0), Err(e::NOTCAPABLE));
-    // Opening the folder again, as `.` or by a name, does not bring it back: what is opened has it only if the folder it was opened through does.
     let sub = text(&mut v, 4000, "sub");
     assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, sub), Ok(()));
+    let truncate_through = |h: &mut Host, v: &mut Vec<u8>, fd: u32| {
+        let p = text(v, 4000, "a");
+        let r = h.path_open(&mut Mem(v), fd, p, (8, 0), rights::FD_WRITE, 100);
+        if r.is_ok() {
+            let opened = u32_at(v, 100);
+            assert_eq!(h.fd_close(opened), Ok(()));
+        }
+        r
+    };
+    // Before it is given up: what is opened through the folder, `.` or a name, has it too, and truncating works through it.
     for name in [".", "sub"] {
         let again = open(&mut h, &mut v, name, 2, rights::FD_READ).unwrap();
-        let (base, inherit) = rights_of(&mut h, &mut v, again);
-        assert_eq!((base | inherit) & rights::PATH_FILESTAT_SET_SIZE, 0, "{name}");
-        let p = text(&mut v, 4000, "a");
-        assert_eq!(h.path_open(&mut Mem(&mut v), again, p, (8, 0), rights::FD_WRITE, 100), Err(e::NOTCAPABLE), "{name}");
+        let (base, _) = rights_of(&mut h, &mut v, again);
+        assert!(base & rights::PATH_FILESTAT_SET_SIZE != 0, "{name}");
+        if name == "." {
+            assert_eq!(truncate_through(&mut h, &mut v, again), Ok(()));
+        }
         assert_eq!(h.fd_close(again), Ok(()));
     }
-    // The folder that was never narrowed still has it, below as well.
-    let (b4_again, _) = rights_of(&mut h, &mut v, 4);
-    assert_eq!(b4_again & rights::PATH_FILESTAT_SET_SIZE, 0, "a folder for reading never has it");
+    // Giving up the right that a file inherits leaves the folder's own.
+    let inherit = i3 & !rights::FD_FILESTAT_SET_SIZE;
+    assert_eq!(h.fd_fdstat_set_rights(3, b3, inherit), Ok(()));
+    let fd = open(&mut h, &mut v, "a", 8, rights::FD_WRITE).unwrap();
+    assert_eq!(h.fd_close(fd), Ok(()));
+    // Giving up the folder's own, and only it (what is inherited stays as it was): truncating fails, and the right does not come back.
+    assert_eq!(h.fd_fdstat_set_rights(3, b3 & !rights::PATH_FILESTAT_SET_SIZE, inherit), Ok(()));
+    assert_eq!(open(&mut h, &mut v, "a", 8, rights::FD_WRITE), Err(e::NOTCAPABLE));
+    assert_eq!(h.fd_fdstat_set_rights(3, b3, inherit), Err(e::NOTCAPABLE));
+    // Opening the folder again, as `.` or by a name, does not bring it back: what is opened has it only if the folder it was opened through does.
+    for name in [".", "sub"] {
+        let again = open(&mut h, &mut v, name, 2, rights::FD_READ).unwrap();
+        let (base, inherited) = rights_of(&mut h, &mut v, again);
+        assert!(base & rights::PATH_OPEN != 0 && inherited != 0, "it is a folder with rights, {name}");
+        assert_eq!((base | inherited) & rights::PATH_FILESTAT_SET_SIZE, 0, "{name}");
+        assert_eq!(truncate_through(&mut h, &mut v, again), Err(e::NOTCAPABLE), "{name}");
+        assert_eq!(h.fd_close(again), Ok(()));
+    }
 }
