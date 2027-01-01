@@ -7554,7 +7554,13 @@ def std_files_lost_case(elf):
               (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
                 "reopened: error InputOutputError",
                 # The lost write is counted and the descriptor has not said it: an error, once; then ok.
-                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], "run --mem 8M --write /out /bin/files late\r"),
+              # The shell's grants outlive the service, so a program started now has folders again. Its service answers a
+              # write and ends; root says it has restarted the service (it revoked the old one's grants first) before the
+              # program's next write starts with a copy into a buffer that is no longer mapped. The program is still here
+              # afterwards, and the write is EIO: `guarded` recovered the fault (docs/plan-rust-std.md, section 10).
+              (["late: first write ok", "late: waited", "late: second write InputOutputError",
+                "late: still here", posix_said(2, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
@@ -8813,6 +8819,22 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "std-files-lost":
+        if "files: ending after the answer, as the test asks" not in text:
+            problems.append("the file service did not end after its answer")
+        # Its second restart is the `late` program's: root has revoked the ended instance's grants before it says so, so the
+        # program's second write meets a buffer that is gone only if the line stands before that write.
+        restarts = [m.start() for m in re.finditer(r"root: files restarted \(instance ", text)]
+        waited = text.find("late: waited")
+        if len(restarts) < 2 or (waited >= 0 and restarts[1] > waited):
+            problems.append("root had not said that it restarted the file service before `late` wrote again "
+                            "(the 2 s of waiting were not enough): that write did not start with a copy into a buffer that was gone")
+        # The proof: the kernel counts the faults a recovery range took, in the program's exit line. The copy into the buffer
+        # that was gone is the one fault `late` had, taken and recovered.
+        after = text[text.find("late: second write"):] if "late: second write" in text else ""
+        recovered = re.search(r"\[kernel\] files exited, [^\n]*?(\d+) faults recovered", after)
+        if not recovered or int(recovered.group(1)) != 1:
+            problems.append("the kernel did not count one recovered fault in the exit line of `late`: the copy did not fault")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
