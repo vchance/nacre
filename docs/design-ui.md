@@ -3,7 +3,8 @@
 Status: **a design, for the owner to read. Nothing is built and nothing here is approved.** Written 2027-01-01 against
 `c6ebbcf2` (`master`). Claims about the code cite file and line at that commit. No code was compiled or run for this
 text. Marks: **[R]** read in a file named here; **[M]** measured, in a document named here; **[G]** a guess or an
-estimate, with what it rests on; **(not checked)** where I did not look.
+estimate, with what it rests on; **(not checked)** where I did not look. A reviewer read the first version against
+the code; its corrections are taken in, and where a fact is the reviewer's reading and not mine it says so.
 
 The owner's words: "I would like something really cool and unique either by looks or usability like 3d or something",
 then "more uniqueness and real utility", and for the third mockup: yes.
@@ -12,18 +13,25 @@ then "more uniqueness and real utility", and for the third mockup: yes.
 
 **What the person gets.** One screen with two faces. **Work** shows programs' windows, flat. **The space** shows the
 person's folders as slabs, each run of a program as a pane of glass lying on the folder it changed, and each thing a
-program holds as a thread. One key, the Nacre key, goes from Work to the space; no program can see that key, draw in
-the space, or draw over it. Lifting a pane shows the folder as it was before that run. Peeling a pane undoes the run.
-Dropping a folder on a program is the permission; cutting the thread takes it back.
+program holds as a thread. One key, the Nacre key, goes from Work to the space; no program can see that key or draw in
+the space. Lifting a pane shows the folder as it was before that run. Peeling a pane undoes the run. Dropping a folder
+on a program is the permission; cutting the thread takes it back.
 
 **What it is built from.** Almost all of it exists in the text shell today: `run --read/--write`, `access`,
 `changes`, `undo`, `versions`, `restore`, `keep`, `policy allow` (`console/src/shell.rs:33-76`). The space is a
 picture of those commands, not a second system. The shell stays the one program that gives rights.
 
-**Three programs carry it.** The `console` keeps the screen and the keyboard, as today, and **lends** both to a new
-program, `desk`, which puts windows together. The shell draws the space as its own window. The console can take the
-screen back at any moment, and does so by itself when `desk` stops answering, so **the text console is always one key
-away**, with the same shell behind it.
+**Who does what.** The `console` keeps the screen and the keyboard, as today. It **lends** most of the screen to a
+new program, `desk`, which only draws. **Keys and pointer never pass through `desk`**: the console sends them
+straight to the shell while the space is shown, and straight to the program with the focus otherwise. So `desk` can
+give no right and press no key; the worst it can do is draw something false. Against that the console keeps **one
+line at the top of the screen that is never lent**. What that line says, `desk` and programs cannot change: which
+program gets the keys, and the words of every hand-over and every question before the person confirms it.
+
+**The text console is always one key away.** The text key is acted on by the console alone, asking nobody: it takes
+the screen back, takes the terminal back from any program, and the shell's prompt follows within a bounded time,
+whatever `desk`, a program or a long command is doing (1.3). The console also takes the screen back by itself when
+`desk` stops.
 
 **Pixels.** The firmware's picture, drawn by the processor. No graphics driver is needed for anything that carries
 meaning. The laptop will show the mockup's **flat mode**: panes as offset sheets with real transparency, movement of
@@ -32,22 +40,29 @@ any stage planned here: its graphics chips have no driver, and one of them canno
 (`docs/design-shared-groups.md:527`). We have **no measurement** of how fast our screen can be written
 (`docs/realtime.md:263`); stage 0 takes it.
 
-**What does not fit today.** The kernel has 16 domains and 64 threads (`core/src/scheduler.rs:100`, `:109`). The
-all-in-one kernel uses 13 domains before any program (`docs/design-program-limits.md:95-113`). A desktop with eight
-programs, network and USB needs about 26 domains and about 90 thread places. **A desktop kernel without network and
-USB storage fits five to nine programs with no kernel change.** Whether to raise the tables is the owner's decision
-(section 6.3, D1 and D2); nothing here assumes it.
+**What fits today.** The kernel has 16 domains and 64 threads (`core/src/scheduler.rs:100`, `:109`). A desktop
+kernel **without USB and network holds eight programs with no kernel change** and no change to the shell's limit of
+eight. With a USB keyboard and mouse the shell's limit is two today; five would fit the tables after a change of
+constants in our own programs. Everything at once (eight programs, USB, sticks, network) needs about 25 domains and
+about 100 threads and does not fit. Raising the tables is the owner's decision (6.3, D1 and D2); nothing here assumes
+it.
 
 **Not in the mockup's way, honestly.** Handing something to a program that already runs, a pane that fills while the
 program works, and putting back one file of a run are **not built** and are left out of `undo` on purpose
 (`docs/design-run-undo.md:193-198`, `docs/filesystem-service.md:758`). The first stages give: hand-over at the start,
 a pane when the run has ended, and undo of the whole run.
 
-**Changes asked of the owner.** No kernel ABI change and no disk-format change is needed for stages 0 to 7. Every
-change of a limit, a format or a rule is listed once in section 6.3, with an alternative that does without it.
+**Changes asked of the owner.** No kernel ABI change and no disk-format change is needed for stages 0 to 7. One
+small kernel change is needed for the laptop's own pointer (one more interrupt line in a list, D12). Every change of
+a limit, a format or a rule is listed once in section 6.3, with an alternative that does without it.
 
-**Order.** Nine small stages (section 9). Stage 0 is two numbers read from the laptop. Stage 1 is one static picture
-and the key that takes the screen back: small, and it proves the one rule everything else rests on. The first stage a
+**Later: sessions and a lock.** The screen, the focus and the windows belong to a **session**; today there is one.
+The interfaces carry a session's number from stage 1, at the cost of one word, so that a lock screen (a late stage,
+drawn by the console, never by `desk`) and a second person need nothing redone. No user accounts are built or
+designed in detail here (section 8a).
+
+**Order.** Ten small stages (section 9). Stage 0 is two numbers read from the laptop. Stage 1 is one static picture,
+the console's line and the text key: small, and it proves the one rule everything else rests on. The first stage a
 person would use daily is stage 3, text programs side by side in windows.
 
 **Five questions** are at the end (section 10).
@@ -56,25 +71,25 @@ person would use daily is stage 3, text programs side by side in windows.
 
 ### 1.1 The rules
 
-These are the third mockup's behaviour, written as rules. "Needs" names the mechanism; section 2 and 3 describe each.
+These are the third mockup's behaviour, written as rules. "Needs" names the mechanism; sections 2 and 3 describe each.
 
 | # | Rule | Needs | Exists? |
 |---|---|---|---|
 | R1 | **Two faces.** Work: programs' windows. The space: folders, panes, threads, and programs as small live pictures | `desk`; the shell's window | New |
-| R2 | **The Nacre key** goes to the space from anywhere. No program receives it. In the space nothing a program drew is shown except its small picture, greyed and labelled | The console takes the key before anything else sees it | The key exists for text: Ctrl-] (`docs/terminal.md:217-229`) **[R]** |
-| R3 | **Nacre asks only in the space.** "Start it?", "undo this?" are never shown in Work. A question seen in Work is a program's | R2 | The questions exist as text (`docs/design-policy-file.md:38-44`, `docs/design-run-undo.md:119`) **[R]** |
+| R2 | **The Nacre key** goes to the space from Work. No program receives it. In the space nothing a program drew is shown except its small picture, greyed and labelled | The console takes the key before anything else sees it | The key exists for text: Ctrl-] (`docs/terminal.md:217-229`, `user/src/bin/console.rs:46-48`) **[R]** |
+| R3 | **Nacre's words are in the console's line.** Every question ("start it?", "undo this?") and every hand-over is written there before the person confirms. Words anywhere else on the screen are not Nacre's | The console's line (2.2) | The questions exist as text (`docs/design-policy-file.md:38-44`, `docs/design-run-undo.md:119`) **[R]**; the line is new |
 | R4 | **A slab** is a folder the person has handed to something at least once since the start, as it is now | `files` listing | Exists |
 | R5 | **A pane** is one run that was handed something to change. It lies on the folder, clear except over the names it changed | The shell's run records | Exists for the last eight runs, after the run ended (`docs/design-run-undo.md:64-68`) **[R]** |
 | R6 | **Lift** a pane: it and every later pane rise; under it the folder is shown as it was before that run | Opening a folder at an earlier commit (`fs/src/ops.rs:1078`); the run's commit `b` | Exists **[R]** |
-| R7 | **Peel** a pane: the run is undone, after Nacre has shown what it will do and the person said yes | `undo` | Exists (`console/src/shell.rs:44`) **[R]** |
+| R7 | **Peel** a pane: the run is undone, after Nacre has said what it will do and the person said yes | `undo` | Exists (`console/src/shell.rs:44`) **[R]** |
 | R8 | **Undo is not a trial.** The pane says so where it is peeled. What a program sent or copied elsewhere stays | Words | Exists in `help` (`docs/design-run-undo.md:171-175`) **[R]** |
 | R9 | **A thread** joins a program to what it holds: thin for read, thick for change | `access` (`console/src/shell.rs:47`) | Exists **[R]** |
-| R10 | **Hand-over**: drop a folder or file on a program, on "read" or "change". That is the whole permission | What `run --read/--write` does (`shell.rs:65-66`) | Exists **at a program's start** **[R]** |
-| R11 | **Cut a thread**: the program loses the thing at once | `UNDERIVE` (`files/src/service.rs:1556`) | In the service; the shell calls it only when a program ended (`docs/design-run-undo.md:64-65`). A command to do it sooner is small |
+| R10 | **Hand-over**: drop a folder or file on a program, on "read" or "change", and confirm the words in the console's line with one key | What `run --read/--write` does (`shell.rs:65-66`) | Exists **at a program's start** **[R]** |
+| R11 | **Cut a thread**: the program loses the thing at once, and the run's record is closed at that moment | `SYNC`, then `UNDERIVE` (`files/src/service.rs:1556`) | In the service; the shell does both only when a program ended (`docs/design-run-undo.md:64-65`). A command to do it sooner is small |
 | R12 | **A kept hand-over** is a chip; pressing it runs that program with those things, and is refused if the program file changed | `policy allow` (`shell.rs:76`) | Exists **[R]** |
 | R13 | **Flat mode** shows the same stack as offset sheets, with no movement that is not needed | Section 3 | It is the only mode on the firmware's picture |
 | R14 | **Everything works from the keyboard alone** | Section 4.4 | Nacre has no pointer driver at all today |
-| R15 | **The text console is one key away**, and comes by itself when the screen program fails | Section 2.7 | The console exists; lending the screen is new |
+| R15 | **The text console is one key away**, and comes by itself when the screen program fails | Section 1.3 | The console exists; lending the screen is new |
 | R16 | **Versions** of one file are the shell's `versions` and `restore`, shown in the space on the file's row | `console/src/shell.rs:33-34` | Exists **[R]** |
 | R17 | **The hour is said only when known.** Panes are ordered by checkpoint number; a doubtful hour is shown as such | `docs/design-time.md` section 2 | The states exist; whether `versions` marks them **(not checked)** |
 
@@ -85,6 +100,7 @@ These are the third mockup's behaviour, written as rules. "Needs" names the mech
 | The scene tilted in perspective, panes rising towards the eye | Not on the firmware's picture at the screen's full size (section 3.3). Flat mode instead | Only with a graphics driver, and none is planned for the laptop (3.5) |
 | The moving shell background | A still picture, made once at start | With a graphics driver |
 | Soft shadows under every slab | Drawn once into the still background; a moving pane has a plain edge | Stage 8 tries a cheap shadow |
+| "The drop is the whole permission", with nothing to confirm | One key more: the words in the console's line are confirmed (2.6). This is the price of `desk` not being trusted with the person's hand | — |
 | A pane that fills while the program works | Not available: the run record is made when the run has ended (`docs/design-run-undo.md:64-65`), and "a run still going" is left out (`:198`) | Needs D8 |
 | "Put back" for one file of a run | Not available: "picking single changes out of a run" is left out (`docs/design-run-undo.md:197`). `restore <file>` does it for one file by hand | Needs D8 |
 | Dropping a folder on a program that already runs | Not available: passing a grant to a running program is not built (`docs/filesystem-service.md:758-763`) | Needs D7 |
@@ -94,17 +110,36 @@ These are the third mockup's behaviour, written as rules. "Needs" names the mech
 
 ### 1.3 The text console always remains
 
-- The console program is not replaced. It keeps the keyboard, the serial port and the screen's memory, and lends the
-  screen (section 2.2).
-- **One key** returns the whole screen to text, from any state. It is taken by the console before `desk` sees it
-  (proposed: Ctrl-\\, question 1).
-- The console takes the screen back **by itself** when `desk` has not said it is alive for two seconds, when `desk`
-  ends, or when `desk` was restarted too often (2.7).
-- The serial port carries the text console throughout, as now, whatever the screen shows.
-- A kernel crash takes the whole screen, white on red, as now (`kernel/src/arch/x86_64/screen.rs:242`,
-  `docs/terminal.md:477-480`) **[R]**.
-- The shell behind the text console is the same shell that draws the space. Every command works there: `list`, `end`,
-  `access`, `undo`. So a person is never left with a screen they cannot act on.
+**One key, the text key, always ends at the shell's prompt in text.** These are the rules that make it so.
+
+1. **The console acts on the text key alone.** It asks nobody and waits for nobody. It revokes `desk`'s screen
+   (2.2), draws its text from the cells it keeps, and takes the terminal back from any foreground program, exactly as
+   Ctrl-] does today (`docs/terminal.md:217-229`). Pressed again at the prompt, it gives the screen back to `desk`.
+2. **The console never calls `desk`** and never waits for room in anything `desk` reads. What it tells `desk` (where
+   the pointer is) it writes into a page; whether `desk` reads it is `desk`'s matter.
+3. **Everything the shell asks of `desk` has a deadline** of 50 ms, which a call can carry (`docs/ipc.md` 4.16,
+   "Caller's deadline passes while served: `TIMED_OUT`"). After a timeout the shell stops drawing, says so at the
+   prompt, and goes on as a text shell. The shell never holds a lock of its own while it asks.
+4. **`desk` answers `show` at once** and never holds a call (2.3). Without a screen it draws nothing and still
+   answers.
+5. **A long command of the shell looks for the text key between its steps** and stops at the next one that is safe.
+   An `undo` is a list of transactions (`docs/design-run-undo.md`, section 4) and stops between two; a copy stops
+   between two files. Which of today's long commands already look for a key, and how long their longest step is,
+   **(not checked)**: it is stage 1's first reading task, and a command that cannot stop in a second gets a step
+   that can.
+6. **On the text face and on the serial port, Ctrl-] does what it does today**: it takes the terminal back from a
+   program that will not give it. Nothing of that is taken away.
+7. The console takes the screen back **by itself** when `desk` has not counted for two seconds (2.7), when `desk`
+   ends, or when `desk` was restarted too often.
+8. A kernel crash takes the whole screen, white on red, as now (`kernel/src/arch/x86_64/screen.rs:242`,
+   `docs/terminal.md:477-480`) **[R]**.
+
+The shell behind the text console is the same shell that draws the space. Every command works there: `list`, `end`,
+`access`, `undo`. So a person is never left with a screen they cannot act on.
+
+What can still keep the prompt away: a fault in the console, in the shell, or in the kernel. Those three are trusted
+for this today, and the design adds no fourth. Once there is a lock (8a), the text key leads to the lock's question
+first and then to the prompt.
 
 ## 2. The window system
 
@@ -112,135 +147,196 @@ These are the third mockup's behaviour, written as rules. "Needs" names the mech
 
 | Program | New? | Holds | Cannot |
 |---|---|---|---|
-| `console` | exists (`user/src/bin/console.rs`) | The screen's memory, the keyboard, the serial port, as now; new: the built-in pointer (4.2) | Read files, reach the network |
-| `desk` | **new** | The screen **lent** by the console; an input stream from the console; one endpoint that window programs call; for each window, that program's picture, read-only | Read files, reach the network or a device, start programs, give rights. It never holds a capability to the file service |
-| `shell` | exists; grows a window | What it holds today: the files with history, the console, the programs it started. New: a window from `desk` marked as Nacre's own | Draw outside its window |
-| `term` | **new** | One window for each text program shown; it serves each the console's protocol | Read files; see keys unless one of its windows has the focus |
+| `console` | exists (`user/src/bin/console.rs`); grows | The screen's memory, the keyboard, the serial port, as now. New: its own line at the top; the built-in pointer (4.2); for each window, that program's event ring; a small table from the shell of where the windows are and which has the focus; the text last copied | Read files, reach the network |
+| `desk` | **new** | The screen below the console's line, **lent**; one endpoint that window programs and the shell call; for each window, that program's picture, read-only; a page the console writes the pointer's place into, read-only | **Receive or send a key or a pointer event; give a right; answer a question.** Read files, reach the network or a device, start programs |
+| `shell` | exists; grows | What it holds today: the files with history, the console, the programs it started. New: it is the **window manager**: it decides where windows are and which has the focus, and tells the console and `desk`. It draws the space as a window of its own | Draw outside its window or in the console's line except through the console |
+| `term` | **new** | One window for each text program shown; it serves each the console's protocol, and gets the keys of its windows from the console | Read files. It sees every key typed into its windows, and could type into them: it is trusted **for the text programs it shows**, which are programs the one shell started with the rights the person gave. It shows no shell (5.3) |
 | `usbmouse` | **new**, stage 5 | One pipe session to `xhci`, one capability that may send pointer reports to the console | Anything else (as `usbkbd`, `user/src/bin/usbkbd.rs:6-9`) |
-| a program with a window | | What it was handed, and one capability to `desk` badged as its window | See below, 2.5 |
+| a program with a window | | What it was handed; one capability to `desk` badged as its window; one to the console badged the same | See 2.5 |
 
-`desk` is trusted **for what is shown and for which window gets the keys**, and for nothing else. A fault in it can
-show a wrong picture or send a key to the wrong window. It cannot read a file, and it cannot give a right: every
-hand-over is done by the shell, which shows it in its own window.
+**`desk` is trusted for the picture and for nothing else.** It holds no key, no pointer button, no file and no
+right. A faulty or taken-over `desk` can draw anything below the console's line: a wrong name on a folder, a window
+that is not there, a fake question. What it cannot do is make any of that count: only a key from the console to the
+shell does, and the shell's words for what that key will do are in the console's line (2.2, 2.6).
 
-The shell is already trusted with the person's rights. Making the space its window adds no new holder of rights.
-That is why the space is not a program of its own (question 2).
+The shell is already trusted with the person's rights. Making it the window manager and the drawer of the space adds
+no new holder of rights (question 2). It adds work to the shell: it has to take keys for the space and draw while a
+program runs or a long command of its own works. Today it waits for one foreground program and looks every 20 ms
+(`docs/terminal.md:209-213`, `user/src/bin/shell.rs:80-82`). That becomes a loop over events, with a thread for the
+window that holds no lock of the command in progress. This is real work; it is counted in stages 3 and 6.
 
 ### 2.2 Who owns the screen
 
 The root task gives the console the screen's memory and its size today (`user/src/bin/root.rs:1204-1213`), and the
 console maps it write-combining and only writes it (`user/src/bin/console.rs:236-292`) **[R]**.
 
-**New: lending.** The console derives a capability to that memory and gives it to `desk`, as the shell lends the
-console to a program (`docs/terminal.md:209-213`). To take the screen back it revokes the derived capability.
-Revoking device memory unmaps it everywhere, with the other cores told (`docs/devices.md:20-23`) **[R]**. Then it
-draws its text again from the cells it keeps.
+**The console's line.** The top of the screen, two lines of text high, belongs to the console and is never lent. The
+console writes it from two sources only: its own knowledge (which face is shown, which window it sends keys to) and
+what the shell says over the shell's own console capability. It shows, left to right:
+
+- the face: `text`, `work` or `space` (later also `locked`, 8a);
+- who gets the keys: `keys: program "edit"`, with the name the shell started it by, always in quotes after the word
+  `program`, or `keys: Nacre` without quotes, which no program's name can imitate;
+- Nacre's words, when there are any: the hand-over or question to confirm (2.6);
+- the clock's state, and a mark while copied text is held.
+
+For that, the root task makes **two** device-memory objects from the screen's range: the first pages for the line,
+the rest for lending. Rows do not end on page borders, so the line is rounded up to whole pages and the console draws
+a rule over the part of a row that is left. At 1920 pixels wide and the console's doubled font, two lines are 64 rows
+of 7,680 bytes: 120 pages exactly. Whether the root task can make two objects over one device's adjoining ranges
+**(not checked)**; if it cannot, see D14.
+
+**Lending.** The console derives a capability to the lower object and gives it to `desk`, as the shell lends the
+console to a program (`docs/terminal.md:209-213`). To take the screen back it revokes what it derived. `REVOKE`
+removes the derived capability and its mappings, and "the revoked capability's own mappings stay"
+(`core/src/scheduler/revoke.rs:125`; the reviewer's reading), so the console keeps its own view. It works in steps of
+a bounded number of pages, so a large screen takes several steps. Then the console draws its text again from the
+cells it keeps. No kernel change.
 
 - `desk` must expect its mapping to vanish. It draws through a guarded copy, as a service reads a client's ring
-  (`docs/ipc.md:620-627`), and asks the console for the screen again when told it may.
-- Whether a second program's mapping of that memory is write-combining too **(not checked)**: the kernel sets it for
-  "the screen's whole pages" (`docs/terminal.md:483-485`). If it is not, drawing is many times slower, and the kernel's
-  mapping rule is what would change (D4b).
+  (`docs/ipc.md:620-627`).
+- **`desk`'s view is write-combining too**: the kernel sets it by the memory's address, "the same for every view,
+  the kernel's and a program's" (`kernel/src/arch/x86_64/paging.rs:45-51`) **[R]**.
 - **The kernel's strip stays.** The kernel keeps five lines at the bottom for its own messages
-  (`docs/terminal.md:473-477`) and gives the console only the part above (`abi/src/lib.rs:1645-1648`). `desk` gets the
-  same part. So a desktop has five lines of kernel text under it. Changing that is a kernel change (D4a); this design
-  does not need it.
+  (`docs/terminal.md:473-477`) and gives the console only the part above (`abi/src/lib.rs:1645-1648`). So a desktop
+  has the console's line above it and five lines of kernel text under it. Changing the strip is a kernel change
+  (D4); this design does not need it.
 
 ### 2.3 How a program gets a window
 
 The pattern is the console's stream (`docs/design-console-stream.md:20-32`): the program allocates memory from its own
 budget and hands a capability to it over a capability it was lent. No kernel change and no new right.
 
-1. **At its start** the program is given one capability to `desk`'s endpoint, with `GRANT`, badged with its window's
-   number. Who starts it decides: `run --window`, or a policy's `window` line (2.6). A program without it has no way to
-   ask for a window.
-2. **`open`**: the program allocates two memory objects and sends both.
-   - *The picture*: width by height pixels of four bytes, rows one after another. `desk` gets it **read-only**.
-   - *The events*: one page of header and a ring of 64-byte records. `desk` writes it; the program reads it.
+1. **At its start** the program is given two capabilities with `GRANT`, both badged with its session's and its
+   window's number (8a; the session is 0 today): one to `desk`, one to the console. Who starts it decides:
+   `run --window`, or a policy's `window` line (2.6). A program without them has no way to ask for a window. The
+   shell tells the console and `desk` of the new window, its place and its name.
+2. **The picture goes to `desk`.** The program allocates width by height pixels of four bytes, rows one after
+   another, and sends it with `open`. `desk` gets it **read-only**, checks the size against the object, and maps it
+   with an unmap notice. The size comes from the shell's placing, in the answer.
+3. **The event ring goes to the console.** One page of header and a ring of 64-byte records, handed over exactly as
+   a stream is. The console writes it; the program reads it.
 
-   `desk` checks the sizes against the objects, maps both with an unmap notice, and answers with the place and size it
-   gave the window. A message carries four words and four capabilities (`abi/src/lib.rs:27`, `docs/ipc.md:207-218`,
-   `:449-450`), which is enough: sizes go in the words, everything longer in the events page.
-3. **`show (x, y, width, height)`**: the program says which part of its picture changed. **`desk` answers when that
-   part is on the screen**, or at the next frame if it is hidden. So a program can show at most one change a frame, and
-   a program that draws without end waits instead of making `desk` work.
-4. **Damage.** `desk` keeps, for the whole screen, the rectangles that changed since the last frame, and draws only
-   those. It keeps **no copy** of a window's picture: when a window is uncovered it reads the program's memory again. A
-   program that is half way through drawing may then show a half-drawn picture **of itself**, and of nothing else. The
-   drawing library draws into a second buffer of the program's own and copies whole rows, so this is rare; the cost is
-   the program's.
-5. **Frames.** There is no signal from the firmware's picture when the display begins a new frame, so `desk` paces
+   A message carries four words and four capabilities (`abi/src/lib.rs:27`, `docs/ipc.md:207-218`, `:449-450`), which
+   is enough for each.
+4. **`show (x, y, width, height)`**: the program says which part of its picture changed. `desk` notes it and
+   **answers at once**. When that part is on the screen, or at the next frame if it is hidden or there is no screen,
+   `desk` signals the program's notification. The library does not send the next `show` before the signal. A program
+   that sends more anyway has them merged into one rectangle; it cannot make `desk` work more than once a frame.
+5. **Damage.** `desk` keeps, for the whole screen, the rectangles that changed since the last frame, and draws only
+   those. It keeps **no copy** of a window's picture: when a window is uncovered it reads the program's memory again.
+   A program that is half way through drawing may then show a half-drawn picture **of itself**, and of nothing else.
+   The drawing library draws into a second buffer of the program's own and copies whole rows, so this is rare; the
+   cost is the program's.
+6. **Frames.** There is no signal from the firmware's picture when the display begins a new frame, so `desk` paces
    itself with the clock: one frame every 16.7 ms while something changes, none while nothing does. The console paces
    its text the same way (`docs/terminal.md:517-521`). Tearing across a rectangle that is being copied is possible and
    is accepted.
-6. **Resize.** `desk` writes an event with the new size. The program allocates a picture of that size and sends
-   `open` again; the old one is unmapped. Until it does, its old picture is shown at its old size, cut or padded. The
-   most a picture can be is the screen.
-7. **`close`**, or the program ends: section 2.7.
+7. **Resize.** The shell decides the new size and tells the console and `desk`; the console writes an event. The
+   program allocates a picture of that size and sends `open` again; the old one is unmapped. Until it does, its old
+   picture is shown at its old size, cut or padded. The most a picture can be is the lent screen.
+8. **`close`**, or the program ends: section 2.7.
 
 `desk` runs with a CPU budget and period of its own (`docs/realtime.md:311-330`, built): for example 6 ms in each
-16.7 ms on one core. A program that spins cannot then keep the screen from being drawn. The numbers come from stage 0.
+16.7 ms on one core, so that it cannot starve others and a spinning program cannot starve it. The numbers come from
+stage 0; what such a budget does to the times is in 3.2.
 
 ### 2.4 Input and focus
 
 ```
-keyboard ─▶ console ──(Nacre key, text key, scroll-back: kept)──▶ desk ──▶ the window with the focus
-pointer  ─▶ console ─────────────────────────────────────────────▶ desk ──▶ the window under the pointer
+keyboard ─▶ console ─┬─ text key: acted on by the console itself
+pointer  ─▶ console  ├─ Nacre key, window chords, everything while the space is shown ──▶ shell
+                     └─ the rest ──▶ the event ring of the window with the focus (keys)
+                                      or of the window under the pointer (pointer)
+                     (the pointer's place is also written into a page that desk reads, to draw the arrow)
 ```
 
 - **The console reads every key first**, as now: the built-in keyboard itself (`docs/terminal.md:565-576`), a USB
   keyboard through `usbkbd`, which holds only the capability that may send keys (`user/src/bin/usbkbd.rs:6-9`).
-  It keeps the Nacre key and the text key and passes the rest to `desk` as press and release codes.
-- **One window has the focus.** Keys go to it and to no other. `desk` itself keeps a few chords: next window, close,
-  move, resize, copy, paste (4.4). A program cannot ask for a key that is not given to it, and cannot ask which window
-  has the focus.
-- **The pointer's place is told only to the window under it**, in that window's own coordinates, and only while it is
-  inside or a button that went down inside is still held. No program learns where the pointer is otherwise.
-- **Focus follows a press** of a pointer button, or the next-window chord. A program cannot take the focus. A new
-  window gets it only if the person started that program from the space in the last moment; otherwise it opens behind.
-- Events are written into the window's events ring and its program is signalled. A full ring drops pointer moves
-  first, never a key release.
+- **Nothing goes through `desk`.** The console writes events straight into a program's ring, or sends them to the
+  shell over the connection the two have today.
+- **While the space is shown, every key and every pointer event goes to the shell** and to no program.
+- **In Work, keys go to the one window with the focus.** The console knows which from the shell, and shows it in its
+  line. A program cannot ask for a key that is not given to it, and cannot ask which window has the focus.
+- **The pointer's place is told only to the window under it**, in that window's own coordinates, and only while it
+  is inside or a button that went down inside is still held. The console finds the window in the table the shell
+  gave it: at most sixteen rectangles in order. No program learns where the pointer is otherwise.
+- **Focus follows a press** of a pointer button, or the next-window chord. The console tells the shell; the shell
+  decides and tells the console and `desk`. A program cannot take the focus. A new window gets it only if the person
+  started that program from the space in the last moment; otherwise it opens behind.
+- **Window chords** (next window, close, move, resize, copy, paste: 4.4) are kept by the console and sent to the
+  shell. No program receives them.
+- **A full ring.** The console drops pointer moves first. If there is still no room it writes nothing more until
+  there is, and then writes one record "events were lost: treat every key and button as up". A program that does not
+  read its ring harms only itself. The console never waits for a program.
+- The shell's table and `desk`'s picture can differ for a moment, or for good if `desk` lies. Then a press lands
+  where the **shell** says the window is. The console's line names the window that has the keys, whatever the
+  picture shows.
 - The US layout only, as now (`docs/terminal.md:569`). Events carry the key's code and the character the layout gives.
+
+This grows the console by a table, a hit test and the writing of rings: a few hundred lines **[G]**, pure and
+host-tested like its keyboard code.
 
 ### 2.5 What a program with a window cannot do
 
 | It cannot | Because |
 |---|---|
-| Read another window's picture, or the screen | `desk` holds the pictures read-only and gives no pixels to anyone. There is no call that answers pixels. A screenshot is the shell's (7.4) |
-| See keys meant for another window, or the Nacre key | 2.4. The console takes the Nacre key before `desk` (`docs/terminal.md:217-229` is the rule for text today) |
+| Read another window's picture, or the screen | `desk` holds the pictures read-only and gives no pixels to anyone. There is no call that answers pixels. A screenshot is the shell's (section 7) |
+| See keys meant for another window, the Nacre key, the text key or a window chord | 2.4: the console sends keys to one ring only |
 | Learn where the pointer is outside its window | 2.4 |
 | Draw outside its window | `desk` copies only from the program's picture into the window's rectangle |
-| Draw the frame | The frame, the name on it and the tabs of what the program holds are drawn by `desk` from what the **shell** told it. The name is the one the shell lists the program by. A program may set a second line of text **inside** its own picture |
-| Cover the whole screen | A window never covers the top line, which `desk` draws: the name of the program with the focus, and the clock's state. "Full size" is the screen less that line and the kernel's strip |
-| Show a question that looks like Nacre's **and pass the check** | R3: Nacre asks only in the space. In Work a program can paint anything inside its window, also a copy of a frame. The person's check is the Nacre key: in the space no program's drawing is shown except as a small grey picture. This has to be taught once, at first start |
-| Move, raise or hide a window, its own or another's | Only `desk`, by the person's chord or pointer |
+| Draw in the console's line | Neither it nor `desk` has that memory (2.2) |
+| Draw the frame | The frame and the tabs of what the program holds are drawn by `desk` from what the **shell** told it. A program may set a second line of text **inside** its own picture |
+| Pass itself off as Nacre **to a person who reads the console's line** | R3. A program can paint anything inside its window, also a copy of a question or of the whole space. The line then still says `work` and `keys: program "…"`. This has to be taught once, at first start |
+| Have a "yes" typed into it count as Nacre's | Keys typed in Work go to the program, never to the shell. A real question is asked with `keys: Nacre` |
+| Move, raise or hide a window, its own or another's | Only the shell, by the person's chord or pointer |
 | Read or set what was copied | 2.6: only by the person's copy and paste chords |
-| Keep `desk` busy | 2.3, point 3: one `show` a frame; and `desk`'s own CPU budget |
+| Keep `desk` or the console busy | 2.3, point 4; 2.4, a full ring |
 
 ### 2.6 Hand-over by the person's gesture
 
-**A file or folder.** In the space the person drops a folder on a program, on "read" or "change"; from the keyboard:
-Enter on the folder, then on the program's half (4.4). The shell then does exactly what the typed line would do:
-`run --read PATH /program` or `run --write PATH /program`, through the one path to a start that exists
-(`docs/design-policy-file.md:127-131`). The gesture is inside the shell's own window, so no other program can make
-it or see it. Nothing is asked: the drop is the answer. A policy file is different: it was written by somebody else,
-so its question stays (R3).
+**A file or folder.** In the space the person picks a folder and then a program's "read" or "change" half, by
+dragging or by keys (4.4). These events came from the console to the shell; no program and no `desk` made them. The
+shell then writes its words into the console's line:
+
+```
+space   keys: Nacre   give /notes to program "edit", to change?   Enter: yes   Esc: no
+```
+
+Enter does exactly what the typed line would do: `run --write /notes /edit`, through the one path to a start that
+exists (`docs/design-policy-file.md:127-131`).
+
+**What the person sees that `desk` cannot falsify:** the folder's path, the program's name, and "read" or "change",
+in the line, before the key. If a lying `desk` drew another name on the slab, the line shows the true one, and Esc
+leaves. **What remains:** a person who presses Enter without reading the line gives what the shell selected, which
+may not be what `desk` showed. A path too long for the line is shortened in the middle with a mark, and the question
+then goes to the text face instead.
+
+**A yes or no question** (a policy's "start it?", what an `undo` will put back and leave) is longer than a line. The
+line says `Nacre asks: undo run 3 (7 changes)?  Enter: read it`. Enter makes the console take the whole screen as
+text; the shell prints the question as it does today and reads `yes` there; then the screen goes back. So **a
+question is read and answered on the text face**, where `desk` has no memory to draw in. What remains: `desk` can
+draw a fake question in the space. It gets no answer, because the keys go to the shell, which is not asking; the
+line shows no `Nacre asks`.
 
 - **At the start only, at first.** A program that already runs keeps what it was started with. Dropping something
   on it offers "start it again with this too". Handing to a running program needs D7.
-- **Cutting a thread** ends the grant (R11). For a program that was handed one thing this is close to `end`; the
-  difference is that its window stays with what it last drew, and the shell says what it lost.
+- **Cutting a thread** (R11): the shell closes the run's record first (`SYNC`, then `UNDERIVE`, which also answers
+  who else wrote: `docs/design-run-undo.md:64-65`), so the pane appears and can be peeled. The program's window
+  stays with what it last drew, and the line says what it lost. It is confirmed in the line like a hand-over.
 
-**Text (copy and paste).** There is no clipboard that programs can read.
+**Text (copy and paste).** There is no clipboard that programs can read. The console holds the text.
 
-1. The person presses the copy chord. `desk` writes a "copy asked" event to the window with the focus.
-2. That program may answer with up to 64 KiB of text in a page it shares with `desk`. `desk` copies it out.
-3. The person presses the paste chord in some window. `desk` writes the text into a page of that window and sends
-   "pasted".
+1. The person presses the copy chord. The console writes "copy asked" into the ring of the window with the focus.
+2. That program may answer over its console capability with up to 64 KiB of text in a page, as a stream is handed.
+   The console copies it out and shows a mark in its line.
+3. The person presses the paste chord in some window. The console writes the text into a page of that window and
+   sends "pasted".
 
-A program never learns that something was copied elsewhere, and cannot paste by itself. What was copied is in
-`desk`'s memory and is shown, shortened, in the top line while it is held; it is dropped at the text key, at a
-restart of `desk`, and after ten minutes.
+A program never learns that something was copied elsewhere, and cannot paste by itself. The text is dropped at a
+restart of the console, at a lock, and after ten minutes. Into a text window, `term` passes only printable
+characters, with tabs and line ends turned into spaces: no Enter, no Esc, no control byte. So pasted text cannot run
+a command by itself.
 
 **A file, out of a program** (saving to a place the program was not handed): not in this design. A program writes
 where it was handed.
@@ -261,18 +357,17 @@ one run. This is D5.
 
 | Dies | What the person sees | What happens |
 |---|---|---|
-| A program with a window | Its window goes; the shell says how it ended, as now | Its budget is destroyed; its picture is unmapped from `desk`, which is told by the unmap notice (`docs/ipc.md:620-627`, `:642`) and removes the window. If it was handed something to change, its pane appears now |
-| `desk` hangs (no word for 2 s) | Text: `the screen program does not answer`, and the shell's prompt | The console revokes the screen and draws its text (2.2). The supervisor ends `desk`, destroys its budget and starts a new one, as for a driver (`docs/design-restart.md:17-24`). After the restart the console says so and the text key goes back |
-| `desk` ends or faults | The same | The same. Programs get `GONE` on their next call; the library opens the window again through the same endpoint, which the supervisor keeps open (`docs/design-restart.md:25-29`), with the **same picture**, so a window comes back with what it showed |
+| A program with a window | Its window goes; the shell says how it ended, as now | Its budget is destroyed; its picture is unmapped from `desk` and its ring from the console, which are told by the unmap notice (`docs/ipc.md:620-627`, `:642`). If it was handed something to change, its pane appears now |
+| `desk` hangs | Text: `the screen program does not answer`, and the shell's prompt | `desk` adds one to a counter in a page the console can read, at least twice a second. When it has stood for 2 s the console revokes the screen and draws its text (2.2), and signals a notification the root task gave it for this. The root task, as supervisor, ends `desk`, destroys its budget and starts a new one, as for a driver (`docs/design-restart.md:17-24`). The notification is a new arrangement between two of our programs; no kernel change |
+| `desk` ends or faults | The same | The root task sees the end as it sees a driver's (`docs/design-restart.md:128`). Programs get `GONE` on their next call; the library opens the window again through the same endpoint, which the supervisor keeps open (`docs/design-restart.md:25-29`), with the **same picture**, so a window comes back with what it showed. Keys were never `desk`'s, so typing into the focused program went on meanwhile |
 | `desk` restarts 5 times in 10 minutes | Text, and it stays text | The rule of `docs/design-restart.md:59-60`. Programs keep running without windows; `list`, `end`, `undo` work |
 | `term` | The text windows go; their programs get the console's answer for a lost console | Restarted by the supervisor. Whether the programs can be given the new one **is not designed here**: at first they are ended, and the shell says so |
-| The shell | Work stays; the space is empty | What the root task does when the shell ends **(not checked)**. The run records are in the shell's memory (`docs/design-run-undo.md:67`), so the panes are lost; the files are not. To be decided in stage 6 |
-| The console | The kernel's strip and the serial port | What the root task does when the console ends **(not checked)**. It should be restarted like a driver, since the root task can make its capabilities again; that is stage 1's question to answer by reading, not by guessing |
+| The shell | Work stays, with no way to move a window; the space is empty | What the root task does when the shell ends **(not checked)**. The run records are in the shell's memory (`docs/design-run-undo.md:67`), so the panes are lost; the files are not. To be decided in stage 6 |
+| The console | The kernel's strip and the serial port | What the root task does when the console ends **(not checked)**. It should be restarted like a driver, since the root task can make its capabilities again; stage 1 answers it by reading, not by guessing |
 | `usbmouse`, `xhci` | The pointer stops; the keyboard works | Meant to be restarted by `usbroot`, which starts them; how it restarts its children today **(not checked)** |
 | A graphics driver, later | Text on the serial port; the screen may be black | 3.5: with a driver that sets its own mode the firmware's picture is gone, so the fallback is a restart of the driver. On the laptop there is no such driver |
 
-A restart of `desk` loses: the order and places of windows (unless the shell told `desk` and tells it again; it
-does, for the windows it started), and what was copied.
+A restart of `desk` loses nothing the person made: places and focus are the shell's, copied text is the console's.
 
 ## 3. Pixels
 
@@ -281,13 +376,12 @@ does, for the windows it started), and what was copied.
 - On x86-64 the kernel and the console draw text into the picture the firmware left; on Arm there is only a serial
   port (`ARCHITECTURE.md:202`) **[R]**. So **this design is x86-64 only** until stage 9.
 - The picture is 32 bits a pixel; its size and the pixels in a line come from the firmware; the mode is never
-  changed (`docs/hardware.md`, "The screen is only the mode the firmware set") **[R]**. One object of device memory
-  covers at most 64 MiB, which holds 5120 by 2880 pixels (`abi/src/lib.rs:1362-1365`) **[R]**.
+  changed (`docs/hardware.md:228`) **[R]**. One object of device memory covers at most 64 MiB, which holds 5120 by
+  2880 pixels (`abi/src/lib.rs:1362-1365`) **[R]**.
 - The console writes it 64 bits at a time, in rising order, and never reads it (`docs/terminal.md:513-517`) **[R]**.
 - **Programs are built without floating point or vector registers**: "the programs are built soft-float, so the
   compiler never touches xmm registers" (`user/src/simd.rs:1-5`) **[R]**. So every pixel is made with whole-number
-  arithmetic, one at a time. Changing that is a build decision with a cost at every switch between programs; it is
-  not proposed here.
+  arithmetic, one at a time. Changing that is D11; it is not proposed here.
 
 ### 3.2 The cost, worked out
 
@@ -318,8 +412,9 @@ Rates, all **[G]**, from general knowledge of such processors and not from any r
 | Blur (three passes of a box) | 50 million pixels/s | 41 ms | 184 ms |
 
 So **no frame may touch every pixel**. The design rests on damage: draw what changed, and keep what changes small.
+Times below are of work on one core.
 
-| What changes | Pixels touched (1920 by 1080) | Time **[G]** | Frames a second |
+| What changes | Pixels touched (1920 by 1080) | Work **[G]** | Frames a second |
 |---|---|---|---|
 | A key typed in a window: one line of text | 0.02 million | under 1 ms | 60 |
 | A window of 800 by 600 that draws all of itself | 0.5 million | 2 ms to copy | 60 |
@@ -328,8 +423,12 @@ So **no frame may touch every pixel**. The design rests on damage: draw what cha
 | Going from Work to the space: everything once | 2 million, some blended | 15 to 25 ms | one frame, a cut and no slide |
 | The same on 3840 by 2400 | 9 million | 70 to 110 ms | a visible step, once |
 
+**With a budget, work is not time by the clock.** If `desk` may run 6 ms in each 16.7 ms (2.3), 15 to 25 ms of work
+take 40 to 70 ms, and 70 to 110 ms take 200 to 300 ms. The small changes in the first four rows fit inside one
+period. So the budget is chosen after stage 0, and may be larger while a face is changed.
+
 On a 3840-wide screen everything is drawn at twice the size, as the console does its font
-(`docs/terminal.md:546-548`), so a window has four times the pixels. That is where the budget is tightest, and stage 0
+(`docs/terminal.md:546-548`), so a window has four times the pixels. That is where it is tightest, and stage 0
 decides whether such a screen gets 60 or 30 frames a second for moving things.
 
 **Memory.**
@@ -342,10 +441,12 @@ decides whether such a screen gets 60 or 30 frames a second for moving things.
 | The drawing library's second buffer, where used | the same again | the program |
 | A text window: its cells and 480 KiB of scroll-back, as the console (`docs/terminal.md:538-540`) | 0.5 MiB and its picture | `term` |
 | Small pictures of windows in the space | a sixteenth of each window | `desk` |
+| Copied text; the window table | 64 KiB and a page | the console, whose 1 MiB (`user/src/bin/root.rs:1130`) then has to grow (D9) |
 
-A program started by the shell has 2 MiB unless `--mem` says more, and the shell has 64 MiB for all of them on a
-machine of 1 GiB or more, 56 MiB at most for one (`docs/filesystem-service.md:700-702`) **[R]**. Eight programs with
-windows of 800 by 600 need about 8 × (2 + 1.8 + 1.8) = 45 MiB: it fits, just. Larger windows do not (D9).
+A program started by the shell has 2 MiB unless `--mem` says more; the shell has 64 MiB for all of them on a machine
+of 1 GiB or more, and one program 56 MiB at most (`docs/filesystem-service.md:700-702`, `console/src/shell.rs:64`)
+**[R]**. Eight programs with windows of 800 by 600 need about 8 × (2 + 1.8 + 1.8) = 45 MiB: it fits, just. Larger
+windows do not (D9).
 
 ### 3.3 Which effects fit without a graphics driver
 
@@ -357,7 +458,7 @@ windows of 800 by 600 need about 8 × (2 + 1.8 + 1.8) = 45 MiB: it fits, just. L
 | Threads that curve | **Fits**: thin lines, drawn once | Straight lines |
 | Threads that move while a program works | **Fits** if only the dots are redrawn | A still mark on the thread |
 | The pearl edge with its colours | **Fits**: a strip of a made picture | One colour |
-| The tilted scene | **Does not fit** at screen size: 50 to 230 ms a frame | **Flat mode**: each pane offset a few pixels up and left of the one under it. The stack reads the same |
+| The tilted scene | **Does not fit** at screen size: 50 to 230 ms of work a frame | **Flat mode**: each pane offset a few pixels up and left of the one under it. The stack reads the same |
 | The scene following the pointer | **No** | None; it carried no meaning |
 | A pane tipping as it lifts | **Fits for one pane** of 0.1 million pixels: about 3 ms, if the rows are only shortened (no true perspective) | It rises without tipping |
 | The moving background | **No**: every pixel, every frame | A still picture, made once |
@@ -383,6 +484,8 @@ frame = a list of: (picture, the part of it, where on the screen: four corners, 
 - **A later back end** is a driver program. It gets the same list over a ring, and the pictures as memory it may map
   for its device (`docs/iommu.md`; a GPU fits the driver model with nothing new in the kernel, `ARCHITECTURE.md:202-207`).
   It says what it can do: tilted corners, blur, a frame signal, a list of modes. `desk` asks for the tilt only then.
+- With such a driver the console's line has to be kept by the driver's rules and not by memory that is not lent.
+  That is an open point of any later driver, not of this design.
 - Window programs see nothing of this. Their interface is 2.3 whatever draws.
 
 This is a specification only. No driver is proposed for building here.
@@ -405,8 +508,8 @@ keeps to it.
 
 - **As the keyboard is done**: a program of its own, `usbmouse`, with one pipe session to `xhci` and one capability
   that may send reports to the console and read nothing (`user/src/bin/usbkbd.rs:1-14`). Started only for a port the
-  owner named, as `usb-keyboard=` is (`docs/hardware.md`, the options file): `usb-mouse=PORT`. A mouse has the power of
-  the person's hand, so it is not taken from any port.
+  owner named, as `usb-keyboard=` is (`docs/hardware.md:89`): `usb-mouse=PORT`. A mouse has the power of the person's
+  hand, so it is not taken from any port (`docs/design-usb.md:405` says the same of a keyboard).
 - **Boot protocol first**: three bytes, buttons and two movements, with no descriptor to read. The keyboard is done
   this way and has no descriptor parser (`docs/design-usb.md:884-886`). Effort: about half of `usbkbd` (536 lines)
   and of `usb/src/hid.rs` (241 lines). The wheel is not in the boot protocol.
@@ -415,7 +518,7 @@ keeps to it.
   bytes a device chose, so it is pure code with a fuzz target, in `usb/`, as the rest of that crate
   (`docs/design-usb.md:216`). QEMU's tablet gives absolute places and needs this; QEMU's mouse does not.
 - **`xhci` serves three sessions** (`user/src/link.rs:486`): keyboard, stick, network adapter. A mouse is a fourth
-  (D10).
+  (D10), and `usbroot`'s share of domains and threads grows by one program (D13).
 
 ### 4.2 The laptop's own pointer
 
@@ -432,9 +535,12 @@ console leaves it off (`console/src/keyboard.rs:209-216`, `:278`) **[R]**.
 3. If I2C: which function is the I2C controller, and whether the kernel would hand it out
    (`docs/design-shared-groups.md` section 7.1 lists the functions; I did not find the I2C controller's row).
 
-**If PS/2** (stage 4): small. The console turns the second port on, takes its interrupt (one more line from the
-root task), and reads packets of three bytes. Effort: less than the keyboard's 308 lines. A touchpad in this mode
-behaves as a plain mouse: no two-finger scroll.
+**If PS/2** (stage 4): the console turns the second port on and reads packets of three bytes. Effort: less than the
+keyboard's 308 lines. **It needs one kernel change:** the pointer's interrupt is ISA line 12, and the kernel hands
+out only lines 4, 3 and 1 (`kernel/src/arch/x86_64/devices.rs:37`, `IRQS: [u8; 3] = [4, 3, 1]`) **[R]**. A fourth
+entry in that list is not an ABI change, but it is the kernel's, so it is the owner's (D12). Without it the console
+can ask the port on a timer, every 8 ms, which the controller allows; that costs wake-ups and some smoothness. A
+touchpad in PS/2 mode behaves as a plain mouse: no two-finger scroll.
 
 **If only I2C**: large, and not planned here. It needs a driver for the I2C controller, and the touchpad's address
 and interrupt, which the firmware describes in ACPI byte code. Nacre reads ACPI tables (`docs/iommu.md:70`) and has
@@ -446,7 +552,8 @@ file (`touchpad=...`) with the numbers read once in Windows, like the ports.
 - With a plain pointer: press, drag, and a second button. Nothing else is assumed.
 - Two-finger scroll, and a pinch, need a touchpad read in its own mode (I2C, or a maker's PS/2 extension). They are
   extras: every action has a one-button way.
-- The mockup's two drags, a tab away to peel and a folder onto a program, are one-button drags.
+- The mockup's two drags, a tab away to peel and a folder onto a program, are one-button drags. Each ends with the
+  confirming key (2.6); a drag alone changes nothing.
 
 ### 4.4 The keyboard alone
 
@@ -454,22 +561,27 @@ Nacre has no pointer today, so this is the first way, not the second.
 
 | Where | Key | Does |
 |---|---|---|
-| anywhere | the Nacre key | to the space; again: back to Work |
-| anywhere | the text key | the text console; again: back |
+| anywhere | the text key | the text console and its prompt (1.3); at the prompt: back |
+| Work | the Nacre key | to the space |
+| the space | the Nacre key | back to Work |
+| text | Ctrl-] | as today: the terminal back from a program |
 | Work | a chord with Tab | the next window; with Shift, the one before |
 | Work | chords for close, move, resize, then arrows, Enter | as named; Esc leaves it |
 | Work | copy chord, paste chord | 2.6 |
 | the space | arrows | from folder to folder, pane to pane, program to program |
 | the space | Enter on a pane's tab | lift it; again: drop it |
-| the space | Delete on a pane's tab | peel it: Nacre shows what it will undo and asks |
-| the space | Enter on a folder, then on a program's "read" or "change" | hand it over |
-| the space | Delete on a thread | cut it |
+| the space | Delete on a pane's tab | peel it: the line says `Nacre asks`, and the question is read on the text face |
+| the space | Enter on a folder, then on a program's "read" or "change", then Enter for the line's words | hand it over |
+| the space | Delete on a thread, then Enter for the line's words | cut it |
 | the space | Enter on a program | to Work, with that window in front |
+| the space | Delete on a program | end it, or take a text program's terminal back: the line asks which |
 | the space | Enter on a kept hand-over | run it |
 | the space | Esc | drop what is lifted or held |
 
-The chords are `desk`'s and no program receives them. Which keys they are is a small choice to make when stage 2 is
-built; Alt does nothing in the console today (`docs/terminal.md:571-572`), so chords with Alt are free.
+The chords are the console's and the shell's; no program receives them. Which keys they are is a small choice to make
+when stage 2 is built; Alt does nothing in the console today (`docs/terminal.md:571-572`), so chords with Alt are
+free. A text program in a window that will not give its terminal back is dealt with in the space (Delete on it), or
+from the text face with Ctrl-] and `end`, as today.
 
 ## 5. Text, and what programs draw with
 
@@ -477,9 +589,9 @@ built; Alt does nothing in the console today (`docs/terminal.md:571-572`), so ch
 
 - **Today:** Spleen 8x16, ASCII, BSD-2-Clause, in the `font` crate, drawn at one, two, three or four times its size
   by the screen's width (`docs/terminal.md:544-549`, `font/LICENSE-spleen`) **[R]**. The screen shows ASCII only
-  (`README.md`, limits of `full`).
+  (`README.md:191`).
 - **Stages 1 to 7 use Spleen only.** Headings are the same font at twice the size. It is plain, it is ours to ship,
-  and it needs nothing new.
+  and it needs nothing new. The console's line is always Spleen.
 - **Stage 8: one more family, as made pictures.** At build time, on a runner, a tool draws the letters of one font at
   four sizes and two scales into a table of grey values, with each letter's width and the spacing of pairs. Nacre
   then needs no code that reads font files, which is a well-known source of faults. The cost is fixed sizes. The font
@@ -499,7 +611,8 @@ built; Alt does nothing in the console today (`docs/terminal.md:571-572`), so ch
 a nine-part frame. `desk`, `term`, the shell and programs all link the same one. **The tests' reference pictures are
 made by this same code on the host**, so a screen dump can be compared exactly (section 9).
 
-`nacre-window`, on top: `open`, `show`, the events, the second buffer, reopening after a restart of `desk`.
+`nacre-window`, on top: `open`, `show` and its signal, the event ring, the second buffer, reopening after a restart
+of `desk`.
 
 `nacre-ui`, later: a button, a list, a line of text to type in, focus order, and the rules of section 8 built in.
 Programs may do without it.
@@ -509,13 +622,16 @@ Programs may do without it.
 | Kind | How | When |
 |---|---|---|
 | **A Rust program of ours** (`user`) | Links `nacre-window` and `nacre-draw` | Stage 2 |
-| **A Rust std program** (`rust-std/`) | The same crates; they need only the memory and IPC calls std's port already has **(not checked in detail)** | Stage 2 or after |
-| **A C program** (`posix/`; Lua runs, `docs/design-posix.md`) | A C header over the same library, linked in as one static library; later as a shared library "for all" (`docs/design-shared-libraries.md:28`) | After stage 3 |
+| **A Rust std program** (`rust-std/`) | The same crates; they need only the memory and IPC calls std's port already has **(not checked)** | Stage 2 or after |
+| **A C program** (`posix/`; Lua runs, `docs/design-posix.md`) | A C header over the same library, linked in as one static library; later as a shared library shipped with the system, which are "for all" (`docs/design-shared-libraries.md:28`) | After stage 3 |
 | **A WebAssembly program** | WASI has no window interface. At first it is a text program in a text window. Later a host interface of ours in the runner, with the picture copied out of the component's memory at each `show`. It would be a Nacre-only interface | Not in these stages |
 | **An existing text program** | Unchanged. `term` gives it a console: the same protocol (`console::protocol`), the same terminal code (`console/src/terminal.rs`, 543 lines, host-tested), drawn into a window. The shell lends it as it lends the real console | Stage 3 |
 
-The shell itself can run in a text window this way, beside its drawn space. Several text windows at once is the
-first thing that is useful every day.
+**There is one shell, and no shell in a text window.** A second shell would be a second holder of the person's
+rights, with its own undo records. The one shell's prompt is a text pane in the shell's own window, at the foot of
+the space, served by the shell itself with the same terminal code; what is typed there reaches the shell from the
+console, not through `term`. Programs it starts from there get text windows. Several text programs visible at once is
+the first thing that is useful every day.
 
 ## 6. Limits
 
@@ -526,29 +642,43 @@ Read from the code and from `docs/design-program-limits.md:95-113`, whose thread
 | Table | Size | Used by `full` before any program | A desktop adds |
 |---|---|---|---|
 | Domains | 16 (`core/src/scheduler.rs:100`) | 13: root, console, shell, disk driver, files, 3 for the network, 5 for USB | `desk`, `term`: 2. `usbmouse`: 1. Each program: 1. `fetch https://`: 1 while it runs |
-| Threads | 64, of which 59 are given out (`core/src/scheduler.rs:109`, `design-program-limits.md:112`) | about 43, with 4 kept for the shell itself | `desk` 3, `term` 2, `usbmouse` 4; each program's share is 4 |
-| Places in a program's table | 64 (`abi/src/lib.rs:31`) | the shell's fewest free: 33 (`docs/design-one-kernel.md`, 10.4) | `desk`: 3 a window (picture, events, the program's signal). Sixteen windows fit |
+| Threads | 64, of which 59 are given out (`core/src/scheduler.rs:109`, `design-program-limits.md:112`) | about 43, with 4 kept for the shell itself | `desk` 3, `term` 2, `usbmouse` 4 **[G]**; each program's share is 4 |
+| Places in a program's table | 64 (`abi/src/lib.rs:31`) | the shell's fewest free: 33 (`docs/design-one-kernel.md:680`) | `desk`: 2 a window (picture, the program's signal). The console: 2 a window (ring, signal). Sixteen windows are 32 places in each; the console's free places today **(not checked)** |
 | DMA spaces | 8 (`abi/src/lib.rs:1020`) | 3 | none; a graphics driver later: 1 |
-| Boot images | 24 (`abi/src/lib.rs:1655`) | 18 | `desk`, `term`, `usbmouse`: 21 |
+| Boot images | 24 (`abi/src/lib.rs:1655`) | near 19 (`docs/design-wasm-direct.md:309`, itself a guess) | `desk`, `term`, `usbmouse`: 22 |
 | A message | 4 words and 4 capabilities (`abi/src/lib.rs:27`) | | enough (2.3) |
 | `xhci` sessions | 3 (`user/src/link.rs:486`) | 3 | a mouse is a fourth |
+| Programs the shell runs at once | 8, or 2 in a kernel with USB (`user/src/bin/shell.rs:76`, `:79`) | | see 6.2 |
+| Shares of domains and threads | a list in the root task, added up when it is built (`user/src/bin/root.rs:232`, `:260`, `:344-348`) | the shell with USB: 4 domains, 16 threads | entries for `desk` and `term`; more for the shell or `usbroot` |
 
 ### 6.2 Eight programs, counted
 
-| Kernel | Domains before programs | Programs that fit in 16 | Threads with that many programs (shares of 4) |
-|---|---|---|---|
-| **A.** Built-in keyboard and pointer, disk, files, `desk`, `term`. No USB, no network | root, console, shell, driver, files, `desk`, `term`: **7** | **9** | 22 + 36 = 58 of 59: **fits, with one to spare** |
-| **B.** A with USB keyboard and mouse (`usbroot`, `xhci`, `usbkbd`, `usbmouse`) | **11** | **5** | 38 + 20 = 58: fits |
-| **C.** B with a stick (`usbdisk`, `usbread`) | **13** | **3** | fits |
-| **D.** C with the network | **16** | **0** | does not fit |
-| Eight programs with everything | 16 + 8 + the TLS helper = **25** | | about 16 + 43 + 9 + 32 = **100** |
+The table of 16 domains is one wall. The shell's own limit and the root task's shares are the second, and they are
+lower in a kernel with USB.
 
-So **kernel A or B is a real desktop for five to nine programs with no kernel change**, and everything at once is
-not. The thread count in A is tight because each program is given a share of four whether it uses them or not; a
-share of two for a program with a window and no threads of its own would ease it. The default share is set in kernels
-with the shell, and the `LIMITS` call sets another (`docs/design-program-limits.md:91-92`); whether the shell can give
-one program a smaller share with that call as it is **(not checked)**. If it cannot, that is one more small decision,
-noted under D2.
+| Kernel | Domains before programs | Free in the table | Programs **as the constants stand** | With changed constants of our programs (D13) |
+|---|---|---|---|---|
+| **A.** Built-in keyboard and pointer, disk, files, `desk`, `term`. No USB, no network | root, console, shell, driver, files, `desk`, `term`: **7** | 9 | **8** (the shell's limit) | 8; a ninth place stays free for a helper |
+| **B.** A with USB keyboard and mouse (`usbroot`, `xhci`, `usbkbd`, `usbmouse`) | **11** | 5 | **2** (the shell's limit with USB) | 5 |
+| **C.** B with a stick (`usbdisk`, `usbread`) | **13** | 3 | 2 | 3 |
+| **D.** C with the network | **16** | 0 | does not fit | does not fit |
+| Eight programs with everything | 16 + 8 + the TLS helper = **25** | | | about 100 threads |
+
+Threads **[G]**, by the shares of `docs/design-program-limits.md:104-111`:
+
+- **A:** root 3, console 3, disk driver 3, files 4, `desk` 3, `term` 2, the shell without USB 35 (itself and eight
+  programs of 4): **53 of 59**. Fits.
+- **B with five programs:** the same 18, `usbroot` with four programs 16, the shell 4 + 20: **58 of 59**. Fits by one.
+
+**What this means for the first desktop.** Kernel A is the brief's "desktop with eight programs", and needs **no
+kernel change and no change of the shell's limit**: only two new lines in the root task's list of shares, for `desk`
+and `term`, which its build-time sums check. It has no USB, so on the laptop it is used with the built-in keyboard
+and, after stage 4, the built-in pointer; and it has no network. Kernel B is what a USB mouse needs, and as the
+constants stand it runs two programs. That is the honest reason stage 4 comes before stage 5.
+
+The default share of a program is 4 threads, set in kernels with the shell; the `LIMITS` call sets another
+(`docs/design-program-limits.md:91-92`). A share of 2 for a window program with no threads of its own would ease B.
+Whether the shell can give that with the call as it is **(not checked)**.
 
 ### 6.3 Every change, each one the owner's to decide
 
@@ -556,63 +686,161 @@ None is assumed anywhere above. "Without it" is what the design does if the answ
 
 | # | Change | Kind | Why | Without it |
 |---|---|---|---|---|
-| D1 | More than 16 domains | Kernel limit. `docs/limits.md` plans it as stage L6 and says "domains stay at 16 until then"; raising the constant as a stopgap was declined (`docs/design-limits-next.md`, O3) | Eight programs beside network and USB | Kernels A to C of 6.2: fewer programs, or no network |
-| D2 | More than 64 threads | Kernel limit; the tables are bit masks of 64 (`docs/design-limits-next.md:29`) | The same | A share of two threads for window programs, if the shell can set it (6.2); else fewer programs |
-| D3 | The Nacre key and the text key: which keys | A rule of the console, no ABI | R2, R15 | Ctrl-] and Ctrl-\\, both free to the console today (`docs/terminal.md:568`) |
-| D4a | The kernel's strip of five lines given up to `desk` | Kernel: what the boot information says of the screen | A whole screen for the desktop | The strip stays under the desktop. Recommended at first |
-| D4b | A lent mapping of the screen is write-combining | Kernel rule, **only if stage 1 finds it is not so already** | Speed (2.2) | `desk` is given the screen by the root task and the console is lent it instead: the same two programs, the other way round; worse, because the trusted one is then the borrower |
+| D1 | More than 16 domains | Kernel limit. `docs/limits.md:947` plans it as stage L6 ("Domains stay at 16 until then"); raising the constant as a stopgap was declined (`docs/design-limits-next.md`, O3) | Eight programs beside network and USB | Kernels A to C of 6.2: fewer programs, or no network |
+| D2 | More than 64 threads | Kernel limit; `assert!(MAX_THREADS <= 64)` (`docs/design-limits-next.md:29`) | The same | A share of two threads for window programs, if the shell can set it (6.2); else fewer programs |
+| D3 | The Nacre key and the text key: which keys | A rule of the console, no ABI. **It has a cost:** Ctrl-\\ is a byte that programs receive today (`docs/terminal.md:568`); as the text key no program gets it any more | R2, R15 | Ctrl-] alone: once for the space, and pressed twice for text. Nothing is taken from programs; it is easier to press wrongly |
+| D4 | The kernel's strip of five lines given up to the desktop | Kernel: what the boot information says of the screen | A whole screen for the desktop | The strip stays under the desktop. Recommended at first |
 | D5 | `[nacre] window = true` in a policy, and `run --window` | The policy's format, in Nacre's own table; no effect on watoots, which refuses the table anyway (`docs/design-policy-file.md:120-122`) | A program asks for a window in the file the person confirms | Only `run --window`, typed each time |
 | D6 | A font from outside in the tree, as made pictures | Outside material; `docs/third-party.md:7-21` allows outside code for three named purposes only | Text that reads well at small sizes | Spleen only, which stages 1 to 7 use anyway |
 | D7 | Passing a grant to a program that runs | The file service's protocol (designed, left out: `docs/filesystem-service.md:758-763`), and a way for a running program to be told | Dropping a folder on a running program | Hand-over at the start only; "start it again with this too" |
 | D8 | Run records for a run still going, single changes, and over a restart | The shell and the file service; all three are named as left out in `docs/design-run-undo.md:193-198` | A pane that fills as the program works; "put back" for one file; panes that outlive a restart | Panes appear when a run ends, are peeled whole, and are gone after a restart. Eight at most |
-| D9 | A larger pool for programs than the shell's 64 MiB, and budgets for `desk` and `term` | Constants in the root task and the shell, no ABI (`docs/filesystem-service.md:700-702`) | Windows larger than about 800 by 600 for eight programs | Small windows, or fewer programs |
-| D10 | A fourth `xhci` session | A constant of a program, and its capability places (`docs/design-usb.md:302`; a table has had 64 places since ABI 4.5) | A USB mouse beside keyboard, stick and adapter | The mouse takes the stick's or the adapter's place |
+| D9 | A larger pool for programs than the shell's 64 MiB; budgets for `desk` and `term`; more than 1 MiB for the console | Constants in the root task and the shell, no ABI (`docs/filesystem-service.md:700-702`, `user/src/bin/root.rs:1130`) | Windows larger than about 800 by 600 for eight programs; copied text | Small windows, or fewer programs; no copy and paste |
+| D10 | A fourth `xhci` session | A constant of a program (`user/src/link.rs:486`); the reason given for three was a table of 32 places (`docs/design-usb.md:302`), and there are 64 now | A USB mouse beside keyboard, stick and adapter | The mouse takes the stick's or the adapter's place |
 | D11 | Programs built with vector registers | Build and kernel (saving them at each switch) | Two to four times faster blending **[G]** | Whole-number code, as assumed in 3.2 |
+| D12 | **ISA interrupt line 12 handed out** | Kernel: one more entry in a list of three (`kernel/src/arch/x86_64/devices.rs:37`). No ABI change | The laptop's own pointer, if it is a PS/2 one (4.2) | The console asks the port on a timer; or no built-in pointer, and a USB mouse in kernel B |
+| D13 | **Constants of our own programs:** the shell's limit with USB (2), the root task's shares for the shell and `usbroot`, new shares for `desk`, `term`, `usbmouse` | `user/src/bin/shell.rs:79`, `user/src/bin/root.rs:232-260`. No kernel change; the root task checks the sums when built | More than two programs in a kernel with USB; any desktop at all needs the two new shares | Kernel A only: eight programs, no USB |
+| D14 | **The console's line as memory of its own**, if the root task cannot make two device objects over the screen's range today (2.2, not checked) | The root task; perhaps the kernel's rule for device memory | What `desk` cannot falsify during a hand-over | Every hand-over is confirmed on the text face, like a question: the screen flips to text and back each time. Safe, and ugly |
+| D15 | **For the lock stage only: where the secret is kept and who checks it** (8a) | Our programs; perhaps a file in the pool | A lock that a person can open and another cannot | No lock |
+| D16 | **For the lock stage only: the kernel's strip while locked** (8a) | Kernel: its five lines show programs' `println` | Nothing a program prints is readable on a locked screen | The strip stays readable while locked, and the lock screen says so |
+| D17 | **For a second person only: the person recorded in the file history** | **Perhaps a disk-format change**: no commit says who made a change today (`docs/design-run-undo.md:23`). Not assumed, not designed | "Who changed this" across people | History says which run, as now, and the session keeps its own list of runs |
 
 **Not needed by anything here:** a kernel ABI change, a new system call, a disk-format change, a change to how
-capabilities or budgets work.
+capabilities or budgets work. The reviewer looked for hidden ones and found none beyond D12.
 
 ## 7. Security, looked at as an attacker would
 
 | Attack | What stops it | What remains |
 |---|---|---|
-| **Faking Nacre.** A program paints a frame, a "start it?" question, or the whole space inside its window | R3 and 2.5: Nacre asks only in the space; the Nacre key shows the space, and no program can draw there or receive the key | **A person who does not press the key can be fooled in Work.** The top line, which no window covers, helps only those who look at it. This is the weakest point of the design and is not solved by drawing. It is the same weakness every desktop has; what is new is that the check exists and is one key |
-| Faking the text console | The text key is the console's; `desk` never sees it | `desk` itself, if faulty, could paint a fake. It is trusted for what is shown (2.1) |
-| **Reading keys** meant for others | 2.4: keys go to one window; the console gives them only to `desk`; `usbkbd` can send keys and read nothing | A program **with the focus** gets every key typed into it, as it must. A program that looks like another's password field gets what is typed into it: see the first row |
+| **Faking Nacre.** A program paints a frame, a "start it?" question, or the whole space inside its window | R3 and 2.5: the console's line says `work` and `keys: program "…"`; keys typed there go to the program and never to the shell; Nacre's own words appear only in the line | **A person who does not read the line can be fooled into typing something into a program** (a passphrase, say). The program gains what was typed, and no right. This is the weakest point and is not solved by drawing |
+| **A lying `desk`** draws a wrong name on a folder, hides a pane, or draws a fake question | It has no keys and no rights (2.1). A hand-over's true words are in the line before the confirming key; a real question is read on the text face, where `desk` has no memory (2.6) | It can misinform: show a run's changes wrongly, or hide that a program holds something. `access` and `changes` on the text face say the truth. A person who confirms without reading the line gives what the shell selected |
+| `desk` presses keys, drops a folder, answers yes | Not possible: events go console → shell and console → program. `desk` has no capability that carries one | — |
+| Faking the text console | The text key is acted on by the console, which revokes the screen first | A program or `desk` can paint something that looks like text while the line says `work` or `space`. On the text face the line says `text` |
+| **Reading keys** meant for others | 2.4: keys go to one ring; `usbkbd` can send keys and read nothing | A program **with the focus** gets every key typed into it, as it must. `term` sees the keys of its text windows |
 | A keyboard that is not one (a stick that types) | Only a port the owner named is a keyboard (`docs/design-usb.md:405`); the same for a mouse | The named port itself |
-| Injecting keys or pointer moves into another program | No program can send events; only the console can, to `desk` | — |
-| **Clipboard**: reading what was copied, or planting text | 2.6: copy and paste happen only at the person's chords | A program can answer a copy with other text than was selected; a person pasting into a shell should see what they paste before it runs. `term` shows pasted text as typed but does not press Enter, whatever it holds |
-| **Screenshots**: reading other windows | There is no call that answers pixels (2.5). A screenshot is a command of the shell, asked of `desk` by the shell's own capability, saved where the person says | `desk` can read every picture. It holds no way to send one anywhere: no files, no network (2.1) |
-| Reading through a covered window | `desk` copies only what is visible of a picture; a program learns nothing of what covers it | Timing: a program can tell whether its `show` was answered at once (hidden) or at a frame. It learns "I am hidden", no more |
-| **Greed**: a program draws without end | One `show` a frame (2.3); `desk` has its own CPU budget and period (`docs/realtime.md:311-330`) | — |
-| Greed: many or huge windows | One window a program; a picture is paid by the program; `desk`'s places bound the windows (6.1) | Sixteen windows is the wall, whoever opens them |
-| Greed: a program fills the events ring by not reading | The ring is the program's memory; a full one drops its own pointer moves | — |
+| Injecting keys or pointer moves into another program | No program can write another's ring: it is written by the console alone | `term`, for the text programs it shows (2.1) |
+| **Clipboard**: reading what was copied, or planting text | 2.6: copy and paste happen only at the person's chords; the console holds the text | A program can answer a copy with other text than was selected. `term` passes no control byte and no Enter, so pasted text runs nothing by itself; the person still sees it before pressing Enter |
+| **Screenshots**: reading other windows | There is no call that answers pixels (2.5). A screenshot is a command of the shell, asked of `desk` by the shell's own capability with a deadline, saved where the person says | `desk` can read every picture. It holds no way to send one anywhere: no files, no network (2.1). A lying `desk` can hand the shell a false screenshot |
+| Reading through a covered window | `desk` copies only what is visible of a picture; a program learns nothing of what covers it | A program can tell from its `show` signals roughly when frames happen. It learns no more |
+| **Greed**: a program draws without end | `show` is merged to once a frame (2.3); `desk` has its own CPU budget and period (`docs/realtime.md:311-330`) | — |
+| Greed: many or huge windows | One window a program; a picture is paid by the program; at most sixteen windows (6.1) | Sixteen windows is the wall, whoever opens them |
+| Greed: a program does not read its ring | The console drops that program's events and never waits (2.4) | — |
 | A program changes its picture's memory while `desk` reads | `desk` reads and never decides anything from pixels; sizes were fixed at `open` | Garbage in its own window |
-| A program unmaps or destroys its picture while `desk` copies | Guarded copies and the unmap notice (`docs/ipc.md:620-627`) | — |
-| A program that never answers a resize, or a close | `desk` shows the old picture cut; "close" from the space is the shell's `end`, which needs no answer (`README.md`: `end <n>` destroys its budget) | — |
-| **DMA**: a device writes into the screen or a window | `desk` has no device. The firmware's picture is device memory mapped by programs, not a DMA window. A later graphics driver gets only the pictures it is lent, behind the IOMMU (`docs/iommu.md`) | Where there is no driven IOMMU (AMD, Arm: `README.md`, known gaps) a graphics driver would have to be trusted like the kernel. None is proposed |
+| A program unmaps or destroys its picture or ring while it is used | Guarded copies and the unmap notice (`docs/ipc.md:620-627`), in `desk` and in the console | — |
+| A program that never answers a resize, or a close | `desk` shows the old picture cut; "close" is the shell's `end`, which needs no answer (`README.md:106`) | — |
+| A program named `nacre` or `shell` | The line writes a program's name in quotes after the word `program`; Nacre's own is without (2.2) | A person who does not know the rule |
+| **DMA**: a device writes into the screen or a window | `desk` has no device. The firmware's picture is device memory mapped by programs, not a DMA window. A later graphics driver gets only the pictures it is lent, behind the IOMMU (`docs/iommu.md`) | Where there is no driven IOMMU (AMD, Arm: `README.md:83`) a graphics driver would have to be trusted like the kernel. None is proposed |
 | The graphics chip itself, left as the firmware set it | Nothing of ours drives it | It is firmware's, as today; not made worse |
-| A faulty `desk` holds the screen | The console takes it back (2.2, 2.7) | A faulty **console** is as today |
-| The space shows a wrong thread or pane | It is drawn from the shell's own records, by the shell | The limits of those records: "may have" written (`docs/design-run-undo.md:47-49`), and a cut thread does not take back what was copied |
+| A faulty `desk` holds the screen | The console takes it back (1.3, 2.7) | A faulty **console** is as today, and it has grown (2.4) |
+| The space shows a wrong thread or pane | It is drawn from the shell's own records, by the shell | `desk` may draw it wrongly (above). The limits of the records: "may have" written (`docs/design-run-undo.md:47-49`), and a cut thread does not take back what was copied |
 
 ## 8. Accessibility
 
 - **Keyboard only** is the first way in, and complete (4.4). Every pointer action has a key, and the focus is always
-  drawn: a frame of three pixels at scale one, in a colour used for nothing else.
+  drawn: a frame of three pixels at scale one, in a colour used for nothing else. The line names the focus in words.
 - **Reduced motion is the default, not a setting.** Flat mode is what the laptop draws. Where a pane moves, a setting
   makes it a cut. Nothing blinks; a running program is marked by a still sign and a word.
 - **Contrast.** Text on its ground is at least 7 to 1 for body text and 4.5 to 1 for large text, checked by a host
   test over the drawing library's colour table. Glass panes carry text only on their opaque patches, never on glass.
-  A second colour table, black and white with one accent, is a setting.
+  A second colour table, black and white with one accent, is a setting. The console's line is the console's colours.
 - **Colour is never the only sign.** Read and change differ in the thread's width and in a word; a peeled pane is
   dashed and says so; "refused" is a word.
 - **Text size.** The smallest text is the console's letter today: 16 pixels high at scale one, doubled from 1920
-  wide (`docs/terminal.md:546-548`). A setting raises the scale by one step for everything `desk` and the shell draw,
-  and is told to programs in the `open` answer. Sizes are whole multiples until stage 8.
+  wide (`docs/terminal.md:546-548`). A setting raises the scale by one step for everything `desk`, the shell and the
+  console's line draw, and is told to programs in the `open` answer. Sizes are whole multiples until stage 8.
 - **Names, not pictures alone.** Every thing on the screen has a name the shell can print. The text console is the
   same system with the same words, so a person who cannot use the drawn space loses no function.
 - **A screen reader is not designed here.** What it would need is there: the shell knows every folder, pane and
-  thread by name. It has no speech to drive. Said so that it is not thought done.
+  thread by name, and the line already says in words what is about to happen. It has no speech to drive. Said so
+  that it is not thought done.
+
+## 8a. Later: sessions and a lock screen
+
+The owner approved this as a **later stage**. No user accounts are built, and none are designed in detail here. This
+section says what a session is, what has to be in the interfaces from the start, and how a lock would work.
+
+### 8a.1 A session
+
+**The screen, the input focus and the windows belong to a session.** A session holds the capabilities its programs
+are started from: folders, volumes, the network, settings. **Today there is exactly one**, and it is the shell: the
+shell holds those capabilities and starts every program. Nothing of that changes in stages 1 to 9.
+
+**What must carry the session from the start, so that nothing is redone.** One number, which is 0 today:
+
+| Interface | What it carries | Cost |
+|---|---|---|
+| The badge of a window's two capabilities (2.3) | session and window, not window alone | A few bits of a badge |
+| The shell's table of windows, told to the console and to `desk` (2.4) | the session each window belongs to; the console sends events only to windows of the session in front, and `desk` draws only those | One field |
+| The console's line (2.2) | a place for the session's name, empty today; the face `locked` | A few characters |
+| The console's copied text (2.6) | which session it belongs to; dropped when another comes in front or the screen locks | One field |
+| `desk`'s calls from the shell | "draw nothing of session s" | One call, used only by a lock |
+| The console's own state | "locked", which it is told to keep by the root task at its start (8a.3) | One flag and one word of a start message |
+
+Nothing else needs it: run records, kept hand-overs and settings already live with the shell that made them. So the
+cost in stages 1 to 7 is **one word in three messages and one flag**, and none of it does anything until there is a
+lock.
+
+### 8a.2 Locking
+
+- **The console draws the lock screen and takes the keys.** Not `desk`, which by the rule of 2.4 never has keys; and
+  not a window, which `desk` could cover or imitate. To lock, the console revokes `desk`'s screen, exactly as for
+  the text key, and draws a text face of its own that says `locked` and shows the clock's state. Its line says
+  `locked`.
+- **Keys while locked go to the check and to nothing else**: not to the shell's prompt, not to any ring. The pointer
+  is ignored. The **serial port is locked too**: it is a second keyboard to the same shell, so the console stops
+  passing its input on and shows the same question there.
+- **Who checks the secret, and where it is kept, is left open** (D15). The console should not come to hold it just
+  because it draws the question; a small checker that is handed what was typed and answers yes or no is one choice,
+  the shell is another. It is an owner decision for that stage.
+- **What goes on running:** every program, with what it holds. A lock takes nothing away; it is not an `end`.
+  Network transfers and long runs continue.
+- **What a program can still show:** nothing on the screen. `desk` has no screen, so no pixel of a window is
+  visible; `show` is still answered and signalled as for a hidden window (2.3), so programs do not stall. No event
+  reaches any ring. **One leak is named:** the kernel's strip of five lines at the bottom shows kernel messages and
+  programs' `println` (`docs/terminal.md:473-474`), also while locked. Hiding it is a kernel change (D16).
+- **What a program can still sound:** nothing, because Nacre has no sound that I found. When it has, what may be
+  heard while locked is to be decided with it.
+- **The text key while locked** shows the lock's question and nothing else. It is **not a way round the lock**: the
+  lock face *is* the console's text face with the prompt held back. And **the person still gets in when `desk`
+  hangs**, because nothing of the lock is `desk`'s: after the right answer the console gives the screen to `desk` if
+  `desk` counts, and shows the text prompt if it does not.
+- **Ctrl-]** while locked does nothing.
+
+### 8a.3 Restarts while locked
+
+**Locked stays locked.**
+
+| Restarts | Rule |
+|---|---|
+| `desk` | It is given no screen while the console is locked. Nothing else changes |
+| The console | The root task, which starts it, tells a new console whether a session exists. **A console that starts while a session exists starts locked**, whatever the old one's state was. So a crash of the console cannot open the screen; at worst it locks one that was open |
+| The shell | A new shell gets no keys while the console is locked. But the session's capabilities and its programs were the shell's. What a new shell may hold without the person present is the same question as what a start of the machine gives, below |
+| The checker, if there is one | The console keeps asking; no answer is "no" |
+| The machine | See the limits |
+
+### 8a.4 Honest limits
+
+- **A lock protects only against someone at the running machine**, who does not restart it and has no tools.
+- **The disk is not encrypted**, so whoever takes the drive out reads it. **The boot can be changed**: the machine
+  starts what is on the stick or disk, and a changed kernel obeys no lock.
+- **A restart gives a shell today** to whoever sits there, with every folder. A lock is worth little until a start
+  asks the same question. That belongs to the same stage, and to D15.
+- Where the secret would be kept (a slow, salted hash in a file of the pool; something the machine's own chip
+  guards, which Nacre does not drive) and who checks it are **not chosen here**.
+- The lock does not hide that the machine is on, its clock state, or the kernel's strip (D16).
+
+### 8a.5 A second person, later
+
+Not designed; only the shape, so that today's interfaces do not stand in its way.
+
+- **A login service gives a session its capabilities.** It holds what the shell holds today and hands each session
+  its part: this person's folders, these volumes, the network or not.
+- **Roles are templates** for such a set, written like a policy file. They are not checked by anything at run time.
+- **Programs still get only what they are handed**, by the session that started them. There is no ambient "user".
+- **The kernel knows no users.** It sees budgets, domains and capabilities, as now.
+- **Recording the person in the file history may need a disk-format change** (D17): today no commit says who made a
+  change. It is named here and not assumed; without it the history says which run, and each session keeps its own
+  runs.
+- Two sessions at once mean two shells and their programs in the tables of 6.1, which do not hold that today.
 
 ## 9. Order of building
 
@@ -622,57 +850,60 @@ Each stage is useful by itself, is tested in QEMU on a GitHub runner, and leaves
 **How a stage is tested.** The matrix already types at a PC through QEMU's monitor and reads a screen back from a
 dump (`scripts/test-matrix.py:18-20`) **[R]**. New: the dump is compared, pixel for pixel, with a picture the same
 drawing code made on the host; the pointer is moved with the monitor's own commands. Emulated screens are exact, so
-no tolerance is needed. Logic (damage, focus, events, the stack of panes) has host tests and fuzz targets of its own,
-as `console` has; only what cannot be tested otherwise boots.
+no tolerance is needed. Logic (damage, the window table and hit test, events, the stack of panes) has host tests and
+fuzz targets of its own, as `console` has; only what cannot be tested otherwise boots.
 
 **Time of checks.** Each stage adds **at most one boot to the checks of a pull request**, of one to two minutes, and
-the rest to the daily run. How long the pull-request checks take today I did not measure; the boots added by all nine
+the rest to the daily run. How long the pull-request checks take today I did not measure; the boots added by all
 stages together are meant to stay under six minutes, and a stage that cannot keep to that moves its boot to the daily
 run.
 
 | # | Stage | The person can | Tested by | Effort | Needs from the owner |
 |---|---|---|---|---|---|
 | 0 | **Measure.** Nothing is built but one line: the console prints the screen's size and how long its first blanking took | Know whether 60 frames a second is real | The line exists in a boot | An hour | **One start of the laptop**, `stats` after `log`, and the numbers typed back. The pointer's entries in Device Manager (4.2) |
-| 1 | **Lend the screen.** `desk` shows one still picture; the text key returns to text and back; the console takes the screen when `desk` is stopped by the test | See that Nacre can draw, and that text is always there | One dump compared; `desk` ended by the test, text seen again | As the console stream plus a supervised driver: about 1,200 lines with `nacre-draw`'s beginnings | Questions 1 and 2. D4b if it arises |
-| 2 | **Windows.** `open`, `show`, damage, frames, focus by chord, the frame and top line; one test program with a window, twice | See two programs side by side | Dumps after key chords; a program ended, its window gone; a flood of `show` | About the size of the console program and crate | D5 |
-| 3 | **Text windows.** `term`; any text program, and a second shell, in a window | **Use it daily**: several programs visible at once | Typing into two windows; output of one while the other has the focus | Half of stage 2: the terminal code exists | D9 if more than a few |
-| 4 | **The built-in pointer**, if it is a PS/2 one: a cursor, focus by press, moving and resizing windows | Use the laptop's own pointer | The monitor's pointer commands; dumps | Less than the PS/2 keyboard | Stage 0's answer. One more start of the laptop |
-| 5 | **A USB mouse**, boot protocol, on a named port | Use any mouse | QEMU's USB mouse, as the USB keyboard's boots | Half of `usbkbd` | D10 |
-| 6 | **The space, to look at.** The Nacre key; slabs, panes from `changes`, threads from `access`; lift | See what every run changed, and the folder as it was | A test program changes files; dumps of the space, lifted and not | The largest: about the shell's undo work again, mostly drawing and host-tested layout | Question 3 |
-| 7 | **The space, to act in.** Hand-over at a start, cut, peel with its question, kept hand-overs as chips, copy and paste | Do everything of R1 to R16 | The undo boot, driven by keys in the space instead of typed | Half of stage 6: the commands exist | — |
+| 1 | **Lend the screen.** The console's line; `desk` shows one still picture below it; the text key returns to the prompt and back; the console takes the screen when `desk` is stopped or made to hang by the test. The session's number is in the messages (8a.1). Reading first: which long commands stop at a key (1.3), what the root task does when the console ends | See that Nacre can draw, and that text is always there | One dump compared; `desk` ended and hung by the test, the prompt typed at each time; a long command interrupted | As the console stream plus a supervised driver: about 1,500 lines with `nacre-draw`'s beginnings | Questions 1 and 2. D13 (two shares). D14 if it arises |
+| 2 | **Windows.** `open`, `show`, damage, frames; the shell's table of windows; keys from the console into rings; focus by chord; one test program with a window, twice | See two programs side by side | Dumps after key chords; a program ended, its window gone; a flood of `show`; a ring left unread | About the size of the console program and crate | D5 |
+| 3 | **Text windows.** `term`; any text program in a window; the shell's prompt in the shell's window, so the shell takes keys while programs run | **Use it daily**: several programs visible at once | Typing into two windows; output of one while the other has the focus; a paste with control bytes | About stage 2 again: the terminal code exists, the shell's loop changes | D9 if more than a few |
+| 4 | **The built-in pointer**, if it is a PS/2 one: an arrow, focus by press, moving and resizing windows | Use the laptop's own pointer | The monitor's pointer commands; dumps | Less than the PS/2 keyboard | Stage 0's answer. **D12.** One more start of the laptop |
+| 5 | **A USB mouse**, boot protocol, on a named port | Use any mouse | QEMU's USB mouse, as the USB keyboard's boots | Half of `usbkbd` | D10, D13 |
+| 6 | **The space, to look at.** The Nacre key; slabs, panes from `changes`, threads from `access`; lift. The shell draws and takes keys while a command of its own works | See what every run changed, and the folder as it was | A test program changes files; dumps of the space, lifted and not; the text key during a long `undo` | The largest: about the shell's undo work again, mostly drawing and host-tested layout, and the shell's second thread | Question 3 |
+| 7 | **The space, to act in.** Hand-over at a start with the line's words, cut, peel with its question on the text face, kept hand-overs as chips, copy and paste | Do everything of R1 to R16 | The undo boot, driven by keys in the space instead of typed; a test `desk` that draws a wrong name, and the line read from the dump | Half of stage 6: the commands exist | — |
 | 8 | **Looks.** The second font, scale steps, the second colour table, a pane that tips, still shadows | Read it comfortably | Dumps; the contrast test | Small, apart from the font tool | D6 |
 | 9 | **virtio-gpu, 2D.** The back end of 3.4 behind a driver | Use it on Arm under QEMU; choose a size | The same dumps on Arm | About the virtio network driver | — |
+| 10 | **A lock** (8a.2 to 8a.4): the console's lock face, on the screen and the serial port; locked over restarts of `desk`, the console and the shell; the same question at a start | Leave the running machine | Keys typed while locked reach nothing; `desk` and the console ended by the test while locked; a dump shows no window | Small in the console; the check and the start are the stage's real work and are not sized here | **D15 first**, D16. A design of its own before it is built |
 
 Later, each its own decision: D7, D8, D1 and D2, report descriptors and the wheel, a WebAssembly window, an I2C
-touchpad.
+touchpad, a second person (8a.5, D17).
 
-**The first stage is as small as it can be and still prove something:** one program, one lent capability, one key.
-If lending the screen does not work as 2.2 says, everything after it changes, and it is better to learn that from
-1,200 lines than from ten thousand.
+**The first stage is as small as it can be and still prove something:** one program, one lent capability, one line
+that is not lent, one key. If lending the screen does not work as 2.2 says, everything after it changes, and it is
+better to learn that from 1,500 lines than from ten thousand.
 
 ## 10. Questions for the owner
 
-1. **The two keys.** The Nacre key goes to the space; the text key returns the whole screen to the text console.
-   (a) Ctrl-] for the space, as it takes the terminal back today, and Ctrl-\\ for text. (b) One key for both: once
-   for the space, twice for text. (c) A key of their own, such as the menu key. **Recommended: (a).** Two keys with
-   two meanings are harder to press by mistake than one key pressed twice, and both are the console's to take today.
-   A better key can replace them when there is a real keyboard map.
+1. **The two keys.** The Nacre key goes to the space; the text key always ends at the text prompt. (a) Ctrl-] for the
+   space, with its meaning of today kept on the text face and the serial port, and Ctrl-\\ for text: programs then no
+   longer receive Ctrl-\\. (b) Ctrl-] alone: once for the space, twice quickly for text; programs lose nothing.
+   (c) Keys of their own, such as the menu key and one function key, which do nothing today. **Recommended: (a).**
+   Two keys with two meanings are harder to press by mistake than one pressed twice, and the text key must be the
+   one a person finds when everything else looks wrong. (c) is better once there is a real keyboard map.
 
-2. **Who draws the space.** (a) The shell, as its own window: it already holds the rights and the records, and no
-   new program comes to hold them. (b) A new program that asks the shell for everything: the shell stays a text
-   program, and one more program learns the names of the person's files. **Recommended: (a)**, with the drawing kept
-   in a module of its own, tested on the host.
+2. **Who draws the space and places the windows.** (a) The shell: it already holds the rights and the records, and
+   no new program comes to hold them; it grows a loop over events and a second thread. (b) A new program that asks
+   the shell for everything: the shell stays simpler, and one more program learns the names of the person's files
+   and stands between the person's keys and their rights. **Recommended: (a)**, with the drawing and the window
+   table in modules of their own, tested on the host.
 
 3. **How much undo the space shows at first.** (a) What `undo` does today: whole runs, after they end, the last
    eight, until the next start. (b) Wait with the space until a pane can fill while a program works and single files
    can be put back (D8). **Recommended: (a).** It is the honest picture of what exists, and the mockup's other
    movements can be added to it without changing it.
 
-4. **The first desktop kernel.** With 16 domains, everything at once does not fit (6.2). (a) A kernel of its own,
-   without network and sticks, for five to nine programs; `full` stays as it is. (b) Raise the tables now (D1, D2),
-   against the earlier decision. (c) Put the desktop into `full` with room for no program but the shell.
-   **Recommended: (a).** It changes nothing in the kernel and shows what the desktop is; the tables are the limits
-   plan's to lift.
+4. **The first desktop kernel.** (a) Kernel A: no USB, no network, eight programs, no kernel change; the laptop's own
+   keyboard, and its pointer after D12; `full` stays as it is. (b) Kernel B first: a USB mouse at once, and two
+   programs until the constants of D13 are changed, then five. (c) Raise the kernel's tables now (D1, D2), against
+   the earlier decision. **Recommended: (a).** It shows what the desktop is with the least change, and the tables are
+   the limits plan's to lift.
 
 5. **The laptop will show flat mode, for good as far as this design sees.** Is that acceptable as the look of Nacre
    on its own machine, with the tilted view kept as a thing only a later graphics driver could give? (a) Yes: build
@@ -682,13 +913,19 @@ If lending the screen does not work as 2.2 says, everything after it changes, an
 
 ## 11. What I did not check
 
-- What the root task does when the console or the shell ends (2.7).
-- Whether a derived capability to the screen's memory is mapped write-combining in a second program (2.2).
+- What the root task does when the console or the shell ends (2.7, 8a.3).
+- Whether the root task can make two device-memory objects over the screen's adjoining ranges (2.2, D14).
+- Which long commands of the shell stop at a key, and their longest step (1.3).
+- Whether the console has a notification to the root task, and how many places of its table are free (2.7, 6.1).
+- Whether the shell can set a smaller share for one program with `LIMITS` as it is (6.2).
+- How `usbroot` restarts its children (2.7).
 - Every rate in 3.2. None is measured. Stage 0 exists for that.
 - The laptop's screen size, and what its pointer is (3.2, 4.2).
 - Whether `rust-std`'s port has what `nacre-window` needs (5.3).
 - The licence terms of any particular font (5.1).
 - How long the pull-request checks take today (section 9).
+- That Nacre has no sound, and that its disk is not encrypted: I found neither in what I read, and did not search
+  for them (8a).
 - The thread counts of 6.1 and 6.2 rest on `docs/design-program-limits.md`, which calls its own numbers estimates.
 - `docs/domains.md`, `docs/iommu.md`, `docs/design-volumes.md` and `docs/design-wasm-programs.md` were read in part,
   for the points cited.
@@ -702,5 +939,7 @@ The third mockup and its notes (not in the repository). `README.md`, `ARCHITECTU
 `docs/design-restart.md` (1), `docs/design-shared-groups.md` (7.1), `docs/design-shared-libraries.md` (1),
 `docs/realtime.md` (7, 7a), `docs/hardware.md`, `docs/filesystem-service.md` (3, 9, 11), `docs/third-party.md`. Code:
 `user/src/bin/console.rs`, `console/src/keyboard.rs`, `console/src/shell.rs`, `user/src/bin/usbkbd.rs`,
-`user/src/bin/root.rs` (the console's start), `kernel/src/arch/x86_64/screen.rs`, `abi/src/lib.rs`,
-`core/src/scheduler.rs` (the two constants), `files/src/proto.rs`, `user/src/simd.rs`.
+`user/src/bin/root.rs` (the console's start, the shares), `user/src/bin/shell.rs` (its limits),
+`kernel/src/arch/x86_64/screen.rs`, `kernel/src/arch/x86_64/devices.rs` (the interrupt list),
+`kernel/src/arch/x86_64/paging.rs` (the screen's mapping), `core/src/scheduler/revoke.rs` (one comment),
+`abi/src/lib.rs`, `core/src/scheduler.rs` (the two constants), `files/src/proto.rs`, `user/src/simd.rs`.
