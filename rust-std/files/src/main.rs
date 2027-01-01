@@ -3,6 +3,8 @@
 //! says. Files only through `std::fs`: what the run handed over is there, what it
 //! did not is not, and what Nacre cannot do says `Unsupported`.
 
+#![feature(random)]
+
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -131,6 +133,23 @@ fn main() {
             println!("late: waited");
             println!("late: second write {}", kind(target.write_all(b"more")));
             println!("late: still here");
+            return;
+        }
+        // Random numbers from the generator the shell lends every program (docs/plan-rust-std.md, section 3): `fill_bytes` gives
+        // real bytes (and would panic without them), and a `HashMap` works.
+        Some("random") => {
+            use std::collections::HashMap;
+            use std::random::{Rng, SystemRng};
+            let (mut a, mut b) = ([0u8; 100], [0u8; 100]);
+            SystemRng.fill_bytes(&mut a);
+            SystemRng.fill_bytes(&mut b);
+            println!("random: draws differ: {}", a != b);
+            println!("random: a draw of 100 bytes is not all zero: {}", a.iter().any(|&x| x != 0));
+            let mut map = HashMap::new();
+            for i in 0..1000u32 {
+                map.insert(i, i * 2);
+            }
+            println!("random: map: {} {:?}", map.len(), map.get(&999));
             return;
         }
         Some("after") => {

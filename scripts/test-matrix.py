@@ -7804,7 +7804,10 @@ def std_files_case(elf):
               (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], "run --write /out /bin/files hold\r"),
               # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
               (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
-              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], None)]
+              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], "run /bin/files random\r"),
+              # Every program has the generator, read only: `fill_bytes` (which panics without real bytes) and a `HashMap`.
+              (["random: draws differ: true", "random: a draw of 100 bytes is not all zero: true", "random: map: 1000 Some(1998)",
+                posix_said(4, "files", 0), "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
              "secret/s": b"no\n", "out/keep": b"kept\n"}
     return files, script
