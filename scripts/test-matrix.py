@@ -9000,6 +9000,91 @@ def run_wasm4(machine, name, log, timeout):
     return text, problems
 
 
+def policy_wasm_machine():
+    """`policy allow` of a compiled component: the runner is pinned with the rest, a `--var` is fixed at the yes, and a copy that is gone
+    is said."""
+    return dict(shell_files_machine(), name="x86-full-policy-wasm", runner=run_policy_wasm, timeout=900, what="cli", wasm=True,
+                note="a remembered policy of a compiled component: the runner is pinned, `--var` fixed at the yes, a missing copy said")
+
+
+WASM_POLICY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode()
+
+
+def run_policy_wasm(machine, name, log, timeout):
+    """Two boots of `full` with `/bin/wasm-run` and a component: the first allows, starts, has the runner replaced (refused, nothing
+    started) and put back (starts); the second has a list whose copy of the policy is not there."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            runner = f.read()
+        with open(os.path.join(folder, "cli.cwasm"), "rb") as f:
+            component = f.read()
+        with open(os.path.join(folder, "w2"), "rb") as f:
+            other = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    base = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "etc/c.toml": WASM_POLICY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+            "bin/other": other, "bin/keep": runner}
+    start = ["nacre shell; type help", "> "]
+    rights = "cli.cwasm runs with its policy: read /in, read /in/sub"
+    first = [
+        (start, "policy allow --var dir=/in/sub /etc/c.toml /bin/cli.cwasm\r"),
+        (["/bin/cli.cwasm may", "in all           2 read, 0 may be changed", "and the runner",
+          "allow it, with any arguments, until the file changes or policy remove? y/n "], "y\r"),
+        (["/bin/cli.cwasm is allowed its policy", "> "], "run /bin/cli.cwasm hello\r"),
+        ([rights, "cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "remove /bin/wasm-run\r"),
+        (["> "], "copy /bin/other /bin/wasm-run\r"),
+        (["copied", "> "], "run /bin/cli.cwasm hello\r"),
+        (["/bin/cli.cwasm: /bin/wasm-run is not the runner that was allowed", "> "], "copy /bin/keep /bin/wasm-run\r"),
+        (["copied", "> "], "run /bin/cli.cwasm hello\r"),
+        ([rights, "cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # A list as the shell writes it, made here, whose copy of the policy was never written.
+    body = (f"nacre policies 1\npolicy {hashlib.sha256(component).hexdigest()} {hashlib.sha256(b'no such copy').hexdigest()} /bin/cli.cwasm\n").encode()
+    lost = dict(base, **{".nacre/policies": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode()})
+    second = [
+        (start, "run /bin/cli.cwasm hello\r"),
+        (["the policy allowed /bin/cli.cwasm is gone or has changed", "policy allow it again, or run --bare", "> "], "run --bare --mem 8M /bin/cli.cwasm hello\r"),
+        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    for number, (files, script) in enumerate([(base, first), (lost, second)], 1):
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        posix_pool(disk, files)
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"]) + host_check(disk)
+        # Two runs in the first boot, and the refused one started nothing; one in the second, with `--bare`.
+        if number == 1 and not problem and text.count("cli: argument 1: [hello]") != 2:
+            found.append("the component ran other than twice: a refused start ran something")
+        if number == 2 and not problem and text.count("runs with its policy") != 0:
+            found.append("a start with a missing copy used a policy")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    os.remove(disk)
+    return "".join(texts), problems
+
+
 def posix_arm_machine():
     machine = log_machine("arm-posix-start", "shell",
                           "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
@@ -18311,7 +18396,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
