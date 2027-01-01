@@ -10860,10 +10860,10 @@ def measure_translate_case(elf):
         def command(name, factor):
             def typed(text):
                 if factor is None:
-                    memory = 1900
+                    memory = 1500
                 else:
                     peaks = re.findall(r"measured \d+ KiB input, [^\r\n]*?(\d+) KiB of heap", text)
-                    memory = max(8, int(int(peaks[-1]) * factor / 1024) + 8) if peaks else 1900
+                    memory = max(8, int(int(peaks[-1]) * factor / 1024) + 8) if peaks else 1500
                 print(f"measure: {name} with {memory}M", flush=True)
                 return f"run --mem {memory}M --input /in/{name} --output /out/{name} /bin/translate\r"
             return typed
@@ -10872,7 +10872,7 @@ def measure_translate_case(elf):
         for name in names:
             for factor in (None, 1.0, 1.2, 1.4, 1.7, 2.2):
                 script.append((expected, command(name, factor)))
-                expected = ["translate exited with code ", "> "]
+                expected = ["> "]
         script.append((expected, None))
         return script
 
