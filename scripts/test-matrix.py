@@ -7475,6 +7475,17 @@ def std_files_lost_case(elf):
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
+def std_files_drv_case(elf):
+    """The storage driver ends under a write of a program built with `std` (`END.DRV!`, on `full-crash`): the session and the
+    program's folders survive, so what it reads, and writes to a new file, is there afterwards. The write's own answer, and
+    what `sync_all` says first, depend on when the driver went; a second `sync_all` is ok (a loss is said once)."""
+    script = [(["nacre shell; type help", "> "], "run --mem 8M --write /out /bin/files drv\r"),
+              (["files: asking for the storage driver to be ended, as the test asks", "drv: write ",
+                'drv: read again: Some("kept\\n")', "drv: sync said: ", "drv: sync settled: true", "drv: new file: ok ok",
+                'drv: read back: "after\\n"', posix_said(1, "files", 0), "> "], None)]
+    return {"bin/files": elf, "out/keep": b"kept\n"}, script
+
+
 # What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
 # file it was handed, one it was not, and its own exit code.
 LUA_SCRIPT = b"""local n = tonumber(arg[1])
@@ -8488,7 +8499,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, "translate": translate_case}
 
 
 def posix_machine(what, note):
@@ -8597,6 +8608,12 @@ def std_files_lost_machine():
                 note="the file service ends under a write of a program built with `std`: what it held answers EIO, the loss is said once")
 
 
+def std_files_drv_machine():
+    """`rust-std/files` on the `full-crash` kernel, whose storage driver ends at a write that asks for it."""
+    return dict(std_files_lost_machine(), name="x86-full-std-files-drv", what="std-files-drv",
+                note="the storage driver ends under a write of a program built with `std`: its handles and folders survive")
+
+
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
@@ -8610,7 +8627,7 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
-    elif what in ("std-files", "std-files-lost"):
+    elif what in ("std-files", "std-files-lost", "std-files-drv"):
         elf = std_files_elf()
     elif what == "translate":
         elf = translate_elf()
@@ -18382,6 +18399,7 @@ def main():
         std_machine(),
         std_files_machine(),
         std_files_lost_machine(),
+        std_files_drv_machine(),
         translate_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
