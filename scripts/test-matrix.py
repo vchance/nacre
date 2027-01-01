@@ -7851,10 +7851,23 @@ def std_files_case(elf):
               (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], "run --write /out /bin/files hold\r"),
               # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
               (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
-              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], None)]
+              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], "run /bin/files map\r"),
+              # This machine has no random source, so the generator is never seeded: a `HashMap` still works (its keys fall back to
+              # addresses), and `fill_bytes` ends the program with its sentence, never with weak numbers.
+              (["map: 1000 Some(1998)", posix_said(4, "files", 0), "> "], "run /bin/files random\r"),
+              (["no random numbers: the generator is not seeded, and weak numbers are not given", "files crashed", "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
              "secret/s": b"no\n", "out/keep": b"kept\n"}
     return files, script
+
+
+def std_random_case(elf):
+    """A program built with `std` draws real bytes from the generator the shell lends it, on a CPU that has a random source."""
+    script = [(["nacre shell; type help", "> "], "run /bin/files random\r"),
+              (["random: draws differ: true", "random: a draw of 100 bytes is not all zero: true", "random: the last 4 bytes are filled: true",
+                posix_said(1, "files", 0), "> "], "run /bin/files map\r"),
+              (["map: 1000 Some(1998)", posix_said(2, "files", 0), "> "], None)]
+    return {"bin/files": elf}, script
 
 
 def std_files_lost_case(elf):
@@ -9059,7 +9072,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
 
 
@@ -9168,6 +9181,13 @@ def std_files_machine():
                 note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
 
 
+def std_random_machine():
+    """`x86-full-std-files` on a CPU that has a random source (`-cpu max`), as `x86-full-posix-entropy`: the generator is seeded."""
+    machine = std_files_machine()
+    return dict(machine, name="x86-full-std-random", what="std-random", command=machine["command"] + ["-cpu", "max"], entropy=("seed", "generator"),
+                note="a program built with `std` draws real random bytes from the generator the shell lends it")
+
+
 def std_tests_machine(name):
     """std's own tests of the boot `name`, on the machine of the other programs that are files: one program for each test target."""
     return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
@@ -9233,7 +9253,7 @@ def run_posix(machine, name, log, timeout):
     elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         elf = std_tests_elves(what[4:])
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
-    elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick"):
+    elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
     elif what in ("translate", "translate-run", "translate-setup", "translate-torn"):
         elf = translate_elf()
@@ -19325,6 +19345,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
+        std_random_machine(),
         std_stick_machine(),
         *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),
