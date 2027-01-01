@@ -17,8 +17,8 @@ use nacre_wasm_runner::{early, pool, setup, start};
 
 nacre_rt::program!(main, early);
 
-/// Where the component is mapped: its length, 8 bytes, and then the file, at most 4 MiB, as the shell reads a program.
-const AT: Spot = nacre_rt::spot!(0xc200_0000, (4 << 20) + 4096);
+/// Where the component is mapped: its length, 8 bytes, and then the file, at most `COMPONENT_MOST` (8 MiB, the shell's own limit for a program).
+const AT: Spot = nacre_rt::spot!(0xc200_0000, nacre_start::COMPONENT_MOST + 4096);
 const _: () = assert!(nacre_rt::mapping::apart(&[pool::SPOTS, start::SPOTS, files::SPOTS, &[AT], nacre_rt::SPOTS]));
 
 /// The name `run` shows for the component: the last part of the path it was typed with.
@@ -30,13 +30,13 @@ fn named(start: Option<&nacre_start::Start<'_>>) -> String {
 /// The component the shell handed over, from the start block.
 fn component(start: Option<&nacre_start::Start<'_>>) -> Result<&'static [u8], &'static str> {
     let handle = start.and_then(|s| s.handle("component")).filter(|h| h.kind == nacre_start::kind::FILE).ok_or("no component was handed over")?;
-    nacre_rt::map(handle.slot, AT.at((4 << 20) + 4096)).map_err(|_| "the component could not be mapped")?;
+    nacre_rt::map(handle.slot, AT.at(nacre_start::COMPONENT_MOST + 4096)).map_err(|_| "the component could not be mapped")?;
     let base = AT.here() as *const u8;
     // SAFETY: the object is mapped there and starts with its length, which the shell wrote; nothing writes it (the capability has no
     // write right), and the length is cut to what the mapping holds.
     let bytes = unsafe {
         let length = base.cast::<u64>().read_unaligned() as usize;
-        core::slice::from_raw_parts(base.add(8), length.min(4 << 20))
+        core::slice::from_raw_parts(base.add(8), length.min(nacre_start::COMPONENT_MOST))
     };
     Ok(bytes)
 }

@@ -840,7 +840,7 @@ impl Session {
         Ok(self.request(op::COMMITS, [root, 0, 0, 0], &[])?[0])
     }
 
-    /// Who wrote the newest root of the pool this opening found (`WRITER`): needs the root folder with `ADMIN`. Asks nothing of the medium.
+    /// Who wrote the newest root of the pool this opening found (`WRITER`): needs the root folder with `HISTORY`. Asks nothing of the medium.
     pub fn writer(&mut self, root: u64) -> Result<PoolWriter, Error> {
         let words = self.request(op::WRITER, [root, 0, 0, 0], &[])?;
         let mut bytes = [0u8; proto::WRITER_BYTES];

@@ -18,10 +18,11 @@ import time
 import urllib.request
 
 # name, version, SHA-256 of the `.crate` file (the checksum crates.io gives), flags of `cargo install`.
-#  - jaq 3.3.0 (SHA-256 d937448a41dd569c373b6579a12b5392466248c37a1b9f5bd933182f8bfd2477, `--no-default-features`) builds, but its compiled
-#    program is 8,662,400 bytes (6,790,344 with opt-level s), over the 4 MiB the runner takes: it is left out until that limit is changed by
-#    the owner (docs/third-party.md, "Known tools").
+#  - jaq: without its default feature `mimalloc` (a C allocator: the build needs a C compiler for wasm32-wasip1), and with the profile setting
+#    `opt-level="s"` given to cargo (`--config`), so that its compiled program (6.48 MiB, and 8.26 MiB as its authors ship it) is under the 8 MiB
+#    the shell reads and the runner takes. The source is not changed (docs/third-party.md, "Known tools").
 TOOLS = (
+    ("jaq", "3.3.0", "d937448a41dd569c373b6579a12b5392466248c37a1b9f5bd933182f8bfd2477", ("--no-default-features", "--config", 'profile.release.opt-level="s"')),
     ("hexyl", "0.17.0", "e0df0c7b9afa020673c0942ae257a938b257d79e6395d8f1b8b45898f3391c5e", ()),
 )
 

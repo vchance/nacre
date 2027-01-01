@@ -212,7 +212,7 @@ pub fn after_busy(started: u64, now: u64, first: bool) -> AfterBusy {
 }
 
 /// What the shell does before a change to a Pearl stick, given who wrote the newest root of its pool (`WRITER`) and the newest sequence this start
-/// has seen of the same pool (`docs/design-pearl-sticks.md` 7.1, "the writer of a stick").
+/// has seen of the same pool (`docs/design-pearl-sticks.md` 7.2, "the writer of a stick").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Writing {
     /// Write. This start wrote the newest root, or this opening has, or nothing will be written at all.

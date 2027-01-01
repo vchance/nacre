@@ -1,4 +1,4 @@
-//! What is done before a change to a Pearl stick, from who wrote its newest root (`docs/design-pearl-sticks.md` 7.1, the writer of a stick): a stick
+//! What is done before a change to a Pearl stick, from who wrote its newest root (`docs/design-pearl-sticks.md` 7.2, the writer of a stick): a stick
 //! that travels is written, after being said; one older than this start has seen it is not.
 
 use nacre_stick::pearl::{may_write, Writing};

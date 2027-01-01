@@ -1,4 +1,4 @@
-//! `WRITER` (`docs/design-pearl-sticks.md` 7.1, the writer of a stick): who wrote the newest root an opening of the pool found, and whether
+//! `WRITER` (`docs/design-pearl-sticks.md` 7.2, the writer of a stick): who wrote the newest root an opening of the pool found, and whether
 //! this opening has written one since. It reads only, and the root folder's `HISTORY` is needed for it.
 
 use nacre_files::proto::{self, ROOT_HANDLE, kind, op, status, writer};
