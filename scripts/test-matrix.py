@@ -8754,9 +8754,8 @@ def run_pearl_boot(machine, name, log, timeout):
             answered(f"copy {volume}big.bin big.bin", ["copied "])
             answered(f"copy big.bin {volume}new.bin", ["copied "], absent=("NOT written",))
             answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
-            gone = len(lines_found(USB_GONE, whole()))
+            # `eject` has put the port off: the stick is already gone for Nacre (its "gone" line is the eject's); it is pulled out now.
             monitor.command("device_del pearl")
-            until(USB_GONE, gone + 1)
             time.sleep(4)
             # Nacre goes on with the stick it started from pulled out: the shell answers, the pool reads and writes, the keyboard types.
             answered("volumes", ["virtio"], absent=("Pearl, USB stick",))
