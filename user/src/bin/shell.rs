@@ -115,11 +115,17 @@ const COMPONENT: &str = "component";
 /// The least `--mem` the runner has been seen to run a component in (hello world and the benchmark of `wasm-guests/cli`: 8 MiB ran,
 /// 7 MiB did not: the runner's 1.4 MiB, a fiber stack of 512 KiB, and about 4.4 MiB of heap). A run with less is refused before it starts.
 const COMPONENT_LEAST: usize = 8 << 20;
-/// The most of a compiled component the runner maps (`wasm/runner/src/run.rs`, `AT`): less than a program may be (`storage::PROGRAM_MOST`).
-const COMPONENT_MOST: usize = 4 << 20;
+/// The most of a compiled component the runner maps (`wasm/runner/src/run.rs`, `AT`): one number with the runner's, and as much as a program
+/// may be (`storage::PROGRAM_MOST`).
+const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
+const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
+/// What a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap (0.75 MiB of component
+/// ran in 8 MiB and not in 7, `COMPONENT_LEAST`); the engine copies the file into its heap, so a run holds the file twice (the shell's object, and
+/// the runner's copy) and this much more. The shell refuses a program that cannot be held by the shell it has at all.
+const COMPONENT_FIXED: usize = 6_400 << 10;
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
 const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
-/// The most of a file `--input` takes: as much as a compiled component may be, and so as much as the translator reads.
+/// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::OUTPUT_MOST`).
 const INPUT_MOST: usize = 4 << 20;
 /// The name the file of `--input` is handed over under: a `start::kind::FILE`, told from one a person gave with `--read` by the shell,
 /// which refuses a `--read` of that name beside it.
@@ -2763,9 +2769,23 @@ impl System for Jobs {
                         }
                         if file.bytes > COMPONENT_MOST {
                             return Err(shell.cannot(format_args!(
-                                "this compiled WebAssembly program is {} bytes; the runner takes at most {COMPONENT_MOST} (4 MiB), though a program may be {} bytes",
+                                "this compiled WebAssembly program is {} bytes; the runner takes at most {COMPONENT_MOST} ({} MiB)",
                                 file.bytes,
-                                storage::PROGRAM_MOST
+                                COMPONENT_MOST >> 20
+                            )));
+                        }
+                        // The shell holds the file, and the runner holds it again with its own: what the shell has in all is 16 MiB, or 64 on a
+                        // machine with much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
+                        let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
+                        let holds = 2 * file.bytes + COMPONENT_FIXED;
+                        if holds > total {
+                            return Err(shell.cannot(format_args!(
+                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held twice (by the shell and by the runner), with about {} KiB more for the runner, \
+                                 {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
+                                file.bytes,
+                                COMPONENT_FIXED >> 10,
+                                holds >> 10,
+                                total >> 20
                             )));
                         }
                         runner = Some(shell.read_runner()?);

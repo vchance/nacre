@@ -42,8 +42,11 @@ pub const VERSION: u32 = 1;
 pub const WITH_LIBRARIES: u32 = 2;
 /// A block with an output (and maybe libraries).
 pub const WITH_OUTPUT: u32 = 3;
-/// The most bytes a program may write to its output: 4 MiB, as much as the WebAssembly runner takes of a compiled component
-/// (`COMPONENT_MOST` of the shell).
+/// The most of a compiled WebAssembly component that the runner maps and the shell hands over: 8 MiB, as much as the shell reads of any program
+/// (`storage::PROGRAM_MOST`). One number for the shell's check, its words, and the runner's range (`wasm/runner/src/run.rs`, `AT`).
+pub const COMPONENT_MOST: usize = 8 << 20;
+/// The most bytes a program may write to its output: 4 MiB, half of what the runner takes of a compiled component. (What `translate` makes
+/// is a component: the limit of its input and of this output is its own, 4 MiB, and stays.)
 pub const OUTPUT_MOST: usize = 4 << 20;
 /// What the object of an output has before the bytes: the capacity, at first, and then the length (see [`kind::OUTPUT`]).
 pub const OUTPUT_HEADER: usize = 8;

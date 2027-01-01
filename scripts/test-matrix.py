@@ -10556,17 +10556,42 @@ def wasm_testsuite_rust_machine():
 
 
 # The files the known tools are given (scripts/known-tools.py): what they read.
-TOOLS_INPUT = {"in/sample.bin": b"Hello, Nacre!\n"}
+TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
+
+
+SWEEP = (12, 16, 20, 24, 32)
+
+
+def sweep_said(text):
+    """What each `run --mem NM` of the sweep of jaq said: `ok` with the answer, or the first words."""
+    said = []
+    for m in SWEEP:
+        part = text.split(f"run --mem {m}M --read /in /bin/tools/jaq.cwasm -n \"1 + 2\"", 1)
+        if len(part) < 2:
+            said.append(f"--mem {m}M: not run")
+            continue
+        after = part[1].split("\n> ", 1)[0]
+        words = " / ".join(line.strip() for line in after.strip().splitlines() if line.strip() and not line.startswith("files:"))
+        said.append(f"--mem {m}M: {words[:200]}")
+    return said
+
+
+def wasm_tools_large_machine():
+    """`wasm_tools_machine` where the shell has 64 MiB (1 GiB of RAM): jaq, a program of 6.5 MiB held twice, runs there."""
+    return dict(with_memory(wasm_tools_machine(), "1G"), name="x86-full-wasm-tools-large", large_shell=True,
+                note="jaq (built for size, 6.5 MiB compiled), pinned by SHA-256, run on the shell of 64 MiB with the --mem that it needs, measured")
 
 
 def wasm_tools_machine():
-    """Programs of other people, built unchanged for wasm32-wasip1 on the runner (scripts/known-tools.py: hexyl, pinned by SHA-256),
-    translated like any module and run as any program: what they read is what the pool gives them in a folder, what they write is the console."""
+    """Programs of other people, built on the runner for wasm32-wasip1 (scripts/known-tools.py: hexyl as its authors ship it, jaq built for size; both
+    pinned by SHA-256), translated like any module and run as any program: what they read is what the pool gives them in a folder, what they write
+    is the console."""
     machine = shell_files_machine()
     machine["command"] = machine["command"] + ["-cpu", "max"]
     return dict(machine, name="x86-full-wasm-tools", runner=run_wasm_tools, timeout=900, what="tools", wasm=True, tools=True,
                 entropy=("seed", "generator"),
-                note="hexyl, built unchanged for wasm32-wasip1 from a crate pinned by SHA-256, run as a program and says what its source says it prints")
+                note="hexyl, built unchanged for wasm32-wasip1 from a crate pinned by SHA-256, run as a program and says what its source says it prints; "
+                     "jaq (6.5 MiB) is refused on this shell of 16 MiB, in words that say the computer has too little memory")
 
 
 def run_wasm_tools(machine, name, log, timeout):
@@ -10580,7 +10605,7 @@ def run_wasm_tools(machine, name, log, timeout):
             raise OSError("the known tools could not be fetched and checked (no tools/ folder): see the build log of the part")
         with open(os.path.join(folder, "wasm-run"), "rb") as f:
             files = {"bin/wasm-run": f.read()}
-        for tool in ("hexyl",):
+        for tool in ("hexyl", "jaq"):
             if os.path.exists(os.path.join(here, tool + ".refused")):
                 with open(os.path.join(here, tool + ".refused"), errors="replace") as said:
                     raise OSError(f"{tool} was not built: {said.read().strip().splitlines()[-1:]}")
@@ -10596,23 +10621,39 @@ def run_wasm_tools(machine, name, log, timeout):
     posix_pool(disk, files)
     # The machine has a shell of 16 MiB: the runner (1.4 MiB) and the program (1.6 MiB) are read out of it, and --mem comes out of what is left.
     hexyl = "run --mem 10M --read /in /bin/tools/hexyl.cwasm"
-    script = [
-        (["nacre shell; type help", "> "], f"{hexyl} --plain /in/sample.bin\r"),
-        (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
-        # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
-        # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
-        # and the character panel).
-        (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], None),
-    ]
+    large = machine.get("large_shell")
+    if large:
+        # On the shell of 64 MiB jaq runs. What --mem it needs is measured here: the same small program with each of these, and the log says which ran.
+        jaq = "run --read /in /bin/tools/jaq.cwasm"
+        at = lambda megabytes: jaq.replace("run ", f"run --mem {megabytes}M ")
+        commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2)" /in/data.json', f'{at(24)} -n "1 + 2"',
+                    f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP]
+        expected = [["nacre shell; type help", "> "], ["42", "jaq.cwasm exited with code 0", "> "], ["[2,4,6]", "jaq.cwasm exited with code 0", "> "],
+                    ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "]] + [["> "]] * len(SWEEP)
+        script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["> "], None)]
+    else:
+        # On the shell of 16 MiB jaq is refused before anything starts, and the words say that this computer has too little memory.
+        jaq = "run --read /in /bin/tools/jaq.cwasm"
+        script = [
+            (["nacre shell; type help", "> "], f'{jaq} ".a + 1" /in/data.json\r'),
+            (["this computer has too little memory to run this WebAssembly program", "held twice", "the shell has 16 MiB", "> "], f"{hexyl} --plain /in/sample.bin\r"),
+            (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
+            # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
+            # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
+            # and the character panel).
+            (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], None),
+        ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script, ends=True)
+            problem = type_script(process, log, timeout, script=script, ends=not large)
         finally:
             process.kill()
             process.wait()
     text = log_text(log)
     problems = [problem] if problem else []
+    if large:
+        problems.append("measured: " + "; ".join(sweep_said(text)))
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
@@ -11143,8 +11184,8 @@ def run_wasm4(machine, name, log, timeout):
              "etc/nomem.toml": ("[permissions]\nfs.read = [\"/in\"]\n" + POLICY_REST).encode(),
              # A policy that lets the component write over /bin, where the runner is: refused, as for its own file and libraries.
              "etc/own.toml": ("[permissions]\nfs.write = [\"/bin/../bin\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode(),
-             # A compiled component of 4 MiB and a little: more than the runner maps, less than a program may be (8 MiB).
-             "bin/huge.cwasm": component + bytes((4 << 20) + 100_000 - len(component))}
+             # A compiled component of 8 MiB and a little: more than a program may be, and than the runner maps (one number, `COMPONENT_MOST`).
+             "bin/huge.cwasm": component + bytes((8 << 20) + 100_000 - len(component))}
     files.update({"in/a": b"first line\n", "in/big": b"0123456789abcdef" * 16384, "in/sub/b": b"deeper\n",
                   "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n", "out/old": b"old\n", "out/sub/keep": b"kept\n"})
     disk = os.path.join(OUT, name + "-disk.img")
@@ -11166,7 +11207,7 @@ def run_wasm4(machine, name, log, timeout):
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
         # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
-        (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
+        (["too large a program: 8 MiB at most", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
         (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
         # No --mem: the component has 8 MiB, the least that ran in the sweep of 2026-12-31 (a program has 2 MiB), and a run.
         (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "run --mem 4M /bin/cli.cwasm hello\r"),
@@ -20761,7 +20802,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
