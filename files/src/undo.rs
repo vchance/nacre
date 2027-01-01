@@ -8,8 +8,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use nacre_fs::format::NAME_MAX;
-
 use crate::changes::{self, Filter, IN_TXN, ONLY, Side};
 use crate::proto::{BUFFER, DURABLE, ROOT_HANDLE, kind, mark, op, status};
 
@@ -23,8 +21,15 @@ pub const HELD_MOST: usize = 256 << 10;
 const HELD_EACH: usize = 64;
 /// The start of the names on their way in: neither listed nor undone.
 pub const HIDDEN: &str = ".nacre-";
-/// What the undo writes a file as before it takes its place.
-const TEMPORARY: &str = ".nacre-undo-";
+/// The names a ring of files passes through, inside one transaction.
+const PASSING: &str = ".nacre-undo-";
+/// The shell's own folder, where a file is written before it takes its
+/// place: nothing half written is ever in a folder of the person's, whenever
+/// the machine stops.
+pub const SHELF: &str = ".nacre";
+/// The start of the names there. What is left of a stopped undo is removed by
+/// the next.
+pub const SHELVED: &str = "undo-";
 /// Blocks kept free beside what is to be written back.
 const ROOM_SPARE: u64 = 512;
 
@@ -647,6 +652,46 @@ impl<L: Link> Engine<'_, L> {
         })
     }
 
+    /// The folder files are written in, made if it is not there.
+    fn shelf(&mut self) -> Result<u64, Failed> {
+        match self.lookup(ROOT_HANDLE, SHELF) {
+            Err(status::NOT_FOUND) => self.create(ROOT_HANDLE, SHELF, kind::DIR, 0).map_err(refused),
+            found => found.map_err(Failed::Status),
+        }
+    }
+
+    /// Removes what a stopped undo left there.
+    fn sweep(&mut self) -> Result<(), Failed> {
+        let shelf = match self.lookup(ROOT_HANDLE, SHELF) {
+            Err(status::NOT_FOUND) => return Ok(()),
+            found => found.map_err(Failed::Status)?,
+        };
+        let mut after = Vec::new();
+        let mut names = Vec::new();
+        loop {
+            let words = self.call(op::LIST, [shelf, 0, after.len() as u64, 0], &after, Some(1)).map_err(Failed::Status)?;
+            let mut rest = &self.out[..];
+            while let [_, length, more @ ..] = rest {
+                let Some((name, next)) = more.split_at_checked(usize::from(*length)) else { break };
+                after = name.to_vec();
+                if let Ok(name) = core::str::from_utf8(name)
+                    && name.starts_with(SHELVED)
+                {
+                    names.push(String::from(name));
+                }
+                rest = next;
+            }
+            if words[2] == 0 {
+                break;
+            }
+        }
+        for name in names {
+            let _ = self.remove(shelf, 0, &name);
+        }
+        self.release(shelf);
+        Ok(())
+    }
+
     /// Puts what `was` held in the first commit at `target`, in place of what
     /// `expect` says is there.
     fn restore(&mut self, was: &Place, target: &str, expect: Expect, dry: bool) -> Result<Outcome, Failed> {
@@ -671,20 +716,22 @@ impl<L: Link> Engine<'_, L> {
             return Ok(Outcome::Done);
         }
         let (folder, name) = split(target);
-        let mut temporary = format!("{TEMPORARY}{name}");
-        let mut end = temporary.len().min(NAME_MAX);
-        while !temporary.is_char_boundary(end) {
-            end -= 1;
-        }
-        temporary.truncate(end);
+        let temporary = format!("{SHELVED}{}", was.side.object);
         let dir = match self.lookup(ROOT_HANDLE, folder) {
             Ok(dir) => dir,
             Err(status::NOT_FOUND | status::NOT_DIR) => return Ok(Outcome::Left(Why::Taken)),
             Err(status) => return Err(Failed::Status(status)),
         };
+        let shelf = match self.shelf() {
+            Ok(shelf) => shelf,
+            Err(failed) => {
+                self.release(dir);
+                return Err(failed);
+            }
+        };
         // One left by an undo that was stopped.
-        let _ = self.remove(dir, 0, &temporary);
-        let done = self.create(dir, &temporary, kind::FILE, 0).map_err(refused).and_then(|file| {
+        let _ = self.remove(shelf, 0, &temporary);
+        let done = self.create(shelf, &temporary, kind::FILE, 0).map_err(refused).and_then(|file| {
             let copied = self.copy(&was.path, was.side.size, file);
             self.release(file);
             copied?;
@@ -695,13 +742,14 @@ impl<L: Link> Engine<'_, L> {
                 if matches!(expect, Expect::File(_)) {
                     engine.remove(dir, txn, name).map_err(Failed::Status)?;
                 }
-                engine.rename(dir, &temporary, dir, name, txn).map_err(Failed::Status)?;
+                engine.rename(shelf, &temporary, dir, name, txn).map_err(Failed::Status)?;
                 Ok(Outcome::Done)
             })
         });
         if !matches!(done, Ok(Outcome::Done)) {
-            let _ = self.remove(dir, 0, &temporary);
+            let _ = self.remove(shelf, 0, &temporary);
         }
+        self.release(shelf);
         self.release(dir);
         done.map_err(|failed| match failed {
             Failed::Status(status::NO_SPACE) => Failed::NoRoom,
@@ -963,11 +1011,11 @@ impl<L: Link> Engine<'_, L> {
                     if !engine.now(current, txn)?.is_some_and(|now| now.object == *object && now.changed == *changed) {
                         return Ok(Outcome::Left(Why::ChangedSince));
                     }
-                    let hidden = format!("{TEMPORARY}{object}");
+                    let hidden = format!("{PASSING}{object}");
                     engine.rename(*source, split(current).1, *source, &hidden, txn).map_err(Failed::Status)?;
                 }
                 for (object, _, _, target, source, into) in &steps {
-                    let hidden = format!("{TEMPORARY}{object}");
+                    let hidden = format!("{PASSING}{object}");
                     engine.rename(*source, &hidden, *into, split(target).1, txn).map_err(Failed::Status)?;
                 }
                 Ok(Outcome::Done)
@@ -1120,6 +1168,10 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
     for commit in [run.before, run.after] {
         let top = engine.call(op::OPEN_AT, [ROOT_HANDLE, commit, 0, 0], &[], None).map_err(|_| Failed::Dropped)?[0];
         engine.release(top);
+    }
+    // Before the room is counted.
+    if !dry {
+        engine.sweep()?;
     }
     let mut arrivals = engine.arrivals()?;
     let blocks = |side: Side| side.size.div_ceil(4096) + 1;

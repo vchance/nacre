@@ -166,6 +166,10 @@ impl World {
                     after = name.clone().into_bytes();
                     at += 2 + length;
                     let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+                    // The shell's own, which `shelf` looks at.
+                    if path == undo::SHELF {
+                        continue;
+                    }
                     if what == kind::DIR {
                         tree.insert(path.clone(), None);
                         folders.push(path);
@@ -183,6 +187,26 @@ impl World {
             self.done(shell, dir);
         }
         tree
+    }
+
+    /// The names in the shell's folder.
+    fn shelf(&mut self) -> Vec<String> {
+        let shell = self.shell;
+        let path = undo::SHELF.as_bytes();
+        let (status, words, _) = self.request(shell, op::LOOKUP, [ROOT_HANDLE, 0, path.len() as u64, 0], path);
+        if status != status::OK {
+            return Vec::new();
+        }
+        let out = self.ok(shell, op::LIST, [words[0], 0, 0, 0], &[]).1;
+        self.done(shell, words[0]);
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < out.len() {
+            let length = usize::from(out[at + 1]);
+            names.push(String::from_utf8(out[at + 2..at + 2 + length].to_vec()).unwrap());
+            at += 2 + length;
+        }
+        names
     }
 
     fn sync(&mut self) -> (u64, u64) {
@@ -502,8 +526,39 @@ fn stopped_everywhere(act: fn(&mut World, usize)) {
         let lines = world.undo(&run);
         all_done(&lines);
         assert_eq!(world.tree(), before, "stopped after {allowed}: {lines:#?}");
+        assert_eq!(world.shelf(), Vec::<String>::new(), "stopped after {allowed}");
     }
     panic!("it never finished");
+}
+
+#[test]
+fn nothing_half_written_is_ever_in_a_folder_of_the_persons() {
+    let (mut world, before) = world();
+    let run = world.run(everything);
+    // Before every transaction: the file it brings is written and not in place.
+    world.meddle = Some(Box::new(|world, label| {
+        if label == op::BEGIN {
+            let tree = world.tree();
+            assert!(!tree.keys().any(|path| path.contains(".nacre") || path.contains("undo-")), "{tree:#?}");
+        }
+        false
+    }));
+    all_done(&world.undo(&run));
+    world.meddle = None;
+    assert_eq!(world.tree(), before);
+    assert_eq!(world.shelf(), Vec::<String>::new());
+}
+
+#[test]
+fn what_a_stopped_undo_left_on_the_shelf_goes_with_the_next() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| world.edit(program, "a", "by the program"));
+    let shell = world.shell;
+    world.mkdir(shell, ".nacre");
+    world.put(shell, ".nacre/undo-999", "half of a file");
+    world.put(shell, ".nacre/volumes", "the shell's other things");
+    all_done(&world.undo(&run));
+    assert_eq!(world.shelf(), ["volumes"]);
 }
 
 #[test]
