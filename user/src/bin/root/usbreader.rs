@@ -395,7 +395,7 @@ impl Reports {
             give(range, 3, READ, 0),
             give(alive, wiring::ALIVE, SIGNAL, BIT_ALIVE),
         ];
-        let argument = wiring::argument(wiring::ROLE_DISK_STICK, instance);
+        let argument = wiring::argument(wiring::ROLE_DISK_STICK, 1 + 0 * instance);
         let started = start_on_kept(boot, "files", argument, &gives, STICK_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // Nothing but the service keeps a capability that receives on its endpoint.
         for held in [endpoint, node, running.handover] {
