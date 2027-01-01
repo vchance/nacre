@@ -26,9 +26,21 @@ pub struct Estimate {
     pub valid: (u64, u64),
 }
 
+/// An answer that may be further off than this takes no part (the same as
+/// `nacre_timerule::BOUND_MOST`): with a large enough bound a server would
+/// "agree" with anything.
+pub const BOUND_MOST: u64 = 1_000_000_000;
+/// Two answers that came further apart than this by our clock are not
+/// compared: its drift between them is not counted.
+pub const APART_MOST: u64 = 600_000_000_000;
+
 /// Why two answers give no time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disagreement {
+    /// One may be further off than `BOUND_MOST`.
+    Uncertain,
+    /// They came too long one after the other.
+    Stale,
     /// They cannot both be right.
     Apart,
     /// A time lies outside the certificate of the server that gave it, or of
@@ -40,6 +52,12 @@ pub enum Disagreement {
 /// the smaller bound of the two, if they can both be right and it lies within
 /// both certificates' validity.
 pub fn agree(a: &Estimate, b: &Estimate) -> Result<Estimate, Disagreement> {
+    if a.bound > BOUND_MOST || b.bound > BOUND_MOST {
+        return Err(Disagreement::Uncertain);
+    }
+    if a.at.abs_diff(b.at) > APART_MOST {
+        return Err(Disagreement::Stale);
+    }
     // Each as if it had come when the other did.
     let one = u128::from(a.time) + u128::from(b.at);
     let other = u128::from(b.time) + u128::from(a.at);

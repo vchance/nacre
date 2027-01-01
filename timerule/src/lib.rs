@@ -22,6 +22,16 @@ pub const LARGE: u64 = 1000 * NS;
 pub const TYPED_STAYS: u64 = 180 * NS;
 /// Nothing is moved for less than this.
 const SMALL: u64 = NS / 2;
+/// A report is never taken as surer than this: nobody knows a network time to
+/// a nanosecond, and a bound of 0 reads as unknown to the kernel.
+const BOUND_LEAST: u64 = NS / 1000;
+/// No time further than this past the build's own is taken from the network,
+/// as a first time or as a saved floor: ten years. Without it one false first
+/// time, saved, would be the floor of every later start. Counted from the
+/// build and not from the machine's clock, which is what is not proven (and
+/// some machines have none); a build that is still run ten years on has a
+/// list of authorities that no longer serves either.
+pub const AHEAD_MOST: u64 = 10 * 366 * 86_400 * NS;
 
 /// How far network time may move the clock in all, after the first time of a
 /// start: at most this is saved up ...
@@ -57,8 +67,8 @@ pub enum Verdict {
     TooLarge,
     /// Before the newest time known to have passed.
     BelowFloor,
-    /// The answer may be too far off to be used.
-    Uncertain,
+    /// More than `AHEAD_MOST` past the build.
+    TooFar,
     /// Network time has already moved the clock as far as it may.
     Walked,
 }
@@ -73,16 +83,12 @@ pub enum Verdict {
 /// out by as much as the new bound says. Where the two disagree by too little
 /// to be worth a step, the time stays and the bound is widened.
 fn verdict(clock: Clock, time: u64, bound: u64, floor: u64) -> Verdict {
-    if bound > BOUND_MOST {
-        return Verdict::Uncertain;
-    }
     if time < floor {
         return Verdict::BelowFloor;
     }
     let set = Verdict::Set { time, bound };
     match clock {
         Clock::None | Clock::Unproven(_) => set,
-        Clock::Typed(now) if now.abs_diff(time) > TYPED_STAYS => Verdict::TypedStays,
         Clock::Typed(_) => set,
         Clock::Network { now, bound: ours } => {
             let off = now.abs_diff(time);
@@ -103,37 +109,91 @@ fn verdict(clock: Clock, time: u64, bound: u64, floor: u64) -> Verdict {
 }
 
 /// The rule with what it remembers from one report to the next.
+///
+/// The person is never overruled, and overrules it: `person_set` and `auto`
+/// start it afresh. Nothing a report says does.
 #[derive(Clone, Copy, Debug)]
 pub struct Guard {
-    /// The newest of the build's date and the last good time the shell saved.
-    floor: u64,
-    /// Whether the network has set the clock in this start.
+    /// The build's date.
+    build: u64,
+    /// The last good time saved, or 0.
+    saved: u64,
+    /// Whether the network has set the clock since the rule last started.
     set: bool,
     /// How far it may still move it, as of `since`.
     left: u64,
     since: u64,
+    /// What a person last typed, less the monotonic clock, and that clock
+    /// then.
+    typed: Option<(u64, u64)>,
+    /// A person has asked for the network's time and it has not come yet.
+    asked: bool,
 }
 
 impl Guard {
-    pub const fn new(floor: u64) -> Self {
-        Guard { floor, set: false, left: WALK_MOST, since: 0 }
+    /// Root makes **one** a start and keeps it, also when `time` or `net` is
+    /// started again: a new one would give a free first time.
+    pub const fn new(build: u64) -> Self {
+        Guard { build, saved: 0, set: false, left: WALK_MOST, since: 0, typed: None, asked: false }
     }
 
-    /// The floor only rises.
-    pub fn raise_floor(&mut self, floor: u64) {
-        self.floor = self.floor.max(floor);
+    /// The saved last good time, which is to be saved only from a time that
+    /// two operators agreed on. It only rises here, and a time more than
+    /// `AHEAD_MOST` past the build is not believed.
+    pub fn saved(&mut self, time: u64) {
+        if time <= self.build.saturating_add(AHEAD_MOST) {
+            self.saved = self.saved.max(time);
+        }
     }
 
-    /// What to do with an answer that says it is `time`, within `bound`, when
-    /// the monotonic clock reads `monotonic`. The first time of a start may be
-    /// any time from the floor on (unless a person's stays); every step after
-    /// it is taken from what is left to walk.
-    pub fn report(&mut self, clock: Clock, time: u64, bound: u64, monotonic: u64) -> Verdict {
+    /// No network time before this is taken.
+    pub fn floor(&self) -> u64 {
+        self.build.max(self.saved)
+    }
+
+    /// `date set`: a person typed `time`, and root sets it. The rule starts
+    /// again around it: the network moves the clock by `TYPED_STAYS` and drift
+    /// in all from what was typed, however small its steps. A saved floor
+    /// above it comes down to it (the shell has said so and had a yes).
+    pub fn person_set(&mut self, time: u64, monotonic: u64) {
+        let saved = self.saved.min(time);
+        *self = Guard { saved, typed: Some((time.saturating_sub(monotonic), monotonic)), ..Guard::new(self.build) };
+    }
+
+    /// `date auto`: a person asks for the network's time. What they typed and
+    /// what the network did before no longer hold it back, and it may move the
+    /// clock once by any amount. The saved floor stays.
+    pub fn auto(&mut self) {
+        *self = Guard { saved: self.saved, asked: true, ..Guard::new(self.build) };
+    }
+
+    /// What to do with a report when the monotonic clock reads `monotonic`.
+    /// The first time may be any from the floor on (unless a person's stays);
+    /// every step after it is taken from what is left to walk.
+    pub fn report(&mut self, clock: Clock, report: Report, monotonic: u64) -> Verdict {
         let refill = monotonic.saturating_sub(self.since) / REFILL;
         self.left = self.left.saturating_add(refill).min(WALK_MOST);
         self.since = monotonic;
-        let verdict = verdict(clock, time, bound, self.floor);
+        let clock = match clock {
+            // Asked for: whatever the clock says now gives way.
+            Clock::Typed(now) | Clock::Network { now, .. } if self.asked => Clock::Unproven(now),
+            // A typed time root was not told of is a person's all the same.
+            Clock::Typed(now) if self.typed.is_none() => {
+                self.typed = Some((now.saturating_sub(monotonic), monotonic));
+                clock
+            }
+            clock => clock,
+        };
+        let verdict = verdict(clock, report.offset.saturating_add(monotonic), report.bound, self.floor());
         let Verdict::Set { time, .. } = verdict else { return verdict };
+        // What was typed holds also after the network has taken over, or small
+        // steps would lead away from it.
+        if let Some((offset, at)) = self.typed {
+            let most = TYPED_STAYS.saturating_add(monotonic.saturating_sub(at) / REFILL);
+            if time.abs_diff(offset.saturating_add(monotonic)) > most {
+                return Verdict::TypedStays;
+            }
+        }
         if self.set {
             let now = match clock {
                 Clock::None => time,
@@ -141,8 +201,11 @@ impl Guard {
             };
             let Some(left) = self.left.checked_sub(now.abs_diff(time)) else { return Verdict::Walked };
             self.left = left;
+        } else if time > self.build.saturating_add(AHEAD_MOST) {
+            return Verdict::TooFar;
         }
         self.set = true;
+        self.asked = false;
         verdict
     }
 }
@@ -151,8 +214,8 @@ impl Guard {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
     /// The time less the monotonic clock: it does not age on the way.
-    pub offset: u64,
-    pub bound: u64,
+    offset: u64,
+    bound: u64,
 }
 
 /// The message's label and what its first word says.
@@ -162,6 +225,12 @@ const AGREED: u64 = 1;
 pub const TAKEN_EVERY: u64 = 10 * NS;
 
 impl Report {
+    /// `None` for a bound over `BOUND_MOST`; one under a millisecond is taken
+    /// as that.
+    pub fn new(offset: u64, bound: u64) -> Option<Report> {
+        (bound <= BOUND_MOST).then_some(Report { offset, bound: if bound < BOUND_LEAST { BOUND_LEAST } else { bound } })
+    }
+
     pub fn pack(self) -> [u64; 4] {
         [AGREED, self.offset, self.bound, 0]
     }
@@ -172,7 +241,7 @@ impl Report {
     pub fn unpack(label: u64, words: [u64; 4], monotonic: u64, earliest: u64, latest: u64) -> Option<Report> {
         let [kind, offset, bound, spare] = words;
         let time = offset.checked_add(monotonic)?;
-        let good = label == REPORT && kind == AGREED && spare == 0 && (1..=BOUND_MOST).contains(&bound) && (earliest..latest).contains(&time);
-        good.then_some(Report { offset, bound })
+        let good = label == REPORT && kind == AGREED && spare == 0 && bound > 0 && (earliest..latest).contains(&time);
+        if good { Report::new(offset, bound) } else { None }
     }
 }

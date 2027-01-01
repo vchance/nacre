@@ -1,13 +1,21 @@
-use nacre_timerule::{BOUND_MOST, Clock, Guard, REPORT, Report, Verdict, WALK_MOST};
+use nacre_timerule::{AHEAD_MOST, BOUND_MOST, Clock, Guard, REPORT, Report, Verdict, WALK_MOST};
 
 const S: u64 = 1_000_000_000;
 const T: u64 = 1_800_000_000 * S;
 const B: u64 = S / 10;
 const DAY: u64 = 86_400 * S;
 
+fn report(time: u64, monotonic: u64, bound: u64) -> Report {
+    Report::new(time - monotonic, bound).expect("a bound that is taken")
+}
+
 /// The verdict of a guard that has not set the clock yet.
 fn first(clock: Clock, time: u64, bound: u64) -> Verdict {
-    Guard::new(T - DAY).report(clock, time, bound, 0)
+    Guard::new(T - DAY).report(clock, report(time, 0, bound), 0)
+}
+
+fn taken(verdict: Verdict) -> bool {
+    matches!(verdict, Verdict::Set { .. })
 }
 
 fn network(now: u64, bound: u64) -> Clock {
@@ -25,7 +33,8 @@ fn the_rule() {
     assert_eq!(first(Clock::None, T, B), set);
     assert_eq!(first(Clock::Unproven(T + 3600 * S), T, B), set);
     assert_eq!(first(Clock::None, T - 2 * DAY, B), Verdict::BelowFloor);
-    assert_eq!(first(Clock::None, T, BOUND_MOST + 1), Verdict::Uncertain);
+    assert_eq!(Report::new(T, BOUND_MOST + 1), None);
+    assert_eq!(first(Clock::None, T, 1), Verdict::Set { time: T, bound: S / 1000 });
     assert_eq!(first(Clock::Typed(T + 60 * S), T, B), set);
     assert_eq!(first(Clock::Typed(T + 600 * S), T, B), Verdict::TypedStays);
     assert_eq!(first(network(T + S / 4, S / 5), T, B), Verdict::Keep);
@@ -47,8 +56,10 @@ fn a_held_answer_spoils_no_clock() {
         for hour in 1..=100 {
             let now = T + hour * 3600 * S;
             let (time, bound) = held_back(now, held);
-            let got = guard.report(network(now, S / 5), time, bound, hour * 3600 * S);
-            assert!(matches!(got, Verdict::Keep | Verdict::Uncertain), "held {held}: {got:?}");
+            // Over the most a report may say, there is no report at all.
+            let Some(answer) = Report::new(time - hour * 3600 * S, bound) else { continue };
+            let got = guard.report(network(now, S / 5), answer, hour * 3600 * S);
+            assert_eq!(got, Verdict::Keep, "held {held}");
         }
     }
     // Our bound past that of the held answer: it is taken, and the clock is out by no more than it then says.
@@ -66,7 +77,7 @@ fn a_year_of_drift_never_runs_out() {
     for hour in 1..=24 * 365 {
         out += 36 * S / 100;
         let now = T + hour * 3600 * S;
-        match guard.report(network(now + out, 36 * S / 100 + B), now, B, hour * 3600 * S) {
+        match guard.report(network(now + out, 36 * S / 100 + B), report(now, hour * 3600 * S, B), hour * 3600 * S) {
             Verdict::Set { time, .. } if time == now => (out, sets) = (0, sets + 1),
             Verdict::Set { .. } | Verdict::Keep => {}
             other => panic!("hour {hour}: {other:?}"),
@@ -83,12 +94,12 @@ fn a_year_of_walking_gets_so_far_and_no_further() {
     let mut now = T;
     let mut walked = 0;
     let mut monotonic = 0;
-    assert!(matches!(guard.report(Clock::None, now, B, monotonic), Verdict::Set { .. }));
+    assert!(matches!(guard.report(Clock::None, report(now, monotonic, B), monotonic), Verdict::Set { .. }));
     // Every minute, as far on as one step may go.
     while monotonic < year {
         monotonic += 60 * S;
         now += 60 * S;
-        match guard.report(network(now, B), now + 999 * S, B, monotonic) {
+        match guard.report(network(now, B), report(now + 999 * S, monotonic, B), monotonic) {
             Verdict::Set { time, .. } => {
                 walked += time - now;
                 now = time;
@@ -99,16 +110,62 @@ fn a_year_of_walking_gets_so_far_and_no_further() {
     }
     assert!(walked <= WALK_MOST + year / 5000, "{walked}");
     // A typed time is left, and walking it in small steps ends the same way.
-    assert_eq!(guard.report(Clock::Typed(now), now + 600 * S, B, monotonic), Verdict::TypedStays);
+    assert_eq!(guard.report(Clock::Typed(now), report(now + 600 * S, monotonic, B), monotonic), Verdict::TypedStays);
 }
 
 #[test]
-fn the_floor_only_rises() {
+fn the_floor_rises_but_not_past_all_reason_and_a_person_lowers_it() {
     let mut guard = Guard::new(T);
-    guard.raise_floor(T - DAY);
-    assert_eq!(guard.report(Clock::None, T - S, B, 0), Verdict::BelowFloor);
-    guard.raise_floor(T + DAY);
-    assert_eq!(guard.report(Clock::None, T + S, B, 0), Verdict::BelowFloor);
+    guard.saved(T - DAY);
+    assert_eq!(guard.report(Clock::None, report(T - S, 0, B), 0), Verdict::BelowFloor);
+    guard.saved(T + 30 * DAY);
+    assert_eq!(guard.report(Clock::None, report(T + DAY, 0, B), 0), Verdict::BelowFloor);
+    // `date auto` keeps the saved floor; `date set` to an earlier time brings it down.
+    guard.auto();
+    assert_eq!(guard.floor(), T + 30 * DAY);
+    guard.person_set(T + DAY, 0);
+    assert_eq!(guard.floor(), T + DAY);
+    assert!(taken(guard.report(Clock::Typed(T + DAY), report(T + DAY + S, 0, B), 0)));
+    // A saved time out of all reason is not a floor, and a first time like it is not taken.
+    guard.saved(T + AHEAD_MOST + S);
+    assert_eq!(guard.floor(), T + DAY);
+    assert_eq!(Guard::new(T).report(Clock::None, report(T + AHEAD_MOST + S, 0, B), 0), Verdict::TooFar);
+}
+
+#[test]
+fn the_network_goes_three_minutes_from_what_was_typed_and_no_further() {
+    let mut guard = Guard::new(0);
+    guard.person_set(T, 0);
+    // In steps, as a liar would: never more than 180 s from what was typed.
+    let mut now = T;
+    for _ in 0..100 {
+        match guard.report(network(now, B), report(now + 50 * S, 0, B), 0) {
+            Verdict::Set { time, .. } => now = time,
+            other => assert_eq!(other, Verdict::TypedStays),
+        }
+    }
+    assert!(now <= T + 180 * S, "{}", now - T);
+    // Drift is allowed for: ten days on, a clock 100 ppm out is still followed.
+    let later = 10 * DAY;
+    assert!(taken(guard.report(network(T + later, 100 * S), report(T + later + 86 * S + 100 * S, later, B), later)));
+    // The person asks: the network's time, by any amount, once.
+    guard.auto();
+    assert!(taken(guard.report(network(now, B), report(now + 9000 * S, 0, B), 0)));
+}
+
+#[test]
+fn a_person_overrules_what_was_used_up() {
+    let mut guard = Guard::new(0);
+    assert!(taken(guard.report(Clock::None, report(T, 0, B), 0)));
+    assert!(taken(guard.report(network(T, B), report(T + 999 * S, 0, B), 0)));
+    assert_eq!(guard.report(network(T + 999 * S, B), report(T, 0, B), 0), Verdict::Walked);
+    assert_eq!(guard.report(network(T + 9999 * S, B), report(T, 0, B), 0), Verdict::TooLarge);
+    // A sender that has been started again gets nothing new: the rule is root's and stays.
+    assert_eq!(guard.report(network(T + 999 * S, B), report(T, 0, B), 0), Verdict::Walked);
+    guard.auto();
+    assert!(taken(guard.report(network(T + 9999 * S, B), report(T, 0, B), 0)));
+    guard.person_set(T + 5000 * S, 0);
+    assert!(taken(guard.report(Clock::Typed(T + 5000 * S), report(T + 5001 * S, 0, B), 0)));
 }
 
 #[test]

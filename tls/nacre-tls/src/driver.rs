@@ -90,6 +90,13 @@ pub fn get(
     if !matches!(result, Err(Refusal::Io | Refusal::Timeout(_) | Refusal::Usage(_))) {
         d.farewell(&mut conn, &mut buf, io);
     }
+    // A key establishment's caller stops at the end record: a server that closes
+    // without a close_notify then loses nothing. What the caller has must still be
+    // whole by its own reading (`ke::answer`); a stream cut before that is `Truncated`.
+    let result = match result {
+        Err(Refusal::Stopped) if config.must_select.is_some() => Ok(Outcome { bytes: d.content, certificate: None }),
+        other => other,
+    };
     result.map(|mut outcome| {
         if config.must_select.is_some() {
             outcome.certificate = conn.peer_certificates().and_then(|chain| chain.first()).map(|leaf| leaf.to_vec());

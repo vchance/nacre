@@ -174,6 +174,12 @@ mod protocol {
         // Asked two seconds later, so two seconds later in both.
         let b = Estimate { at: 7 * second, time: t + 2 * second + second / 5, bound: second / 5, valid };
         assert_eq!(agree(&a, &b), Ok(a));
+        // A server that claims to be a day unsure would agree with anything: it is not asked.
+        let loose = Estimate { time: t + 5000 * second, bound: 86_400 * second, ..b };
+        assert_eq!(agree(&a, &loose), Err(Disagreement::Uncertain));
+        assert_eq!(agree(&loose, &a), Err(Disagreement::Uncertain));
+        let late = Estimate { at: a.at + 601 * second, time: a.time + 601 * second, ..a };
+        assert_eq!(agree(&a, &late), Err(Disagreement::Stale));
         assert_eq!(agree(&b, &a), Ok(a));
         assert_eq!(agree(&a, &Estimate { time: b.time + second, ..b }), Err(Disagreement::Apart));
         let past = (t - 1000 * second, t - second);
