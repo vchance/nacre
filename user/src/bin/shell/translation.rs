@@ -23,6 +23,15 @@ const FILE: &str = "translations";
 /// Where `translation remove all` puts one that cannot be read.
 const DAMAGED: &str = "translations.damaged";
 /// What is said where nothing is started: the shell has not the memory for the list or a copy now.
+/// What the file system says of a file that is not as a copy should be; any other failure (busy, restarted, not allowed) is passed on.
+const COPY_NOT_WHOLE: [&str; 6] = [
+    storage::NOT_THERE,
+    "a part of the path is not a folder",
+    "that is a folder",
+    "what is on the disk is damaged",
+    "the file is shorter than it said",
+    "too large to read here",
+];
 const NO_ROOM_HERE: &str = "no room: the shell has not the memory for this now (end a program, or wait for one to end)";
 const UNREADABLE: &str = "the list of kept translations cannot be read, so none is used and none is kept\n    translation remove all";
 
@@ -66,7 +75,7 @@ impl Jobs {
             Err(Refusal::Said("interrupted")) => return Err(Refusal::Said("interrupted")),
             Err(Refusal::Said("no room to read it")) => return Err(Refusal::Said(NO_ROOM_HERE)),
             // A copy that is not there, is not a file or does not read is a copy that is not whole.
-            Err(Refusal::Said(_)) => return Ok(None),
+            Err(Refusal::Said(why)) if COPY_NOT_WHOLE.contains(&why) || storage::PROGRAM_WORDS.contains(&why) => return Ok(None),
             Err(other) => return Err(other),
         };
         // SAFETY: `read_program` left `bytes` bytes mapped at `OUTPUT_AT` after the length, which nothing writes until the capability is deleted.

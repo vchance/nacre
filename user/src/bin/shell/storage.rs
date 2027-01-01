@@ -1060,6 +1060,9 @@ pub(super) const SHIPPED_LIBRARY: Words = Words {
     large: "larger than the room for libraries: 4 MiB at most, all together",
 };
 
+/// The three things said of a file that cannot be a program (`PROGRAM`), for those who tell a bad file from a failing disk.
+pub(super) const PROGRAM_WORDS: [&str; 3] = [PROGRAM.not_a_file, PROGRAM.empty, PROGRAM.large];
+
 pub(super) const LIBRARY: Words = Words {
     not_a_file: "--lib takes a file",
     empty: "--lib takes a shared library: the file is empty",
