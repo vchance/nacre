@@ -7749,7 +7749,7 @@ def std_hello_case(elf):
 # C library's file logic, so the refusals are those of `x86-full-posix-files`.
 STD_FILES_SAID = [
     'read: "first line"', 'relative: "deeper"', 'dots: "first line"', "up: NotFound", "secret: NotFound",
-    "missing: NotFound", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
+    "missing: NotFound", "last error: Some(2)", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
     "stat: file 11 readonly=true | dir 0 readonly=true | dir 0 readonly=false", "big: 262144 true",
     "seek: Ok(262140) Ok(262138)", "read only: ReadOnlyFilesystem", "outside: NotFound", "remove in: ReadOnlyFilesystem",
     "sync read only: ok", 'appended: "one two"', "in place: one TWO at Ok(7)", 'cut: Ok("one") 3', "synced: ok",
@@ -9354,8 +9354,8 @@ def run_posix(machine, name, log, timeout):
             problems.append("`library deny` did not read a program of 8 MiB")
     if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
-    # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
-    floor = FULL_USB_PLACES if what in ("plugin", "policy", "std-stick") else machine["places"][1][0]
+    # With the USB controllers of a stick the shell's start has two places fewer (`FULL_USB_PLACES`): any machine that has a stick.
+    floor = FULL_USB_PLACES if stick else machine["places"][1][0]
     problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)

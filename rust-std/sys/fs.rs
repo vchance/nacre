@@ -35,6 +35,7 @@ pub use super::common::{exists, remove_dir_all};
 
 /// An `io::Error` for C's `errno` (`sys/io/error/nacre.rs`).
 fn os(code: c_int) -> io::Error {
+    crate::sys::pal::session::note_errno(code);
     io::Error::from_raw_os_error(code)
 }
 

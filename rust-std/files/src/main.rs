@@ -146,6 +146,8 @@ fn main() {
     println!("up: {}", kind(fs::read_to_string("/in/../secret/s")));
     println!("secret: {}", kind(File::open("/secret/s")));
     println!("missing: {}", kind(File::open("/in/none")));
+    // `last_os_error` is the number of the last error the file layer made (ENOENT is 2, as in C).
+    println!("last error: {:?}", io::Error::last_os_error().raw_os_error());
     println!("not a folder: {}", kind(File::open("/in/a/b")));
     show("listing", list("/in"));
     show("listing of a file", list("/in/a"));
