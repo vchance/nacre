@@ -30,3 +30,5 @@ terminal_size 0.4.4 MIT OR Apache-2.0
 thiserror 1.0.69 MIT OR Apache-2.0
 thiserror-impl 1.0.69 MIT OR Apache-2.0
 unicode-ident 1.0.27 (MIT OR Apache-2.0) AND Unicode-3.0
+unicode-xid 0.2.6 MIT OR Apache-2.0
+utf8parse 0.2.2 Apache-2.0 OR MIT
