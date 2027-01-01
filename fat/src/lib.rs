@@ -26,7 +26,7 @@ mod volume;
 
 pub use device::{Device, Fault, MAX_TRANSFER};
 pub use dir::{is_short_name, new_name_ok, Entry, Listing, MAX_ENTRIES};
-pub use find::{find, Kind, Place, find_capped};
+pub use find::{classify, find, find_capped, Class, Kind, Place, PEARL};
 pub use format::{format32, least_sectors, Made, Params};
 pub use long::MAX_LONG;
 pub use table::MAX_SEARCH;

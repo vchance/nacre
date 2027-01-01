@@ -108,6 +108,7 @@
 extern crate alloc;
 
 pub mod client;
+pub mod pearl;
 #[cfg(feature = "server")]
 pub mod disk;
 #[cfg(feature = "server")]
@@ -409,6 +410,11 @@ statuses! {
     Twice = 37, "two of the files would have that name on the stick";
     /// It is later than [`SAVE_LAST_NS`].
     OutOfTime = 38, "no time is left: one copy to a stick may take 5 minutes in all";
+    /// One Pearl partition: the stick is read through a file service of its own, and the
+    /// answer brings the shell a grant on it.
+    Pearl = 39, "this stick holds a Pearl volume, which is read through its own file service";
+    /// A Pearl partition beside a FAT volume, or a second one: not served.
+    Mixed = 40, "this stick has a Pearl partition beside another volume, which is not served";
 }
 
 /// The most minutes [`Status::TooOften`] speaks of.

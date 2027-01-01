@@ -213,3 +213,60 @@ pub(crate) fn table<D: Device>(device: &mut D, entries: usize) -> Result<Vec<Par
     });
     parts.map_err(|_| if failed { Error::Device } else { Error::Table })
 }
+
+/// The type GUID of a Pearl partition (Nacre's own file system), in on-disk
+/// order: `48b6bc8e-8ee2-4916-8b74-dcfd944aabca`.
+pub const PEARL: [u8; 16] =
+    [0x8e, 0xbc, 0xb6, 0x48, 0xe2, 0x8e, 0x16, 0x49, 0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca];
+
+/// What a disk is, as far as which reader serves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// No Pearl partition: a FAT stick, or what the FAT reader makes of it.
+    Other,
+    /// One Pearl partition, and beside it no FAT volume but EFI system
+    /// partitions, which are not opened. The partition is not read.
+    Pearl(Place),
+    /// A Pearl partition beside a FAT data volume, or two Pearl partitions:
+    /// not served.
+    Mixed,
+}
+
+/// Sorts `device` by its GPT: one Pearl partition (a boot stick's EFI system
+/// partition beside it is left unopened), a mix that is not served, or none.
+/// Only the table is read, and the boot sectors of partitions that are neither
+/// Pearl nor an EFI system partition, to see whether one is a FAT volume.
+pub fn classify<D: Device>(device: &mut D, entries: usize) -> Result<Class, Error> {
+    let block = device.block_bytes();
+    if !matches!(block, 512 | 1024 | 2048 | 4096) {
+        return Err(Error::Sector);
+    }
+    if device.blocks() == 0 {
+        return Err(Error::NoVolume);
+    }
+    let mut first = vec![0; block];
+    device.read(0, &mut first).map_err(|_| Error::Device)?;
+    if !boot::signed(&first) || !(0..4).any(|i| first[446 + i * 16 + 4] == 0xEE) {
+        return Ok(Class::Other);
+    }
+    let parts = table(device, entries)?;
+    let mut pearls = parts.iter().filter(|part| part.type_guid == PEARL);
+    let Some(pearl) = pearls.next() else {
+        return Ok(Class::Other);
+    };
+    if pearls.next().is_some() {
+        return Ok(Class::Mixed);
+    }
+    for part in parts.iter().filter(|part| part.type_guid != PEARL && part.type_guid != nacre_gpt::ESP) {
+        let blocks = part.blocks().ok_or(Error::Table)?;
+        let place = Place { start: part.start, blocks, read_only: false, kind: Kind::Gpt(part.type_guid) };
+        match probe(device, place) {
+            Ok(_) => return Ok(Class::Mixed),
+            Err(Error::Device) => return Err(Error::Device),
+            Err(_) => {}
+        }
+    }
+    let blocks = pearl.blocks().ok_or(Error::Table)?;
+    let read_only = pearl.attributes & GPT_READ_ONLY != 0;
+    Ok(Class::Pearl(Place { start: pearl.start, blocks, read_only, kind: Kind::Gpt(PEARL) }))
+}
