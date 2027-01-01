@@ -111,6 +111,25 @@ pub enum Durability {
     Durable,
 }
 
+/// Who wrote the newest root an opening found ([`Fs::newest_writer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Writer {
+    /// The pool's identifier.
+    pub pool: [u8; 16],
+    /// The sequence number of that root.
+    pub sequence: u64,
+    /// Its stamp: the writer's boot identifier, monotonic and wall clock.
+    pub stamp: Stamp,
+    /// The writer's boot is the boot identifier this opening is stamped with now: one start of the machine.
+    pub this_start: bool,
+    /// This opening has written a root of its own: the newest is its.
+    pub written_here: bool,
+    /// The open had to step back from a newer root whose trees did not read.
+    pub rolled_back: bool,
+    /// Nothing will be written.
+    pub read_only: bool,
+}
+
 /// What a pool is, in numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolInfo {
@@ -1070,6 +1089,18 @@ impl<D: BlockDevice> Fs<D> {
     /// [`PoolInfo::given_up_for_room`] alone, which costs nothing.
     pub fn given_up_for_room(&self) -> u64 {
         self.given_up_for_room
+    }
+
+    /// Who wrote the newest root this opening found, and whether this opening has written one since (`docs/design-pearl-sticks.md` 7.1, the
+    /// writer of a stick). Nothing is read from the medium: the record was read by the open, and stays in doubt until the first root of this
+    /// opening. "This start" is the boot identifier the stamp this pool is given now (`set_time`) carries: nonzero and equal.
+    pub fn newest_writer(&self) -> Writer {
+        let (sequence, stamp, written_here) = match self.doubt.as_deref() {
+            Some(record) => (record.sequence, record.stamp, false),
+            None => (self.seq, self.stamp, true),
+        };
+        let this_start = written_here || (stamp.boot != [0; 16] && stamp.boot == self.stamp.boot);
+        Writer { pool: self.label.pool, sequence, stamp, this_start, written_here, rolled_back: self.rolled_back_from.is_some(), read_only: self.read_only }
     }
 
     /// What the pool is.

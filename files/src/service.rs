@@ -2144,6 +2144,25 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
                 Ok(([fs.commit_at_time(b as i64)?.unwrap_or(0), 0, 0, generation], 0))
             }
+            op::WRITER => {
+                // Asks about the whole pool: only a grant on the root folder with ADMIN, as `COMMITS` (F-12). Writes nothing.
+                let handle = session.handle(a)?;
+                if handle.id() != fs.root().id() || handle.commit().is_some() || !handle.rights().has(Rights::ADMIN) {
+                    return refuse(status::DENIED);
+                }
+                let writer = fs.newest_writer();
+                let mut flags = 0;
+                for (on, flag) in [(writer.this_start, proto::writer::THIS_START), (writer.written_here, proto::writer::WRITTEN_HERE), (writer.rolled_back, proto::writer::ROLLED_BACK), (writer.read_only, proto::writer::READ_ONLY)] {
+                    if on {
+                        flags |= flag;
+                    }
+                }
+                let wall = writer.stamp.wall.unwrap_or(i64::MIN);
+                buffer[..16].copy_from_slice(&writer.pool);
+                buffer[16..32].copy_from_slice(&writer.stamp.boot);
+                buffer[32..proto::WRITER_BYTES].copy_from_slice(&wall.to_le_bytes());
+                Ok(([writer.sequence, flags, wall as u64, generation], proto::WRITER_BYTES))
+            }
             op::COMMITS | op::RETAIN => {
                 // Acts on the whole volume: only a grant on the root folder
                 // with ADMIN may (F-12).

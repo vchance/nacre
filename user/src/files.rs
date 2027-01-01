@@ -227,6 +227,28 @@ pub struct Stat {
     pub changed: u64,
 }
 
+/// Who wrote the newest root of a pool, as `WRITER` answers ([`Session::writer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolWriter {
+    /// The pool's identifier.
+    pub pool: [u8; 16],
+    /// The writer's boot identifier: zero where none was given.
+    pub boot: [u8; 16],
+    /// The sequence number of that root.
+    pub sequence: u64,
+    /// `proto::writer` flags.
+    pub flags: u64,
+    /// When that root was written, if the machine knew.
+    pub wall: Option<i64>,
+}
+
+impl PoolWriter {
+    /// The newest root was written by this start of the machine.
+    pub fn this_start(&self) -> bool {
+        self.flags & proto::writer::THIS_START != 0
+    }
+}
+
 /// Where a change landed: the commit it is in, or will be in, and the
 /// generation that number belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,6 +838,18 @@ impl Session {
     /// How many commits the volume keeps. Needs the root folder with `ADMIN`.
     pub fn commits(&mut self, root: u64) -> Result<u64, Error> {
         Ok(self.request(op::COMMITS, [root, 0, 0, 0], &[])?[0])
+    }
+
+    /// Who wrote the newest root of the pool this opening found (`WRITER`): needs the root folder with `ADMIN`. Asks nothing of the medium.
+    pub fn writer(&mut self, root: u64) -> Result<PoolWriter, Error> {
+        let words = self.request(op::WRITER, [root, 0, 0, 0], &[])?;
+        let mut bytes = [0u8; proto::WRITER_BYTES];
+        self.fetch(&mut bytes)?;
+        let mut pool = [0u8; 16];
+        let mut boot = [0u8; 16];
+        pool.copy_from_slice(&bytes[..16]);
+        boot.copy_from_slice(&bytes[16..32]);
+        Ok(PoolWriter { pool, boot, sequence: words[0], flags: words[1], wall: Some(words[2] as i64).filter(|&wall| wall != i64::MIN) })
     }
 
     /// Waits until everything this session was told is durable.

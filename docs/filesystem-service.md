@@ -215,6 +215,7 @@ request alone".
 | 38 | `PAST` | folder, commit to look below or 0, path bytes | the path | entries, bytes, commit to go on below or 0, generation | commit (8, 0: now), wall seconds (8), changed (8), size (8), object (8), kind (1), marks (1), 6 zero, for each |
 | 39 | `GONE` | folder, commit to ask with or 0, bytes of the name to start after | that name | entries, bytes, commit to ask with next or 0, generation | last commit (8), size (8), kind (1), name length (1), 6 zero, name, for each |
 | 41 | `COMPARE` | folder, commit a, commit b or 0 for now, lengths | path in a, path in b, name to start after | entries, bytes, more, generation | folder in a (8), folder in b (8), length of the last name looked at (1), 3 zero, that name; then the entries |
+| 42 | `WRITER` | the root folder (`ADMIN`) | | sequence, flags (1 this start, 2 written here, 4 rolled back, 8 read only), wall seconds, generation | the pool identifier (16), the boot identifier of the writer of the newest root (16), its wall seconds (8) |
 
 `COMPARE` answers the names of one folder that differ between two commits, or
 between a commit and now, and every name that is a folder: for each side kind,
