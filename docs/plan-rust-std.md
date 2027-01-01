@@ -340,7 +340,15 @@ as `user/src/files.rs`), the few calls it makes (`rt.rs`, and `slots.rs` and `gu
 
 **The guarded read** is the C library's: the first session arms `guarded` (the `RECOVER` call, one range a domain), so a buffer
 the service takes back from under a read ends that session and nothing else. No thread is needed and there is no fallback that
-reads the buffer unguarded. `std`'s heap takes its capability slots from the same bitmap now (`slots.rs`), so that the two never
+reads the buffer unguarded. **Its recovery is not covered by a boot under a `std` program.** It is taken only when a
+copy meets a buffer whose mapping the kernel has already taken away, that is when root has revoked the ended instance's
+grants (and the memory derived from them) and the program has not yet asked anything that would have told it; every boot
+here ends the service in the middle of a call (`Gone`, the session dropped before any copy) or lets the program learn of it
+first. The C library's `user::files::Session` meets the same path by chance in the restart boots (`x86-files-restart`,
+`-stale`), not for certain. A test hook could end the service right after an answer, but the program would see `EIO` from
+this path and from `Gone` alike, and a kernel has no count of recovered faults to show the difference; so it is left, and
+nothing more is built for it. What is covered: the copies themselves, on every read and write, and the loss after a call
+(`x86-full-std-files-lost`, `-drv`). `std`'s heap takes its capability slots from the same bitmap now (`slots.rs`), so that the two never
 hand out one slot twice.
 
 | `std` | Here |
