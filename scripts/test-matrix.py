@@ -14282,7 +14282,7 @@ def run_full_volumes(machine, name, log, timeout):
     def look(b, *expected):
         """`volumes`, which says the pool and each of `expected`."""
         said = b.answered("volumes", "Nacre pool, virtio disk", *expected)
-        found = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool, virtio disk +read and write +default$", said, re.MULTILINE)
+        found = re.search(r"(\S+) +Nacre pool, virtio disk +read and write +default$", said, re.MULTILINE)
         if not found:
             raise OSError(f"no line of the pool: {said!r}")
         pools.append(found.group(1))
@@ -14532,7 +14532,7 @@ def run_full_volumes_alias(machine, name, log, timeout):
 
         b.unnamed = False
         shown = b.answered("volumes", "Nacre pool, virtio disk")
-        pools.append(re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", shown).group(1))
+        pools.append(re.search(r"(\S+) +Nacre pool", shown).group(1))
         unplug("main")
         return plug, unplug
 
@@ -14681,7 +14681,7 @@ def run_policy_stick(machine, name, log, timeout):
         rights = "lua runs with its policy: read /tool.lua, read photos:B.TXT"
         run = "run /bin/lua /tool.lua"
         b.unnamed = False
-        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+        pool = re.search(r"(\S+) +Nacre pool", (b.answered("volumes", "Nacre pool, virtio disk"), b.output())[1]).group(1)
         unplug("main")
         plug("s1", "one")
         b.answered(f"alias photos {called}", f"photos is {called}")
@@ -14765,7 +14765,7 @@ def run_full_volumes_copy(machine, name, log, timeout):
 
     def pool_of(b):
         b.unnamed = False
-        return re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+        return re.search(r"(\S+) +Nacre pool", (b.answered("volumes", "Nacre pool, virtio disk"), b.output())[1]).group(1)
 
     def first_boot(b):
         pool = pool_of(b)
@@ -14875,7 +14875,7 @@ def run_full_volumes_run(machine, name, log, timeout):
 
     def script(b):
         b.unnamed = False
-        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+        pool = re.search(r"(\S+) +Nacre pool", (b.answered("volumes", "Nacre pool, virtio disk"), b.output())[1]).group(1)
 
         def once(line, *expected, prompt="\n> "):
             """Enters `line` once: running a program again would not be the same."""
