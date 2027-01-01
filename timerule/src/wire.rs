@@ -120,6 +120,8 @@ pub enum Status {
     Refused { who: u8, why: Why },
     /// The operator asked us to stop (`DENY` or `RSTR`).
     Stopped(u8),
+    /// The operator said `RATE`: ask it less often.
+    Rate(u8),
 }
 
 impl Status {
@@ -133,6 +135,7 @@ impl Status {
             Status::Slow { who, millis } => [5, u64::from(who), millis, 0],
             Status::Refused { who, why } => [6, u64::from(who), why.number(), 0],
             Status::Stopped(who) => [7, u64::from(who), 0, 0],
+            Status::Rate(who) => [8, u64::from(who), 0, 0],
         }
     }
 
@@ -149,6 +152,7 @@ impl Status {
             5 => Status::Slow { who: who(a)?, millis: b },
             6 => Status::Refused { who: who(a)?, why: Why::from(b)? },
             7 if b == 0 => Status::Stopped(who(a)?),
+            8 if b == 0 => Status::Rate(who(a)?),
             _ => return None,
         };
         (spare == 0).then_some(status)

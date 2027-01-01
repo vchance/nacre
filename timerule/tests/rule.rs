@@ -202,6 +202,7 @@ mod wire {
             Status::Slow { who: 0, millis: 2500 },
             Status::Refused { who: 1, why: Why::OtherPort },
             Status::Stopped(0),
+            Status::Rate(1),
         ] {
             assert_eq!(Status::unpack(status.pack()), Some(status));
             let mut spare = status.pack();
@@ -233,4 +234,24 @@ mod wire {
         assert_eq!(unpack_settings([0, 0, 254, 0]), None);
         assert_eq!(unpack_settings([0, 0, 1 << 40, 0]), None);
     }
+}
+
+#[test]
+fn one_operator_alone_only_makes_the_clock_surer() {
+    let mut guard = Guard::new(T - DAY);
+    let agreed = guard.report(Clock::None, report(T, 0, S / 5), 0);
+    assert!(taken(agreed));
+    let alone = |offset: u64, bound: u64| Report::alone(offset, bound).expect("a bound that is taken");
+    // Within its bound, and surer: the clock stays where it is, with the smaller bound.
+    let verdict = guard.report(network(T, S / 5), alone(T - 100 * S + S / 100, S / 20), 100 * S);
+    assert_eq!(verdict, Verdict::Set { time: T + 100 * S, bound: S / 20 + S / 100 });
+    // Not surer, or not containing the clock: nothing moves.
+    assert_eq!(guard.report(network(T + 200 * S, S / 20), alone(T + 100 * S, S / 5), 200 * S), Verdict::Keep);
+    assert_eq!(guard.report(network(T + 300 * S, S / 5), alone(T + 100 * S, S / 20), 300 * S), Verdict::Keep);
+    // Never a first time, and never where the clock is not the network's.
+    for clock in [Clock::None, Clock::Unproven(T), Clock::Typed(T)] {
+        assert_eq!(Guard::new(T - DAY).report(clock, alone(T, S / 20), 0), Verdict::Keep);
+    }
+    // Nor before the network has set the clock in this start.
+    assert_eq!(Guard::new(T - DAY).report(network(T, S / 5), alone(T, S / 20), 0), Verdict::Keep);
 }
