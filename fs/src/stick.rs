@@ -786,6 +786,32 @@ pub fn macos_probe(name: &str, info: Option<&str>, list: Option<&str>, mount: Op
     }
 }
 
+/// Where the Pearl partition is in a disk image (or the file of a whole disk): its first byte and its length, if the file begins with a GPT (512 or
+/// 4096-byte blocks) that has a partition of the Pearl type. What the read commands of `nacre-fs` use, so that a copy of a stick (`dd`) is looked at as it is.
+#[cfg(unix)]
+pub fn pearl_partition(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata().ok()?.len();
+    for block in [512usize, 4096] {
+        let mut signature = [0u8; 8];
+        if file.read_exact_at(&mut signature, block as u64).is_err() || &signature != b"EFI PART" {
+            continue;
+        }
+        let parts = nacre_gpt::partitions_from(len / block as u64, block, &mut |lba, into| {
+            file.read_exact_at(into, lba.checked_mul(block as u64).ok_or(nacre_gpt::Error::Read)?).map_err(|_| nacre_gpt::Error::Read)
+        })
+        .ok()?;
+        let found = parts.iter().find(|p| p.type_guid == PEARL_TYPE)?;
+        return Some((found.start.checked_mul(block as u64)?, found.blocks()?.checked_mul(block as u64)?));
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub fn pearl_partition(_: &File) -> Option<(u64, u64)> {
+    None
+}
+
 /// What a program printed, if it ran and succeeded.
 #[cfg(target_os = "macos")]
 fn output(program: &str, args: &[&str]) -> Option<String> {

@@ -684,3 +684,17 @@ fn a_disk_of_a_terabyte_is_never_made_a_stick_of_and_the_question_says_what_the_
     assert!(asked.contains("a removable disk attached by USB, called \"SanDisk Cruzer\" by the system"), "{asked}");
     assert!(question(&facts(true), &plan).contains("a removable disk attached by USB.\n"), "no model is said when the system does not say one");
 }
+
+#[test]
+fn the_pearl_partition_of_a_whole_image_is_found_and_read_as_a_pool() {
+    let image = Tmp::new("whole512");
+    let o = small(image.path(), 100);
+    let done = make(&o, &mut no_question).unwrap();
+    let file = std::fs::File::open(image.path()).unwrap();
+    let (first, bytes) = pearl_partition(&file).expect("a Pearl partition");
+    assert_eq!((first, bytes), (done.plan.pearl.0 * 512, done.plan.pearl.1 * 512));
+    // An image with no table, a pool alone, has none: it is read as it is.
+    let alone = Tmp::new("alone512");
+    std::fs::write(alone.path(), vec![0u8; 1 << 20]).unwrap();
+    assert_eq!(pearl_partition(&std::fs::File::open(alone.path()).unwrap()), None);
+}
