@@ -168,12 +168,12 @@ fn beat() {
     }
 }
 
-/// The test build's wait before one request: longer than the 10 s the shell of
-/// that build waits.
+/// The test build's wait before one request: the service hangs for much longer
+/// than the 10 s the shell of that build waits.
 #[cfg(feature = "desk-test")]
 fn stall() {
     if let Ok(never) = user::create_notification(BUDGET) {
-        let _ = user::wait_until(never, 0, clock().saturating_add(15_000_000_000));
+        let _ = user::wait_until(never, 0, clock().saturating_add(40_000_000_000));
         let _ = delete(never);
     }
 }

@@ -30,6 +30,13 @@ pub const SHELF: &str = ".nacre";
 /// The start of the names there. What is left of a stopped undo is removed by
 /// the next.
 pub const SHELVED: &str = "undo-";
+/// No status of the service's: the caller's link uses it for a request that got no answer.
+pub const UNANSWERED: u32 = u32::MAX;
+
+/// What an `OPEN_AT` of an earlier state that failed comes to: the state is gone, unless nothing was heard.
+fn unopened(status: u32) -> Failed {
+    if status == UNANSWERED { Failed::Status(status) } else { Failed::Dropped }
+}
 /// Blocks kept free beside what is to be written back.
 const ROOM_SPARE: u64 = 512;
 
@@ -587,7 +594,7 @@ impl<L: Link> Engine<'_, L> {
         if is_dir(old) || is_dir(new) || old.size != new.size || old.marks & mark::NO_HISTORY as u8 != 0 {
             return Ok(false);
         }
-        let top = self.call(op::OPEN_AT, [ROOT_HANDLE, self.run.before, 0, 0], &[], None).map_err(|_| Failed::Dropped)?[0];
+        let top = self.call(op::OPEN_AT, [ROOT_HANDLE, self.run.before, 0, 0], &[], None).map_err(unopened)?[0];
         let first = self.lookup(top, before);
         self.release(top);
         let first = first.map_err(Failed::Status)?;
@@ -618,7 +625,7 @@ impl<L: Link> Engine<'_, L> {
     /// Writes what `source` named in the first commit into the new file
     /// `into`.
     fn copy(&mut self, source: &str, size: u64, into: u64) -> Result<(), Failed> {
-        let top = self.call(op::OPEN_AT, [ROOT_HANDLE, self.run.before, 0, 0], &[], None).map_err(|_| Failed::Dropped)?[0];
+        let top = self.call(op::OPEN_AT, [ROOT_HANDLE, self.run.before, 0, 0], &[], None).map_err(unopened)?[0];
         let from = self.lookup(top, source);
         self.release(top);
         let from = from.map_err(Failed::Status)?;
@@ -1171,7 +1178,7 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
     engine.roots()?;
     // Both commits, before anything is changed.
     for commit in [run.before, run.after] {
-        let top = engine.call(op::OPEN_AT, [ROOT_HANDLE, commit, 0, 0], &[], None).map_err(|_| Failed::Dropped)?[0];
+        let top = engine.call(op::OPEN_AT, [ROOT_HANDLE, commit, 0, 0], &[], None).map_err(unopened)?[0];
         engine.release(top);
     }
     // Before the room is counted.

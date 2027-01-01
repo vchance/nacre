@@ -11,8 +11,9 @@ pub const LINES: usize = 2;
 pub const COLOURS: u8 = 15 | 4 << 4;
 /// The most columns of the line that are written.
 pub const COLUMNS: usize = 240;
-/// The most bytes of a program's name that the line writes.
-const NAME: usize = 24;
+/// The most bytes of a program's name that the line writes: one less than a
+/// request carries, so that a name that was cut there shows "...".
+const NAME: usize = 23;
 
 /// What the line says when the screen program has stopped answering.
 pub const NO_ANSWER: &str = "the screen program does not answer";

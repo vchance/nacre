@@ -13,6 +13,9 @@ use user::{clock, delete, guarded, map};
 
 use super::{Framebuffer, PICTURE, SPAN};
 
+/// The least between two pictures that are taken on.
+const PICTURE_GAP: u64 = 1_000_000_000;
+
 /// What is left of the frame being copied.
 #[derive(Default)]
 struct Work {
@@ -56,6 +59,8 @@ pub struct Desktop {
     holder: Chunk,
     /// The capability the picture's memory is mapped through.
     memory: Option<u64>,
+    /// When a picture was last handed in.
+    taken_at: Option<u64>,
     shown: bool,
     /// It stopped answering: said in the line until it hands in a picture.
     silent: bool,
@@ -76,6 +81,7 @@ impl Desktop {
             area,
             holder: Chunk::default(),
             memory: None,
+            taken_at: None,
             shown: false,
             silent: false,
             alive: Alive::new(0, 0),
@@ -111,6 +117,13 @@ impl Desktop {
     /// it is the size of the part below the line: whether it was. The
     /// capability is the desktop's then, and the one before it is deleted.
     pub fn take(&mut self, memory: u64, bytes: u64, width: u32, height: u32) -> bool {
+        // Each one is unmapped and mapped with the lock held: not more often
+        // than this, whatever the screen program does.
+        let now = clock();
+        if self.taken_at.is_some_and(|then| now.saturating_sub(then) < PICTURE_GAP) {
+            return false;
+        }
+        self.taken_at = Some(now);
         let wanted = picture::bytes(self.width, self.area);
         if (width as usize, height as usize) != (self.width, self.area) || wanted != usize::try_from(bytes).ok() {
             return false;
@@ -200,8 +213,15 @@ impl Desktop {
             if header.frame == self.frame {
                 return Step::Idle;
             }
+            // The header names the newest frame's rectangles only: after a
+            // frame that was missed the whole picture is copied.
+            let next = header.frame == self.frame.wrapping_add(1);
             self.frame = header.frame;
-            self.work = Work::of(header.rects());
+            self.work = if next {
+                Work::of(header.rects())
+            } else {
+                Work::of(&[Rect::new(0, 0, self.width, self.area)])
+            };
             if self.work.is_done() {
                 return Step::Idle;
             }

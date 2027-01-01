@@ -977,13 +977,23 @@ loosened. The code: `console/src/{bar,draw,picture}.rs` (pure, host-tested), `us
 | The shell's requests of `desk` have a 50 ms deadline (1.3 rule 3) | The shell asks `desk` nothing yet; `desk` has no endpoint | Nothing to ask before windows (stage 2) |
 | `desk` has three threads | One | It draws once. The share in the root task is three, so that the sum is the design's |
 | A crate `nacre-draw` (5.2) | `console::draw`: filled rectangles and text | Enough for one picture; it moves out when a second program draws |
-| The deadline on the shell's file calls (1.3 rule 6) | In the **desktop kernel only**, 150 s a call (above the 135 s the root task allows a `SYNC`). The session is dropped with the call, and the service closes it | `full` stays as it is. A disk driver's restart can take longer than 150 s, and the command then says that it is not known |
+| The deadline on the shell's file calls (1.3 rule 6) | In the **desktop kernel only**, and **once a command**: a call is given up after 150 s (above the 135 s the root task allows a `SYNC`), and the rest of that command asks the service nothing more. Until something is answered again the next command's first request, an `OPEN`, waits 5 s only | `full` stays as it is. A disk driver's restart can take longer than 150 s, and the command then says that it is not known |
 
 **The reading task of rule 5** (which long commands stop at a key): the existing checks are for the notification that
 Ctrl-C, Ctrl-] and now Ctrl-\\ all set, so no command needed a change. They stop between pieces in `files`, `show`,
 `versions`, `restore`, `info`, `copy` (between pieces and between files), `changes` and `undo` (between transactions),
 in loading a program, and in the waits of `off` and of putting a stick away. `write`, `remove`, `folder`, `rename` and
 `keep` are one transaction. The longest step is then one call to the file service, which the deadline bounds.
+
+**What a key cannot shorten.** Ctrl-\\ shows the text at once, and Ctrl-C and Ctrl-\\ stop a command at its next step.
+A call that has been sent cannot be cut short by a key: the kernel's call waits for an answer or a deadline, not for a
+notification too, and a call that is given up early loses its answer. So under a file service that hangs the prompt
+comes when the call's deadline does, at most 150 s after the key. Shortening that needs the kernel's help or a thread
+of the shell for its file calls; neither is built.
+
+A write that was sent and not answered is never called done or not saved: "may or may not be on the disk". The same
+is said of a change the command did not get as far as sending after that, which is the cautious side. `undo` says
+whether the last step was done is not known.
 
 **The session's number** is in the `picture` request and in `holder` (the name of the program with the terminal), 0
 today; any other is refused.

@@ -13,7 +13,7 @@ use core::fmt::Write;
 use console::shell::{Failure as Refusal, print_bytes, split_path as split};
 use nacre_files::changes::{FILTER_BYTES, Filter};
 use nacre_files::proto::{ROOT_HANDLE, kind, op, status};
-use nacre_files::undo::{self, Failed, Line, Link, Outcome, Root, Run, What, Why};
+use nacre_files::undo::{self, Failed, Line, Link, Outcome, Root, Run, UNANSWERED, What, Why};
 use user::files::{Error, Session};
 use user::link::shell::FILES;
 use user::{delete, wait_until};
@@ -86,10 +86,6 @@ struct Asked {
     pages: usize,
     stopped: bool,
 }
-
-/// No status of the service's: a call that was not answered in time, whose
-/// change may or may not have been made (`user::files::set_patience`).
-const UNANSWERED: u32 = u32::MAX;
 
 fn number_of(error: Error) -> u32 {
     match error {

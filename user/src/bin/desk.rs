@@ -72,6 +72,10 @@ fn run(argument: Argument) -> Result<(), &'static str> {
     if Reply::decode(&from_message(&answer).0) != Ok(Reply::Pictured) {
         return Err("the console refused the picture");
     }
+    // The test build says what it is, and `make_stick` refuses the text in
+    // any kernel but the test's.
+    #[cfg(feature = "desk-test")]
+    println!("desk: {}", core::hint::black_box("NACRE-DESK-TEST-IMAGE"));
     let nap = create_notification(BUDGET).map_err(|_| "no notification")?;
     let mut due = clock();
     loop {

@@ -19,14 +19,31 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 /// How long one call of a session waits for its answer, in nanoseconds; 0
 /// for as long as the session's deadline allows.
 static PATIENCE: AtomicU64 = AtomicU64::new(0);
+/// How long an `OPEN` waits while the last call that was given up on has had
+/// no successor answered.
+static PROBE: AtomicU64 = AtomicU64::new(0);
+/// A call was given up on, and none has been answered since.
+static UNANSWERED: AtomicBool = AtomicBool::new(false);
+/// A call was given up on in the command under way: no more is asked in it.
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
-/// From now on every call of every session of this program is given up `ns`
+/// From now on a call of a session of this program is given up `patience`
 /// after it was made, and the session with it ([`Session::silent`]): the
 /// service closes a session whose caller has stopped waiting, and aborts what
 /// it had open (docs/filesystem-service.md). **A change whose call was given
 /// up may still have been made.**
-pub fn set_patience(ns: u64) {
-    PATIENCE.store(ns, Relaxed);
+///
+/// After that, until [`new_command`], every call fails at once with
+/// `TimedOut` and is not sent; and until the service answers again an `OPEN`,
+/// which changes nothing, waits only `probe`.
+pub fn set_patience(patience: u64, probe: u64) {
+    PROBE.store(probe, Relaxed);
+    PATIENCE.store(patience, Relaxed);
+}
+
+/// A new command of the person's begins: it may ask the service again.
+pub fn new_command() {
+    GIVEN_UP.store(false, Relaxed);
 }
 
 /// The deadline of a call made now by one whose own is `deadline`.
@@ -34,6 +51,28 @@ fn until(deadline: u64) -> u64 {
     match PATIENCE.load(Relaxed) {
         0 => deadline,
         patience => deadline.min(clock().saturating_add(patience)),
+    }
+}
+
+/// Whether nothing more is asked of the service in this command.
+fn given_up() -> bool {
+    PATIENCE.load(Relaxed) != 0 && GIVEN_UP.load(Relaxed)
+}
+
+/// Notes what a call that was to end by `until`, for one whose own deadline
+/// is `deadline`, came to: whether it was given up on by [`set_patience`].
+fn heard<T>(answer: &Result<T, crate::Error>, until: u64, deadline: u64) -> bool {
+    match answer {
+        Err(crate::Error::TimedOut) if until < deadline => {
+            GIVEN_UP.store(true, Relaxed);
+            UNANSWERED.store(true, Relaxed);
+            true
+        }
+        Ok(_) => {
+            UNANSWERED.store(false, Relaxed);
+            false
+        }
+        Err(_) => false,
     }
 }
 
@@ -479,7 +518,7 @@ impl Session {
     /// boundary. UNMAP_VERSION or session close revokes all copies.
     pub fn map_version(&mut self, file: u64, offset: u64, length: usize) -> Result<(u64, usize), Error> {
         if !self.open {
-            return Err(Error::Gone);
+            return Err(self.shut());
         }
         let request = Message::new(op::MAP_VERSION, [file, 0, offset, length as u64]);
         let answer = self.ask(&request, 1).map_err(Error::Call)?;
@@ -509,9 +548,18 @@ impl Session {
         if !ARMED.swap(true, Relaxed) {
             guarded::arm().map_err(Error::Call)?;
         }
+        if given_up() {
+            return Err(Error::Call(crate::Error::TimedOut));
+        }
         let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
         let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
-        let answer = match call(grant, &asked, 2, until(deadline)) {
+        let by = match PROBE.load(Relaxed) {
+            probe if probe != 0 && UNANSWERED.load(Relaxed) => deadline.min(clock().saturating_add(probe)),
+            _ => until(deadline),
+        };
+        let answered = call(grant, &asked, 2, by);
+        heard(&answered, by, deadline);
+        let answer = match answered {
             Ok(answer) => answer,
             Err(error) => {
                 // It was not sent, and is still here.
@@ -580,12 +628,24 @@ impl Session {
 
     /// One call on the session, given up as [`set_patience`] says.
     fn ask(&mut self, message: &Message, accept: u64) -> Result<Message, crate::Error> {
-        let answer = call(self.endpoint, message, accept, until(self.deadline));
-        if PATIENCE.load(Relaxed) != 0 && matches!(answer, Err(crate::Error::TimedOut)) {
+        if given_up() {
+            // Not sent.
+            self.silent = true;
+            self.drop_side();
+            return Err(crate::Error::TimedOut);
+        }
+        let by = until(self.deadline);
+        let answer = call(self.endpoint, message, accept, by);
+        if heard(&answer, by, self.deadline) {
             self.silent = true;
             self.drop_side();
         }
         answer
+    }
+
+    /// Why a session that is no longer open takes no request.
+    fn shut(&self) -> Error {
+        if self.silent { Error::Call(crate::Error::TimedOut) } else { Error::Gone }
     }
 
     /// Gives up this program's side of the session.
@@ -634,7 +694,7 @@ impl Session {
 
     fn request_once(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Error> {
         if !self.open {
-            return Err(Error::Gone);
+            return Err(self.shut());
         }
         if input.len() > BUFFER {
             return Err(Error::TooLarge);
@@ -675,7 +735,7 @@ impl Session {
     /// Copies the first bytes of the buffer, as the last answer left them.
     pub fn fetch(&mut self, into: &mut [u8]) -> Result<(), Error> {
         if !self.open {
-            return Err(Error::Gone);
+            return Err(self.shut());
         }
         if into.len() > BUFFER {
             return Err(Error::TooLarge);
@@ -929,7 +989,7 @@ impl Session {
         }
         let bytes = roots.len() * proto::ROOT_BYTES;
         if !self.open {
-            return Err(Error::Gone);
+            return Err(self.shut());
         }
         // SAFETY: as in `request_once`.
         if let Err(lost) = unsafe { guarded::copy_out(&input[..bytes], self.base() as *mut u8) } {

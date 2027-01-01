@@ -773,6 +773,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
     if (WASM_MARK_HASHED in data) != (may_wasm or kernel in (in_nvme_target(X86_KERNEL, k) for k in WASM_KERNELS)):
         raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
+    # Nor is the desktop's test build, whose keys hang a program and whose file service stalls, anything but its own test's.
+    if (DESK_TEST_MARK in data) != (kernel == in_nvme_target(X86_KERNEL, "fulldesk")):
+        raise SystemExit(f"{kernel}: the desktop's test build is there where it must not be, or not where it must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -7412,12 +7415,30 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     if "line 039999 " in output()[mark:]:
         raise OSError("the long command was not interrupted")
 
-    # A change whose call is answered too late: not "not done", and the prompt
-    # comes. It was made, which the next command shows.
+    # The file service hangs, for 40 s, under a change. The text key is pressed
+    # at once; the prompt follows within the shell's 10 s for a call (150 s in
+    # a kernel that is not a test), and says neither "done" nor "not done".
+    stalled = time.monotonic()
     mark = type_line("keep big")
+    time.sleep(1)
+    pressed = time.monotonic()
+    monitor.key("ctrl-backslash")
     said("the change may or may not be on the disk", mark)
-    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the call that was given up")
-    time.sleep(7)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the call that was given up", 30)
+    waited = time.monotonic() - pressed
+    print(f"x86-full-desk: from the text key to the prompt under a hung file service: {waited:.1f} s", flush=True)
+    if waited > 15:
+        raise OSError(f"the prompt came {waited:.1f} s after the text key, not within 15 s")
+    text_face()
+    # The next command asks with the short wait (5 s) and says so.
+    asked = time.monotonic()
+    command("files", "does not answer")
+    waited = time.monotonic() - asked
+    print(f"x86-full-desk: a command on files while the service still hangs: {waited:.1f} s", flush=True)
+    if waited > 9:
+        raise OSError(f"a command on a file service that hangs took {waited:.1f} s")
+    # The service is back: the change was made.
+    time.sleep(max(0, 45 - (time.monotonic() - stalled)))
     command("remove big", "is kept")
 
     # The program hangs while its picture is shown.
@@ -12828,6 +12849,7 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
+DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"

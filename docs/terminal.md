@@ -547,8 +547,9 @@ text, and no program reads it there; for the terminal it does what Ctrl-] does.
 goes to the screen program's picture; otherwise it is as everywhere. In the
 picture no key typed on the screen's keyboard but Ctrl-\\ does anything. The
 serial port shows the text throughout. The shell of that kernel gives up on a
-call to the file service after 150 s, and then says of a change that it may or
-may not be on the disk.
+call to the file service after 150 s, asks it nothing more in that command, and
+says of a change that it may or may not be on the disk; until the service
+answers again a command on files says within 5 s that it does not.
 
 **Scrollback** (screen only; a serial terminal has its own, and the kernel's
 strip has none). A line that scrolls off the top of the console's part is kept
