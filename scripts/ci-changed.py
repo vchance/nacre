@@ -141,7 +141,7 @@ def self_test():
     assert on(".cargo/config.toml") == {"ruststd"}
     assert on("rust-std/hello/Cargo.lock") == on("rust-std/deny.toml") == on("scripts/rust-std.py") == {"ruststd"}
     assert all("ruststd" in on(name) for name in ("abi/src/lib.rs", "start/src/lib.rs", "rt/src/blocks.rs", "loader/src/place.rs"))
-    assert all("ruststd" in on(name) for name in ("abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm-tools/Cargo.lock"))
+    assert all("ruststd" in on(name) for name in ("abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", "wasm-tools/Cargo.lock"))
     assert "ruststd" not in on("start/tests/start.rs", "rt/src/heap.rs", "loader/src/elf.rs")
     assert on("posix/third_party/lua/src/lvm.c") == on("scripts/posix-third-party.py") == {"posix"}
     assert on("ring/src/doorbell.rs") == on("core/src/scheduler/budget.rs") == {"loom"}

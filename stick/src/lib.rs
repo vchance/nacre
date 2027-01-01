@@ -108,8 +108,11 @@
 extern crate alloc;
 
 pub mod client;
+#[cfg(feature = "server")]
 pub mod disk;
+#[cfg(feature = "server")]
 pub mod save;
+#[cfg(feature = "server")]
 pub mod server;
 
 use alloc::string::String;
@@ -133,7 +136,9 @@ pub const SHELL_TURN_NS: u64 = 100_000_000;
 /// How long a request that is answered [`Status::Later`] is made again:
 /// longer than the longest pause, which is as long as a request can take,
 /// [`PROGRAM_NS`] and the one call to the disk that may be running then.
-pub const LATER_WAIT_NS: u64 = PROGRAM_NS + nacre_blk::DRIVER_CALL_WAIT_NS + 10_000_000_000;
+pub const LATER_WAIT_NS: u64 = 65_000_000_000;
+#[cfg(feature = "server")]
+const _: () = assert!(LATER_WAIT_NS == PROGRAM_NS + nacre_blk::DRIVER_CALL_WAIT_NS + 10_000_000_000);
 /// The longest the shell waits for the answer to `UNGRANT`, which it asks
 /// again at its next command: it is not to stand still behind a program.
 pub const UNGRANT_WAIT_NS: u64 = 2_000_000_000;
@@ -144,19 +149,27 @@ pub const PAGES: usize = BUFFER / 4096;
 /// The most bytes of a path: more than a line of the shell holds.
 pub const MAX_PATH: usize = 1024;
 /// The most names in a path.
-pub const MAX_DEPTH: usize = nacre_fat::MAX_DEPTH;
+pub const MAX_DEPTH: usize = 16;
+#[cfg(feature = "server")]
+const _: () = assert!(MAX_DEPTH == nacre_fat::MAX_DEPTH);
 /// The most bytes of a listed short name: `BASE.EXT`.
 pub const NAME_MAX: usize = 12;
 /// The most bytes of a long name.
-pub const LONG_MAX: usize = nacre_fat::MAX_LONG;
+pub const LONG_MAX: usize = 765;
+#[cfg(feature = "server")]
+const _: () = assert!(LONG_MAX == nacre_fat::MAX_LONG);
 /// The bytes of a listed entry before its names.
 const RECORD: usize = 8;
 /// The most entries of one `LIST`: what the buffer holds of the longest.
 pub const PIECE: usize = BUFFER / (RECORD + NAME_MAX + LONG_MAX);
 /// The largest file that is read.
-pub const MAX_FILE: u32 = nacre_fat::MAX_FILE as u32;
+pub const MAX_FILE: u32 = 64 << 20;
+#[cfg(feature = "server")]
+const _: () = assert!(MAX_FILE == nacre_fat::MAX_FILE as u32);
 /// The most entries of a folder, and so the furthest place to go on from.
-pub const MAX_ENTRIES: u32 = nacre_fat::MAX_ENTRIES as u32;
+pub const MAX_ENTRIES: u32 = 65536;
+#[cfg(feature = "server")]
+const _: () = assert!(MAX_ENTRIES == nacre_fat::MAX_ENTRIES as u32);
 /// "There is no more" in the third word of `LIST`'s answer.
 pub const NO_NEXT: u64 = u64::MAX;
 /// `usbread` begins no call to its disk for a request this old.
@@ -164,6 +177,7 @@ pub const REQUEST_NS: u64 = 45_000_000_000;
 /// The longest the shell waits for an answer: [`REQUEST_NS`], the one call to
 /// the disk begun just before it, and room.
 pub const ANSWER_WAIT_NS: u64 = 100_000_000_000;
+#[cfg(feature = "server")]
 const _: () = assert!(ANSWER_WAIT_NS > REQUEST_NS + nacre_blk::DRIVER_CALL_WAIT_NS);
 
 /// The file in a volume's root that says Nacre may add files there. Nacre
@@ -195,6 +209,7 @@ pub const fn answer_wait_ns(label: u32) -> u64 {
     }
 }
 
+#[cfg(feature = "server")]
 /// `name` as a new file on a stick has it, in capitals; `None` if it is not
 /// 8.3 of letters and digits, or one Windows keeps for a device.
 pub fn save_name(name: &str) -> Option<String> {
@@ -604,6 +619,7 @@ pub fn typed(path: &str) -> Option<String> {
 
 /// The names a command has listed, so that what it says of a later one does
 /// not ask for an earlier one.
+#[cfg(feature = "server")]
 #[derive(Default)]
 pub struct Seen {
     /// Every name, short or long, and the short ones alone.
@@ -612,6 +628,7 @@ pub struct Seen {
 }
 
 /// What an entry's names are to those listed before it.
+#[cfg(feature = "server")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Like {
     /// The name it is listed as may ask for another entry: it looks like an
@@ -624,6 +641,7 @@ pub struct Like {
     pub taken: bool,
 }
 
+#[cfg(feature = "server")]
 impl Seen {
     /// Takes `entry`'s names, apart from the case of letters.
     pub fn take(&mut self, entry: &Entry) -> Like {

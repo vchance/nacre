@@ -1,0 +1,13 @@
+[package]
+name = "nacre-nts-test-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+# The time servers of the boots `x86-full-shell-time*` (docs/design-time.md 10): NTS key establishment (TCP 4460, TLS 1.3, ALPN `ntske/1`)
+# and NTP (UDP 123) in one process, with the test authority's certificate. It is a program of its own so that its rustls (std, ring) is not
+# the one under test. It opens no connection of its own and asks nobody: what it says of time is given on its command line.
+[dependencies]
+nacre-nts = { path = "../../tls/nacre-nts" }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }

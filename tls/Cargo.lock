@@ -477,6 +477,21 @@ name = "nacre-sha256"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-time-program"
+version = "0.0.0"
+dependencies = [
+ "nacre-net",
+ "nacre-nts",
+ "nacre-rt",
+ "nacre-timerule",
+ "nacre-tls",
+]
+
+[[package]]
+name = "nacre-timerule"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-tls"
 version = "0.1.0"
 dependencies = [

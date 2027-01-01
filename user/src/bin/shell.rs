@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
 use console::policy::Asked;
-use console::date::Settings;
+use console::date::{Network, SERVERS, Settings};
 #[cfg(feature = "stick-save")]
 use console::shell::Sources;
 use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, FreeNow, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
@@ -47,6 +47,8 @@ mod library;
 mod date;
 #[path = "shell/network.rs"]
 mod network;
+#[path = "shell/nettime.rs"]
+mod nettime;
 #[path = "shell/stick.rs"]
 mod stick;
 #[path = "shell/alias.rs"]
@@ -514,6 +516,8 @@ struct Jobs {
     library_pending: Option<nacre_linker::list::Hash>,
     /// What the owner said of time (`shell/date.rs`).
     time: date::State,
+    /// What the owner said of network time (`shell/nettime.rs`).
+    net_time: NetTime,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
     /// What a policy gives the program that `launch` is to start: with it, that
@@ -563,6 +567,58 @@ fn reclaim(job: Job) -> Result<(), Error> {
 
 /// The file in [`SHELLS`] that keeps what the owner said of time.
 const TIME_FILE: &str = "time";
+/// And the one for network time: a file of its own, so that an older build still reads `time`.
+const NETWORK_FILE: &str = "time-network";
+
+/// The operators asked where the owner has named none: the two of `console::date::SERVERS`, or what this build says
+/// (`NACRE_TIME_SERVERS`: two names, or `none`). The tests' builds say `none`, so that nothing of theirs asks a public server.
+fn build_servers() -> Option<[&'static str; 2]> {
+    // Kept in the image, so that what the build said is there to be read (`scripts/test-build-env.py`): a plain `full` has the first, a test's build the second.
+    let said = match option_env!("NACRE_TIME_SERVERS") {
+        None => "NACRE-TIME-SERVERS-DEFAULT",
+        Some(text) if text.is_empty() => "NACRE-TIME-SERVERS-DEFAULT",
+        Some(_) => "NACRE-TIME-SERVERS-SET",
+    };
+    core::hint::black_box(said);
+    match option_env!("NACRE_TIME_SERVERS") {
+        None | Some("") => Some(SERVERS),
+        Some(text) => {
+            let mut words = text.split_ascii_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some(a), Some(b), None) if console::date::server_name(a) && console::date::server_name(b) => Some([a, b]),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// What the owner said of network time.
+struct NetTime {
+    on: bool,
+    /// Named by the owner; `None`: the build's.
+    servers: Option<[alloc::string::String; 2]>,
+    /// The newest time two operators agreed on, in seconds, as saved.
+    last: u64,
+    /// The file is there and was not understood: nothing is asked until it is written again.
+    damaged: bool,
+    /// When the file may be written again after a failed write (the clock's nanoseconds); 0: now.
+    retry: u64,
+}
+
+impl Default for NetTime {
+    fn default() -> Self {
+        NetTime { on: true, servers: None, last: 0, damaged: false, retry: 0 }
+    }
+}
+
+impl NetTime {
+    fn names(&self) -> [alloc::string::String; 2] {
+        match &self.servers {
+            Some(names) => names.clone(),
+            None => build_servers().map_or_else(Default::default, |names| names.map(alloc::string::String::from)),
+        }
+    }
+}
 
 impl Jobs {
     /// Reads what was saved of time, applies it and says what is doubtful.
@@ -588,7 +644,125 @@ impl Jobs {
         let mut time = self.time;
         let said = date::start(&mut time, CLOCK, self);
         self.time = time;
-        said
+        said?;
+        self.start_network_time()
+    }
+
+    /// Reads what was said of network time and lets the thread ask. Nothing is asked before this.
+    fn start_network_time(&mut self) -> core::fmt::Result {
+        let image = self.boot.image("time");
+        if self.argument & WITH_TLS == 0 || image.is_empty() {
+            return Ok(());
+        }
+        let badge = self.boot.entries().position(|(name, _)| name == "time").unwrap_or(0) as u64;
+        if nettime::start(image, self.faults, badge).is_err() {
+            return writeln!(self, "time: the network's time is not asked: the program could not be started");
+        }
+        self.time.network = true;
+        // Only a file that is not there means the defaults: one that cannot be read is treated as a damaged one (off, said, and not written over).
+        let mut unreadable = false;
+        if self.files_there().is_ok() {
+            let path = alloc::format!("{SHELLS}/{NETWORK_FILE}");
+            let read = storage::read_whole(FILES, &path, 2048);
+            match &read {
+                Ok(Some(text)) => match Network::read(text) {
+                    Some(network) => {
+                        let servers = (network.servers != SERVERS).then(|| network.servers.map(alloc::string::String::from));
+                        self.net_time = NetTime { on: network.on, servers, last: network.last, damaged: false, retry: 0 };
+                    }
+                    None => {
+                        self.net_time = NetTime { on: false, damaged: true, ..NetTime::default() };
+                        writeln!(self, "time: /{path} is damaged or not understood: the network's time is not asked; date network on, and it is written again")?;
+                    }
+                },
+                Ok(None) => {}
+                Err(_) => unreadable = true,
+            }
+        }
+        if unreadable {
+            self.net_time = NetTime { on: false, damaged: true, ..NetTime::default() };
+            writeln!(self, "time: the settings of network time cannot be read: the network's time is not asked; date network on, and they are written again")?;
+        }
+        self.give_network_time();
+        Ok(())
+    }
+
+    fn give_network_time(&mut self) {
+        nettime::give(nettime::Named { on: self.net_time.on, names: self.net_time.names(), last: self.net_time.last });
+    }
+
+    /// Writes the file of network time: whether it was.
+    fn write_network_time(&mut self) -> bool {
+        let names = self.net_time.servers.clone();
+        let servers = match &names {
+            Some(names) => [names[0].as_str(), names[1].as_str()],
+            None => SERVERS,
+        };
+        let text = alloc::format!("{}", Network { on: self.net_time.on, servers, last: self.net_time.last });
+        self.files_there().is_ok() && storage::replace(FILES, SHELLS, NETWORK_FILE, text.as_bytes()).is_ok()
+    }
+
+    /// Keeps the settings of network time on the pool, or says that they are not kept.
+    fn save_network_time(&mut self) -> Result<(), Refusal> {
+        let saved = self.write_network_time();
+        if saved {
+            self.net_time.damaged = false;
+        }
+        let said = if saved { "saved on the pool" } else { "not saved (no file system that can be written): it holds until the next start" };
+        writeln!(self, "{said}").map_err(|_| Refusal::Print)
+    }
+
+    /// `date set` where the network is asked too: root of the rule is `nettime`, which sets the clock and starts the rule again. A time before
+    /// the newest the system saved says so, and is set after a yes, which lowers what is saved.
+    fn set_with_network(&mut self, typed: u64) -> Result<(), Refusal> {
+        let seconds = date::typed_seconds(&self.time, typed)?;
+        let floor = nettime::floor_and_agreed(u64::MAX).map_or(0, |(floor, _)| floor);
+        let mut lower = false;
+        if seconds < floor {
+            let interrupts = self.interrupts()?;
+            let question = alloc::format!(
+                "{} is before {}, the newest time this system knows (the date of this build, or the last time two network servers agreed on). Setting it goes back past that: certificates that have expired since then are accepted again, and what is saved is lowered to it. Type yes to set it: ",
+                console::date::Stamp(seconds),
+                console::date::Stamp(floor)
+            );
+            if !self.ask(&question, b"yes\n", interrupts)? {
+                return writeln!(self, "not set").map_err(|_| Refusal::Print);
+            }
+            lower = true;
+        }
+        let https = self.argument & WITH_TLS != 0;
+        let mut setter = |wall: u64, zone: Option<i16>| match nettime::person_set(wall / 1_000_000_000, zone, lower) {
+            Ok(()) => Ok(()),
+            Err(Some(_)) => Err(Refusal::Said("that time is before the newest the system saved; try again")),
+            Err(None) => Err(Refusal::Said("the clock could not be set")),
+        };
+        let time = self.time;
+        date::set(&time, CLOCK, typed, https, self, &mut setter)?;
+        if lower {
+            self.net_time.last = self.net_time.last.min(seconds);
+            self.save_network_time()?;
+        }
+        Ok(())
+    }
+
+    /// The newest time two operators agreed on becomes the floor of the next start: saved, without a word, when there is one newer than what
+    /// is saved. Called when something is typed.
+    fn keep_last(&mut self) {
+        if !self.time.network || self.net_time.damaged {
+            return;
+        }
+        if nettime::monotonic() < self.net_time.retry {
+            return;
+        }
+        if let Some((_, Some(agreed))) = nettime::floor_and_agreed(self.net_time.last) {
+            let before = self.net_time.last;
+            self.net_time.last = agreed;
+            if !self.write_network_time() {
+                self.net_time.last = before;
+                // A pool that is full or cannot be written is not tried at every key: in a minute.
+                self.net_time.retry = nettime::monotonic().saturating_add(60_000_000_000);
+            }
+        }
     }
 
     /// Keeps the settings on the pool, or says that they are not kept.
@@ -1109,6 +1283,7 @@ impl Jobs {
         };
         // Set by `link`, which cannot write while `ready` holds the console.
         let no_place = core::cell::Cell::new(false);
+        let only = nettime::starting();
         let started = match needing {
             None => spawn_prepared(&program, budget, stack, &mut ready),
             Some(needing) => {
@@ -1124,6 +1299,7 @@ impl Jobs {
                 spawn_linked(&program, budget, stack, &mut link, &mut ready)
             }
         };
+        drop(only);
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
@@ -1173,6 +1349,8 @@ impl Jobs {
 
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
+        // A round of network time holds a place and memory that this may need: a program a person starts goes first.
+        nettime::make_room();
         // Taken whether or not it starts: what was read for one run is not shown of another.
         let (input, output) = core::mem::take(&mut self.next_io);
         let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
@@ -2207,6 +2385,10 @@ impl Jobs {
         let image = self.boot.image("tls");
         let index = self.boot.entries().position(|(n, _)| n == "tls").unwrap_or(0);
         let tls = (self.argument & WITH_TLS != 0 && !image.is_empty()).then_some(network::Tls { image, faults: self.faults, badge: index as u64 });
+        if tls.is_some() && nettime::there() {
+            // A round of `time` gives the place up.
+            nettime::make_room();
+        }
         self.attended(|shell| network::run(command, NETWORK, files, interrupt, tls, shell))
     }
 }
@@ -2748,15 +2930,74 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         self.argument & WITH_CLOCK != 0
     }
 
-    fn date(&mut self, command: DateCommand) -> Result<(), Refusal> {
+    fn has_network_time(&self) -> bool {
+        nettime::there()
+    }
+
+    fn date(&mut self, command: DateCommand<'_>) -> Result<(), Refusal> {
         if self.argument & WITH_CLOCK == 0 {
             return Err(Refusal::Said("there is no clock to set"));
         }
+        self.keep_last();
+        match command {
+            DateCommand::Auto | DateCommand::Network(_) | DateCommand::Server(_) if !nettime::there() => {
+                return Err(Refusal::Said("this system has no network time: it has no network, or no program to ask it with"));
+            }
+            DateCommand::Auto if !nettime::snapshot().is_some_and(|s| s.given && s.on && s.names.iter().all(|n| !n.is_empty())) => {
+                return Err(Refusal::Said("nobody is asked: network time is off or no time servers are named (date network on, date server A B)"));
+            }
+            DateCommand::Auto => {
+                nettime::auto();
+                return writeln!(self, "the network's time is asked for now, and replaces one that was typed; date says how it went").map_err(|_| Refusal::Print);
+            }
+            DateCommand::Network(None) => {
+                let on = self.net_time.on;
+                return writeln!(self, "the network is{} asked for the time (date network {})", if on { "" } else { " not" }, if on { "off" } else { "on" })
+                    .map_err(|_| Refusal::Print);
+            }
+            DateCommand::Network(Some(on)) => {
+                self.net_time.on = on;
+                self.give_network_time();
+                writeln!(self, "network time is {}", if on { "on: the two operators are asked now" } else { "off" }).map_err(|_| Refusal::Print)?;
+                return self.save_network_time();
+            }
+            DateCommand::Server(None) => {
+                let names = self.net_time.names();
+                let (a, b) = (&names[0], &names[1]);
+                let said = if a.is_empty() {
+                    writeln!(self, "no time servers are named; date server A B")
+                } else if self.net_time.servers.is_some() {
+                    writeln!(self, "time servers: {a}, {b} (named by you; date server default)")
+                } else {
+                    writeln!(self, "time servers: {a}, {b} (the system's; date server A B names others)")
+                };
+                return said.map_err(|_| Refusal::Print);
+            }
+            DateCommand::Server(Some(names)) => {
+                self.net_time.servers = names.map(|names| names.map(alloc::string::String::from));
+                self.give_network_time();
+                let named = self.net_time.names();
+                let said = if named[0].is_empty() {
+                    writeln!(self, "no time servers are named; date server A B")
+                } else {
+                    writeln!(self, "time servers: {}, {}{}", named[0], named[1], if self.net_time.on { "" } else { " (network time is off: date network on)" })
+                };
+                said.map_err(|_| Refusal::Print)?;
+                return self.save_network_time();
+            }
+            DateCommand::Set(typed) if nettime::there() => return self.set_with_network(typed),
+            _ => {}
+        }
         let https = self.argument & WITH_TLS != 0;
         let mut time = self.time;
+        let shown = matches!(command, DateCommand::Show);
         let save = date::run(command, &mut time, CLOCK, https, self);
         self.time = time;
-        if save? {
+        let save = save?;
+        if shown && let Some(snapshot) = nettime::snapshot() {
+            nettime::describe(&snapshot, self.time.settings.zone, self).map_err(|_| Refusal::Print)?;
+        }
+        if save {
             self.save_time()?;
         }
         Ok(())
@@ -2880,6 +3121,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         from_remembered: false,
         library_pending: None,
         time: date::State::default(),
+        net_time: NetTime::default(),
     })
 }
 
@@ -2938,7 +3180,10 @@ fn main(argument: usize) {
             return;
         }
         said = match console.read() {
-            Ok(Input::Data(data)) => shell.input(data.as_bytes(), &mut jobs),
+            Ok(Input::Data(data)) => {
+                jobs.keep_last();
+                shell.input(data.as_bytes(), &mut jobs)
+            }
             Ok(Input::Interrupted) => shell.interrupted(&mut jobs),
             // Ctrl-D: there is nothing to leave to.
             Ok(Input::End) => Ok(()),
@@ -2958,6 +3203,7 @@ const _: () = assert!(user::mapping::apart(&[
     user::files::SPOTS,
     user::net::SPOTS,
     network::SPOTS,
+    nettime::SPOTS,
     user::spawn::SPOTS,
     user::stick::SPOTS,
     user::stream::SPOTS,

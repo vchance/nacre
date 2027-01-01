@@ -292,7 +292,7 @@ jobs:
           python3 scripts/rust-std.py deny
       - name: The outside crates of std's build
         if: ${{ !cancelled() && steps.std_deny.outcome == 'success' }}
-        run: python3 scripts/rust-std.py verify
+        run: python3 scripts/rust-std.py verify --tests
       - name: The roots were looked at in the last 90 days
         if: ${{ !cancelled() }}
         run: |

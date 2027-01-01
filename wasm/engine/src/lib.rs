@@ -10,6 +10,7 @@ mod config;
 mod exec;
 mod filesystem;
 mod host;
+mod kind;
 mod path;
 mod stacks;
 mod text;
@@ -25,6 +26,7 @@ pub use wasmtime;
 
 pub use cli::{Cli, Exit};
 pub use config::{STACK_LIMIT, STACK_SIZE, config};
+pub use kind::is_component;
 pub use exec::{Pause, block_on};
 pub use filesystem::{Entry, Errno, Fs, MOST_OPEN, Root, STEP, Stat, Volume};
 pub use host::{Loaded, add_clocks_and_random, escape, load, load_with, plain};
