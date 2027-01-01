@@ -10327,6 +10327,27 @@ def host_parts(disk):
     return [f"left on the disk: {line}" for line in listed.stdout.splitlines() if ".incoming" in line]
 
 
+def host_boot_notes(disk):
+    """What is wrong with the boot identifiers and notes of the commits of a pool one boot wrote, ends of the file service
+    among it: every commit carries the same identifier, not zero, and every one but the first of the pool says time=hw
+    (docs/filesystem-format.md 5.3)."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    listed = subprocess.run([NACRE_FS, "boots", image], capture_output=True, text=True)
+    os.remove(image)
+    if listed.returncode != 0:
+        return [f"nacre-fs boots: {listed.stderr.strip()}"]
+    commits = re.findall(r"^commit (\d+) boot ([0-9a-f]{32}) note (.*)$", listed.stdout, re.M)
+    problems = []
+    if len({boot for _, boot, _ in commits}) != 1 or commits[0][1] == "0" * 32:
+        problems.append(f"the boot identifiers of one boot's commits: {sorted({boot for _, boot, _ in commits})}")
+    bare = [number for number, _, note in commits if number != "1" and not re.fullmatch(r"time=hw(-zone)?", note)]
+    if bare:
+        problems.append(f"commits that do not say time=hw: {bare[:10]}")
+    return problems
+
+
 # The adapter of `full_usbnet_machine`: full speed, on the controller's third
 # connector, which the root task numbers 7.
 USBNET_PORT, USBNET_PATH = 3, 7
@@ -11386,6 +11407,8 @@ def run_full_faults(machine, name, log, timeout):
         problems += check_places(text, FULL_USB_PLACES)
     problems += check_files_starts(text, machine["ram"])
     problems += check_memory(text, machine["ram"]) + host_parts(disk) + host_check(disk)
+    # Commits from before and after each end of the file service: the one started again says of its times what the first did.
+    problems += host_boot_notes(disk)
     for file, body in wanted.items():
         problems += [f"on the host, {file}: {p[:200]}" for p in host_reads(disk, file, body)]
     for file in absent + list(either):

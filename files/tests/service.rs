@@ -20,6 +20,8 @@ struct Rig<D: nacre_fs::BlockDevice + Clone> {
     buffer: Vec<u8>,
     now: u64,
     confirmed: bool,
+    /// What is said of the rig's own clock.
+    kind: TimeKind,
     /// Some(seconds): the clock is read as the program reads it (`Clock::from_wall`), that many seconds ahead of the rig's time.
     read_ahead: Option<i64>,
 }
@@ -30,15 +32,16 @@ impl<D: nacre_fs::BlockDevice + Clone> Rig<D> {
     fn new(device: D) -> Self {
         let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
         let fs = Fs::format(device, options).unwrap();
-        Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None }
+        Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown }
     }
 
     fn clock(&self) -> Clock {
         let wall = EPOCH + (self.now / SECOND) as i64;
         if let Some(ahead) = self.read_ahead {
-            return Clock::from_wall(self.now, [7; 16], Some(wall + ahead));
+            return Clock::from_wall(self.now, [7; 16], Some(wall + ahead), TimeKind::Hand);
         }
         Clock {
+            time: self.kind,
             monotonic: self.now,
             wall: if self.confirmed { WallClock::Confirmed(wall) } else { WallClock::Unconfirmed },
             stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(wall) },
@@ -680,7 +683,7 @@ fn a_finish_after_a_restart_is_lost() {
     assert_eq!(finish(&mut rig, s), status::LOST);
 
     let fs = Fs::open(device, nacre_fs::OpenOptions::default()).unwrap();
-    let mut rig = Rig { service: Service::new(fs, Config::F3).with_instance(2).unwrap(), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+    let mut rig = Rig { service: Service::new(fs, Config::F3).with_instance(2).unwrap(), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
     let s = rig.open(Rights::ALL).unwrap();
     assert_eq!(unnamed(&mut rig, s), status::OK);
     assert_eq!(finish(&mut rig, s), status::LOST);
@@ -700,7 +703,7 @@ fn a_finish_of_a_pool_that_became_read_only_is_lost() {
 
     let device = rig.service.fs().unwrap().device_mut().clone();
     let fs = Fs::open(device, nacre_fs::OpenOptions { read_only: true, ..Default::default() }).unwrap();
-    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
     let s = rig.open(Rights::ALL).unwrap();
     assert_eq!(finish(&mut rig, s), status::READ_ONLY);
 }
@@ -1011,7 +1014,7 @@ impl Forgetful {
             nacre_fs::BlockDevice::flush(&mut device).unwrap();
         }
         let fs = Fs::open(device, Default::default()).unwrap();
-        Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None }
+        Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown }
     }
 }
 
@@ -1487,7 +1490,7 @@ fn many<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize, dir: u6
 /// A service that has read nothing yet, over `image`, with one session.
 fn cold(image: Vec<u8>) -> (Rig<MemDevice>, usize) {
     let fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
-    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
     let slot = rig.open(Rights::ALL).unwrap();
     (rig, slot)
 }
@@ -1690,7 +1693,7 @@ fn a_damaged_entry_is_said_to_be_damaged_and_the_others_are_listed() {
         let mut copy = image.clone();
         copy[at] ^= 1;
         let Ok(fs) = Fs::open(MemDevice::from_image(copy), Default::default()) else { continue };
-        let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+        let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
         let s = rig.open(Rights::ALL).unwrap();
         let Ok(dir) = rig.lookup(s, ROOT_HANDLE, "many") else { continue };
         let (status, _, out) = rig.call(s, op::LIST_STAT, [dir, 0, 0, BUFFER as u64], &[]);
@@ -1866,7 +1869,7 @@ fn a_list_ends_its_answer_after_so_many_reads_of_the_drive() {
     for (limit, least_requests) in [(Config::F3.list_reads, 6), (4, 10), (0, 3000)] {
         let fs = Fs::open(MemDevice::from_image(image.clone()), Default::default()).unwrap();
         let service = Service::new(fs, Config { list_reads: limit, ..NO_AGE });
-        let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+        let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
         let s = rig.open(Rights::ALL).unwrap();
         let dir = rig.lookup(s, ROOT_HANDLE, "many").unwrap();
         let (mut after, mut listed, mut requests) = (String::new(), 0, 0);
@@ -1954,7 +1957,7 @@ fn a_read_that_finds_damage_is_bounded_all_the_same() {
             copy[block * 4096 + 100] ^= 1;
             let fs = Fs::open(MemDevice::from_image(copy), Default::default()).ok()?;
             let service = Service::new(fs, Config { txn_bytes: 8 << 10, ..NO_AGE });
-            let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+            let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
             let s = rig.open(Rights::ALL).unwrap();
             let dir = rig.lookup(s, ROOT_HANDLE, "many").ok()?;
             (rig.call(s, op::LIST, [dir, 0, 0, 0], &[]).0 == status::CORRUPT).then_some((rig, s, dir))
@@ -2186,11 +2189,11 @@ fn a_version_and_a_gone_name_carry_their_clocks_kind() {
     let s = rig.open(Rights::ALL).unwrap();
     let file = rig.create(s, ROOT_HANDLE, "a", kind::FILE);
     rig.ok(s, op::SYNC, [0; 4], &[]);
-    rig.service.time_is(TimeKind::Hand);
+    rig.kind = TimeKind::Hand;
     rig.now += SECOND;
     rig.write(s, file, 0, b"by hand");
     rig.ok(s, op::SYNC, [0; 4], &[]);
-    rig.service.time_is(TimeKind::Network);
+    rig.kind = TimeKind::Network;
     rig.now += SECOND;
     rig.write(s, file, 0, b"by the network");
     rig.ok(s, op::SYNC, [0; 4], &[]);

@@ -12,7 +12,7 @@ fn service(instance: u32) -> Service<MemDevice> {
 }
 
 fn clock() -> Clock {
-    Clock { monotonic: 1, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: 1, wall: None } }
+    Clock { time: nacre_fs::format::TimeKind::Unknown, monotonic: 1, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: 1, wall: None } }
 }
 
 #[test]

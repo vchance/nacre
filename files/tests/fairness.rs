@@ -37,7 +37,7 @@ impl Rig {
         self.now += MS / 10;
         self.buffer[..input.len()].copy_from_slice(input);
         let stamp = Stamp { boot: [7; 16], monotonic: self.now, wall: None };
-        let clock = Clock { monotonic: self.now, wall: WallClock::Unconfirmed, stamp };
+        let clock = Clock { time: nacre_fs::format::TimeKind::Unknown, monotonic: self.now, wall: WallClock::Unconfirmed, stamp };
         let reply = self.service.request(slot, label, words, &mut self.buffer, &clock);
         (reply.status, reply.words)
     }
@@ -415,7 +415,7 @@ fn a_client_near_its_cap_delays_nobody() {
     let (mut asked, mut answered) = (None, 0);
     for n in 0..30_000usize {
         rig.now += MS / 10;
-        let clock = Clock { monotonic: rig.now, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: None } };
+        let clock = Clock { time: nacre_fs::format::TimeKind::Unknown, monotonic: rig.now, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: None } };
         rig.service.tick(&clock);
         if rig.service.due().is_some_and(|due| due <= rig.now) {
             let flushed = rig.service.flush(&clock);

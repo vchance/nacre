@@ -1141,12 +1141,15 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Sets the time the next checkpoints are stamped with. The core has no
-    /// clock: time is an input.
+    /// clock: time is an input. Nothing is said of its wall clock until
+    /// [`Self::set_time_kind`] says it: what was said of another time does not
+    /// go with this one.
     pub fn set_time(&mut self, stamp: Stamp) {
         self.stamp = stamp;
+        self.time_kind = TimeKind::Unknown;
     }
 
-    /// Says how far the time of [`Self::set_time`] can be trusted, for the commits from now.
+    /// Says how far the time just given to [`Self::set_time`] can be trusted, for the commits with it.
     pub fn set_time_kind(&mut self, kind: TimeKind) {
         self.time_kind = kind;
     }

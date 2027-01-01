@@ -122,6 +122,9 @@ pub struct Clock {
     pub wall: WallClock,
     /// What commits made now are stamped with.
     pub stamp: Stamp,
+    /// What the stamp's wall clock rested on, for the commit's note (format note, 5.3). It travels with the stamp: a time is not
+    /// stored with another's.
+    pub time: TimeKind,
 }
 
 impl Clock {
@@ -132,8 +135,8 @@ impl Clock {
     /// a wrong year. A year 40 ahead would thin the history (101 commits to 33 in ten passes, and only the head after thirty), and putting the date back does not bring it back. So
     /// the program does not map the source to confirmation, and there is no way here to confirm. The commits are stamped with the time read,
     /// right or wrong: the stamp is what was read, not a statement that it was true.
-    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>) -> Clock {
-        Clock { monotonic, wall: WallClock::Unconfirmed, stamp: Stamp { boot, monotonic, wall: seconds } }
+    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>, time: TimeKind) -> Clock {
+        Clock { monotonic, wall: WallClock::Unconfirmed, stamp: Stamp { boot, monotonic, wall: seconds }, time }
     }
 }
 
@@ -841,13 +844,6 @@ impl<D: BlockDevice + Clone> Service<D> {
         at.max(now + 10_000_000)
     }
 
-    /// How far the time of the clock that requests are given can be trusted: what commits from now say of it in their notes
-    /// (format note, 5.3). The program says it as it reads the clock; it confirms nothing to retention.
-    pub fn time_is(&mut self, kind: TimeKind) {
-        // Kept here and said again with each stamp: a pool that is opened anew after a driver was lost knows nothing of it.
-        self.time_kind = kind;
-    }
-
     /// The periodic work: old transactions are aborted, changes are made
     /// durable, and a retention pass runs when one is due. [`Self::request`]
     /// calls this before the operation, so a client that keeps calling
@@ -855,7 +851,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// out, which is when nobody is calling.
     pub fn tick(&mut self, clock: &Clock) {
         let now = clock.monotonic;
-        self.stamp = clock.stamp;
+        (self.stamp, self.time_kind) = (clock.stamp, clock.time);
         for session in self.sessions.iter_mut().flatten() {
             session.txns.retain(|open| now.saturating_sub(open.born) < self.config.txn_age);
         }
@@ -865,7 +861,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let within = self.checkpoint_within();
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
-        fs.set_time_kind(self.time_kind);
+        fs.set_time_kind(clock.time);
         let before = fs.checkpointed();
         // What parked requests wait for is made and answered by `flush`, no later:
         // made here, they would wait for another gap.
@@ -1208,9 +1204,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         let outcome = match self.fs.as_mut() {
             None => Err(status::FAILED),
             Some(fs) => {
-                self.stamp = clock.stamp;
+                (self.stamp, self.time_kind) = (clock.stamp, clock.time);
                 fs.set_time(clock.stamp);
-                fs.set_time_kind(self.time_kind);
+                fs.set_time_kind(clock.time);
                 let before = fs.checkpointed();
                 let result = fs.checkpoint();
                 if self.settle(before, clock.monotonic) {
@@ -1394,7 +1390,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             return fail(status::FAILED);
         };
         fs.set_time(clock.stamp);
-        fs.set_time_kind(self.time_kind);
+        fs.set_time_kind(clock.time);
         fs.clear_commit_target();
         let (before, checkpointed) = (fs.info().sequence, fs.checkpointed());
         self.owed = None;
