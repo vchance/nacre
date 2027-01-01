@@ -1,0 +1,2 @@
+# What std's `test` (libtest) compiles beyond rust-std/crates.txt: name, version, licence.
+getopts 0.2.24 MIT OR Apache-2.0

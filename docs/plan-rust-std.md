@@ -361,3 +361,15 @@ once, on a file open at the time and on one opened again at that path). If the s
 mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick answers `EIO`: its reader is not
 asked from here yet.
 `x86-full-std-files` runs `rust-std/files` with `--read /in --write /out`.
+
+### 10.1 std's own tests (`rust-std/std-tests`)
+
+The test files of the pinned library are built as they are, with its libtest, and run in one program on Nacre, one after
+another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). The one edit to libtest is that
+`target_os = "nacre"` is a platform without threads, as wasm and UEFI are: it runs a test on the main thread, where it
+would start a thread for each. First `library/std/tests/path.rs` (40 tests; the `io` tests are `alloctests/tests/io` and
+`coretests/tests/io`, which need their own crates). Daily only (`x86-full-std-path`, and `verify --tests`): a pull request
+builds none of it. A test that fails ends the run, as all are `panic=abort`; the boot names the last test begun. The tests
+left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
+tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
+of the folder; it is in the library's own lock file).
