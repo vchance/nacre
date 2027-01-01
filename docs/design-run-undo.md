@@ -7,137 +7,164 @@ it runs, and what it sent over the network or copied elsewhere cannot be undone.
 
 ## 1. What exists
 
-- Every checkpoint is a kept commit; `SYNC` answers its number. `OPEN_AT` gives
-  a read-only handle to a folder as it was in one (`files/src/service.rs:2019`),
-  with `HISTORY`.
-- `Fs::diff` compares two whole commits and holds every change in memory
-  (`fs/src/history.rs:693`): not usable for one folder in the service.
-  `versions`, `PAST` and `GONE` are by path or by name
-  (`files/src/service.rs:464`, `:549`), and none says which object a name holds
-  now, so renames cannot be told from a removal and a new file.
-- A handed folder is one derived grant (`files/src/service.rs:1972`,
-  `user/src/bin/shell.rs:1601`), which never carries `HISTORY`. It is taken away
-  after the program ended (`user/src/bin/shell.rs:972`).
-- `restore` brings one file back by writing it again beside itself and renaming
-  over (`user/src/bin/shell/storage/past.rs:300`). The core cannot share blocks
-  with an old commit (`docs/filesystem.md` 6.2).
+- Every checkpoint is a kept commit; `SYNC` answers its number and the pool's
+  generation. A number names a commit only within one generation
+  (`files/src/service.rs:2111`). `OPEN_AT` gives a read-only handle to a folder
+  as it was (`:2019`), with `HISTORY`.
+- `Fs::diff` holds every change of the whole volume in memory
+  (`fs/src/history.rs:693`): not usable for one folder in the service. `PAST`
+  and `GONE` are by path or name (`service.rs:464`, `:549`), and nothing says
+  which object a name holds now.
+- A handed folder is one derived grant (`service.rs:1972`,
+  `user/src/bin/shell.rs:1601`) with no `HISTORY`, taken away after the program
+  ended (`shell.rs:972`).
+- `restore` writes one file's old content again beside it and renames over
+  (`user/src/bin/shell/storage/past.rs:300`).
 - No commit says who made a change.
 
 ## 2. The protocol
 
 Nothing of the disk format or of the kernel changes. In the file service:
 
-1. **`COMPARE` (op 40).** `(folder, commit a, commit b or 0 for now, bytes)`.
-   The buffer: a path as it was in `a`, a path as it is in `b` (either may be
-   absent), and the name to start after. One folder's names, not those below:
-   the two listings are merged in byte order, and an entry is answered for each
-   name whose object or change stamp differs, and for each name that is a folder
-   on either side. Each entry gives, for each side, object, size, change stamp,
-   kind and marks. The answer also names the two folders' object numbers and
-   the last name looked at. Needs `HISTORY`, `LIST` and `LOOKUP` on a handle not
-   fixed at a commit: a derived grant has no `HISTORY`, so a program never gets
-   it, and it says nothing `OPEN_AT`, `LIST` and `STAT` would not.
-   **Work per request:** 256 names and the service's `list_reads` device reads
-   at most, then `more`. The client walks the tree.
-2. **Who else wrote.** For a derived grant with a changing right, the service
-   keeps a fixed filter of 2 KiB (a Bloom filter). Every change made through
-   **any other grant** adds the keys of what it changed: (folder, name) for
-   `CREATE`, `REMOVE`, both ends of `RENAME`; the object for `WRITE`, `APPEND`,
-   `TRUNCATE`, `SET_NEVER_PURGE`, `WRITE_BACK`. A key is added when the request
-   is made, whether or not it succeeds or commits. `UNDERIVE` answers the filter
-   in the buffer. A filter can say "yes" for a key never added, never "no" for
-   one that was: so the shell says "may have", and never claims that a change
-   is the program's when something else touched it.
-3. `DERIVE` with word `a` = 1 makes a **watch**: a grant nobody is given, whose
-   filter is of changes by every grant but **its maker's**. `undo` uses it.
+1. **`COMPARE` (op 41; 40 is `QUIESCE`, PR #331).** One folder in commit `a`
+   against one in commit `b`, or as it is now. The two listings are merged by
+   name; an entry is answered for each name whose object or change stamp
+   differs and for each folder. Per side: object, size, change stamp, creation
+   stamp, kind, marks; and the two folders' object numbers. With `ONLY`, one
+   name is answered whether or not it differs; with a transaction, "now" is
+   read in it, so that a commit fails with `CONFLICT` if the name changed.
+   Needs `HISTORY`, `LIST` and `LOOKUP`: a derived grant has no `HISTORY`, and it
+   says nothing `OPEN_AT`, `LIST` and `STAT` would not. **128 names** and the
+   service's `list_reads` device reads a request, then `more`.
+2. **Who else wrote.** For a derived grant with a changing right the service
+   keeps a 2 KiB Bloom filter. Every change through **any other grant** adds:
+   for `CREATE`, `REMOVE` and each end of `RENAME`, the key of (folder, name)
+   *and of the object*; for `WRITE`, `APPEND`, `TRUNCATE`, `SET_NEVER_PURGE`,
+   `MAP_STORE`, `WRITE_BACK`, of the object. Noted whether or not it succeeds.
+   A transaction keeps its own keys from its first change, whether or not any
+   filter exists yet, and adds them to every filter at `COMMIT`, so one begun
+   before `DERIVE` and committed during the run does not escape. `UNDERIVE`
+   answers the filter. A filter says "yes" for keys never added, never "no" for
+   one that was: the shell says "may have".
+3. `DERIVE` with `a` = 1 makes a **watch**, whose filter is of every change but
+   those of **the session that asked**. `undo` writes through that one session.
+   Any other writer, of the same grant or not, is noted.
 
 Why in the service: it alone sees every writer (other programs, the shell,
-programs the root task started). The shell knowing its own writes and jobs would
-not be always true.
+what the root task started).
 
 ## 3. A run
 
-- **Before** the program starts, after `DERIVE`: if any handed path is to be
-  written, `SYNC`, giving commit `b`.
-- **After** it ended, however it ended (exit, fault, `end`), and after the sweep
-  of its hidden files: `SYNC` giving `e`, then `UNDERIVE` giving the filter. In
-  that order, so that a writer in between is in the filter.
-- The shell remembers the run only if `b` and `e` differ in what was handed: its
-  number (the job's), name, `b`, `e`, the write paths and the filter. Eight runs,
-  in memory; the oldest goes. A restart forgets them all.
-- It then says one line, for example
-  `changed 4 files in invoices: 3 renamed, 1 removed (run 12; `changes 12` lists them, `undo 12` puts them back)`.
-  Where the filter holds one of the changes: `something else wrote there too:
-  not all of this may be its doing`. A run that changed nothing says nothing.
-- If the file service was lost or restarted, the filter is gone: the run is
-  remembered as "who else wrote is not known". If `b` or `e` could not be had,
-  it is said that the run's changes were not recorded.
-- The paths are compared **by name**. If a handed folder is not the same object
-  at that name in `b`, `e` and now (someone renamed or removed it), that is said
-  and nothing of it is listed or undone.
+- **Before** the program starts, after `DERIVE`: if a handed path is to be
+  written, `SYNC`: commit `b`.
+- **After** it ended, however it ended, and after the sweep of its hidden files:
+  `SYNC`: `e`, then `UNDERIVE`: the filter. A writer in between is in the
+  filter, and its change is later than `e`.
+- The shell remembers, **the last eight** runs that changed something, in
+  memory: the job's number, name, `b`, `e`, the generation, the write paths, the
+  filter.
+- **Who else wrote is not known** when `UNDERIVE` did not answer with the filter
+  (a lost answer, `NOT_FOUND` on a second try, a restarted service). Such a run
+  is listed, never undone.
+- **The generation** of `b`, of `e` and of every later answer must be the same.
+  Otherwise the numbers may name other commits: the run is neither listed nor
+  undone.
+- The line: `changed 4 files in invoices: 3 renamed, 1 removed (run 12; ...)`.
+  Where the filter holds one: `something else may have written there too`. With
+  the filter so full that it says yes to anything: `too much else was written
+  meanwhile to tell who wrote what`.
+- Comparing at the end stops at Ctrl-C or after 20,000 names and says `not all
+  was looked at; changes 12`.
 
-`changes [RUN]` compares again and lists one line a change: made, removed,
-changed, renamed (the same object at another name), and folders. It holds 512;
-past that it says how many more there are.
+### The comparison
+
+The walk goes folder by folder over the handed paths. A handed *file* is its
+parent folder with `ONLY` its name. Hidden temporary names are neither listed
+nor undone. If a handed folder is not the same object at its name in `b`, `e`
+and now, that is said and nothing of it is undone.
+
+Files and folders are told apart by object and creation stamp:
+
+- the same name and object, another stamp: **changed**;
+- an object **created at or before `b`** that is now at another name it was not
+  at: **renamed or moved** from where it was among the handed folders, and also
+  changed if its stamp differs. If it was nowhere among them it was **moved in**
+  from elsewhere, and is never removed;
+- an object that was at a name in `b`, is nowhere now: **removed** (also when
+  another took its name: `mv a b` is `a` renamed to `b` and the old `b`
+  removed);
+- an object **created after `b`**: **made**. Made at a name whose old object is
+  removed: **replaced** (a save by writing anew and renaming over).
+
+Memory: only renames and moves are held (4,096; with more, `undo` refuses and
+says why). Everything else is handled as the walk passes it, so `undo` does all
+changes however many, and `changes` prints the first 200 and counts the rest.
 
 ## 4. Undo
 
-`undo [RUN]`, without a number the latest remembered run, which it names. It
-first checks that `b` and `e` can still be opened (history may have been given
-up to make room), and that there is room to write the old contents without
-giving up history; if not, it says so and changes nothing. It shows what it will
-do and asks for `yes`. `restore` does not ask, but it changes the one file that
-was named; `undo` changes files nobody named.
+`undo [RUN]`, without a number the latest remembered run, which it names. First:
+`b` and `e` can be opened, the generation is theirs, who else wrote is known,
+the renames fit, and there is room to write the old contents; else it says so
+and changes nothing. It shows what it will do, removals first and by name, and
+what it will leave and why, and asks; only `yes` is yes. `restore` does not ask,
+but it changes the one file that was named.
 
-The rule: **a change is put back only if what it left is still there, untouched,
-and nothing else may have made it.** "Untouched" is: comparing `e` with now, the
-same object at the same name with no later change stamp.
+**A change is put back only if what it left is still there, untouched, and no
+one else may have touched any name or object of it.** "Untouched": the same
+object with the same stamp as in `e`. Left alone and named otherwise, also: a
+kept file (`keep off` first); a file that keeps no versions; a removal of a file
+too large to remove in one transaction.
 
-| The run | Undo | Left alone and named |
-|---|---|---|
-| changed or replaced a file | writes the content of `b` again, as `restore` does | changed since; or may also be another's |
-| removed a file | writes it again from `b` | something is at the name now |
-| made a file | removes it | changed since |
-| renamed or moved | renames it back (no copy) | changed, moved again since, or the old name is taken |
-| made a folder | removes it if empty by then | it holds other things |
-| removed a folder | makes it again, then its files | something else is at the name |
-| any | | a kept file (`keep off` first); a file that keeps no versions |
+Order, and what each does:
 
-- A file changed after it was renamed is left where it is: moving it would not
-  lose the edit, but it is later work on that file.
-- A rename that cannot be made (two names exchanged) is put back by writing both
-  contents again.
-- **Safe to stop.** Each file is one durable transaction, which looks again at
-  what it replaces: a power cut, a full disk or Ctrl-C leaves each file whole,
-  either as the run left it or as it was before. What is left can be undone by
-  the same command; what is already back is not counted as "changed since". The
-  whole is not one transaction: 2 MiB a transaction is too little for content.
-- **Undo is a new change.** History is not rewritten, and the undo is remembered
-  as a run of its own (with a watch, section 2), so it can be undone.
+1. **Made files** are removed. **Replaced** files get the content of `b`
+   written over them.
+2. **Removed folders** are made again, parents first.
+3. **Renames and moves** are renamed back, no copy, in whatever order frees the
+   old names (so `a`→`b`→`c` works). A folder is moved back only if nothing in
+   it changed since `e`. Two files that exchanged names are each written with
+   their old content instead; such folders are left.
+4. **Changed** files (also after their move back) and **removed** files get the
+   content of `b`.
+5. **Made folders** are removed, deepest first, only if empty by then.
+
+- **Each step looks and acts in one transaction** (`COMPARE` with `ONLY` in it),
+  so a save made after the list was shown is not overwritten: `CONFLICT` is
+  "left alone".
+- **Already back** is not "changed since": the name holds what `b` held, the
+  same object and stamp, or (a file written again, which is a new object) the
+  same content.
+- **Ctrl-C and a full disk** leave each file whole, as the run left it or as it
+  was; `undo` again does the rest. **After a power cut** each file is whole but
+  the runs are forgotten: the rest is brought back with `restore`.
+- **History can be given up during the undo** (writing makes room): a step that
+  finds `b` gone says so and stops.
+- **Undo is a new change**, and is remembered as a run of its own (with a
+  watch), so it can be undone.
 
 ## 5. What is said in help
 
 `changes [run]` and `undo [run]`, with: "undo, not a trial: what a program sent
-over the network or copied elsewhere stays. Runs are remembered until the next
-start."
+over the network or copied elsewhere stays. The last eight runs are remembered,
+until the next start."
 
 ## 6. Tests
 
-- Host, `files`: `COMPARE` (every kind of difference, paging, the work bound,
-  refused without `HISTORY` and to a derived grant); the filter (own writes not
-  in it, every changing request of another in it, a watch).
-- Host, the walk and the plan against the real service: every row of the table,
-  later edits, a stopped undo taken up again, undo of the undo. The logic is in
-  `files/src/undo.rs`, which the shell drives.
+- Host, `files`: `COMPARE` (each difference, paging, the work bound, refused
+  without `HISTORY` and to a derived grant); the filter: own writes not in it;
+  each changing request of another grant; **a file moved in and renamed by the
+  program**; **a transaction open at `DERIVE`**; a watch and another session of
+  the maker's grant.
+- Host, the walk and undo against the real service (`files/src/undo.rs`, which
+  the shell drives): each rule above, a save between plan and step, a changed
+  generation, not knowing who wrote, many changes, chains and exchanges, a
+  stopped undo taken up again, undo of the undo.
 - One boot machine: a test program renames, changes, removes and creates; the
-  shell edits one file; `undo`; a restart; the pool's files are checked from the
-  host.
+  shell edits one file; `undo`; a restart; the files are checked from the host.
 
 ## 7. Left out
 
-- **Remembering over a restart**: the shell would save each record (`b`, `e`,
-  paths, filter) in `.nacre`, and would need a way to pin `b` and `e` or accept
-  that they are given up. Not built.
-- Folders on a stick (read only there), `--output` (one file, which `versions`
-  has), single changes picked out of a run, and a run that is still going.
-- A change of marks alone (`keep`) is not undone.
+- **Remembering over a restart**: the records would be saved in `.nacre`, with a
+  way to pin `b` and `e`, and a generation that says they are the same commits.
+- Folders on a stick, `--output` (one file, which `versions` has), picking
+  single changes out of a run, a run still going, a change of marks alone.
