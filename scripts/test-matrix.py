@@ -3906,6 +3906,10 @@ def self_test():
         assert verdict_of(result) == ("FAIL", True), result
         assert "AttributeError" in result["problems"][0] and "crashed" in result["problems"][0], result["problems"]
         assert "Traceback" in log_text(result["log"]) and "crashes" in result_lines(result)[0], result_lines(result)
+        def gives_up(*_):
+            raise SystemExit("the test time server did not start")
+        result = run_caught(dict(broken, runner=gives_up), 0, 5)
+        assert verdict_of(result) == ("FAIL", True) and "did not start" in result["problems"][0], result
     finally:
         shutil.rmtree(OUT, ignore_errors=True)
         OUT = kept
@@ -5284,15 +5288,33 @@ USBROOT_PLACES = 37
 USBREAD_PLACES = 29
 
 
-def flat_places(lows):
-    """The USB supervisor's fewest free places, as it says them (`at the least so far`), in order: the cost of a stick is
-    paid once, in the first half, and the second half is one number. A number that keeps falling is a leak of a place per
-    stick, which a floor catches only when it has fallen to it."""
-    lows = [int(n) for n in lows]
-    rest = lows[len(lows) // 2:]
-    if len(set(rest)) > 1:
-        return [f"the USB supervisor's fewest free places keep falling: {lows}"]
+def flat_places(places, served=False):
+    """The USB supervisor's free places, as it says them (`N slots are free, M at the least so far`), in order: what a stick costs is paid
+    while it is served and given back when it is gone, so the number of places that are free comes back to its high again and again. A place
+    that is lost for good makes that number fall from stick to stick, and the high is never reached again in the second half. (The *lowest*
+    number is not judged here: it falls once, by one, when the keyboard is started while the reader of an empty drive waits, which is an overlap
+    of two things that are each given back, and stays there for ever, as it is a minimum; the floors above are its check.)
+    `places`: the pairs that the regular expression found. The first is the supervisor before any stick. The last number said must be back at the high too (a place lost in the
+    last step or two is seen): a boot that ends while something is still served says so at its call (`served=True`), and is exempt by name."""
+    frees = [int(free) for free, _ in places][1:]
+    if len(frees) < 4:
+        return []
+    rest = frees[len(frees) // 2:]
+    if max(rest) < max(frees) or (not served and frees[-1] < max(frees)):
+        return [f"the USB supervisor's free places do not come back: {frees}"]
     return []
+
+
+def flat_places_selftest():
+    """The check of a lost place is shown on paper: a dip of one, once, is not one; a place lost for each stick is."""
+    dip = [("42", "37")] + [("35", "31")] * 7 + [("35", "30"), ("35", "30")]
+    keyboard = [("43", "38")] + [("39", "34")] * 7 + [("38", "33"), ("39", "33")]
+    leak = [("42", "37")] + [(str(35 - n // 2), str(31 - n // 2)) for n in range(10)]
+    assert flat_places(dip) == [] and flat_places(keyboard) == [], "a single dip was taken for a leak"
+    assert flat_places(leak), "a place lost for each stick was not seen"
+    late = [("42", "37")] + [("35", "31")] * 7 + [("35", "31"), ("34", "30"), ("34", "30")]
+    assert flat_places(late), "a place lost in the last step was not seen"
+    assert not flat_places(late, served=True), "a boot that says it ends with a stick served was not let off"
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5585,7 +5607,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
             if kind == "full":
                 problems += [f"a test option had an effect: {m.group(0)}" for m in
                              re.finditer(r"^(root: (WRONG|ended the |usb: test:|files rewired|driver)|.*as the test asks).*$",
@@ -5788,7 +5810,7 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", whole())
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -7823,7 +7845,7 @@ def run_pearl_cycles(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if len(places) < PEARL_CYCLES:
                 problems.append(f"the USB supervisor said its free places {len(places)} times: {places}")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
             # No place is lost over the cycles: what is free when the last stick is served is what was free when the first was.
             if len(places) > 2 and int(places[-1][0]) < int(places[1][0]):
                 problems.append(f"free places fell over the cycles: {[free for free, _ in places]}")
@@ -12402,7 +12424,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-                problems += flat_places([low for _, low in places])
+                problems += flat_places(places)
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -13081,7 +13103,7 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -17427,10 +17449,11 @@ def run_full_save(machine, name, log, timeout):
         if machine["kernel"] == "fullsave" and any(faults):
             problems.append(f"DMA faults: {faults}")
         problems.extend(check_places(text, SAVE_PLACES, SHELL_FREE))
-        low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
+        said_places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
+        low = [int(n) for _, n in said_places]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
-        problems.extend(flat_places(low))
+        problems.extend(flat_places(said_places))
 
     try:
         with open(disk, "wb") as f:
@@ -20687,6 +20710,7 @@ def part(machines, index, count):
 def main():
     parser = argparse.ArgumentParser()
     pearl_gate_selftest()
+    flat_places_selftest()
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=150)
@@ -21410,7 +21434,8 @@ def run_caught(machine, attempt, timeout):
     start = time.monotonic()
     try:
         return run(machine, attempt, timeout)
-    except Exception:
+    except (Exception, SystemExit):
+        # `SystemExit` too: a machine's script ends with it where it cannot go on ("the test time server did not start"), and that ended the whole part.
         said = traceback.format_exc()
         os.makedirs(OUT, exist_ok=True)
         with open(log, "a") as f:

@@ -285,11 +285,12 @@ fn every_way_of_changing_a_file_is_noted() {
     let keep = rig.lookup(shell, inside, "kept");
     rig.ok(shell, op::SET_NEVER_PURGE, [keep, 0, 0, 0], &[]);
     let b = rig.sync(shell);
-    let (names, _) = rig.compare(shell, (a, b), "in");
     let filter = rig.underive(shell, number).unwrap();
+    // One name at a time: a mark alone need not differ.
     for name in ["edited", "gone", "kept"] {
-        let (_, _, is) = names.iter().find(|n| n.0 == name).unwrap();
-        assert!(filter.may(changes::object_key(is.unwrap().object)), "{name}");
+        let (status, one, _, _) = rig.compare_once(shell, (a, b), (Some("in"), Some("in")), name, ONLY);
+        assert_eq!((status, one.len()), (status::OK, 1), "{name}");
+        assert!(filter.may(changes::object_key(one[0].2.unwrap().object)), "{name}");
     }
 }
 
