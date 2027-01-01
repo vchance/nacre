@@ -9,7 +9,7 @@ use crate::io::ErrorKind;
 use crate::sys::pal::posix::errno::*;
 
 pub fn errno() -> i32 {
-    crate::sys::fs::last_errno()
+    crate::sys::pal::session::last_errno()
 }
 
 pub fn is_interrupted(code: i32) -> bool {

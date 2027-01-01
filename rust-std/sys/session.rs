@@ -22,7 +22,7 @@ use super::sys::{WINDOWS, started};
 use super::{abi, guarded, slots, start};
 use crate::cell::UnsafeCell;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use crate::sync::atomic::{AtomicBool, AtomicU32, fence};
+use crate::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, fence};
 
 /// Where the handed files are mapped, each in a place of its own, and where the
 /// notes page is: offsets from the windows' start, as `posix/libc/src/fd.rs`
@@ -457,4 +457,16 @@ pub fn close_all() {
         state.files.close_all();
     }
     GLOBAL.locked.store(false, Release);
+}
+
+/// The number of the last error the file layer made: what `io::Error::last_os_error()` says (`sys/io/error/nacre.rs`), as C's
+/// variable does. A program has one thread, so one number is enough.
+static LAST_ERRNO: AtomicI32 = AtomicI32::new(0);
+
+pub fn note_errno(code: i32) {
+    LAST_ERRNO.store(code, Relaxed);
+}
+
+pub fn last_errno() -> i32 {
+    LAST_ERRNO.load(Relaxed)
 }

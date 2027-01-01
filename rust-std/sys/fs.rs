@@ -22,8 +22,6 @@ use crate::sys::pal::posix::files::{Info, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL
 use crate::sys::pal::posix::path::Full;
 use crate::sys::pal::session::with;
 use crate::sys::time::SystemTime;
-use crate::sync::atomic::AtomicI32;
-use crate::sync::atomic::Ordering::Relaxed;
 use crate::sys::{unsupported, unsupported_err};
 
 #[expect(dead_code)]
@@ -35,17 +33,9 @@ pub use unsupported_fs::{
 
 pub use super::common::{exists, remove_dir_all};
 
-/// The number of the last error `os` made: what `io::Error::last_os_error()` says (`sys/io/error/nacre.rs`), as C's variable
-/// is. A program has one thread, so one number is enough.
-static LAST: AtomicI32 = AtomicI32::new(0);
-
-pub fn last_errno() -> i32 {
-    LAST.load(Relaxed)
-}
-
 /// An `io::Error` for C's `errno` (`sys/io/error/nacre.rs`).
 fn os(code: c_int) -> io::Error {
-    LAST.store(code, Relaxed);
+    crate::sys::pal::session::note_errno(code);
     io::Error::from_raw_os_error(code)
 }
 
