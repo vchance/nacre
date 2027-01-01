@@ -15,6 +15,9 @@ struct Server {
     conn: ServerConnection,
     asked: Vec<u8>,
     answered: bool,
+    /// The server ends with no `close_notify`, and may end before the answer is whole.
+    rude: bool,
+    cut: bool,
 }
 
 impl Io for Server {
@@ -39,8 +42,13 @@ impl Io for Server {
                 answer.extend_from_slice(&(body.len() as u16).to_be_bytes());
                 answer.extend_from_slice(body);
             }
+            if self.cut {
+                answer.truncate(answer.len() - 1);
+            }
             self.conn.writer().write_all(&answer).map_err(|_| IoError::Failed)?;
-            self.conn.send_close_notify();
+            if !self.rude {
+                self.conn.send_close_notify();
+            }
             self.answered = true;
         }
         Ok(())
@@ -48,7 +56,8 @@ impl Io for Server {
 
     fn read(&mut self, mut buf: &mut [u8], _: u64) -> Result<usize, IoError> {
         if !self.conn.wants_write() {
-            return Err(IoError::Timeout);
+            // A rude server has hung up; any other is only silent.
+            return if self.rude && self.answered { Ok(0) } else { Err(IoError::Timeout) };
         }
         self.conn.write_tls(&mut buf).map_err(|_| IoError::Failed)
     }
@@ -71,7 +80,7 @@ fn server(protocols: &[&[u8]]) -> (Server, Vec<u8>) {
         .expect("a certificate and its key");
     server.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     let conn = ServerConnection::new(Arc::new(server)).expect("a server");
-    (Server { conn, asked: Vec::new(), answered: false }, root.der)
+    (Server { conn, asked: Vec::new(), answered: false, rude: false, cut: false }, root.der)
 }
 
 #[test]
@@ -94,7 +103,13 @@ fn the_keys_are_the_server_s_and_the_secret_is_gone() {
         got.extend_from_slice(bytes);
         true
     };
-    get(&config, "time.test", &mut server, &ke::request(), &Limits::DEFAULT, &mut sink).expect("key establishment");
+    let outcome = get(&config, "time.test", &mut server, &ke::request(), &Limits::DEFAULT, &mut sink).expect("key establishment");
+    let leaf = outcome.certificate.expect("the server's certificate");
+    let dates = (unix(2026, 12, 1, 0) * 1_000_000_000, unix(2030, 1, 1, 0) * 1_000_000_000);
+    assert_eq!(nacre_nts::cert::validity(&leaf), Some(dates));
+    for cut in 0..leaf.len() {
+        assert_eq!(nacre_nts::cert::validity(&leaf[..cut]), None, "{cut}");
+    }
     assert_eq!(ke::answer(&got).expect("an answer").cookies, vec![vec![7; 100]]);
     assert_eq!(server.conn.alpn_protocol(), Some(ke::ALPN));
 
@@ -108,5 +123,26 @@ fn the_keys_are_the_server_s_and_the_secret_is_gone() {
             .export_keying_material(&mut theirs, b"EXPORTER-network-time-security", Some(&[0, 0, 0, 15, way]))
             .expect("the server exports");
         assert_eq!(seal(ours, &[b"h"], b"p"), seal(&Key::new(&mut theirs), &[b"h"], b"p"), "way {way}");
+    }
+}
+
+#[test]
+fn a_server_that_hangs_up_loses_nothing_that_was_whole() {
+    for cut in [false, true] {
+        let (mut server, root) = server(&[ke::ALPN]);
+        (server.rude, server.cut) = (true, cut);
+        let config = config_with(&[&root], Some(unix(2027, 3, 1, 0))).for_key_establishment(Arc::new(Secret::new()));
+        let mut got = Vec::new();
+        let mut sink = |bytes: &[u8]| {
+            got.extend_from_slice(bytes);
+            ke::answer(&got) == Err(ke::Refused::Short)
+        };
+        let outcome = get(&config, "time.test", &mut server, &ke::request(), &Limits::DEFAULT, &mut sink);
+        if cut {
+            assert!(matches!(outcome, Err(Refusal::Truncated)), "{outcome:?}");
+        } else {
+            assert!(outcome.expect("whole").certificate.is_some());
+            assert!(ke::answer(&got).is_ok());
+        }
     }
 }

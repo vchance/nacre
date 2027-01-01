@@ -161,6 +161,35 @@ the next authenticated answer; if that differs by more than a few minutes it is
 **not** applied and the shell says both. `date auto` takes the network's.
 `date network off` stops asking.
 
+**As built (stage 4): `time` has no right to set the clock.** With `WRITE` the
+kernel refuses only a time before 2024 or from 2262 on; it knows no newest time
+that has passed and does not protect a typed one. So `time` gets the clock to
+read, and reports each agreed answer to root in one message that nothing
+answers (every word checked, at most one taken in 10 s). Root applies the rule
+(`nacre-timerule`, host tested), one a start, and sets the clock: never before
+the floor; from a typed time the network goes 3 minutes in all (and drift); no
+step over 1000 s; and after the first time the steps together are limited to
+1000 s, which comes back at 200 ppm of the time that passes (so drift never
+uses it up).
+
+The person overrules it: `date set` and `date auto` reach root and start the
+rule again. The floor is the newer of the build's date and the last good time
+saved, which is saved only from a time two operators agreed on. `date set` to a
+time before it says so and, after a yes, lowers it; `date auto` keeps it. No
+saved or first time more than ten years past the build is believed. Where the
+floor refuses a time, `date` and a refused `https` say that and how to reset it.
+
+**What a `time` program that is taken over can still do.** It can give the first
+time of a start, any time from the floor to ten years past the build, where
+nobody has typed one; it can move the clock afterwards by no more than 1000 s
+and about 17 s a day, and a typed time by no more than 3 minutes and drift. It
+can outlast the start: a false first time that is saved as the last good time is
+the floor of later starts, which refuses the true time until a person resets it
+(`date set`), and `https` is refused meanwhile. And it
+can keep quiet, or say what it likes about itself, which `date` shows as its
+word. It skips both of the checks that are made inside it: that two operators
+agree, and that the time lies within their certificates' validity.
+
 **The kernel's ABI.**
 
 Possible with no change: `time` sets with `TIME_SET`; everyone else reads `SET`
