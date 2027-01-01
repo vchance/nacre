@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "runtime", "component-model", "component-model-async", "pulley", "anyhow"] }
 nacre-heap = { path = "../heap" }
-talc = "4"
+talc = { version = "4", default-features = false, features = ["lock_api"] }
 rlsf = "0.2"
 
 [workspace]
