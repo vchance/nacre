@@ -415,10 +415,55 @@ cd wasm-tools && cargo build --locked --release -p nacre-wasm-compile
 
 | Point | Fact |
 |---|---|
-| Input | A WebAssembly **component** (WASI 0.3, built for `wasm32-wasip3`; `wasm-guests/` has examples). A core module and WASI 0.1 or 0.2 are not taken |
+| Input | A WebAssembly **component** (WASI 0.3, built for `wasm32-wasip3`) or a core **module** that imports only `wasi_snapshot_preview1` (WASI 0.1, built for `wasm32-wasip1`; Part 5). `wasm-guests/` has examples of both. WASI 0.2 is not taken. The tool tells them by the first eight bytes of the file |
 | Version | Wasmtime **48.0.12**, pinned in `wasm-tools/Cargo.lock`; the compiler is Rust 1.101.0 (`wasm-tools/rust-toolchain.toml`). The runner is the same version, and a compiled file names the **major** only (`48`): the runner and the shell refuse another in words |
 | Configuration | Taken from `nacre_wasm_engine::config`, the runner's own, so that the file and the runner cannot disagree: target `pulley64`, no native code |
 | Output | One `.cwasm` of at most 4 MiB (the runner maps no more; a larger one is refused in words). Copy it to the pool, anywhere a program may be; the name decides nothing |
 | Run | `run --mem 8M /bin/out.cwasm ARGS`: 8M is the least that has run anything (part 3); a larger component needs more |
 | Trust | The file runs as native code does, with the rights of the run. Run only what the tool made from a `.wasm` you trust; a forged `.cwasm` is part 3's worst case |
 | Building here | The matrix builds the same tool with `scripts/wasm-build.sh` on GitHub's runners; nothing is built on a person's Mac by the repository's scripts |
+
+
+## Part 5: core modules with WASI 0.1 (stage W2, built 2026-12-31)
+
+`run /bin/tool.cwasm ARGS` also takes a compiled **core module** that imports `wasi_snapshot_preview1`, told from a component by the
+header of the compiled file (Wasmtime's own ELF flags: module or component) and, for a file not compiled yet, by `is_component` on the first
+eight bytes. It is run with **the same rights as a 0.3 component: what the run was given** and nothing more. Nothing in the kernel, the
+ABI or any limit changed.
+
+**What is shared with the 0.3 host.** The configuration (`config()`), the compile tool, `translate`, the fibers with a page below each
+(a module runs by `instantiate_async` and `call_async`, so its start function and every host function run on a guarded stack), the
+console, the folders, and all that a path may be: `path.rs`, `volume.rs` (the service, `Errno`, the limits) and `tree.rs` (the
+descriptors and what is done with them: open, stat, make, remove, rename). The 0.3 host and the 0.1 host are thin layers over `tree.rs`.
+What is new is `wasi1.rs` (what each call does, over the guest's memory as bytes: no Wasmtime, tested on the host with a hostile guest,
+`start/tests/wasm_wasi1.rs`) and `wasi1_link.rs` (the functions defined for an instance, and the check before it starts).
+
+**Before it starts.** Every import of the module is checked: each must be a function of `wasi_snapshot_preview1` that this host knows. What
+is not is named, all of it at once, in one line (`the module asked for `env::x`, which it is not given`); the module exports `memory` and
+`_start` or it is refused in words. The start function runs after that check.
+
+**The 46 functions.**
+
+| Given | Calls |
+|---|---|
+| Console, arguments | `fd_write`, `fd_read` on 0, 1 and 2; `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get` (empty); `proc_exit` (a code above 255 is 255) |
+| Folders | `fd_prestat_get`, `fd_prestat_dir_name` (the folders of `--read` and `--write`, from fd 3, in order), `path_open`, `fd_close`, `fd_read`, `fd_pread`, `fd_write`, `fd_pwrite`, `fd_seek`, `fd_tell`, `fd_readdir`, `fd_filestat_get`, `path_filestat_get`, `fd_filestat_set_size`, `fd_allocate` (growth only), `fd_sync`, `fd_datasync`, `fd_advise` (accepted, no effect), `fd_renumber`, `fd_fdstat_get`, `fd_fdstat_set_flags` (`append` only), `fd_fdstat_set_rights` (narrows only), `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_rename` |
+| Time, waiting, numbers | `clock_time_get` and `clock_res_get` of the monotonic clock; `poll_oneoff` (clock subscriptions wait on the runner's own pause, which the interrupt key ends; a descriptor is ready at once, and standard input is taken as ready: its read then waits); `sched_yield`; `random_get` (see below) |
+| Refused with an errno | `clock_*` of the time of day (`notsup`, and **one line to the person at the first ask**: "this program asked for the time of day, which no program is given yet"), of the CPU clocks (`notsup`); `fd_filestat_set_times`, `path_filestat_set_times`, `path_link`, `path_symlink`, `path_readlink`, `proc_raise` (`notsup`); `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` (`notsock` for a descriptor that is there, `badf` for one that is not: there is no network for WebAssembly) |
+
+**What holds.** Every pointer, length and iovec is checked before use (`fault`, or `inval` for more than 1,024 iovecs), never a fault of the
+runner. A path goes down from its folder: `..` and a leading `/` are `notcapable`, `.nacre` is not there. A folder given for reading is
+read-only for every descriptor below it. **Rights only narrow**: a descriptor has what its folder and its open allow, `fd_fdstat_set_rights`
+can take bits away and never add, a renumbered descriptor keeps the rights it had and is counted once; what a module asks for in `path_open`
+widens nothing (the folder decides). The times in a `filestat` are 0: *not known*. The listing has no `.` and `..`. A module's memories and
+tables are limited (`wasi1_link.rs`: 128 MiB of linear memory in all, 8 memories, 8 tables, a million elements each), so that too much is a
+`memory.grow` of -1 or a refusal to start, not the runner running out.
+
+**`random_get` is not for secrets.** Nacre has no random generator a program may be given yet (the secret generator belongs to stage 2 of
+the permission file, which is not approved). `random_get` gives the same numbers as `wasi:random/insecure`, anyone can predict them, and the
+person is told once, at the first call: "this program asked for random numbers; it is given numbers anyone can predict, not for secrets".
+Rust's `HashMap` takes its keys from it, so most Rust tools say that line. **Owner's decision if this is not wanted: refuse `random_get`
+(most Rust tools then stop).**
+
+**Tests.** `start/tests/wasm_wasi1.rs` (a hostile guest over a service in memory), `start/tests/wasm_file.rs` (headers), and the boot
+`x86-full-wasm-wasi1` (a module of `wasm-guests/wasi1` built for `wasm32-wasip1`, and one that asks for what it is not given).
