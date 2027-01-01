@@ -8090,19 +8090,20 @@ def limits_case(elf, large):
                 # What was asked for is not paid from the 16 MiB of the others.
                 ([posix_said(3, "full8", 5), "> "], "run --policy /etc/large.toml /bin/check\r"),
                 (["start it? y/n "], "y\r"),
-                (["with --mem it may have more", "> "], "run --mem 65M /bin/check\r"),
-                (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
+                (["with --mem it may have more", "> "], "run --mem 57M /bin/check\r"),
+                (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
                 ([posix_said(4, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
-                (["40000 KiB: got", posix_said(5, "check", 0), "> "], "run --mem 64M /bin/check\r"),
-                # The shell's own use comes out of its 64 MiB.
-                (["no room to start it", "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(6, "check", 1), "> "], None),
+                (["40000 KiB: got", posix_said(5, "check", 0), "> "], "run --mem 56M /bin/check\r"),
+                ([posix_said(6, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
+                # A program's file of 8 MiB, held while it starts, and 56 more are not in 64.
+                (["no room to start it", "MiB of the shell's memory is free now", "> "], "run /bin/check heap 4096\r"),
+                (["4096 KiB: no memory", posix_said(7, "check", 1), "> "], None),
             ]
         else:
             script += [
-                (["no room to start it", "> "], "run --mem 65M /bin/check\r"),
-                (["not a size; --mem 8M, from 64K to 64M", "> "], "run --mem 17M /bin/check\r"),
-                (["no room to start it", "> "], "run --mem 4M /bin/check heap 2048\r"),
+                (["no room to start it", "MiB of the shell's memory is free now", "> "], "run --mem 57M /bin/check\r"),
+                (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
+                (["no room to start it", "MiB of the shell's memory is free now", "> "], "run --mem 4M /bin/check heap 2048\r"),
                 (["2048 KiB: got", posix_said(3, "check", 0), "> "], None),
             ]
         return script
