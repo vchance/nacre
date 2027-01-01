@@ -6964,34 +6964,39 @@ def translate_case(elf):
     files = {"bin/translate": elf, "bin/wasm-run": runner, "in/BROKEN.WSM": translate_components.broken(), "out/keep": b"kept\n"}
     files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
     steps = []
-    number = 0
 
-    def run(typed, name, code, said):
-        nonlocal number
-        number += 1
-        steps.append((typed + "\r", said + [posix_said(number, name, code), "> "]))
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
 
-    def translate(name, memory, code, said, out=None):
-        run(f"run --mem {memory} --input /in/{name} --output /out/{out or name} /bin/translate", "translate", code, said)
+    def translate(name, memory, code, said, then=(), out=None):
+        # The program's lines, then the shell's: how it ended, and what became of the output.
+        run(f"run --mem {memory} --input /in/{name} --output /out/{out or name} /bin/translate",
+            said + [f"translate exited with code {code}", *then])
 
     def same(name):
         wasm, compiled = inputs[name]
-        translate(name, "56M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes",
-                                   f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
+        translate(name, "48M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes"],
+                  [f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
 
+    # The largest comes last of all: the memory it needs is near what there is.
     for name in inputs:
-        if not name.startswith("DEEP"):
+        if name != "MEBI.WSM" and not name.startswith("DEEP"):
             same(name)
-    run("run /out/CLI.WSM exit 7", "CLI.WSM", 7, ["cli: argument 2: [7]"])
-    translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:",
-                                       "translate: nothing was written to /out/BROKEN.WSM"])
-    run("run --mem 48M /bin/translate", "translate", 2, ["translate: no input was handed over"])
-    run("run --mem 48M --input /in/CLI.WSM /bin/translate", "translate", 2, ["translate: no output was handed over"])
+    run("run /out/CLI.WSM exit 7", ["cli: argument 2: [7]", "CLI.WSM exited with code 7"])
+    translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
+              ["translate: nothing was written to /out/BROKEN.WSM"])
+    run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
+    run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
     translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"], out="little")
+    # What the shell can give, to be read in the log: nothing is held to it.
+    for memory in ("64M", "60M", "56M", "52M"):
+        run(f"run --mem {memory} /bin/translate", [])
+        run(f"run --mem {memory} --input /in/BROKEN.WSM --output /out/probe /bin/translate", [])
     # Last, as these are the ones that may not end well.
     for name in inputs:
         if name.startswith("DEEP"):
             same(name)
+    same("MEBI.WSM")
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
         script.append((expected, typed))
@@ -8288,7 +8293,7 @@ def std_machine():
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
-                timeout=900, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
+                timeout=600, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
 
 
 def run_posix(machine, name, log, timeout):
@@ -8341,7 +8346,7 @@ def run_posix(machine, name, log, timeout):
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script)
+            problem = type_script(process, log, timeout, script=script, ends=what == "translate")
             if what == "needed" and not problem:
                 problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
@@ -16567,12 +16572,14 @@ def next_prompt(text, line, start=0):
     return end
 
 
-def type_script(process, log, timeout, type_text=None, script=None):
+def type_script(process, log, timeout, type_text=None, script=None, ends=False):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
-    returns the problem, or None."""
+    returns the problem, or None. `ends`: what is waited for is said before the prompt that follows the line, or never:
+    the boot ends there, and does not wait out its time."""
     start = time.monotonic()
     seen, line = 0, ""
     said, since = -1, 0.0
+    typed_at = 0
 
     def send(text):
         if type_text:
@@ -16611,6 +16618,9 @@ def type_script(process, log, timeout, type_text=None, script=None):
                     break
                 if PANIC.search(text):
                     return f"saw '{PANIC.search(text).group(0)}'"
+                if (ends and want != "> " and line and time.monotonic() - since > 5
+                        and prompt_behind(text[typed_at:], line) is not None):
+                    return f"no '{want}' before the prompt after `{line}`"
                 if process.poll() is not None:
                     return f"no '{want}' after typing"
                 if time.monotonic() - start > timeout:
@@ -16627,6 +16637,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
             if callable(typed):
                 typed = typed(text)
             line = typed.rstrip("\r\x03")
+            typed_at = seen
             send(typed)
     return None
 

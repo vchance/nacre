@@ -30,7 +30,7 @@ const STACK_PAGES: usize = 512;
 /// The heap the compiler is taken to need for an input of `length` bytes: measured, with room to spare
 /// (docs/plan-rust-std.md, section 9).
 fn heap_for(length: usize) -> usize {
-    (1 << 20) + 48 * length
+    (1 << 20) + 42 * length
 }
 
 /// What `--mem` is taken to hold besides the stack and the heap: the program itself and the stack it is started with.

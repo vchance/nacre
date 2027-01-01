@@ -279,7 +279,7 @@ The memory limits (D2) and the program file's (D1) are in the shell (`docs/files
 
 and writes into the start block's object for the result (D3) what the compiler tool on Linux makes of the same component;
 `x86-full-translate` holds the two to each other byte for byte, and runs one. Before it starts it says when the memory is
-too little for the input (an estimate: 1 MiB and 48 bytes of heap for a byte of input, besides its 2 MiB stack) and when
+too little for the input (an estimate: 1 MiB and 42 bytes of heap for a byte of input, besides its 2 MiB stack) and when
 the result will probably not fit the 4 MiB an output holds. It does not say what `--mem` running the result will need.
 
 **What is trusted.** `translate` itself holds no right but its input and its one output, and a fault in it ends it alone. **Its output is not
