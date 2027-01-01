@@ -7559,7 +7559,7 @@ def std_files_lost_case(elf):
               # write and ends; root says it has restarted the service (it revoked the old one's grants first) before the
               # program's next write starts with a copy into a buffer that is no longer mapped. The program is still here
               # afterwards, and the write is EIO: `guarded` recovered the fault (docs/plan-rust-std.md, section 10).
-              (["late: first write ok", "root: files restarted (instance ", "late: waited", "late: second write InputOutputError",
+              (["late: first write ok", "late: waited", "late: second write InputOutputError",
                 "late: still here", posix_said(2, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
@@ -8795,8 +8795,16 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
-    if what == "std-files-lost" and "files: ending after the answer, as the test asks" not in text:
-        problems.append("the file service did not end after its answer")
+    if what == "std-files-lost":
+        if "files: ending after the answer, as the test asks" not in text:
+            problems.append("the file service did not end after its answer")
+        # Its second restart is the `late` program's: root has revoked the ended instance's grants before it says so, so the
+        # program's second write meets a buffer that is gone only if the line stands before that write.
+        restarts = [m.start() for m in re.finditer(r"root: files restarted \(instance ", text)]
+        second = text.find("late: second write")
+        if len(restarts) < 2 or (second >= 0 and restarts[1] > second):
+            problems.append("root had not said that it restarted the file service before the second write of `late` "
+                            "(the 2 s of waiting were not enough): that write did not start with a copy into a buffer that was gone")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
