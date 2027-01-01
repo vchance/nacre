@@ -39,6 +39,7 @@ nacre-report = { path = "../report" }
 # (scripts/check-tls.py).
 nacre-tls = { path = "../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../tls/nacre-tls-provider" }
+nacre-nts = { path = "../tls/nacre-nts" }
 rustls = { version = "=0.23.49", default-features = false }
 # What our reader of policy files is compared with (docs/design-policy-file.md 6). Here and nowhere else.
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
@@ -289,6 +290,21 @@ bench = false
 [[bin]]
 name = "tls_wire"
 path = "fuzz_targets/tls_wire.rs"
+test = false
+doc = false
+bench = false
+
+# NTS (docs/design-time.md 10): the two parsers of what a time server sends.
+[[bin]]
+name = "nts_ke"
+path = "fuzz_targets/nts_ke.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nts_ntp"
+path = "fuzz_targets/nts_ntp.rs"
 test = false
 doc = false
 bench = false

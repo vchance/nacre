@@ -70,7 +70,7 @@ def lock_packages(path):
 
 # The public functions of `impl Config` that every build has. A new one is a new way to make a Config: it must be looked at
 # (and added here) before it can be shipped; one that is only for tests has a cfg and a name `with_test_*`.
-CONFIG_PUBLIC = {"new", "trust_anchors", "check_clock"}
+CONFIG_PUBLIC = {"new", "trust_anchors", "check_clock", "for_key_establishment"}
 
 
 def config_public_functions():

@@ -127,7 +127,11 @@ it. It cannot make an expired certificate good.
 **Jumps and steps.**
 - The first network answer may move the clock by any amount, never below the
   floor.
-- Later: correct only if the error is more than the bound and more than 0.5 s.
+- An answer whose bound (half the round trip, and the server's root delay and
+  dispersion) is over 1 s is not used at all.
+- Later: correct if the clock and the answer differ by more than their bounds
+  together and more than 0.5 s, or if the answer is the more certain one and
+  either the clock is more than 0.5 s out or its bound has grown by that much.
 - A difference over 1000 s after the clock was already good is not applied: it
   is said, and the person decides (the idea of NTP's panic threshold).
 - Programs measure intervals with the monotonic clock. The wall clock **steps**,

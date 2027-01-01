@@ -1,0 +1,13 @@
+[package]
+name = "nacre-nts"
+description = "What Network Time Security (RFC 8915) needs beside TLS: the key exporter and AES-SIV (docs/design-time.md)"
+version = "0.1.0"
+edition.workspace = true
+workspace = ".."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-siv.workspace = true
+nacre-tls-provider.workspace = true
+rustls.workspace = true
