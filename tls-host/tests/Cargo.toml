@@ -8,6 +8,7 @@ license = "Apache-2.0"
 # `test-roots` is turned on here and nowhere else (scripts/check-tls.py): the test CA reaches test
 # builds only.
 [dependencies]
+nacre-nts = { path = "../../tls/nacre-nts" }
 nacre-tls = { path = "../../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../../tls/nacre-tls-provider" }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }

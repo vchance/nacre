@@ -1,0 +1,74 @@
+//! `nacre-nts` against published vectors: RFC 5297 appendix A for AES-SIV, RFC
+//! 8448 section 3 for HKDF-Expand-Label. The whole exporter is held against a
+//! real server's with the client that uses it.
+
+use nacre_nts::{Key, Secret, expand_label, open, seal};
+use rustls::KeyLog;
+
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_digit(16).expect("hex") as u8).collect();
+    assert!(digits.len() % 2 == 0);
+    digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
+}
+
+fn check(key: &str, headers: &[&str], plaintext: &str, output: &str) {
+    let mut bytes: [u8; 32] = hex(key).try_into().expect("32 bytes");
+    let key = Key::new(&mut bytes);
+    assert_eq!(bytes, [0; 32], "the caller's copy is wiped");
+    let headers: Vec<Vec<u8>> = headers.iter().map(|h| hex(h)).collect();
+    let headers: Vec<&[u8]> = headers.iter().map(Vec::as_slice).collect();
+    let sealed = seal(&key, &headers, &hex(plaintext)).expect("seals");
+    assert_eq!(sealed, hex(output));
+    assert_eq!(open(&key, &headers, &sealed), Some(hex(plaintext)));
+    for at in [0, sealed.len() - 1] {
+        let mut changed = sealed.clone();
+        changed[at] ^= 1;
+        assert_eq!(open(&key, &headers, &changed), None);
+    }
+    assert_eq!(open(&key, &headers[1..], &sealed), None);
+}
+
+#[test]
+fn aes_siv_is_rfc_5297s() {
+    check(
+        "fffefdfc fbfaf9f8 f7f6f5f4 f3f2f1f0 f0f1f2f3 f4f5f6f7 f8f9fafb fcfdfeff",
+        &["10111213 14151617 18191a1b 1c1d1e1f 20212223 24252627"],
+        "11223344 55667788 99aabbcc ddee",
+        "85632d07 c6e8f37f 950acd32 0a2ecc93 40c02b96 90c4dc04 daef7f6a fe5c",
+    );
+    check(
+        "7f7e7d7c 7b7a7978 77767574 73727170 40414243 44454647 48494a4b 4c4d4e4f",
+        &[
+            "00112233 44556677 8899aabb ccddeeff deaddada deaddada ffeeddcc bbaa9988 77665544 33221100",
+            "10203040 50607080 90a0",
+            "09f91102 9d74e35b d84156c5 635688c0",
+        ],
+        "74686973 20697320 736f6d65 20706c61 696e7465 78742074 6f20656e 63727970 74207573 696e6720 5349562d 414553",
+        "7bdb6e3b 432667eb 06f4d14b ff2fbd0f cb900f2f ddbe4043 26601965 c889bf17 dba77ceb 094fa663 b7a3f748 ba8af829 \
+         ea64ad54 4a272e9c 485b62a3 fd5c0d",
+    );
+}
+
+#[test]
+fn expand_label_is_rfc_8448s() {
+    let secret = hex("18 df 06 84 3d 13 a0 8b f2 a4 49 84 4c 5f 8a 47 80 01 bc 4d 4c 62 79 84 d5 a4 1d a8 d0 40 29 19");
+    let transcript = hex("96 08 10 2a 0f 1c cc 6d b6 25 0b 7b 7e 41 7b 1a 00 0e aa da 3d aa e4 77 7a 76 86 c9 ff 83 df 13");
+    let mut out = [0; 32];
+    assert!(expand_label(&secret, b"exp master", &transcript, &mut out));
+    assert_eq!(out.to_vec(), hex("fe 22 f8 81 17 6e da 18 eb 8f 44 52 9e 67 92 c5 0c 9a 3f 89 45 2f 68 d8 ae 31 1b 43 09 d3 cf 50"));
+    assert!(!expand_label(&secret[..31], b"exp master", &transcript, &mut out));
+}
+
+#[test]
+fn the_secret_gives_keys_once_and_prints_nothing() {
+    let secret = Secret::new();
+    assert!(secret.take_keys().is_none());
+    secret.log("CLIENT_TRAFFIC_SECRET_0", &[], &[1; 32]);
+    assert!(secret.take_keys().is_none(), "only the exporter secret is taken");
+    secret.log("EXPORTER_SECRET", &[], &[1; 32]);
+    assert_eq!(format!("{secret:?}"), "Secret(..)");
+    let keys = secret.take_keys().expect("keys");
+    assert_ne!(seal(&keys.to_server, &[], b"x"), seal(&keys.to_client, &[], b"x"));
+    assert_eq!(format!("{keys:?}"), "Keys { to_server: Key(..), to_client: Key(..) }");
+    assert!(secret.take_keys().is_none(), "taking them wiped the secret");
+}
