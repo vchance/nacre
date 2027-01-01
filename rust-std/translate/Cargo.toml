@@ -15,6 +15,8 @@ abi = { path = "../../abi" }
 wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "runtime", "component-model", "component-model-async", "pulley", "anyhow", "custom-virtual-memory"] }
 # `force-soft`: no SHA-NI on a soft-float target. A feature of the crate, no patch.
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+# The heap of `translate` alone (src/heap.rs). No default features: none of its dependencies, and stable Rust.
+talc = { version = "=4.4.3", default-features = false }
 
 [profile.release]
 panic = "abort"

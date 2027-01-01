@@ -24,7 +24,7 @@ never in the kernel**, and kept up to date by us (section "Wasmtime" below).
 | Path | What |
 | --- | --- |
 | `third_party/crates/` | The crates, one folder each, as cargo's directory source wants them. **Never edited by hand.** |
-| `tls/` | A workspace of its own, which the repository's workspace does not see: `nacre-tls` (the client), `nacre-tls-provider` (the cut of `rustls-rustcrypto`), `nacre-nts` (what Network Time Security needs beside TLS; NTS was approved with `docs/design-time.md` on 2026-12-31, and is why an AEAD that TLS does not use, `aes-siv` with `cmac` and `dbl`, is in the tree), `program` (the `tls` program of the images: it calls both, and takes the repository's own `nacre-rt`, `nacre-net`, `nacre-tlswire`, `nacre-ring`, `abi`, `loader` by path; `verify` checks those: no build script, no outside dependency, `publish = false`). Its `Cargo.toml` pins, with `=`, every outside crate (once, in `[workspace.dependencies]`); its `Cargo.lock` names every crate with its checksum; `rust-toolchain.toml` names one exact compiler; `.cargo/config.toml` replaces crates.io by `third_party/crates/` and sets the portable-code cfgs. |
+| `tls/` | A workspace of its own, which the repository's workspace does not see: `nacre-tls` (the client), `nacre-tls-provider` (the cut of `rustls-rustcrypto`), `nacre-nts` (what Network Time Security needs beside TLS; NTS was approved with `docs/design-time.md` on 2026-12-31, and is why an AEAD that TLS does not use, `aes-siv` with `cmac` and `dbl`, is in the tree), `program` (the `tls` program of the images: it calls both, and takes the repository's own `nacre-rt`, `nacre-net`, `nacre-tlswire`, `nacre-ring`, `abi`, `loader` by path), `time` (the `time` program, the shell's helper for network time: `nacre-tls`, `nacre-nts`, and the repository's `nacre-timerule`, `nacre-rt`, `nacre-net` by path; nothing outside it is new; `verify` checks those: no build script, no outside dependency, `publish = false`). Its `Cargo.toml` pins, with `=`, every outside crate (once, in `[workspace.dependencies]`); its `Cargo.lock` names every crate with its checksum; `rust-toolchain.toml` names one exact compiler; `.cargo/config.toml` replaces crates.io by `third_party/crates/` and sets the portable-code cfgs. |
 | `tls-host/` | The host tests, the test server and the known-answer runs: a workspace of its own that uses crates.io (a test tool, in no image). `scripts/check-tls.py` proves that every crate it shares with `tls/` has the same version and checksum. |
 | `third_party/MANIFEST.txt` | Each crate: its archive's SHA-256, full or stub, files kept of files in the archive, and a hash of the kept files. |
 | `third_party/ROOTS_DATE` | Which `webpki-roots` this is, when it was published, and when somebody last looked at it. |
@@ -265,7 +265,9 @@ stick.
   `cfg-if`, `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and
   SHA-256 are in the library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. A program (a
   folder directly in `rust-std/` with a `Cargo.toml`) lists those of its own in `crates.txt` beside it, held by its own
-  `Cargo.lock`; one of `std`'s that the program uses itself is in both lists. `compiler_builtins`, `std_detect` and the
+  `Cargo.lock`; one of `std`'s that the program uses itself is in both lists. A program that is std's own tests (it has
+  `[[test]]` targets, built with libtest) also lists in `std-crates.txt` what `test` takes beyond `crates.txt` (`getopts`), and
+  a pull request's `verify` leaves such programs out: `verify --tests`, in the daily, builds them. `compiler_builtins`, `std_detect` and the
   rest of the library are part of `rust-src`, under the digest.
 - **Before anything is compiled**, so before any build script or macro of an outside crate runs on the machine that
   builds, `scripts/rust-std.py` refuses:
@@ -295,12 +297,12 @@ stick.
 ### `translate`'s crates
 
 `rust-std/translate` is Wasmtime's compiler as a program on Nacre (`docs/plan-rust-std.md`, S1). Its crates are listed in
-`rust-std/translate/crates.txt` (105, under the rules above: from crates.io, not in the tree, in no kernel image and on no
-stick). Each version is the one in `wasm-tools/Cargo.lock`, so that the compiler on Linux and the one on Nacre are built from
+`rust-std/translate/crates.txt` (106, under the rules above: from crates.io, not in the tree, in no kernel image and on no
+stick). Each version is the one in `wasm-tools/Cargo.lock` (but `talc`'s, below), so that the compiler on Linux and the one on Nacre are built from
 the same source; `scripts/rust-std.py self-test` holds that. It also builds by path the repository's own `abi` (the system
 call numbers). No crate compiles C: the build runs with `CC` and `CXX` set to `/bin/false`.
 
-Those also in `third_party/` are there at the same version. These 24 are not:
+Those also in `third_party/` are there at the same version. These 25 are not:
 
 | Crate | Version | Licence | Why it is there |
 | --- | --- | --- | --- |
@@ -324,10 +326,19 @@ Those also in `third_party/` are there at the same version. These 24 are not:
 | `regalloc2` | 0.15.4 | Apache-2.0 WITH LLVM-exception | the compiler's register allocator |
 | `rustc-hash` | 2.1.5 | Apache-2.0 OR MIT | the compiler |
 | `smallvec` | 1.16.8 | MIT OR Apache-2.0 | the compiler and Wasmtime |
+| `talc` | 4.4.3 | MIT | the heap of `translate` alone, below |
 | `termcolor` | 1.4.1 | Unlicense OR MIT | `wasmprinter` |
 | `wasmprinter` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `wasmtime-environ` |
 | `wasmtime-internal-cranelift` | 48.0.12 | Apache-2.0 WITH LLVM-exception | joins Wasmtime to the compiler |
 | `wasmtime-internal-jit-icache-coherence` | 48.0.12 | Apache-2.0 WITH LLVM-exception | Wasmtime, with its `runtime` feature |
+
+`talc` is `translate`'s allocator, in place of `std`'s, and is not in `wasm-tools/Cargo.lock`: it is no part of what the
+compiler makes. It is taken without its default features, so that it has no dependency and builds on stable Rust, and has
+no build script. It holds about 100 lines with `unsafe` in 2,600; `translate` trusts it as it trusts its compiler, and
+what it holds is `translate`'s own memory. 4.4.3 was chosen over 5.2.0 (four weeks old when chosen, needs
+`allocator-api2`, and about 1.4 MiB more on the largest component tried) and over `rlsf` 0.2.3, which depends on
+`rustversion`, a crate with a build script. It is the older line of the crate (last release June 2025): what is found in
+it will be mended in 5, and this is to be looked at again then.
 
 ## Wasmtime
 

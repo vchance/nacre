@@ -6,7 +6,7 @@
 const DEPTH: usize = 16;
 
 pub fn functions(wasm: &[u8]) -> usize {
-    wasm.get(8..).map_or(0, |sections| count(sections, false, DEPTH))
+    wasm.get(8..).map_or(0, |sections| count(sections, !crate::filekind::is_component(wasm), DEPTH))
 }
 
 /// An unsigned LEB128 number at `at`, which is moved past it.

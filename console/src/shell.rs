@@ -108,6 +108,12 @@ date zone [+01:00|none]  the zone times are shown in; change it with daylight sa
 date hardware [local|utc|none]  what the machine's clock keeps (local: Windows)
 ";
 
+/// And where the time can be had from the network.
+const TIME_HELP: &str = "date auto            take the network's time in place of one you typed
+date network [on|off]  ask the network for the time, or stop
+date server [A B|default]  the two operators of network time (NTS servers)
+";
+
 /// And where the kernel's lines are kept.
 const LOG_HELP: &str = "log                  the kernel's own messages, a screenful at a time
 ";
@@ -166,7 +172,7 @@ pub enum Command<'a> {
     /// What running programs were handed of the files.
     Access,
     Net(NetCommand<'a>),
-    Date(DateCommand),
+    Date(DateCommand<'a>),
     /// `stick`, which is gone.
     Stick,
     /// The file to copy, and where it goes.
@@ -692,8 +698,14 @@ pub enum NetCommand<'a> {
 
 /// `date` and `date set` (`docs/design-tls.md` 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DateCommand {
+pub enum DateCommand<'a> {
     Show,
+    /// Ask the network for the time again and let it have its way: `date auto`.
+    Auto,
+    /// Show, or turn on or off, the asking of the network.
+    Network(Option<bool>),
+    /// Show the two operators, or name them; `Some(None)` is the defaults.
+    Server(Option<Option<[&'a str; 2]>>),
     /// The time to set, in seconds since 1970, as if the zone were UTC: the
     /// shell takes the zone from it.
     Set(u64),
@@ -760,6 +772,8 @@ pub enum ParseError {
     Name,
     /// Not a day and a time in the form `date set` takes.
     Date,
+    /// Not two different host names.
+    Server,
     /// Not a zone `date zone` takes.
     Zone,
     /// A `/` at the end of what is to be a file.
@@ -831,6 +845,7 @@ impl ParseError {
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 56M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (the year 1970 to 2261)",
+            ParseError::Server => "not two different server names; date server time.example nts.example, or date server default",
             ParseError::Zone => "not a zone; date zone +01:00, -05:30, utc or none",
         }
     }
@@ -1012,6 +1027,24 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
                 };
                 Command::Date(DateCommand::Set(crate::date::parse(day, time).ok_or(ParseError::Date)?))
             }
+            Some("auto") => Command::Date(DateCommand::Auto),
+            Some("network") => Command::Date(DateCommand::Network(match words.next() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(_) => return Err(ParseError::Unknown),
+            })),
+            Some("server") => Command::Date(DateCommand::Server(match words.next() {
+                None => None,
+                Some("default") => Some(None),
+                Some(first) => {
+                    let second = argument(&mut words)?;
+                    if !crate::date::server_name(first) || !crate::date::server_name(second) || first.eq_ignore_ascii_case(second) {
+                        return Err(ParseError::Server);
+                    }
+                    Some(Some([first, second]))
+                }
+            })),
             Some("zone") => Command::Date(DateCommand::Zone(match words.next() {
                 None => None,
                 Some("none") => Some(None),
@@ -1376,8 +1409,12 @@ pub trait System: Write {
         false
     }
     /// Shows or sets the clock, and prints what it has to say.
-    fn date(&mut self, _command: DateCommand) -> Result<(), Failure> {
+    fn date(&mut self, _command: DateCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no clock to set"))
+    }
+    /// Whether the system gets the time from the network, and so has `date auto`, `date network` and `date server`.
+    fn has_network_time(&self) -> bool {
+        false
     }
     /// Whether there is a network to ask.
     fn has_network(&self) -> bool {
@@ -1416,6 +1453,9 @@ pub fn execute(
             }
             if system.has_clock() {
                 system.write_str(DATE_HELP)?;
+                if system.has_network_time() {
+                    system.write_str(TIME_HELP)?;
+                }
             }
             if system.has_log() {
                 system.write_str(LOG_HELP)?;

@@ -688,6 +688,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-nts-test-server"
+version = "0.0.0"
+dependencies = [
+ "nacre-nts",
+ "rustls",
+]
+
+[[package]]
 name = "nacre-tls-test-server"
 version = "0.0.0"
 dependencies = [

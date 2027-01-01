@@ -32,6 +32,8 @@ pub struct State {
     /// Whether this start has a reading of the machine's clock that the
     /// settings can be applied to.
     machine: bool,
+    /// Whether the network's time is asked for, so that `date set` is a time the network may hold against.
+    pub network: bool,
 }
 
 const NOT_WRITTEN: &str = "Nacre does not write the machine's clock: after daylight saving changes, Windows moves it when it next runs, and until then a start of Nacre with the new zone is an hour off";
@@ -83,6 +85,11 @@ fn reading(now: &Time) -> Reading {
 
 /// Does to the kernel's clock what `date::change` says for the settings.
 fn apply(settings: Settings, clock: u64) -> Result<(), Failure> {
+    // Under the lock of every setting of the clock: the network cannot set it between the reading that decides and the one that is shifted.
+    super::nettime::locked(|| apply_locked(settings, clock))
+}
+
+fn apply_locked(settings: Settings, clock: u64) -> Result<(), Failure> {
     let failed = |_| Failure::Said("the clock could not be set: nothing was changed");
     let now = match time::now(clock) {
         Ok(now) => now,
@@ -94,7 +101,11 @@ fn apply(settings: Settings, clock: u64) -> Result<(), Failure> {
         Change::Zone(zone) => time::set_zone(clock, zone).map_err(failed),
         Change::Correct { shift, zone } => {
             // Read again just before it is set, so that no time is lost.
-            let now = time::now(clock).map_err(failed)?;
+            let again = time::now(clock).map_err(failed)?;
+            if again.source != now.source || again.steps != now.steps {
+                return Err(Failure::Said("the clock was set meanwhile: nothing was changed; try again"));
+            }
+            let now = again;
             let wall = now.wall.saturating_add_signed(i64::from(shift) * 60 * NS as i64);
             time::set_from(clock, wall, source::ZONE, None, Some(zone)).map_err(failed)
         }
@@ -124,10 +135,19 @@ pub fn start(state: &mut State, clock: u64, out: &mut impl Write) -> core::fmt::
 
 /// `https`: whether this kernel fetches over it, and so has something that a
 /// wrong time upsets. True if the settings changed, and are to be saved.
-pub fn run(command: DateCommand, state: &mut State, clock: u64, https: bool, out: &mut impl Write) -> Result<bool, Failure> {
+pub fn run(command: DateCommand<'_>, state: &mut State, clock: u64, https: bool, out: &mut impl Write) -> Result<bool, Failure> {
     match command {
         DateCommand::Show => show(state, clock, out).map(|()| false),
-        DateCommand::Set(seconds) => set(state, clock, seconds, https, out).map(|()| false),
+        DateCommand::Set(seconds) => {
+            let mut setter = |wall: u64, zone: Option<i16>| match time::set_from(clock, wall, source::SET, Some(TYPED_NS), zone) {
+                Ok(()) => Ok(()),
+                Err(Error::Invalid) => Err(Failure::Said("the system does not take that time")),
+                Err(_) => Err(Failure::Said("the clock could not be set")),
+            };
+            set(state, clock, seconds, https, out, &mut setter).map(|()| false)
+        }
+        // Those of network time are the shell's (`Jobs::date`).
+        DateCommand::Auto | DateCommand::Network(_) | DateCommand::Server(_) => Ok(false),
         DateCommand::Zone(None) => {
             match state.settings.zone {
                 Some(zone) => writeln!(out, "zone: {} (given, not checked; change it when daylight saving begins or ends)", Zone(zone)),
@@ -209,19 +229,22 @@ fn show(state: &State, clock: u64, out: &mut impl Write) -> Result<(), Failure> 
     }
 }
 
-/// `typed` is the day and time as typed, in seconds as if they were UTC.
-fn set(state: &State, clock: u64, typed: u64, https: bool, out: &mut impl Write) -> Result<(), Failure> {
-    let zone = state.settings.zone;
-    let seconds = typed.saturating_add_signed(-i64::from(zone.unwrap_or(0)) * 60);
+/// What a time typed with `date set` is, in seconds UTC: the zone is taken from it.
+pub fn typed_seconds(state: &State, typed: u64) -> Result<u64, Failure> {
+    let seconds = typed.saturating_add_signed(-i64::from(state.settings.zone.unwrap_or(0)) * 60);
     if seconds * NS < EARLIEST {
         return Err(Failure::Said("the system does not take a time before 2024-01-01 00:00:00 UTC"));
     }
+    Ok(seconds)
+}
+
+/// `typed` is the day and time as typed, in seconds as if they were UTC. `setter` sets the clock to a time in nanoseconds UTC, in the
+/// zone: the shell's own write, or through the rule that holds network time.
+pub fn set(state: &State, clock: u64, typed: u64, https: bool, out: &mut impl Write, setter: &mut dyn FnMut(u64, Option<i16>) -> Result<(), Failure>) -> Result<(), Failure> {
+    let zone = state.settings.zone;
+    let seconds = typed_seconds(state, typed)?;
     let before = time::now(clock).ok();
-    match time::set_from(clock, seconds * NS, source::SET, Some(TYPED_NS), zone) {
-        Ok(()) => {}
-        Err(Error::Invalid) => return Err(Failure::Said("the system does not take that time")),
-        Err(_) => return Err(Failure::Said("the clock could not be set")),
-    }
+    setter(seconds * NS, zone)?;
     let said = |out: &mut dyn Write| -> core::fmt::Result {
         match before {
             Some(was) => writeln!(out, "the time was {}; it is now {}", Local(was.seconds(), zone), Local(seconds, zone))?,
@@ -234,6 +257,9 @@ fn set(state: &State, clock: u64, typed: u64, https: bool, out: &mut impl Write)
             writeln!(out, "a typed time is lost at the next start")?;
         } else {
             writeln!(out, "a typed time is lost at the next start; date zone and date hardware local|utc say how that start reads the machine's clock")?;
+        }
+        if state.network {
+            writeln!(out, "the network's time, where it differs from this by more than a few minutes, does not replace it; date auto takes the network's")?;
         }
         if https {
             writeln!(out, "certificates' dates are checked against this time, and a time before the list of authorities in the system is refused by https")?;

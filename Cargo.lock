@@ -972,6 +972,7 @@ dependencies = [
  "nacre-stick",
  "nacre-store",
  "nacre-supervise",
+ "nacre-timerule",
  "nacre-tlswire",
  "nacre-usb",
  "nacre-usbnic",
