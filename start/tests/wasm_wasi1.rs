@@ -231,6 +231,41 @@ fn open(h: &mut Host, m: &mut Vec<u8>, name: &str, oflags: u32, rights_base: u64
     Ok(u32_at(m, 100))
 }
 
+/// As `open`, with the `fdflags` a program asks for.
+fn open_flagged(h: &mut Host, m: &mut Vec<u8>, name: &str, oflags: u32, fdflags: u32) -> Result<u32, u16> {
+    let p = text(m, 4000, name);
+    h.path_open(&mut Mem(m), 3, p, (oflags, fdflags), rights::FD_READ | rights::FD_READDIR, 100)?;
+    Ok(u32_at(m, 100))
+}
+
+#[test]
+fn a_folder_is_opened_as_wasi_libc_opens_it_and_a_promise_about_the_disk_is_not_swallowed() {
+    let _alone = alone();
+    let fake = Fake::new();
+    fake.add("a", b"x");
+    let mut h = host(&fake, &[("/in", false)]);
+    let mut v = vec![0u8; SIZE];
+    // `opendir` asks for O_RDONLY | O_NONBLOCK | O_DIRECTORY: NONBLOCK changes nothing here and is reported back as set.
+    let dir = open_flagged(&mut h, &mut v, ".", 2, 4).unwrap();
+    assert_eq!(h.fd_fdstat_get(&mut Mem(&mut v), dir, 200), Ok(()));
+    assert_eq!(u16::from_le_bytes(v[202..204].try_into().unwrap()), 4);
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), dir, 1000, 200, 0, 4), Ok(()));
+    assert!(u32_at(&v, 4) > 24);
+    let file = open_flagged(&mut h, &mut v, "a", 0, 4).unwrap();
+    assert_eq!(h.fd_fdstat_set_flags(file, 0), Ok(()));
+    assert_eq!(h.fd_fdstat_get(&mut Mem(&mut v), file, 200), Ok(()));
+    assert_eq!(u16::from_le_bytes(v[202..204].try_into().unwrap()), 0);
+    assert_eq!(h.fd_fdstat_set_flags(file, 4), Ok(()));
+    // DSYNC, RSYNC and SYNC are promises about what is on the disk: refused, at the open and at the set.
+    for flag in [2u32, 8, 16] {
+        assert_eq!(open_flagged(&mut h, &mut v, "a", 0, flag), Err(e::NOTSUP), "fdflags {flag}");
+        assert_eq!(open_flagged(&mut h, &mut v, "a", 0, 4 | flag), Err(e::NOTSUP), "fdflags {flag} with nonblock");
+        assert_eq!(h.fd_fdstat_set_flags(file, flag), Err(e::NOTSUP), "set {flag}");
+    }
+    // A bit that is no flag at all.
+    assert_eq!(open_flagged(&mut h, &mut v, "a", 0, 32), Err(e::INVAL));
+}
+
 #[test]
 fn every_pointer_is_checked() {
     let _alone = alone();

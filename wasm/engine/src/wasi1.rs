@@ -267,6 +267,8 @@ struct Fd {
     kind: Kind,
     pos: u64,
     append: bool,
+    /// `NONBLOCK` was asked for: it changes nothing, since a file or a folder here never answers `again`; it is only reported back as set.
+    nonblock: bool,
     /// What the descriptor may still do, and what the descriptors opened below it may (folders only): only ever taken from.
     base: u64,
     inherit: u64,
@@ -279,7 +281,7 @@ impl Fd {
     fn std(kind: Kind) -> Fd {
         let own = r::FD_FILESTAT_GET | r::POLL_FD_READWRITE | r::FD_FDSTAT_SET_FLAGS;
         let base = if kind == Kind::Input { r::FD_READ | own } else { r::FD_WRITE | own };
-        Fd { kind, pos: 0, append: false, base, inherit: 0, preopen: None, cursor: Cursor::default() }
+        Fd { kind, pos: 0, append: false, nonblock: false, base, inherit: 0, preopen: None, cursor: Cursor::default() }
     }
 
     fn need(&self, bit: u64) -> R {
@@ -324,6 +326,8 @@ pub const RANDOM_GIVEN: bool = true;
 const MONOTONIC: u32 = 1;
 const ABSTIME: u16 = 1;
 const APPEND: u32 = 1;
+/// `NONBLOCK` has no effect on a file or a folder (POSIX); `DSYNC`, `RSYNC` and `SYNC` are promises about what is on the disk, which are not swallowed.
+const NONBLOCK: u32 = 4;
 
 impl Host {
     /// The module's descriptors: 0, 1 and 2 are the console, and the folders of `roots` follow from 3, in order.
@@ -344,7 +348,7 @@ impl Host {
                 Fd {
                     kind: Kind::Node(rep),
                     pos: 0,
-                    append: false,
+                    append: false, nonblock: false,
                     base: dir_rights(!root.write),
                     inherit: dir_inheriting(!root.write),
                     preopen: Some(root.name.clone()),
@@ -527,26 +531,27 @@ impl Host {
         let f = self.fd(fd)?;
         let mut stat = [0u8; 24];
         stat[0] = self.filetype(f.kind);
-        stat[2..4].copy_from_slice(&(if f.append { APPEND as u16 } else { 0 }).to_le_bytes());
+        stat[2..4].copy_from_slice(&((if f.append { APPEND as u16 } else { 0 }) | (if f.nonblock { NONBLOCK as u16 } else { 0 })).to_le_bytes());
         stat[8..16].copy_from_slice(&f.base.to_le_bytes());
         stat[16..24].copy_from_slice(&f.inherit.to_le_bytes());
         m.put(out, &stat)
     }
 
-    /// Only `append` can be set: the service has no synchronised writes, and a descriptor here never waits for less than it does.
+    /// `append` and `nonblock` can be set (the second does nothing, and is reported back): the service has no synchronised writes, and a descriptor here never waits for less than it does.
     pub fn fd_fdstat_set_flags(&mut self, fd: u32, flags: u32) -> R {
         let f = self.fd_mut(fd)?;
         f.need(r::FD_FDSTAT_SET_FLAGS)?;
         if flags & !0x1f != 0 {
             return Err(e::INVAL);
         }
-        if flags & !APPEND != 0 {
+        if flags & !(APPEND | NONBLOCK) != 0 {
             return Err(e::NOTSUP);
         }
         if !matches!(f.kind, Kind::Node(_)) {
             return if flags == 0 { Ok(()) } else { Err(e::NOTSUP) };
         }
         f.append = flags & APPEND != 0;
+        f.nonblock = flags & NONBLOCK != 0;
         Ok(())
     }
 
@@ -882,7 +887,7 @@ impl Host {
         if oflags & !0xf != 0 || fdflags & !0x1f != 0 {
             return Err(e::INVAL);
         }
-        if fdflags & !APPEND != 0 {
+        if fdflags & !(APPEND | NONBLOCK) != 0 {
             return Err(e::NOTSUP);
         }
         let parent = self.fd(dirfd)?;
@@ -922,7 +927,7 @@ impl Host {
         let number = self.lowest_free();
         self.fds.insert(
             number,
-            Fd { kind: Kind::Node(made), pos: 0, append: fdflags & APPEND != 0, base: base & inherit, inherit: below & inherit, preopen: None, cursor: Cursor::default() },
+            Fd { kind: Kind::Node(made), pos: 0, append: fdflags & APPEND != 0, nonblock: fdflags & NONBLOCK != 0, base: base & inherit, inherit: below & inherit, preopen: None, cursor: Cursor::default() },
         );
         m.put_u32(out, number)
     }
