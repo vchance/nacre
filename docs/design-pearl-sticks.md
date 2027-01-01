@@ -498,3 +498,20 @@ Each needs the owner's word first, as the laptop runs did (`docs/design-laptop-w
   second partition behind it; `sfdisk` on the runner; `nacre-fs` on a raw disk on Windows.
 - The stick instance's budget, pools beyond 20 GiB, any pool on USB, which sticks flush honestly, and which node cache
   `files` uses.
+
+**PS2c, in three pull requests, each of which writes nothing to a stick.** The conditions, so that a later one is read against them:
+
+1. **`copy` from a Pearl stick** *(built)*: the file is read through the stick's own file service and written through the pool's, two grants in
+   `storage::copy`. It is whole or not there: a copy not finished when the stick is pulled (or when a read fails) is dropped (`Incoming::abandon`),
+   and the error is said under the stick's name; an error of the pool's side is said under the pool's. The "that is the file itself" and
+   "reserved name" tests are about one file service alone, so they are skipped only when the two grants are different services. The file's
+   `NO_HISTORY` mark is carried, as for any copy. A stick's `.nacre` is an ordinary folder here: its files are copied like any others, and none of
+   it is read by the shell as a list or a policy (PS2b).
+2. **`run` from a Pearl stick**: the program's bytes are read once, whole, through the stick's service, and what is run is what was read (as for
+   a FAT stick's, `super::stick::read_program`), so a stick changed during the start cannot change what runs. A remembered policy or a
+   translation is not kept for a program on a Pearl stick until the stick has an identity a policy can name (`whereis` says only "pearl" today).
+   A stick's `.nacre` is never a source of a program, a library, a policy or a translation.
+3. **Folders of a Pearl stick handed to programs**: READ only (no write or create grant is ever made from a Pearl service). A program handed
+   folders of two file services is refused while the grant-per-path rule of `posix/libc/src/fd.rs` holds, and the refusal holds also for a
+   remembered permission (it is checked when the permission is used, not only when it is made). The wasm engine hides `.nacre` wherever it is in a
+   tree handed to a program (`HIDDEN`), on the stick as on the pool.
