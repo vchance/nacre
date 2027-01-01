@@ -211,9 +211,22 @@ request alone".
 | 34 | `VOLUME` | | | bytes, the volume's number, states given up for room, generation | the pool's identifier (16), then the volume's name |
 | 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 | 36 | `DERIVE` | –, –, bytes, cap in MiB | handle (8) and rights (8), for each of 1 to 8 | the grant's number, –, –, generation; **a capability moves with the answer** | |
-| 37 | `UNDERIVE` | the grant's number | | | |
+| 37 | `UNDERIVE` | the grant's number | | bytes, –, –, generation | for a grant that could change something, or a watch, the 2048 bytes of the filter of what others changed (`docs/design-run-undo.md` 2) |
 | 38 | `PAST` | folder, commit to look below or 0, path bytes | the path | entries, bytes, commit to go on below or 0, generation | commit (8, 0: now), wall seconds (8), changed (8), size (8), object (8), kind (1), marks (1), 6 zero, for each |
 | 39 | `GONE` | folder, commit to ask with or 0, bytes of the name to start after | that name | entries, bytes, commit to ask with next or 0, generation | last commit (8), size (8), kind (1), name length (1), 6 zero, name, for each |
+| 41 | `COMPARE` | folder, commit a, commit b or 0 for now, lengths | path in a, path in b, name to start after | entries, bytes, more, generation | folder in a (8), folder in b (8), length of the last name looked at (1), 3 zero, that name; then the entries |
+
+`COMPARE` answers the names of one folder that differ between two commits, or
+between a commit and now, and every name that is a folder: for each side kind,
+marks, object, size, the commit that changed it and the one that made it
+(`files/src/changes.rs`). A side with no folder at its path has none. It looks at
+128 names at most, and stops at the service's drive reads as a listing does. With
+the top bit of the last word the one name given is answered whether or not it
+differs. With the bit below it too, the third word is a transaction: "now", the
+folder's path included, is read in it, so that its commit answers `CONFLICT` if
+the name or the path changed since, and what that notes counts against the
+transaction's limits. Paths are at most 1024 bytes and the one name holds no
+`/`. It needs `HISTORY`, `LIST` and `LOOKUP`, which no derived grant has.
 
 `PAST` says what a path from the folder named: with 0 first what it names now,
 then in each kept commit, one entry for each run of commits that name the same
@@ -464,6 +477,7 @@ The client library adds what the kernel says of the call itself
 | A path | 1024 bytes | `TOO_LARGE` |
 | Entries of one `LIST` or `LIST_STAT` | 512 | the rest is asked for from the last name |
 | Drive reads of one `LIST_STAT` | 64, and what the entry that passes it takes | the same |
+| Names one `COMPARE` looks at | 128 | the rest is asked for from the last name |
 | A transaction's age | 30 s | aborted |
 | Checkpoints | one in 20 ms | the request waits, with the others that arrive in the gap |
 

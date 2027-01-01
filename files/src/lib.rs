@@ -16,6 +16,7 @@ extern crate alloc;
 
 pub mod attach;
 pub mod bench;
+pub mod changes;
 pub mod open;
 pub mod proto;
 pub mod report;
