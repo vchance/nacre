@@ -26,7 +26,8 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
    After a Nacre update the runner changes, so a remembered policy needs its yes again (strict, as today); the translation is
    done again on its own.
 8. The store holds at most 64 entries and 64 MiB, the oldest out first; `translation list` and `translation remove` show and empty it.
-9. **No kernel, ABI, disk-format or limit change** is needed, for any stage. About 2,700 lines of Rust in five small pull requests.
+9. **No kernel code, ABI, disk-format or limit change** is needed. The recommended delivery (D5, A) puts the runner and translator
+   inside the signed `BOOTX64.EFI`: a build feature and two more embedded programs, inside the 24 the ABI allows (to be counted). About 2,900 lines in five small pull requests.
 10. Still lacking afterwards: core modules with WASI 0.1 (most `.wasm` files in the world **[G]**), a name without a path,
     libraries, and speed (Pulley is 11 to 21 times slower than native **[M]**).
 
@@ -38,7 +39,8 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
 | D2 | After an update, a remembered policy for a `.wasm` needs a new yes (as a compiled component's does today) | **Keep strict**; add `policy renew` later if it is a nuisance |
 | D3 | A machine whose shell has 16 MiB (under 512 MiB free at start) cannot translate: a sentence, no fallback | **Accept** |
 | D4 | A `.wasm` over about 2 MB is refused (the 4 MiB an output holds): no limit is raised now | **Accept**; raising is a later, separate yes |
-| D5 | `/bin/translate` and `/bin/wasm-run` stay files of the pool, trusted like every `/bin` program; how a fresh pool gets them is open | **Decide the install step** (section 7); no expected hash in the image yet |
+| D5 | How the runner and translator reach a machine and an update: **A** inside `BOOTX64.EFI` (+6.3 MiB), **B** pool files copied by a `wasm install` command | **A** (section 7); B as the fallback. Without either, a fresh machine cannot run a `.wasm` |
+| D8 | Speed: Pulley is 11 to 21 times slower than native, so "first class" is not reached by T1 to T4 | Accept for now; W5 (section 11a) only when a workload needs it |
 | D6 | Raw core modules (WASI 0.1) come in stage T5, when `wasi-01` lands | **Yes**; until then most raw files are refused in words |
 | D7 | A translation is given up after 10 minutes | **Yes** (a guess; a number I chose) |
 
@@ -203,7 +205,7 @@ console capability, which is not in the system today **[G]**, so it is not part 
 | The shell has 16 MiB (under 512 MiB free at boot) | `this machine's shell cannot translate (it needs 48 MiB of memory for the work): translate elsewhere with nacre-wasm-compile, and run the .cwasm` | D3. The smallest file needed 17M **[M]**, more than the 16 |
 | Disk full | The run goes on with the bytes in memory; after it starts: `tool.wasm: could not keep the translation (no space); it will be made again next time` | the shell holds the result whole, so the run does not need the store |
 | Read-only pool (`READ_ONLY` after a failure) | the same, `the pool is read-only` | every entry is then always a miss; each start says it |
-| No pool (`self.files` false) or files `off` | refused as any file program is: there is no `/bin/translate` to start (`there is no file system`) | a stick alone is not enough: the translator is a file of the pool (section 7) |
+| No pool (`self.files` false) or files `off` | refused as any file program is: there is no `/bin/translate` to start (`there is no file system`) | with way A of section 7 the translator is in the image, so only the store needs files: a translation then runs and is not kept, as for a read-only pool |
 | From a stick | works: read from the stick, result kept in the pool | the stick may be removed after the read: the shell holds the bytes |
 | From a read-only place (a stick with its switch, a kept file) | works: the translation only reads the file | |
 | The `.wasm` is damaged midway | as the first row | |
@@ -253,27 +255,62 @@ The translator therefore needs **no new place**:
 - The `tls` helper is the model: the shell starts a helper in its own place, for one job, waits, ends it. Nothing here adds a
   program that runs beside the others.
 
-## 7. The translator and the runner: in the image or on the pool (question 7)
+## 7. How the translator and the runner reach a machine, and how an update replaces them (question 7, D5)
 
-| Choice | Size | What it costs | Trust |
-|---|---|---|---|
-| **Files of the pool** (`/bin/translate`, `/bin/wasm-run`), as the runner is today | 4.9 to 7.7 MiB and 1.4 MiB, **not in the image** | A pool must have them. The program file limit is 8 MiB (`PROGRAM_MOST`), so the 7.7 MiB build just fits and the 4.9 MiB one (`opt-level s`) fits; choose `s` | A file of `/bin`, hashed when used, once per boot (translator) or each start (runner). **What is not caught:** a replacement before the boot or at the first use |
-| In the kernel image | +6.3 MiB, and every kernel build would build Wasmtime and Cranelift | `MAX_IMAGES = 24` is a count, not bytes; **the kernel image's byte limit I did not find in the code** **[G]** none named; it is the boot medium that would hold it | Only an image change replaces them |
-| An expected hash in the image, files in the pool | 64 bytes | A build that knows the hashes of two files that are built later; a change per release | Closes the gap "replaced before the boot" |
+**The gap.** Today the runner is a file, `/bin/wasm-run`, and only the test matrix puts it (and `/bin/translate`) in a pool
+(`scripts/test-matrix.py` near line 6981 **[R]**); I found no install step. On the owner's laptop `run x.wasm` would fail until a person
+copied two files by hand, and after every kernel update a stale runner would meet a new shell (the runner has a version-mismatch exit code, `0x7fff_fe00`
+**[R]** `design-wasm-programs.md` part 2b; whether every mismatch is caught I did not check). That is not "like any other program".
 
-**Recommendation (D5): files of the pool; trust by hash as the runner's; no expected hash yet.** The translator is
-in the same trust class as the runner (3.4 point 2): whoever can replace `/bin/translate` could replace `/bin/wasm-run`, and both
-run with the run's rights. So: **one decision for both**. The changes that follow from it are small:
+**Facts about what the system holds (all [R] unless marked):**
 
-- The refusal "`--output` would replace the runner" **also names `/bin/translate`**, and a component's policy may not `--write`
-  over it (the same line as for the runner in `policy.rs`), with the same sentence (`the program could change the translator`).
-- A boot with no `/bin/translate` says `a WebAssembly file is translated by /bin/translate, which is not on this machine: put it
-  in the pool's /bin` (the sentence of `read_runner`, for the other file).
-- **Open, and it matters for "first class":** how does a **fresh** pool get `/bin/wasm-run` and `/bin/translate`? I found them
-  put there by the test matrix (`scripts/test-matrix.py` near line 6981) and no install step in the code I read. If
-  a person must copy two files before `run x.wasm` works, it is not "like any other program". Before T3 is announced, the
-  installed pool must carry them (an installer step, or a `nacre` release directory copied on first boot). This is the owner's
-  decision: it is a packaging decision, not a kernel one.
+- **The system is one signed file.** `BOOTX64.EFI` holds the kernel, the root task and every embedded program as
+  `include_bytes!` (`kernel/src/kmain.rs` line 86, `mod programs`); `kernel/build.rs` builds each program, checks it is position
+  independent and parses it with `loader::parse(.., Limits::NACRE)` (lines 583 to 589); a signed boot signs that one file
+  (`design-signed-boot.md` line 17). An update is a new `BOOTX64.EFI` on the stick's boot partition. `scripts/make-image.py` only turns
+  an Arm64 kernel into a flat image; it sets no limit.
+- **Limits of the image: a count, `abi::boot::MAX_IMAGES = 24` (`abi/src/lib.rs` 1655), and no byte limit in the code I read.** The kernel
+  maps programs from its own read-only bytes. What I did not find: the size of today's `BOOTX64.EFI`, or of the boot partition
+  (the stick builder `scripts/laptop-stick.py` decides it). **[G]** `full` is near 19 of the 24 (it was 18 of 18 when the limit
+  was raised, `design-cap-table.md` line 27); two more programs fit, and need no ABI change if the count stays at 24 or less. **Count
+  it at T3.**
+- **Sizes:** runner 1.4 MiB **[M]**; translator 4.9 MiB at `opt-level s`, 7.7 MiB at 2, stripped **[M]** `plan-rust-std.md` section 8. Together
+  **6.3 MiB** (the `s` build), 9.1 MiB at 2. A program file on the pool may be 8 MiB (`PROGRAM_MOST`), so either fits as a file too.
+- **The shell already starts a program from the image** without a file: the `tls` helper (`self.boot.image("tls")`, `shell.rs`
+  near line 2174) and every embedded program (`embedded`, `Start.image`). The runner's start from a file is one path of `launch`;
+  the image path is the other, existing one.
+- **The shell already copies files between volumes:** `copy` from a stick to the pool, any size a program may be (`design-volumes.md`
+  line 271; a 5 MiB case in `x86-full-copy`).
+
+| Way | Fresh machine | Update | Trust | Cost |
+|---|---|---|---|---|
+| **A. In `BOOTX64.EFI`**, two more embedded programs, started by the shell from the image | Nothing to do: they are part of the system | Replaced **with** the kernel and shell, in one file: **the runner, the translator and the shell can never differ**. No `/bin` file, so no stale copy | The one signature covers them. Closes "replaced before the boot", which the pool files cannot. No `--write` can reach them: the refusals "would replace the runner" are no longer needed | +6.3 MiB in the signed file. Build: see below |
+| **B. Files of the pool, copied by a shell command** (`wasm install`: `copy` from a folder of the stick, into `/bin`, each hashed against a list the stick also holds) | One command after the first boot, done by hand | The same command again after an update; until then a sentence: `/bin/wasm-run is not this system's: run wasm install` | Hash of the file when used (the runner each start, the translator once per boot). Not caught: a replacement before the boot | 0 in the image. About 250 lines more and a step the person must know |
+| **C. Files of the pool, put by an installer** | If an installer exists (none found) | as B | as B | An installer that does not exist |
+
+**Recommendation (D5): A.** It is the only way that reaches "run x.wasm on a fresh machine, and again after an update, with nothing
+typed". The price is size: 6.3 MiB in a file that is read once at boot. The shell's memory is not touched (embedded programs are read-only
+kernel bytes). **Keep B as the fallback** if the owner wants `BOOTX64.EFI` small; it needs no kernel change either.
+
+**How A is built without making every kernel build heavy.** The runner needs the pinned toolchain of `wasm/` (Rust 1.101, Wasmtime 48),
+the translator the patched `std` (`scripts/rust-std.py`, nightly, `-Z build-std`): neither should run inside `kernel/build.rs`, which
+builds the small programs itself. So a **feature `wasm` of the kernel, off by default**, and two paths taken from the environment
+(`NACRE_WASM_RUNNER`, `NACRE_WASM_TRANSLATE`), made by `scripts/wasm-build.sh` and `rust-std.py` on a GitHub runner; `build.rs` runs the
+same checks on them as on any program (position independent, `loader::parse`) and fails, in words, when the feature is on and a
+path is not set. The release image is built with it; every other boot is unchanged. **[G]** about 150 lines in `kmain.rs`, `build.rs`
+and the matrix; no source of Wasmtime is compiled by the kernel's build.
+
+**What changes in the shell for A** (about 200 lines, in T3): the runner and the translator are started from `boot.image(..)`, as `tls`
+is; the runner's hash is computed once per boot, not read and hashed at every start (the 20 to 120 ms of part 3 go away); the policy's `runner` line
+holds that hash, so an update changes it (D2); `RUNNER_PATH` and the "`--output` would replace the runner" refusals go, with a
+note in `design-wasm-programs.md` part 3 that `/bin/wasm-run` is no longer used.
+
+**What an update does, end to end (A).** A new `BOOTX64.EFI` replaces the old. On the next boot: the store's entries are stale (the
+translator's hash changed, 3.1), so each `.wasm` is translated once more on its first start, with the one line of section 4, and the entry
+replaces the stale one; a remembered policy for a `.wasm` needs its yes again (section 9). Nothing is migrated, and nothing old runs.
+
+**Owner's decision D5** is therefore A, B or "later"; if "later", T3 must not be called finished: it would work only on a machine someone
+copied two files to.
 
 ## 8. How much is kept, and for how long (question 6)
 
@@ -319,8 +356,12 @@ only difference is the runner's hash, if this is a nuisance. Loosening (pin the 
 gives up the "same bytes" guarantee for nothing the owner has asked for.
 
 One check for T4: `policy allow FILE /path/tool.wasm` must hash the `.wasm` and write the `runner` line, as it does for a
-`.cwasm`; the condition "the program is a component" becomes "a component, compiled or plain". **[G]** no list format change;
-T4 confirms by reading `linker/src/policies.rs` on that branch, which this text did not do.
+`.cwasm`; the condition "the program is a component" becomes "a component, compiled or plain". **Read on `origin/policy-allow`
+(head after its format change): no list format change is needed.** An entry is keyed by the path, holds the program's hash (the `.wasm`),
+the copy's hash, `volume`, `reach`, `lib` and one optional `runner` line (`Entry.runner: Option<Hash>`, `linker/src/policies.rs`
+lines 73 to 77, parsed at 269); `Entry::differs` compares libs, runner, reach and sticks and names `Difference::Runner`. The shell sets the
+runner from `showing.runner` and `self.runner_read` (`shell/policy.rs` lines 307 to 336). T4 therefore only has to set `showing.runner`
+and the runner's hash for a plain component too. With way A the hash is the image's, known at boot.
 
 ## 10. What "no different from any other program" still lacks (question 8)
 
@@ -345,14 +386,16 @@ Lines are **[G]**, counted from the size of the comparable pieces (`linker/src/l
 |---|---|---|---|---|---|
 | **T1 list** | `nacre_linker::translations`: the sealed list, its entries, bounds, insert with FIFO and stale sweep, remove | 450 | Host tests: round trip, damage at every byte, bit and cut, bounds, the seal (as `linker/tests/policies.rs`); a fuzz target `translations` (nightly, as `policies`) | none | none |
 | **T2 store in the shell** | `shell/translation.rs`: read, write (copy first, list after), `translation list`, `translation remove`; `.nacre/tr-*` refused as `.nacre` is; `NO_HISTORY` if possible; `translate` gets exit 3 for memory (one line) | 550 + 10 | Host tests of the shell-side logic that has none of the kernel (as `posix-logic`); text of the sentences | `x86-full-translation-store`: list, remove, a torn copy, a damaged list, a full pool, a read-only pool, a restart | none |
-| **T3 translate in `run`** | The arm `File::Plain { component: true }` in `launch`: the checks of section 5 first, the translator in the job's place with the **same** object, Ctrl-C, the 10-minute limit, the first-start lines, the keep, then the component path as today. `Output` without a path. Refusal of `--write` and `--output` over `/bin/translate`. Sentences of section 4 | 900 | Host tests of the choice of `--mem`, the sentences; `nacre_start::wasm` tests for the new `Plain` use | `x86-full-translate-run`: first start translates and keeps, the second is fast and prints its time; a broken file; Ctrl-C typed; `--mem` too large is refused **before** translating; a pool too full to keep (the run goes on); a restart keeps the entry; a `.wasm` from a stick; the translator replaced within the boot (said). **An extra line prints the time of each fast start**, to settle 3.2 | none |
+| **T3 translate in `run`** | The arm `File::Plain { component: true }` in `launch`: the checks of section 5 first, the translator in the job's place with the **same** object, Ctrl-C, the 10-minute limit, the first-start lines, the keep, then the component path as today. `Output` without a path. Sentences of section 4. With way A (section 7): start the runner and translator from the image, runner hash once per boot, drop the `/bin/wasm-run` refusals (about 200 lines of the 900); with way B: the refusal of `--write`/`--output` over `/bin/translate` and a `wasm install` command | 900 | Host tests of the choice of `--mem`, the sentences; `nacre_start::wasm` tests for the new `Plain` use | `x86-full-translate-run`: first start translates and keeps, the second is fast and prints its time; a broken file; Ctrl-C typed; `--mem` too large is refused **before** translating; a pool too full to keep (the run goes on); a restart keeps the entry; a `.wasm` from a stick; the translator replaced within the boot (said). **An extra line prints the time of each fast start**, to settle 3.2 | none |
 | **T4 policies** | `policy allow` and a remembered start for a plain component, the `runner` line; the same refusals after an update (a boot that changes the runner) | 150 | the existing `policies` tests, extended | `x86-full-wasm-policy` extended | D2 |
 | **T5 core modules** | `precompile_module` in `translate` by the header, the shell's `Plain { component: false }`, the runner's module path from `wasi-01` | 250 in this stage (the runner's part is `wasi-01`'s) | as `x86-full-translate` with a module | `x86-full-translate-run` with a wasip1 `.wasm` | D6 |
 
 Total about 2,300 lines of code here plus tests; about 2,700 with them. **Each PR is useful alone** (T1 and T2 change nothing a
 person sees but `translation list`; T3 is the feature).
 
-**No kernel change, no ABI change, no disk-format change, no limit raised, in any stage.** `.nacre` and its files are ordinary
+When T2 builds the exit code 3 of `translate` (memory ran out), the agent that owns `rust-std/translate` (a667c57a17474b63f) is to be told then, not before.
+
+**No kernel code change, no ABI change, no disk-format change, no limit raised, in any stage** (way A of section 7 adds a build feature and two embedded programs; it stays in the ABI only while the image count is 24 or less, to be counted at T3). `.nacre` and its files are ordinary
 files of the pool; the new list is a new file in a folder that exists. If the owner wants the result larger than 4 MiB, a program
 over 8 MiB, a shell over 64 MiB, or a translation over 48M, **each** is a limit and would be named as one.
 
@@ -360,11 +403,47 @@ over 8 MiB, a shell over 64 MiB, or a translation over 48M, **each** is a limit 
 its cost is mostly the translation under TCG (2 to 5 s for the files it uses). Before T3 is merged one figure from the test laptop
 (translation time and a fast start on real hardware) would replace the guesses of 3.2 and 4; it needs the owner's word to use it.
 
+## 11a. Speed in plain words, and W5 as an outlook (D8)
+
+**What this design gives.** A translated file runs in **Pulley**, Wasmtime's interpreter: 11 to 21 times slower than the same Rust
+code compiled natively, on a real processor (Linux, and Nacre under KVM) **[M]**, and 13 to 85 times under QEMU TCG, which slows an
+interpreter more **[M]**. A tool that reads a file and prints a line will not notice; a compressor, a formatter over a large tree or
+a build will. So **after T1 to T4 the start is first class and the speed is not**. That is a fact of the form, not of the store.
+
+**What W5 (native code) needs on top of this store**, from `design-wasm-programs.md` sections 3.1 and 3.2 and the kernel facts there **[R]**:
+
+1. **A second translator** for the target (`x86_64`, later `aarch64`) with a baseline feature set, so one file runs on any machine. Its
+   hash is a different translator hash, so the store holds both forms with no new field (3.1). The result is larger.
+2. **Who maps it: the shell.** The runner cannot (no `CONTROL` on its own domain). Wasmtime's `CustomCodeMemory` (`publish_executable`) asks
+   the shell over an endpoint; the shell **copies** the range into an object of its own, derives a capability without `WRITE`, and
+   `MAP_INTO`s it read-execute into the runner. The runner never held a capability to the copy, so the object, not only each
+   mapping, is never writable where it is executable. About 300 to 500 lines in the shell **[G]**.
+3. **What is checked before made code becomes executable** (this is what "checked" can honestly mean): (a) the bytes came out of a
+   translation the shell has in its sealed list, and their hash is the list's (the store's work, already there); (b) the range is
+   within the mapped file, page aligned, inside a budget of code pages per run; (c) never a mapping that is both writable and executable
+   (`MAP_INTO` refuses both bits today, `core/src/scheduler.rs` near 4963 **[R]**). **What cannot be checked:** that the machine code is *sound*.
+   Wasmtime patches relocations in memory before it publishes, so the shell sees bytes that differ from the stored ones; the shell has no
+   validator for Cranelift's output. This does not widen the harm: native code lives in the runner's domain, whose rights are the run's,
+   and the kernel still isolates the domain (3.4). It does remove the second wall that Pulley gives (a bug in the compiler is then a
+   bug in native code, not in a bytecode check).
+4. **Does it need the kernel?** For the shell-maps design: **no**. `MAP_INTO` read-execute exists, and the host test
+   `one_object_is_code_in_two_domains_and_need_stay_writable_nowhere` (`core/src/tests/domains.rs`) shows one object executable in two domains and writable in
+   neither **[R]**. Instruction-cache sync on AArch64 is done by the kernel at `MAP_INTO`; SSE is saved on switch **[R]**. **A real JIT** (the runner
+   writing code itself and then executing it) **would** need a kernel permission "write, then execute"; it is not proposed and the design
+   says no (D4 of `design-wasm-programs.md`).
+5. **Costs:** traps without signals (`signals_based_traps(false)`), 10 to 30% slower than with signals **[G]**; no unwinding, so a trap
+   returns an error code. Expected 1.5 to 3 times native Rust **[G]**, about 5 to 10 times faster than Pulley. About 800 lines plus a boot that runs the same
+   components in both forms and compares output.
+
+So W5 needs **no change to the store**, a second translator, and the shell's mapping service; it wants the owner's decision when a
+real workload shows Pulley is too slow, not before.
+
 ## 12. Order of reading, and what I did not read
 
 Read: `design-wasm-programs.md` (all), `plan-rust-std.md` (1 to 9 as needed), `rust-std/translate/src/main.rs`, the parts of
 `user/src/bin/shell.rs` for `launch`, `read_io`, `write_output`, `read_runner`, `free_place`, `start/src/wasm.rs` (head),
 `linker/src/list.rs` (head), `design-shared-libraries.md` 12.3, `design-policy-file.md` 5 and 12 on `origin/policy-allow`,
-`limits.md` and `filesystem-service.md` (the parts named). **Not read:** `linker/src/policies.rs` and `shell/remembered.rs` on
-`origin/policy-allow`; how the writer of a file sets `NO_HISTORY`; the byte limit of a kernel image; whether a fresh pool has an
-installer for `/bin`; `wasi-01`, which is not on the remote yet. Each is named where it matters.
+`limits.md` and `filesystem-service.md` (the parts named); `linker/src/policies.rs` and `shell/policy.rs` on `origin/policy-allow`
+(section 9); `kernel/src/kmain.rs` (`mod programs`), `kernel/build.rs` (program checks), `scripts/make-image.py` (section 7).
+**Not read:** `shell/remembered.rs` in full; how the writer of a file sets `NO_HISTORY`; the size of today's `BOOTX64.EFI` and of the boot
+partition; `wasi-01`, which is not on the remote yet. Each is named where it matters.
