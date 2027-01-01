@@ -24,7 +24,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::path::{HIDDEN, NAME_MOST, PATH_MOST, Refused, parse};
-use crate::tree::{Desc, MOST_FOLDERS, Tree, Want, ident_of};
+use crate::tree::{Desc, MOST_FOLDERS, Tree, Want};
 use crate::volume::{Errno, Root, STEP, Stat, Volume};
 
 /// The most iovecs of one call, and subscriptions of one `poll_oneoff`.
