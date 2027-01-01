@@ -977,7 +977,7 @@ is started beside each `usbdisk` and holds the badge that may write (7.5). In th
 there is no `usbfat`: the root task's test holds the badge. `usb-write` turns `usbstor`'s `write` feature on. Without it,
 `usbdisk` is as in 4.4, and no code that can send a `WRITE` is in the image.
 
-**Who can write.** One badge, `nacre_blk::WRITER_BADGE`. A badge is set once, on a capability derived from the
+**Who can write.** One badge, `nacre_blk::WRITER_BADGE`. *(In the kernel `full-pearl` only, and not with `WRITER_BADGE`, which does not exist there: the badge of a stick's own file service, `PINNED_BADGE`, writes inside the range its pin binds and where the pin's `write` word is set, through a writable range that only the root task can ask for; `nacre_blk::pearl_may_write`, docs/design-pearl-sticks.md 7.1. Every other build is as written here.)* A badge is set once, on a capability derived from the
 endpoint without one, and only the root task ever holds that: it keeps none that receives, and `usbdisk` makes
 none. `blockserve` asks the driver for each call which disk its badge has. A client of any other badge has a
 read-only disk: the same `INFO`, and `READ_ONLY` for `WRITE`, `WRITEV`, `FLUSH` and a `DERIVE` that may write.
