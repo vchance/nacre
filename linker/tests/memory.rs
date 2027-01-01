@@ -281,6 +281,7 @@ fn what_joining_takes() {
     together();
     looking();
     the_list();
+    translations();
     parsing();
 }
 
@@ -333,6 +334,32 @@ fn the_list() {
     });
     println!("the list at its fullest, {} bytes: {used} bytes of heap", file.len());
     assert!(used <= list::ROOM, "{used}");
+}
+
+/// What the store of translations takes at its fullest, as an insert handles it: the file as it is read, the list, the one it becomes,
+/// what is thrown away, and the file written.
+fn translations() {
+    use nacre_linker::list;
+    use nacre_linker::translations::{BYTES_MOST, ENTRIES_MOST, Entry, FILE_MOST, NAME_MOST, ROOM, Translations};
+    let hash = |n: usize| list::hash(&n.to_le_bytes());
+    let entry = |n: usize| Entry { wasm: hash(n), translator: hash(0), copy: hash(n + 1_000_000), size: (BYTES_MOST / ENTRIES_MOST as u64) as u32, secs: 3600, name: "n".repeat(NAME_MOST) };
+    let mut full = Translations::default();
+    for n in 1..=ENTRIES_MOST {
+        full.insert(entry(n), &hash(0)).unwrap();
+    }
+    let file = full.write();
+    let used = peak(|| {
+        let mut read = vec![0; FILE_MOST + 1];
+        read[..file.len()].copy_from_slice(&file);
+        let mut held = Translations::read(&read[..file.len()]).unwrap();
+        let gone = held.insert(entry(ENTRIES_MOST + 1), &hash(0)).unwrap();
+        let mut meant = full.write();
+        meant.push(0);
+        let written = held.write();
+        assert!(!gone.is_empty() && !written.is_empty() && !meant.is_empty());
+    });
+    println!("the store's list at its fullest, {} bytes: {used} bytes of heap", file.len());
+    assert!(used <= ROOM, "{used}");
 }
 
 /// What parsing takes: a program and its libraries, each with as many versions

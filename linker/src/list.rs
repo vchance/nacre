@@ -510,7 +510,7 @@ fn lose<'a>(losses: &mut Vec<(Option<&'a Program>, String, Loss)>, program: Opti
 pub struct Damaged;
 
 /// A file of the shell's own lists: `head`, the `lines` (each with its end), and `end` with a digest of all before it. The library list
-/// and the list of policies are both this.
+/// and the list of policies and the store of translations are all this.
 pub fn seal(head: &str, lines: &str) -> Vec<u8> {
     let mut out = String::from(head);
     out.push_str(lines);
