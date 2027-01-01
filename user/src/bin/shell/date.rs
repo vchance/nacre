@@ -40,8 +40,7 @@ fn show(clock: u64, out: &mut impl Write) -> Result<(), Failure> {
         Ok(now) => {
             writeln!(out, "{}", Stamp(now.seconds())).map_err(|_| Failure::Print)?;
             writeln!(out, "from {}; set {} time(s) since the system started", where_from(now.source), now.steps).map_err(|_| Failure::Print)?;
-            // Nothing here has a time source to hold a clock against, and the kernel does not tell a program what it made of the reading
-            // at boot (`core/src/wallclock.rs`, `Standing`: the `wall clock:` line only).
+            // Nothing here has a time source to hold a clock against. (What the boot reading rests on, `Time::standing`, is not said here.)
             writeln!(out, "not confirmed: this system has not checked it against a time source").map_err(|_| Failure::Print)?;
             if now.source != source::SET {
                 writeln!(out, "a machine that also runs Windows keeps local time there, and then this is wrong by the zone: date set").map_err(|_| Failure::Print)?;
