@@ -7372,6 +7372,7 @@ def run_pearl_read(machine, name, log, timeout):
             if "Error" in said:
                 raise OSError(f"the stick was not plugged: {said!r}")
             until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$")
+            until(r"files: a block outside the stick's partition was refused$")
             time.sleep(3.5)
             listed = answered("volumes", ["Pearl, USB stick", "read-only"])
             volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
