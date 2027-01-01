@@ -89,9 +89,16 @@ fn mounted_partition_is_refused(disk: &std::path::Path, o: &mut Options) {
         assert!(done.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&done.stderr));
     };
     let name = disk.file_name().unwrap().to_string_lossy().to_string();
-    run("blockdev", &["--rereadpt", disk.to_str().unwrap()]);
-    run("udevadm", &["settle"]);
+    // The kernel may have read the table on its own already (then this is busy): the partition is waited for either way.
+    let _ = Command::new("blockdev").args(["--rereadpt", disk.to_str().unwrap()]).output();
     let partition = format!("/dev/{name}p1");
+    for _ in 0..100 {
+        if std::path::Path::new(&partition).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    run("udevadm", &["settle"]);
     assert!(std::path::Path::new(&partition).exists(), "the loop device has no partition {partition}: was it made with --partscan?");
     let at = std::env::temp_dir().join("nacre-stick-device-mounted");
     std::fs::create_dir_all(&at).unwrap();
