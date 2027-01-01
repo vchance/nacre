@@ -42,6 +42,9 @@ compile_error!("full is the x86-64 kernel that is used: not with usb, usb-write,
 // the one test build of its own.
 #[cfg(all(feature = "full-save", any(feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
 compile_error!("full-save saves files to a stick: not with a build that writes a drive, another that writes a stick, or a test kernel");
+// `full-pearl` can write inside a Pearl pool: no other writer, no test's trust or fault.
+#[cfg(all(feature = "full-pearl", any(feature = "full-save", feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
+compile_error!("full-pearl writes inside a Pearl pool: not with a build that writes a drive or saves to a stick, or a test kernel");
 #[cfg(all(feature = "usb-report", any(feature = "usb-write", feature = "usb-restart-test")))]
 compile_error!("usb-report only reads: not with usb-write, nor with usb-restart-test");
 #[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]

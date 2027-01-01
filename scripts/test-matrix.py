@@ -259,6 +259,8 @@ NVME_KERNELS = {
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
     "fullsave": ("full-save", {}),
     "fullsavecrash": ("full-save-crash", {}),
+    # `full` whose stick file service may write inside an existing Pearl pool and nothing else (docs/design-pearl-sticks.md 7.1).
+    "fullpearl": ("full-pearl", {}),
     # `full` whose `tls` program trusts the test authority and nothing else, and faults when asked
     # (docs/design-tls.md 10; `x86-full-shell-tls*`, `x86-full-tls-crash`). `kernel/build.rs` and `make_stick` keep it from any other boot.
     "fulltls": ("full-tls-test", {}),
@@ -773,13 +775,16 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     saves = tuple(in_nvme_target(X86_KERNEL, k) for k in ("fullsave", "fullsavecrash"))
+    pearl = in_nvme_target(X86_KERNEL, "fullpearl")
+    for problem in pearl_problems(data, kernel == pearl):
+        raise SystemExit(f"{kernel}: {problem}")
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and not may_write and kernel not in (*saves, USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (*saves, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (*saves, pearl, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel in (*saves, USBWRITE_KERNEL):
@@ -7304,9 +7309,38 @@ def run_made_stick(machine, name, log, timeout):
 PEARL_READ_TEXT = b"read from a Pearl stick\n"
 
 
+def run_pearl_open(machine, name, log, timeout):
+    """`run_pearl_read` on `full-pearl`, whose stick service may write, left idle past the clean-up's minute: the stick is served writable (the
+    flush passed, root pinned a writable range) and the whole image is byte for byte as it was."""
+    said, problems = run_pearl_read(machine, name, log, timeout)
+    # The image check of this build is made on its own kernel (it is what would be made of a stick's image): the marks of the write build, none
+    # of the FAT writer's, the make program's or the table writer's, and the gate lines exactly once.
+    try:
+        spec = importlib.util.spec_from_file_location("laptop_stick", os.path.join(ROOT, "scripts", "laptop-stick.py"))
+        stick_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stick_tool)
+        with open(in_nvme_target(X86_KERNEL, machine["kernel"]), "rb") as f:
+            stick_tool.check_pearl_image(f.read(), sys.modules[__name__])
+    except Exception as error:
+        problems.append(f"the image check of the Pearl write build refused its own kernel: {error}")
+    if "files: the stick flushed: the pool is opened for writing" not in said:
+        problems.append("the stick's file service did not open the pool for writing")
+    for line in ("served read only", "the stick has no flush", "the stick did not flush"):
+        if line in said:
+            problems.append(f"a stick that can be written was said: {line}")
+    return said, problems
+
+
+def pearl_open_machine():
+    machine = full_stick_machine("x86-full-pearl-open", "fullpearl", "")
+    return dict(machine, runner=run_pearl_open, timeout=560, idle=130,
+                note="`full-pearl`: the stick is served writable after one flush, read as in x86-full-pearl-read and left idle for two minutes; "
+                     "no command writes, and the image is byte for byte unchanged, partition 1 and the table included")
+
+
 def pearl_read_machine():
     machine = full_stick_machine("x86-full-pearl-read", "full", "")
-    return dict(machine, runner=run_pearl_read,
+    return dict(machine, runner=run_pearl_read, timeout=420,
                 note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
                      "writing is refused, copying from it goes to the pool and one cut off by pulling the stick leaves nothing; pulled, it is gone; the image is not changed")
 
@@ -7348,6 +7382,13 @@ def run_pearl_read(machine, name, log, timeout):
     with open(text, "wb") as f:
         f.write(startcheck_elf())
     for where in ("STARTCHK", ".nacre/STARTCHK"):
+        put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
+        if put.returncode != 0:
+            return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    # Two folders of the stick, each with a file, to hand to a program.
+    with open(text, "wb") as f:
+        f.write(b"a file in a folder of the stick\n")
+    for where in ("data/a", "more/b"):
         put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
         if put.returncode != 0:
             return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
@@ -7433,7 +7474,7 @@ def run_pearl_read(machine, name, log, timeout):
             said = monitor.command(f"device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on,pcap={capture}")
             if "Error" in said:
                 raise OSError(f"the stick was not plugged: {said!r}")
-            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$")
             until(r"files: a block outside the stick's partition was refused$")
             time.sleep(3.5)
             listed = answered("volumes", ["Pearl, USB stick", "read-only"])
@@ -7443,6 +7484,9 @@ def run_pearl_read(machine, name, log, timeout):
             volume = volume.rstrip(":") + ":"
             answered(f"files {volume}", ["hello.txt"])
             answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
+            # A build that holds a writable service lets it sit: it writes nothing by itself (no clean-up of old versions, no checkpoint), and
+            # the image is compared at the end. (The clean-up needs a confirmed clock, which no boot here has: the host test shows it.)
+            time.sleep(machine.get("idle", 0))
             # A copy from the stick goes to the pool: read through the stick's service, written through the pool's.
             answered(f"copy {volume}hello.txt copied.txt", ["copied ", "bytes from"], absent=("Pearl stick cannot",))
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
@@ -7454,6 +7498,80 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"run {volume}STARTCHK exit 6", [f"started STARTCHK from {said}", "exited with code 6"])
             answered(f"run {volume}.nacre/STARTCHK exit 6", ["not started from a stick's .nacre"], absent=("started STARTCHK",))
             answered(f"run {volume}hello.txt", [], absent=("started hello",))
+            # Folders of the stick, read only: two of them at once (each a place of its own, and the program a third), and what is refused.
+            answered(f"run --read {volume}data --read {volume}more {volume}STARTCHK reading a@1 b@2 once", [f"started STARTCHK from {said}", f"/vol/{said}/data", f"/vol/{said}/more", "startcheck: reading a: ok", "startcheck: reading b: ok", "exited with code 0"])
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
+            answered(f"run --read {volume}.nacre {volume}STARTCHK exit 4", ["not handed over to a program"], absent=("started STARTCHK",))
+            answered(f"run --read {volume} {volume}STARTCHK exit 4", ["take the path of a file or folder"], absent=("started STARTCHK",))
+            answered(f"run --read {volume}data --read /copied.txt {volume}STARTCHK exit 4", ["one file service"], absent=("started STARTCHK",))
+            # Grant numbers are (instance, count of grants that service has made, 0). In this boot the stick's first service has made one
+            # grant (the two-folder run above, number 0); the pool has made none before the next run. A later step that makes a grant changes
+            # these counts and may blind what follows: keep them.
+            # A program of the pool holds a file and runs on, while a start of a program with a folder of the stick fails after the folder's
+            # grant was made (the program is not there: `hand_over` runs before its file is read). The failed start's number is the stick's
+            # 1, and the pool's program has 1 too (a short run made its 0): what is taken back after the failed start must be asked of the
+            # stick's service, or the pool's program loses its folder. The console of a program is taken back with Ctrl-], after which it
+            # cannot print: its end is judged by the shell's line `N STARTCHK exited with code C` (0 if it read to its end, 5 if a read failed).
+            answered("run --read /copied.txt " + f"{volume}STARTCHK exit 0", ["exited with code 0"])
+            mark = len(output())
+            serial(f"run --read /copied.txt {volume}STARTCHK reading -@1 steady\r")
+            until(r"startcheck: reading -: ok$")
+            serial("\x1d")
+            until(r"console taken back: \d+ is still running$")
+            pool_job = re.search(r"console taken back: (\d+) is still running", output()[mark:]).group(1)
+            answered(f"run --read {volume}data {volume}none", ["no such file or folder"], absent=("started none",))
+            for _ in range(60):
+                answered("files", [])
+                if f"{pool_job} STARTCHK exited with code" in output()[mark:]:
+                    break
+                time.sleep(1)
+            if f"{pool_job} STARTCHK exited with code 0" not in output()[mark:]:
+                raise OSError(f"a failed start with a folder of the stick took the pool's program's folder, or it did not end: {output()[mark:][-600:]!r}")
+            # A program reading the folder when the stick is pulled: its next read fails (it does not hang), and it keeps its place for 40 s
+            # (`linger`); its number is 2 on the first service. The stick is plugged in again; two short runs with a folder make the second
+            # service's counts 0 and 1, so that a second program gets 2: the same number as the first had. Each stick's service is an instance
+            # of its own, so the numbers differ; when the first ends, the second must read on to its end.
+            line = f"run --read {volume}data {volume}STARTCHK reading a linger"
+            mark = len(output())
+            gone = len(lines_found(USB_GONE, whole()))
+            serial(line + "\r")
+            until(r"startcheck: reading a: ok$", 2)
+            monitor.command("device_del pearl")
+            until(USB_GONE, gone + 1)
+            until(r"startcheck: the read failed after")
+            serial("\x1d")
+            until(r"console taken back: \d+ is still running$", 2)
+            first_job = re.search(r"console taken back: (\d+) is still running", output()[mark:]).group(1)
+            time.sleep(3.5)
+            said_plug = monitor.command("device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on")
+            if "Error" in said_plug:
+                raise OSError(f"the stick was not plugged in again: {said_plug!r}")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$", 2)
+            time.sleep(3.5)
+            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+            if not found:
+                raise OSError(f"no Pearl volume in the listing after the stick was plugged in again: {listed[-400:]!r}")
+            volume = found.rstrip(":") + ":"
+            for _ in range(2):
+                answered(f"run --read {volume}data {volume}STARTCHK exit 0", ["exited with code 0"])
+            between = len(output())
+            serial(f"run --read {volume}data {volume}STARTCHK reading a steady\r")
+            until(r"startcheck: reading a: ok$", 3)
+            serial("\x1d")
+            until(r"console taken back: \d+ is still running$", 3)
+            second_job = re.findall(r"console taken back: (\d+) is still running", output()[between:])[-1]
+            if f"{first_job} STARTCHK exited" in output()[mark:]:
+                raise OSError("the first program ended before the second was started: the test would prove nothing")
+            for _ in range(80):
+                answered("files", [])
+                if f"{second_job} STARTCHK exited" in output()[between:]:
+                    break
+                time.sleep(1)
+            ended = output()[mark:]
+            if f"{first_job} STARTCHK exited with code 3" not in ended or f"{second_job} STARTCHK exited with code 0" not in ended or ended.find(f"{first_job} STARTCHK exited") > ended.find(f"{second_job} STARTCHK exited"):
+                raise OSError(f"the older program's end took the newer one's folder, or one did not end as it should (3 and 0): {ended[-700:]!r}")
+            answered(f"files {volume}data", ["a "])
             # A copy of 6 MiB, with an older file of the name in the pool, cut off by pulling the stick after its first progress line
             # (the stick is read at 1 MiB a second, and a line comes every 2 s): the older file stays whole, and no part of the new one does.
             line = f"copy {volume}big.bin copied.txt"
@@ -7579,7 +7697,7 @@ def run_pearl_cycles(machine, name, log, timeout):
         "-blockdev", "driver=raw,node-name=small,file=smallfile,read-only=on",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
     ]
-    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$"
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -7808,6 +7926,14 @@ def translate_inputs():
     return found
 
 
+def translate_direct_inputs():
+    """What `translate` is given in `x86-full-translate`: the components of `translate_inputs`, and a core module of WASI 0.1 (the
+    module of wasm-guests/wasi1 as `W1.WSM`), which the translator makes of it what Linux makes of it all the same."""
+    found = dict(translate_inputs())
+    found["W1.WSM"] = translate_module_inputs()[0]
+    return found
+
+
 # The inputs of `x86-full-translate` that are not to be compiled.
 TRANSLATE_REFUSED = ("DEEPB.WSM", "DEEPV.WSM")
 
@@ -7818,7 +7944,7 @@ def translate_case(elf):
     and of too little memory."""
     with open(os.path.join(os.environ["W1_DIR"], "wasm-run"), "rb") as f:
         runner = f.read()
-    inputs = translate_inputs()
+    inputs = translate_direct_inputs()
     files = {"bin/translate": elf, "bin/wasm-run": runner, "in/BROKEN.WSM": translate_components.broken(), "out/keep": b"kept\n"}
     files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
     steps = []
@@ -9880,7 +10006,7 @@ def std_stick_machine():
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
-                timeout=600, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
+                timeout=600, note="Wasmtime's compiler on Nacre makes of a component, and of a core module of WASI 0.1, what it makes of it on Linux")
 
 
 def translate_run_machine():
@@ -10122,7 +10248,7 @@ def run_posix(machine, name, log, timeout):
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
-        for name, (_, compiled) in translate_inputs().items():
+        for name, (_, compiled) in translate_direct_inputs().items():
             if name not in TRANSLATE_REFUSED:
                 problems += host_file_is(disk, f"out/{name}", compiled)
         problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
@@ -18105,6 +18231,43 @@ USBFAT_STICK = os.path.join(OUT, "usbfat-stick.img")
 # What only the write build holds: the program's name, and the file that
 # allows a write. `make_stick` refuses any other kernel that holds either.
 USB_WRITE_MARKS = (b"usbfat", b"NACRE.RPT")
+# What only `full-pearl` holds, exactly once, beside the code of `usbdisk`'s `pearl-writes` (docs/design-pearl-sticks.md 7.1), and what no
+# `full-pearl` holds: the make program's text and the partition table writer's, reserved for PS6, which no code holds yet.
+PEARL_WRITE_MARK = b"nacre-pearl: writes inside an existing pool only;"
+MAKE_MARK = b"nacre-make: a blank Pearl partition is formatted;"
+GPT_WRITER_MARK = b"nacre-gpt-writer: a partition table is written;"
+
+
+def pearl_problems(data, is_pearl):
+    """What is wrong with a kernel image `data` as to the writing of a Pearl pool: only `full-pearl` (`is_pearl`) holds the mark, once, and
+    the code that writes a stick (so that the mark is not there alone); none holds the make program's or the table writer's; and `full-pearl`
+    holds no FAT stick writer."""
+    problems = []
+    if is_pearl:
+        if data.count(PEARL_WRITE_MARK) != 1:
+            problems.append("the mark of the Pearl write build is not in the image exactly once")
+        if USB_STOR_WRITE_MARK not in data:
+            problems.append("the Pearl write build lacks the mark of the code that writes: its absence elsewhere proves nothing")
+        problems += [f"the Pearl write build holds {m!r}" for m in USB_WRITE_MARKS if m in data]
+    elif PEARL_WRITE_MARK in data:
+        problems.append("an image that is not the Pearl write build holds its mark")
+    problems += [f"the image holds {m!r}" for m in (MAKE_MARK, GPT_WRITER_MARK) if m in data]
+    return problems
+
+
+def pearl_gate_selftest():
+    """The gate refuses what it must, shown on images made up for it: each refusal has an image that holds just that."""
+    good = b"x" + PEARL_WRITE_MARK + b"y" + USB_STOR_WRITE_MARK
+    assert not pearl_problems(good, True), pearl_problems(good, True)
+    assert pearl_problems(good, False)
+    assert pearl_problems(good + PEARL_WRITE_MARK, True)
+    assert pearl_problems(USB_STOR_WRITE_MARK, True)
+    assert pearl_problems(PEARL_WRITE_MARK, True)
+    for bad in (MAKE_MARK, GPT_WRITER_MARK, *USB_WRITE_MARKS):
+        assert pearl_problems(good + bad, True), bad
+    for bad in (MAKE_MARK, GPT_WRITER_MARK):
+        assert pearl_problems(USB_STOR_WRITE_MARK + bad, False), bad
+    assert not pearl_problems(b"plain", False)
 # Root's report (`user/src/bin/root/usbreport.rs`).
 USB_REPORT = b"".join(b"line %05d of the report of this boot.\r\n" % n for n in range(5000))
 USB_CLUSTERS = 66000
@@ -20501,6 +20664,7 @@ def part(machines, index, count):
 
 def main():
     parser = argparse.ArgumentParser()
+    pearl_gate_selftest()
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=150)
@@ -20551,7 +20715,11 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
+<<<<<<< HEAD
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_large_machine(), posix_arm_machine(),
+=======
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
+>>>>>>> origin/master
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -21209,6 +21377,10 @@ def stack_checked(result):
             result["problems"].append(f"a stack went deeper than three quarters: {used} of {size} bytes (root has 24576, a supervisor 65536)")
     if result["machine"]["name"] in STACK_MEASURED and not lines_found(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
         result["problems"].append("the root task said nothing about how deep its stack went")
+    # Root's own deepest line, said on a pass too, so that the number needs no failure to be read (the last one is the deepest).
+    own = re.findall(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", text)
+    if own and result["machine"]["name"] in STACK_MEASURED:
+        result["stack_line"] = f"root: stack: {own[-1][0]} of {own[-1][1]} bytes used at the deepest"
     return result
 
 
@@ -21248,6 +21420,8 @@ def run_all(chosen, args):
         print(f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}")
         if r.get("note"):
             print(f"    {r['note']}")
+        if r.get("stack_line"):
+            print(f"    {r['stack_line']}")
         for problem in r["problems"][:3]:
             print(f"    {problem}")
     print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")

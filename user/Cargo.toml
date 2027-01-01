@@ -104,6 +104,9 @@ ramdisk-test = []
 # alone. The kernel's `usb-write` turns it on; no
 # other build has the program or anything that sends to it.
 usb-write = ["dep:nacre-report", "stick-writes"]
+# The Pearl stick's own file service may write inside its partition, through a pin with write set; the whole-disk writer does not exist
+# (docs/design-pearl-sticks.md 7.1). The kernel's `full-pearl` turns it on.
+pearl-writes = ["stick-writes", "nacre-usbstor/strict-attention"]
 # `usbdisk` able to write, for the client with the one badge that may.
 stick-writes = ["nacre-usbstor/write"]
 # Saving a file from the shell to a stick (docs/design-stick-write.md): the

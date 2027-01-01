@@ -48,6 +48,9 @@ pub(super) const BADGE: u64 = nacre_blk::CLIENT_BADGE;
 const SILENT_NS: u64 = 150_000_000_000;
 /// Its bit on the drivers' notification of life (`usbdisk` has bit 1).
 const BIT_ALIVE: u64 = 2;
+
+/// The stick file services this boot has started (instances are counted from 1).
+static STICK_SERVICES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// `usbread`'s budget: its image, stack, buffers and the FAT code's lists.
 const PAGES: usize = 1024;
 /// The file service of a stick's Pearl partition, in `usbread`'s place: a heap of 4 MiB (`STICK_HEAP_BYTES` in
@@ -324,9 +327,33 @@ impl Reports {
             println!("root: usb: port {}: no way to ask the driver for a range", running.place);
             return Ok(refused(running, Status::PearlNoService));
         }
+        // In the build of the Pearl stick's writes the range may write, and the pin with it, when the report passes the stricter check; what does not
+        // is served read only, with the reason said (docs/design-pearl-sticks.md 7.1, (a) 3).
+        #[cfg(feature = "pearl-writes")]
+        let mut writes = match report.check_writable() {
+            Ok(()) => true,
+            Err(why) => {
+                println!("root: usb: port {}: the Pearl partition is served read only: {why:?}", running.place);
+                false
+            }
+        };
+        #[cfg(not(feature = "pearl-writes"))]
+        let writes = false;
         // The range first, while `usbread` still is; a refusal ends it, and the shell is told why.
-        let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, 0, 0]);
-        let range = match call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
+        let ask_range = |write: bool| {
+            let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, u64::from(write), 0]);
+            call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS))
+        };
+        #[allow(unused_mut)]
+        let mut answer = ask_range(writes);
+        #[cfg(feature = "pearl-writes")]
+        if writes && !matches!(&answer, Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT) {
+            // A stick that takes no writes (write protected): the driver gave no writable range. Served read only.
+            println!("root: usb: port {}: the driver gave no writable range: the Pearl partition is served read only", running.place);
+            writes = false;
+            answer = ask_range(false);
+        }
+        let range = match answer {
             Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT => u64::from(a.slots[0]),
             _ => {
                 println!("root: usb: port {}: the driver gave no range for the Pearl partition", running.place);
@@ -336,7 +363,7 @@ impl Reports {
         };
         // The driver binds the badge of the file service's session to this range alone before it opens: a session
         // of that badge with no pin is refused, and none gets past the pin (`nacre_blk::op::PIN`).
-        let pin = Message::new(nacre_blk::op::PIN, [nacre_blk::PINNED_BADGE, report.start, report.blocks, 0]);
+        let pin = Message::new(nacre_blk::op::PIN, [nacre_blk::PINNED_BADGE, report.start, report.blocks, u64::from(writes)]);
         let pinned = matches!(call(ranger, &pin, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)), Ok(a) if a.label == nacre_blk::answer::OK);
         delete(ranger).map_err(|_| "could not delete")?;
         if !pinned {
@@ -360,7 +387,7 @@ impl Reports {
             return Ok(refused(running, Status::PearlNoService));
         }
         running.pearl = Some(grants);
-        println!("root: usb: port {}: a Pearl partition, blocks {} to {}, read only, has a file service", running.place, report.start, report.start + report.blocks);
+        println!("root: usb: port {}: a Pearl partition, blocks {} to {}, {}, has a file service", running.place, report.start, report.start + report.blocks, if writes { "writable" } else { "read only" });
         Ok(true)
     }
 
@@ -369,6 +396,13 @@ impl Reports {
     #[inline(never)]
     fn start_service(&mut self, boot: &Boot, running: &mut Running, range: u64, alive: u64) -> Option<(u64, u64, u64)> {
         use user::files::wiring;
+        // Each stick's service is its own instance in this boot: the numbers of the grants a service makes are made from it, and a service
+        // that starts after a replug must not make the number that an older program may still hold (`docs/design-pearl-sticks.md`, PS2c part 3).
+        let instance = STICK_SERVICES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if instance > nacre_supervise::FILES_MAX_INSTANCE {
+            println!("root: usb: this boot has started as many stick file services as it can number");
+            return None;
+        }
         let endpoint = create_endpoint(BUDGET).ok()?;
         let node = derive(endpoint, ALL, 0).ok();
         let grants = derive(endpoint, SEND | GRANT, 0).ok();
@@ -385,7 +419,7 @@ impl Reports {
             give(range, 3, READ, 0),
             give(alive, wiring::ALIVE, SIGNAL, BIT_ALIVE),
         ];
-        let argument = wiring::argument(wiring::ROLE_DISK_STICK, 1);
+        let argument = wiring::argument(wiring::ROLE_DISK_STICK, instance);
         let started = start_on_kept(boot, "files", argument, &gives, STICK_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // Nothing but the service keeps a capability that receives on its endpoint.
         for held in [endpoint, node, running.handover] {

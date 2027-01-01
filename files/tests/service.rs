@@ -2546,3 +2546,95 @@ fn comparing_one_pair_ends_after_enough_reads() {
     assert_ne!(words[2] & proto::GONE_CUT, 0);
     assert_eq!(gone(&mut rig, shell, dir), Vec::<String>::new());
 }
+
+/// A stick's pool (`docs/design-pearl-sticks.md` 7.1, (a) 5): a service that holds until a change is made writes nothing by itself. The
+/// history is old, the clock confirmed and years ahead, and the passes go on for half an hour: nothing is dropped and the device is not written,
+/// `SYNC` writes no root; after one change the same passes thin the history (the control, so that this test can fail).
+#[test]
+fn a_held_pool_writes_nothing_until_a_change_is_made() {
+    const YEARS_40: i64 = 40 * 365 * 86400;
+    let held_rig = |hold: bool| {
+        let mut rig = rig_with_history(100);
+        let image = rig.service.fs().unwrap().device().image().to_vec();
+        let fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
+        let mut service = Service::new(fs, Config::F3);
+        if hold {
+            service = service.hold_until_change();
+        }
+        Rig { service, buffer: vec![0; BUFFER], now: SECOND + YEARS_40 as u64 * SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown }
+    };
+    let commits = |rig: &mut Rig<MemDevice>, s| rig.ok(s, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0[0];
+    let passes = |rig: &mut Rig<MemDevice>| {
+        for _ in 0..30 {
+            rig.now += 61 * SECOND;
+            let clock = rig.clock();
+            rig.service.tick(&clock);
+        }
+    };
+    let mut rig = held_rig(true);
+    assert!(rig.service.untouched());
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let s = rig.open(Rights::ALL).unwrap();
+    let before = commits(&mut rig, s);
+    assert!(before >= 100);
+    passes(&mut rig);
+    assert_eq!(commits(&mut rig, s), before, "a held pool dropped history");
+    // A SYNC from any client is answered and writes nothing.
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    passes(&mut rig);
+    assert!(rig.service.untouched());
+    assert_eq!(rig.service.fs().unwrap().device().image(), &image[..], "the device was written by a service that holds until a change");
+    // One change, and the same passes thin the history.
+    let file = rig.lookup(s, ROOT_HANDLE, "ledger").unwrap();
+    rig.write(s, file, 0, b"a change");
+    assert!(!rig.service.untouched());
+    passes(&mut rig);
+    assert!(commits(&mut rig, s) < before / 2, "after a change the control must lose history or the test shows nothing");
+    // The control: the same pool, not held, loses history without any change.
+    let mut loose = held_rig(false);
+    let s = loose.open(Rights::ALL).unwrap();
+    let before = commits(&mut loose, s);
+    passes(&mut loose);
+    assert!(commits(&mut loose, s) < before / 2, "the unheld control must lose history");
+}
+
+/// A held pool lets its retention minute go by without the pass, and its next deadline moves on: the program must not wake every 10 ms.
+#[test]
+fn a_held_pool_does_not_make_the_program_wake_every_ten_milliseconds() {
+    let mut rig = rig_with_history(5);
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
+    rig.service = Service::new(fs, Config::F3).hold_until_change();
+    rig.now += 70 * SECOND;
+    let clock = rig.clock();
+    rig.service.tick(&clock);
+    assert!(rig.service.untouched());
+    assert!(rig.service.next_deadline(rig.now) > rig.now + SECOND, "a held pool's deadline is past");
+}
+
+/// A held pool that is read only answers a `SYNC` as it did: `READ_ONLY`, not `OK`.
+#[test]
+fn a_held_read_only_pool_still_refuses_a_sync() {
+    let mut rig = rig_with_history(5);
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let fs = Fs::open(MemDevice::from_image(image), nacre_fs::OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    rig.service = Service::new(fs, Config::F3).hold_until_change();
+    let s = rig.open(Rights::ALL).unwrap();
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::READ_ONLY);
+}
+
+/// A change whose checkpoint then fails is not forgotten: the pool opened again has nothing unsaved and no checkpoints, and must not look untouched.
+#[test]
+fn a_change_whose_checkpoint_failed_is_not_untouched() {
+    let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    let fs = Fs::format(FaultDevice::new(1024), options).unwrap();
+    let service = Service::new(fs, Config::F3).hold_until_change();
+    let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
+    let s = rig.open(Rights::ALL).unwrap();
+    assert!(rig.service.untouched());
+    // One request that changes and checkpoints: no tick sees the change between (a `SYNC` is ticked first, and would pass without the latch).
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(rig.call(s, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine").0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert!(!rig.service.untouched(), "a lost change looked untouched");
+}

@@ -141,10 +141,11 @@ pub fn pool_named(grant: u64) -> Option<Named> {
 
 /// What a message about `session`'s pool puts before a path: `NAME:`. Nothing
 /// if the service does not say what it is, and the command goes on.
-pub fn prefix(session: &mut Session, grant: u64) -> String {
+pub fn prefix(session: &mut Session, stick: bool) -> String {
     // A Pearl stick's own file service is named by what it says it is: never by the pool's alias, and never kept as the pool's name. It
-    // is the caller's `grant` that says which it is, not what the session answers (a stick may have the pool's identifier).
-    if user::stick::grant() == Some(grant) {
+    // is the caller who says which it is (a place's grant is a capability of its own, and what the session answers may be the pool's
+    // identifier: a stick may have it).
+    if stick {
         return ask(session, false).ok().map(|pool| on_stick(pool.named)).and_then(|named| name(&[named], 0)).map_or_else(String::new, |called| alloc::format!("{called}:"));
     }
     let mut alias = [0; 16];
@@ -169,12 +170,27 @@ pub enum Place {
     /// The stick, with the session that was asked what it is: **what follows is
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
-    /// A stick's Pearl partition, read through its own file service: read only. The grant is the one `user::stick::grant()` had when the
-    /// place was made. There is one such grant: the next `OPEN` (by any `place`, `ask_all` or `volumes`) that brings a new one deletes the
-    /// older slot, and its number can then stand for another capability. So it is good only while no other `place` is made before it is
-    /// used (true of `files`, `copy` and a program's own read). Whoever holds several places at once (PS2c part 3) must derive a capability
-    /// of its own for each, or look again before using.
-    Pearl { called: String, grant: u64 },
+    /// A stick's Pearl partition, read through its own file service: read only. The place holds a capability of its own on that
+    /// service, derived from the one grant the shell holds (`user::stick::grant()`), so that a later `place` (which brings a newer grant and
+    /// deletes the older slot) does not take it from under whoever holds this one: several places can be held at once, as a program's
+    /// several folders need.
+    Pearl { called: String, grant: PearlGrant },
+}
+
+/// A capability on a Pearl stick's file service that one [`Place::Pearl`] holds, and deletes when the place is dropped.
+pub struct PearlGrant(u64);
+
+impl PearlGrant {
+    /// The slot, for the calls on the service.
+    pub fn slot(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for PearlGrant {
+    fn drop(&mut self) {
+        let _ = user::delete(self.0);
+    }
 }
 
 /// What a stick is, as an alias keeps it: the same that `alias` is made from.
@@ -461,11 +477,14 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
         return Ok(Place::Pool);
     }
     if there.pearl == Some(at) {
-        // The grant is taken here, once, for the read that follows (see [`Place::Pearl`]).
-        let Some(grant) = user::stick::grant() else {
+        // A capability of this place's own (see [`Place::Pearl`]).
+        let Some(held) = user::stick::grant() else {
             return Err(Failure::Said("the Pearl stick was taken out: try again"));
         };
-        return Ok(Place::Pearl { called, grant });
+        let Ok(own) = user::derive(held, user::rights::SEND | user::rights::GRANT, 0) else {
+            return Err(Failure::Said("no room to read the stick: try again"));
+        };
+        return Ok(Place::Pearl { called, grant: PearlGrant(own) });
     }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));
