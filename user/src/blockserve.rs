@@ -710,6 +710,10 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 continue;
             }
             let w = incoming.message.words;
+            if w[3] > 1 {
+                finish(answer_slot, answer::INVALID, [0; 4], None);
+                continue;
+            }
             let label = match pins.pin(&table, w[0], w[1], w[2], w[3] != 0, info.blocks, !info.writes_refused) {
                 Ok(()) => answer::OK,
                 Err(refused) => refused,
