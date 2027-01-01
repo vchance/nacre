@@ -164,6 +164,48 @@ fn pit_window() -> bool {
     false
 }
 
+/// Diagnostic only (branch diag-clock-rate): one window of `count` ticks of the interval timer, with the counter read at each step.
+fn diagnose_window(count: u16) -> Option<[u64; 5]> {
+    let t0 = timestamp();
+    outb(0x61, inb(0x61) & !0b11);
+    outb(0x43, 0b1011_0000);
+    outb(0x42, count as u8);
+    outb(0x42, (count >> 8) as u8);
+    let t1 = timestamp();
+    outb(0x61, (inb(0x61) & !0b10) | 1);
+    let t2 = timestamp();
+    loop {
+        let before = timestamp();
+        let seen = inb(0x61) & 1 << 5 != 0;
+        let after = timestamp();
+        if seen {
+            return Some([t0, t1, t2, before, after]);
+        }
+        if after - t2 > 500_000_000 {
+            return None;
+        }
+    }
+}
+
+/// Diagnostic only: what the windows of different lengths measure, in counter ticks (the interval timer counts 1,193,182 ticks a second).
+fn diagnose() {
+    for count in [11_932u16, 23_864, 47_728, 65_535] {
+        for _ in 0..3 {
+            if let Some([t0, t1, t2, before, after]) = diagnose_window(count) {
+                let _ = writeln!(
+                    super::Console,
+                    "calibration: {count} ticks: programming {} , gate {} , to the end seen {} (first look) {} (after the read), the read {}",
+                    t1 - t0,
+                    t2 - t1,
+                    before - t2,
+                    after - t2,
+                    after - before
+                );
+            }
+        }
+    }
+}
+
 /// What the CPU says of its clocks: the time stamp counter's frequency, and the
 /// crystal's, which the APIC timer counts where it is given. 0 is unknown.
 fn cpuid_clocks() -> (u64, u64) {
@@ -241,6 +283,7 @@ fn calibrate() {
         (tsc_hz, apic_hz)
     };
     write(0x380, 0);
+    diagnose();
     TSC_HZ.store(per_second_tsc.clamp(1, u32::MAX.into()), Relaxed);
     APIC_HZ.store(per_second_apic.clamp(1, u32::MAX.into()), Relaxed);
 }
