@@ -80,6 +80,8 @@ jobs:
         run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
       - name: The matrix script's own checks
         run: python3 scripts/test-matrix.py --self-test
+      - name: Every fuzz target is in the nightly and has a floor
+        run: python3 scripts/fuzz-floor.py --whole
       # A full run of the matrix is in six parts; the part that has the machines of the wasm runner must build their programs.
       - name: A full run's parts ask for the wasm test programs exactly where they have the machines
         shell: bash

@@ -12,7 +12,8 @@
 #  - linker, net_dhcp (after their seeds), policy, stick_put and files_damage (version 1
 #    images only) are from a run of 240 to 300 seconds on GitHub; the others from the
 #    two nights.
-# A target without a line here fails its night, so that none runs unwatched.
+# A target without a line here fails the pull request that adds it (ci.yml) and its own
+# job of the night, so that none runs unwatched. Measure a new one before it is merged.
 blk_vector 21000 270
 cdc_ncm 3300000 200
 console 260000 500
@@ -28,8 +29,8 @@ group 130000 1500
 igb_device 1100000 220
 igb_ring 47000 190
 liblist 2100000 390
-# policies: NOT MEASURED, a guess that a night is to replace.
-policies 500000 100
+# policies, nts_ke, nts_ntp and translations: from one night, 2027-01-01 (run 53121626508).
+policies 2400000 100
 linker 54000 520
 loader 2800000 380
 net_dhcp 4100000 200
@@ -37,6 +38,8 @@ net_dns 2700000 180
 net_frame 9800000 210
 net_proto 320000 2000
 net_tcp 320000 780
+nts_ke 13000000 180
+nts_ntp 2500000 230
 pci 120000 390
 policy 860000 1300
 ports 100000 1300
@@ -50,6 +53,7 @@ tls_chain 28000 950
 tls_records 56000 1600
 tls_session 40000 2700
 tls_wire 9900000 160
+translations 1800000 330
 usb_control_filter 10000000 430
 usb_descriptors 3700000 610
 usbstor_answers 380000 590
