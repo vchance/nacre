@@ -831,10 +831,19 @@ fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
         }
     }
     // The partition it may read and write, whichever is less of the partition's and what the driver and the boot allow.
-    if !pin_session(driver_ep, nacre_blk::client_badge(instance), st.extent.start, st.extent.blocks, st.latch.write_right(st.extent.write)) {
-        return None;
+    let badge = nacre_blk::client_badge(instance);
+    let bound = pin_session(driver_ep, badge, st.extent.start, st.extent.blocks, st.latch.write_right(st.extent.write));
+    let started = if bound {
+        start_files_instance(st.boot, st.files_ep, st.driver_ep, st.range, st.events, instance, &mut st.pending)
+    } else {
+        None
+    };
+    // A pin whose start did not happen (or whose answer was late) is taken back, so that failed starts do not fill the
+    // driver's table; what cannot be released now is tried again before the next start.
+    if started.is_none() && !release_session(driver_ep, badge) {
+        st.pending.push(badge);
     }
-    start_files_instance(st.boot, st.files_ep, st.driver_ep, st.range, st.events, instance, &mut st.pending)
+    started
 }
 
 /// Why files restarts, for the line that says so.

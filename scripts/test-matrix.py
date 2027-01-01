@@ -6680,6 +6680,9 @@ def check_rewires(text, kills):
         problems.append(f"the service flushed before reopening {flushed} times, wanted {kills}")
     # The session is bound on each new driver too: the service looked, before it reattached, at the blocks around its partition
     # and at block 0, and every one was refused (`nacre_blk::op::PIN`).
+    # And at the first start, once (a `WHOLE_DISK` that is set by mistake is silent otherwise).
+    if not re.search(r"block 0 were refused(?! by the new driver)", text):
+        problems.append("the service did not see the blocks outside its partition refused at its first start")
     refused = text.count("files: the blocks just outside the data partition and block 0 were refused by the new driver")
     if refused != kills:
         problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills}")

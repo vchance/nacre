@@ -497,8 +497,12 @@ fn check_bound(total: u64, start: u64, blocks: u64, whose: &str) -> bool {
     for block in around.into_iter().flatten() {
         match disk_call(&Message::new(nacre_blk::op::READ, [block, 1, 0, 0]), None) {
             Err(Error::Invalid) => {}
-            _ => {
+            Ok(_) => {
                 println!("files: WRONG, block {block} outside the data partition was served{whose}");
+                return false;
+            }
+            Err(_) => {
+                println!("files: WRONG, block {block} outside the data partition could not be checked{whose}");
                 return false;
             }
         }

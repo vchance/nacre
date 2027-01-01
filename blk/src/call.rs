@@ -63,7 +63,7 @@ pub mod op {
     pub const WRITEV: u32 = 13;
     /// (badge, start, blocks, 1 to keep write). Only on the endpoint badged [`super::SHUTDOWN_BADGE`]: the driver
     /// notes that the session `badge` opens is bound to blocks `start..start + blocks`, and to reading unless the
-    /// last word is 1 and the driver and the build write. Only [`super::PINNED_BADGE`] takes one. The bound only narrows what the driver and the
+    /// last word is 1 and the driver and the build write. Only a badge that [`super::needs_pin`] takes one. The bound only narrows what the driver and the
     /// build allow, is refused while the badge holds a session, and ends with [`RELEASE`] of the badge or with the
     /// driver.
     pub const PIN: u32 = 14;
@@ -219,8 +219,8 @@ pub const fn badge_allows(badge: u64, label: u32) -> bool {
     badge != RANGE_BADGE || label == op::RANGE
 }
 
-/// The badge of the one client whose session is bound to a range before it opens ([`op::PIN`]): the file service
-/// that serves a stick's Pearl partition. An `OPEN` with it and no pin is refused, never answered with the whole
+/// The badge of the file service of a stick's Pearl partition, one of the badges whose session is bound to a range before it
+/// opens ([`needs_pin`], [`op::PIN`]). An `OPEN` with it and no pin is refused, never answered with the whole
 /// disk. Not a [`client_badge`] of any instance (it is the last but three of the top numbers).
 pub const PINNED_BADGE: u64 = client_badge(0x7fff_fffc);
 
@@ -231,6 +231,7 @@ pub const WHOLE_FIRST: u32 = 0x7fff_fff0;
 
 /// The badge of the `n`th (below 8) session that reads the whole disk on purpose: not a file service's, never bound.
 pub const fn whole_badge(n: u32) -> u64 {
+    assert!(n < 8);
     client_badge(WHOLE_FIRST + n)
 }
 
@@ -1037,6 +1038,24 @@ mod badge_tests {
         }
         // A badge of another kind (a low word that is not the client's) is not one of these.
         assert!(!needs_pin(0x5348_5554 | 1 << 32));
+    }
+
+    #[test]
+    fn a_pin_whose_start_failed_is_released_and_failed_starts_never_fill_the_table() {
+        // `start_files` takes a pin back when the start after it fails (a `RELEASE` of the badge with no session).
+        let sessions = Sessions::new();
+        let mut pins = Pins::new();
+        for instance in 1..=50u32 {
+            let badge = client_badge(instance);
+            assert_eq!(pins.pin(&sessions, badge, 100, 50, false, 1 << 20, true), Ok(()), "{instance}");
+            pins.clear(badge);
+        }
+        // Without the release two failures fill it, and every later pin is refused.
+        assert_eq!(pins.pin(&sessions, client_badge(51), 100, 50, false, 1 << 20, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, client_badge(52), 100, 50, false, 1 << 20, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, client_badge(53), 100, 50, false, 1 << 20, true), Err(answer::FULL));
+        pins.clear(client_badge(51));
+        assert_eq!(pins.pin(&sessions, client_badge(53), 100, 50, false, 1 << 20, true), Ok(()));
     }
 
     #[test]
