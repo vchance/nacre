@@ -611,8 +611,21 @@ def deny():
                         "check", *what], cwd=ROOT, env=env, check=True)
 
 
+def check_sources():
+    """Every file of rust-std/sys is one of FILES, and the random source's arm is among the EDITS: a file that nothing takes in
+    (as `random.rs` once was, when a merge dropped its two lines) would leave `std` on its fall-back without a word."""
+    have = {f for f in os.listdir(os.path.join(HOME, "sys")) if f.endswith(".rs")}
+    taken = {os.path.basename(name) for name, _ in FILES if name.startswith("rust-std/sys/")}
+    if have != taken:
+        raise SystemExit(f"rust-std/sys: not in FILES: {sorted(have - taken)}; in FILES, not there: {sorted(taken - have)}")
+    arms = [e[2] for e in EDITS if e and e[0] == "src/sys/random/mod.rs"]
+    if not any("mod nacre;" in arm and "fill_bytes, hashmap_random_keys" in arm for arm in arms):
+        raise SystemExit("src/sys/random/mod.rs: no arm that takes random/nacre.rs in: std would have no generator")
+
+
 def self_test():
     """What must be refused is."""
+    check_sources()
     def refused(check, *args):
         try:
             check(*args)
