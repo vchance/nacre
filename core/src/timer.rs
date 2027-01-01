@@ -32,11 +32,13 @@ use crate::sync::atomic::Ordering::{Acquire, Release};
 pub const NEVER: u64 = u64::MAX;
 
 /// `value * numerator / denominator`, rounded down, without a wider type and
-/// without overflow so long as the numerator and the denominator are below
-/// 2^32, as a clock's frequency and a billion are: converts between ticks and
-/// nanoseconds. Saturates if the answer does not fit.
+/// without overflow so long as the product of the numerator and the
+/// denominator fits a `u64` (the remainder, below the denominator, times the
+/// numerator is then below 2^64): a clock's frequency against a billion does
+/// so up to 18.4 GHz. Converts between ticks and nanoseconds. Saturates if
+/// the answer does not fit.
 pub fn scale(value: u64, numerator: u64, denominator: u64) -> u64 {
-    debug_assert!(numerator < 1 << 32 && denominator < 1 << 32 && denominator > 0);
+    debug_assert!(denominator > 0 && numerator.checked_mul(denominator).is_some());
     let whole = (value / denominator).saturating_mul(numerator);
     whole.saturating_add(value % denominator * numerator / denominator)
 }

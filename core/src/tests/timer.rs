@@ -138,3 +138,17 @@ proptest! {
         prop_assert_eq!(scale(value, numerator, denominator), expected);
     }
 }
+
+#[test]
+fn scale_holds_for_counters_above_4_3_ghz() {
+    // A counter of 4.5 GHz, 6 GHz and the largest the kernel accepts (16 GHz): the remainder times a billion, and a billion times the rate,
+    // stay below 2^64, so the conversions are exact.
+    for frequency in [4_294_967_296u64, 4_500_000_000, 6_000_000_000, 16_000_000_000] {
+        for ticks in [0, 1, 7, frequency - 1, frequency, 3 * frequency + 5, 1 << 50, u64::MAX / 2] {
+            let ns = scale(ticks, 1_000_000_000, frequency);
+            assert_eq!(ns as u128, ticks as u128 * 1_000_000_000 / frequency as u128, "{ticks} ticks at {frequency} Hz");
+            let back = scale(ns, frequency, 1_000_000_000);
+            assert!(back <= ticks && ticks - back <= frequency / 1_000_000_000 + 1, "{ticks} ticks at {frequency} Hz came back as {back}");
+        }
+    }
+}
