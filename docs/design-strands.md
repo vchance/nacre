@@ -27,12 +27,14 @@ others are **added parts**. A **root** is the small record that makes a checkpoi
    second partition there, joined, makes it usable. Nothing is moved and no file is rewritten.
 3. **Adding a partition is quick and safe against a power cut.** The new partition is prepared first. Then one ordinary
    checkpoint makes it count. After a power cut the volume is either as it was, or joined. There is no third state.
-4. **The name stays.** The volume keeps its identity, its alias, its versions and its `undo`.
+4. **The name stays.** The volume keeps its identity, its alias and its versions. Only `undo` of programs that ran
+   before the joining is no longer offered; their older versions are still there to `restore`.
 5. **Only one drive at this stage.** Parts on two drives are refused: if either drive fails, the whole volume is lost.
    That waits for two copies of the file system's own records, which are not built. Sticks are refused: a stick can be
    pulled, and half a volume is no volume.
 6. **All parts must be there.** If one is missing, the volume does not open, and Nacre says which part is missing. If a
-   part is an older copy of itself, the volume opens for reading only.
+   part is an older copy of itself, the volume opens for reading only. **On an internal drive it then stays read-only
+   at this stage:** its files can be copied off, but nothing here makes it writable again. A power cut never causes this.
 7. **The disk format changes, for strands only.** A volume that was never joined stays byte for byte what it is. An
    older Nacre refuses a strand in plain words, and never misreads or formats it.
 8. **Joining cannot be undone at this stage.** Taking a part out needs its files moved first. That is a later stage,
@@ -166,10 +168,21 @@ a free or waiting run that is not wholly inside one part.
 - **Cost on one drive.** A flush covers the whole drive, whatever area a client holds (`docs/filesystem.md` 4.3, rule 7)
   *(read)*. So there are still two flushes a checkpoint, and two more 4 KiB writes for each added part. On the laptop a
   flush took 0.84 ms (`docs/storage-bench-laptop.md`) *(read)*; the two writes are small beside it *(guess)*.
-- **The stamp can be made before the flush.** All that the root says is settled by then *(read: `checkpoint_now`; the
-  record is built after the flush today, and nothing between changes its fields)*. The code has to be reordered.
+- **The stamp can be made before the flush.** The code has to be reordered for it: today `checkpoint_now` counts the
+  write epoch and builds the record *after* the flush *(read)*. The stamp must carry the new epoch, or it would not be
+  the same bytes as the root.
 - **The first root after an opening** keeps its special order: a flush before anything, then ring A, flush, ring B,
   flush. The copied root of a full volume (`copy_root`) gets a stamp too.
+
+**One more rule: root `n` is on the medium before any stamp `n + 1` is written.** For roots that an instance wrote
+itself this is so already. The root that it *read* when it opened may be in the drive's cache only (an earlier flush
+failed, and reads still show it). So before its first stamp, an instance of a strand writes the root it read again, the
+same bytes in the same slot: ring A, flush, ring B, flush. Opening still writes nothing; this is done at the first
+checkpoint. It costs two more flushes for each opening that writes.
+
+Without this rule, a flush that failed, a restart and then a power cut would leave stamp `h + 2` beside root `h`, and the
+volume would be read-only for good. Today's format survives any number of roots lost in this way
+(`roots_lost_in_a_row`, `fs/tests/crash.rs`) *(read)*, and a strand must too.
 
 **Why the delay of freed blocks still holds.** A block freed at checkpoint `s` is written again only after root `s + 3`
 is on the medium. There is one line of roots and one sequence, so the argument of `docs/filesystem-format.md` 7 carries
@@ -178,7 +191,8 @@ become rules. The argument has to be written out again in the format document be
 
 ### 3.5 What a power cut can leave
 
-At opening let `h` be the number of the newest root on the first part, and `s` the newest stamp on an added part.
+At opening let `h` be the number of the newest root record on the first part, whether or not its trees read. Let `s` be
+the newest stamp on an added part. Each added part is judged by itself, and the worst answer is the volume's.
 
 | Found | How it came about | What opens |
 |---|---|---|
@@ -186,11 +200,25 @@ At opening let `h` be the number of the newest root on the first part, and `s` t
 | `s = h + 1` | The cut fell between step 3 and step 5 | The volume at `h`. The next checkpoint is `h + 1` again and writes over the stamp |
 | A torn stamp or root | The cut fell into the write | As above: the one before it is whole, in another slot |
 | `s < h` | No power cut. The part is an older copy, or the drive said "flushed" and did not | Read-only, and said (section 5) |
-| `s > h + 1` | The first part is an older copy. Or, very rarely, several roots in a row were lost in the drive's cache | Read-only, and said |
+| `s > h + 1` | The first part is an older copy, or the drive said "flushed" and did not | Read-only, and said |
+| No stamp reads at all on a part in the table | Damage, or another partition's content | Read-only, and said |
+| A ring does not read, with a device error | The drive. It says nothing about age | If the other ring answers, its answer counts. If not: read-only, and the error is said, not "older copy" |
 | Stamp `h` is there and is not the same bytes as root `h` | Two copies of the volume were both written on | Read-only, and said |
 | `s = h + 1`, and stamp `h` reads in neither ring | Damage: a cut does not touch the slot before | Read-only, and said |
 
-So a power cut alone never leads to a refusal. That sentence is a test (section 9).
+So neither a power cut nor a flush that failed leads to a refusal, as long as the drive keeps what it called flushed.
+That sentence is a test (section 9).
+
+**A partition that is prepared for this volume and is not in its table** is judged by its stamps too. Joining writes stamp
+`k`, then root `k`, and stamp `k + 1` only when root `k` is on the medium.
+
+| Stamps on it | Meaning | What happens |
+|---|---|---|
+| None, or all of one number | The joining was cut before it counted, or nothing but its own first checkpoint was ever made | The volume opens without it. It may be joined again |
+| Of two or more numbers | **It was joined, and may hold files.** The first part is an older copy, or its newer roots do not read | The volume opens read-only. The partition is **never** taken again |
+| A ring does not read | Not known | As if it had been joined |
+
+The second row is what keeps a second `join` from wiping live files.
 
 ### 3.6 Is a second copy of the records needed?
 
@@ -211,13 +239,13 @@ keep it for two drives.
 |---|---|
 | The first part of a strand | The label is version 1. The first root of version 3 in any slot ends the opening: "the pool on it is of format version 3, which this service does not serve" (`files/src/open.rs:50`). Nothing is written or formatted |
 | An added part | The label is of version 3: the same words, nothing formatted |
-| An added part with a damaged first label | Its block 0 is not zero and no label of ours: `Foreign`, never formatted |
+| An added part with a damaged first label | It finds the second label, of version 3: the same words. With both damaged: `Foreign`, never formatted |
 | A stick with two Pearl partitions | `Mixed`: not served, as today (`fat/src/find.rs`) |
 
 **One gap, as narrow as it can be made.** If *every* root of version 3 on the first part were unreadable, in both
 rings, an older Nacre would open the last root from before the joining, and could write. To narrow it, joining writes
 four roots before it says "joined": then eight blocks would have to be damaged, and after that each checkpoint adds
-two more. A new Nacre is not fooled even then, because the stamps are ahead.
+two more. A new Nacre is not fooled even then: it finds stamps of several numbers on the added part, and only reads (3.5).
 
 **A volume that is not joined** keeps root version 1, and not a byte of it changes. The golden image
 (`fs/tests/data/golden-v1.txt`) must pass untouched.
@@ -249,7 +277,8 @@ of the old one. Between making it and joining it:
 
 The old volume is not touched in any of these. **The cure is a small step of its own, useful without strands:** the
 storage manager looks at the labels of all Nacre partitions, takes the one that holds a volume, and allows formatting
-only if the drive has exactly one Nacre partition. Until a drive's owner uses a Nacre that has this, no second partition
+only if the drive has exactly one Nacre partition. If two hold a volume it takes the first, as today, and names the
+other in the log. A label of a version it does not know is not "a volume it can take", and it forbids formatting. Until a drive's owner uses a Nacre that has this, no second partition
 should be made on it. An old stick started later still shows "no files", which the document for the owner must say.
 
 ### 4.2 The steps
@@ -259,8 +288,19 @@ Before the first write Nacre checks:
 - the volume is open for writing at its newest root, and has written a root of its own since it was opened;
 - the partition has the Nacre type and is on the same drive;
 - it overlaps nothing, is not marked read-only, and is at least 64 MiB;
-- it holds no Pearl volume and is no part of another strand;
+- it holds **nothing of ours** (below);
 - the strand has a place free.
+
+**"Nothing of ours"** has to be wide, since step 1 destroys what this check misses. The first 65 and the last 65 blocks
+are read. The partition is refused if any of them
+
+- begins with the magic of a label, of **any** version, known or not, and whether its hash is right or not;
+- begins with the magic of a root record, in any slot, also when both labels are gone;
+- does not read.
+
+The one exception is a partition prepared for this very volume that 3.5 allows to be joined again. A volume smaller or
+larger than the partition is found by its start. What is *not* found: a volume whose start was overwritten and whose end
+lies elsewhere. Another tool has then already destroyed it in part, and only the question (4.4) stands before the rest.
 
 | Step | Written | A power cut after it leaves |
 |---|---|---|
@@ -268,13 +308,13 @@ Before the first write Nacre checks:
 | 2 | Zeros over its two rings. Flush | The same |
 | 3 | Its two labels of version 3. Flush | The volume as it was. The partition says "prepared for NACRE-4F2A, not joined" |
 | 4 | One checkpoint whose root has version 3, the table with the new part, and its blocks in the free table | Before its last flush: as after step 3. After it: **joined** |
-| 5 | Three more checkpoints (3.7). Then the answer "joined" | Joined |
+| 5 | Three more checkpoints (3.7), forced, since a checkpoint with nothing changed writes nothing. Then the answer "joined". No other request is served before it | Joined |
 
 **What is rewritten of the volume:** a few nodes of its own tables, and four roots. No file, no folder, no version. The
 time does not depend on how much is on it.
 
-**A power cut undoes it up to step 4, and nothing undoes it after.** Doing it again after a cut is safe: a partition
-that is prepared for this very volume and is not in its table is taken again from step 1.
+**A power cut undoes it up to step 4, and nothing undoes it after.** Doing it again after a cut starts at step 1, and only
+where the stamps show that it never counted (3.5).
 
 **A full volume can be joined too**, which is when people want it. The checkpoint of step 4 needs room for a few nodes,
 and it may take it from the new part: nothing counts until the root is there. *(guess: the allocator has to be given
@@ -291,8 +331,8 @@ What protects against the wrong partition, in order:
 1. **The type.** Only a partition that somebody gave the Nacre type can be named. Windows' partitions have other types.
 2. **An EFI system partition is never opened.** That rule stays.
 3. **The gate.** On the laptop the driver refuses every write outside the areas built into the image (6.3).
-4. **A partition that holds a Pearl volume is refused**, with no override. So is a part of another strand. Nacre does not
-   erase a volume to make room for another.
+4. **A partition that holds anything of ours is refused** (4.2), with no override. Nacre does not erase a volume to make
+   room for another. Who means to must clear the partition with the other system's tool.
 5. **The question**, which shows what is there, and which only a typed size and word answer.
 
 ### 4.4 Who may do it, and what is asked
@@ -308,10 +348,10 @@ The drive has 2 Nacre partitions:
   4   30.0 GiB   no volume
   5   20.0 GiB   NACRE-4F2A, 3.1 GiB free
 > join NACRE-4F2A 4
-Partition 4 of the same drive: 30.0 GiB, holds no Pearl volume. It is not empty: something else was there before.
+Partition 4 of the same drive: 30.0 GiB, holds no Pearl volume. Something else may have been there before.
 Joining makes NACRE-4F2A 50.0 GiB. What is in partition 4 now is LOST. No file of NACRE-4F2A is changed.
 This cannot be taken back. From then on both partitions are needed: if either is deleted, all files are lost.
-Older versions of Nacre will not open it.
+Older versions of Nacre will not open it. What programs changed before now can no longer be undone with undo.
 Type the size of partition 4, 30.0 GiB, then JOIN:
 ```
 
@@ -336,7 +376,8 @@ volume. The question above says so by "cannot be taken back".
 | The first part is older | Read-only | `NACRE-4F2A can only be read: its first partition is an older copy than the second.` |
 | Two copies were both written on | Read-only | `NACRE-4F2A can only be read: its partitions are from two different copies.` |
 | Two partitions say they are the same part | The volume does not open | `There are two copies of the second part of NACRE-4F2A. Remove one.` |
-| A part is prepared and not in the table | The volume opens without it | `Partition 4 was being joined to NACRE-4F2A and is not. Type join again, or leave it.` |
+| A part is prepared, not in the table, and never was (3.5) | The volume opens without it | `Partition 4 was being joined to NACRE-4F2A and is not. Type join again, or leave it.` |
+| A part is not in the table, and **was** joined (3.5) | Read-only. `join` refuses it | `NACRE-4F2A can only be read: partition 4 was joined to it, and its first partition is an older copy that does not know it. Do not erase partition 4: it may hold files.` |
 | A part of a volume that is not here | It is ignored and named in `parts` | `Partition 4 belongs to a volume that is not on this drive.` |
 
 **Why not open without the missing part?** Files, and the records of where files are, lie on both parts. Without a
@@ -350,15 +391,17 @@ content shown as new *(read: `read_run`)*. The stamps are there so that Nacre do
 all their parts: that is today's limit of a copied volume too (`docs/design-volumes.md` 5.3).
 
 **A way back to writing** when a part is an older copy: a person says so with the host tool's `rollback`, as for an older
-root today. It must then put roots and stamps in step. On an internal drive that tool cannot be used, so there such a
-volume stays read-only. That is acceptable for a first stage and must be said.
+root today. It erases the newer stamps first, flushes, and then the newer roots: a cut in between leaves a volume that is
+read-only still, and the tool can be run again. It can go back only to a number whose root and stamps are both there. On
+an internal drive that tool cannot be used, so there such a volume stays read-only. That is a real cost of this stage;
+the summary says it, and it is part of decision 5.
 
 **While running.**
 
 | | |
 |---|---|
 | One part fails (a bad block, an error on a write or a flush) | The whole volume fails as a single one does today: no more writes, opened again at its newest root |
-| The driver ends and comes back | `REWIRE` (`docs/restart-w2.md`) gives the service one range today. It must give all of them, in one call or not at all. The service then flushes, opens, and compares the stamps again |
+| The driver ends and comes back | `REWIRE` (`docs/restart-w2.md`) gives the service one range today. It must give all of them, in one call or not at all. A message carries four capabilities, so four parts just fill one, with no room for another. The service then flushes, opens, and compares the stamps again |
 | A part is pulled | Cannot happen while all parts are on one drive |
 
 **What else touches it.**
@@ -367,8 +410,9 @@ volume stays read-only. That is acceptable for a first stage and must be said.
   first part. Nothing changes. It is used for sticks, which cannot be strands now.
 - **Versions.** They go on. Versions from before the joining name only blocks of the first part and read as before. The
   joining makes no version, since no file changed.
-- **`undo`.** It undoes what a run changed in files. It does not undo a joining. The runs it remembers stay undoable:
-  the generation does not change, because the volume is not opened again.
+- **`undo`.** It does not undo a joining. And joining opens the volume again (6.2), which gives it a new generation, so
+  the runs remembered from before are no longer undone (`docs/design-run-undo.md` 3) *(read)*. The question says so.
+  `restore` still brings back single files.
 - **`off`.** As now: a last checkpoint, then the driver flushes and shuts the drive down. One drive, one driver.
 - **`eject`.** It is for sticks. A stick that holds a part is refused when it is put in, with its reason.
 
@@ -389,7 +433,8 @@ volume stays read-only. That is acceptable for a first stage and must be said.
 - **In the crate `fs`:** the table, its checks, and the allocator's rule that no run leaves a part. The address is turned
   into a block in one function (`Geometry::device_block`), but the bounds are checked in five other places, which all
   assume one unbroken area (`fs/src/store.rs`, `in_range`, `read_run`, `read_ahead`, `write_run`; `fs/src/check.rs`)
-  *(read)*. Each needs the table.
+  *(read)*. Each needs the table. Other places use the size of the data area as an amount (the reserve, for one): they
+  need the sum of the parts.
 - **Below it:** a device made of devices, behind the same trait `BlockDevice`. It sends a batch on to each part, and it
   flushes those written since the last flush. The host tests use it with two separate test devices.
 
@@ -400,18 +445,30 @@ volume stays read-only. That is acceptable for a first stage and must be said.
   function of a few blocks: tested on the host and fuzzed.
 - **The root task** keeps the places of the parts, as it keeps one today (`Extent`, `supervise_storage.rs:467`), for a
   restart of the driver. It also keeps the places of other Nacre partitions, for `join`.
-- **The file service** gets one range of the kernel for each part. It compares what it was given with the table in the
-  root. A part too few or too many: it does not open.
+- **The file service** gets one range of the kernel for each partition whose label names this volume, in the table or not.
+  It compares them with the table in the root. One too few: it does not open. One that is not in the table: 3.5 decides.
+  That one's range is read-only.
 
 **Nobody gets a window on more than the named partitions.** The driver binds a file service's session to **one** run of
 blocks (`PIN`, `blk/src/call.rs`) *(read)*. It must learn a short list, one for each part. I advise against one bound
 from the first part to the last: everything in between, Windows too, would be inside it. The list has room for two
 entries today (`PINS_MAX`); two instances of four parts each need eight.
 
-**Joining at the prompt** goes the way `eject` goes: the shell asks the root task; the root task binds the new range and
-passes it on with a new request that only its own badge may make, as for `QUIESCE`. The shell never holds a range. The
-file service does the steps of 4.2, and the root task keeps the new place once the answer is "joined". If the answer
-does not come, it asks the service what the volume holds, and does not guess.
+**Joining at the prompt** goes the way `eject` goes: the shell asks the root task, and never holds a range. One rule of the
+driver decides the rest: **a session that is open is never widened** (`Pins::pin` refuses it, on purpose) *(read)*. I keep
+that rule. So the session is ended and a new one opened:
+
+1. The person has answered the question. `join` is refused while a program that was handed files is running.
+2. The root task has the file service make everything durable (`QUIESCE`). If that fails, nothing more is done.
+3. It releases the session, binds the service's badge anew to all the areas, and hands over the ranges. This is the path
+   of `REWIRE` with one difference: `REWIRE` refuses while the old driver still answers *(read: `rewire`,
+   `user/src/bin/files.rs`)*, so a planned form of it is needed, which only the root task's badge may ask for.
+4. The service opens the volume again, with a new generation, checks the new partition itself, and does the steps of 4.2.
+5. The root task keeps the new place once the answer is "joined". If no answer comes, it asks the service what the volume
+   holds, and does not guess. If the joining was refused, it repeats 2 and 3 with the old areas only.
+
+*Weighed and left:* a second session for the new area needs no release, but takes more of the driver's four places and a
+buffer for each part. Letting an open session grow would weaken a security rule to save a second.
 
 ### 6.3 The laptop's gate: a decision of its own
 
@@ -476,14 +533,9 @@ should never need it.
 | **Windows Storage Spaces** | A "simple" space has no redundancy: "the failure of a single drive results in data loss" [10] | Saying that plainly before it is done | Pools, virtual disks and volumes as three things to understand |
 
 Sources, read 2027-01-01 through a summarising reader, so quotations should be checked before they are used elsewhere:
-[1] [zpoolconcepts(7)](https://openzfs.github.io/openzfs-docs/man/master/7/zpoolconcepts.7.html),
-[2] [zpool-add(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zpool-add.8.html),
-[3] [zpool-remove(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zpool-remove.8.html),
-[4] [btrfs-device(8)](https://btrfs.readthedocs.io/en/latest/btrfs-device.html),
-[5] [mkfs.btrfs(8)](https://btrfs.readthedocs.io/en/latest/mkfs.btrfs.html),
-[6] [lvm(8)](https://man7.org/linux/man-pages/man8/lvm.8.html),
-[7] [vgchange(8)](https://man7.org/linux/man-pages/man8/vgchange.8.html),
-[8] [pvmove(8)](https://man7.org/linux/man-pages/man8/pvmove.8.html),
+[1] [zpoolconcepts(7)](https://openzfs.github.io/openzfs-docs/man/master/7/zpoolconcepts.7.html), [2] [zpool-add(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zpool-add.8.html), [3] [zpool-remove(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zpool-remove.8.html),
+[4] [btrfs-device(8)](https://btrfs.readthedocs.io/en/latest/btrfs-device.html), [5] [mkfs.btrfs(8)](https://btrfs.readthedocs.io/en/latest/mkfs.btrfs.html),
+[6] [lvm(8)](https://man7.org/linux/man-pages/man8/lvm.8.html), [7] [vgchange(8)](https://man7.org/linux/man-pages/man8/vgchange.8.html), [8] [pvmove(8)](https://man7.org/linux/man-pages/man8/pvmove.8.html),
 [9] [Apple, file system formats](https://support.apple.com/guide/disk-utility/file-system-formats-dsku19ed921c/mac),
 [10] [Microsoft, Storage Spaces](https://learn.microsoft.com/en-us/windows-server/storage/storage-spaces/overview).
 
@@ -511,7 +563,10 @@ harmless alone. Until S3 nothing in Nacre itself changes but S0.
   **two separate test devices**, each losing its own subset, with one record of the order over both. So the order of 3.4
   is proved without leaning on "one flush covers the drive", and two drives later rest on the same tests. What is cut:
   ordinary work, adding at every step, and a second cut in the work after the first.
-- **The rule of 3.5** as a test: no cut leads to read-only or to a refusal.
+- **The rule of 3.5** as a test: no cut and no failed flush leads to read-only or to a refusal. `roots_lost_in_a_row` is
+  run on strands, and must end writable as it does today.
+- **Joined before, or not:** the first part put back to before the joining, and all its version 3 roots destroyed. Both
+  must be read-only, and `join` must refuse. A joining cut at every write must be joinable again.
 - **Old parts.** Each part put back to each of its earlier states: never a write, never wrong bytes.
 - **The model** (`fs/tests/model.rs`) with a volume that is joined in the middle of a run.
 - **No run crosses a part:** the checker refuses one, and a forged free table that has one is refused.
@@ -535,8 +590,8 @@ runs on GitHub's runners.
 | 2 | **Which parts:** only partitions of one fixed drive | Yes | Two drives as well: then the two copies of the records and larger kernel tables come first |
 | 3 | **Limit:** 2 to 4 parts, each at least 64 MiB | Yes | More parts: a larger root record |
 | 4 | **A missing part:** the volume does not open | Yes | Open for reading what still reads: needs the second copy to be honest |
-| 5 | **An older or copied part:** read-only, never written | Yes | Refuse it altogether |
-| 6 | **Security rule:** `join` at Nacre's prompt, after the typed size and word, only for partitions of the Nacre type that hold no volume | Yes | The host tool only: then an internal drive can never be joined |
+| 5 | **An older or copied part:** read-only, never written. On an internal drive it stays so at this stage (section 5) | Yes: the files can be copied off | Refuse it altogether; or build a way back to writing at Nacre's prompt first |
+| 6 | **Security rule:** `join` at Nacre's prompt, after the typed size and word, only for partitions of the Nacre type that hold nothing of ours. An open session is still never widened | Yes | The host tool only: then an internal drive can never be joined |
 | 7 | **Security rule:** a partition with old data in it may be joined, and need not be all zero | Yes, since the person confirms it | Zero it first, as at the first set-up of the laptop: one more stick, and minutes of writing |
 | 8 | **Security rule:** the laptop's gate may hold two areas (6.3) | Yes, as the last stage, with a go of its own | One area for ever: then strands are for virtual machines and future PCs only |
 | 9 | **Sticks** in strands | No | Two partitions of one stick later; a stick with a fixed drive never |
@@ -557,13 +612,10 @@ runs on GitHub's runners.
 ## 11. What is not verified
 
 - Nothing was run. What an older Nacre does (3.7) is read from the code; S2 and S3 must show it with real images.
-- That the delay of freed blocks holds with two parts (3.4) is argued here, not proved.
+- That the delay of freed blocks holds with two parts, and that a stamp is never more than one ahead (3.4), is argued
+  here, not proved.
 - That a full volume can be joined (4.2) is a guess until the allocator's part is written down.
 - The cost of the stamps is an estimate. All sizes of work are guesses.
 - How Windows places the free space when `C:` is shrunk, and whether another partition is in the way, was not looked at
   on the laptop.
 - Whether a volume much larger than 20 GiB opens within the service's memory has not been measured, joined or not.
-</content>
-</invoke>
-<invoke name="Bash">
-<parameter name="command">cd /Users/vchance/development/nacre/.claude/worktrees/strands-design && sed -n 120,175p docs/storage.md 2>/dev/null; cat docs/storage.md | head -56; grep -n 'print\|writeln' user/src/bin/shell/volumes.rs | head -20; sed -n 1097,1106p fs/src/fs.rs; awk 'length>125' docs/design-strands.md | grep -v '^|' | head; wc -l docs/design-strands.md
