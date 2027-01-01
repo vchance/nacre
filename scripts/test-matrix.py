@@ -8473,7 +8473,7 @@ def run_pearl_pulls(machine, name, log, timeout):
             bodies = {}
             for n in range(1, rounds + 1):
                 # Moments of a copy of about 9 s: the seed moves them by half a second. Some are near its end, at the finish and the rename.
-                plan = (3.0, 8.4, 5.0, 9.6, 2.0, 8.8) if not crash else (3.5, 0, 8.6, 0)
+                plan = (3.0, 2.0, 9.0, 8.5, 6.0, 9.4) if not crash else (3.5, 0, 9.4, 0)
                 delay = plan[n - 1] + generator.uniform(-0.5, 0.5)
                 if n % 2:
                     new = PULL_X if same == PULL_Y else PULL_Y
