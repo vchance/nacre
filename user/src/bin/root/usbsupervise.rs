@@ -1049,7 +1049,7 @@ impl Held<'_> {
                     disk::Polled::Ready(mut running) => {
                         // Nothing the one before said counts for this one.
                         signals.take(wait_until(note, 0, clock()).unwrap_or(0));
-                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI);
+                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI | BIT_PEARL);
                         #[cfg(feature = "stick-save")]
                         if signals.consume(BIT_SWITCH) && let Some(reports) = &mut self.reports {
                             reports.hear();

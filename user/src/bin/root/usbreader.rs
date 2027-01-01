@@ -256,7 +256,7 @@ impl Reports {
     /// copied once and the copy is checked against what is known of the disk; `usbread` is ended, which is a
     /// planned end and counts against nobody; the driver is asked for a read-only range of exactly that
     /// partition; and a file service is started in `usbread`'s place, on nothing but that range. `false`: it
-    /// is not served, and the stick makes way for another.
+    /// is not served, and the stick makes way for another. `true` is also the answer of "not Pearl": `usbread` goes on.
     pub(super) fn pearl(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
         let served = self.pearl_served(boot, running, alive, note, bit)?;
         if !served {
@@ -280,7 +280,8 @@ impl Reports {
         running.place_page = none;
         if words[0] == nacre_stick::pearl::NOT_PEARL {
             // A FAT stick (or one that is refused by `usbread` itself): what only a Pearl partition needs is given up, so that
-            // an ordinary stick holds no more places than before.
+            // an ordinary stick holds no more places than before once it is classified. While `usbread` starts and reads the peak is as
+            // before this step (they are made with the driver: its clients endpoint is deleted when it has started, and only it derives badges).
             for held in [core::mem::replace(&mut running.handover, none), running.take_ranger()] {
                 if held != none {
                     delete(held).map_err(|_| "could not delete")?;
