@@ -45,6 +45,7 @@ fn main(argument: usize) {
     // SAFETY: the shell starts this program with a start block or with 0.
     let start = unsafe { start::adopt(argument) };
     let name = named(start.as_ref());
+    nacre_wasm_runner::command::give_generator(start.as_ref());
     let code = match (setup(), arguments(start.as_ref(), &name), folder_parts(start.as_ref(), &["component"]), component(start.as_ref())) {
         (Ok(engine), Ok(args), Ok(parts), Ok(bytes)) => match classify(bytes) {
             // The shell has said it in words; the engine below checks the version and the processor itself.

@@ -63,13 +63,23 @@ pub fn arguments(start: Option<&nacre_start::Start<'_>>, name: &str) -> Result<V
     }
 }
 
-/// Nacre's generator, the only source of `random_get` (the owner's decision of 2027-01-01): the whole buffer, or `false`. The capability is
-/// the read-only capability in the slot `abi::boot::ENTROPY_SLOT` (2; the runner does not depend on `abi`, and the shell gives it that slot
-/// when it starts the runner). With none, or a generator that is not seeded, this fails and nothing weaker is given.
-const ENTROPY_SLOT: u64 = 2;
+/// Where the generator is in this program's table: the slot of the start block's handle of the kind `ENTROPY` (`give_generator`), or none.
+static GENERATOR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Says where the generator is: the handle `entropy` of the kind `nacre_start::kind::ENTROPY`, read only, which the shell gives every
+/// program with a start block (the owner's decision of 2027-01-01). With none the draws fail.
+pub fn give_generator(start: Option<&nacre_start::Start<'_>>) {
+    let slot = start.and_then(|s| s.handle_of("entropy", nacre_start::kind::ENTROPY)).map_or(u64::MAX, |h| h.slot);
+    GENERATOR.store(slot, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Nacre's generator, the only source of `random_get`: the whole buffer, or `false`. With no generator handle, or one that is not seeded, this
+/// fails and nothing weaker is given.
 fn generator(out: &mut [u8]) -> bool {
-    nacre_rt::entropy::fill(ENTROPY_SLOT, out).is_ok()
+    match GENERATOR.load(core::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => false,
+        slot => nacre_rt::entropy::fill(slot, out).is_ok(),
+    }
 }
 
 /// One line for the person, on a line of its own (what the module wrote is cleaned away first), and escaped.
