@@ -319,9 +319,10 @@ result will probably not fit the 4 MiB an output holds. When the memory runs out
 **Its output is not like other data.** The runner runs a compiled file as native code is run, trusting the compiler that
 made it: a compiler led astray by a hostile input could make a file that, run, does whatever the rights of **that later
 run** allow, whatever the component itself could have done. Loading checks that a compiled file fits this Wasmtime and its
-settings, not that its contents are sound: **a damaged or forged file is not reliably refused.** So the system never keeps
-or shares a compiled file by itself: one exists because a person asked for it, and is run because a person runs it, with
-the rights given then.
+settings, not that its contents are sound: **a damaged or forged file is not reliably refused.** So the system never shares
+a compiled file, and (this replaces "never keeps or shares a compiled file by itself", which the owner reversed on 2026-12-31,
+`design-wasm-direct.md` D9) it keeps one by itself only after a person's own `run` of that `.wasm` or a policy yes, in the
+shell's sealed store in `.nacre`, and runs it only with the rights given at each start.
 
 ## 10. S2, files (in progress)
 

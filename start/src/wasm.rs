@@ -53,8 +53,6 @@ pub struct Compiled<'a> {
 /// Why a compiled file is not one this runner takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Misfit<'a> {
-    /// A core module, which the runner does not run (WASI 0.1 is a later stage).
-    Module,
     /// Made for another processor than the runner's.
     Processor(Compiled<'a>),
     /// Made by another Wasmtime.
@@ -148,11 +146,8 @@ fn version(bytes: &[u8]) -> Option<&str> {
 }
 
 impl<'a> Compiled<'a> {
-    /// Whether the runner takes this file: for its Wasmtime, its processor and a component.
+    /// Whether the runner takes this file: for its Wasmtime and its processor. A component (WASI 0.3) and a core module (WASI 0.1, `wasi_snapshot_preview1`) are both taken; `component` says which one the runner starts.
     pub fn fits(&self) -> Result<(), Misfit<'a>> {
-        if !self.component {
-            return Err(Misfit::Module);
-        }
         if !self.pulley64 {
             return Err(Misfit::Processor(*self));
         }
@@ -192,7 +187,6 @@ impl fmt::Display for Safe<'_> {
 impl fmt::Display for Misfit<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Misfit::Module => f.write_str("this is a compiled WebAssembly core module: only components run (WASI 0.3), a module does not yet"),
             Misfit::Processor(made) if made.pulley32 => {
                 f.write_str("this file was compiled for 32-bit Pulley; this machine runs 64-bit Pulley (")?;
                 f.write_str(PROCESSOR)?;
@@ -219,5 +213,5 @@ impl fmt::Display for Misfit<'_> {
 /// What is said of a WebAssembly file that has not been compiled: what to do with it today.
 pub const PLAIN: &str = "this is a WebAssembly file that is not compiled, and Nacre does not compile it yet: compile it on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance), and run the .cwasm file it makes";
 
-/// A plain WebAssembly core module needs the same, and says it will not run as one.
-pub const PLAIN_MODULE: &str = "this is a WebAssembly core module that is not compiled; only components (WASI 0.3) run, and they are compiled on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance)";
+/// A plain WebAssembly core module needs the same, and does not run yet either way (WASI 0.1 comes with a later change).
+pub const PLAIN_MODULE: &str = "this is a WebAssembly core module that is not compiled; compiled core modules (WASI 0.1) do not run yet; components (WASI 0.3) do, and they are compiled on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance)";

@@ -21,6 +21,8 @@ use std::time::Instant;
 #[path = "../../../wasm/engine/src/config.rs"]
 mod config;
 mod count;
+#[path = "../../../wasm/engine/src/kind.rs"]
+mod filekind;
 #[allow(unsafe_code)]
 mod hooks;
 #[allow(unsafe_code)]
@@ -37,7 +39,9 @@ fn least_heap(length: usize, functions: usize) -> usize {
 const PROGRAM: usize = 6 << 20;
 
 fn compile(wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
-    wasmtime::Engine::new(&config::config()?)?.precompile_component(wasm)
+    let engine = wasmtime::Engine::new(&config::config()?)?;
+    // A core module (WASI 0.1) or a component (WASI 0.3), told by the header as the compiler tool does.
+    if filekind::is_component(wasm) { engine.precompile_component(wasm) } else { engine.precompile_module(wasm) }
 }
 
 /// The most characters of a compiler's error that are said.

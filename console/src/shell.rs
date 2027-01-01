@@ -57,7 +57,7 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
 /// And where there are both.
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
-run --mem 8M </path> with that much memory, not 2 MiB
+run --mem 8M </path> with that much memory, not 2 MiB; 56M at most
 run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
@@ -220,8 +220,11 @@ fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> 
 /// The least and the most `--mem` may ask for.
 pub const MEM_LEAST: u64 = 64 << 10;
 /// The shell's own budget, which a program's comes out of, is 16 MiB, or 64 on
-/// a machine with much memory: what a smaller one cannot give, the start says.
-pub const MEM_MOST: u64 = 64 << 20;
+/// a machine with much memory. What the shell holds comes out of it too, the
+/// program's file while it starts among it: 56 MiB leaves room for a file of a few
+/// MiB (52 with `--input` and `--output`), though a very small program could have
+/// had a little more. What cannot be given now, the start says.
+pub const MEM_MOST: u64 = 56 << 20;
 /// The most a policy file's `memory` gives: more is asked for by the person,
 /// with `--mem`.
 pub const POLICY_MEM_MOST: u64 = 16 << 20;
@@ -743,7 +746,7 @@ impl ParseError {
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
-            ParseError::Size => "not a size; --mem 8M, from 64K to 64M",
+            ParseError::Size => "not a size; --mem 8M, from 64K to 56M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (the year 1970 to 2261)",
             ParseError::Zone => "not a zone; date zone +01:00, -05:30, utc or none",
         }
@@ -1185,6 +1188,11 @@ pub trait System: Write {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str));
     /// Starts a program and returns its number.
     fn run(&mut self, name: &str) -> Result<u32, RunError>;
+    /// The memory the shell could give now, in MiB, said with a start that it had no room for; none where nobody can tell.
+    fn free_mib(&mut self) -> Option<usize> {
+        None
+    }
+
     /// Starts a program of a file, or one with arguments or memory of its
     /// own choosing, and returns its number. One that could not be started
     /// says why.
@@ -1382,14 +1390,14 @@ pub fn execute(
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(failed) => outcome(system, Err(failed)),
+            Err(failed) => not_started(system, failed),
         },
         Ok(Command::Policy(asked)) => match system.policy(asked) {
             Ok(number) => {
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(failed) => outcome(system, Err(failed)),
+            Err(failed) => not_started(system, failed),
         },
         Ok(Command::End(number)) => match system.end(number) {
             Ok(()) => writeln!(system, "ended {number}"),
@@ -1440,6 +1448,26 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
         Err(Failure::Reported) => Ok(()),
     }
+}
+
+/// What follows a refusal for memory: how much there is, and what else is paid for out of it.
+pub struct FreeNow(pub usize);
+
+impl core::fmt::Display for FreeNow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, ". {} MiB of the shell's memory is free now: running programs, the program's file, --input and --output come out of the same memory", self.0)
+    }
+}
+
+/// Why `run` started nothing. Every refusal for memory says how much is free, from wherever it came.
+fn not_started(system: &mut impl System, failed: Failure) -> core::fmt::Result {
+    if let Failure::Said(why) = failed
+        && why.starts_with("no room")
+        && let Some(free) = system.free_mib()
+    {
+        return complain(system, format_args!("{why}{}", FreeNow(free)));
+    }
+    outcome(system, Err(failed))
 }
 
 /// Prints a line that says something went wrong.
