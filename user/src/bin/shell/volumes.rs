@@ -429,6 +429,9 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
     if at == 0 && there.pool {
         return Ok(Place::Pool);
     }
+    if there.pearl == Some(at) {
+        return Ok(Place::Pearl { called });
+    }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));
     };
