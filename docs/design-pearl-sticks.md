@@ -451,7 +451,7 @@ and folders of it handed to programs, each with the conditions the PS2c pull req
 engine hides the name `.nacre` wherever it is in a tree handed to a program (`wasm/engine/src/path.rs`, `HIDDEN`), whichever volume the tree is
 of. A stick's `.nacre` is an ordinary folder for every shell command and is never read as the owner's list, policies, translations or
 settings (those are read through the shell's own pool grant, 2b's boot step checks it), so **whether a program handed a stick folder may see a
-`.nacre` in it is a decision of PS2c**: hiding it there hides the stick owner's data; showing it leaves the engine with no hidden name on a stick.
+`.nacre` in it is a decision of PS2c**, taken in its third part (below: hidden, on the stick as on the pool): hiding it there hides the stick owner's data; showing it leaves the engine with no hidden name on a stick.
 
 ### 10.2 Tests
 

@@ -997,8 +997,9 @@ fn a_full_list_of_changed_names_says_that_there_are_more() {
     assert_eq!(names(&mut fs, 4), (vec!["a".into(), "b".into(), "c".into()], Listed::All));
 }
 
-/// What a copy that did not finish leaves: the shell makes the new file in a transaction of its own (`Incoming`), and when the stick it
-/// reads from is pulled it aborts that one. The file that was there is whole, nothing of the new one is, and the free blocks are what they were.
+/// What the open transaction of a copy that did not finish leaves (`Incoming` aborts it, and then removes the temporary, whose earlier
+/// pieces it committed every 512 KiB: that part is the boot's, where the pieces are real): the file that was there is whole, nothing of the
+/// new one is, and the free blocks are what they were.
 #[test]
 fn an_aborted_copy_leaves_the_older_file_whole_and_the_free_blocks_as_they_were() {
     let mut fs = fresh(2048);

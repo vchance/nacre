@@ -7299,7 +7299,7 @@ def run_made_stick(machine, name, log, timeout):
 
 # PS2a (docs/design-pearl-sticks.md 5): a stick that `nacre-fs mkstick` made, with a file put in its Pearl partition on the host, is
 # plugged into the running `full` kernel as a data stick, which is an image file on the runner. The shell lists it as a Pearl volume,
-# lists its folder and shows a file; what would write to it, copy from it or run from it is refused; pulled, it is gone. The image is
+# lists its folder and shows a file; what would write to it is refused, and a copy from it goes to the pool (a copy cut off by pulling the stick leaves the older file whole); pulled, it is gone. The image is
 # the same byte for byte after the boot, and its partition passes `nacre-fs check` before and after.
 PEARL_READ_TEXT = b"read from a Pearl stick\n"
 
@@ -7308,7 +7308,7 @@ def pearl_read_machine():
     machine = full_stick_machine("x86-full-pearl-read", "full", "")
     return dict(machine, runner=run_pearl_read,
                 note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
-                     "writing, copying from it and running from it are refused; pulled, it is gone; the image is not changed")
+                     "writing is refused, copying from it goes to the pool and one cut off by pulling the stick leaves nothing; pulled, it is gone; the image is not changed")
 
 
 def run_pearl_read(machine, name, log, timeout):
@@ -7446,7 +7446,7 @@ def run_pearl_read(machine, name, log, timeout):
             # A copy from the stick goes to the pool: read through the stick's service, written through the pool's.
             answered(f"copy {volume}hello.txt copied.txt", ["copied ", "bytes from"], absent=("Pearl stick cannot",))
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
-            answered(f"copy {volume}missing.txt other.txt", [], absent=("copied ",))
+            answered(f"copy {volume}missing.txt other.txt", [volume.rstrip(":"), "no such file or folder"], absent=("copied ",))
             answered("files", ["copied.txt"], absent=("other.txt",))
             answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
             # A program of the stick is read once, whole, and started from what was read; not from its `.nacre`, and not a file that is none.
@@ -7465,13 +7465,14 @@ def run_pearl_read(machine, name, log, timeout):
             until(USB_GONE, gone + 1)
             prompt_after(output, wait, serial, mark, line)
             cut = output()[mark:]
-            if "copied " in cut.replace(line, ""):
-                raise OSError(f"the copy was said to be finished: {cut[-400:]!r}")
+            after = cut.split(" KiB", 1)[1] if " KiB" in cut else ""
+            if "copied " in cut.replace(line, "") or volume.rstrip(":") not in after:
+                raise OSError(f"the cut copy was not said as an error of the stick: {cut[-500:]!r}")
             time.sleep(3.5)
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
             answered("files", ["copied.txt"], absent=(".incoming-", "big.bin"))
             answered(f"files {volume}", ["no volume"])
-            answered(f"copy {volume}hello.txt again.txt", [], absent=("copied ",))
+            answered(f"copy {volume}hello.txt again.txt", ["no volume"], absent=("copied ",))
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
             answered("files", [], absent=("again.txt",))
         except OSError as error:
