@@ -48,6 +48,9 @@ pub(super) const BADGE: u64 = nacre_blk::CLIENT_BADGE;
 const SILENT_NS: u64 = 150_000_000_000;
 /// Its bit on the drivers' notification of life (`usbdisk` has bit 1).
 const BIT_ALIVE: u64 = 2;
+
+/// The stick file services this boot has started (instances are counted from 1).
+static STICK_SERVICES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// `usbread`'s budget: its image, stack, buffers and the FAT code's lists.
 const PAGES: usize = 1024;
 /// The file service of a stick's Pearl partition, in `usbread`'s place: a heap of 4 MiB (`STICK_HEAP_BYTES` in
@@ -369,6 +372,13 @@ impl Reports {
     #[inline(never)]
     fn start_service(&mut self, boot: &Boot, running: &mut Running, range: u64, alive: u64) -> Option<(u64, u64, u64)> {
         use user::files::wiring;
+        // Each stick's service is its own instance in this boot: the numbers of the grants a service makes are made from it, and a service
+        // that starts after a replug must not make the number that an older program may still hold (`docs/design-pearl-sticks.md`, PS2c part 3).
+        let instance = STICK_SERVICES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if instance > nacre_supervise::FILES_MAX_INSTANCE {
+            println!("root: usb: this boot has started as many stick file services as it can number");
+            return None;
+        }
         let endpoint = create_endpoint(BUDGET).ok()?;
         let node = derive(endpoint, ALL, 0).ok();
         let grants = derive(endpoint, SEND | GRANT, 0).ok();
@@ -385,7 +395,7 @@ impl Reports {
             give(range, 3, READ, 0),
             give(alive, wiring::ALIVE, SIGNAL, BIT_ALIVE),
         ];
-        let argument = wiring::argument(wiring::ROLE_DISK_STICK, 1);
+        let argument = wiring::argument(wiring::ROLE_DISK_STICK, instance);
         let started = start_on_kept(boot, "files", argument, &gives, STICK_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // Nothing but the service keeps a capability that receives on its endpoint.
         for held in [endpoint, node, running.handover] {
