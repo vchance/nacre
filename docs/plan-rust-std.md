@@ -408,6 +408,12 @@ and `unicode-ident` were compiled before the stop (as the build's output showed)
 compiler runs too. A tool that is to build unchanged has no `libc`, `rustix`, `errno`, `nix` or the like in its tree for a
 system that is not Windows, and no crate that asks for one.
 
+**The lock file decides, for one crate.** The stop came from the archive's old lock: `terminal_size` 0.4.0 in it takes `rustix` on
+every system that is not Windows. A current release (0.4.4) takes it on `unix` only. `cargo tree` for `x86_64-unknown-none` (a
+system that is neither `unix` nor Windows, as Nacre is) with a current lock gives hexyl no `rustix`, `errno` or `linux-raw-sys`;
+its own dependency on `libc` stays, and `libc` is compiled for Nacre already by `std`. So hexyl may build with a current lock
+(not its own), which has not been tried.
+
 **Two more things of that lock**, found on the way and not about Nacre: the archive's lock file is the author's, made long
 before, and has one crate under the licence `Unicode-DFS-2016` (`unicode-ident` 1.0.13, which `deny.toml` does not allow; it
 allows `Unicode-3.0`) and `anyhow` 1.0.91 with an open unsoundness advisory (RUSTSEC-2026-0190). A tool is taken with a lock
