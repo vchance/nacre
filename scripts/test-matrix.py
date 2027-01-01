@@ -8520,7 +8520,9 @@ def run_posix(machine, name, log, timeout):
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
             problems.append("`library deny` did not read a program of 8 MiB")
-    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
+    floor = FULL_USB_PLACES if what in ("plugin", "policy") else machine["places"][1][0]
+    problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
     if stick:
