@@ -64,7 +64,7 @@ fn the_old_build_and_this_one_share_a_pool() {
     run(&work, tool, &["info", path]);
     run(&work, tool, &["ls", path]);
     for (commit, text) in &versions {
-        run(&work, tool, &["ls", path, "/", &format!("@{commit}")]);
+        run(&work, tool, &["ls", path, &format!("@{commit}")]);
         assert_eq!(run(&work, tool, &["cat", path, "hello.txt", &format!("@{commit}")]), text.as_bytes());
     }
     std::fs::write(work.join("from-old"), b"put by the old build\n").unwrap();
