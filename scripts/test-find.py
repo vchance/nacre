@@ -55,6 +55,26 @@ class Find(unittest.TestCase):
         self.assertEqual(find(text, "demo exited with code 0"), -1)
         self.assertGreater(matrix.loose_find(text, "demo exited with code 0"), 0)
 
+    def test_the_kernel_ends_the_open_line_before_its_own(self):
+        # CAN, the plain colours and a line's end come before the kernel's line (docs/terminal.md).
+        text = "fetch: https://10.0.2.2:1 ref\x18\x1b[0m\n[kernel] tick 5\nused: the server refused the connection\n"
+        want = "fetch: https://10.0.2.2:1 refused: the server refused the connection"
+        self.assertEqual(find(text, want), len(text) - 1)
+        for preamble in ("\x18\x1b[0m\n", "\x1b[0m\n", "\n", "\x18\n", ""):
+            text = "fetch: https://10.0.2.2:1 ref" + preamble + "[kernel] tick 5\nused: the server refused the connection\n"
+            self.assertEqual(find(text, want), len(text) - 1, repr(preamble))
+
+    def test_programs_that_write_to_the_log_are_pieces(self):
+        for word in ("nvme: ", "igb: ", "usbnet: ", "console: "):
+            text = "the list is cut he" + word + "x\nre for a while\n"
+            self.assertEqual(find(text, "the list is cut here for a while"), len(text) - 1, word)
+
+    def test_a_number_is_a_whole_number_in_a_line_that_says_it(self):
+        said = matrix.posix_said
+        self.assertEqual(find("1 check exited with code 126\n", said(1, "check", 1)), -1)
+        self.assertEqual(find("17 check exited with code 7\n", said(7, "check", 7)), -1)
+        self.assertEqual(find("\n7 check exited with code 7\n", said(7, "check", 7)), 27)
+
     def test_it_begins_from_start(self):
         text = "wanted line here\n" + "wanted line here\n"
         self.assertEqual(find(text, "wanted line here", 17), 33)
