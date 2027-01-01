@@ -565,7 +565,7 @@ fn a_listing_read_as_rust_std_reads_it_finds_every_name_from_any_buffer() {
                 len += 24;
             }
         }
-        assert_eq!(names, ["a", "sub-with-a-longer-name", "z"], "a buffer of {first} bytes to begin with");
+        assert_eq!(names, [".", "..", "a", "sub-with-a-longer-name", "z"], "a buffer of {first} bytes to begin with");
     }
 }
 
@@ -600,10 +600,11 @@ fn a_directory_is_listed_from_any_cookie() {
         }
         assert!(names.len() > before, "a buffer with room for none");
     }
-    assert_eq!(names.len(), 150);
-    assert!(names.windows(2).all(|w| w[0] < w[1]));
-    // A cookie that is not where the last call stopped is a start from the top, skipping that many.
-    assert_eq!(h.fd_readdir(&mut Mem(&mut v), 3, buf, 24 + 4, 100, 4), Ok(()));
+    assert_eq!(names[..2], [".", ".."]);
+    assert_eq!(names.len(), 152);
+    assert!(names[2..].windows(2).all(|w| w[0] < w[1]));
+    // A cookie that is not where the last call stopped is a start from the top, skipping that many (the two dots first).
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), 3, buf, 24 + 4, 102, 4), Ok(()));
     assert_eq!(&v[buf as usize + 24..buf as usize + 28], b"f100");
     // A file is not a directory.
     let fd = open(&mut h, &mut v, "f001", 0, rights::FD_READ).unwrap();
@@ -633,7 +634,13 @@ fn the_time_of_day_and_what_is_not_given_are_said_plainly() {
     assert_eq!(h.proc_raise(9), Err(e::NOTSUP));
     assert_eq!(h.proc_raise(99), Err(e::INVAL));
     assert_eq!(h.fd_fdstat_set_flags(1, 4), Err(e::NOTSUP));
-    assert_eq!(h.fd_filestat_set_times(1), Err(e::NOTSUP));
+    assert_eq!(h.fd_filestat_set_times(1, 0), Err(e::NOTSUP));
+    // The flags are looked at first: a time both given and taken from the clock, or a bit that is none, is inval.
+    for bad in [3u32, 12, 7, 15, 16] {
+        assert_eq!(h.fd_filestat_set_times(1, bad), Err(e::INVAL), "flags {bad}");
+        assert_eq!(h.path_filestat_set_times(1, bad), Err(e::INVAL), "flags {bad}");
+    }
+    assert_eq!(h.path_filestat_set_times(1, 5), Err(e::NOTSUP));
 }
 
 #[test]
@@ -751,4 +758,94 @@ fn arguments_and_environment_are_copied_inside_the_memory_or_refused() {
     let mut none: Vec<u8> = Vec::new();
     assert_eq!(h.args_sizes_get(&mut Mem(&mut none), 0, 4), Err(e::FAULT));
     assert_eq!(h.fd_write(&mut Mem(&mut none), 1, 0, 0, 0, None), Err(e::FAULT));
+}
+
+#[test]
+fn a_listing_gives_the_dots_and_the_numbers_filestat_gives() {
+    let _alone = alone();
+    let fake = Fake::new();
+    fake.add("a", b"x");
+    let mut h = host(&fake, &[("/in", false)]);
+    let mut v = vec![0u8; SIZE];
+    let ino = |v: &[u8]| u64::from_le_bytes(v[8..16].try_into().unwrap());
+    assert_eq!(h.fd_filestat_get(&mut Mem(&mut v), 3, 0), Ok(()));
+    let folder = ino(&v);
+    let file = open(&mut h, &mut v, "a", 0, rights::FD_READ).unwrap();
+    assert_eq!(h.fd_filestat_get(&mut Mem(&mut v), file, 0), Ok(()));
+    let of_file = ino(&v);
+    assert_ne!(folder, of_file);
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), 3, 1000, 400, 0, 4), Ok(()));
+    let used = u32_at(&v, 4) as usize;
+    let (mut at, mut seen) = (1000usize, Vec::new());
+    while at < 1000 + used {
+        let n = u32_at(&v, at + 16) as usize;
+        let name = String::from_utf8(v[at + 24..at + 24 + n].to_vec()).unwrap();
+        let (next, number, kind) = (u64::from_le_bytes(v[at..at + 8].try_into().unwrap()), u64::from_le_bytes(v[at + 8..at + 16].try_into().unwrap()), v[at + 20]);
+        seen.push((name, next, number, kind));
+        at += 24 + n;
+    }
+    // `..` is the folder itself: it says nothing of what is outside the folder handed over.
+    assert_eq!(seen, [(".".to_string(), 1, folder, 3), ("..".to_string(), 2, folder, 3), ("a".to_string(), 3, of_file, 4)]);
+    // From the cookie of `..`, the names of the folder go on; from the cookie of `.`, `..` does.
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), 3, 1000, 400, 2, 4), Ok(()));
+    assert_eq!(u32_at(&v, 4), 24 + 1);
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), 3, 1000, 24 + 2, 1, 4), Ok(()));
+    assert_eq!(&v[1024..1026], b"..");
+}
+
+#[test]
+fn truncating_is_a_right_of_the_folder_given_for_writing_and_once_given_up_it_is_gone() {
+    let _alone = alone();
+    let fake = Fake::new();
+    // The second folder is made by `host`, so the file is added after it.
+    let mut h = host(&fake, &[("/in", true), ("/ro", false)]);
+    fake.add("a", b"hello");
+    let mut v = vec![0u8; SIZE];
+    let rights_of = |h: &mut Host, v: &mut Vec<u8>, fd: u32| {
+        assert_eq!(h.fd_fdstat_get(&mut Mem(v), fd, 0), Ok(()));
+        (u64::from_le_bytes(v[8..16].try_into().unwrap()), u64::from_le_bytes(v[16..24].try_into().unwrap()))
+    };
+    let (b3, i3) = rights_of(&mut h, &mut v, 3);
+    let (b4, _) = rights_of(&mut h, &mut v, 4);
+    assert!(b3 & rights::PATH_FILESTAT_SET_SIZE != 0 && b4 & rights::PATH_FILESTAT_SET_SIZE == 0, "only the folder for writing has it");
+    assert!(b3 & rights::FD_FILESTAT_SET_SIZE == 0, "a folder has no right to set its own size");
+    let sub = text(&mut v, 4000, "sub");
+    assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, sub), Ok(()));
+    let truncate_through = |h: &mut Host, v: &mut Vec<u8>, fd: u32| {
+        let p = text(v, 4000, "a");
+        let r = h.path_open(&mut Mem(v), fd, p, (8, 0), rights::FD_WRITE, 100);
+        if r.is_ok() {
+            let opened = u32_at(v, 100);
+            assert_eq!(h.fd_close(opened), Ok(()));
+        }
+        r
+    };
+    // Before it is given up: what is opened through the folder, `.` or a name, has it too, and truncating works through it.
+    for name in [".", "sub"] {
+        let again = open(&mut h, &mut v, name, 2, rights::FD_READ).unwrap();
+        let (base, _) = rights_of(&mut h, &mut v, again);
+        assert!(base & rights::PATH_FILESTAT_SET_SIZE != 0, "{name}");
+        if name == "." {
+            assert_eq!(truncate_through(&mut h, &mut v, again), Ok(()));
+        }
+        assert_eq!(h.fd_close(again), Ok(()));
+    }
+    // Giving up the right that a file inherits leaves the folder's own.
+    let inherit = i3 & !rights::FD_FILESTAT_SET_SIZE;
+    assert_eq!(h.fd_fdstat_set_rights(3, b3, inherit), Ok(()));
+    let fd = open(&mut h, &mut v, "a", 8, rights::FD_WRITE).unwrap();
+    assert_eq!(h.fd_close(fd), Ok(()));
+    // Giving up the folder's own, and only it (what is inherited stays as it was): truncating fails, and the right does not come back.
+    assert_eq!(h.fd_fdstat_set_rights(3, b3 & !rights::PATH_FILESTAT_SET_SIZE, inherit), Ok(()));
+    assert_eq!(open(&mut h, &mut v, "a", 8, rights::FD_WRITE), Err(e::NOTCAPABLE));
+    assert_eq!(h.fd_fdstat_set_rights(3, b3, inherit), Err(e::NOTCAPABLE));
+    // Opening the folder again, as `.` or by a name, does not bring it back: what is opened has it only if the folder it was opened through does.
+    for name in [".", "sub"] {
+        let again = open(&mut h, &mut v, name, 2, rights::FD_READ).unwrap();
+        let (base, inherited) = rights_of(&mut h, &mut v, again);
+        assert!(base & rights::PATH_OPEN != 0 && inherited != 0, "it is a folder with rights, {name}");
+        assert_eq!((base | inherited) & rights::PATH_FILESTAT_SET_SIZE, 0, "{name}");
+        assert_eq!(truncate_through(&mut h, &mut v, again), Err(e::NOTCAPABLE), "{name}");
+        assert_eq!(h.fd_close(again), Ok(()));
+    }
 }
