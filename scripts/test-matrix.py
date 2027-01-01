@@ -9389,7 +9389,10 @@ def wasm_wasi1_machine():
     compiled module of wasm-guests/wasi1 (wasm32-wasip1) handed over. Its arguments and exit status, the folders it was given and no
     other, paths that leave, rights that only narrow, pointers and iovecs that are wrong, the time of day that is not given, the sleep,
     the console, and a module that asks for what it is not given, refused by name before any of it runs."""
-    return dict(shell_files_machine(), name="x86-full-wasm-wasi1", runner=run_wasm_wasi1, timeout=900, what="wasi1", wasm=True,
+    machine = shell_files_machine()
+    # A CPU with RDSEED seeds the generator: the default (qemu64) has no source, and the generator then answers NotReady.
+    machine["command"] = machine["command"] + ["-cpu", "max"]
+    return dict(machine, name="x86-full-wasm-wasi1", runner=run_wasm_wasi1, timeout=900, what="wasi1", wasm=True, entropy=("seed", "generator"),
                 note="a compiled core module (WASI 0.1): the folders it was given and no others, wrong pointers are an errno, nothing given is asked for in vain")
 
 
@@ -9448,10 +9451,10 @@ def run_wasm_wasi1(machine, name, log, timeout):
         (["w1: argument 2: [7]", "exited with code 7", "> "], f"{folders} fs\r"),
         (WASI1_FS + ["exited with code 0", "> "], f"{run} hostile\r"),
         (WASI1_HOSTILE + ["exited with code 0", "> "], f"{run} time\r"),
-        # One line to the person at the first ask for the time of day, one for the first random numbers (notsup both), and the answers.
+        # One line to the person at the first ask for the time of day (notsup), and the random numbers, which the seeded generator gives.
         (["w1: monotonic: ok", "w1: monotonic moves: true", "wasi1.cwasm: this program asked for the time of day, which no program is given yet",
           "w1: time of day: 58", "w1: time of day again: 58", "w1: process time: 58", "w1: a clock that is not one: 28",
-          "w1: random numbers: 0", "w1: random numbers again: 0", "w1: random numbers of nothing: 0", "w1: the two draws differ: true",
+          "w1: random numbers: ok", "w1: random numbers again: ok", "w1: random numbers of nothing: ok", "w1: the two draws differ: true",
           "exited with code 0", "> "], f"{run} sleep\r"),
         (["w1: slept at least 60 ms: true", "exited with code 0", "> "], f"{folders} std\r"),
         (["w1: std HashMap: 1", 'w1: std read /in/a: Ok("first line")', "w1: std write /out/w: true", 'w1: std read /out/w: "via std"', "w1: std write /in/x: true",
