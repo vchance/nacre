@@ -524,16 +524,16 @@ def wasm_own_problems():
 # dependency that leads out of the repository, or to another crate of ours (a driver, `font`, the other `ring`), is a change of this
 # list and is seen in review.
 OWN_CRATES = {"nacre-rt": "rt", "nacre-net": "net", "nacre-tlswire": "tlswire", "nacre-ring": "ring", "nacre-sha256": "sha256",
-              "abi": "abi", "loader": "loader"}
+              "abi": "abi", "loader": "loader", "nacre-timerule": "timerule"}
 # What the `wasm` runner is made with: `nacre-rt` and what it uses, and `nacre-start` (the bytes of a start block); not the TLS wire crate.
-WASM_OWN_CRATES = {**{k: v for k, v in OWN_CRATES.items() if k != "nacre-tlswire"}, "nacre-start": "start"}
+WASM_OWN_CRATES = {**{k: v for k, v in OWN_CRATES.items() if k not in ("nacre-tlswire", "nacre-timerule")}, "nacre-start": "start"}
 OWN_PACKAGE_KEYS = {"name", "version", "edition", "description", "license", "publish", "rust-version", "authors", "repository"}
 OWN_TABLES = {"package", "lib", "dependencies", "dev-dependencies", "features", "lints"}
 OWN_LIB_KEYS = {"name", "test", "bench", "doctest"}
 
 
 def path_crate_problems(label="tls", folder=None, lock_path=None, crates=None):
-    """The seven crates of ours that `tls` is made with (OWN_CRATES; `path` dependencies of `tls/Cargo.toml`, and theirs): each at its
+    """The eight crates of ours that `tls` is made with (OWN_CRATES; `path` dependencies of `tls/Cargo.toml`, and theirs): each at its
     folder, with `[lib]` of at most a name and test and bench switches (no `path`, no `proc-macro`), no build script, no patch, no
     build-dependency, no `[target]` table, no other table, `publish = false`, a license, and path dependencies only to the others."""
     folder = folder or TLS
