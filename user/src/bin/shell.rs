@@ -2214,6 +2214,8 @@ const ACROSS: &str = "rename is within one volume: copy it, look at the copy, th
 /// What is refused of a stick's Pearl partition for now: libraries are not handed to programs, and nothing is written to it.
 const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: a Pearl stick's libraries are not handed to programs; copy them to the pool with copy";
 const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
+/// Whether this kernel writes a Pearl stick at all (`pearl-writes`).
+const PEARL_WRITES: bool = cfg!(feature = "pearl-writes");
 
 impl Jobs {
     fn sources(&self) -> volumes::Sources {
@@ -2392,6 +2394,10 @@ impl Jobs {
             Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
             None => false,
         };
+        let to_pearl = match to {
+            Some(name) => matches!(self.place(name, "")?, Place::Pearl { .. }),
+            None => false,
+        };
         let place = match at.volume {
             Some(name) => self.place(name, at.path)?,
             None if changes => self.usual()?,
@@ -2404,7 +2410,10 @@ impl Jobs {
         }
         let interrupt = self.interrupt;
         match place {
-            Place::Pearl { .. } if changes || to.is_some() => return Err(Refusal::Said(PEARL_READ_ONLY)),
+            // Only the build of the Pearl stick's writes changes a Pearl stick (`docs/design-pearl-sticks.md` 7.1); the others refuse, as they did.
+            Place::Pearl { .. } if !PEARL_WRITES && (changes || to.is_some()) => return Err(Refusal::Said(PEARL_READ_ONLY)),
+            // A rename to a name on another volume is a copy and a remove, which is not done as one.
+            Place::Pearl { .. } if to.is_some() && !to_pearl => return Err(Refusal::Said(ACROSS)),
             Place::Pearl { grant, .. } => {
                 self.read_names()?;
                 storage::run_on_stick(command, grant.slot(), interrupt, self)
@@ -2434,10 +2443,14 @@ impl Jobs {
     }
 
     fn copy_watched(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        let mut to_pearl: Option<volumes::PearlGrant> = None;
         match to.volume {
             Some(name) => {
-                if let Place::Pearl { .. } = self.place(name, to.path)? {
-                    return Err(Refusal::Said(PEARL_READ_ONLY));
+                match self.place(name, to.path)? {
+                    // Written through the stick's own service; read from the pool.
+                    Place::Pearl { grant, .. } if PEARL_WRITES => to_pearl = Some(grant),
+                    Place::Pearl { .. } => return Err(Refusal::Said(PEARL_READ_ONLY)),
+                    _ => {}
                 }
                 #[cfg(not(feature = "stick-save"))]
                 if let Place::Stick { called, .. } = self.place(name, to.path)? {
@@ -2460,14 +2473,21 @@ impl Jobs {
         self.files_there()?;
         self.read_names()?;
         self.unstopped()?;
+        let stick_dest = to_pearl.as_ref().map(volumes::PearlGrant::slot);
         let interrupt = self.interrupt;
         match place {
             // Read through the stick's own file service, written through the pool's: two grants, and nothing is written to the stick.
+            Place::Pearl { .. } if to_pearl.is_some() => Err(Refusal::Said("a file goes to a Pearl stick from the pool: copy it to the pool first")),
             Place::Pearl { grant, .. } => {
                 let stick = grant.slot();
-                self.attended(|shell| storage::copy(from.path, to, stick, FILES, interrupt, shell))
+                self.attended(|shell| storage::copy(from.path, to, stick, FILES, false, interrupt, shell))
             }
-            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, FILES, interrupt, shell)),
+            Place::Pool if stick_dest.is_some() => {
+                let stick = stick_dest.unwrap_or(FILES);
+                self.attended(|shell| storage::copy(from.path, to, FILES, stick, true, interrupt, shell))
+            }
+            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, FILES, false, interrupt, shell)),
+            Place::Stick { .. } if to_pearl.is_some() => Err(Refusal::Said("a file goes to a Pearl stick from the pool: copy it to the pool first")),
             Place::Stick { called, session } => {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }

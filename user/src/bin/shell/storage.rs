@@ -205,6 +205,14 @@ pub fn prefix(grant: u64) -> Result<String, Failure> {
     Ok(prefix)
 }
 
+/// The same for a service that may be a Pearl stick's.
+pub fn prefix_of(grant: u64, stick: bool) -> Result<String, Failure> {
+    let mut session = open(grant).map_err(|failure| if stick { stick_failure(failure) } else { failure })?;
+    let prefix = super::volumes::prefix(&mut session, stick);
+    let _ = session.close();
+    Ok(prefix)
+}
+
 /// Says that the file `name` in `folder` of the volume `v` (`NAME:`) is kept,
 /// and what to type; answers what is then left of the failure.
 pub fn say_kept(out: &mut impl Write, v: &str, folder: &str, name: &str) -> Failure {
@@ -334,7 +342,7 @@ pub fn stick_failure(failure: Failure) -> Failure {
     }
 }
 
-const STICK_GONE_READING: &str = "the stick was pulled out or failed: plug it in again to read it";
+const STICK_GONE_READING: &str = "the stick was pulled out or failed: plug it in again; what was written in its last seconds may be lost";
 const NO_ANSWER: &str = "the file system does not answer";
 
 fn run_in(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write, stick: bool) -> Result<(), Failure> {
@@ -908,19 +916,21 @@ fn said_of_source(error: Error, stick: bool) -> Failure {
 /// Copies the file at `from` of the file service behind `source` to `to` on the one behind `grant`, whole, or what was there stays. They
 /// are one service for a copy within the pool, and two for a copy from a Pearl stick (`source` is its grant, `grant` the pool's): the
 /// rules that keep a file from being its own copy are for one service alone.
-pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, to_stick: bool, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let one_service = source == grant;
-    // The pool's name is asked for before the source is opened: a failure of it leaves nothing open.
-    let pool = if one_service { None } else { Some(prefix(grant)?) };
-    let mut source_session = open(source).map_err(|failure| if one_service { failure } else { stick_failure(failure) })?;
-    let v_from = super::volumes::prefix(&mut source_session, !one_service);
+    // Which of the two services is a Pearl stick's (never both): a failure of it is said as the stick's.
+    let from_stick = !one_service && !to_stick;
+    // The destination's name is asked for before the source is opened: a failure of it leaves nothing open.
+    let pool = if one_service { None } else { Some(prefix_of(grant, to_stick)?) };
+    let mut source_session = open(source).map_err(|failure| if from_stick { stick_failure(failure) } else { failure })?;
+    let v_from = super::volumes::prefix(&mut source_session, from_stick);
     let mut source = source_session;
     let v = pool.unwrap_or_else(|| v_from.clone());
     // Who a failure is said for: the source until the first thing is asked of the destination.
     let mut on_source = true;
     let done = (|| {
-        let file = source.lookup(ROOT_HANDLE, 0, from).map_err(|error| said_of_source(error, !one_service))?;
-        let stat = source.stat(file, 0).map_err(|error| said_of_source(error, !one_service))?;
+        let file = source.lookup(ROOT_HANDLE, 0, from).map_err(|error| said_of_source(error, from_stick))?;
+        let stat = source.stat(file, 0).map_err(|error| said_of_source(error, from_stick))?;
         if stat.kind != kind::FILE {
             return Err(Failure::Said("that is not a file"));
         }
@@ -968,7 +978,7 @@ pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt:
                         }
                         Err(failure) => failure,
                     },
-                    Err(error) => said_of_source(error, !one_service),
+                    Err(error) => said_of_source(error, from_stick),
                 }
             };
             incoming.abandon();
@@ -987,7 +997,11 @@ pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt:
         Ok(())
     })();
     let _ = source.close();
-    done.map_err(|failure| super::stick::said_on(out, if on_source { &v_from } else { &v }, failure))
+    done.map_err(|failure| {
+        // What the destination said, when it is a stick's service, is the stick's.
+        let failure = if to_stick && !on_source { stick_failure(failure) } else { failure };
+        super::stick::said_on(out, if on_source { &v_from } else { &v }, failure)
+    })
 }
 
 /// The pool, whose files are saved to a stick, read a piece at a time.
