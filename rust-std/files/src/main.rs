@@ -135,21 +135,28 @@ fn main() {
             println!("late: still here");
             return;
         }
-        // Random numbers from the generator the shell lends every program (docs/plan-rust-std.md, section 3): `fill_bytes` gives
-        // real bytes (and would panic without them), and a `HashMap` works.
-        Some("random") => {
+        // A `HashMap` works whether or not there is a seeded generator: its keys fall back to addresses (docs/plan-rust-std.md,
+        // section 10).
+        Some("map") => {
             use std::collections::HashMap;
+            let mut map = HashMap::new();
+            for i in 0..1000u32 {
+                map.insert(i, i * 2);
+            }
+            println!("map: {} {:?}", map.len(), map.get(&999));
+            return;
+        }
+        // Random numbers from the generator the shell lends every program: `fill_bytes` gives real bytes, or panics with a
+        // sentence that says why it cannot (the generator is not seeded on a machine with no source).
+        Some("random") => {
             use std::random::{Rng, SystemRng};
             let (mut a, mut b) = ([0u8; 100], [0u8; 100]);
             SystemRng.fill_bytes(&mut a);
             SystemRng.fill_bytes(&mut b);
             println!("random: draws differ: {}", a != b);
             println!("random: a draw of 100 bytes is not all zero: {}", a.iter().any(|&x| x != 0));
-            let mut map = HashMap::new();
-            for i in 0..1000u32 {
-                map.insert(i, i * 2);
-            }
-            println!("random: map: {} {:?}", map.len(), map.get(&999));
+            // 100 bytes are three chunks of 32 and one of 4: the last is filled too.
+            println!("random: the last 4 bytes are filled: {}", a[96..].iter().any(|&x| x != 0) || b[96..].iter().any(|&x| x != 0));
             return;
         }
         Some("after") => {

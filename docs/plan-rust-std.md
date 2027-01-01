@@ -121,7 +121,7 @@ folders, refuses to climb out, and holds removed-but-open files. `std::fs` sits 
 | `process` | the parent's side of `spawn`: a budget to split, the seed for addresses | start anything without `--spawn` (`design-posix.md` 6); no `fork`; no other processes are visible | `Unsupported` until built |
 | `net` | the network service, by a grant for addresses and ports | anything not granted; no IPv6; no Unix sockets. No start-block handle gives a grant today | `Unsupported`, later `PermissionDenied` outside the grant |
 | signals | nothing; `std` has no signal API | | a program ends by `end`, as any |
-| random | `fill_bytes` and `hashmap_random_keys` from the generator the shell lends every program (`start::kind::ENTROPY`, read only; `sys/random.rs`); without a handle or a seeded generator `fill_bytes` panics and the keys fall back to the addresses of a stack and heap value, as `std` does for systems without a source **[R]** `sys/random/unsupported.rs` | weak numbers are never given | the fall-back keys only slow down an attacker's chosen collisions: they are no secret |
+| random | `fill_bytes` and `hashmap_random_keys` from the generator the shell lends every program it starts for a person (`start::kind::ENTROPY`, read only; `sys/random.rs`); without a handle or a seeded generator `fill_bytes` panics and the keys fall back to the addresses of a stack and heap value, as `std` does for systems without a source **[R]** `sys/random/unsupported.rs` | weak numbers are never given | the fall-back keys only slow down an attacker's chosen collisions: they are no secret |
 
 ## 4. Thread locals, panics, stacks, the allocator, W^X
 
@@ -381,10 +381,11 @@ ended and the new instance does not know them (docs/design-restart.md). Only the
 weak bytes: a program with no handle (no start block, or a kernel without a generator), or a generator that is not seeded, **panics** with
 a sentence that says which, as `std` does where a system cannot give random data. `HashMap`'s keys (`hashmap_random_keys`) come from it
 too; if there is none to draw from they keep what `std` did before, the addresses of a stack and a heap value, so that a `HashMap` does not
-end a program that worked. **Those fall-back keys are no secret:** they only make an attacker's chosen collisions a little harder. Tested by
-the run `files random` in `x86-full-std-files`: two draws of 100 bytes differ and are not all zero, and a `HashMap` of 1000 entries works.
-The boot cannot tell the fall-back from the generator for the keys (the run is the same); the draws, which panic without the handle, show
-that the handle is found.
+end a program that worked. **Those fall-back keys are no secret:** they only make an attacker's chosen collisions a little harder. Tested by two boots. `x86-full-std-files` has no random source, so the generator is never seeded: `files map` (a `HashMap` of 1000 entries)
+works on the fall-back keys, and `files random` ends with the panic sentence "the generator is not seeded, and weak numbers are not
+given". `x86-full-std-random` is the same machine with `-cpu max`, which has a source: two draws of 100 bytes differ, are not zero, and the
+last chunk of 4 bytes is filled. The boots cannot tell the fall-back from the generator for the keys (both use the same `draw`); the draws,
+which panic without the handle, show that the handle is found. A handle that does not answer as a generator panics with a sentence of its own.
 
 ### 10.1 std's own tests (`rust-std/std-tests`)
 

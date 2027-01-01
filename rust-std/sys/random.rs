@@ -12,8 +12,14 @@ use crate::sys::pal::{rt, start, sys};
 enum Lack {
     /// The program has no start block, or no handle of the kind.
     NoHandle,
-    /// The generator is not seeded (or the capability is not one).
+    /// The generator is not seeded.
     NotSeeded,
+    /// The handle does not answer as a generator (not a capability, no right, gone).
+    Broken(rt::Error),
+}
+
+fn lacks(error: rt::Error) -> Lack {
+    if error == rt::Error::NotReady { Lack::NotSeeded } else { Lack::Broken(error) }
 }
 
 /// `bytes` filled from the generator.
@@ -24,10 +30,10 @@ fn draw(bytes: &mut [u8]) -> Result<(), Lack> {
     let mut asked = false;
     for chunk in bytes.chunks_mut(crate::sys::pal::abi::entropy::BYTES) {
         asked = true;
-        chunk.copy_from_slice(&rt::entropy_read(entropy).map_err(|_| Lack::NotSeeded)?[..chunk.len()]);
+        chunk.copy_from_slice(&rt::entropy_read(entropy).map_err(lacks)?[..chunk.len()]);
     }
     if !asked {
-        rt::entropy_read(entropy).map_err(|_| Lack::NotSeeded)?;
+        rt::entropy_read(entropy).map_err(lacks)?;
     }
     Ok(())
 }
@@ -37,6 +43,7 @@ pub fn fill_bytes(bytes: &mut [u8]) {
         Ok(()) => {}
         Err(Lack::NoHandle) => panic!("no random numbers: this program was not given the generator (it has no `entropy` handle in its start block)"),
         Err(Lack::NotSeeded) => panic!("no random numbers: the generator is not seeded, and weak numbers are not given"),
+        Err(Lack::Broken(error)) => panic!("no random numbers: the `entropy` handle does not answer as a generator ({error:?})"),
     }
 }
 
