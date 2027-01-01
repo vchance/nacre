@@ -1071,6 +1071,17 @@ impl Jobs {
         done
     }
 
+    /// Has Ctrl-C signal `interrupt`. A reset of the console takes this away:
+    /// what resets it within a command calls this again.
+    fn watch_keys(&mut self) {
+        if let Ok(endpoint) = derive(CONSOLE, SEND | GRANT, LENT) {
+            if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
+                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
+            }
+            let _ = delete(endpoint);
+        }
+    }
+
     /// Refuses what is about to be done if Ctrl-C was typed in the command
     /// so far: nothing is changed or started after it.
     fn unstopped(&self) -> Result<(), Refusal> {
