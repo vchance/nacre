@@ -32,8 +32,6 @@ pub enum Identity {
 }
 
 impl Identity {
-    /// Whether there is anything to tell the volume by. A FAT volume with a
-    /// serial of zero and no GUID has nothing: its size alone is not it.
     /// The pool's identifier and the volume's number, of a pool either way, for telling a copy from the original.
     pub fn pool_and_number(&self) -> Option<([u8; 16], u32)> {
         match *self {
@@ -42,6 +40,8 @@ impl Identity {
         }
     }
 
+    /// Whether there is anything to tell the volume by. A FAT volume with a
+    /// serial of zero and no GUID has nothing: its size alone is not it.
     pub fn known(&self) -> bool {
         !matches!(self, Identity::Fat { serial: 0, guid: None, .. })
     }
