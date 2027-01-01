@@ -1027,7 +1027,7 @@ fn an_aborted_copy_leaves_the_older_file_whole_and_the_free_blocks_as_they_were(
 /// transaction and then removes the temporary. What the free blocks do afterwards: the removal frees nothing at once, because the
 /// commits that made the pieces still hold their blocks (history keeps every older version of the tree and of the file, for as long as
 /// the commits are kept), and what a dropped commit frees waits for reuse until later checkpoints. So the blocks come back when those
-/// commits are dropped and a few more checkpoints have passed, and the test counts free plus waiting, as `info` does for the pool.
+/// commits are dropped and a few more checkpoints have passed, and the test counts free plus waiting, as `info` does for the pool (a dropped commit's blocks are in waiting at once; the reuse delay, 3 checkpoints, is what later moves them to free).
 #[test]
 fn a_copy_cut_off_after_committed_pieces_gives_its_blocks_back_when_history_lets_go() {
     const PIECE: usize = 512 * 1024;
@@ -1057,7 +1057,7 @@ fn a_copy_cut_off_after_committed_pieces_gives_its_blocks_back_when_history_lets
     let history = fs.usage().unwrap().history_blocks;
     assert!(history >= 512, "history holds {history} blocks");
     assert!(fs.lookup(None, &root, ".incoming-big").is_err(), "a part of it stays");
-    // Let the older commits go, and pass the reuse delay with a few checkpoints.
+    // Let the older commits go, and make a few checkpoints.
     for commit in fs.commits().unwrap() {
         if commit.sequence != fs.head() {
             let _ = fs.drop_commit(commit.sequence);
