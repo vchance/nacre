@@ -7079,7 +7079,6 @@ def translate_run_case(_elf):
     def run(typed, said):
         steps.append((typed + "\r", said + ["> "]))
 
-    run("stats", ["capability places free"])
     run("translation list", ["no translation is kept"])
     run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file: translating it", "translated in", "and kept",
                                   "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
@@ -7095,9 +7094,18 @@ def translate_run_case(_elf):
     run("translation list", ["1 of 64 kept"])
     run("run /in/PROBE.WSM", ["PROBE.WSM: first start of this file", "translated in", "and kept"])
     run("translation list", ["CLI.WSM", "PROBE.WSM", "2 of 64 kept"])
+    # The shell's heap keeps a place of its table for each object it has grown by (rt/src/heap.rs), and a kept copy read whole grows it once:
+    # the count is taken after everything that grows it has run, and then again after more translators.
+    run("stats", ["capability places free"])
     run("translation remove all", ["no translation is kept"])
     run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
-    # Four translators have been started and ended (one failed, one was stopped): the shell has as many places of its table free as before.
+    run("run /in/BAD.WSM", ["BAD.WSM: first start of this file", "BAD.WSM: cannot be translated"])
+    run("run /in/BAD.WSM", ["BAD.WSM: first start of this file", "BAD.WSM: cannot be translated"])
+    steps.append(("run /in/PROBE.WSM\r", ["PROBE.WSM: first start of this file: translating it"]))
+    steps.append(("\x03", ["PROBE.WSM: translation stopped; nothing was kept", "> "]))
+    run("run /in/PROBE.WSM", ["PROBE.WSM: first start of this file", "translated in", "and kept"])
+    run("translation list", ["CLI.WSM", "PROBE.WSM", "2 of 64 kept"])
+    # Five translators have been started and ended (two failed, one was stopped): the shell has as many places of its table free as before.
     run("stats", ["capability places free"])
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
@@ -7110,7 +7118,7 @@ def translate_run_case(_elf):
 
 def translate_setup_case(_elf):
     """A fresh pool (no `.nacre`) and the runner and translator on an ordinary stick: the first `run x.wasm` copies them by itself, `wasm setup` copies
-    them again, and a file that is not the image's (another translator) is refused and not copied."""
+    them again (a file that is not the image's is refused by hash: a boot of its own, T3b)."""
     inputs = translate_inputs()
     files = {f"in/{name}": wasm for name, (wasm, _) in inputs.items()}
     steps = []
@@ -8664,7 +8672,7 @@ def run_posix(machine, name, log, timeout):
         # What is kept at the end is the translation of CLI.WSM, made again after `translation remove all`: what Linux makes of it, byte for byte.
         wasm, compiled = translate_inputs()["CLI.WSM"]
         problems += host_file_is(disk, translate_run_kept(wasm), compiled)
-        problems += [f"{what}: the first start of {name} was said {count} times, not {want}" for name, want in (("CLI.WSM", 2), ("PROBE.WSM", 2))
+        problems += [f"{what}: the first start of {name} was said {count} times, not {want}" for name, want in (("CLI.WSM", 2), ("PROBE.WSM", 4))
                      if (count := text.count(f"{name}: first start of this file")) != want]
         if not host_reads_nothing(disk, translate_run_kept(TRANSLATE_RUN_BAD)):
             problems.append("a broken file was kept")

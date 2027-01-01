@@ -394,7 +394,7 @@ and the matrix; no source of Wasmtime is compiled by the kernel's build.
 own grant; the runner is read and hashed at each start as today, but **against the image's constant**, so the policy's `runner` line
 holds that value and an update changes it (D2); the translator's identity in the store's key is the same constant, so a hit needs no
 hash of it; `wasm setup`; the sentences. The "`--output`/policy may not replace the runner" refusals are not needed for the
-files in `.nacre`, and stay for any `/bin/wasm-run` a person has (it is never started).
+files in `.nacre`, and stay for any `/bin/wasm-run` a person has (it is never started for a `.wasm`; a compiled `.cwasm` still runs from it).
 
 **What an update does, end to end (C).** A new `BOOTX64.EFI` brings new constants. On the next boot a `.wasm` start finds the files
 of `.nacre/wasm-*` refused by hash, and says so with the install sentence; after `wasm setup` from the new stick the store's entries

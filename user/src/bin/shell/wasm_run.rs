@@ -5,7 +5,7 @@
 //! job already has, with the **same object** the file was read into (read only) and one output object, and **no console**: its words
 //! come back in the output object, and are cleaned here before they are said. What is started is the object that was checked and kept.
 //!
-//! The runner and the translator are files of `.nacre/wasm/` named by their SHA-256, which this build's image holds
+//! The runner and the translator are files of `.nacre` (`wasm-run-<hash>`, `wasm-tr-<hash>`) named by their SHA-256, which this build's image holds
 //! (`NACRE_WASM_RUNNER_SHA256`, `NACRE_WASM_TRANSLATE_SHA256`; way C of the design, section 7): only bytes with that hash are started. The
 //! files are copied there by the shell from a stick that holds them (`wasm setup`, or by itself at the first need). A compiled
 //! component (`.cwasm`) is not touched by any of this: it runs from `/bin/wasm-run` in every build, as it always did.
@@ -198,7 +198,7 @@ impl Jobs {
         Ok(Plain { wasm: hash(image), name, bytes: image.len(), memory })
     }
 
-    /// The runner (`runner`) or the translator of this Nacre, read whole from `.nacre/wasm/` into `at`, and hashed: only bytes with the
+    /// The runner (`runner`) or the translator of this Nacre, read whole from `.nacre` into `at`, and hashed: only bytes with the
     /// hash the image holds are given. One that is not there is looked for on the sticks that are in, once.
     pub(super) fn read_wasm_tool(&mut self, at: user::mapping::Spot, runner: bool) -> Result<storage::ProgramFile, Refusal> {
         let Some((run, translate)) = hashes() else {
@@ -255,7 +255,7 @@ impl Jobs {
         }
     }
 
-    /// Copies the runner and the translator from a stick to `.nacre/wasm/`, each only if its bytes have the image's hash; with `force`
+    /// Copies the runner and the translator from a stick to `.nacre`, each only if its bytes have the image's hash; with `force`
     /// also those that are there. The number of files put. Says one line for each.
     fn setup_from_sticks(&mut self, force: bool) -> Result<usize, Refusal> {
         let Some((runner, translator)) = hashes() else {
@@ -293,7 +293,12 @@ impl Jobs {
         if put > 0 {
             // Only the files of this Nacre are kept: those of another are of no use (their hash is not the image's).
             let keep = [runner_path(&runner), translator_path(&translator)];
-            let _ = storage::discard_where(FILES, DIR, &|name| name.starts_with(PREFIX) && !keep.iter().any(|path| path.ends_with(name)));
+            // A copy that a power cut left half written is `.incoming-` and the name: it goes too, as in the other sweeps.
+            let ours = |name: &str| {
+                let name = name.strip_prefix(".incoming-").unwrap_or(name);
+                name.starts_with("wasm-run-") || name.starts_with("wasm-tr-")
+            };
+            let _ = storage::discard_where(FILES, DIR, &|name| ours(name) && !keep.iter().any(|path| path.ends_with(name)));
         }
         Ok(put)
     }
@@ -326,6 +331,11 @@ impl Jobs {
                                 into.copy_from_slice(&bytes);
                                 Ok(())
                             })?;
+                            // A Ctrl-C typed while the copy was read stops the start: it would be lost when the watch ends.
+                            if let Err(stopped) = self.unstopped() {
+                                let _ = delete(file.memory);
+                                return Err(stopped);
+                            }
                             return Ok((file.memory, false));
                         }
                         _ => self.wr_say(format_args!("{name}: its kept translation is not whole: translating it again"))?,
@@ -337,7 +347,13 @@ impl Jobs {
                 self.wr_say(format_args!("{name}: the list of kept translations cannot be read: the result is not kept (translation remove all)"))?;
             }
         }
-        self.translate_now(plain, place, &translator, keep).map(|memory| (memory, true))
+        let made = self.translate_now(plain, place, &translator, keep)?;
+        // A Ctrl-C typed while the result was kept stops the start too.
+        if let Err(stopped) = self.unstopped() {
+            let _ = delete(made);
+            return Err(stopped);
+        }
+        Ok((made, true))
     }
 
     /// A new output object for the translator: 4 MiB and its length word, which holds the object's whole size, so that a translator
@@ -509,6 +525,8 @@ impl Jobs {
         }
         match self.keep_translation(plain.wasm, *translator, bytes, secs, &plain.name) {
             Ok(()) => self.wr_say(format_args!("{name}: translated in {secs} s and kept ({} KiB)", bytes.len().div_ceil(1024))),
+            // Ctrl-C while it was kept: the person stopped it, and it does not start.
+            Err(Refusal::Said(why)) if why == "interrupted" => Err(Refusal::Said(why)),
             // Not kept is not a refusal: it runs, and is translated again the next time.
             Err(Refusal::Said(why)) => self.wr_say(format_args!("{name}: translated in {secs} s; not kept: {why}; it will be translated again at the next start")),
             Err(_) => self.wr_say(format_args!("{name}: translated in {secs} s; not kept; it will be translated again at the next start")),
