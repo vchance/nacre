@@ -44,6 +44,32 @@ pub fn ungrant(link: &mut impl Link, number: u64) -> Result<(), Error> {
     answered(link, op::UNGRANT, [number, 0, 0, 0], false).map(drop)
 }
 
+/// What one round of an eject said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ejecting {
+    /// Not finished: ask again.
+    Working,
+    /// The stick may be taken out; `lost`: changes to it were lost.
+    Safe { lost: bool },
+    /// Changes were lost and the stick is still served: asking again ends it all the same.
+    Lost,
+    /// The stick could not be made safe, and is still served.
+    Not,
+}
+
+/// One round of `EJECT`: no session and no buffer. A stick that is not a served Pearl volume answers with another status, which is an error.
+pub fn eject(link: &mut impl Link) -> Result<Ejecting, Error> {
+    let (label, words) = link.call(op::EJECT, [0; 4], false).map_err(Error::Call)?;
+    match Status::of(label) {
+        Some(Status::Working) => Ok(Ejecting::Working),
+        Some(Status::Ejected) => Ok(Ejecting::Safe { lost: words[0] != 0 }),
+        Some(Status::EjectLost) => Ok(Ejecting::Lost),
+        Some(Status::NotEjected) => Ok(Ejecting::Not),
+        Some(status) => Err(Error::Status(status)),
+        None => Err(Error::Answer),
+    }
+}
+
 /// Why something was not done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

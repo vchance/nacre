@@ -82,6 +82,20 @@ const OFTEN: [nacre_supervise::usbstick::Often; 2] = [
 #[cfg(feature = "stick-save")]
 const HEAR_NS: u64 = 120_000_000_000;
 
+/// How long root waits for a file service to make its stick safe. The call is made between two rounds of the shell's asking, so this holds
+/// the USB supervisor for no longer than that; a stick that nothing has written to answers at once.
+const QUIESCE_NS: u64 = 20_000_000_000;
+
+/// Where an eject of the served stick stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eject {
+    Idle,
+    /// Asked: the supervisor makes it, at its next pass.
+    Asked,
+    /// Made: the answer the shell is given at its next ask.
+    Done(Status, u64),
+}
+
 /// A `usbread` that runs, or a `usbput`.
 pub(super) struct Saver {
     name: &'static str,
@@ -173,6 +187,10 @@ fn take_page(page: u64) -> Option<[u64; nacre_stick::pearl::WORDS]> {
 /// The stick endpoint, for the whole boot.
 pub(super) struct Reports {
     answer: u64,
+    /// The shell's eject of the served Pearl stick, round by round (`docs/design-pearl-sticks.md` 7.1, (b)).
+    eject: Eject,
+    /// A first eject said that changes were lost and did not end the stick: the next ends it all the same.
+    eject_lost: bool,
     /// The save there is.
     #[cfg(feature = "stick-save")]
     pub switch: nacre_supervise::usbstick::Switch,
@@ -192,6 +210,8 @@ impl Reports {
         let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
         Ok(Some(Reports {
             answer,
+            eject: Eject::Idle,
+            eject_lost: false,
             #[cfg(feature = "stick-save")]
             switch: Default::default(),
             #[cfg(feature = "stick-save")]
@@ -375,6 +395,7 @@ impl Reports {
         if let Some(reader) = running.saver.take() {
             reader.stop()?;
         }
+        (self.eject, self.eject_lost) = (Eject::Idle, false);
         let started = self.start_service(boot, running, range, alive);
         delete(range).map_err(|_| "could not delete")?;
         let Some((domain, budget, grants)) = started else {
@@ -403,6 +424,7 @@ impl Reports {
             println!("root: usb: this boot has started as many stick file services as it can number");
             return None;
         }
+        running.pearl_instance = instance;
         let endpoint = create_endpoint(BUDGET).ok()?;
         let node = derive(endpoint, ALL, 0).ok();
         let grants = derive(endpoint, SEND | GRANT, 0).ok();
@@ -450,9 +472,74 @@ impl Reports {
             if !got.message.called() {
                 continue;
             }
+            if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
+                let (status, words) = self.eject_round(false).unwrap_or((Status::NoStick, 0));
+                let _ = reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0]));
+                continue;
+            }
             let status = if got.badge == 0 && got.message.label == nacre_stick::op::OPEN { why } else { Status::NoSession };
             let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
         }
+    }
+
+    /// One round of the shell's `EJECT`. `serving`: a Pearl stick is served now. `None`: there is nothing to say of it (the stick is gone, and
+    /// the shell is told so as to any other call).
+    fn eject_round(&mut self, serving: bool) -> Option<(Status, u64)> {
+        match self.eject {
+            Eject::Done(status, words) => {
+                self.eject = Eject::Idle;
+                Some((status, words))
+            }
+            Eject::Asked if serving => Some((Status::Working, 0)),
+            Eject::Idle if serving => {
+                self.eject = Eject::Asked;
+                Some((Status::Working, 0))
+            }
+            _ => {
+                self.eject = Eject::Idle;
+                None
+            }
+        }
+    }
+
+    /// The supervisor's half of an eject that was asked for: the file service is made to make its stick safe. `true`: the stick is now to be
+    /// ended (the driver first, then the port turned off), and the shell is told at its next ask that it can be removed.
+    #[inline(never)]
+    pub(super) fn eject(&mut self, running: &mut Running) -> bool {
+        if self.eject != Eject::Asked {
+            return false;
+        }
+        let place = running.place;
+        let Some(grants) = running.pearl else {
+            self.eject = Eject::Idle;
+            return false;
+        };
+        let again = core::mem::take(&mut self.eject_lost);
+        let generation = if again { 0 } else { nacre_files::attach::first_generation(running.pearl_instance) };
+        let found = quiesce(grants, generation);
+        let (status, lost, end) = match found {
+            Quiesce::Safe(how) => {
+                println!("root: usb: port {place}: the stick's file service is made safe: {how}");
+                (Status::Ejected, u64::from(again), true)
+            }
+            // A second eject releases it, with the loss said.
+            Quiesce::Lost if again => {
+                println!("root: usb: port {place}: the stick's file service still says changes were lost: released all the same");
+                (Status::Ejected, 1, true)
+            }
+            Quiesce::Lost => {
+                println!("root: usb: port {place}: changes to the stick were lost: it is not safe; an eject again ends it all the same");
+                self.eject_lost = true;
+                (Status::EjectLost, 0, false)
+            }
+            Quiesce::Failed => {
+                println!("root: usb: port {place}: the stick's file service could not be made safe; the stick is still served");
+                self.eject_lost = again;
+                (Status::NotEjected, 0, false)
+            }
+        };
+        self.eject = Eject::Done(status, lost);
+        end
     }
 
     /// Answers the calls that are waiting, while a Pearl volume is served: the shell's `OPEN` is given a
@@ -468,6 +555,11 @@ impl Reports {
                 let _ = delete(u64::from(got.message.slots[0]));
             }
             if !got.message.called() {
+                continue;
+            }
+            if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
+                let (status, words) = self.eject_round(true).unwrap_or((Status::NoStick, 0));
+                let _ = reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0]));
                 continue;
             }
             let opens = got.badge == 0 && got.message.label == nacre_stick::op::OPEN;
@@ -567,6 +659,11 @@ impl Reports {
             if got.message.slots[0] != NO_SLOT {
                 let _ = delete(u64::from(got.message.slots[0]));
             }
+            if got.message.called() && got.badge == 0 && got.message.label == nacre_stick::op::EJECT && endpoint == SUPERVISOR_STICK {
+                let (status, words) = self.eject_round(false).unwrap_or((Status::NoStick, 0));
+                let _ = reply(self.answer, &Message::new(status as u32, [words, 0, 0, 0]));
+                continue;
+            }
             if got.message.called() {
                 let status = Status::NoStick;
                 // The shell asks again. No program has a grant during a save.
@@ -584,4 +681,33 @@ impl Reports {
     }
 
     pub(super) fn tick(&mut self, _xhci: u64, _driver: Option<u64>, _reader: Option<u64>) {}
+}
+
+/// What [`quiesce`] found.
+enum Quiesce {
+    /// Made safe: what the service said, for the console.
+    Safe(&'static str),
+    /// Changes were lost.
+    Lost,
+    /// Nothing was made: the service did not answer or refused.
+    Failed,
+}
+
+/// Asks the stick's file service, on the badge only root may derive, to make its pool durable (`nacre_files::proto::op::QUIESCE`).
+fn quiesce(grants: u64, generation: u64) -> Quiesce {
+    use nacre_files::proto;
+    let Ok(cap) = derive(grants, SEND, proto::REWIRE_BADGE) else { return Quiesce::Failed };
+    let asked = Message::new(proto::op::QUIESCE, [generation, 0, 0, 0]);
+    let answer = call(cap, &asked, 0, clock().saturating_add(QUIESCE_NS));
+    let _ = delete(cap);
+    match answer {
+        Ok(a) if a.label == proto::status::OK => match a.words[0] {
+            0 => Quiesce::Safe("durable"),
+            1 => Quiesce::Safe("untouched"),
+            2 => Quiesce::Safe("takes no writes"),
+            _ => Quiesce::Failed,
+        },
+        Ok(a) if a.label == proto::status::LOST => Quiesce::Lost,
+        _ => Quiesce::Failed,
+    }
 }

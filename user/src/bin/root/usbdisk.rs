@@ -113,6 +113,8 @@ pub(super) struct Running {
     /// When the stick is served as a Pearl volume: the capability the shell's grants are derived from,
     /// revoked with the stick.
     pub pearl: Option<u64>,
+    /// The instance number of that file service (`usbreader`), which its first generation is made from.
+    pub pearl_instance: u32,
     /// Why a Pearl partition is not served, which the shell is told when it opens the stick.
     pub refused: Option<nacre_stick::Status>,
 }
@@ -449,6 +451,7 @@ pub(super) fn begin(
         handover: pinned,
         place_page: u64::from(user::NO_SLOT),
         pearl: None,
+        pearl_instance: 0,
         refused: None,
     };
     Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS), empty: false }))

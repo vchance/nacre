@@ -2639,7 +2639,7 @@ fn a_change_whose_checkpoint_failed_is_not_untouched() {
     assert!(!rig.service.untouched(), "a lost change looked untouched");
 }
 
-fn held_rig() -> Rig {
+fn held_rig() -> Rig<FaultDevice> {
     let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
     let fs = Fs::format(FaultDevice::new(1024), options).unwrap();
     let service = Service::new(fs, Config::F3).hold_until_change();
