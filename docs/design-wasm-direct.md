@@ -377,10 +377,24 @@ says so in the image (`nacre-wasm: none;`) and refuses a `.wasm` with the words 
 `nacre-wasm: runner=<digits>; translate=<digits>;`. Each hash is made **from the very file** that goes beside the image, in the same run: the
 matrix reads the runner and the translator once (`wasm_tool_files`), puts those bytes on the pool of `x86-full-translate-run` and hashes them for the
 kernel of that boot alone (`fullwasm`); `make_stick` refuses the hashes in any other kernel, and `laptop-stick.py` (whose builder keeps no
-`NACRE_*` variable, and whose check refuses the mark) never makes a stick that holds them, which `scripts/test-build-env.py` shows with a stray
+`NACRE_*` variable, and whose check refuses the mark unless the stick is made with the two files, T3b) makes no stick that holds them by accident, which `scripts/test-build-env.py` shows with a stray
 value in a dirty environment. A compiled component (`.cwasm`) is not touched: it runs from `/bin/wasm-run` in every build, as before.
 The command for copying the two files from a stick is **`wasm setup`** (the word `install` is the ESP's alone, `kernel/build.rs`).
-**Not yet built:** the release assembly that puts the two files beside a hashed image on an ordinary FAT32 stick.
+**As built in T3b:** `scripts/laptop-stick.py --full-wasm RUNNER TRANSLATOR REVISION` reads the two files once, hashes them, builds the plain
+read-only `full` with exactly those hashes (`wasm_environment`: no other `NACRE_*` of the caller's), refuses an image that does not hold that
+pair exactly once (`check_full_image(..., wasm=hashes)`; `--full` still refuses any image that holds a pair), and leaves `WASMRUN.BIN` and
+`TRANSLAT.BIN` beside `EFI` in `fullwasm-<rev>/`; the `.img` holds neither. Other sticks that hold the pair are refused, as before.
+**Limit, in the script's output, its usage text and here: that stick's NVMe driver has no Write command, so on a computer whose pool lies on an NVMe
+drive nothing can be copied into it; `wasm setup` and `run x.wasm` end in "the file system takes no writes" and no `.wasm` starts. It works where the
+pool takes writes (a virtio disk, as in the boots).** The laptop's everyday stick is the writing one, so `--full-write --wasm RUNNER TRANSLATOR
+NVMEREPORT REVISION` gives it the same hashes and files (`fullwritewasm-<rev>/`, `check_full_write_image(..., wasm=hashes)`); it is code and tests
+only: nobody builds or writes that stick here, and whether the next laptop stick gets it is the owner's decision. Host tests in
+`scripts/test-write-stick.py`. Boots: `x86-full-translate-torn` (a runner of the right name with half the bytes, a half-written translator copy, a
+translator copy and a runner of another hash, and `.nacre/keep`; files whole on the stick: the runner is refused by its hash, `wasm setup` mends both,
+sweeps the leftovers of other hashes and keeps `.nacre/keep`); `x86-full-translate-nvme` (`full-nvme-write` with the hashes, a QEMU NVMe drive with a
+made-up serial: `wasm setup`, a `.wasm` translated, kept and run, the pool read back on the host); `x86-full-translate-nvme-ro` (the read-only `full` on
+that drive: `wasm setup` says the file system takes no writes and not a byte of the drive changes). A full pool is not tested: the shell has no host
+seam, and its refusal is the file service's own ("the disk is full").
 
 **How A would be built (for the record, if chosen).** The runner needs the pinned toolchain of `wasm/` (Rust 1.101, Wasmtime 48),
 the translator the patched `std` (`scripts/rust-std.py`, nightly, `-Z build-std`): neither should run inside `kernel/build.rs`, which

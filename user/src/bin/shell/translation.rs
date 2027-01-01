@@ -22,7 +22,6 @@ use super::{Jobs, room_for};
 const FILE: &str = "translations";
 /// Where `translation remove all` puts one that cannot be read.
 const DAMAGED: &str = "translations.damaged";
-/// What is said where nothing is started: the shell has not the memory for the list or a copy now.
 /// What the file system says of a file that is not as a copy should be; any other failure (busy, restarted, not allowed) is passed on.
 const COPY_NOT_WHOLE: [&str; 6] = [
     storage::NOT_THERE,
@@ -32,6 +31,7 @@ const COPY_NOT_WHOLE: [&str; 6] = [
     "the file is shorter than it said",
     "too large to read here",
 ];
+/// What is said where nothing is started: the shell has not the memory for the list or a copy now.
 const NO_ROOM_HERE: &str = "no room: the shell has not the memory for this now (end a program, or wait for one to end)";
 const UNREADABLE: &str = "the list of kept translations cannot be read, so none is used and none is kept\n    translation remove all";
 
