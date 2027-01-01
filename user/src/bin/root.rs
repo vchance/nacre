@@ -1293,8 +1293,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.tls].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
-    // `log` and `tls` are the shell's alone from here.
-    forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls"])?;
+    // `log`, `tls` and `time` are the shell's alone from here.
+    forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls", "time"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
     // The shell is the last of the boot.
