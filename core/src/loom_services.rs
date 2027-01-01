@@ -131,7 +131,7 @@ fn loom_a_seeded_answer_never_comes_from_an_unseeded_key() {
 fn loom_a_time_reading_pairs_the_time_with_its_step_count() {
     loom::model(|| {
         let clock = Arc::new(WallClock::new());
-        assert!(clock.start(source::PL031, EARLIEST, 0));
+        assert!(clock.start(source::PL031, EARLIEST, 0, 0));
         let hour = 3_600_000_000_000;
         let setter = {
             let clock = clock.clone();
@@ -166,7 +166,7 @@ fn loom_a_time_reading_pairs_the_time_with_its_step_count() {
 fn loom_two_setters_of_the_clock_are_both_counted() {
     loom::model(|| {
         let clock = Arc::new(WallClock::new());
-        assert!(clock.start(source::CMOS, EARLIEST, 0));
+        assert!(clock.start(source::CMOS, EARLIEST, 0, 0));
         let setters: Vec<_> = [1u64, 2]
             .into_iter()
             .map(|who| {

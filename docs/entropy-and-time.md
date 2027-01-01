@@ -303,8 +303,9 @@ key is old and makes it again from the seeded base key (review E1).
 |---|---|---|
 | 39 `ENTROPY_READ` | entropy, flags (`ALLOW_WEAK` or 0) | quality, w0..w3 (32 bytes) |
 | 40 `ENTROPY_ADD` | entropy, length \| credit << 32, w0..w3, 0, 0 | |
-| 41 `TIME_READ` | clock | wall, monotonic, info, boot |
+| 41 `TIME_READ` | clock | wall, monotonic, info, boot, and from 6.1 bound, zone, standing |
 | 42 `TIME_SET` | clock, wall | |
+| 70 `TIME_SET_FROM` (6.1) | clock, wall, source, bound, zone | |
 
 Programs use `user::entropy::{fill, fill_weak, quality, add}` and
 `user::time::{now, set}`; the numbers are not the stable interface.
@@ -429,6 +430,16 @@ kernel, and say so.**
   first value in its log.
 
 No NTP, no time zones, no calendar.
+
+**How good the time is (6.1, `docs/design-time.md`).** `TIME_SET_FROM` sets
+with a source (`SET`, `NETWORK`, `UNPROVEN`, `ZONE`), a bound and the zone the
+owner gave, and needs `WRITE` as `TIME_SET` does; with no time it changes the
+zone alone and counts no step. `TIME_READ` gives every reader the same three:
+the bound, grown by 100 parts per million of its age, or 0 for unknown (every
+boot reading, and `TIME_SET`); the zone; and the standing of a boot reading, so
+that a program can say what the log says (`abi::time::standing`). The kernel
+does not apply the zone: the time is UTC as it was given. A zone is a word a
+person gave, and nothing checks it.
 
 ## 8. Locks and the hot path
 
