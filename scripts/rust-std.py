@@ -613,12 +613,13 @@ def source_of(folder):
     return sha, (said[1].removesuffix(".git") if said else None)
 
 
-def choose_lender(source, lenders, stated="none said"):
+def choose_lender(source, lenders, stated):
     """The lender (an item of `lenders`: (source, crate, version, folder, stated licence)) whose text a crate with no licence file of the given
     `source` takes: the same commit, the same repository where both state one (a crate that states none cannot contradict; a commit is of one
     repository), and the same licence stated in Cargo.toml (the text of another licence is not the text of this one).
     None if there is none, and then the build ends."""
-    if source is None:
+    # A crate that states no licence has nothing to compare: no loan.
+    if source is None or stated == "none said":
         return None
     for lender in lenders:
         if lender[0] is not None and lender[0][0] == source[0] and (lender[0][1] == source[1] or None in (lender[0][1], source[1])) and lender[4] == stated:
@@ -711,7 +712,7 @@ def self_test():
     assert choose_lender(("b2", "github.com/x/y"), lenders, "MIT") == lenders[1]
     # The same commit with another licence stated is no lender.
     assert choose_lender(("a1", "github.com/o/r"), lenders, "MIT") is None
-    assert choose_lender(("a1", "github.com/o/r"), lenders) is None
+    assert choose_lender(("a1", "github.com/o/r"), [(("a1", None), "x", "1", "/z", "none said")], "none said") is None
     assert choose_lender(None, lenders, "MIT") is None and choose_lender(("a1", None), [], "MIT") is None
     def refused(check, *args):
         try:

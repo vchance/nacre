@@ -817,4 +817,18 @@ fn truncating_is_a_right_of_the_folder_given_for_writing_and_once_given_up_it_is
     assert_eq!(h.fd_fdstat_set_rights(3, b3 & !rights::PATH_FILESTAT_SET_SIZE, 0), Ok(()));
     assert_eq!(open(&mut h, &mut v, "a", 8, rights::FD_WRITE), Err(e::NOTCAPABLE));
     assert_eq!(h.fd_fdstat_set_rights(3, b3, 0), Err(e::NOTCAPABLE));
+    // Opening the folder again, as `.` or by a name, does not bring it back: what is opened has it only if the folder it was opened through does.
+    let sub = text(&mut v, 4000, "sub");
+    assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, sub), Ok(()));
+    for name in [".", "sub"] {
+        let again = open(&mut h, &mut v, name, 2, rights::FD_READ).unwrap();
+        let (base, inherit) = rights_of(&mut h, &mut v, again);
+        assert_eq!((base | inherit) & rights::PATH_FILESTAT_SET_SIZE, 0, "{name}");
+        let p = text(&mut v, 4000, "a");
+        assert_eq!(h.path_open(&mut Mem(&mut v), again, p, (8, 0), rights::FD_WRITE, 100), Err(e::NOTCAPABLE), "{name}");
+        assert_eq!(h.fd_close(again), Ok(()));
+    }
+    // The folder that was never narrowed still has it, below as well.
+    let (b4_again, _) = rights_of(&mut h, &mut v, 4);
+    assert_eq!(b4_again & rights::PATH_FILESTAT_SET_SIZE, 0, "a folder for reading never has it");
 }

@@ -831,8 +831,8 @@ impl Host {
         if !d.folder {
             return Err(e::NOTDIR);
         }
-        // A listing begins with `.` (the folder: its own number) and `..` (which says nothing of what is outside the folder handed over, so at
-        // its top it is the folder itself), as WASI 0.1 gives them; their cookies are 1 and 2, and the names of the folder go on from 3. (Nacre's own
+        // A listing begins with `.` (the folder: its own number) and `..` (which says nothing of what is outside the folder handed over: it always has the
+        // folder's own number, at the top and below), as WASI 0.1 gives them; their cookies are 1 and 2, and the names of the folder go on from 3. (Nacre's own
         // listings and the 0.3 ones have no such entries.)
         let (first, cookie) = (cookie.min(2), cookie.saturating_sub(2));
         let mut cur = if cookie == f.cursor.cookie { f.cursor.clone() } else { Cursor::default() };
@@ -935,8 +935,9 @@ impl Host {
         }
         // The right is the folder's own (`path_filestat_set_size`), given only to a folder handed over for writing; a program that gives it up
         // does not have it again, and the limit stays in what Nacre handed over, which the rights here only narrow.
-        if truncate {
-            parent.need(r::PATH_FILESTAT_SET_SIZE)?;
+        let parent_has_size_right = parent.base & r::PATH_FILESTAT_SET_SIZE != 0;
+        if truncate && !parent_has_size_right {
+            return Err(e::NOTCAPABLE);
         }
         let write = rights_base & (r::FD_WRITE | r::FD_ALLOCATE | r::FD_FILESTAT_SET_SIZE) != 0 && !parent_read_only || fdflags & APPEND != 0 || truncate;
         let want = Want {
@@ -952,10 +953,13 @@ impl Host {
         let d = self.tree.desc(made).guest()?;
         // What the module asked for (`rights_base`) is not looked at: the folder decides, and the rights only ever narrow.
         let (base, below) = if d.folder { (dir_rights(d.read_only), dir_inheriting(d.read_only)) } else { (file_rights(d.read, d.write, d.read_only), 0) };
+        // The right to truncate of a folder opened through another (`.` too) is there only if the folder it was opened through still has it itself:
+        // a program that gave it up does not get it back by opening again.
+        let kept = if parent_has_size_right { !0 } else { !r::PATH_FILESTAT_SET_SIZE };
         let number = self.lowest_free();
         self.fds.insert(
             number,
-            Fd { kind: Kind::Node(made), pos: 0, append: fdflags & APPEND != 0, nonblock: fdflags & NONBLOCK != 0, base: base & inherit, inherit: below & inherit, preopen: None, cursor: Cursor::default() },
+            Fd { kind: Kind::Node(made), pos: 0, append: fdflags & APPEND != 0, nonblock: fdflags & NONBLOCK != 0, base: base & inherit & kept, inherit: below & inherit & kept, preopen: None, cursor: Cursor::default() },
         );
         m.put_u32(out, number)
     }
