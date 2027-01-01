@@ -628,8 +628,8 @@ and the boots. Where it differs from the text above:
 - **The grant.** The shell derives it from its own for one fetch: role `connect`, remote address `addr/32`, remote ports
   `port..port`, one socket. `tls` holds it, a copy of the generator (READ) and of the clock (READ), its own budget (512 pages),
   the channel and nothing else (no file, no console, no device). The shell has three slots more than before: the
-  image of `tls`, and READ copies of the generator and the clock that the root task gives it (`link::shell::TLS_ENTROPY`,
-  `TLS_CLOCK`, flag `WITH_TLS`) only when it has a network. Places beside the shell: 43 now, as before; the lowest figure over the boot fell from 33 to 31, by two and not three: the low point is not the shell's start but the moment when root makes the two copies (the originals are deleted at once), and the image of `tls` is a slot that root held already, so what it added is the two copies. (That reading is from the code, not from a trace of the slots.)
+  image of `tls`, and READ copies of the generator and the clock that the root task gives it (`link::shell::ENTROPY`,
+  `CLOCK`, flags `WITH_ENTROPY` and `WITH_TLS`; since 2027-01-01 the generator's copy is the shell's in every kernel, for the programs it starts, see `design-posix.md` 4.2). Places beside the shell: 43 now, as before; the lowest figure over the boot fell from 33 to 31, by two and not three: the low point is not the shell's start but the moment when root makes the two copies (the originals are deleted at once), and the image of `tls` is a slot that root held already, so what it added is the two copies. (That reading is from the code, not from a trace of the slots.)
 - **More refusals.** The codes are the design's 16 and `Closed`, `Connection` (with what the network service said: the
   server refused, no answer, the service did not allow it) and `Usage`; `BadCertificate` carries which fault.
 - **The stack.** The design said 8 pages, then measure. A known-answer run (`run tls`) needed more than 16 pages; the first

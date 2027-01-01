@@ -220,7 +220,8 @@ fn what_is_shown() {
          \x20 memory           8 MiB\n\
          \x20 console          this one, to print and to read what is typed\n\
          \x20 clock            time since the start (every program can read it)\n\
-         \x20 not              date and time, random numbers, network\n"
+         \x20 random numbers   real ones, read only (every program has them)\n\
+         \x20 not              date and time, network\n"
     );
     let none = Start { given: &[], store: None, memory: 244 << 12, said_memory: false, linked: true, notes: "", summary: false, ..start };
     assert!(shown(&none, 79).contains("  files            none\n"));
@@ -250,12 +251,12 @@ fn a_path_cannot_look_like_the_list() {
             assert!(out.lines().all(|row| row.len() <= columns), "{out}");
             // Whole again, it is the path with its blanks written out.
             let one = out.replace(&format!("\n{GOES_ON}"), "");
-            assert_eq!(one.lines().count(), 7, "{one}");
+            assert_eq!(one.lines().count(), 8, "{one}");
 assert_eq!(one.matches(&written(&path)).count(), 3, "{one}");
             // The rows that say `not` are one, and each other begins as it must.
             let rows: Vec<&str> = out.lines().skip(1).collect();
             assert_eq!(rows.iter().filter(|row| row.starts_with("  not ")).count(), 1);
-            let begins = ["  read and change  ", "  store   ", "  memory  ", "  console ", "  clock   ", "  not     ", GOES_ON];
+            let begins = ["  read and change  ", "  store   ", "  memory  ", "  console ", "  clock   ", "  random numbers   ", "  not     ", GOES_ON];
             assert!(rows.iter().all(|row| begins.iter().any(|begin| row.starts_with(begin))), "{out}");
         }
     }

@@ -1029,3 +1029,13 @@ fn translation_commands() {
     assert_eq!(parse(b"wasm"), Err(ParseError::Missing));
     assert_eq!(parse(b"wasm frob"), Err(ParseError::Wasm));
 }
+
+#[test]
+fn the_generator_is_for_programs_a_person_runs_and_not_the_translator() {
+    use console::shell::is_given_the_generator as given;
+    assert!(given(true, true, true));
+    // The shell has none, or the program has no block to name the slot, or it is a helper without the console (the translator).
+    assert!(!given(false, true, true));
+    assert!(!given(true, false, true));
+    assert!(!given(true, true, false));
+}
