@@ -1,0 +1,16 @@
+[package]
+name = "w2-guest-wasi1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A core module for `wasm32-wasip1` (WASI 0.1): `fn main` is its `_start`. No outside crates: the raw calls are declared here, so that
+# a hostile guest can be written (wrong pointers, paths that leave) and `std` is the rest.
+[[bin]]
+name = "w2-guest-wasi1"
+path = "src/main.rs"
+
+# A module that asks for what it is not given: the runner must say so, all of it, before any of it runs.
+[[bin]]
+name = "w2-guest-wasi1-bad"
+path = "src/bad.rs"

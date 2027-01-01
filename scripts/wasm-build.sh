@@ -13,10 +13,15 @@ if [ "${WASM_LOCK:-}" = update ]; then locked=; fi
 # and the crates in their lock files: every build here is --locked. The runner uses the compiler of wasm/.
 (cd "$root/wasm-guests" && rustup toolchain install --no-self-update && cargo build --locked --release --target wasm32-wasip3)
 g=$root/wasm-guests/target/wasm32-wasip3/release
+# The core module of W2 (WASI 0.1), for the other target.
+(cd "$root/wasm-guests" && cargo build --locked --release --target wasm32-wasip1 -p w2-guest-wasi1)
+g1=$root/wasm-guests/target/wasm32-wasip1/release
 (cd "$root/wasm-tools" && rustup toolchain install --no-self-update && cargo build --locked --release -p nacre-wasm-compile \
   && ./target/release/nacre-wasm-compile "$g/w1_guest_probe.wasm" "$out/probe.cwasm" >&2 \
   && ./target/release/nacre-wasm-compile "$g/w2-guest-cli.wasm" "$out/cli.cwasm" >&2 \
-  && ./target/release/nacre-wasm-compile "$g/w3-guest-tool.wasm" "$out/tool.cwasm" >&2)
+  && ./target/release/nacre-wasm-compile "$g/w3-guest-tool.wasm" "$out/tool.cwasm" >&2 \
+  && ./target/release/nacre-wasm-compile "$g1/w2-guest-wasi1.wasm" "$out/wasi1.cwasm" >&2 \
+  && ./target/release/nacre-wasm-compile "$g1/w2-guest-wasi1-bad.wasm" "$out/wasi1-bad.cwasm" >&2)
 (cd "$root/wasm" && rustup toolchain install --no-self-update)
 # `$locked` is empty or one word.
 for bin in w1 w1-smash w2 wasm-run; do
