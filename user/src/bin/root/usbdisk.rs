@@ -131,10 +131,10 @@ impl Running {
         core::mem::replace(&mut self.client, u64::from(user::NO_SLOT))
     }
 
-    /// The capability that asks the driver for a range (badge `RANGE_BADGE`), which [`Clients::One`]
-    /// has: the caller's to delete, or `NO_SLOT`.
+    /// The root task's capability on the driver (badge `SHUTDOWN_BADGE`), which [`Clients::One`] has for a range and a pin:
+    /// the caller's to delete, or `NO_SLOT`.
     pub(super) fn take_ranger(&mut self) -> u64 {
-        core::mem::replace(&mut self.other, u64::from(user::NO_SLOT))
+        core::mem::replace(&mut self.supervisor, u64::from(user::NO_SLOT))
     }
 
     /// The reader of [`Clients::Checked`]: the caller's to delete.
@@ -327,6 +327,9 @@ struct Channels {
     other: u64,
     large: u64,
     supervisor: u64,
+    /// [`Clients::One`]: the capability a file service of the stick's Pearl partition has, with the badge whose session
+    /// the driver binds to a range first (`nacre_blk::PINNED_BADGE`).
+    pinned: u64,
     #[cfg(feature = "usb-write-test")]
     writer: u64,
 }
@@ -351,16 +354,11 @@ fn channels(made: &mut Made, xhci: &Xhci, place: usize, badge: u64, others: Clie
         doorbell,
         client: badged(true, if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?,
         // Any badge but the writer's reads only (`usbdisk`).
-        // [`Clients::One`] has the one that asks for a range: a Pearl partition's (`usbreader`).
-        other: if checked {
-            badged(true, CLIENT)?
-        } else if others == Clients::One {
-            badged(true, nacre_blk::RANGE_BADGE)?
-        } else {
-            badged(read, OTHER)?
-        },
+        other: if checked { badged(true, CLIENT)? } else { badged(read, OTHER)? },
         large: badged(read, LARGE)?,
-        supervisor: badged(read, nacre_blk::SHUTDOWN_BADGE)?,
+        // [`Clients::One`] has it for a Pearl partition's range and pin (`usbreader`), which only the root task may ask.
+        supervisor: badged(read || others == Clients::One, nacre_blk::SHUTDOWN_BADGE)?,
+        pinned: badged(others == Clients::One, nacre_blk::PINNED_BADGE)?,
         #[cfg(feature = "usb-write-test")]
         writer: badged(others == Clients::Writer, nacre_blk::WRITER_BADGE)?,
     })
@@ -394,7 +392,7 @@ pub(super) fn begin(
         unbind(xhci, badge)?;
         return Ok(Begun::Failed);
     };
-    let Channels { clients, report, session, doorbell, client, other, large, supervisor, .. } = channels;
+    let Channels { clients, report, session, doorbell, client, other, large, supervisor, pinned, .. } = channels;
     #[cfg(feature = "usb-write-test")]
     let writer = channels.writer;
     let none = u64::from(user::NO_SLOT);
@@ -413,7 +411,7 @@ pub(super) fn begin(
         delete(slot).map_err(|_| "could not delete")?;
     }
     let Some((domain, budget)) = started else {
-        for slot in [client, other, large, supervisor, report].into_iter().filter(|&s| s != none) {
+        for slot in [client, other, large, supervisor, pinned, report].into_iter().filter(|&s| s != none) {
             delete(slot).map_err(|_| "could not delete")?;
         }
         unbind(xhci, badge)?;
@@ -425,7 +423,7 @@ pub(super) fn begin(
         println!("root: usb: no reply object for the stick's driver");
         // Deleted first: unbinding needs a place for its doorbell.
         destroy(budget).map_err(|_| "could not destroy usbdisk's budget")?;
-        for slot in [domain, budget, client, other, large, supervisor, report].into_iter().filter(|&s| s != none) {
+        for slot in [domain, budget, client, other, large, supervisor, pinned, report].into_iter().filter(|&s| s != none) {
             delete(slot).map_err(|_| "could not delete")?;
         }
         unbind(xhci, badge)?;
@@ -448,7 +446,7 @@ pub(super) fn begin(
         #[cfg(feature = "stick-save")]
         writes: others == Clients::Saver,
         saver: None,
-        handover: u64::from(user::NO_SLOT),
+        handover: pinned,
         place_page: u64::from(user::NO_SLOT),
         pearl: None,
         refused: None,

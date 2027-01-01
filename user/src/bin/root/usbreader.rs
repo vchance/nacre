@@ -221,7 +221,6 @@ impl Reports {
         // that says where the partition is.
         let page = allocate(1).map_err(|_| "no page for the report of a Pearl partition")?;
         running.place_page = page;
-        running.handover = derive(disk, SEND | GRANT, 0).unwrap_or(u64::from(NO_SLOT));
         let gives: &[Give] = &[
             give(disk, 0, SEND | GRANT, 0),
             give(SUPERVISOR_STICK, 1, RECEIVE, 0),
@@ -308,7 +307,16 @@ impl Reports {
                 return Ok(refused(running, Status::PearlBad));
             }
         };
+        // The driver binds the badge of the file service's session to this range alone before it opens: a session
+        // of that badge with no pin is refused, and none gets past the pin (`nacre_blk::op::PIN`).
+        let pin = Message::new(nacre_blk::op::PIN, [nacre_blk::PINNED_BADGE, report.start, report.blocks, 0]);
+        let pinned = matches!(call(ranger, &pin, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)), Ok(a) if a.label == nacre_blk::answer::OK);
         delete(ranger).map_err(|_| "could not delete")?;
+        if !pinned {
+            println!("root: usb: port {}: the driver would not bind the Pearl partition's session to its range", running.place);
+            let _ = delete(range);
+            return Ok(refused(running, Status::PearlNoService));
+        }
         // The planned end of `usbread`.
         if let Some(reader) = running.saver.take() {
             reader.stop()?;
