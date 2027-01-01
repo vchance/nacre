@@ -715,3 +715,35 @@ fn truncating_is_a_right_of_the_folder_given_for_writing_and_once_given_up_it_is
         assert_eq!(h.fd_close(again), Ok(()));
     }
 }
+
+#[test]
+fn every_handle_of_the_service_is_given_back_when_a_descriptor_is_closed_or_a_call_fails() {
+    let _alone = alone();
+    let fake = Fake::new();
+    let mut h = host(&fake, &[("/in", true)]);
+    fake.add("a", b"hello");
+    let mut v = vec![0u8; SIZE];
+    let text_of = |v: &mut Vec<u8>, s: &str| text(v, 4000, s);
+    let before = fake.open_handles();
+    // A file: opened, read, closed. A folder: opened, listed, closed. What is not there: refused.
+    let fd = open(&mut h, &mut v, "a", 0, rights::FD_READ).unwrap();
+    v[0..4].copy_from_slice(&200u32.to_le_bytes());
+    v[4..8].copy_from_slice(&10u32.to_le_bytes());
+    assert_eq!(h.fd_read(&mut Mem(&mut v), fd, 0, 1, 300, None), Ok(()));
+    assert_eq!(h.fd_close(fd), Ok(()));
+    let dir = open(&mut h, &mut v, ".", 2, rights::FD_READDIR).unwrap();
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), dir, 1000, 200, 0, 4), Ok(()));
+    assert_eq!(h.fd_close(dir), Ok(()));
+    assert_eq!(open(&mut h, &mut v, "missing", 0, rights::FD_READ), Err(e::NOENT));
+    // Changes: made, renamed, asked after, removed.
+    let p = text_of(&mut v, "made");
+    assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, p), Ok(()));
+    let (old, new) = (text(&mut v, 4000, "made"), text(&mut v, 4100, "moved"));
+    assert_eq!(h.path_rename(&mut Mem(&mut v), 3, old, 3, new), Ok(()));
+    let p = text_of(&mut v, "moved");
+    assert_eq!(h.path_filestat_get(&mut Mem(&mut v), 3, 0, p, 400), Ok(()));
+    assert_eq!(h.path_remove_directory(&mut Mem(&mut v), 3, p), Ok(()));
+    let p = text_of(&mut v, "a");
+    assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, p), Ok(()));
+    assert_eq!(fake.open_handles(), before, "handles of the service that were not given back");
+}

@@ -188,7 +188,7 @@ impl Jobs {
             )));
         }
         if launch.libs[0].is_some() {
-            return Err(self.cannot(format_args!("a WebAssembly component has no shared libraries: leave out --lib")));
+            return Err(self.cannot(format_args!("a WebAssembly program has no shared libraries: leave out --lib")));
         }
         // A build without the hashes does not translate, as before: the words of old, which say what to do instead.
         if hashes().is_none() {

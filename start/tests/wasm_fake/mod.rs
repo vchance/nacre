@@ -17,12 +17,19 @@ pub struct Node {
 pub struct State {
     pub nodes: BTreeMap<u64, Node>,
     pub next: u64,
+    /// Handles given out (by `lookup` and `create`) and not yet given back by `release`.
+    pub open: i64,
 }
 
 #[derive(Clone)]
 pub struct Fake(pub Arc<Mutex<State>>);
 
 impl Fake {
+    /// How many handles are out: the test that opens and closes, and asks again, must find the same number.
+    pub fn open_handles(&self) -> i64 {
+        self.0.lock().unwrap().open
+    }
+
     pub fn new() -> Fake {
         let mut s = State { next: 2, ..State::default() };
         s.nodes.insert(1, Node { parent: 0, name: String::new(), folder: true, data: Vec::new() });
@@ -50,7 +57,7 @@ impl Fake {
 
 impl Volume for Fake {
     fn lookup(&mut self, dir: u64, path: &str) -> Result<u64, Errno> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
         let mut at = dir;
         for name in path.split('/') {
             if !s.nodes.get(&at).ok_or(Errno::BadDescriptor)?.folder {
@@ -58,6 +65,7 @@ impl Volume for Fake {
             }
             at = Fake::child(&s, at, name).ok_or(Errno::NoEntry)?;
         }
+        s.open += 1;
         Ok(at)
     }
     fn stat(&mut self, h: u64) -> Result<Stat, Errno> {
@@ -73,6 +81,7 @@ impl Volume for Fake {
         let id = s.next;
         s.next += 1;
         s.nodes.insert(id, Node { parent: dir, name: name.to_string(), folder, data: Vec::new() });
+        s.open += 1;
         Ok(id)
     }
     fn read(&mut self, f: u64, offset: u64, into: &mut [u8]) -> Result<usize, Errno> {
@@ -140,6 +149,8 @@ impl Volume for Fake {
     fn sync(&mut self) -> Result<(), Errno> {
         Ok(())
     }
-    fn release(&mut self, _: u64) {}
+    fn release(&mut self, _: u64) {
+        self.0.lock().unwrap().open -= 1;
+    }
 }
 

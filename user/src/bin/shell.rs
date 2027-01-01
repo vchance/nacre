@@ -369,7 +369,7 @@ struct OnStick {
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
-const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly component is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
 const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
 
@@ -1973,7 +1973,7 @@ impl Jobs {
     /// Whether the runner takes this compiled file, and says, in words, what to do if it does not.
     fn component_fits(&mut self, launch: &Launch<'_>, made: &nacre_start::wasm::Compiled<'_>) -> Result<(), Refusal> {
         if launch.libs[0].is_some() {
-            return Err(self.cannot(format_args!("a compiled WebAssembly component has no shared libraries: leave out --lib")));
+            return Err(self.cannot(format_args!("a compiled WebAssembly program has no shared libraries: leave out --lib")));
         }
         match made.fits() {
             Ok(()) => Ok(()),
@@ -1991,7 +1991,7 @@ impl Jobs {
             Ok(file) => file,
             Err(Refusal::Said(why)) if why == storage::NOT_THERE => {
                 return Err(self.cannot(format_args!(
-                    "a compiled WebAssembly component is run by {RUNNER_PATH}, which is not on this machine: put it in the pool's /bin"
+                    "a compiled WebAssembly program is run by {RUNNER_PATH}, which is not on this machine: put it in the pool's /bin"
                 )));
             }
             // Any other reason (interrupted, no room, an unreadable file) is said as it is.
@@ -2665,7 +2665,7 @@ impl System for Jobs {
                     nacre_start::wasm::File::Compiled(made) => {
                         if launch.input.is_some() || launch.output.is_some() {
                             return Err(shell.cannot(format_args!(
-                                "--input and --output are for programs that are native code: a WebAssembly component is given its files with --read and --write"
+                                "--input and --output are for programs that are native code: a WebAssembly program is given its files with --read and --write"
                             )));
                         }
                         shell.component_fits(&launch, &made)?;
@@ -2678,13 +2678,13 @@ impl System for Jobs {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
                             let how = if shell.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
                             return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly component needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger component needs more)",
+                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
                                 pages * 4
                             )));
                         }
                         if file.bytes > COMPONENT_MOST {
                             return Err(shell.cannot(format_args!(
-                                "this compiled WebAssembly component is {} bytes; the runner takes at most {COMPONENT_MOST} (4 MiB), though a program may be {} bytes",
+                                "this compiled WebAssembly program is {} bytes; the runner takes at most {COMPONENT_MOST} (4 MiB), though a program may be {} bytes",
                                 file.bytes,
                                 storage::PROGRAM_MOST
                             )));
