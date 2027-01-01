@@ -121,9 +121,10 @@ const COMPONENT_LEAST: usize = 8 << 20;
 /// may be (`storage::PROGRAM_MOST`).
 const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
 const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
-/// A lower bound of what a run of a compiled component holds besides its file (7 MiB failed with 0.75 MiB of component, so at least 6.25 MiB; jaq needs 7.5 to 8.5 MiB over its file):  the runner's own image, a fiber stack and the engine's heap (0.75 MiB of component
-/// ran in 8 MiB and not in 7, `COMPONENT_LEAST`); the engine copies the file into its heap, so a run holds the file twice (the shell's object, and
-/// the runner's copy) and this much more. The shell refuses a program that cannot be held by the shell it has at all.
+/// A lower bound of what a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap. A
+/// component of 0.75 MiB ran in 8 MiB and not in 7 (`COMPONENT_LEAST`), so at least 6.25 MiB; jaq needed 7.5 to 8.5 MiB over its file. The engine
+/// copies the file into its heap, so a run holds the file twice (the shell's object, and the runner's copy) and this much more. The shell
+/// refuses a program that cannot be held by the shell it has at all.
 const COMPONENT_FIXED: usize = 6_400 << 10;
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
 const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
@@ -2839,9 +2840,10 @@ impl System for Jobs {
                         let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
                         let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
-                            // Said nothing: twice the file and 4 MiB (8 MiB for a file up to 2 MiB, so hexyl, 1.5 MiB, keeps its 8 MiB; jaq, 6.5 MiB, gets
+                            // Said nothing: twice the file and 4 MiB (8 MiB for a file up to 1.75 MiB, so hexyl, 1.5 MiB, keeps its 8 MiB; jaq, 6.5 MiB, gets
                             // 17 MiB, with 2 over the 15 MiB it needed when measured), but not more than the shell has left after the file
-                            // and the runner's own file (2 MiB for the runner and its start), and never less than the least.
+                            // and the runner's own file (2 MiB for the runner and its start; programs already running are not counted, so with some running the default may
+                            // be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
                             let wanted = (COMPONENT_LEAST.max(2 * file.bytes + (4 << 20))).div_ceil(1 << 20) << 20;
                             let room = (total.saturating_sub(file.bytes + (2 << 20)) >> 20) << 20;
                             pages = wanted.min(room).max(least) / 4096;
