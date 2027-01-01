@@ -72,8 +72,8 @@ inspect --policy <file> </path>  the same, shown only
 a --lib file, like the program's own, is taken as it is at the start; a library
 on the list is Nacre's own checked copy
 a compiled WebAssembly component (.cwasm, told by its content) is run by
-/bin/wasm-run, with the same options and the rights of this run only; it needs
---mem 8M or more
+/bin/wasm-run, with the same options and the rights of this run only; it has
+8 MiB unless --mem says more (less than 8M is refused)
 ";
 
 /// And with files too: the list of who may use which shared library
