@@ -11,7 +11,7 @@ library source is in the repository.
   rust-std.py build [DIR ...]  make the copy and build the program in DIR
                                (rust-std/hello; further words go to cargo);
                                prints the program's path
-  rust-std.py verify           builds every program of rust-std/; each outside
+  rust-std.py verify [--tests] builds every program of rust-std/ (the test programs only with --tests); each outside
                                crate compiled is the archive crates.io has, by
                                the lock files
   rust-std.py deny             cargo-deny, by rust-std/deny.toml: the advisories
@@ -102,6 +102,12 @@ EDITS = [
      '            pub use super::nacre::Instant;\n            pub use super::unsupported::{SystemTime, UNIX_EPOCH};\n'
      '        }\n    }\n    target_os = "windows" => {\n        mod windows;\n'),
     ("src/sys/args/mod.rs", '    target_os = "xous",\n))]\nmod common;', f'    target_os = "xous",\n    {NACRE},\n))]\nmod common;'),
+    # libtest starts a thread for each test unless the platform has none: Nacre has none (S3), so the tests of
+    # rust-std/std-tests run one after another on the main thread.
+    # `-Zunstable-options` (`--force-run-in-process`, which keeps the tests in the program: there are no processes) is taken
+    # on a nightly, or with `RUSTC_BOOTSTRAP` in the environment, which Nacre's programs have none of.
+    ("../test/src/cli.rs", "cfg!(enable_unstable_features);", 'cfg!(enable_unstable_features) || cfg!(target_os = "nacre");'),
+    ("../test/src/lib.rs", '&& !cfg!(target_os = "uefi");', '&& !cfg!(target_os = "uefi")\n                && !cfg!(target_os = "nacre");'),
     ("src/sys/exit.rs", '        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n',
      f'        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n        {NACRE} => crate::sys::pal::sys::exit(code),\n'),
     # No random source: `HashMap`'s keys from addresses, and `fill_bytes` panics.
@@ -401,9 +407,13 @@ def check_units(program, units):
     for unit in units:
         of[bool(unit.get("is_std"))][unit["pkg_id"]] = path_of(unit["pkg_id"])
     own = os.path.join(program, "crates.txt")
+    # What only a program's tests bring in of std's: `test` wants `getopts`.
+    beside_std = os.path.join(program, "std-crates.txt")
     for is_std, path in ((True, CRATES), (False, own)):
         have = {f"{name} {version}" for name, version in outside(program, of[is_std])}
         want = {" ".join(line.split()[:2]) for line in listed(path)} if os.path.exists(path) else set()
+        if is_std:
+            want |= {" ".join(line.split()[:2]) for line in listed(beside_std)} if os.path.exists(beside_std) else set()
         if have != want:
             raise SystemExit(f"{program}: what would be compiled from crates.io is not what {path} lists; nothing was:\n"
                              + "".join(f"  not listed: {crate}\n" for crate in sorted(have - want))
@@ -428,9 +438,18 @@ def build(program, more=()):
     env["RUSTC_BOOTSTRAP"] = "1"
     env["__CARGO_TESTS_ONLY_SRC_ROOT"] = COPY
     target_dir = os.path.join(OUT, "build", os.path.basename(program))
-    command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
-               "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
-               "--target-dir", target_dir, *more]
+    # A program with test targets is built as its tests: std's own, built with libtest (`-Zpanic-abort-tests` keeps
+    # the abort strategy; the tests run in the program, see rust-std/std-tests).
+    import tomllib
+    tests = [t["name"] for t in tomllib.loads(read(os.path.join(program, "Cargo.toml"))).get("test", [])]
+    if tests:
+        command = ["cargo", "test", "--no-run", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
+                   "-Zbuild-std=std,test,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zpanic-abort-tests",
+                   "--target-dir", target_dir, *[a for t in tests for a in ("--test", t)], *more]
+    else:
+        command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
+                   "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
+                   "--target-dir", target_dir, *more]
     # What would be compiled, asked first: no build script or macro has run.
     graph = subprocess.run([*command, "--unit-graph", "-Zunstable-options"], cwd=program, env=env,
                            stdout=subprocess.PIPE, text=True)
@@ -484,7 +503,8 @@ def check_crates(program, packages):
     """What was compiled, with the licence each crate states, is std's list and
     the program's own."""
     own = os.path.join(program, "crates.txt")
-    want = listed(CRATES) | (listed(own) if os.path.exists(own) else set())
+    more = os.path.join(program, "std-crates.txt")
+    want = listed(CRATES) | (listed(own) if os.path.exists(own) else set()) | (listed(more) if os.path.exists(more) else set())
     have = {f"{name} {version} {licence(folder)}" for (name, version), folder in outside(program, packages).items()}
     if have != want:
         raise SystemExit(f"the outside crates of {program} are not those of rust-std/crates.txt and its own crates.txt:\n"
@@ -496,11 +516,19 @@ def checksums(lock):
     return {(p["name"], p["version"]): p["checksum"] for p in lock_packages(lock) if "checksum" in p}
 
 
-def verify():
+def has_tests(program):
+    import tomllib
+    return bool(tomllib.loads(read(os.path.join(program, "Cargo.toml"))).get("test"))
+
+
+def verify(tests=False):
     """Builds every program, downloads each outside crate and holds what was
-    compiled to it."""
+    compiled to it. The programs that are std's own tests are built only `tests`: a pull request does not wait for them,
+    the daily does."""
     compiled, pinned = {}, {}
     for program in programs():
+        if has_tests(program) and not tests:
+            continue
         _, packages = build(program)
         compiled.update(outside(program, packages))
         for lock in (os.path.join(COPY, "Cargo.lock"), os.path.join(program, "Cargo.lock")):
@@ -737,7 +765,9 @@ def main():
         elif what == "deny":
             deny()
         else:
-            verify()
+            if sys.argv[2:] not in ([], ["--tests"]):
+                raise SystemExit(__doc__)
+            verify(tests=sys.argv[2:] == ["--tests"])
 
 
 if __name__ == "__main__":

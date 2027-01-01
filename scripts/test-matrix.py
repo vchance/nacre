@@ -7450,6 +7450,51 @@ STD_FILES_SAID = [
 ]
 
 
+# std's own tests (rust-std/std-tests), one program for each test file. The tests that are left out, each with the reason:
+# the list only shrinks. A test that fails ends the run (panic=abort), and the boot names it.
+STD_TESTS_SKIPPED = {
+    "path": {
+        "test_extension_path_sep": "`#[should_panic]`: a panic ends the program (panic=abort)",
+        "test_push": "chooses its expected results by `cfg!(unix)`, else Windows': Nacre is not `unix` and its separator is `/`",
+        "test_set_file_name": "as `test_push`: `cfg!(unix)` or Windows' results",
+    },
+}
+# How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
+# Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
+STD_TESTS_PASSED = {"path": 29}
+STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
+
+
+def std_tests_elf(name):
+    """The test program `name` of rust-std/std-tests, built with `std` for Nacre."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "std-tests")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()
+    for line in made:
+        if os.path.basename(line).startswith(name + "-"):
+            with open(line, "rb") as f:
+                return f.read()
+    raise OSError(f"no test program {name} among {made}")
+
+
+def std_tests_case(name):
+    def case(elf):
+        skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
+        script = [(["nacre shell; type help", "> "], f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
+                  (["running %d tests" % STD_TESTS_PASSED[name],
+                   "test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; %d filtered out"
+                   % (STD_TESTS_PASSED[name], len(STD_TESTS_SKIPPED[name])), posix_said(1, name, 0), "> "], None)]
+        return {f"bin/{name}": elf}, script
+    return case
+
+
+def std_tests_failed(text):
+    """What a red run of std's tests says: the test it ended in, which is the last one begun."""
+    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", text)
+    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in text else []
+
+
 def std_files_case(elf):
     """A program built with `std` reads and writes the folders it was handed, and is refused the rest."""
     script = [(["nacre shell; type help", "> "], "run --mem 8M --read /in --write /out --space 1M /bin/files\r"),
@@ -7477,8 +7522,8 @@ def std_files_lost_case(elf):
 
 def std_files_drv_case(elf):
     """The storage driver ends under a write of a program built with `std` (`END.DRV!`, on `full-crash`): the session and the
-    program's folders survive, so what it reads, and writes to a new file, is there afterwards. The write's own answer, and
-    what `sync_all` says first, depend on when the driver went; a second `sync_all` is ok (a loss is said once)."""
+    program's folders survive, so what it reads, and writes to a new file, is there afterwards. The write's own answer
+    depends on when the driver went; the first `sync_all` says the loss (EIO) and a second is ok (a loss is said once)."""
     script = [(["nacre shell; type help", "> "], "run --mem 8M --write /out /bin/files drv\r"),
               (["files: asking for the storage driver to be ended, as the test asks", "drv: write ",
                 'drv: read again: Some("kept\\n")', "drv: sync said: InputOutputError", "drv: sync settled: true", "drv: new file: ok ok",
@@ -8504,7 +8549,8 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_SKIPPED}, "translate": translate_case}
+
 
 
 def posix_machine(what, note):
@@ -8604,6 +8650,12 @@ def std_files_machine():
                 note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
 
 
+def std_tests_machine(name):
+    """std's own test file `name`, on the machine of the other programs that are files."""
+    return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
+                note=f"std's own tests of `{name}`, run one after another in one program, less the list of those left out")
+
+
 def std_files_lost_machine():
     """`rust-std/files` on the `full-crash` kernel, whose file service ends at a write that asks for it."""
     machine = std_files_machine()
@@ -8632,7 +8684,11 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
+    elif what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
+        elf = std_tests_elf(what[4:])
+        print(f"std-{what[4:]}: the test program is {len(elf)} bytes", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv"):
+
         elf = std_files_elf()
     elif what == "translate":
         elf = translate_elf()
@@ -8677,7 +8733,7 @@ def run_posix(machine, name, log, timeout):
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script, ends=what == "translate")
+            problem = type_script(process, log, timeout, script=script, ends=what == "translate" or what.startswith("std-"))
             if what == "needed" and not problem:
                 problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
@@ -8709,6 +8765,8 @@ def run_posix(machine, name, log, timeout):
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
             problems.append("`library deny` did not read a program of 8 MiB")
+    if what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
+        problems += std_tests_failed(text)
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -18405,6 +18463,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
+        *[std_tests_machine(name) for name in STD_TESTS_SKIPPED],
         std_files_lost_machine(),
         std_files_drv_machine(),
         translate_machine(),
