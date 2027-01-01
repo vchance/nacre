@@ -367,6 +367,10 @@ const NOT_ASKED: &str = "no room to start it: the memory this shell has for prog
 fn room_for(heap: usize, pages: usize) -> bool {
     // And what the heap's objects take beside their pages.
     let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
+    // No pages of a program's own: the kernel refuses 0 pages, so only the heap is asked for.
+    if pages == 0 {
+        return user::delete(ours).is_ok();
+    }
     let theirs = user::allocate(pages);
     let _ = user::delete(ours);
     theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())

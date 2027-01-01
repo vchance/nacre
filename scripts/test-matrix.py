@@ -7881,7 +7881,7 @@ def run_policy_allow(machine, name, log, timeout):
 
 
 def policy_allow_machine():
-    return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-policy-allow", runner=run_policy_allow, c=True, libs=False,
+    return dict(shell_files_machine(), name="x86-full-policy-allow", runner=run_policy_allow, c=True, libs=False,
                 note="`policy allow` keeps a policy: a plain `run` uses it over a restart, a changed program is refused, `--bare` and options do not use it")
 
 
@@ -9003,7 +9003,7 @@ def run_wasm4(machine, name, log, timeout):
 def policy_wasm_machine():
     """`policy allow` of a compiled component: the runner is pinned with the rest, a `--var` is fixed at the yes, and a copy that is gone
     is said."""
-    return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-wasm-policy", runner=run_policy_wasm, timeout=900, what="cli", wasm=True,
+    return dict(shell_files_machine(), name="x86-full-wasm-policy", runner=run_policy_wasm, timeout=900, what="cli", wasm=True,
                 note="a remembered policy of a compiled component: the runner is pinned, `--var` fixed at the yes, a missing copy said")
 
 
@@ -14606,8 +14606,8 @@ def run_full_volumes_alias(machine, name, log, timeout):
 
 
 def policy_stick_machine():
-    return dict(with_memory(full_nvme_machine("x86-full-policy-stick", "full", "volumes",
-                                  "a policy that names a stick: starts with that stick, is refused without it, and with another stick of the same label"), "1G"),
+    return dict(full_nvme_machine("x86-full-policy-stick", "full", "volumes",
+                                  "a policy that names a stick: starts with that stick, is refused without it, and with another stick of the same label"),
                 runner=run_policy_stick, c=True)
 
 
