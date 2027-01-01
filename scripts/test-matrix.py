@@ -8447,9 +8447,10 @@ def run_wasm4(machine, name, log, timeout):
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
         (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
         (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
-        # No --mem: 2 MiB cannot hold the runner, its stacks and the heap (8M was the least that ran in the sweep of 2026-12-31).
-        (["needs more memory than this run has (2048 KiB)", "--mem 8M or more", "> "], "run --mem 8M /bin/cli.cwasm hello\r"),
-        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        # No --mem: the component has 8 MiB, the least that ran in the sweep of 2026-12-31 (a program has 2 MiB), and a run.
+        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "run --mem 4M /bin/cli.cwasm hello\r"),
+        # Said, and less than that: refused.
+        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
         (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),

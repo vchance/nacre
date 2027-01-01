@@ -335,6 +335,8 @@ struct OnStick {
 
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+/// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly component is given 8 MiB when --mem is not typed, and this shell does not have that much left (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
 const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 64M; a policy file's memory does not count)";
 
@@ -1551,12 +1553,14 @@ impl Jobs {
             needing: needing.as_ref(),
             folders,
             on_stick,
-            asked: launch.mem.filter(|_| !by_policy).map_or(0, |_| pages),
+            // A component that was given no memory has its 8 MiB counted as if it had been asked for.
+            asked: if (launch.mem.is_some() || component) && !by_policy { pages } else { 0 },
             component,
         };
         self.kept_back = false;
         self.take_on(&start).map_err(|error| match error {
             RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
+            RunError::NoRoom if component && launch.mem.is_none() => Refusal::Said(NO_ROOM_COMPONENT),
             RunError::NoRoom => Refusal::Said(NO_ROOM),
             other => run_said(other),
         })
@@ -1975,7 +1979,7 @@ impl System for Jobs {
         let mut arguments = alloc::vec::Vec::new();
         arguments.push(launch.program.as_bytes());
         arguments.extend(words(launch.arguments).map(str::as_bytes));
-        let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
+        let mut pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         let asked = launch.mem.filter(|_| self.showing.is_none()).map_or(0, |_| pages);
         let mut files = alloc::vec::Vec::new();
         let mut folders = None;
@@ -2033,6 +2037,11 @@ impl System for Jobs {
                 match nacre_start::wasm::classify(image) {
                     nacre_start::wasm::File::Compiled(made) => {
                         shell.component_fits(&launch, &made)?;
+                        // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
+                        // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
+                        if launch.mem.is_none() {
+                            pages = COMPONENT_LEAST / 4096;
+                        }
                         if pages < COMPONENT_LEAST / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
                             let how = if shell.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
