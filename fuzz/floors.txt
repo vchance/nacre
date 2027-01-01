@@ -28,6 +28,8 @@ group 130000 1500
 igb_device 1100000 220
 igb_ring 47000 190
 liblist 2100000 390
+# policies: NOT MEASURED, a guess that a night is to replace.
+policies 500000 100
 linker 54000 520
 loader 2800000 380
 net_dhcp 4100000 200

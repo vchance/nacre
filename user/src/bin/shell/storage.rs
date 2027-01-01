@@ -92,6 +92,15 @@ pub fn read_whole(grant: u64, path: &str, most: usize) -> Result<Option<Vec<u8>>
 /// Puts `bytes` in the file `name` of the folder `parent` of the top one,
 /// which is made if it is not there: whole, or what was there stays.
 pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    replace_marked(grant, parent, name, bytes, 0)
+}
+
+/// [`replace`] for a file that is to keep no versions (`mark::NO_HISTORY`): one that is made again when it is lost.
+pub fn replace_without_history(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    replace_marked(grant, parent, name, bytes, mark::NO_HISTORY)
+}
+
+fn replace_marked(grant: u64, parent: &str, name: &str, bytes: &[u8], marks: u64) -> Result<(), Failure> {
     let mut session = open(grant)?;
     let made = match session.create(ROOT_HANDLE, 0, parent, kind::DIR, 0, true) {
         Ok(_) => Ok(()),
@@ -103,7 +112,7 @@ pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(),
     };
     let _ = session.close();
     made?;
-    let mut incoming = Incoming::start_in(parent, name, grant)?;
+    let mut incoming = Incoming::start_marked(parent, name, grant, marks)?;
     for piece in bytes.chunks(COPY_PIECE) {
         if let Err(failure) = incoming.write(piece) {
             incoming.abandon();
@@ -126,6 +135,11 @@ pub fn discard(grant: u64, parent: &str, name: &str) -> Result<(), Failure> {
 /// Removes every file of the folder `parent` of the top one whose name `mine`
 /// takes.
 pub fn discard_all(grant: u64, parent: &str, mine: fn(&str) -> bool) -> Result<(), Failure> {
+    discard_where(grant, parent, &mine)
+}
+
+/// As [`discard_all`], for any test of a name.
+pub fn discard_where(grant: u64, parent: &str, mine: &dyn Fn(&str) -> bool) -> Result<(), Failure> {
     let mut session = open(grant)?;
     let done = (|| {
         let dir = match folder(&mut session, 0, parent) {

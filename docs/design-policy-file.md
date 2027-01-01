@@ -148,12 +148,17 @@ tool runs with its policy: read /src, change /out
 > policy remove /bin/tool
 ```
 
-The shell keeps a copy of the policy in `.nacre`, bound to the SHA-256 of the program, just as `library allow` binds
-libraries. If the program is rebuilt, it is not the one that was allowed: the shell says so and does not start it with
-the old rights. Changing `/etc/tool.toml` changes nothing until it is allowed again. A damaged list is not used, and
-programs then start with the console alone.
+What is kept is **a copy of the policy's bytes**, not a pointer to the file, in `.nacre` of the pool and never on a stick.
+A list `.nacre/policies` binds the SHA-256 of the program to the SHA-256 of the copy, as `library allow` binds libraries,
+and is written, checked and set aside when damaged by the same code (`nacre_linker::list::seal` and `unseal`). If the
+program is rebuilt, it is not the one that was allowed: the shell says so and does not start it with the old rights.
+Changing `/etc/tool.toml` changes nothing until it is allowed again, and the original file plays no part after the yes
+(so the question's "no write over the policy file" rule is for the program, its libraries and the runner). A damaged list
+is not used: programs start with the console alone, and each start says so.
 
 `run --bare /bin/tool` starts it without its policy. Options on the line do the same, and the shell says it.
+`policy allow` with `--output` or `--input` is refused, as `run --policy` is: allow the policy, and give the file to the
+start as `--read`/`--write` in the policy, or run with `--bare` and the options on the line.
 
 ## 6. What is shared with watoots, and how
 
@@ -254,3 +259,60 @@ stricter reading was taken:
 The shell grew by 52 KiB in memory, from 692 to 744 KiB (x86-64, release).
 
 **Not checked:** whether `timeout` needs a thread of the shell; and how watoots' C and C++ users write their policies.
+
+## 12. Stage 3 as built
+
+`nacre_linker::policies` (host tests in `linker/tests/policies.rs`, fuzz target `policies`, nightly only) holds the list;
+`user/src/bin/shell/remembered.rs` is the shell's part, on the path of `run --policy` (`policy.rs`), which it shares:
+`policy allow FILE /path/tool` is `inspect` with a different question, and a yes writes the copy and the list instead of
+starting.
+
+- **The list** `.nacre/policies`: `policy PROGRAM-SHA256 COPY-SHA256 PATH`, then the `volume NAME IDENTITY` lines of the
+  entry, a `reach SHA-256` line, the `lib SHA-256 PLACE PATH` lines of the libraries the policy names by path, a `runner SHA-256` line for a component,
+  then its `var NAME VALUE` lines (4 at most, fixed at the yes). At most 32 entries, a path of 256 ASCII bytes, 4 libraries and a runner, a
+  list of 128 KiB, a policy of 64 KiB. The head, the `end` digest and the rule "what is read must be what `write` makes"
+  are the library list's; a file that is not that gives no list at all. Copies are `.nacre/pol-<hex>`.
+- **Everything that runs with the rights is pinned**: the program, the policy, each library the policy names by path and, for a
+  compiled component, the runner `/bin/wasm-run`. The hash is of the bytes that are mapped and started. A start where any is
+  another file is refused, and the line names which (`/lib/x.so is not the file that was allowed with it`), and says to
+  `policy allow` again or `run --bare`. A new build of Nacre has another runner, so **a remembered component needs a new yes
+  after an update**: nothing is loosened. Libraries of the owner's list are checked by their hash, as always.
+- **What each path means is pinned.** At the yes the program and every path handed over is kept as read or changed, the identity of
+  its volume (or `pool`) and the path there, as one hash, `reach`; the libraries are kept by the same place and path. At a start the
+  paths are resolved as they are today and compared: another `default`, or an alias turned to another volume, is not started, and
+  the line says where each path is now. It is refused, never answered with the kept path.
+- **The key is the path**, resolved (`..` gone) and with its volume: `/bin/tool`, `NAME:tool`, and a program with no volume's name
+  while a stick is the `default` is that stick's (the volume's name without regard to case),
+  **and the hash**. A path on the list whose file is another is refused (`it has changed since`); the same file at
+  another path starts with the console alone and one line says where it is allowed. One policy for a path: allowing again
+  replaces it after the same question.
+- **Volumes.** A stick is told by its identity, not by what it is called: an alias made or dropped later changes nothing for the sticks, the libraries and the paths (they are kept by identity); the key of a program on a stick has the name it was typed with, so another alias is another key (safe: the console alone). A stick
+  with no identity (serial 0, no GUID) cannot be remembered. The identity of every stick the policy or the program names is kept as an alias keeps it
+  (`console::alias::write_identity`), and the question shows each with its label. At each start the sticks that are handed
+  over must be the ones that were, and are not started with less: a volume that is not plugged in, or is another stick of
+  the name, refuses the start in words. A full copy of a stick (same label and identity) cannot be told apart
+  (`docs/design-volumes.md` 5.3): an alias is a convenience, not a proof.
+- **The question** is the list, paged, with the volumes, what a yes means and, directly above the question, how many things are read
+  and changed and each that may be changed by name. All of it is rows of the list, so that nothing of it scrolls by unread. The question is `allow it, with any arguments? y/n`, and the rows above it say that it holds until a file of it changes or
+  `policy remove`.
+- **The start.** A plain `run /path` of a file program reads the list once. With an entry, the copy is read and its hash
+  checked, the program is read once and hashed, and what is shown is checked by the same `wanted` as at the yes (no write
+  over the program, its libraries or the runner), then one line names the rights (`tool runs with its policy: read /src,
+  change /out`; control characters as in the question) and the program starts. `access` says `from a remembered policy`.
+  A compiled component is the same, keyed by the component's path and hash; the runner is hashed at each start as before.
+- **`run --bare` and every option** (`--mem`, `--read`, `--lib`, ...) start with the console alone and say that an allowed
+  policy was not used. `--output` and `--input` are options: with a policy they stay refused (see section 5).
+- **Failures.** A list that cannot be read: each start says it and goes on with the console alone; `policy allow` and
+  `policy remove` refuse until `policy remove all` sets it aside as `policies.damaged`. The copy is written before the
+  list, and the list is replaced whole or not at all, so a power cut leaves at most a copy that nothing names, which
+  the next `policy allow` (which has read the list whole) or `policy remove all` sweeps. A full or read-only pool refuses the allow, and writes nothing that matters. A list that cannot be read for any reason (no room,
+  a read error, Ctrl-C) is said in a line, and the start is with the console alone.
+- **Tests.** The list: a round trip, damage at every byte, bit and cut, the rules of the lines, the limits, and a fixed
+  library list that `seal` and `unseal` still write and read byte for byte. The boot `x86-full-policy-allow` allows,
+  restarts, starts plain, is refused with a changed program or a changed library, and removes; with a damaged list. The boot
+  `x86-full-wasm-policy` allows a compiled component: the runner is pinned, a `--var` is fixed at the yes, and a missing copy is said.
+  The boot `x86-full-policy-stick` allows policies that name a stick (by alias, by made name, and a program on the stick): it starts with
+  that stick, is refused without it and with another stick of the same label (nothing of the program runs), and starts again
+  with the first put back. **Not tried in a boot:** a `default` stick, and a damaged copy.
+  `Entry::differs` (libraries, runner, reach, sticks by identity) is a pure function with host tests, also for the default that was the
+  stick at the yes and is the pool now. No boot sets a `default`.

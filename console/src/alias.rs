@@ -105,25 +105,37 @@ pub fn write(aliases: &[Alias], into: &mut [u8]) -> Option<usize> {
 }
 
 fn line(out: &mut Fill<'_>, alias: &Alias) -> fmt::Result {
-    write!(out, "{}", alias.name())?;
-    match alias.identity {
-        Identity::Pool { pool, number } => {
-            out.write_str(" pool ")?;
-            hex(out, &pool)?;
-            write!(out, " {number}")?;
-        }
-        Identity::Fat { serial, sector, sectors, guid } => {
-            write!(out, " fat {serial:08x} {sector} {sectors} ")?;
-            match guid {
-                Some(guid) => hex(out, &guid)?,
-                None => out.write_str("-")?,
-            }
-        }
-    }
+    write!(out, "{} ", alias.name())?;
+    write_identity(out, alias.identity)?;
     writeln!(out, " {}", alias.label.text())
 }
 
-fn hex(out: &mut Fill<'_>, bytes: &[u8]) -> fmt::Result {
+/// A volume's identity as the alias file keeps it, and as the list of remembered policies does: the words that tell it from others.
+pub fn write_identity(out: &mut impl Write, identity: Identity) -> fmt::Result {
+    match identity {
+        Identity::Pool { pool, number } => {
+            out.write_str("pool ")?;
+            hex(out, &pool)?;
+            write!(out, " {number}")
+        }
+        Identity::Fat { serial, sector, sectors, guid } => {
+            write!(out, "fat {serial:08x} {sector} {sectors} ")?;
+            match guid {
+                Some(guid) => hex(out, &guid),
+                None => out.write_str("-"),
+            }
+        }
+    }
+}
+
+/// The identity that [`write_identity`] wrote, whole.
+pub fn read_identity(text: &str) -> Option<Identity> {
+    let mut words = text.split(' ');
+    let identity = identity_of(&mut words)?;
+    words.next().is_none().then_some(identity)
+}
+
+fn hex(out: &mut impl Write, bytes: &[u8]) -> fmt::Result {
     bytes.iter().try_for_each(|byte| write!(out, "{byte:02x}"))
 }
 
@@ -174,7 +186,17 @@ pub fn read(file: &[u8], mut each: impl FnMut(Alias)) -> Result<(), Damaged> {
 fn parse(line: &str) -> Option<Alias> {
     let mut words = line.split(' ');
     let name = words.next()?;
-    let identity = match words.next()? {
+    let identity = identity_of(&mut words)?;
+    let text = words.next()?;
+    let label = clean(text.as_bytes());
+    if words.next().is_some() || label.text() != text || !identity.known() {
+        return None;
+    }
+    Alias::new(name, identity, label)
+}
+
+fn identity_of<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Identity> {
+    Some(match words.next()? {
         "pool" => Identity::Pool { pool: unhex(words.next()?)?, number: words.next()?.parse().ok()? },
         "fat" => {
             let serial = u32::from_be_bytes(unhex(words.next()?)?);
@@ -187,13 +209,7 @@ fn parse(line: &str) -> Option<Alias> {
             Identity::Fat { serial, sector, sectors, guid }
         }
         _ => return None,
-    };
-    let text = words.next()?;
-    let label = clean(text.as_bytes());
-    if words.next().is_some() || label.text() != text || !identity.known() {
-        return None;
-    }
-    Alias::new(name, identity, label)
+    })
 }
 
 fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {

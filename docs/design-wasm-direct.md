@@ -107,7 +107,7 @@ no command but `translation`, no `--write`, no component filesystem, no `restore
 "what is read must be what `write` makes"):
 
 ```
-tr  WASM-SHA256  TRANSLATOR-SHA256  COPY-SHA256  SIZE  NAME-HINT
+tr  WASM-SHA256  TRANSLATOR-SHA256  COPY-SHA256  SIZE  SECS  NAME-HINT
 ```
 
 - **The key is the wasm's hash and the translator's hash.** The translator's hash carries everything that changes the output:
@@ -353,6 +353,14 @@ once after every update that changes the runner or translator; that is the one t
 The files are named by their hash (`.nacre/wasm/run-<hash>`, `tr-<hash>`), **two versions are kept** (so going back to an older stick
 needs no copy) and older ones are removed at the next copy; each is written with `NO_HISTORY`, so an update does not leave 6.3 MiB
 of old versions in the pool. They live in `.nacre`, so no `--write` can even delete them; a swapped file is refused by hash in any case.
+**Which sticks hold the files (owner, 2026-12-31; found by reading the code).** The shell never opens an EFI system partition:
+`fat::Volume::open` refuses a lone one (`SystemPartition`, shown as "a boot stick, which is not read"), and an ESP beside a data
+FAT32 gives `Several` **[R]** `fat/src/volume.rs` 58 to 69, `stick/src/server.rs` 176. That rule stays. So the two files go on an ordinary FAT32 stick
+with the copied `EFI` folder (MBR, or a GPT basic-data partition): `laptop-stick.py` puts them beside `EFI` for the folder copy, and
+the `.img` (GPT with an ESP) **does not get them**; the install sentence says so. That the shell reads the stick the machine booted from is
+**to be shown by a boot of its own before T3 is built on it.** **Open point:** for a stick with a boot partition and a Pearl partition
+the files would lie on the Pearl partition; that is designed on branch `pearl-sticks` and is taken up when it lands.
+
 **A kernel built without the hashes** (feature `wasm` off) refuses a `.wasm` in words and **never falls back to a `/bin` file**.
 The boots that put a runner in `/bin` (`scripts/test-matrix.py` near lines 6981, 8426, 8788 to 8844) are changed in T3 to the new place, or
 stay with their own kernel that has the runner path (named in T3).

@@ -65,7 +65,7 @@ pub fn hex(hash: &Hash) -> String {
     text
 }
 
-fn unhex(text: &str) -> Option<Hash> {
+pub fn unhex(text: &str) -> Option<Hash> {
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
@@ -442,21 +442,12 @@ impl List {
                 }
             };
         }
-        let digest = digest(out.as_bytes());
-        let _ = writeln!(out, "end {digest:016x}");
-        out.into_bytes()
+        seal_whole(out)
     }
 
     /// The list that `file` holds: whole, or none of it.
     pub fn read(file: &[u8]) -> Result<List, Damaged> {
-        let body = file.len().checked_sub(TAIL).filter(|_| file.len() <= FILE_MOST).ok_or(Damaged)?;
-        let (body, end) = file.split_at_checked(body).ok_or(Damaged)?;
-        let mut said = String::new();
-        let _ = writeln!(said, "end {:016x}", digest(body));
-        if end != said.as_bytes() {
-            return Err(Damaged);
-        }
-        let lines = core::str::from_utf8(body).map_err(|_| Damaged)?.strip_prefix(HEAD).ok_or(Damaged)?;
+        let lines = unseal(HEAD, file, FILE_MOST)?;
         let mut list = List::default();
         for line in lines.split_terminator('\n') {
             list.take(line).ok_or(Damaged)?;
@@ -517,6 +508,33 @@ fn lose<'a>(losses: &mut Vec<(Option<&'a Program>, String, Loss)>, program: Opti
 /// The file is not one this program wrote whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Damaged;
+
+/// A file of the shell's own lists: `head`, the `lines` (each with its end), and `end` with a digest of all before it. The library list
+/// and the list of policies and the store of translations are all this.
+pub fn seal(head: &str, lines: &str) -> Vec<u8> {
+    let mut out = String::from(head);
+    out.push_str(lines);
+    seal_whole(out)
+}
+
+/// [`seal`] for a text that begins with its head already: no second copy of it is made.
+pub fn seal_whole(mut text: String) -> Vec<u8> {
+    let digest = digest(text.as_bytes());
+    let _ = writeln!(text, "end {digest:016x}");
+    text.into_bytes()
+}
+
+/// The lines of a file [`seal`] made with `head`, of at most `most` bytes: or [`Damaged`] where it is cut, changed, or not that.
+pub fn unseal<'a>(head: &str, file: &'a [u8], most: usize) -> Result<&'a str, Damaged> {
+    let body = file.len().checked_sub(TAIL).filter(|_| file.len() <= most).ok_or(Damaged)?;
+    let (body, end) = file.split_at_checked(body).ok_or(Damaged)?;
+    let mut said = String::new();
+    let _ = writeln!(said, "end {:016x}", digest(body));
+    if end != said.as_bytes() {
+        return Err(Damaged);
+    }
+    core::str::from_utf8(body).map_err(|_| Damaged)?.strip_prefix(head).ok_or(Damaged)
+}
 
 fn digest(text: &[u8]) -> u64 {
     hash(text)[..8].iter().fold(0, |held, &byte| held << 8 | u64::from(byte))
