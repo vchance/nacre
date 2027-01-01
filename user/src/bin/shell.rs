@@ -329,6 +329,9 @@ struct Start<'a> {
     component: bool,
     /// The memory object of `--output`, which the program is handed to write (`start::kind::OUTPUT`).
     output: Option<u64>,
+    /// Whether it is lent the console and told of it. The translator is not: it parses what a stranger wrote, and its words come back in
+    /// its output, which the shell cleans before it says them (`wasm_run.rs`).
+    console: bool,
 }
 
 /// Whether `--write` works in the laptop's writing build. The owner decided
@@ -977,20 +980,10 @@ impl Jobs {
         };
         // The console, the budget and the files of the command line, and
         // nothing else.
-        let mut capabilities = alloc::vec![
-            Give {
-                from: lent,
-                to: LENT_CONSOLE,
-                rights: SEND | GRANT,
-                badge: 0,
-            },
-            Give {
-                from: budget,
-                to: abi::BUDGET_SLOT as u64,
-                rights: SPEND,
-                badge: 0,
-            },
-        ];
+        let mut capabilities = alloc::vec![Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 }];
+        if start.console {
+            capabilities.push(Give { from: lent, to: LENT_CONSOLE, rights: SEND | GRANT, badge: 0 });
+        }
         for (i, &(_, memory)) in start.files.iter().enumerate() {
             capabilities.push(Give { from: memory, to: FIRST_FILE + i as u64, rights: rights::READ, badge: 0 });
         }
@@ -1040,10 +1033,11 @@ impl Jobs {
             }
             let mut argument = 0;
             if let Some(arguments) = arguments {
-                let mut handles = alloc::vec![
-                    start::Handle { name: "console", kind: start::kind::CONSOLE, slot: LENT_CONSOLE, rights: (SEND | GRANT) as u32 },
-                    start::Handle { name: "budget", kind: start::kind::BUDGET, slot: abi::BUDGET_SLOT as u64, rights: SPEND as u32 },
-                ];
+                let mut handles = alloc::vec::Vec::new();
+                if start.console {
+                    handles.push(start::Handle { name: "console", kind: start::kind::CONSOLE, slot: LENT_CONSOLE, rights: (SEND | GRANT) as u32 });
+                }
+                handles.push(start::Handle { name: "budget", kind: start::kind::BUDGET, slot: abi::BUDGET_SLOT as u64, rights: SPEND as u32 });
                 for (i, &(path, _)) in files.iter().enumerate() {
                     let slot = FIRST_FILE + i as u64;
                     handles.push(start::Handle { name: path, kind: start::kind::FILE, slot, rights: rights::READ as u32 });
@@ -1101,9 +1095,11 @@ impl Jobs {
                 argument = address;
                 status = Some(held);
             }
-            let _ = writeln!(console, "started {number}");
-            if let Some(line) = start.said {
-                let _ = writeln!(console, "{line}");
+            if start.console {
+                let _ = writeln!(console, "started {number}");
+                if let Some(line) = start.said {
+                    let _ = writeln!(console, "{line}");
+                }
             }
             Ok(argument)
         };
@@ -1892,6 +1888,7 @@ impl Jobs {
             asked: if (component && launch.mem.is_none()) || (launch.mem.is_some() && !by_policy) { pages } else { 0 },
             component,
             output,
+            console: true,
         };
         self.kept_back = false;
         self.take_on(&start).map_err(|error| match error {
@@ -2304,7 +2301,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None, console: true })
     }
 
     fn free_mib(&mut self) -> Option<usize> {
@@ -2481,7 +2478,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None, console: true };
                 self.kept_back = false;
                 return self.take_on(&start).map_err(|error| match error {
                     RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
