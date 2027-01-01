@@ -633,6 +633,7 @@ dependencies = [
 name = "nacre-tls"
 version = "0.1.0"
 dependencies = [
+ "nacre-nts",
  "nacre-tls-provider",
  "rustls",
  "rustls-pki-types",

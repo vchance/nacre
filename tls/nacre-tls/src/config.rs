@@ -18,7 +18,8 @@ pub struct Config {
 
 impl Config {
     /// The shipped configuration. TLS 1.3 only; trusts `webpki-roots` and nothing else; ALPN
-    /// `http/1.1`; no client certificate, no resumption, no early data, no key logging.
+    /// `http/1.1`; no client certificate, no resumption, no early data, no key logging
+    /// (but see [`Config::for_key_establishment`]).
     ///
     /// `entropy` fills a slice with random bytes and says `false` if it cannot (the generator
     /// is not seeded): then every connection ends in [`Refusal::NoRandom`] before one byte is
@@ -85,6 +86,17 @@ impl Config {
         config.enable_secret_extraction = false;
         config.enable_sni = true;
         Ok(Config { rustls: Arc::new(config), clock, floor, anchors })
+    }
+
+    /// The configuration for NTS key establishment (RFC 8915): this one, with
+    /// ALPN `ntske/1`, and the connection's exporter secret given to `secret`
+    /// and to nothing else. What is trusted and how it is checked are the
+    /// same; `secret` takes no other secret of the connection (`nacre-nts`).
+    pub fn for_key_establishment(&self, secret: Arc<nacre_nts::Secret>) -> Config {
+        let mut config = (*self.rustls).clone();
+        config.alpn_protocols = Vec::from([nacre_nts::ke::ALPN.to_vec()]);
+        config.key_log = secret;
+        Config { rustls: Arc::new(config), clock: self.clock.clone(), floor: self.floor, anchors: self.anchors.clone() }
     }
 
     /// The authorities this configuration trusts, which the host tests compare with
