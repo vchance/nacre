@@ -99,6 +99,25 @@ fn main() {
             println!("sync after a loss: {} {}", kind(target.sync_all()), kind(target.sync_all()));
             return;
         }
+        // A folder of a stick handed over with `--read VOLUME-0000:IN`: read only, through the stick's reader.
+        Some("stick") => {
+            const BASE: &str = "/vol/VOLUME-0000";
+            show("stick small", fs::read_to_string(format!("{BASE}/IN/A.TXT")));
+            show("stick below", fs::read_to_string(format!("{BASE}/IN/SUB/B.TXT")));
+            let big = fs::read(format!("{BASE}/IN/BIG.BIN"));
+            let want: Vec<u8> = b"0123456789abcdef".iter().copied().cycle().take(16 * 8192).collect();
+            println!("stick big: {:?}", big.as_ref().map(|bytes| *bytes == want).map_err(|error| error.kind()));
+            let mut file = File::open(format!("{BASE}/IN/BIG.BIN")).unwrap();
+            let mut piece = [0u8; 12];
+            println!("stick seek: {:?}", file.seek(SeekFrom::Start(65530)).and_then(|at| file.read_exact(&mut piece).map(|()| at)));
+            println!("stick piece: {}", String::from_utf8_lossy(&piece));
+            show("stick listed", list(&format!("{BASE}/IN")));
+            show("stick outside", fs::read_to_string(format!("{BASE}/OUT.TXT")));
+            show("stick back", fs::read_to_string(format!("{BASE}/IN/../OUT.TXT")));
+            println!("stick written: {}", kind(File::create(format!("{BASE}/IN/A.TXT"))));
+            println!("stick removed: {}", kind(fs::remove_file(format!("{BASE}/IN/A.TXT"))));
+            return;
+        }
         // The file service answers a write and then ends (the test build `full-crash`, a write that begins `END.ANS!`). Root
         // revokes the ended instance's grants, and with them the mapping of the session's buffer in this program; after
         // root's line, which the boot orders before `late: waited`, the next write starts with a copy into memory that is

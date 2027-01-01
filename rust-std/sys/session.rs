@@ -16,12 +16,13 @@ use super::posix::files::{Files, Refused, Wire};
 use super::posix::notes;
 use super::posix::proto::{BUFFER, VERSION, op, status};
 use super::posix::stick::client::{Failed, Link as StickLink};
+use super::posix::stick;
 use super::rt::{self, Message};
 use super::sys::{WINDOWS, started};
 use super::{abi, guarded, slots, start};
 use crate::cell::UnsafeCell;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use crate::sync::atomic::{AtomicBool, AtomicU32};
+use crate::sync::atomic::{AtomicBool, AtomicU32, fence};
 
 /// Where the handed files are mapped, each in a place of its own, and where the
 /// notes page is: offsets from the windows' start, as `posix/libc/src/fd.rs`
@@ -244,18 +245,76 @@ fn refused(failure: Failure) -> Refused {
     }
 }
 
-/// What carries the calls on a stick's reader: there is none here, so it is
-/// never made (`Link::stick`).
-pub struct NoStick;
+/// Where a stick session's buffer is mapped, as an offset from the windows' start: a program has one such session at a time
+/// (`user/src/stick.rs`, `AT`).
+const STICK_AT: usize = 0xe900_0000;
 
-impl StickLink for NoStick {
-    fn call(&mut self, _label: u32, _words: [u64; 4], _give: bool) -> Result<(u32, [u64; 4]), Failed> {
-        Err(Failed::Other)
+fn stick_at() -> usize {
+    windows() + STICK_AT
+}
+
+/// What carries the calls on a stick's reader: the calls and the buffer, as `user/src/stick.rs` has them. The buffer is this
+/// program's own memory, so that a reader that dies takes nothing from under it; what the reader put in it is copied out once
+/// and then looked at.
+pub struct StickShared {
+    endpoint: u64,
+    memory: u64,
+}
+
+fn stick_link(endpoint: u64) -> Result<StickShared, rt::Error> {
+    let memory = rt::allocate(stick::PAGES)?;
+    // The drop gives the memory back if the map fails.
+    let shared = StickShared { endpoint, memory };
+    rt::map(memory, stick_at())?;
+    Ok(shared)
+}
+
+impl StickLink for StickShared {
+    fn call(&mut self, label: u32, words: [u64; 4], give: bool) -> Result<(u32, [u64; 4]), Failed> {
+        let mut message = Message::new(label, words);
+        if give {
+            let memory = u16::try_from(self.memory).map_err(|_| Failed::Other)?;
+            message = message.with_capabilities(&[memory], false);
+        }
+        // What was put in the buffer is there before the call says so.
+        fence(Release);
+        let deadline = rt::clock().saturating_add(stick::answer_wait_ns(label));
+        match rt::call_endpoint(self.endpoint, &message, 0, deadline) {
+            Ok(answer) => Ok((answer.label, answer.words)),
+            Err(rt::Error::Gone | rt::Error::NoCapability) => Err(Failed::Gone),
+            Err(rt::Error::TimedOut) => Err(Failed::TimedOut),
+            Err(_) => Err(Failed::Other),
+        }
     }
 
-    fn put(&mut self, _from: &[u8]) {}
+    fn put(&mut self, from: &[u8]) {
+        let len = from.len().min(stick::BUFFER);
+        // SAFETY: the buffer is `BUFFER` bytes of this program's own memory, mapped at `stick_at()` as long as `self` is, and
+        // `from` is not part of it.
+        unsafe { crate::ptr::copy_nonoverlapping(from.as_ptr(), stick_at() as *mut u8, len) };
+    }
 
-    fn take(&mut self, _into: &mut [u8]) {}
+    fn take(&mut self, into: &mut [u8]) {
+        fence(Acquire);
+        let len = into.len().min(stick::BUFFER);
+        // SAFETY: as in `put`, read this time.
+        unsafe { crate::ptr::copy_nonoverlapping(stick_at() as *const u8, into.as_mut_ptr(), len) };
+    }
+}
+
+impl Drop for StickShared {
+    fn drop(&mut self) {
+        // Revoking takes the reader's copy of the memory, and its mapping with it: a call that is still running writes
+        // nothing afterwards. Deleting alone removes only this program's own.
+        stick::client::give_back(
+            || {
+                let _ = rt::revoke(self.memory);
+            },
+            || {
+                let _ = rt::delete(self.memory);
+            },
+        );
+    }
 }
 
 /// The session of the grant of folders (`posix/libc/src/fd.rs`, `Link`).
@@ -263,13 +322,15 @@ pub struct Link {
     /// The capability a session is opened through.
     grant: u64,
     session: Option<Session>,
+    /// The capability for folders of a stick; 0: none.
+    stick: u64,
 }
 
 impl Wire for Link {
-    type Stick = NoStick;
+    type Stick = StickShared;
 
-    fn stick(&mut self) -> Result<NoStick, Refused> {
-        Err(Refused::Status(status::FAILED))
+    fn stick(&mut self) -> Result<StickShared, Refused> {
+        stick_link(self.stick).map_err(|_| Refused::Status(status::FAILED))
     }
 
     fn clock(&mut self) -> u64 {
@@ -313,7 +374,7 @@ unsafe impl Sync for Global {}
 
 static GLOBAL: Global = Global {
     locked: AtomicBool::new(false),
-    state: UnsafeCell::new(State { files: Files::new(Link { grant: 0, session: None }), adopted: false, failed: false }),
+    state: UnsafeCell::new(State { files: Files::new(Link { grant: 0, session: None, stick: 0 }), adopted: false, failed: false }),
 };
 
 /// Maps the files of the start block and notes its paths, as `posix/libc/src/fd.rs` `adopt`: `false` if a handed
@@ -345,8 +406,9 @@ fn adopt(state: &mut State) -> bool {
             state.files.wire().grant = handle.slot;
             state.files.add_root(handle.name.as_bytes(), write);
         }
-        // A folder of a stick: its reader is not asked from here, so what is below it answers `EIO`, not "not there".
+        // A folder of a stick, read only: its reader is asked through the capability of the handle.
         if handle.kind == start::kind::STICK_PATH {
+            state.files.wire().stick = handle.slot;
             state.files.add_stick_root(handle.name.as_bytes());
         }
         if handle.kind == start::kind::NOTES {

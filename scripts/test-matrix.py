@@ -8693,6 +8693,18 @@ def posix_stick_case(elf):
     return files, {"STARTCHK": elf, "IN": folder, "OUT.TXT": b"not handed over"}, run, script
 
 
+def std_stick_case(elf):
+    """A folder of the stick handed to a program built with `std` (`--read VOLUME-0000:IN`): read through the stick's reader,
+    and refused what the folder does not hold, and any change (as `posix_stick_case` for a C program)."""
+    run = "run --mem 8M --read VOLUME-0000:IN /files stick\r"
+    script = [(["stick small: \"inside\"", "stick below: \"deeper\"", "stick big: Ok(true)", "stick seek: Ok(65530)",
+                "stick piece: abcdef012345", "stick listed: \"A.TXT BIG.BIN SUB/\"", "stick outside: error NotFound",
+                "stick back: error NotFound", "stick written: ReadOnlyFilesystem", "stick removed: ReadOnlyFilesystem",
+                posix_said(1, "files", 0), "> "], None)]
+    folder = {"A.TXT": b"inside", "BIG.BIN": b"0123456789abcdef" * 8192, "SUB": {"B.TXT": b"deeper"}}
+    return {}, {"FILES": elf, "IN": folder, "OUT.TXT": b"not handed over"}, run, script
+
+
 def limits_case(elf, large):
     """The limits on a program file and on `--mem`, on a machine where the
     shell has 16 MiB and, `large`, on one where it has 64
@@ -8977,6 +8989,12 @@ def std_files_drv_machine():
                 note="the storage driver ends under a write of a program built with `std`: its handles and folders survive")
 
 
+def std_stick_machine():
+    """`rust-std/files` copied from a stick and given a folder of it, on the machine of `x86-full-posix-stick`."""
+    note = "a program built with `std` reads a folder of the stick it was handed, through the stick's reader, and is refused the rest"
+    return dict(usb_keyboard_machine("x86-full-std-stick", "full", note), runner=run_posix, what="std-stick", note=note)
+
+
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
@@ -9008,7 +9026,7 @@ def run_posix(machine, name, log, timeout):
     elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         elf = std_tests_elves(what[4:])
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
-    elif what in ("std-files", "std-files-lost", "std-files-drv"):
+    elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick"):
         elf = std_files_elf()
     elif what in ("translate", "translate-run", "translate-setup"):
         elf = translate_elf()
@@ -9019,8 +9037,8 @@ def run_posix(machine, name, log, timeout):
         f.write(virtio_gpt())
     command = on_disk(machine, disk)
     stick = None
-    if what == "stick":
-        files, on_stick, stick_run, stick_script = posix_stick_case(elf)
+    if what in ("stick", "std-stick"):
+        files, on_stick, stick_run, stick_script = (posix_stick_case if what == "stick" else std_stick_case)(elf)
     else:
         files, script = (LIB_CASES.get(what) or POSIX_CASES[what])(elf)
         if callable(script):
@@ -9045,6 +9063,12 @@ def run_posix(machine, name, log, timeout):
             ([], "copy VOLUME-0000:STARTCHK check\r"),
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
+        ] + stick_script
+    elif what == "std-stick":
+        script = [
+            (["nacre shell; type help", "> "], ("the stick is served", served)),
+            ([], "copy VOLUME-0000:FILES files\r"),
+            ([f"copied {len(elf)} bytes", "> "], stick_run),
         ] + stick_script
     elif what in ("plugin", "policy", "translate-setup"):
         # The stick is there before anything is typed that names it.
@@ -9120,7 +9144,7 @@ def run_posix(machine, name, log, timeout):
     if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
     # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
-    floor = FULL_USB_PLACES if what in ("plugin", "policy") else machine["places"][1][0]
+    floor = FULL_USB_PLACES if what in ("plugin", "policy", "std-stick") else machine["places"][1][0]
     problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -19043,6 +19067,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
+        std_stick_machine(),
         *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),
         std_files_drv_machine(),
