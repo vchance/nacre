@@ -7970,6 +7970,14 @@ def posix_output_more_case(elf):
     def stays(text, n):
         return ([], ("wait", lambda: text().count("startcheck: holding") >= n))
 
+    def later(seconds):
+        """The host waits this long (the program that stays ends by itself, with the console taken back: it can say nothing)."""
+        mark = []
+        def ready():
+            mark.append(time.monotonic()) if not mark else None
+            return time.monotonic() - mark[0] >= seconds
+        return ("wait", ready)
+
     steps = lambda text: [
         (["nacre shell; type help", "> "], "keep /out/kept\r"),
         ([], "run --output /out/kept /bin/check output ok\r"),
@@ -7992,7 +8000,8 @@ def posix_output_more_case(elf):
         ([held, "> "], "access\r"),
         (["3 check", "input (read)  /in/words", "output (written when it ends with code 0)  /out/w", "> ",
           # It ends by itself with the console elsewhere: the file is made by the next command that looks at the files.
-          "startcheck: released"], "show /out/w\r"),
+          ], later(9)),
+        ([], "show /out/w\r"),
         (["check: wrote 13 bytes to /out/w (made)", "hello output", "> "], "run --mem 8M --output /out/o /bin/check output hold\r"),
         stays(text, 3),
         ([], "\x1d"),
@@ -8001,7 +8010,8 @@ def posix_output_more_case(elf):
         ([], "\x1d"),
         # `off` names what would be lost; a program that ends after it has its output lost, with the reason.
         ([held, "> "], "off\r"),
-        (["4 check is still running, with an output waiting for a file", "5 check is still running, with an output waiting for a file", OFF_SAFE, "> ", "startcheck: released"], "access\r"),
+        (["4 check is still running, with an output waiting for a file", "5 check is still running, with an output waiting for a file", OFF_SAFE, "> "], later(9)),
+        ([], "access\r"),
         (["check: its output is lost: files are off until the next start", "> "], None),
     ]
     return files, steps

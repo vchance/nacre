@@ -194,7 +194,7 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
                 return Ok(0);
             }
             let _ = user::wait_until(asleep, 1, user::clock() + 6_000_000_000);
-            writeln!(console, "startcheck: released")?;
+            // No line here: the console has been taken back by now, and a write to it fails.
             let _ = user::wait_until(asleep, 1, user::clock() + 1_000_000_000);
             Ok(0)
         }
