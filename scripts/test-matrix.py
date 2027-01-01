@@ -8160,8 +8160,10 @@ def run_pearl_writer(machine, name, log, timeout):
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
         # The stick, and the file that a clone of an earlier state of it is put in, later: two block nodes, each plugged alone.
-        "-drive", f"if=none,id=one,format=raw,file={one}",
-        "-drive", f"if=none,id=two,format=raw,file={clone}",
+        "-blockdev", f"driver=file,node-name=onefile,filename={one}",
+        "-blockdev", "driver=raw,node-name=one,file=onefile",
+        "-blockdev", f"driver=file,node-name=twofile,filename={clone}",
+        "-blockdev", "driver=raw,node-name=two,file=twofile",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
     ]
     served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
