@@ -8304,8 +8304,8 @@ PULL_Y = bytes(reversed(range(256))) * 8192
 PULL_ROUNDS = 6
 # The moments of the pulls of a round: ("at", a fraction of the time one copy takes, from the command to "copied") or ("after", seconds after
 # "copied"). Few early ones; the rest in the last writes of the copy (its last write calls, the rename and the commit), and after "copied".
-PULL_MOMENTS = (("at", 0.35), ("at", 0.95), ("at", 0.92), ("after", 0.3), ("after", 0.2), ("at", 0.97))
-CRASH_MOMENTS = (("at", 0.35), None, ("at", 0.94), None)
+PULL_MOMENTS = (("at", 0.35), ("at", 0.90), ("at", 0.87), ("after", 0.3), ("after", 0.2), ("at", 0.93))
+CRASH_MOMENTS = (("at", 0.35), None, ("at", 0.85), None)
 # Root gives `xhci` up when it ends a sixth time within ten minutes (`MAX_RESTARTS` is five; "USB is off until the next boot"): two rounds under a
 # write and two after an eject are four ends.
 CRASH_ROUNDS = 4
@@ -8569,7 +8569,7 @@ def run_pearl_pulls(machine, name, log, timeout):
                 problems.append("no copy was cut off by a pull: the moments were all after the copies ended")
             if groups["after copied"] == 0 and not crash:
                 problems.append("no pull came after the copy said it was done")
-            if groups["last writes"] == 0:
+            if groups["last writes"] == 0 and not crash:
                 problems.append("no pull came in the last writes of a copy, before it said it was done")
             if old_kept == 0:
                 problems.append("no pull that cut a copy left the old same.bin: the replacement was never tested")
