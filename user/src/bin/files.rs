@@ -924,6 +924,15 @@ fn serve_stick(instance: u32) -> Error {
         println!("files: WRONG, the range of a stick's partition is not read only");
         return Error::Invalid;
     }
+    // The driver binds this session to the partition (`nacre_blk::op::PIN`): a read of block 0, which no partition of a GPT
+    // disk holds, with no range presented, must be refused. If it is not, nothing is served.
+    match disk_call(&Message::new(nacre_blk::op::READ, [0, 1, 0, 0]), None) {
+        Err(Error::Invalid) => println!("files: a block outside the stick's partition was refused"),
+        _ => {
+            println!("files: WRONG, a block outside the stick's partition was served");
+            return Error::Invalid;
+        }
+    }
     let blocks = device.fs_blocks;
     beat();
     match run_service(device, blocks, "on a stick's Pearl partition", Some(false), instance, true, STICK_HEAP_BYTES) {

@@ -217,7 +217,7 @@ impl Reports {
         }
         let disk = running.take_writer();
         // A Pearl partition has a file service take this reader's place: it opens the next session on the
-        // driver, with the same badge, and is given the range that the root task makes. Kept beside the page
+        // driver under a badge of its own (pinned to the partition's range), and is given the range that the root task makes. Kept beside the page
         // that says where the partition is.
         let page = allocate(1).map_err(|_| "no page for the report of a Pearl partition")?;
         running.place_page = page;
@@ -337,7 +337,7 @@ impl Reports {
         Ok(true)
     }
 
-    /// The file service of a stick's Pearl partition, with the driver's capability of `usbread`'s and the range, and
+    /// The file service of a stick's Pearl partition, with the driver's pinned capability and the range, and
     /// nothing else of the stick. The capability the shell's grants come from is made with it.
     fn start_service(&mut self, boot: &Boot, running: &mut Running, range: u64, alive: u64) -> Option<(u64, u64, u64)> {
         use user::files::wiring;
