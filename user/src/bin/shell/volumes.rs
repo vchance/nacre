@@ -47,9 +47,14 @@ struct Pool {
 }
 
 fn pool(grant: u64) -> Result<Pool, Failure> {
+    pool_of(grant, true)
+}
+
+/// What the volume behind `grant` is. `keep`: it is the pool, whose name is remembered for the boot; a Pearl stick's is not.
+fn pool_of(grant: u64, keep: bool) -> Result<Pool, Failure> {
     waiting::for_answer(What::Files, || {
         let mut session = storage::open(grant)?;
-        let asked = ask(&mut session);
+        let asked = ask(&mut session, keep);
         let _ = session.close();
         asked
     })
@@ -88,7 +93,7 @@ fn remembered() -> Option<Named> {
     Some(Named { identity, label: clean(&label[..length]) })
 }
 
-fn ask(session: &mut Session) -> Result<Pool, Failure> {
+fn ask(session: &mut Session, keep: bool) -> Result<Pool, Failure> {
     let [bytes, number, given_up, _] = session.volume().map_err(storage::said)?;
     let odd = || Failure::Said("the file system's answer makes no sense");
     let mut held = [0; 16 + LABEL_BYTES];
@@ -101,7 +106,9 @@ fn ask(session: &mut Session) -> Result<Pool, Failure> {
     let chosen = chosen(own, b"");
     label[..chosen.len()].copy_from_slice(chosen);
     let named = Named { identity, label: clean(chosen) };
-    remember(&named);
+    if keep {
+        remember(&named);
+    }
     Ok(Pool { named, label, length: chosen.len(), flags, given_up })
 }
 
@@ -136,7 +143,7 @@ pub fn prefix(session: &mut Session) -> String {
     {
         return alloc::format!("{alias}:");
     }
-    match ask(session).ok().and_then(|pool| name(&[pool.named], 0)) {
+    match ask(session, true).ok().and_then(|pool| name(&[pool.named], 0)) {
         Some(called) => alloc::format!("{called}:"),
         None => String::new(),
     }
@@ -148,6 +155,8 @@ pub enum Place {
     /// The stick, with the session that was asked what it is: **what follows is
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
+    /// A stick's Pearl partition, read through its own file service, `user::stick::grant()`: read only.
+    Pearl { called: String },
 }
 
 /// What a stick is, as an alias keeps it: the same that `alias` is made from.
@@ -169,6 +178,8 @@ struct There {
     /// Why the pool, which there is, cannot be asked.
     away: Option<&'static str>,
     stick: Option<user::stick::Session>,
+    /// Where a stick's Pearl partition is among `known`, if one is served.
+    pearl: Option<usize>,
     /// Why something in a port cannot be read, and in which.
     unread: Option<(&'static str, u32)>,
 }
@@ -189,9 +200,27 @@ fn ask_all(sources: Sources, interrupt: u64) -> Result<There, Failure> {
     }
     let pool = !known.is_empty();
     let mut unread = None;
+    let mut pearl = None;
     let stick = match sources.stick.map(look) {
-        Some(Ok(session)) => Some(session),
-        Some(Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _))) | None => None,
+        Some(Ok(session)) => {
+            user::stick::drop_grant();
+            Some(session)
+        }
+        Some(Err((Error::Status(Status::Pearl), _))) => {
+            match user::stick::grant().map(|grant| pool_of(grant, false)) {
+                Some(Ok(volume)) => {
+                    pearl = Some(known.len());
+                    known.push(volume.named);
+                }
+                Some(Err(failure)) => unread = Some((why_not(failure), 0)),
+                None => unread = Some(("its file service gave no way to it", 0)),
+            }
+            None
+        }
+        Some(Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _))) | None => {
+            user::stick::drop_grant();
+            None
+        }
         Some(Err((error, port))) => {
             unread = Some((why_unread(error), port));
             None
@@ -201,7 +230,7 @@ fn ask_all(sources: Sources, interrupt: u64) -> Result<There, Failure> {
     if let Some(session) = &stick {
         known.push(named_stick(session));
     }
-    Ok(There { known, pool, away, stick, unread })
+    Ok(There { known, pool, away, stick, pearl, unread })
 }
 
 /// What could not be reached because something in a port cannot be read.
@@ -338,6 +367,9 @@ pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, ou
         Some(alias) => alias.name().to_string(),
         None => name(&there.known, at).map(|name| name.to_string()).unwrap_or_default(),
     };
+    if there.pearl == Some(at) {
+        return Ok(Place::Pearl { called });
+    }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));
     };
@@ -617,8 +649,24 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
             }
             let _ = session.close();
         }
+        // A Pearl partition, read through a file service of its own.
+        Err((Error::Status(Status::Pearl), _)) => match user::stick::grant().map(|grant| pool_of(grant, false)) {
+            Some(Ok(volume)) => {
+                known.push(volume.named);
+                let at = known.len() - 1;
+                let called = name(&known, at).ok_or(Failure::Said("no name"))?;
+                let default = usual.is_some_and(|chosen| chosen.identity == volume.named.identity);
+                let state = "read-only: a Pearl stick is not written yet";
+                say(out, called, format_args!("Pearl, USB stick"), state, default)?;
+                say_label(out, &volume.label[..volume.length], &volume.named)?;
+                say_alias(out, held, &volume.named)?;
+            }
+            Some(Err(Failure::Said(why))) => writeln!(out, "USB stick, a Pearl volume: {why}")?,
+            Some(Err(failure)) => return Err(failure),
+            None => writeln!(out, "USB stick, a Pearl volume: its file service gave no way to it")?,
+        },
         // Nothing in a port, or no USB: nothing to list.
-        Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _)) => {}
+        Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _)) => user::stick::drop_grant(),
         Err((error, port)) => {
             let why = why_unread(error);
             match port {

@@ -8,14 +8,41 @@
 //! in it is copied out once, and then looked at.
 
 use crate::mapping::Spot;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
 pub use nacre_stick::save::{NotSaved, Saving};
 pub use nacre_stick::{answer_wait_ns, op, save_name, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_SAVE, MAX_SAVES, MAX_PATH, PAGES, ROOTS, UNGRANT_WAIT_NS};
 
-use crate::{allocate, call, clock, delete, map, revoke, Message};
+use crate::{allocate, call, clock, delete, map, revoke, Message, NO_SLOT};
+
+/// No grant is held.
+const NO_GRANT: u64 = u64::MAX;
+/// The one grant the shell holds on a Pearl stick's file service (`docs/design-pearl-sticks.md` 5): the root task
+/// answers `OPEN` with it while the stick is served as a Pearl volume, and revokes what it derived when the stick or
+/// its service goes. A newer one replaces the older.
+static GRANT: AtomicU64 = AtomicU64::new(NO_GRANT);
+
+/// The slot of the grant on a Pearl stick's file service, if the last `OPEN` brought one.
+pub fn grant() -> Option<u64> {
+    Some(GRANT.load(Ordering::SeqCst)).filter(|&slot| slot != NO_GRANT)
+}
+
+/// Gives the grant up: no stick is served as a Pearl volume now.
+pub fn drop_grant() {
+    let held = GRANT.swap(NO_GRANT, Ordering::SeqCst);
+    if held != NO_GRANT {
+        let _ = delete(held);
+    }
+}
+
+fn keep_grant(slot: u64) {
+    let old = GRANT.swap(slot, Ordering::SeqCst);
+    if old != NO_GRANT && old != slot {
+        let _ = delete(old);
+    }
+}
 
 /// Where the root task puts things.
 pub mod wiring {
@@ -81,6 +108,26 @@ impl Link for Bare {
     fn take(&mut self, _: &mut [u8]) {}
 }
 
+/// `OPEN`: the answer may carry the grant of a Pearl stick's file service, which is kept, and nothing else.
+fn opened(endpoint: u64, message: &Message) -> Result<(u32, [u64; 4]), Failed> {
+    match call(endpoint, message, 1, clock().saturating_add(answer_wait_ns(op::OPEN))) {
+        Ok(answer) => {
+            let brought = answer.slots[0];
+            if brought != NO_SLOT {
+                if Status::of(answer.label) == Some(Status::Pearl) {
+                    keep_grant(u64::from(brought));
+                } else {
+                    let _ = delete(u64::from(brought));
+                }
+            }
+            Ok((answer.label, answer.words))
+        }
+        Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
+        Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
+        Err(_) => Err(Failed::Other),
+    }
+}
+
 fn answered(endpoint: u64, message: &Message, within: u64) -> Result<(u32, [u64; 4]), Failed> {
     match call(endpoint, message, 0, clock().saturating_add(within)) {
         Ok(answer) => Ok((answer.label, answer.words)),
@@ -128,6 +175,9 @@ impl Link for Shared {
         }
         // What was put in the buffer is there before the call says so.
         fence(Ordering::Release);
+        if label == op::OPEN {
+            return opened(self.endpoint, &message);
+        }
         answered(self.endpoint, &message, answer_wait_ns(label))
     }
 

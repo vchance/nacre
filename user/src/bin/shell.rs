@@ -1514,6 +1514,7 @@ impl Jobs {
                     there.push((alloc::string::String::from(resolved), write));
                     opened_as.push((opened, write));
                 }
+                Place::Pearl { .. } => return Err(Refusal::Said(PEARL_NOT_FOR_PROGRAMS)),
                 Place::Stick { called, .. } if write => return Err(self.stick_not_for_programs(&called)),
                 Place::Stick { called, mut session } => {
                     let folder = stick::is_folder(&mut session, at.path);
@@ -1680,6 +1681,7 @@ impl Jobs {
                 self.attended(|_| storage::read_library(pool, FILES, interrupt, LIBRARIES[n], most, words))
                     .map_err(|failure| (alloc::string::String::new(), failure))
             }
+            Place::Pearl { .. } => return Err(Refusal::Said(PEARL_NOT_FOR_PROGRAMS)),
             Place::Stick { called, session } => self
                 .attended(|shell| stick::read_library(session, at.path, interrupt, LIBRARIES[n], most, words, shell))
                 .map_err(|failure| (alloc::format!("{called}:"), failure)),
@@ -2138,6 +2140,11 @@ fn why(error: Error) -> RunError {
 
 /// What `rename` from one volume to another is told.
 const ACROSS: &str = "rename is within one volume: copy it, look at the copy, then remove the old one";
+/// What is refused of a stick's Pearl partition for now: programs are not started from it nor handed folders of it, and
+/// nothing is written to it.
+const PEARL_NOT_FOR_PROGRAMS: &str = "a Pearl stick is not for programs yet: read its files with list and show";
+const PEARL_READ_ONLY: &str = "a Pearl stick is read-only: Nacre does not write it yet";
+const PEARL_COPY: &str = "copying from a Pearl stick is not possible yet: read its files with show";
 
 impl Jobs {
     fn sources(&self) -> volumes::Sources {
@@ -2328,6 +2335,14 @@ impl Jobs {
         }
         let interrupt = self.interrupt;
         match place {
+            Place::Pearl { .. } if changes || to.is_some() => return Err(Refusal::Said(PEARL_READ_ONLY)),
+            Place::Pearl { .. } => {
+                let Some(grant) = user::stick::grant() else {
+                    return Err(Refusal::Said("the Pearl stick was taken out: try again"));
+                };
+                self.read_names()?;
+                storage::run(command, grant, interrupt, self)
+            }
             Place::Pool => {
                 if to_stick {
                     return Err(Refusal::Said(ACROSS));
@@ -2355,6 +2370,9 @@ impl Jobs {
     fn copy_watched(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
         match to.volume {
             Some(name) => {
+                if let Place::Pearl { .. } = self.place(name, to.path)? {
+                    return Err(Refusal::Said(PEARL_READ_ONLY));
+                }
                 #[cfg(not(feature = "stick-save"))]
                 if let Place::Stick { called, .. } = self.place(name, to.path)? {
                     return Err(self.stick_read_only(&called));
@@ -2378,6 +2396,7 @@ impl Jobs {
         self.unstopped()?;
         let interrupt = self.interrupt;
         match place {
+            Place::Pearl { .. } => Err(Refusal::Said(PEARL_COPY)),
             Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, interrupt, shell)),
             Place::Stick { called, session } => {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
@@ -2404,6 +2423,11 @@ impl Jobs {
         if let NetCommand::Fetch(_, to) = command {
             if to.volume.is_none() {
                 self.usual()?;
+            }
+            if let Some(name) = to.volume
+                && let Place::Pearl { .. } = self.place(name, to.path)?
+            {
+                return Err(Refusal::Said(PEARL_READ_ONLY));
             }
             if let Some(name) = to.volume
                 && let Place::Stick { called, .. } = self.place(name, to.path)?
@@ -2603,6 +2627,7 @@ impl System for Jobs {
                     }
                     let interrupt = shell.interrupt;
                     let file = match from {
+                        Place::Pearl { .. } => return Err(Refusal::Said(PEARL_NOT_FOR_PROGRAMS)),
                         Place::Stick { called, session } => {
                             let file = stick::read_program(session, at.path, interrupt, IMAGE, shell);
                             let file = file.map_err(|failure| stick::said_on(shell, &alloc::format!("{called}:"), failure))?;

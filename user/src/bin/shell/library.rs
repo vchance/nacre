@@ -149,7 +149,7 @@ impl Jobs {
         };
         let kept = match &place {
             Place::Pool => kept(None, path),
-            Place::Stick { called, .. } => kept(Some(called), path),
+            Place::Stick { called, .. } | Place::Pearl { called } => kept(Some(called), path),
         };
         Ok((place, kept))
     }
@@ -175,7 +175,7 @@ impl Jobs {
         self.unstopped()?;
         let as_kept = match &place {
             Some(Place::Pool) => kept(None, path),
-            Some(Place::Stick { called, .. }) => kept(Some(called), path),
+            Some(Place::Stick { called, .. } | Place::Pearl { called }) => kept(Some(called), path),
             None => kept(volume.as_deref(), path),
         };
         let mut now = None;
