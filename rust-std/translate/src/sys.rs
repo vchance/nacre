@@ -10,10 +10,10 @@ use core::arch::asm;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Where the input and the stack are mapped: far from the image, the first stack and the heap, which the parent places
-/// above 0x4000_0000_0000.
-const INPUT_AT: usize = 0x1_0000_0000;
-const STACK_AT: usize = 0x2_0000_0000;
+/// Where the input and the stack are mapped: in program memory (from 0x4000_0000_0000, 512 GiB of it), above where a
+/// parent places anything (`loader::place`: image, stack, heap, and mapping windows that start below 448 GiB).
+const INPUT_AT: usize = 0x4000_0000_0000 + (500 << 30);
+const STACK_AT: usize = 0x4000_0000_0000 + (501 << 30);
 /// The most bytes of input: what the shell hands over of files.
 const MOST: usize = 4 << 20;
 
