@@ -362,6 +362,7 @@ pub struct Service<D: BlockDevice + Clone> {
     alarm: bool,
     /// The time of the last clock seen, for a root made where none is given.
     stamp: Stamp,
+    time_kind: TimeKind,
     /// The pool's identity and last checkpoint when the driver went: the pool
     /// a rewire must find again, at that checkpoint or past it. Kept apart
     /// from `fs`, which is dropped when a reopen on the lost device fails.
@@ -612,6 +613,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             reopened_flushed: true,
             alarm: false,
             stamp: Stamp::default(),
+            time_kind: TimeKind::Unknown,
             lost_at: None,
         }
     }
@@ -842,9 +844,8 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// How far the time of the clock that requests are given can be trusted: what commits from now say of it in their notes
     /// (format note, 5.3). The program says it as it reads the clock; it confirms nothing to retention.
     pub fn time_is(&mut self, kind: TimeKind) {
-        if let Some(fs) = self.fs.as_mut() {
-            fs.set_time_kind(kind);
-        }
+        // Kept here and said again with each stamp: a pool that is opened anew after a driver was lost knows nothing of it.
+        self.time_kind = kind;
     }
 
     /// The periodic work: old transactions are aborted, changes are made
@@ -864,6 +865,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let within = self.checkpoint_within();
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
+        fs.set_time_kind(self.time_kind);
         let before = fs.checkpointed();
         // What parked requests wait for is made and answered by `flush`, no later:
         // made here, they would wait for another gap.
@@ -1208,6 +1210,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             Some(fs) => {
                 self.stamp = clock.stamp;
                 fs.set_time(clock.stamp);
+                fs.set_time_kind(self.time_kind);
                 let before = fs.checkpointed();
                 let result = fs.checkpoint();
                 if self.settle(before, clock.monotonic) {
@@ -1286,6 +1289,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     fn make_durable(&mut self) -> bool {
         let Some(fs) = self.fs.as_mut() else { return false };
         fs.set_time(self.stamp);
+        fs.set_time_kind(self.time_kind);
         let before = fs.checkpointed();
         let made = fs.checkpoint();
         !self.settle(before, self.last_checkpoint) && made.is_ok()
@@ -1390,6 +1394,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             return fail(status::FAILED);
         };
         fs.set_time(clock.stamp);
+        fs.set_time_kind(self.time_kind);
         fs.clear_commit_target();
         let (before, checkpointed) = (fs.info().sequence, fs.checkpointed());
         self.owed = None;

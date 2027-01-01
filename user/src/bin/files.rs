@@ -729,22 +729,27 @@ fn timed<D: BlockDevice + Clone>(service: &mut Service<D>, boot: [u8; 16]) -> Cl
     clock
 }
 
-/// The identifier of this boot: the one the root task made, or for a start that was given none (a pool in memory, a test)
-/// the times of this start. Neither is a secret.
+/// The identifier of this boot, as the root task made it; zero, which says nothing, for a start that was given none (a pool in
+/// memory, a test, a page that could not be made).
 fn boot_identifier() -> [u8; 16] {
     let at = BOOT_ID_AT.at(PAGE);
-    if map(wiring::BOOT_ID, at).is_ok() {
-        // SAFETY: the page was just mapped, read only, and holds at least these bytes.
-        let boot = unsafe { core::ptr::read(at.get() as *const [u8; 16]) };
-        // The mapping goes with the capability.
-        let _ = delete(wiring::BOOT_ID);
-        return boot;
+    if map(wiring::BOOT_ID, at).is_err() {
+        return [0; 16];
     }
-    let (started, _) = now([0; 16]);
-    let mut boot = [0u8; 16];
-    boot[..8].copy_from_slice(&started.monotonic.to_le_bytes());
-    boot[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    // SAFETY: the page was just mapped, read only, and holds at least these bytes.
+    let boot = unsafe { core::ptr::read(at.get() as *const [u8; 16]) };
+    // The mapping goes with the capability.
+    let _ = delete(wiring::BOOT_ID);
     boot
+}
+
+/// An identifier for a pool that is made now and has no boot's to take: the times of this start. No secret, it only has to differ.
+fn start_times() -> [u8; 16] {
+    let (started, _) = now([0; 16]);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&started.monotonic.to_le_bytes());
+    out[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    out
 }
 
 /// A session's buffer as the service holds it, and the client's token.
@@ -1252,10 +1257,11 @@ fn run_service<D: Rewirable>(
         return Err(Error::Full);
     }
     println!("files: {} slots are free for sessions and the reply objects of calls kept", slots::free());
-    // The pool's identifier, if one is made now, is the boot's: no secret either.
     let boot = boot_identifier();
+    // The pool's identifier, if one is made now, is the boot's where there is one: no secret either.
+    let pool = if boot == [0; 16] { start_times() } else { boot };
     let options = FormatOptions {
-        pool: boot,
+        pool,
         name: "ram".into(),
         retention: Retention::DEFAULT,
         stamp: now(boot).0.stamp,
@@ -2998,6 +3004,6 @@ fn victim() -> Refused {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[POOL_AT, BUFFERS_AT, DISK_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
+    &[POOL_AT, BUFFERS_AT, DISK_AT, BOOT_ID_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
     user::files::SPOTS,
 ]));
