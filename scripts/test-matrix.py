@@ -11468,7 +11468,7 @@ def wasm_testsuite_rust_machine():
 TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
 
 
-SWEEP = (14, 15)  # measured (run 53176948669, 13M..16M): 14M fails in the engine's heap, 15M runs
+SWEEP = (9, 10)  # measured (run 53197475594, file in place): 8M fails in the engine's heap, 9M runs; the shell's least for jaq is 10M, so 9M is refused
 
 
 def sweep_said(text):
@@ -11486,7 +11486,7 @@ def sweep_said(text):
 
 
 def wasm_tools_large_machine():
-    """`wasm_tools_machine` where the shell has 64 MiB (1 GiB of RAM): jaq, a program of 6.5 MiB held twice, runs there."""
+    """`wasm_tools_machine` where the shell has 64 MiB (1 GiB of RAM): jaq, a program of 6.5 MiB, runs there."""
     return dict(with_memory(wasm_tools_machine(), "1G"), name="x86-full-wasm-tools-large", large_shell=True,
                 note="jaq (built for size, 6.5 MiB compiled), pinned by SHA-256, run on the shell of 64 MiB with the --mem that it needs, measured")
 
@@ -11539,11 +11539,11 @@ def run_wasm_tools(machine, name, log, timeout):
                     f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP] + [f'{jaq} -n "1 + 2"']
         expected = [["nacre shell; type help", "> "], ["42", "jaq.cwasm exited with code 0", "> "], ['{"d":[2,4,6]}', "jaq.cwasm exited with code 0", "> "],
                     ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "],
-                    # 14M: what it says is printed, not required (it failed in the engine's heap when measured; 15M is the least that ran).
-                    ["> "], ["3", "jaq.cwasm exited with code 0", "> "]]  # the last: 15M ran; then with no --mem at all, the shell's default for 6.5 MiB (17M) must run it
+                    # 9M is refused by the shell (its least for 6.5 MiB is 10M); 10M runs; then with no --mem at all, the default for 6.5 MiB (12M) must run it.
+                    ["needs more memory than this run has (9216 KiB)", "--mem 10M or more", "> "], ["3", "jaq.cwasm exited with code 0", "> "]]
         script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["3", "jaq.cwasm exited with code 0", "> "], "stats\r"),
-                                                                         # Seven runs started (each sealed); the last, with nothing said for --mem, is the default that runs it.
-                                                                         (["compiled programs sealed: 7, writes refused: 7", "> "], None)]
+                                                                         # Six runs started (each sealed; the 9M one was refused before that); the last, with nothing said for --mem, is the default that runs it.
+                                                                         (["compiled programs sealed: 6, writes refused: 6", "> "], None)]
     else:
         # On the shell of 16 MiB jaq is refused before anything starts, and the words say that this computer has too little memory.
         jaq = "run --read /in /bin/tools/jaq.cwasm"

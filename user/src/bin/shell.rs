@@ -121,11 +121,18 @@ const COMPONENT_LEAST: usize = 8 << 20;
 /// may be (`storage::PROGRAM_MOST`).
 const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
 const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
-/// A lower bound of what a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap. A
-/// component of 0.75 MiB ran in 8 MiB and not in 7 (`COMPONENT_LEAST`), so at least 6.25 MiB; jaq needed 7.5 to 8.5 MiB over its file. The engine
-/// runs the file where it lies (no copy), so a run holds the file once and this much more (the bound on what the shell needs still counts it twice, until measured). The shell
-/// refuses a program that cannot be held by the shell it has at all.
-const COMPONENT_FIXED: usize = 6_400 << 10;
+/// What a run of a compiled component needs in `--mem` beyond a floor (`COMPONENT_LEAST`), as a line through two measured programs (run with the
+/// file where it lies, the floor of the shell lowered to 1 MiB): hexyl, a file of 1.6 MiB, ran in 5M and not in 4M; jaq, 6.5 MiB, ran in 9M and not in 8M
+/// (it needed 15M when the runner copied the file). So `FIXED + 0.9 * file` (4 MiB + 5.85 MiB = 9.85 MiB for jaq, rounded up to 10M, a margin
+/// of one) is the least for a file, and at least `COMPONENT_LEAST`. The line is through two programs only: another may need more, and says so itself.
+/// The file itself is the shell's, and is not in `--mem`.
+const COMPONENT_FIXED: usize = 4 << 20;
+/// The runner's own file and its start, read out of the shell's memory, beside the file and `--mem`.
+const RUNNER_START: usize = 2 << 20;
+/// What `--mem` a compiled file of `bytes` needs at least, in whole MiB.
+fn component_least(bytes: usize) -> usize {
+    (COMPONENT_LEAST.max(COMPONENT_FIXED + bytes / 10 * 9)).div_ceil(1 << 20) << 20
+}
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
 const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
 /// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::OUTPUT_MOST`).
@@ -2881,16 +2888,16 @@ impl System for Jobs {
                         compiled_component = made.component;
                         // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
-                        // The least `--mem` for this file: the runner runs the file where it lies; the fixed part (`COMPONENT_FIXED`) is a lower bound.
-                        let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
+                        // The least `--mem` for this file (`component_least`); the file itself is the shell's and not in it.
+                        let least = component_least(file.bytes);
                         let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
-                            // Said nothing: twice the file and 4 MiB (8 MiB for a file up to 1.75 MiB, so hexyl, 1.5 MiB, keeps its 8 MiB; jaq, 6.5 MiB, gets
-                            // 17 MiB, with 2 over the 15 MiB it needed when measured), but not more than the shell has left after the file
-                            // and the runner's own file (2 MiB for the runner and its start; programs already running are not counted, so with some running the default may
-                            // be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
-                            let wanted = (COMPONENT_LEAST.max(2 * file.bytes + (4 << 20))).div_ceil(1 << 20) << 20;
-                            let room = (total.saturating_sub(file.bytes + (2 << 20)) >> 20) << 20;
+                            // Said nothing: the least and 2 MiB over it, and not less than 8 MiB (hexyl keeps its 8 MiB; jaq, 6.5 MiB, gets 12 MiB, with 2
+                            // over the 10 that `component_least` gives and 3 over the 9 it needed when measured), but not more than the shell has left
+                            // after the file and the runner's own file and start (`RUNNER_START`; programs already running are not counted, so with some
+                            // running the default may be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
+                            let wanted = (COMPONENT_LEAST.max(least + (2 << 20))).div_ceil(1 << 20) << 20;
+                            let room = (total.saturating_sub(file.bytes + RUNNER_START) >> 20) << 20;
                             pages = wanted.min(room).max(least) / 4096;
                         }
                         if pages < least / 4096 {
@@ -2901,7 +2908,7 @@ impl System for Jobs {
                                 alloc::format!("give it --mem {}M or more", least >> 20)
                             };
                             return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks, its heap and a copy of the file do not fit in less; a larger program needs more)",
+                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
                                 pages * 4
                             )));
                         }
@@ -2913,16 +2920,17 @@ impl System for Jobs {
                                 COMPONENT_MOST >> 20
                             )));
                         }
-                        // The shell holds the file, and the runner runs it where it lies (no second copy); this bound still counts the file twice, more than
-                        // is held, until the runner's memory is measured. What the shell has in all is 16 MiB, or 64 on a
-                        // machine with much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
-                        let holds = 2 * file.bytes + COMPONENT_FIXED;
+                        // The shell holds the file, and the runner runs it where it lies (no second copy): the file, the runner's own file and start
+                        // (`RUNNER_START`) and the least `--mem` are all read out of what the shell has in all, 16 MiB, or 64 on a machine with
+                        // much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
+                        let holds = file.bytes + RUNNER_START + least;
                         if holds > total {
                             return Err(shell.cannot(format_args!(
-                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held by the shell, with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
+                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held by the shell, with {} KiB more for the runner's own file and its start and at least {} KiB of --mem for the program, \
                                  at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
                                 file.bytes,
-                                COMPONENT_FIXED >> 10,
+                                RUNNER_START >> 10,
+                                least >> 10,
                                 holds >> 10,
                                 total >> 20
                             )));
