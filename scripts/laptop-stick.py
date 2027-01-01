@@ -14,6 +14,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full [--nvme-off] REVISION
        scripts/laptop-stick.py --full-wasm RUNNER TRANSLATOR REVISION
+       scripts/laptop-stick.py --full-write --wasm RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --compare BEFORE AFTER
 
@@ -35,7 +36,12 @@ With --full-wasm the kernel is the same plain read-only `full`, built with the S
 (RUNNER, the WebAssembly runner, and TRANSLATOR, the translator: docs/design-wasm-direct.md section 7), which it
 holds exactly once; the files are read once, hashed, and put as WASMRUN.BIN and TRANSLAT.BIN beside EFI, in
 target/laptop/fullwasm-<rev>/. The image (target/laptop/nacre-fullwasm-<rev>.img) does not hold them. No other
-stick holds those hashes: `--full` refuses an image that does. Never with --full-write.
+stick holds those hashes: `--full` refuses an image that does. LIMIT: this kernel's NVMe driver has no Write
+command, so on a computer whose pool lies on an NVMe drive nothing can be copied into it, `wasm setup` and
+`run x.wasm` end in "the file system takes no writes", and no .wasm starts; it works where the pool takes writes
+(a virtio disk). For an NVMe drive use `--full-write --wasm RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION`: the
+stick that writes the drive (below), with the same hashes, the same two files beside EFI (fullwritewasm-<rev>/),
+and the same refusals; it holds the drive's serial number as --full-write does.
 
 With --full-write the kernel is REVISION's `full-nvme-write`, whose shell writes
 files on the drive's Nacre partition (docs/design-laptop-write.md). THIS STICK
@@ -611,6 +617,14 @@ def wasm_mark(hashes):
     return f"nacre-wasm: runner={hashes[0]}; translate={hashes[1]};".encode()
 
 
+def check_wasm_mark(image, matrix, wasm):
+    """Raises `Refused` unless the image holds the hashes `wasm` exactly once and no other pair."""
+    if image.count(wasm_mark(wasm)) != 1:
+        raise Refused("the image does not hold the hashes of the WebAssembly runner and translator exactly once")
+    if image.count(matrix.WASM_MARK_HASHED) != 1:
+        raise Refused("the image holds another hash of a WebAssembly runner")
+
+
 def check_full_image(image, matrix, nvme_off=False, wasm=None):
     """Raises `Refused` unless the kernel image is a plain `full`: the NVMe
     driver's read-only line and `nacre-gate: none;` exactly once each, no
@@ -618,10 +632,8 @@ def check_full_image(image, matrix, nvme_off=False, wasm=None):
     and no test's hooks or stop; and `nvme=off` compiled in exactly if
     `nvme_off`. `wasm`: the two SHA-256 of the files put beside it, which the
     image holds exactly once; without, it holds no hash of either."""
-    if wasm is not None and image.count(wasm_mark(wasm)) != 1:
-        raise Refused("the image does not hold the hashes of the WebAssembly runner and translator exactly once")
-    if wasm is not None and image.count(matrix.WASM_MARK_HASHED) != 1:
-        raise Refused("the image holds another hash of a WebAssembly runner")
+    if wasm is not None:
+        check_wasm_mark(image, matrix, wasm)
     if image.count(NVME_OFF_OPTIONS.encode()) != int(nvme_off):
         raise Refused("nvme=off is not compiled in as asked" if nvme_off else "nvme=off is compiled in, unasked")
     if nvme_off and KEEPS_NVME_OFF not in image:
@@ -635,8 +647,9 @@ def check_full_image(image, matrix, nvme_off=False, wasm=None):
 def never_in_full(matrix, wasm=False):
     """What no `full` that is used holds, whether or not it writes the drive:
     code that writes a USB stick, a test's hooks and stops, and programs at
-    fixed addresses (`fixed-layout`), and the hashes of a WebAssembly runner and translator, which no stick holds files of (a stray
-    NACRE_WASM_*_SHA256 in the environment of the build is what puts them there)."""
+    fixed addresses (`fixed-layout`), and the hashes of a WebAssembly runner and translator, which only a stick made with `--full-wasm` or
+    `--full-write --wasm` holds, with the files beside it (`wasm`); in any other a stray NACRE_WASM_*_SHA256 in the environment of the
+    build is what put them there."""
     # Only `--full-wasm`, which puts the two files beside the image, has the hashes (`wasm`).
     return (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
             matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
@@ -659,7 +672,7 @@ FULL_MARKS = (b"nacre shell; type help", b"; files on it can be written", b"file
 NO_BUILT_IN = b"nacre-built-in-options: none;"
 
 
-def check_full_write_image(image, matrix, window, revision):
+def check_full_write_image(image, matrix, window, revision, wasm=None):
     """Raises `Refused` unless the kernel image is `full-nvme-write` of
     `revision` (as the shell prints it) with the report's gate: the driver and
     gate as `check_write_image` asks for them, the shell's marks, a file service
@@ -678,7 +691,9 @@ def check_full_write_image(image, matrix, window, revision):
         raise Refused("the image does not say that no options, nvme=off among them, are compiled in")
     if NVME_OFF_OPTIONS.encode() in image:
         raise Refused("nvme=off is compiled in")
-    refuse_marks(image, never_in_full(matrix))
+    if wasm is not None:
+        check_wasm_mark(image, matrix, wasm)
+    refuse_marks(image, never_in_full(matrix, wasm is not None))
 
 
 def full_write_environment(environment, window):
@@ -889,9 +904,12 @@ def main():
     if nvme_off:
         del arguments[0]
     wasm = None
-    if full_wasm:
-        # RUNNER TRANSLATOR REVISION: the two files that go beside the image.
-        if len(arguments) != 3 or any(a.startswith("-") for a in arguments):
+    # `--full-wasm RUNNER TRANSLATOR REVISION`, and `--full-write --wasm RUNNER TRANSLATOR REPORT REVISION`: the two files that go beside the image.
+    with_wasm = full_write and arguments[:1] == ["--wasm"]
+    if with_wasm:
+        del arguments[0]
+    if full_wasm or with_wasm:
+        if len(arguments) != (3 if full_wasm else 4) or any(a.startswith("-") for a in arguments):
             sys.exit(__doc__)
         try:
             wasm = wasm_files(arguments[0], arguments[1])
@@ -940,7 +958,7 @@ def main():
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "full" if full else "fullwrite" if full_write else "hwreport"
+        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "full" if full else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
     build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or rt or write or full or full_write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
@@ -961,6 +979,8 @@ def main():
             environment["NACRE_BOOT_OPTIONS"] = NVME_OFF_OPTIONS
     if full_write:
         environment = dict(full_write_environment(os.environ, window), NACRE_FULL_REV=short)
+        if wasm:
+            environment.update(zip(WASM_VARIABLES, wasm[2]))
     if usb or save or nvme_save or rt:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
@@ -992,7 +1012,7 @@ def main():
     matrix = load_matrix()
     if full_write:
         try:
-            check_full_write_image(data, matrix, window, short)
+            check_full_write_image(data, matrix, window, short, wasm[2] if wasm else None)
         except Refused as why:
             sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
     if full:
@@ -1018,19 +1038,24 @@ def main():
     # is left to copy to one.
     # `may_write` only for the one kernel `check_usb_save` has passed, and
     # `may_nvme` only for one `check_write_image` has.
-    matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data, may_wasm=full_wasm)
+    matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data, may_wasm=wasm is not None)
     with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
         f.write(data)
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
-    if full_wasm:
+    if wasm:
         # Beside EFI, as the shell looks for them; the image holds neither (it is a boot disk, and their hashes are in its kernel).
         for name, file in zip((WASM_RUNNER_FILE, WASM_TRANSLATE_FILE), wasm[:2]):
             with open(os.path.join(OUT, folder, name), "wb") as f:
                 f.write(file)
         print(f"copy  {os.path.join(OUT, folder, WASM_RUNNER_FILE)} and {WASM_TRANSLATE_FILE} beside EFI, on a FAT32 stick that the shell can read "
-              f"(the boot stick, if it is FAT32, or another): `wasm setup` copies them to the pool, and `run x.wasm` does by itself at its first "
-              f"start. The image does not hold them.\n      Their SHA-256 are in the kernel: {wasm[2][0][:8]} and {wasm[2][1][:8]}; "
-              f"a file that is not the one is refused.")
+              f"(the boot stick, if it is FAT32, or another). The image does not hold them.\n      Their SHA-256 are in the kernel: "
+              f"{wasm[2][0][:8]} and {wasm[2][1][:8]}; a file that is not the one is refused.")
+        if full_write:
+            print("      `wasm setup` copies them into the pool, which this stick can write, and `run x.wasm` does by itself at its first start.")
+        else:
+            print("      THIS STICK CANNOT COPY THEM WHERE THE POOL LIES ON AN NVMe DRIVE: its driver has no Write command, so `wasm setup` and `run x.wasm` end "
+                  "in \"the file system takes no writes\" and no .wasm starts. It works only where the pool takes writes (a virtio disk, in the tests). "
+                  "For a PC's NVMe drive use `--full-write --wasm`.")
     if full_write and os.path.exists(os.path.join(source, "user", "src", "bin", "startcheck.rs")):
         program = put_program(source, build, environment, matrix, os.path.join(OUT, folder))
         print(f"copy  {program}  beside EFI: a program to start from a file (docs/design-posix.md 9.1). The image "

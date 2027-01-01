@@ -233,6 +233,8 @@ BENCH_REV = "matrix"
 # What the shell's image says of the WebAssembly runner and translator it is built with (user/src/bin/shell/wasm_run.rs): `nacre-wasm: none;`,
 # or `nacre-wasm: runner=<64 digits>; translate=<64 digits>;`.
 WASM_MARK_HASHED = b"nacre-wasm: runner="
+# The kernels that hold the hashes of a runner and translator (`wasm_tool_hashes`), and no other does.
+WASM_KERNELS = ("fullwasm", "fullnvmewasm")
 NVME_KERNELS = {
     # Not an NVMe kernel: the `block` kernel whose root task tests the block
     # session of a driver with no DMA space on a RAM disk (`x86-ramdisk`).
@@ -263,6 +265,8 @@ NVME_KERNELS = {
     # `full` that holds the hashes of the WebAssembly runner and translator it is given beside it (`x86-full-translate-run`, docs/design-wasm-direct.md
     # section 7): in no other kernel, and `make_stick` keeps it from any other boot. The hashes are made in `build_block`, from the files the boot puts on its pool.
     "fullwasm": ("full", {}),
+    # The same hashes in the `full-nvme-write` that writes a drive inside the gate (`x86-full-nvme-wasm`; the laptop's `--full-write --wasm`).
+    "fullnvmewasm": ("full-nvme-write", NVME_GATE),
     # `full` whose NVMe driver writes inside the gate, and the same whose
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
@@ -661,14 +665,14 @@ def build_block(kernels=None):
     read-only, and `nvme` with the matrix's write gates (`kernels`: which of
     `NVME_KERNELS`; all if not said)."""
     for kind in (kernels if kernels is not None else NVME_KERNELS):
-        if kind == "fullwasm" and not os.environ.get("W1_DIR"):
+        if kind in WASM_KERNELS and not os.environ.get("W1_DIR"):
             if kernels is None:
                 continue
             raise SystemExit("the kernel `fullwasm` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
-                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind == "fullwasm" else {})))
+                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind in WASM_KERNELS else {})))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
@@ -752,7 +756,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # check of what is booted, or written to a stick).
     # Nor does any kernel but this one hold the hashes of a WebAssembly runner and translator: a value that got into a build from its environment
     # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
-    if (WASM_MARK_HASHED in data) != (may_wasm or kernel == in_nvme_target(X86_KERNEL, "fullwasm")):
+    if (WASM_MARK_HASHED in data) != (may_wasm or kernel in (in_nvme_target(X86_KERNEL, k) for k in WASM_KERNELS)):
         raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
@@ -7350,6 +7354,14 @@ def translate_run_case(_elf):
 
 
 
+TORN_KEPT = ".nacre/keep"
+
+
+def torn_sweeps():
+    """Files only the sweep of `wasm setup` takes: a half-written copy of a translator of another hash, and a runner of another hash."""
+    return [f".nacre/.incoming-wasm-tr-{'0' * 64}", f".nacre/wasm-run-{'0' * 64}"]
+
+
 def torn_incoming():
     """Where a translator copy that a power cut left half written is (`.incoming-` and the name, as `Incoming` makes it)."""
     folder, name = wasm_tool_path("tr").rsplit("/", 1)
@@ -7359,11 +7371,13 @@ def torn_incoming():
 def translate_torn_case(_elf):
     """The pool has a runner whose file is there with the wrong bytes (half of them: a file that was changed) and a half-written copy of the
     translator (`.incoming-`, what a power cut leaves); the stick has both files whole. `run x.wasm` refuses the runner by its hash and
-    says `wasm setup`; `wasm setup` copies both by hash and sweeps what the power cut left; the next `run` works (run_posix reads the pool on
-    the host)."""
+    says `wasm setup`; `wasm setup` copies both by hash and sweeps the files of other hashes that earlier versions left (a leftover of a
+    copy and a runner of another Nacre: the copy's own name is taken away by the copy itself, so these are the sweep's alone) and not
+    what is no runner's or translator's (`.nacre/keep`); the next `run` works (run_posix reads the pool on the host)."""
     runner, translator = wasm_tool_files()
     inputs = translate_inputs()
-    files = {wasm_tool_path("run"): runner[:len(runner) // 2], torn_incoming(): translator[:4096]}
+    files = {wasm_tool_path("run"): runner[:len(runner) // 2], torn_incoming(): translator[:4096],
+             **{path: b"left by another version" for path in torn_sweeps()}, TORN_KEPT: b"not ours"}
     files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
     steps = []
 
@@ -9032,9 +9046,9 @@ def translate_setup_machine():
                 note="a fresh pool: the runner and translator are copied from an ordinary stick by the first run of a .wasm and by `wasm setup`, only if they are the image's")
 
 def translate_torn_machine():
-    """As `translate_setup_machine`, on a pool a power cut left with a half-written runner and a half-written translator copy."""
+    """As `translate_setup_machine`, on a pool with a runner of the right name and half the bytes, a half-written translator copy, and files of other versions."""
     return dict(translate_setup_machine(), name="x86-full-translate-torn", what="translate-torn",
-                note="a runner of the right name and half the bytes and a half-written translator copy (`.incoming-`) are mended at the first start of a .wasm: whole files, nothing left over")
+                note="a runner with half the bytes is refused by its hash, and `wasm setup` mends both files from the stick and sweeps what other versions and a cut left, and nothing else")
 
 
 def run_posix(machine, name, log, timeout):
@@ -9140,7 +9154,8 @@ def run_posix(machine, name, log, timeout):
         problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
     if what == "translate-torn":
         # What a power cut left half written is gone, and the whole file is in its place.
-        problems += [f"{path} is still there" for path in (torn_incoming(),) if not host_reads_nothing(disk, path)]
+        problems += [f"{path} is still there" for path in (torn_incoming(), *torn_sweeps()) if not host_reads_nothing(disk, path)]
+        problems += host_reads(disk, TORN_KEPT, b"not ours")
     if what == "translate-run":
         free = re.findall(r"capability places free: (\d+)", text)
         if len(free) != 2 or free[0] != free[1]:
@@ -13363,6 +13378,39 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("write note hello", "wrote")
 
             boot(case, kind, [nvme], script, b"nmve=off\n")
+        elif case in ("wasm", "wasm-ro"):
+            # A pool on an NVMe drive (a made-up serial): the runner and translator are copied into it by `wasm setup` where the driver can write,
+            # and where it cannot (`full`) the copy is refused in words and the drive is not changed by a byte.
+            runner, translator = wasm_tool_files()
+            wasm, compiled = translate_inputs()["CLI.WSM"]
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+            on_stick = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, "CLI.WSM": wasm}
+            if case == "wasm":
+                def script(b):
+                    b.until(r"files: opened a pool .* sessions at most.*$")
+                    shell_said(b, "files: on the NVMe drive; files on it can be written")
+                    b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+                    b.answered("copy VOLUME-0000:CLI.WSM cli.wsm", f"copied {len(wasm)} bytes")
+                    b.answered("run /cli.wsm hello", "first start of this file", "and kept", "cli: argument 1: [hello]", "exited with code 0")
+                    full_nvme_works(b)
+
+                boot(case, kind, [nvme], script, more_files=on_stick)
+                problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+                problems += host_file_is(disk, translate_run_kept(wasm), compiled)
+                problems += host_parts(disk) + host_check(disk)
+            else:
+                def script(b):
+                    b.until(re.escape(FULL_NVME_SAYS_READ_ONLY))
+                    shell_said(b, "files: on the NVMe drive, read-only")
+                    b.answered("wasm setup", "takes no writes")
+                    full_nvme_works(b)
+
+                boot(case, kind, [nvme], script, more_files=on_stick)
+                if image(disk) != before:
+                    problems.append("THE DRIVE CHANGED")
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -14578,6 +14626,14 @@ def full_nvme_machines():
         dict(full_nvme_machine(f"x86-full-nvme-laptop-{case}", "fullnvmelaptop", f"laptop-{case}",
                                f"a drive laid out as the laptop's, at its size: {note}"), runner=run_laptop_write)
         for case, note in laptop.items()]
+
+
+def full_nvme_wasm_machines():
+    """`wasm setup` and a `.wasm` on a pool that lies on an NVMe drive: where the driver writes (laptop `--full-write --wasm`), and where it does not (`--full-wasm`)."""
+    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True)
+            for suffix, kind, case, note in (
+                ("", "fullnvmewasm", "wasm", "a pool on an NVMe drive the driver may write: the runner and translator are copied into it, a .wasm is translated, kept and run"),
+                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"))]
 
 
 def host_tree(disk):
@@ -16232,6 +16288,7 @@ def full_machines():
         full_faults_machine(usbnet=True),
         *full_stick_boot_machines(),
         *full_nvme_machines(),
+        *full_nvme_wasm_machines(),
         *full_off_machines(),
         *full_save_machines(),
         full_folders_machine(),

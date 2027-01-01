@@ -575,6 +575,29 @@ class FullWasm(unittest.TestCase):
         self.assertIn(matrix.WASM_MARK_HASHED, stick.never_in_full(matrix))
         self.assertNotIn(matrix.WASM_MARK_HASHED, stick.never_in_full(matrix, True))
 
+    def test_the_stick_that_writes_the_drive_can_hold_them_too_and_only_then(self):
+        writing = FullWrite("test_the_right_report_and_image_pass")
+        window = writing.window
+        hashes = ("a" * 64, "b" * 64)
+        mark = stick.wasm_mark(hashes)
+        image = writing.image(mark)
+        stick.check_full_write_image(image, writing.matrix, window, writing.revision, hashes)
+        # Without the asking, the hashes are refused, as in every other stick; with it, they must be the files'.
+        with self.assertRaises(stick.Refused):
+            stick.check_full_write_image(image, writing.matrix, window, writing.revision)
+        other = writing.image(stick.wasm_mark(("a" * 64, "c" * 64)))
+        for bad in (writing.image(), other, writing.image(mark, mark)):
+            with self.assertRaises(stick.Refused):
+                stick.check_full_write_image(bad, writing.matrix, window, writing.revision, hashes)
+
+    def test_the_writing_stick_environment_has_the_window_and_the_hashes_and_nothing_else_of_nacre(self):
+        window = FullWrite.window
+        hashes = ("a" * 64, "b" * 64)
+        environment = dict(stick.full_write_environment({"NACRE_WASM_RUNNER_SHA256": "c" * 64, "PATH": "/bin"}, window), NACRE_FULL_REV="abc1234")
+        self.assertNotIn("NACRE_WASM_RUNNER_SHA256", environment)
+        environment.update(zip(stick.WASM_VARIABLES, hashes))
+        self.assertEqual(environment["NACRE_WASM_TRANSLATE_SHA256"], hashes[1])
+
     def test_the_stick_is_refused_by_its_arguments_before_anything_is_built(self):
         script = os.path.join(ROOT, "scripts", "laptop-stick.py")
         with tempfile.TemporaryDirectory() as top:
@@ -582,7 +605,10 @@ class FullWasm(unittest.TestCase):
             empty = self.files(top, b"", b"t")[0]
             for arguments in (["--full-wasm", runner, "HEAD"], ["--full-wasm", "--nvme-off", runner, translator, "HEAD"],
                               ["--full-wasm", runner, translator, "HEAD", "extra"], ["--full-wasm", empty, translator, "HEAD"],
-                              ["--full-wasm", os.path.join(top, "none"), translator, "HEAD"]):
+                              ["--full-wasm", os.path.join(top, "none"), translator, "HEAD"],
+                              ["--full-write", "--wasm", runner, translator, "R"], ["--full-write", "--wasm", runner, "R", "HEAD"],
+                              ["--full-write", "--wasm", empty, translator, "R", "HEAD"],
+                              ["--full-write", "--wasm", "--nvme-off", runner, translator, "R", "HEAD"]):
                 done = subprocess.run([sys.executable, script, *arguments], capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(done.returncode, 0, arguments)
                 self.assertNotIn("building", done.stdout, arguments)
