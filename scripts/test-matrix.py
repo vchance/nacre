@@ -7813,7 +7813,7 @@ def policy_allow_boots(elf):
         # A library the policy names by path is pinned too: another file there is not started, and nothing of it runs.
         ([ALLOW_USED, "src: from src", posix_said(1, "lua", 7), "> "], "copy /lib/dir.so /lib/vector.so\r"),
         (["copied", "> "], plain),
-        (["/bin/lua: /lib/vector.so is not the file that was allowed with it: it has changed since", "> "], "copy /lib/keep.so /lib/vector.so\r"),
+        (["/bin/lua: pool lib/vector.so is not the file that was allowed with it: it has changed since", "> "], "copy /lib/keep.so /lib/vector.so\r"),
         (["copied", "> "], "copy /bin/lua /bin/keep\r"),
         (["copied", "> "], "copy /bin/other /bin/lua\r"),
         (["copied", "> "], "policy list\r"),
