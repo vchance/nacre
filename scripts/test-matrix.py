@@ -7238,6 +7238,9 @@ STD_TESTS_SKIPPED = {
         "test_set_file_name": "as `test_push`: `cfg!(unix)` or Windows' results",
     },
 }
+# How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
+# Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
+STD_TESTS_PASSED = {"path": 29}
 STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
 
 
@@ -7258,7 +7261,9 @@ def std_tests_case(name):
     def case(elf):
         skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
         script = [(["nacre shell; type help", "> "], f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
-                  (["test result: ok. ", posix_said(1, name, 0), "> "], None)]
+                  (["running %d tests" % STD_TESTS_PASSED[name],
+                   "test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; %d filtered out"
+                   % (STD_TESTS_PASSED[name], len(STD_TESTS_SKIPPED[name])), posix_said(1, name, 0), "> "], None)]
         return {f"bin/{name}": elf}, script
     return case
 
