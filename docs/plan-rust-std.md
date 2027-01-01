@@ -401,25 +401,29 @@ It does not compile for `target_os = "nacre"`: `errno` 0.3.9 chooses its `sys` m
 unknown system (`error[E0583]: file not found for module sys`). The build stopped there, so more of the same may follow.
 
 **Which crates.** Those that reach the operating system through a list of the systems they know: `libc` (which names each
-system's types and functions), `errno`, `rustix` (and `linux-raw-sys` below it), and what stands on them: `terminal_size` takes
-`rustix` on every system that is not Windows, so clap's `wrap_help` does. A crate that uses only `std` compiles as it is, and so
+system's types and functions), `errno`, `rustix` (and `linux-raw-sys` below it), and what stands on them: `terminal_size` 0.4.0 took
+`rustix` on every system that is not Windows, so clap's `wrap_help` did (see the lock file, below). A crate that uses only `std` compiles as it is, and so
 do crates that use only `core` and `alloc`; in hexyl's tree the proc macros, `syn`, `quote`, `proc-macro2`, `anyhow`, `thiserror`
 and `unicode-ident` were compiled before the stop (as the build's output showed), and a build script that only probes the
-compiler runs too. A tool that is to build unchanged has no `libc`, `rustix`, `errno`, `nix` or the like in its tree for a
-system that is not Windows, and no crate that asks for one.
+compiler runs too. A tool that is to build unchanged has no `rustix`, `errno`, `nix` or the like in its tree for a system that is not Windows.
+`libc` is a case of its own: it compiles for an unknown system but has few names there, so what decides is whether the tool uses a
+name that is missing.
 
 **The lock file decides, for one crate.** The stop came from the archive's old lock: `terminal_size` 0.4.0 in it takes `rustix` on
 every system that is not Windows. A current release (0.4.4) takes it on `unix` only. `cargo tree` for `x86_64-unknown-none` (a
-system that is neither `unix` nor Windows, as Nacre is) with a current lock gives hexyl no `rustix`, `errno` or `linux-raw-sys`;
-its own dependency on `libc` stays, and `libc` is compiled for Nacre already by `std`. So hexyl may build with a current lock
-(not its own), which has not been tried.
+system that is neither `unix` nor Windows, as Nacre is; its `target_os` is `none`, not `nacre`, so a dependency chosen by
+`target_os` can still differ) with a current lock gives hexyl no `rustix`, `errno` or `linux-raw-sys`;
+its own dependency on `libc` stays, and `libc` is compiled for Nacre already by `std`, which shows that the crate compiles, not
+that the names hexyl uses are there. So hexyl may build with a current lock (not its own); that has not been tried.
 
 **Two more things of that lock**, found on the way and not about Nacre: the archive's lock file is the author's, made long
 before, and has one crate under the licence `Unicode-DFS-2016` (`unicode-ident` 1.0.13, which `deny.toml` does not allow; it
 allows `Unicode-3.0`) and `anyhow` 1.0.91 with an open unsoundness advisory (RUSTSEC-2026-0190). A tool is taken with a lock
 file that passes `cargo-deny` as it is.
 
-**The three ways to get such a crate to build**, not chosen here:
+**To try first: a current lock file** instead of the archive's (where the tree then has no such crate, as above): the cheapest way,
+and no change to any crate. **If a crate that does not know Nacre is still in the tree, there are three ways** to get it to
+build, not chosen here:
 1. An arm upstream: the crate's owners learn `target_os = "nacre"` (a pull request to `errno`, `rustix`, `libc`). It is the only
    way that leaves the source as crates.io has it; it depends on them and on the release that carries it.
 2. A patch of ours: a copy of the crate under `third_party/` (or a `[patch]` entry) with an arm for Nacre, checked against its

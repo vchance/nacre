@@ -2,7 +2,7 @@
 //! the file layer gives (`posix-logic/src/errno.rs`, picolibc's values), so that
 //! `std::fs` says what C says (docs/plan-rust-std.md, S2). Every error comes with its
 //! number; `errno()` (what `io::Error::last_os_error()` reads) is the number of the last one the file layer made, as C's
-//! variable is, and 0 before there was one. A program has one thread, so one number is enough.
+//! variable is, and 0 before there was one (an error with no number, such as `Unsupported`, leaves the old number standing, as in C). A program has one thread, so one number is enough.
 
 use crate::fmt;
 use crate::io::ErrorKind;
