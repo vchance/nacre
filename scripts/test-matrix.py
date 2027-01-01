@@ -13392,7 +13392,7 @@ def run_laptop_write(machine, name, log, timeout):
             raise OSError(f"{step}: THE DRIVE WAS WRITTEN OUTSIDE THE NACRE PARTITION, blocks (first, end): "
                           f"{[(a // 512, b // 512) for a, b in new[:8]]}")
 
-    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None):
+    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None, more=None):
         """With `off`, the script ends with it, and the trace must show it.
         `killed`: the script stops the machine in the middle of a command.
         `sticks` as `full_nvme_boot`'s, with `note` as the file NOTE.TXT."""
@@ -13411,7 +13411,7 @@ def run_laptop_write(machine, name, log, timeout):
             os.remove(trace)
         try:
             said = full_nvme_boot(machine, name, log, timeout, kind, [nvme], started, commands=trace, sticks=sticks,
-                                  more_files={"NOTE.TXT": note} if note else None)
+                                  more_files=more or ({"NOTE.TXT": note} if note else None))
         except OSError as error:
             problems.append(f"{step}: {error}")
             said = log_text(log)
@@ -13455,7 +13455,24 @@ def run_laptop_write(machine, name, log, timeout):
                 raise OSError(f"the drive as made does not hold the pattern at blocks {first} to {first + count - 1}")
         compare("made")
         problems += pool_differs(read_back("made"), wanted)
-        if case.startswith("boot-"):
+        if case == "boot-copied-big":
+            # The files the WebAssembly runner and translator are (about 1.5 and 5 MiB), on the ordinary FAT32 stick the computer
+            # was started from (`docs/design-wasm-direct.md`, section 7): each must come to the pool whole.
+            bigs = {"WASMRUN.BIN": pattern_bytes(3 << 19, 21), "TRANSLAT.BIN": pattern_bytes(5 << 20, 22)}
+
+            def copy_bigs(b):
+                listed = b.answered("files VOLUME-0000:", "WASMRUN.BIN", "TRANSLAT.BIN")
+                # The stick the computer was started from holds EFI/.
+                if "EFI/" not in listed:
+                    raise OSError(f"`files` lists another stick than the one the machine was started from: {listed[-600:]!r}")
+                for stick_name, pool_name in (("WASMRUN.BIN", "wasmrun"), ("TRANSLAT.BIN", "translat")):
+                    b.answered(f"copy VOLUME-0000:{stick_name} {pool_name}", f"copied {len(bigs[stick_name])} bytes")
+                ended(b)
+
+            boot("copy the big files and off", copy_bigs, off=True, sticks="copied", more=bigs)
+            wanted.update({"wasmrun": bigs["WASMRUN.BIN"], "translat": bigs["TRANSLAT.BIN"]})
+            problems += pool_differs(read_back("copy the big files and off"), wanted)
+        elif case.startswith("boot-"):
             sticks, data = case.removeprefix("boot-"), b"a note from the stick\n"
 
             def copy_note(b):
@@ -13662,6 +13679,7 @@ def full_stick_boot_machines():
     laptop's drive: `copy` from the stick to be read, then `off`."""
     cases = {
         "copied": "one ordinary FAT32 stick with EFI/ and NOTE.TXT, started from and read",
+        "copied-big": "the same stick holding files of the size of the WebAssembly runner and translator (1.5 and 5 MiB): copied whole to the pool",
         "img-lower": "started from the image, with an ordinary stick on a lower port, which is read",
         "img-higher": "started from the image, listed first, which makes way for an ordinary stick on a higher port",
     }
