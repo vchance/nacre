@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::list::{Damaged, Hash, hex, same_path, seal, unhex, unseal};
+use crate::list::{Damaged, Hash, hex, same_path, seal_whole, unhex, unseal};
 
 /// The most entries: one for a path.
 pub const ENTRIES_MOST: usize = 32;
@@ -132,7 +132,7 @@ impl Policies {
 
     /// The file that holds the list.
     pub fn write(&self) -> Vec<u8> {
-        let mut out = String::new();
+        let mut out = String::from(HEAD);
         for entry in &self.entries {
             let _ = writeln!(out, "policy {} {} {}", hex(&entry.program), hex(&entry.copy), entry.path);
             for (name, identity) in &entry.volumes {
@@ -142,7 +142,7 @@ impl Policies {
                 let _ = writeln!(out, "var {name} {value}");
             }
         }
-        seal(HEAD, &out)
+        seal_whole(out)
     }
 
     /// The list that `file` holds; [`Damaged`] where it is cut, changed, or not what [`Policies::write`] makes.

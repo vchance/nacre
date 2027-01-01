@@ -346,7 +346,7 @@ impl Jobs {
     }
 
     /// How often Ctrl-C was pressed so far, whoever heard it.
-    fn interrupts(&mut self) -> Result<u64, Refusal> {
+    pub(super) fn interrupts(&mut self) -> Result<u64, Refusal> {
         let counts = self.console.interrupts().map_err(|_| Refusal::Print)?;
         Ok(counts.iter().sum())
     }

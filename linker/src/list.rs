@@ -420,7 +420,7 @@ impl List {
 
     /// The file that holds the list.
     pub fn write(&self) -> Vec<u8> {
-        let mut out = String::new();
+        let mut out = String::from(HEAD);
         for library in &self.libraries {
             let _ = write!(out, "lib {} {}", hex(&library.hash), library.name);
             for need in &library.needs {
@@ -442,7 +442,7 @@ impl List {
                 }
             };
         }
-        seal(HEAD, &out)
+        seal_whole(out)
     }
 
     /// The list that `file` holds: whole, or none of it.
@@ -514,9 +514,14 @@ pub struct Damaged;
 pub fn seal(head: &str, lines: &str) -> Vec<u8> {
     let mut out = String::from(head);
     out.push_str(lines);
-    let digest = digest(out.as_bytes());
-    let _ = writeln!(out, "end {digest:016x}");
-    out.into_bytes()
+    seal_whole(out)
+}
+
+/// [`seal`] for a text that begins with its head already: no second copy of it is made.
+pub fn seal_whole(mut text: String) -> Vec<u8> {
+    let digest = digest(text.as_bytes());
+    let _ = writeln!(text, "end {digest:016x}");
+    text.into_bytes()
 }
 
 /// The lines of a file [`seal`] made with `head`, of at most `most` bytes: or [`Damaged`] where it is cut, changed, or not that.
