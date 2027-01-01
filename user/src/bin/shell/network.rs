@@ -429,7 +429,7 @@ fn end_of(response: &Response) -> Result<(), Ended> {
 }
 
 /// What `fetch https://` needs beyond the network (docs/design-tls.md 4): the image of `tls` and where a crash of
-/// it is reported. The generator and the clock are in the slots `user::link::shell::TLS_ENTROPY` and `TLS_CLOCK`.
+/// it is reported. The generator and the clock are in the slots `user::link::shell::TLS_ENTROPY` and `CLOCK`.
 #[derive(Clone, Copy)]
 pub struct Tls {
     pub image: &'static [u8],
@@ -544,7 +544,7 @@ impl<'a> Helper<'a> {
             Give { from: pool, to: slot::POOL, rights: READ | WRITE, badge: 0 },
             Give { from: endpoint, to: slot::GRANT, rights: SEND | GRANT, badge: 0 },
             Give { from: user::link::shell::TLS_ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
-            Give { from: user::link::shell::TLS_CLOCK, to: slot::CLOCK, rights: READ, badge: 0 },
+            Give { from: user::link::shell::CLOCK, to: slot::CLOCK, rights: READ, badge: 0 },
         ];
         if let Some(from) = console {
             capabilities.push(Give { from, to: user::link::shell::LENT_CONSOLE, rights: SEND, badge: 0 });
@@ -653,7 +653,17 @@ fn fetch_secure(session: &mut Session, root: &Grant, chain: &mut Chain, url: &Ur
         // The path of an address a redirect gave is the server's, and long: only the address that was typed is said whole.
         let asked = if moved { "" } else { url.path };
         match writeln!(out, "{ERROR}fetch: https://{}{}{asked} refused: {refused}{more}{PLAIN}", url.host, if url.port == 443 { String::new() } else { format!(":{}", url.port) }) {
-            Ok(()) => Ended::Said(Failure::Reported),
+            Ok(()) => {
+                // A refusal for a date: which time was used, and how good.
+                if matches!(refused.code, Code::NoClock | Code::ClockTooEarly | Code::Expired | Code::NotYetValid)
+                    && let Ok(now) = user::time::now(user::link::shell::CLOCK)
+                    && let Some(why) = super::date::doubt(&now)
+                    && writeln!(out, "the time used was {}, not confirmed: {why}", console::date::Stamp(now.seconds())).is_err()
+                {
+                    return Ended::Said(Failure::Print);
+                }
+                Ended::Said(Failure::Reported)
+            }
             Err(_) => Ended::Said(Failure::Print),
         }
     };

@@ -6741,6 +6741,79 @@ def shell_files_machine():
     return machine
 
 
+# The owner's laptop (docs/design-time.md 6): no network, the machine's clock in
+# local time, a pool that can be written. QEMU's `-rtc base=` is what that clock
+# shows; each boot starts from it again.
+DATE_RTC = ("-rtc", "base=2027-03-01T14:00:00")
+DATE_SCRIPTS = [
+    (DATE_RTC, [
+        # Nothing said yet: taken to be UTC, and doubted at the start.
+        (["time: 2027-03-01 14:0", " UTC, not confirmed: zone not known: may be hours off (date)", "> "], "date\r"),
+        (["from the battery clock (CMOS)", "keeps local time there", "> "], "date zone +02:00\r"),
+        # The zone alone changes what is shown, not the time.
+        (["date hardware local|utc", "it is 2027-03-01 16:0", " +02:00", "saved on the pool", "> "], "date hardware local\r"),
+        (["it is 2027-03-01 14:0", " +02:00", "saved on the pool"], None),
+    ]),
+    # Started again: the right local time with nothing typed. A zone changed
+    # while running, here to one west of Greenwich, moves what is shown only.
+    (DATE_RTC, [
+        (["nacre shell; type help", "> "], "date\r"),
+        (["2027-03-01 14:0", " +02:00", "from the machine's clock, read by your settings; set 1 time(s)", "the zone and the setting you gave are not checked", "> "],
+         "date zone -03:00\r"),
+        (["the time itself was not changed", "it is 2027-03-01 09:0", " -03:00", "saved on the pool"], None),
+    ]),
+    # And the next start reads the machine's clock by it.
+    (DATE_RTC, [
+        (["nacre shell; type help", "> "], "date\r"),
+        (["2027-03-01 14:0", " -03:00", "set 1 time(s)", "> "], "date set 2027-03-01 16:00:00\r"),
+        (["it is now 2027-03-01 16:00:00 -03:00", "which reads the machine's clock by your zone and setting"], None),
+    ]),
+    # A clock that reads a year before the system's floor is none.
+    (("-rtc", "base=2001-01-01"), [
+        (["time: no clock; date set", "> "], "date\r"),
+        (["no clock: this machine has none", "> "], None),
+    ]),
+]
+
+
+def shell_date_machine():
+    return dict(shell_files_machine(), name="x86-full-shell-date", runner=run_shell_date,
+                note="types at the shell: the zone and a hardware clock in local time, kept across starts; no card")
+
+
+def run_shell_date(machine, name, log, timeout):
+    """The boots of `shell_date_machine`, on one disk; QEMU is killed after each."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    texts, problems = [], []
+    for number, (clock, script) in enumerate(DATE_SCRIPTS, 1):
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command + list(clock), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        # Nothing is said of certificates where nothing fetches.
+        if "certificates' dates" in text:
+            found.append("a kernel with no network spoke of certificates")
+        if number in (2, 3) and "time: 2027" in text:
+            found.append("the start doubted a time the settings had set")
+        found += check_memory(text, machine["ram"])
+        problems.extend(f"boot {number}: {p}" for p in found)
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def run_shell_files(machine, name, log, timeout):
     """The boots of `shell_files_machine`: the shell's commands on files, each
     boot ended by killing QEMU, and the host's own look at the disk after each."""
@@ -17704,7 +17777,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
