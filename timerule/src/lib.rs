@@ -245,3 +245,22 @@ impl Report {
         if good { Report::new(offset, bound) } else { None }
     }
 }
+
+pub mod wire;
+
+impl Verdict {
+    /// A number for the shell to say what happened last: 0 set, 1 close
+    /// enough, 2 a typed time stays, 3 too large, 4 below the floor, 5 too far
+    /// past the build, 6 it has walked as far as it may.
+    pub const fn code(&self) -> u64 {
+        match self {
+            Verdict::Set { .. } => 0,
+            Verdict::Keep => 1,
+            Verdict::TypedStays => 2,
+            Verdict::TooLarge => 3,
+            Verdict::BelowFloor => 4,
+            Verdict::TooFar => 5,
+            Verdict::Walked => 6,
+        }
+    }
+}

@@ -187,3 +187,50 @@ fn a_report_has_every_word_checked() {
         assert_eq!(read(REPORT, words), None, "{words:?}");
     }
 }
+
+mod wire {
+    use nacre_timerule::wire::*;
+
+    #[test]
+    fn a_status_is_read_back_and_nothing_else_is() {
+        for status in [
+            Status::NotAsked,
+            Status::Asking,
+            Status::Agreed { bound: 5, seconds: 1_800_000_000 },
+            Status::OnlyOne(1),
+            Status::Disagree { a: 1, b: 2 },
+            Status::Slow { who: 0, millis: 2500 },
+            Status::Refused { who: 1, why: Why::OtherPort },
+            Status::Stopped(0),
+        ] {
+            assert_eq!(Status::unpack(status.pack()), Some(status));
+            let mut spare = status.pack();
+            spare[3] = 1;
+            assert_eq!(Status::unpack(spare), None);
+        }
+        assert_eq!(Status::unpack([8, 0, 0, 0]), None);
+        assert_eq!(Status::unpack([3, 2, 0, 0]), None, "there are two operators");
+        assert_eq!(Status::unpack([6, 0, 6, 0]), None);
+        assert_eq!(Status::unpack([0, 1, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_name_goes_in_chunks_and_comes_out_whole() {
+        let name: Vec<u8> = (0..NAME_MOST).map(|k| b'a' + (k % 26) as u8).collect();
+        let mut back = [0u8; NAME_MOST];
+        for index in 0..CHUNKS {
+            assert!(put_chunk(&mut back, index, pack_chunk(&name, index)));
+        }
+        assert_eq!(back.to_vec(), name);
+        assert!(!put_chunk(&mut back, CHUNKS, [0; 3]));
+        assert_eq!(pack_chunk(b"x", 5), [0; 3]);
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        assert_eq!(unpack_settings(pack_settings(3, true, false, [4, 253])), Some((3, true, false, [4, 253])));
+        assert_eq!(unpack_settings([0, 4, 0, 0]), None);
+        assert_eq!(unpack_settings([0, 0, 254, 0]), None);
+        assert_eq!(unpack_settings([0, 0, 1 << 40, 0]), None);
+    }
+}
