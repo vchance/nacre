@@ -329,8 +329,9 @@ fn a_folder_given_for_reading_changes_nothing() {
     assert_eq!(open(&mut h, &mut v, "a.txt", 8, rights::FD_WRITE), Err(e::ROFS));
     let p = text(&mut v, 4000, "d");
     assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, p), Err(e::NOTCAPABLE));
-    assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, text(&mut v, 4000, "a.txt")), Err(e::NOTCAPABLE));
-    assert_eq!(h.path_rename(&mut Mem(&mut v), 3, text(&mut v, 4000, "a.txt"), 3, text(&mut v, 4100, "b")), Err(e::NOTCAPABLE));
+    let (a, b) = (text(&mut v, 4000, "a.txt"), text(&mut v, 4100, "b"));
+    assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, a), Err(e::NOTCAPABLE));
+    assert_eq!(h.path_rename(&mut Mem(&mut v), 3, a, 3, b), Err(e::NOTCAPABLE));
     // A file opened for reading cannot be written, whatever the bits asked for were.
     let fd = open(&mut h, &mut v, "a.txt", 0, u64::MAX).unwrap();
     v[0..4].copy_from_slice(&200u32.to_le_bytes());
