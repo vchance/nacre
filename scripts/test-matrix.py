@@ -8801,10 +8801,16 @@ def run_posix(machine, name, log, timeout):
         # Its second restart is the `late` program's: root has revoked the ended instance's grants before it says so, so the
         # program's second write meets a buffer that is gone only if the line stands before that write.
         restarts = [m.start() for m in re.finditer(r"root: files restarted \(instance ", text)]
-        second = text.find("late: second write")
-        if len(restarts) < 2 or (second >= 0 and restarts[1] > second):
-            problems.append("root had not said that it restarted the file service before the second write of `late` "
+        waited = text.find("late: waited")
+        if len(restarts) < 2 or (waited >= 0 and restarts[1] > waited):
+            problems.append("root had not said that it restarted the file service before `late` wrote again "
                             "(the 2 s of waiting were not enough): that write did not start with a copy into a buffer that was gone")
+        # The proof: the kernel counts the faults a recovery range took, in the program's exit line. The copy into the buffer
+        # that was gone is the one fault `late` had, taken and recovered.
+        after = text[text.find("late: second write"):] if "late: second write" in text else ""
+        recovered = re.search(r"\[kernel\] files exited, [^\n]*?(\d+) faults recovered", after)
+        if not recovered or int(recovered.group(1)) != 1:
+            problems.append("the kernel did not count one recovered fault in the exit line of `late`: the copy did not fault")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":

@@ -40,11 +40,11 @@ use user::{
 user::program!(main);
 
 /// The service does not group durable commits (`wiring::UNGROUPED`).
+static UNGROUPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Test only, in `full-crash`: set by a write of bytes that begin `END.ANS!`, which this program answers and then ends
 /// (the client's next copy into the buffer meets memory that the revoke has taken away).
 #[cfg(feature = "usb-crash-test")]
 static END_AFTER_ANSWER: AtomicBool = AtomicBool::new(false);
-static UNGROUPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn main(argument: usize) {
     // What the root task put in the table, before the library hands the

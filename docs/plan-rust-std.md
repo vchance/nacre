@@ -345,7 +345,8 @@ already taken away: root revokes the ended instance's grants, and the memory der
 restarted the service. A second program of that boot, `files late`, writes `END.ANS!` (the `full-crash` service answers and
 ends), waits 2 s, and writes again: the write starts with a copy into the buffer (`request_once`: the copy first, the call
 second), which faults, and `guarded` answers `Lost`, so the write is `EIO` and the program goes on. A fault with no recovery
-would have ended it. The boot holds that root's line stands before that write, and is red with that reason if it does not.
+would have ended it, and the kernel counts the recovered fault in the program's exit line (`1 faults recovered`), which the boot
+requires. The boot also holds that root's line stands before `late: waited`, so that a red run names its cause.
 The other boots end the service inside a call (`Gone`) or keep the mapping (the driver). `std`'s heap takes its capability slots from the same bitmap now (`slots.rs`), so that the two never
 hand out one slot twice.
 
