@@ -61,7 +61,7 @@ if [ "${WASM_TOOLS:-}" = 1 ]; then
     mkdir -p "$out/tools"
     while read -r name dir flags; do
       # `$flags` is empty or words.
-      if (cd "$root/wasm-guests" && CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_TARGET_DIR="$made/target" cargo install --locked --path "$dir" --root "$made/$name" --target wasm32-wasip1 $flags \
+      if (cd "$root/wasm-guests" && CARGO_TARGET_DIR="$made/target" cargo install --locked --path "$dir" --root "$made/$name" --target wasm32-wasip1 $flags \
           && cd "$root/wasm-tools" && ./target/release/nacre-wasm-compile "$made/$name/bin/$name.wasm" "$out/tools/$name.cwasm") < /dev/null > "$out/tools/$name.refused" 2>&1; then
         rm -f "$out/tools/$name.refused"
         echo "known tool $name: $(wc -c < "$made/$name/bin/$name.wasm") bytes -> $(wc -c < "$out/tools/$name.cwasm") bytes" >&2

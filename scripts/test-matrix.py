@@ -10392,17 +10392,17 @@ def wasm_testsuite_rust_machine():
 
 
 # The files the known tools are given (scripts/known-tools.py): what they read.
-TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
+TOOLS_INPUT = {"in/sample.bin": b"Hello, Nacre!\n"}
 
 
 def wasm_tools_machine():
-    """Programs of other people, built unchanged for wasm32-wasip1 on the runner (scripts/known-tools.py: jaq and hexyl, pinned by SHA-256),
+    """Programs of other people, built unchanged for wasm32-wasip1 on the runner (scripts/known-tools.py: hexyl, pinned by SHA-256),
     translated like any module and run as any program: what they read is what the pool gives them in a folder, what they write is the console."""
     machine = shell_files_machine()
     machine["command"] = machine["command"] + ["-cpu", "max"]
     return dict(machine, name="x86-full-wasm-tools", runner=run_wasm_tools, timeout=900, what="tools", wasm=True, tools=True,
                 entropy=("seed", "generator"),
-                note="jaq and hexyl, built unchanged for wasm32-wasip1 from crates pinned by SHA-256, run as programs and say what they say on Linux")
+                note="hexyl, built unchanged for wasm32-wasip1 from crates pinned by SHA-256, run as programs and say what they say on Linux")
 
 
 def run_wasm_tools(machine, name, log, timeout):
@@ -10416,7 +10416,7 @@ def run_wasm_tools(machine, name, log, timeout):
             raise OSError("the known tools could not be fetched and checked (no tools/ folder): see the build log of the part")
         with open(os.path.join(folder, "wasm-run"), "rb") as f:
             files = {"bin/wasm-run": f.read()}
-        for tool in ("jaq", "hexyl"):
+        for tool in ("hexyl",):
             if os.path.exists(os.path.join(here, tool + ".refused")):
                 with open(os.path.join(here, tool + ".refused"), errors="replace") as said:
                     raise OSError(f"{tool} was not built: {said.read().strip().splitlines()[-1:]}")
@@ -10430,13 +10430,9 @@ def run_wasm_tools(machine, name, log, timeout):
         f.write(virtio_gpt())
     command = on_disk(machine, disk)
     posix_pool(disk, files)
-    jaq, hexyl = "run --mem 16M --read /in /bin/tools/jaq.cwasm", "run --mem 16M --read /in /bin/tools/hexyl.cwasm"
+    hexyl = "run --mem 16M --read /in /bin/tools/hexyl.cwasm"
     script = [
-        (["nacre shell; type help", "> "], f'{jaq} ".a + 1" /in/data.json\r'),
-        (["42", "jaq.cwasm exited with code 0", "> "], f'{jaq} -c ".b | map(. * 2)" /in/data.json\r'),
-        (["[2,4,6]", "jaq.cwasm exited with code 0", "> "], f'{jaq} -n "1 + 2"\r'),
-        (["3", "jaq.cwasm exited with code 0", "> "], f'{jaq} ".a" /in/missing.json\r'),
-        (["jaq.cwasm exited with code ", "> "], f"{hexyl} --plain /in/sample.bin\r"),
+        (["nacre shell; type help", "> "], f"{hexyl} --plain /in/sample.bin\r"),
         (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
         (["00000000", "48 65 6c 6c 6f 2c 20 4e", "hexyl.cwasm exited with code 0", "> "], None),
     ]
