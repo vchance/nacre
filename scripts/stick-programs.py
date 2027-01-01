@@ -60,18 +60,20 @@ def doc_licence(tool):
                     quoted.append(after.strip()[1:].strip())
                 elif after.strip() and quoted:
                     break
-            return " ".join(quoted) if quoted else None
+            holder = re.search(r"copyright holder is named in its `Cargo.toml`: ([^)]+)\)", line)
+            said = f"Copyright holder: {holder.group(1)} (named in the Cargo.toml of {tool}).\n" if holder else ""
+            return said + " ".join(quoted) if quoted else None
     return None
 
 
 def known_tools(inputs, most):
-    """What is built of the known tools (scripts/known-tools.py, built by scripts/wasm-build.sh with ) and goes on the stick, by the names the
+    """What is built of the known tools (scripts/known-tools.py, built by scripts/wasm-build.sh with WASM_TOOLS=1) and goes on the stick, by the names the
     stick has (8.3): hexyl as a compiled file (HEXYL.CWM) and, if the translator takes it, as the plain `.wasm` (HEXYL.WSM); jaq as a compiled file only
     (JAQ.CWM: its `.wasm` is over what the translator takes); each with the licence texts of its crates (NOTE-HEX.TXT, NOTE-JAQ.TXT); and the two small
     files that the boots give them to read (SAMPLE.BIN, ORDERS.JSN). Returns (programs, texts, said)."""
     folder = os.path.join(os.environ.get("W1_DIR", ""), "tools")
     if not os.path.isdir(folder):
-        raise SystemExit(f"stick-programs: {folder} is not there: scripts/wasm-build.sh must run with ")
+        raise SystemExit(f"stick-programs: {folder} is not there: scripts/wasm-build.sh must run with WASM_TOOLS=1")
 
     def read(name):
         path = os.path.join(folder, name)
@@ -100,6 +102,10 @@ def known_tools(inputs, most):
                 raise SystemExit(f"stick-programs: {tool}.notices holds no licence file of {tool} itself, and docs/third-party.md quotes none")
             text = (f"===== {tool}: licence (the crate's package holds no licence file; this is the text docs/third-party.md quotes, of the file "
                     f"LICENSE-MIT of its repository) =====\n{quoted}\n\n").encode() + text
+        # Rust's standard library is compiled into every program of this kind: its licence texts (MIT OR Apache-2.0) are those of TRANSLAT-NOTICES.TXT of
+        # the same artifact (`scripts/rust-std.py notices`), which goes beside the notes.
+        text += (f"\n===== The Rust standard library is compiled into {tool} as well: its licence texts are in TRANSLAT-NOTICES.TXT of the same artifact "
+                 f"(keep that file beside this one) =====\n").encode()
         texts[name] = text
     texts["SAMPLE.BIN"] = inputs["in/sample.bin"]
     texts["ORDERS.JSN"] = inputs["in/data.json"]

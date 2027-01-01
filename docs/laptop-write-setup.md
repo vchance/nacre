@@ -264,26 +264,35 @@ people (docs/third-party.md, "Known tools"), each from a crate pinned by SHA-256
 | `SAMPLE.BIN`, `ORDERS.JSN` | 14 bytes of text for hexyl; a small JSON for jaq (`{"a":41,"b":[1,2,3]}`) |
 | `NOTE-HEX.TXT`, `NOTE-JAQ.TXT` | the licence texts of each program and of the crates it was built from |
 
-The commands, once the shell is up (a computer with 512 MiB or more of memory free gives the shell 64 MiB, which jaq needs; hexyl runs on 16 MiB):
+Keep `TRANSLAT-NOTICES.TXT` of the artifact with the notes (the Rust standard library's licence texts, which both programs contain).
+
+The commands, once the shell is up. First `volumes`: a stick's name is its label, cleaned, and four digits made from the stick itself (for
+example `NACRE-4F2A`); **write the name that `volumes` shows for the stick in place of `STICK` below** (the boot that proves these commands has an
+unlabelled stick, which is `VOLUME-0000`; a real stick is not). A computer with 512 MiB or more of memory free at start gives the shell 64 MiB,
+which jaq and the translation of `HEXYL.WSM` need; `HEXYL.CWM` runs on 16 MiB.
 
 ```
+volumes
 wasm setup
 folder bin
-copy VOLUME-0000:WASMRUN.BIN bin/wasm-run
+copy STICK:WASMRUN.BIN bin/wasm-run
 folder in
-copy VOLUME-0000:HEXYL.WSM hexyl.wsm
-copy VOLUME-0000:HEXYL.CWM hexyl.cwm
-copy VOLUME-0000:JAQ.CWM jaq.cwm
-copy VOLUME-0000:SAMPLE.BIN in/sample.bin
-copy VOLUME-0000:ORDERS.JSN in/orders.json
+copy STICK:HEXYL.WSM hexyl.wsm
+copy STICK:HEXYL.CWM hexyl.cwm
+copy STICK:JAQ.CWM jaq.cwm
+copy STICK:SAMPLE.BIN in/sample.bin
+copy STICK:ORDERS.JSN in/orders.json
 run --read /in /hexyl.wsm --plain /in/sample.bin
 run --read /in /hexyl.cwm /in/sample.bin
 run --read /in /jaq.cwm ".a + 1" /in/orders.json
 run --read /in /jaq.cwm -M -c ".b | map(. * 2)" /in/orders.json
 ```
 
-`wasm setup` copies the runner and translator to where the shell finds them for a plain `.wasm`; a compiled file is run by `/bin/wasm-run`, so the runner
-is copied there as well. Nothing says `--mem`: the shell gives hexyl 8M and jaq 12M. `-M` keeps colour codes out of jaq's answer. Expected: the first
-`hexyl.wsm` run says it is the first start of the file, translates it (9 s on the runner's emulated computer; it said "translated in 9 s and kept") and keeps the result (the second start takes the kept one), then prints
-`48 65 6c 6c 6f 2c 20 4e  61 63 72 65 21 0a`; `hexyl.cwm` prints its offset, those bytes, and the text in its side panel (`Hello, N` and `acre!_`); jaq prints `42`, then
-`[2,4,6]`; each ends with `<name> exited with code 0`.
+`wasm setup` copies the runner and translator to where the shell finds them for a plain `.wasm`; a compiled file is run by `/bin/wasm-run`, so the
+runner is copied there as well. If `bin`, `in` or `/bin/wasm-run` are there from before, `folder` says there is one of that name, which is fine, and
+`copy` replaces the old runner, which is wanted. Nothing says `--mem`: the shell gives hexyl 8M and jaq 12M. `-M` keeps colour codes out of jaq's
+answer. Expected, as the boot saw it: each `copy` says `copied N bytes from STICK:NAME to ...` with the sizes of the table (`SIZES.txt` of the
+artifact); the first `hexyl.wsm` run says `first start of this file: translating it (783 KiB) and keeping the result`, then `translated in 9 s and
+kept (1575 KiB)` (9 s on the runner's emulated computer; the second start takes the kept one), then prints `48 65 6c 6c 6f 2c 20 4e   61 63 72 65 21 0a`
+and `hexyl.wsm exited with code 0`; `hexyl.cwm` prints its offset, those bytes, and the text in its side panel (`Hello, N` and `acre!_`), then
+`hexyl.cwm exited with code 0`; jaq prints `42`, then `[2,4,6]`, each followed by `jaq.cwm exited with code 0`.

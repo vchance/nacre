@@ -16049,6 +16049,9 @@ def run_full_nvme(machine, name, log, timeout):
             runner, translator = wasm_tool_files()
             programs, texts_on_stick, left_out = stick_programs.known_tools(TOOLS_INPUT, stick_programs.limit("PROGRAM_MOST"))
             on_stick = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, **programs, **texts_on_stick}
+            # Said in the log, to be compared with SHA256SUMS of the artifact of stick-programs.yml (same revision, same build): the files of the stick.
+            for stick_name, data in on_stick.items():
+                print(f"{name}: on the stick: {hashlib.sha256(data).hexdigest()}  {len(data):>9}  {stick_name}", flush=True)
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
             format_pool(disk)
@@ -16060,6 +16063,7 @@ def run_full_nvme(machine, name, log, timeout):
                 shell_said(b, "files: on the NVMe drive; files on it can be written")
                 for line in left_out:
                     texts.append("(said by the script of the stick: " + line + ")")
+                b.answered("volumes", "VOLUME-0000")
                 b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
                 # A compiled file is run by /bin/wasm-run of the pool (`wasm setup` keeps the runner for a plain .wasm, where the shell finds it by its hash).
                 b.ended(b.start("folder bin"))
