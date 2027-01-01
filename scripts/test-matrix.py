@@ -7477,7 +7477,9 @@ STD_TESTS_SKIPPED = {
 STD_TESTS_BOOTS = {"path": ("path",), "io": ("alloc_io", "core_io")}
 # How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
 # Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
-STD_TESTS_PASSED = {"path": 29, "alloc_io": None, "core_io": None}
+# `alloc_io`: 42+6+30+41+6 `#[test]`s, less one for 32-bit pointers, less the four left out; `core_io`: 26+1+8, less four
+# (counted by reading the files).
+STD_TESTS_PASSED = {"path": 29, "alloc_io": 120, "core_io": 31}
 STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
 
 
