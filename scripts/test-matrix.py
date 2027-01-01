@@ -410,16 +410,16 @@ def make_virtio_disk():
         disk.write(virtio_gpt())
 
 
-def virtio_gpt(pool_type=None):
+def virtio_gpt(pool_type=None, pool=POOL_SECTORS):
     """A GPT disk of 34 MiB. The EFI partition is a small FAT32 volume. The data
-    partition is 32 MiB."""
+    partition is 32 MiB, or `pool` sectors (then `host_check` is told)."""
     block = 512
-    sectors = POOL_FIRST + POOL_SECTORS + 2048
+    sectors = POOL_FIRST + pool + 2048
     disk = bytearray(block * sectors)
     disk[34 * block:34 * block + 128 * block] = fat_esp(b"boot-a")
     write_gpt(disk, (
         (ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi"),
-        (pool_type or NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + POOL_SECTORS - 1, 0, "data"),
+        (pool_type or NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + pool - 1, 0, "data"),
     ))
     return disk
 
@@ -6907,10 +6907,10 @@ def expect_lines(text, lines):
     return problems
 
 
-def pool_partition(disk):
+def pool_partition(disk, sectors=POOL_SECTORS):
     with open(disk, "rb") as f:
         f.seek(POOL_FIRST * 512)
-        return f.read(POOL_SECTORS * 512)
+        return f.read(sectors * 512)
 
 
 def write_pool_partition(disk, data):
@@ -6932,13 +6932,13 @@ def format_pool(disk):
     os.remove(image)
 
 
-def host_check(disk, boot=None):
+def host_check(disk, boot=None, sectors=POOL_SECTORS):
     """`nacre-fs check` on the pool partition of `disk`, on the host: an oracle
     that does not share the boot's way to the disk. With `boot`, the pool's
     boot counter must be that."""
     image = disk + ".pool"
     with open(image, "wb") as f:
-        f.write(pool_partition(disk))
+        f.write(pool_partition(disk, sectors))
     problems = []
     checked = subprocess.run([NACRE_FS, "check", image], capture_output=True, text=True)
     if checked.returncode != 0:
@@ -16631,6 +16631,291 @@ def run_full_undo(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# A pool with room for thousands of files and the history of them.
+UNDO_POOL = 256 * 1024 * 1024 // 512
+
+
+def full_undo_machines():
+    """`undo` when it is stopped, and where runs do not end well. Boots of a few
+    minutes each."""
+    def machine(case, runner, note):
+        return dict(full_nvme_machine(f"x86-full-shell-undo-{case}", "full", f"undo-{case}", note),
+                    runner=runner, c=True, libs=False, timeout=900)
+    return [
+        machine("stop", run_undo_stop, "Ctrl-C in the middle of `undo` of a run of 2,000 files, again and again; every "
+                                       "file whole at each look, and at the end as before the run"),
+        machine("kill", run_undo_kill, "QEMU killed at seeded moments of `undo`: after the restart each file is the "
+                                       "run's or the old one, no hidden name is listed and the pool checks"),
+        machine("cases", run_undo_cases, "a single file, `undo` of an `undo`, a run ended with `end`, one that faults, "
+                                         "and two programs with overlapping folders"),
+    ]
+
+
+def undo_scripts(files):
+    """Lua programs over `files` numbered files of /in: `old` writes each, `new` changes nine in ten, removes the
+    tenth and makes a file for it, and `check` counts those as before, as `new` left them, neither, and made."""
+    each = f"for i=1,{files} do local p=\"/in/\"..i local m=\"/in/m\"..i "
+    write = "local f=assert(io.open({},\"w\")) f:write({}) f:close()"
+    return {
+        "OLD": each + write.format("p", "\"old\"..i") + " if i%10==0 then os.remove(m) end end",
+        "NEW": each + "if i%10==0 then assert(os.remove(p)) " + write.format("m", "\"m\"")
+               + " else " + write.format("p", "\"new\"..i") + " end end",
+        "CHECK": "local o,n,x,made=0,0,0,0 " + each +
+                 "local f=io.open(p) local s=f and f:read(\"a\") if f then f:close() end "
+                 "if s==\"old\"..i then o=o+1 "
+                 "elseif (i%10==0 and s==nil) or (i%10~=0 and s==\"new\"..i) then n=n+1 else x=x+1 end "
+                 "if i%10==0 then local g=io.open(m) if g then made=made+1 g:close() end end end "
+                 "print(\"whole\",o,n,x,made)",
+    }
+
+
+def long_line(b, line, done):
+    """Enters `line`, which may be silent for long, and waits for `done` and then a prompt."""
+    mark = len(b.output())
+    b.serial(line + "\r")
+    b.wait(lambda: re.search(done + r"[\s\S]*\n> ", b.output()[mark:]), f"the end of '{line}'")
+    return b.output()[mark:]
+
+
+def undo_asked(b, number):
+    """`undo number` up to its question; what it says it will do."""
+    mark = len(b.output())
+    b.serial(f"undo {number}\r")
+    b.wait(lambda: "type yes to do it: " in b.output()[mark:], "the question of `undo`")
+    return b.output()[mark:]
+
+
+def says(said, what, *lines):
+    missing = [line for line in lines if line not in said]
+    if missing:
+        raise OSError(f"{what} does not say {missing}: {said[-900:]!r}")
+
+
+def run_number(said):
+    found = re.findall(r"\(run (\d+);", said)
+    if not found:
+        raise OSError(f"no line of a run: {said[-900:]!r}")
+    return found[-1]
+
+
+def undo_setup(b, files):
+    """The folder, Lua and the scripts of `undo_scripts`, from the stick."""
+    b.answered("folder in", "made the folder in")
+    long_line(b, "copy VOLUME-0000:LUA lua", "copied ")
+    for name in files:
+        b.answered(f"copy VOLUME-0000:{name} {name.lower()}.lua", "copied ")
+
+
+def lua_run(b, script, done, write="/in"):
+    return long_line(b, f"run --read /{script}.lua --write {write} /lua /{script}.lua", done)
+
+
+def undo_look(b, files):
+    """What `check` counts: (old, new, neither, made)."""
+    said = long_line(b, "run --read /check.lua --read /in /lua /check.lua", r"whole\s+\d+\s+\d+\s+\d+\s+\d+")
+    counts = tuple(int(n) for n in re.search(r"whole\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", said).groups())
+    if counts[2] or counts[0] + counts[1] != files:
+        raise OSError(f"not every file is whole: (old, new, neither, made) = {counts}")
+    return counts
+
+
+def undo_boots(machine, name, log, timeout, boots, more_files, sectors=POOL_SECTORS):
+    """The `boots` (step, script) in turn on one virtio disk, each ended by
+    killing QEMU, with the pool checked on the host after each."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt(pool=sectors))
+        for step, script in boots:
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script, more_files=more_files)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk, sectors=sectors)]
+            if problems:
+                break
+    finally:
+        if not problems:
+            os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def run_undo_stop(machine, name, log, timeout):
+    files = 2000
+    scripts = {key: text.encode() for key, text in undo_scripts(files).items()}
+    before, after = (files, 0, 0, 0), (0, files, 0, files // 10)
+
+    def boot(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        undo_setup(b, scripts)
+        lua_run(b, "old", r"\(run \d+;")
+        number = run_number(lua_run(b, "new", r"\(run \d+;"))
+        if (counts := undo_look(b, files)) != after:
+            raise OSError(f"after the run: {counts}")
+        partly, done = 0, False
+        # Longer each time, until twice it was stopped with some files back and some not.
+        for delay in (4, 6, 9, 13, 19, 28):
+            undo_asked(b, number)
+            mark = len(b.output())
+            b.serial("yes\r")
+            time.sleep(delay)
+            b.serial("\x03")
+            b.wait(lambda: re.search(r"put back \d+[\s\S]*\n> ", b.output()[mark:]), "the end of a stopped undo")
+            said = b.output()[mark:]
+            counts = undo_look(b, files)
+            print(f"stopped after {delay} s: (old, new, neither, made) = {counts}", flush=True)
+            if "stopped: interrupted" not in said:
+                done = True
+                break
+            partly += 0 < counts[0] < files
+            if partly == 2:
+                break
+        if not partly:
+            raise OSError("Ctrl-C never came in the middle of the undo")
+        # One that finished has put everything back, and there is no question of another.
+        if not done:
+            undo_asked(b, number)
+            started = time.monotonic()
+            said = long_line(b, "yes", r"put back \d+")
+            print(f"the last undo took {time.monotonic() - started:.0f} s", flush=True)
+            counts = undo_look(b, files)
+        if "left alone" in said or "stopped" in said or counts != before:
+            raise OSError(f"the last undo did not put everything back: {counts}, {said[-900:]!r}")
+
+    return undo_boots(machine, name, log, timeout, [("run and stopped", boot)],
+                      {"LUA": lua_elf(), **scripts}, sectors=UNDO_POOL)
+
+
+def run_undo_kill(machine, name, log, timeout):
+    files = 600
+    scripts = {key: text.encode() for key, text in undo_scripts(files).items()}
+    rng = random.Random(20270101)
+    moments = [rng.uniform(low, low + 1.5) for low in (1.5, 3.5, 6.0)]
+    seen = []
+
+    def after_restart(b):
+        counts = undo_look(b, files)
+        print(f"after the kill: (old, new, neither, made) = {counts}", flush=True)
+        listed = b.answered("files in", "> ")
+        if "undo-" in listed or ".nacre" in listed:
+            raise OSError(f"a hidden name is listed: {listed[-900:]!r}")
+        seen.append(counts)
+
+    def boot(turn):
+        def script(b):
+            b.until(r"files: opened a pool .* sessions at most.*$")
+            if turn:
+                after_restart(b)
+            else:
+                undo_setup(b, scripts)
+            if turn == len(moments):
+                return
+            lua_run(b, "old", r"exited with code 0")
+            number = run_number(lua_run(b, "new", r"\(run \d+;"))
+            undo_asked(b, number)
+            b.serial("yes\r")
+            # The kill is the end of this boot.
+            time.sleep(moments[turn])
+        return f"boot {turn + 1}", script
+
+    said, problems = undo_boots(machine, name, log, timeout, [boot(turn) for turn in range(len(moments) + 1)],
+                                {"LUA": lua_elf(), **scripts}, sectors=UNDO_POOL)
+    if not problems and not any(0 < counts[0] < files for counts in seen):
+        problems.append(f"no kill came in the middle of an undo: {seen} after {moments} s")
+    return said, problems
+
+
+def run_undo_cases(machine, name, log, timeout):
+    one = b'local f=assert(io.open("/in/a","w")) f:write("solo") f:close()'
+    other = b'local f=assert(io.open("/in/sub/c","w")) f:write("other") f:close()'
+
+    def undo(b, number, *expected):
+        undo_asked(b, number)
+        said = long_line(b, "yes", r"put back \d+")
+        says(said, f"undo {number}", *expected)
+        return said
+
+    def as_before(b):
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/made", "no such file or folder")
+
+    def held(b):
+        """Starts a program that changes `a`, makes `made` and stays; its number."""
+        mark = len(b.output())
+        b.serial("run --write /in /check halfway\r")
+        b.wait(lambda: "startcheck: halfway" in b.output()[mark:], "the program's changes")
+        b.serial("\x1d")
+        found = b.wait(lambda: re.search(r"console taken back: (\d+) is still running", b.output()[mark:]),
+                       "the console taken back")
+        return found.group(1)
+
+    def end(b, job):
+        mark = len(b.output())
+        b.ended(b.start(f"end {job}"))
+        # The shell looks for ended programs when it is given a line.
+        b.ended(b.start("files in"))
+        b.wait(lambda: re.search(r"\(run \d+;", b.output()[mark:]), "the line of the run")
+        return b.output()[mark:]
+
+    def boot(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        undo_setup(b, ("ONE", "OTHER"))
+        long_line(b, "copy VOLUME-0000:CHECK check", "copied ")
+        b.answered("folder in/sub", "made the folder in/sub")
+        b.answered("write in/a alpha", "wrote 6 bytes")
+        b.answered("write in/sub/c charlie", "wrote 8 bytes")
+
+        # A single file handed over, and an undo undone.
+        said = lua_run(b, "one", r"\(run \d+;", write="/in/a")
+        says(said, "the line of one file", "changed 1 file in a: 1 changed (run ")
+        said = undo(b, run_number(said), "put back 1", "takes this back")
+        b.answered("show in/a", "\nalpha")
+        again = re.search(r"\(`undo (\d+)` takes this back\)", said).group(1)
+        undo(b, again, "put back 1")
+        b.answered("show in/a", "\nsolo")
+        b.answered("write in/a alpha", "wrote 6 bytes")
+
+        # Ended with `end`.
+        job = held(b)
+        said = end(b, job)
+        says(said, "the line after `end`", "changed 2 files in in: 1 changed, 1 made (run ")
+        number = run_number(said)
+        says(b.answered(f"changes {number}", "made      in/made"), "`changes`", "changed   in/a")
+        undo(b, number, "put back 2")
+        as_before(b)
+
+        # One that faults.
+        said = long_line(b, "run --write /in /check halfway 1", r"\(run \d+;")
+        says(said, "the line after a fault", "changed 2 files in in: 1 changed, 1 made (run ")
+        number = run_number(said)
+        says(b.answered(f"changes {number}", "made      in/made"), "`changes`", "changed   in/a")
+        undo(b, number, "put back 2")
+        as_before(b)
+
+        # Two programs at once: the second writes into a folder inside the first's.
+        job = held(b)
+        lua_run(b, "other", r"\(run \d+;", write="/in/sub")
+        said = end(b, job)
+        says(said, "the line of the first program", "something else may have written there too")
+        number = run_number(said)
+        says(b.answered(f"changes {number}", "in/sub/c"), "`changes`", "(something else may have written it)")
+        # What the run made stays too, since not everything could be put back.
+        undo(b, number, "put back 1; 2 left alone", "left alone  in/sub/c", "left alone  in/made")
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/made", "half made")
+        b.answered("show in/sub/c", "\nother")
+
+    return undo_boots(machine, name, log, timeout, [("cases", boot)],
+                      {"LUA": lua_elf(), "CHECK": startcheck_elf(), "ONE": one, "OTHER": other})
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -17986,6 +18271,7 @@ def full_machines():
         full_folders_machine(),
         full_versions_machine(),
         full_undo_machine(),
+        *full_undo_machines(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
