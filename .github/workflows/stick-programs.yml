@@ -1,0 +1,57 @@
+name: Stick programs
+
+# The programs a full-write laptop stick needs, built on a hosted runner from one revision as the boots build them (never on a person's
+# machine): the WebAssembly runner and the translator (WASMRUN.BIN, TRANSLAT.BIN), Lua (LUA) and its plugin (VECTOR.SO), and the licence
+# texts that go with them. By hand only:
+#   gh workflow run stick-programs.yml --ref <branch> [-f revision=<commit>]
+# The artifact is kept three days; its SHA256SUMS lists name, size and SHA-256. Nothing of the laptop's is here: no report, serial or kernel.
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "The commit to build (empty: the head of the branch this was started on)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: The programs of the stick
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: The revision built
+        run: git log -1 --format='%H %s'
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/clang/*.deb
+          key: posix-clang-${{ hashFiles('scripts/posix-toolchain.py') }}
+      - name: The compiler posix/ is built with
+        run: python3 scripts/posix-toolchain.py "$RUNNER_TEMP/clang" >> "$GITHUB_ENV"
+      # As the daily does it: the same script, the same folder variable.
+      - name: The wasm runner's programs
+        run: |
+          set -euo pipefail
+          scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
+          echo "W1_DIR=$(tail -1 "$RUNNER_TEMP/w1-build.log")" >> "$GITHUB_ENV"
+      - name: Build, check the sizes, and hash
+        run: python3 scripts/stick-programs.py "$RUNNER_TEMP/stick-programs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stick-programs
+          path: ${{ runner.temp }}/stick-programs/*
+          retention-days: 3
