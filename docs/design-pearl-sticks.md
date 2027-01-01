@@ -521,3 +521,13 @@ Each needs the owner's word first, as the laptop runs did (`docs/design-laptop-w
    folders of two file services is refused while the grant-per-path rule of `posix/libc/src/fd.rs` holds, and the refusal holds also for a
    remembered permission (it is checked when the permission is used, not only when it is made). The wasm engine hides `.nacre` wherever it is in a
    tree handed to a program (`HIDDEN`), on the stick as on the pool.
+   *(built)*: the folders are one grant of the stick's own file service, derived for reading only (`storage::grant` on the place's capability), so
+   the program's handles are the same as for the pool's folders. The top of the stick and its `.nacre` are not handed over by name. Each place
+   the shell makes holds a capability of its own, derived from the one grant the root task gives, so that several places (a program's folders
+   and the program) are held at once. A run with a policy is refused, and so is a mix of the pool's and a stick's folders, before anything
+   is granted.
+   **What a running program sees when the stick is pulled out:** its next call on the folder fails (the service is ended, and the root task
+   revokes what it derived), so it gets an error at its next read, never a wait without end, and it can still end by itself or be ended.
+   `startcheck reading` shows it in the boot: the read after the pull fails, and the program exits with 3. The shell's own `files`, `show`, `run`
+   and `copy` on a stick that was pulled say that the stick was pulled out or failed, and what to do, and never that 'the file system failed'
+   (which is the pool's wording); only the pool's service says 'the pool failed'.
