@@ -2427,6 +2427,29 @@ impl Stand {
 
 /// The commands that may change something, each under one watch.
 impl Jobs {
+    /// The check before a change to a Pearl stick: one older than this start has seen it is not written (`volumes::before_write`).
+    #[cfg(feature = "pearl-writes")]
+    fn before_pearl_write(&mut self, slot: u64) -> Result<(), Refusal> {
+        let mut names = core::mem::take(&mut self.names);
+        let done = volumes::before_write(&mut names, slot, self);
+        self.names = names;
+        done
+    }
+
+    #[cfg(not(feature = "pearl-writes"))]
+    fn before_pearl_write(&mut self, _slot: u64) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// What this start sees of the stick after a change: the newest state it has.
+    #[cfg(feature = "pearl-writes")]
+    fn after_pearl_write(&mut self, slot: u64) {
+        volumes::watch_stick(&mut self.names, slot);
+    }
+
+    #[cfg(not(feature = "pearl-writes"))]
+    fn after_pearl_write(&mut self, _slot: u64) {}
+
     /// What the name of a volume stands for; none is the default's.
     fn stands(&mut self, volume: Option<&str>) -> Result<Stand, Refusal> {
         let place = match volume {
@@ -2474,7 +2497,15 @@ impl Jobs {
             Place::Pearl { .. } if !PEARL_WRITES && (changes || to.is_some()) => return Err(Refusal::Said(PEARL_READ_ONLY)),
             Place::Pearl { grant, .. } => {
                 self.read_names()?;
-                storage::run_on_stick(command, grant.slot(), interrupt, self)
+                let slot = grant.slot();
+                if PEARL_WRITES && changes {
+                    self.before_pearl_write(slot)?;
+                }
+                let done = storage::run_on_stick(command, slot, interrupt, self);
+                if PEARL_WRITES && changes {
+                    self.after_pearl_write(slot);
+                }
+                done
             }
             Place::Pool => {
                 self.files_there()?;
@@ -2538,7 +2569,10 @@ impl Jobs {
             }
             Place::Pool if stick_dest.is_some() => {
                 let stick = stick_dest.unwrap_or(FILES);
-                self.attended(|shell| storage::copy(from.path, to, FILES, stick, true, interrupt, shell))
+                self.before_pearl_write(stick)?;
+                let done = self.attended(|shell| storage::copy(from.path, to, FILES, stick, true, interrupt, shell));
+                self.after_pearl_write(stick);
+                done
             }
             Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, FILES, false, interrupt, shell)),
             Place::Stick { .. } if to_pearl.is_some() => Err(Refusal::Said("a file goes to a Pearl stick from the pool: copy it to the pool first")),
