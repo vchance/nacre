@@ -9293,10 +9293,12 @@ def run_policy_plain(machine, name, log, timeout):
         ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "policy allow --var dir=/in/sub /etc/big.toml /in/KEEP.WSM\r"),
         # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): the shell keeps 48 of its 64 MiB for programs asked for with --mem,
         # so 48 + 16 = 64 MiB, more than the shell ever has free (it holds some itself), whatever else is free.
-        # The refusal says what to do (the policy's memory does not count as asked for).
-        (["/in/KEEP.WSM may", "allow it, with any arguments? y/n "], "y\r"),
+        # Since the owner's decision of 2027-01-01 that memory counts as asked for once the person has confirmed the file, the start is not refused: the
+        # 16 MiB are paid as `--mem 16M` is, because `policy allow` was answered yes. (A file that is only found or changed never gets as far: it is
+        # refused before it starts, as the changed `.wasm` above is; the decision itself is tested on the host, `counts_as_asked`.)
+        (["/in/KEEP.WSM may", "memory", "16 MiB", "allow it, with any arguments? y/n "], "y\r"),
         (["/in/KEEP.WSM is allowed its policy", "> "], "run /in/KEEP.WSM hello\r"),
-        (["no room to start it", "leave its memory line out", "> "], "off\r"),
+        (["KEEP.WSM runs with its policy: read /in, read /in/sub", "cli: argument 1: [hello]", "KEEP.WSM exited with code 0", "> "], "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     second = [
@@ -9328,9 +9330,9 @@ def run_policy_plain(machine, name, log, timeout):
             found.append("saw 'WRONG'")
         found += check_places(text, machine["places"][1][0]) + check_memory(text, machine["ram"]) + host_check(disk)
         if not problem and number == 1:
-            # Started three times with the policy, refused once for the other file; translated once, in the second start of the first kind.
-            if text.count("cli: argument 1: [hello]") != 3 or text.count("and kept") != 1:
-                found.append("the start by the policy ran other than three times, or translated other than once")
+            # Started four times with a policy (the last with 16 MiB), refused once for the other file; translated once, in the first start.
+            if text.count("cli: argument 1: [hello]") != 4 or text.count("and kept") != 1:
+                found.append("the start by the policy ran other than four times, or translated other than once")
         if not problem and number == 2 and ("and kept" in text or "cli: argument 1" in text or "first start of this file" in text):
             found.append("a start refused for another version of Nacre translated or ran something")
         problems.extend(f"boot {number}: {p}" for p in found)

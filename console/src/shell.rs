@@ -387,6 +387,14 @@ pub const READS: usize = 4;
 pub const fn is_given_the_generator(has: bool, block: bool, console: bool) -> bool {
     has && block && console
 }
+/// Whether the memory a program is started with counts as asked for, the memory a shell with much keeps for those (see `NOT_ASKED`): a component
+/// given none has its 8 MiB counted; memory the person named with `--mem` counts; and memory a permission file names counts only when the person
+/// confirmed that file in this same start (`confirmed`: a yes to the screen that showed the amount, or an entry of `policy allow` whose pins all
+/// still match). A file that is only found, or whose hash no longer matches, is never confirmed (and such a start is refused before it gets here).
+/// The amount counted is the one the start has, shown and confirmed; the most a file may name stays `POLICY_MEM_MOST`.
+pub const fn counts_as_asked(component: bool, memory_named: bool, by_policy: bool, confirmed: bool) -> bool {
+    (component && !memory_named) || (memory_named && (!by_policy || confirmed))
+}
 /// The most `--space` takes, in MiB.
 pub const SPACE_MOST: u64 = 4096;
 
