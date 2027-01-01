@@ -7961,7 +7961,7 @@ def std_jsonxf_case(elf):
     # What the shell sees of the three files, before the machine is ended, and then the files finished (`off`): the host reads
     # the pool only after that.
     tab = STD_JSONXF["tab"][4].decode().splitlines()
-    script += [(["pretty.json", "min.json", "tab.json", "> "], "show /out/tab.json\r"),
+    script += [(["min.json  9084 bytes", "pretty.json  19245 bytes", "tab.json  71 bytes", "> "], "show /out/tab.json\r"),
                (tab + ["> "], "off\r"),
                ([OFF_SAFE, "> "], None)]
     return {"bin/jsonxf": elf, "in/doc.json": doc, "in/small.json": STD_JSONXF_SMALL, "out/keep": b"kept\n"}, script
