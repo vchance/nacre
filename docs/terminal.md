@@ -318,6 +318,9 @@ fs.write = ["/out"]
 
 [limits]
 memory = "8MiB"            # 64 KiB to 16 MiB; without it, 2 MiB. More: `run --mem`
+                           # on a shell with 64 MiB this memory is not "asked for": most of the shell's memory is kept for programs
+                           # started with --mem (a file's word does not claim it), so with a line here the start can be refused
+                           # with "no room". Leave the line out (a WebAssembly component then gets 8 MiB, counted) or give --mem.
 
 [determinism]
 enabled = false            # must be there

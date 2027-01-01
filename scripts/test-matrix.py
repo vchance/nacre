@@ -9237,6 +9237,9 @@ def translate_run_machine():
 WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
 
 
+WASM_POLICY_BIG_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
+
+
 def translate_policy_machine():
     """`policy allow` of a `.wasm`, and what is pinned by it (docs/design-wasm-direct.md T4), on two kernels that hold hashes of different runners and translators."""
     machine = translate_run_machine()
@@ -9265,7 +9268,7 @@ def run_policy_plain(machine, name, log, timeout):
             wasm_tool_path("run", True): other_runner, wasm_tool_path("tr", True): other_translator,
             # No memory in the policy: a component has its 8 MiB counted as asked for. With one, a start by a policy on a machine where the shell has
             # 64 MiB waits for 48 MiB more to be free (the rest is kept for programs that were asked for), which is this shell's rule for every program.
-            "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY_NO_MEMORY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+            "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY_NO_MEMORY, "etc/big.toml": WASM_POLICY_BIG_MEMORY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
             ".nacre/translations": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode(),
             translate_run_kept(wasm): b"\xa5" * len(compiled)}
     start = ["nacre shell; type help", "> "]
@@ -9287,7 +9290,13 @@ def run_policy_plain(machine, name, log, timeout):
         (["is not the file that was allowed its policy: it has changed since", "> "], "remove /in/CLI.WSM\r"),
         (["> "], "copy /in/KEEP.WSM /in/CLI.WSM\r"),
         (["copied", "> "], "run /in/CLI.WSM hello\r"),
-        ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "off\r"),
+        ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "policy allow --var dir=/in/sub /etc/big.toml /in/KEEP.WSM\r"),
+        # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): the shell keeps 48 of its 64 MiB for programs asked for with --mem,
+        # so 48 + 16 = 64 MiB, more than the shell ever has free (it holds some itself), whatever else is free.
+        # The refusal says what to do (the policy's memory does not count as asked for).
+        (["/in/KEEP.WSM may", "allow it, with any arguments? y/n "], "y\r"),
+        (["/in/KEEP.WSM is allowed its policy", "> "], "run /in/KEEP.WSM hello\r"),
+        (["no room to start it", "leave its memory line out", "> "], "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     second = [
