@@ -81,3 +81,37 @@ fn a_pool_of_an_older_build_keeps_what_it_has() {
     assert!(kinds[1..].iter().all(|&kind| kind == TimeKind::Unknown));
     sound(&mut fs).unwrap();
 }
+
+/// The other way round: what an older build reads of a pool made now. The note is the only difference in the record, whose layout such a
+/// build knows, and no feature flag of the label asks anything of it.
+#[test]
+fn a_note_changes_nothing_but_the_note_of_a_record() {
+    let made = |kind: TimeKind| {
+        let mut fs = fresh(512);
+        fs.set_time(stamp(5));
+        fs.set_time_kind(kind);
+        save(&mut fs, "f");
+        let head = fs.commit_info(fs.head()).unwrap();
+        let label = fs.into_device().image()[..4096].to_vec();
+        (head, label)
+    };
+    let (noted, noted_label) = made(TimeKind::Hardware);
+    let (bare, bare_label) = made(TimeKind::Unknown);
+    assert_eq!(noted_label, bare_label);
+    assert_eq!((noted.sequence, noted.stamp, noted.note.as_str(), bare.note.as_str()), (bare.sequence, bare.stamp, "time=hw", ""));
+    // The decoder of a record as every build has had it: the note's length at 240 and its bytes after.
+    let record = nacre_fs::format::CommitRecord {
+        tree: nacre_fs::format::Pointer::default(),
+        sequence: 2,
+        parent: 1,
+        parent_id: [1; 32],
+        stamp: stamp(5),
+        next_object: 3,
+        note: "time=hw".into(),
+    };
+    let with = record.encode();
+    let without = nacre_fs::format::CommitRecord { note: String::new(), ..record }.encode();
+    assert_eq!((with.len(), without.len()), (249, 242));
+    assert_eq!(with[..240], without[..240]);
+    assert_eq!(&with[240..], b"\x07\0time=hw");
+}
