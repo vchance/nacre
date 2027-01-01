@@ -386,6 +386,12 @@ Written against `5f52db60` (`master`, after PS2c); revised after a93f's first re
 
 **Where.** The rule is `nacre_stick::pearl::may_write` (host tests: `stick/tests/writer_rules.rs`); the service's answer is tested by `files/tests/writer.rs`; the shell calls it in `volumes::before_write` before every change in the `pearl-writes` build (`copy` to the stick, `folder`, `rename`, `remove`, `restore`).
 
+### 7.3 Pulls and a dead controller (PS4 (d))
+
+**What is shown.** `x86-full-pearl-pulls`: the stick pulled at moments drawn from a fixed seed while a file is copied to it (the boot says how many of its pulls cut a copy off, and fails when it is none). `x86-full-pearl-crash`: the same rounds on the test kernel `full-pearl-crash`, where `xhci` also ends, by a key, (1) under a write, and (2) after the copy ended and `eject` said "safe to remove", before the pull. After each pull the host runs `nacre-fs check` and reads every file: each is whole, of the old content or the new, and in (2) the file that was called safe is there. The stick is then plugged in again, read, and written again.
+
+**The test kernel.** `full-pearl-crash = ["full-pearl", "slots-report"]` is `full-pearl` plus the hooks the other test kernels have (`usb-crash-test`: `usbkbd` ends `xhci` at a key). It is a build of its own, for its own daily boot; it is in the clippy builds and not in the PR checks' boots. It is not reachable from `full`, `full-pearl` or a build a stick is made from: the build script turns the feature on for it alone, the matrix's image checks demand the hooks' mark in it and nowhere else, and it holds the Pearl write mark exactly once like `full-pearl`. It changes no interface.
+
 ## 8. Question 5: joining Pearl parts
 
 **What the format already allows** *(read: `docs/filesystem-format.md` 2, 5, 12)*. Version 1 is one device: label, ring A,
