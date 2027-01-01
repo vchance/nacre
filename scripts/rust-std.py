@@ -613,21 +613,27 @@ def notices(program):
     def files_of(folder):
         return sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
 
-    def repository(folder):
-        said = re.search(r'(?m)^repository = "([^"]*)"', read(os.path.join(folder, "Cargo.toml")))
-        return said[1] if said else None
+    def family(folder):
+        """What says that two crates are of one project: the repository (its host, owner and name, without a path below it), else the
+        authors and the licence expression stated."""
+        manifest = read(os.path.join(folder, "Cargo.toml"))
+        said = re.search(r'(?m)^repository = "https://([^/"]+/[^/"]+/[^/"]+)', manifest)
+        if said:
+            return said[1].removesuffix(".git")
+        authors = re.search(r'(?ms)^authors = (\[.*?\])', manifest)
+        return (authors[1], licence(folder)) if authors else None
 
     # The archive of some crates holds no licence file, because the repository keeps it once for all of its crates (Wasmtime's): such a crate
-    # has the text of a crate of the same `repository` that has one, said as such. A crate with none anywhere is an error.
+    # has the text of a crate of the same project that has one, said as such. A crate with none anywhere is an error.
     lent = {}
     for (name, version), folder in compiled:
-        if files_of(folder) and repository(folder):
-            lent.setdefault(repository(folder), (name, version, folder))
+        if files_of(folder) and family(folder):
+            lent.setdefault(family(folder), (name, version, folder))
     for (name, version), folder in compiled:
         files, source, note = files_of(folder), folder, ""
-        if not files and repository(folder) in lent:
-            lender = lent[repository(folder)]
-            source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same repository {repository(folder)})"
+        if not files and family(folder) in lent:
+            lender = lent[family(folder)]
+            source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same project)"
             files = files_of(source)
         if not files:
             missing.append(f"{name} {version}")
