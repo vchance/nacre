@@ -124,7 +124,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     // The test kernel whose USB programs hang when asked: in no other build.
     if cfg!(feature = "usb-restart-test") || cfg!(feature = "full-crash") || cfg!(feature = "full-nvme-crash")
-        || cfg!(feature = "full-save-crash")
+        || cfg!(feature = "full-save-crash") || cfg!(feature = "full-pearl-crash")
     {
         features.extend(["--features", "usb-crash-test"]);
     }
