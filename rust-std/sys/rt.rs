@@ -87,6 +87,16 @@ pub fn delete(slot: u64) -> Result<(), Error> {
     result
 }
 
+/// `rt::revoke`: deletes every capability derived from the one in `slot`.
+pub fn revoke(slot: u64) -> Result<u64, Error> {
+    call4(call::REVOKE, [slot, 0, 0, 0]).map(|[count, ..]| count)
+}
+
+/// `rt::allocate`: a new memory object of `pages` pages, paid by the program's budget: its slot.
+pub fn allocate(pages: usize) -> Result<u64, Error> {
+    super::slots::placed(|slot| call4(call::ALLOCATE, [BUDGET, pages as u64, slot, 0]).map(drop))
+}
+
 /// `rt::derive`.
 pub fn derive(slot: u64, keep: u64, badge: u64) -> Result<u64, Error> {
     super::slots::placed(|destination| call4(call::DERIVE, [slot, keep, badge, destination]).map(drop))
