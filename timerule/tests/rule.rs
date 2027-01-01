@@ -52,7 +52,7 @@ fn the_rule() {
 #[test]
 fn a_held_answer_spoils_no_clock() {
     for held in [10 * S, 2 * S, S] {
-        let mut guard = Guard::new(0);
+        let mut guard = Guard::new(T - DAY);
         for hour in 1..=100 {
             let now = T + hour * 3600 * S;
             let (time, bound) = held_back(now, held);
@@ -70,7 +70,7 @@ fn a_held_answer_spoils_no_clock() {
 
 #[test]
 fn a_year_of_drift_never_runs_out() {
-    let mut guard = Guard::new(0);
+    let mut guard = Guard::new(T - DAY);
     // 100 ppm fast, asked once an hour: 0.36 s each time, and a set each time it passes 0.5 s.
     let mut out = 0;
     let mut sets = 0;
@@ -89,7 +89,7 @@ fn a_year_of_drift_never_runs_out() {
 
 #[test]
 fn a_year_of_walking_gets_so_far_and_no_further() {
-    let mut guard = Guard::new(0);
+    let mut guard = Guard::new(T - DAY);
     let year = 365 * DAY;
     let mut now = T;
     let mut walked = 0;
@@ -134,7 +134,7 @@ fn the_floor_rises_but_not_past_all_reason_and_a_person_lowers_it() {
 
 #[test]
 fn the_network_goes_three_minutes_from_what_was_typed_and_no_further() {
-    let mut guard = Guard::new(0);
+    let mut guard = Guard::new(T - DAY);
     guard.person_set(T, 0);
     // In steps, as a liar would: never more than 180 s from what was typed.
     let mut now = T;
@@ -155,7 +155,7 @@ fn the_network_goes_three_minutes_from_what_was_typed_and_no_further() {
 
 #[test]
 fn a_person_overrules_what_was_used_up() {
-    let mut guard = Guard::new(0);
+    let mut guard = Guard::new(T - DAY);
     assert!(taken(guard.report(Clock::None, report(T, 0, B), 0)));
     assert!(taken(guard.report(network(T, B), report(T + 999 * S, 0, B), 0)));
     assert_eq!(guard.report(network(T + 999 * S, B), report(T, 0, B), 0), Verdict::Walked);
