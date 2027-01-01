@@ -46,6 +46,7 @@ ring = { package = "nacre-ring", path = "../ring" }
 nacre-rt = { path = "../rt" }
 # What the shell and `tls` say to each other (docs/design-tls.md 4).
 nacre-tlswire = { path = "../tlswire" }
+nacre-timerule = { path = "../timerule" }
 
 [features]
 # The `nvme` driver can write, inside the window its build names

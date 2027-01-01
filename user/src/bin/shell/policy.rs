@@ -236,7 +236,7 @@ impl Jobs {
     }
 
     /// How often Ctrl-C was pressed so far, whoever heard it.
-    fn interrupts(&mut self) -> Result<u64, Refusal> {
+    pub(super) fn interrupts(&mut self) -> Result<u64, Refusal> {
         let counts = self.console.interrupts().map_err(|_| Refusal::Print)?;
         Ok(counts.iter().sum())
     }
@@ -244,7 +244,7 @@ impl Jobs {
     /// Asks `question`, to which only the line `yes` is yes. Nothing typed
     /// before it is an answer, and Ctrl-C since there were `interrupts` of it,
     /// Ctrl-D and Ctrl-] are no.
-    fn ask(&mut self, question: &str, yes: &'static [u8], interrupts: u64) -> Result<bool, Refusal> {
+    pub(super) fn ask(&mut self, question: &str, yes: &'static [u8], interrupts: u64) -> Result<bool, Refusal> {
         let _ = self.out.flush();
         if self.forget_typed()? || self.interrupts()? != interrupts || self.unstopped().is_err() {
             return Ok(false);

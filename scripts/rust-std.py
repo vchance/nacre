@@ -11,7 +11,7 @@ library source is in the repository.
   rust-std.py build [DIR ...]  make the copy and build the program in DIR
                                (rust-std/hello; further words go to cargo);
                                prints the program's path
-  rust-std.py verify           builds every program of rust-std/; each outside
+  rust-std.py verify [--tests] builds every program of rust-std/ (the test programs only with --tests); each outside
                                crate compiled is the archive crates.io has, by
                                the lock files
   rust-std.py deny             cargo-deny, by rust-std/deny.toml: the advisories
@@ -66,6 +66,9 @@ PATH_CRATES = {"abi": "abi"}
 # A program whose crates from crates.io are each at the version of another lock file, so that the two build one source:
 # `translate` and the compiler tool on Linux, whose output it must give byte for byte.
 PINNED_WITH = {"translate": "wasm-tools/Cargo.lock"}
+# The crates of such a program that the other has not, each by name, version and checksum: none may be part of what it
+# makes. `talc` is the heap of `translate` (its src/heap.rs).
+OWN = {"translate": {("talc", "4.4.3", "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d")}}
 # What deny.toml here may say that the repository's does not, or leave out: (table, key). `targets` is left out so that
 # no crate is left out for the system it is for.
 DENY_DIFFERS = [("graph", "targets")]
@@ -99,12 +102,25 @@ EDITS = [
      '            pub use super::nacre::Instant;\n            pub use super::unsupported::{SystemTime, UNIX_EPOCH};\n'
      '        }\n    }\n    target_os = "windows" => {\n        mod windows;\n'),
     ("src/sys/args/mod.rs", '    target_os = "xous",\n))]\nmod common;', f'    target_os = "xous",\n    {NACRE},\n))]\nmod common;'),
+    # libtest starts a thread for each test unless the platform has none: Nacre has none (S3), so the tests of
+    # rust-std/std-tests run one after another on the main thread.
+    # `-Zunstable-options` (`--force-run-in-process`, which keeps the tests in the program: there are no processes) is taken
+    # on a nightly, or with `RUSTC_BOOTSTRAP` in the environment, which Nacre's programs have none of.
+    ("../test/src/cli.rs", "cfg!(enable_unstable_features);", 'cfg!(enable_unstable_features) || cfg!(target_os = "nacre");'),
+    ("../test/src/lib.rs", '&& !cfg!(target_os = "uefi");', '&& !cfg!(target_os = "uefi")\n                && !cfg!(target_os = "nacre");'),
     ("src/sys/exit.rs", '        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n',
      f'        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n        {NACRE} => crate::sys::pal::sys::exit(code),\n'),
     # No random source: `HashMap`'s keys from addresses, and `fill_bytes` panics.
     ("src/sys/random/mod.rs", '        target_os = "l4re",\n    ) => {', f'        target_os = "l4re",\n        {NACRE},\n    ) => {{'),
     ("src/sys/random/mod.rs", '\n    target_os = "l4re",\n)))]', f'\n    target_os = "l4re",\n    {NACRE},\n)))]'),
-    ("src/sys/io/error/mod.rs", 'any(target_os = "vexos", ', f'any({NACRE}, target_os = "vexos", '),
+    # `errno` is C's (`posix-logic/src/errno.rs`), so that `std::fs` says what C says.
+    ("src/sys/io/error/mod.rs", '    any(target_os = "vexos", target_family = "wasm"',
+     f'    {NACRE} => {{\n        mod nacre;\n        pub use nacre::*;\n    }}\n    any(target_os = "vexos", target_family = "wasm"'),
+    # Files (S2); the working folder is `/` and there is no other.
+    ("src/sys/fs/mod.rs", '    target_os = "vexos" => {\n        mod vexos;\n        use vexos as imp;\n    }\n',
+     f'    {NACRE} => {{\n        mod nacre;\n        use nacre as imp;\n    }}\n    target_os = "vexos" => {{\n        mod vexos;\n        use vexos as imp;\n    }}\n'),
+    ("src/sys/paths/mod.rs", '    target_os = "uefi" => {\n        mod uefi;\n        use uefi as imp;\n    }\n',
+     f'    {NACRE} => {{\n        mod nacre;\n        #[expect(dead_code)]\n        mod unsupported;\n        mod imp {{\n            pub use super::nacre::{{chdir, getcwd, temp_dir}};\n            pub use super::unsupported::{{\n                JoinPathsError, SplitPaths, SplitPathsRef, current_exe, home_dir, join_paths, split_paths,\n                split_paths_ref,\n            }};\n        }}\n    }}\n    target_os = "uefi" => {{\n        mod uefi;\n        use uefi as imp;\n    }}\n'),
     # One thread, so thread locals are statics.
     ("src/sys/thread_local/mod.rs", '        target_os = "vexos",\n    ) => {\n        mod no_threads;',
      f'        target_os = "vexos",\n        {NACRE},\n    ) => {{\n        mod no_threads;'),
@@ -141,12 +157,34 @@ FILES = [
     ("rust-std/sys/args.rs", "args/nacre.rs"),
     ("rust-std/sys/time.rs", "time/nacre.rs"),
     ("rust-std/sys/os.rs", "../os/nacre.rs"),
+    # Files (S2): `std::fs` and what it stands on. `posix.rs` is the module that holds the copies of PORTED.
+    ("rust-std/sys/fs.rs", "fs/nacre.rs"),
+    ("rust-std/sys/io_error.rs", "io/error/nacre.rs"),
+    ("rust-std/sys/paths.rs", "paths/nacre.rs"),
+    ("rust-std/sys/rt.rs", "pal/nacre/rt.rs"),
+    ("rust-std/sys/session.rs", "pal/nacre/session.rs"),
+    ("rust-std/sys/posix.rs", "pal/nacre/posix/mod.rs"),
+]
+# (from the repository, to below library/std/src/sys/pal/nacre, how its paths are made over). The C library's own
+# source, taken whole so that `std::fs` and C answer alike; `scripts/rust-std.py` only turns each crate's paths into
+# module paths (`port`). `posix` is the folder of the copies of `posix-logic`, the file service's protocol and the
+# stick reader's client.
+PORTED = [
+    ("posix-logic/src/errno.rs", "posix/errno.rs", "posix"),
+    ("posix-logic/src/files.rs", "posix/files.rs", "posix"),
+    ("posix-logic/src/notes.rs", "posix/notes.rs", "posix"),
+    ("posix-logic/src/path.rs", "posix/path.rs", "posix"),
+    ("files/src/proto.rs", "posix/proto.rs", "posix"),
+    ("stick/src/lib.rs", "posix/stick/mod.rs", "stick"),
+    ("stick/src/client.rs", "posix/stick/client.rs", "posix"),
+    ("rt/src/slots.rs", "slots.rs", "rt"),
+    ("rt/src/guarded.rs", "guarded.rs", "rt"),
 ]
 # Two constants of this file are taken into `std` too.
 PLACE = "loader/src/place.rs"
 # Every file of the repository that goes into `std` or into a program from outside rust-std/, or that a check here reads
 # (scripts/ci-changed.py).
-COPIED = [name for name, _ in FILES] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", *PINNED_WITH.values()]
+COPIED = [name for name, _ in FILES] + [name for name, _, _ in PORTED] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", *PINNED_WITH.values()]
 
 
 # What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can
@@ -258,6 +296,21 @@ def write(path, text):
         f.write(text)
 
 
+def port(text, kind):
+    """A crate's source as a module of `std`: its inner attributes have no place in one, and the paths of the crates it
+    names are those of the modules the copies are (`PORTED`). 'alloc' is `std`'s own `crate::`, so it goes last."""
+    text = re.sub(r"(?m)^#!\[[^\n]*\]\n", "", text)
+    text = re.sub(r"(?m)^extern crate alloc;\n", "", text)
+    if kind == "rt":
+        text = re.sub(r"\bcrate::(Error|has_recovery|recover)\b", r"super::rt::\1", text)
+        text = re.sub(r"\babi::", "super::abi::", text)
+    else:
+        text = re.sub(r"\bnacre_files::proto\b", "super::proto", text)
+        text = re.sub(r"\bnacre_stick::", "super::stick::", text)
+        text = re.sub(r"\bcrate::", "self::" if kind == "stick" else "super::", text)
+    return re.sub(r"\balloc::", "crate::", text)
+
+
 def prepare():
     source = rust_src()
     shutil.rmtree(COPY, ignore_errors=True)
@@ -277,6 +330,8 @@ def prepare():
     for name, to in FILES:
         # A crate's own `no_std` has no place in a module of `std`.
         write(os.path.join(sys_dir, to), re.sub(r"(?m)^#!\[no_std\]\n", "", read(os.path.join(ROOT, name))))
+    for name, to, kind in PORTED:
+        write(os.path.join(sys_dir, "pal", "nacre", to), port(read(os.path.join(ROOT, name)), kind))
     place = read(os.path.join(ROOT, PLACE))
     consts = [re.search(rf"(?m)^(?:pub )?const {name}: [^\n]*;$", place) for name in ("BLOCK", "MAGIC")]
     if not all(consts):
@@ -352,9 +407,13 @@ def check_units(program, units):
     for unit in units:
         of[bool(unit.get("is_std"))][unit["pkg_id"]] = path_of(unit["pkg_id"])
     own = os.path.join(program, "crates.txt")
+    # What only a program's tests bring in of std's: `test` wants `getopts`.
+    beside_std = os.path.join(program, "std-crates.txt")
     for is_std, path in ((True, CRATES), (False, own)):
         have = {f"{name} {version}" for name, version in outside(program, of[is_std])}
         want = {" ".join(line.split()[:2]) for line in listed(path)} if os.path.exists(path) else set()
+        if is_std:
+            want |= {" ".join(line.split()[:2]) for line in listed(beside_std)} if os.path.exists(beside_std) else set()
         if have != want:
             raise SystemExit(f"{program}: what would be compiled from crates.io is not what {path} lists; nothing was:\n"
                              + "".join(f"  not listed: {crate}\n" for crate in sorted(have - want))
@@ -379,9 +438,18 @@ def build(program, more=()):
     env["RUSTC_BOOTSTRAP"] = "1"
     env["__CARGO_TESTS_ONLY_SRC_ROOT"] = COPY
     target_dir = os.path.join(OUT, "build", os.path.basename(program))
-    command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
-               "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
-               "--target-dir", target_dir, *more]
+    # A program with test targets is built as its tests: std's own, built with libtest (`-Zpanic-abort-tests` keeps
+    # the abort strategy; the tests run in the program, see rust-std/std-tests).
+    import tomllib
+    tests = [t["name"] for t in tomllib.loads(read(os.path.join(program, "Cargo.toml"))).get("test", [])]
+    if tests:
+        command = ["cargo", "test", "--no-run", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
+                   "-Zbuild-std=std,test,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zpanic-abort-tests",
+                   "--target-dir", target_dir, *[a for t in tests for a in ("--test", t)], *more]
+    else:
+        command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
+                   "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
+                   "--target-dir", target_dir, *more]
     # What would be compiled, asked first: no build script or macro has run.
     graph = subprocess.run([*command, "--unit-graph", "-Zunstable-options"], cwd=program, env=env,
                            stdout=subprocess.PIPE, text=True)
@@ -435,7 +503,8 @@ def check_crates(program, packages):
     """What was compiled, with the licence each crate states, is std's list and
     the program's own."""
     own = os.path.join(program, "crates.txt")
-    want = listed(CRATES) | (listed(own) if os.path.exists(own) else set())
+    more = os.path.join(program, "std-crates.txt")
+    want = listed(CRATES) | (listed(own) if os.path.exists(own) else set()) | (listed(more) if os.path.exists(more) else set())
     have = {f"{name} {version} {licence(folder)}" for (name, version), folder in outside(program, packages).items()}
     if have != want:
         raise SystemExit(f"the outside crates of {program} are not those of rust-std/crates.txt and its own crates.txt:\n"
@@ -447,11 +516,19 @@ def checksums(lock):
     return {(p["name"], p["version"]): p["checksum"] for p in lock_packages(lock) if "checksum" in p}
 
 
-def verify():
+def has_tests(program):
+    import tomllib
+    return bool(tomllib.loads(read(os.path.join(program, "Cargo.toml"))).get("test"))
+
+
+def verify(tests=False):
     """Builds every program, downloads each outside crate and holds what was
-    compiled to it."""
+    compiled to it. The programs that are std's own tests are built only `tests`: a pull request does not wait for them,
+    the daily does."""
     compiled, pinned = {}, {}
     for program in programs():
+        if has_tests(program) and not tests:
+            continue
         _, packages = build(program)
         compiled.update(outside(program, packages))
         for lock in (os.path.join(COPY, "Cargo.lock"), os.path.join(program, "Cargo.lock")):
@@ -612,7 +689,10 @@ def self_test():
         for name, other in PINNED_WITH.items():
             of = [{(p["name"], p["version"], p.get("checksum")) for p in lock_packages(lock) if "source" in p}
                   for lock in (os.path.join(HOME, name, "Cargo.lock"), os.path.join(ROOT, other))]
-            assert of[0] <= of[1], f"rust-std/{name}/Cargo.lock has versions or checksums {other} has not: {sorted(of[0] - of[1])}"
+            own = OWN.get(name, set())
+            assert own <= of[0] - of[1], f"rust-std.py names crates of {name} as its own that are not: {sorted(own - (of[0] - of[1]))}"
+            beyond = of[0] - of[1] - own
+            assert not beyond, f"rust-std/{name}/Cargo.lock has versions or checksums {other} has not: {sorted(beyond)}"
 
         # What was compiled, with its licence.
         packages = {f"path+file://{program}#0.0.0": program}
@@ -685,7 +765,9 @@ def main():
         elif what == "deny":
             deny()
         else:
-            verify()
+            if sys.argv[2:] not in ([], ["--tests"]):
+                raise SystemExit(__doc__)
+            verify(tests=sys.argv[2:] == ["--tests"])
 
 
 if __name__ == "__main__":

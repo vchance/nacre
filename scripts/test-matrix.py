@@ -39,6 +39,7 @@ once.
 
 import argparse
 import binascii
+import calendar
 import concurrent.futures
 import contextlib
 import errno
@@ -2572,8 +2573,8 @@ def tls_pattern(n):
 
 
 def build_tls_host():
-    subprocess.run(["cargo", "build", "-q", "-p", "nacre-tls-test-server", "-p", "nacre-tls-test-pki", "--target-dir", TLS_HOST_TARGET],
-                   cwd=TLS_HOST, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-tls-test-server", "-p", "nacre-tls-test-pki", "-p", "nacre-nts-test-server",
+                    "--target-dir", TLS_HOST_TARGET], cwd=TLS_HOST, check=True)
 
 
 class TlsServer:
@@ -2831,6 +2832,8 @@ def run_tls(machine, name, log, timeout):
                 (["the system does not take a time before 2024-01-01 00:00:00 UTC", "> "], "date set 2027-02-30 12:00:00\r"),
                 (["not a time; date set 2027-03-01 12:00:00", "> "], "date set 2027-03-01\r"),
                 (["argument missing", "> "], "date set 2025-06-01 12:00:00\r"),
+                # Before the date of this build, which is the floor: said, and set after a yes (which lowers what is saved).
+                (["is before 2026-", "Type yes to set it", ], "yes\r"),
                 (["it is now 2025-06-01 12:00:00 UTC", "> "], f"fetch {early}/x small\r"),
                 (["the clock is earlier than this system's list of authorities", "> "], "date set 2027-12-15T12:00:00\r"),
                 (["it is now 2027-12-15 12:00:00 UTC", "> "], "date\r"), (["2027-12-15 12:0", "from set by hand", "set 2 time(s)", "> "], f"fetch {late1}/x small\r"),
@@ -3030,6 +3033,188 @@ def run_tls(machine, name, log, timeout):
     elif variant == "crash":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "after", tls_pattern(4000))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "before", tls_pattern(70000))]
+    problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
+    if not problems:
+        os.remove(disk)
+    return text, problems
+
+
+# docs/design-time.md 10: network time against two time servers of ours on the host (NTS key establishment on 4460 and NTP on 123, one process,
+# the test authority's certificate, a time of its own that runs with the guest's clock). The guest names them `time-a.nacre.test` and
+# `time-b.nacre.test`: the host's resolver (which QEMU's DNS asks) has both as 10.0.2.2, the host as the guest sees it, so the guest
+# reaches them and no public server is asked. Needs a runner that may `sudo` without a password (a hosted one does) for its /etc/hosts
+# and for the two ports below 1024.
+TIME_SERVER = os.path.join(TLS_HOST_TARGET, "debug", "nacre-nts-test-server")
+TIME_NAMES = ("time-a.nacre.test", "time-b.nacre.test")
+
+
+def build_time_server():
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-nts-test-server", "-p", "nacre-tls-test-pki", "--target-dir", TLS_HOST_TARGET],
+                   cwd=TLS_HOST, check=True)
+
+
+def prepare_time_host():
+    """The names and the low ports, for a GitHub runner (which may `sudo` and is thrown away); the problem, or None. Not on a machine of
+    anybody's: there the boot says so and does not run."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return "this boot changes /etc/hosts and takes UDP port 123 of the host with sudo, which it does only on a GitHub runner (GITHUB_ACTIONS is not set)"
+    lines = "".join(f"10.0.2.2 {name}\n" for name in TIME_NAMES)
+    for command in (["sudo", "-n", "sysctl", "-q", "-w", "net.ipv4.ip_unprivileged_port_start=0"],
+                    ["sudo", "-n", "sh", "-c", f"grep -q {TIME_NAMES[0]} /etc/hosts || printf '{lines}' >> /etc/hosts"]):
+        done = subprocess.run(command, capture_output=True, text=True)
+        if done.returncode != 0:
+            return f"the host is not ready for the time servers ({' '.join(command[:4])}: {done.stderr.strip()[:120]})"
+    return None
+
+
+def restore_time_host():
+    """Puts back what `prepare_time_host` changed."""
+    for command in (["sudo", "-n", "sed", "-i", "/nacre.test/d", "/etc/hosts"],
+                    ["sudo", "-n", "sysctl", "-q", "-w", "net.ipv4.ip_unprivileged_port_start=1024"]):
+        subprocess.run(command, capture_output=True)
+
+
+class TimeServer:
+    """The test time server (tls-host/nts): `operators` is `{name: "mode[:millis]"}`; its time is `base` plus the time since it started."""
+
+    def __init__(self, folder, base, operators):
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run([TLS_PKI, "issue", TLS_ROOT_KEY, folder, "good", "10.0.2.2", *TIME_NAMES], check=True)
+        command = [TIME_SERVER, "--chain", os.path.join(folder, "chain.bin"), "--key", os.path.join(folder, "key.der"), "--base", str(base)]
+        for name, what in operators.items():
+            command += ["--operator", f"{name}={what}"]
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.events = []
+        if self.process.stdout.readline().strip() != "ready":
+            raise SystemExit(f"the test time server did not start ({operators})")
+        threading.Thread(target=lambda: self.events.extend(line.strip() for line in self.process.stdout), daemon=True).start()
+
+    def seen(self, event):
+        return lambda: event in self.events
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+
+
+def time_machine():
+    """`tls_machine`'s image (the test authority for `time` too), with the name of the boot that tries network time."""
+    machine = tls_machine("tls")
+    note = ("network time (docs/design-time.md): two time servers of ours on the host, with NTS; both agree and the clock is set from the network, "
+            "then one that says nothing, two that disagree, one that says DENY, one that names another server; `date` says each in words")
+    return dict(machine, name="x86-full-shell-time", runner=run_time, tls="time", note=note)
+
+
+def run_time(machine, name, log, timeout):
+    """The boot of `time_machine`. The server is started again, with another answer, for each case; its time is the guest's (`base` plus
+    the time since QEMU started), so an answer agrees with the clock but for the cases that are meant not to."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    unready = prepare_time_host()
+    if unready:
+        return "", [unready]
+    try:
+        return run_time_prepared(machine, name, log, timeout)
+    finally:
+        restore_time_host()
+
+
+def run_time_prepared(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    folder = os.path.join(OUT, name + "-pki")
+    base = calendar.timegm(time.strptime(TLS_CLOCK, "%Y-%m-%dT%H:%M:%S"))
+    a, b = TIME_NAMES
+    booted, started, servers, quiet = [None], [0], [], []
+
+    def serve(operators):
+        """The wait step that stops the server there is and starts one with `operators` (mode and millis for each of the two names)."""
+        def start():
+            for old in servers:
+                old.close()
+            servers.clear()
+            now = base + int(time.monotonic() - booted[0])
+            started[0] += 1
+            servers.append(TimeServer(os.path.join(folder, f"server-{started[0]}"), now, {a: operators[0], b: operators[1]}))
+            return True
+        return ([], ("wait", start))
+
+    def seen(event, pause=0):
+        def check():
+            if servers and servers[-1].seen(event)():
+                time.sleep(pause)
+                return True
+            return False
+        return ([], ("wait", check))
+
+    def files_ready():
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
+
+    start = [(["nacre shell; type help", "> "], ("wait", files_ready))]
+    script = start + [
+        ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], "date\r"),
+        # No name is built in for a test: the shell asks nobody until two are named.
+        (["network time: no time servers are named (date server A B)", "> "], None),
+        serve(("normal", "normal")),
+        ([], f"date server {a} {b}\r"), ([f"time servers: {a}, {b}", "> "], None),
+        ([f"time: set from the network, within"], "date\r"),
+        (["from the network, authenticated", f"network time: {a} and {b} agree:", "ms", "> "], None),
+        # A typed time that differs from the network's by about ten minutes (more than 3, less than the 1000 s a step may be) stays, and is said with both; `date auto` takes the network's.
+        serve(("normal", "normal")),
+        ([], "date set 2027-03-01 12:12:00\r"), (["it is now 2027-03-01 12:12:00 UTC", "> "], "date network on\r"),
+        (["network time is on", "> "], None), seen(f"ntp {b} normal", 8),
+        ([], "date\r"), (["the time you typed stays", "date auto takes the network's", "> "], None),
+        serve(("normal", "normal")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} normal", 8),
+        ([], "date\r"), (["from the network, authenticated", "> "], None),
+        # One that says nothing: the other one's answer alone does not make the first time, and is said.
+        serve(("normal", "mute")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} mute", 10),
+        ([], "date\r"), ([f"network time: only {a} answered", "> "], None),
+        # Two that do not agree: nothing moves.
+        serve(("normal", "normal:3600000")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} normal", 6),
+        ([], "date\r"), (["the two disagree, so nothing moves", "> "], None),
+        # DENY: that one is not asked again.
+        serve(("deny", "normal")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {a} deny", 6),
+        ([], "date\r"), ([f"{a} asked us to stop", "> "], None),
+        # Another server named for the time is not followed.
+        serve(("normal", "other-server")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ke {b} other-server", 6),
+        ([], "date\r"), ([f"{b} refused: it named another server", "> "], None),
+        ([], "date network off\r"), (["network time is off", "> "], None),
+        ([], ("wait", lambda: quiet.append(len(servers[-1].events)) or True)), ([], ("wait", lambda: time.sleep(10) or True)),
+        ([], ("wait", lambda: quiet.append(len(servers[-1].events)) or True)),
+        ([], "date\r"), (["network time: off", "> "], None),
+    ]
+    text, problem = "", None
+    try:
+        with open(log, "wb") as out:
+            booted[0] = time.monotonic()
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        for server in servers:
+            server.close()
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    # The two counts of the servers' lines, before and after ten quiet seconds with the network off: only where the script got so far.
+    if len(quiet) == 2 and quiet[0] != quiet[1]:
+        problems.append(f"the servers heard from the guest after `date network off`: {quiet[0]} lines before ten seconds, {quiet[1]} after")
+    elif len(quiet) != 2 and not problem:
+        problems.append("the check that `date network off` sends nothing did not run")
+    for once in (f"time: asking {a}, {b}", "time: set from the network, within"):
+        if text.count(once) != 1:
+            problems.append(f"the boot log says '{once}' {text.count(once)} times, not once")
     problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
     if not problems:
         os.remove(disk)
@@ -3633,8 +3818,43 @@ def refuse_mac_boots(platform=sys.platform, environ=os.environ):
                  "Only if the user of this Mac has asked for boots here, set NACRE_MAC_BOOTS=allowed for that one command.")
 
 
+# The names of the time servers a build asks, for the builds of every test (docs/design-time.md 5): `none`, so that no build made here asks a
+# public server for the time; the shell asks nobody until `date server A B` names two of ours. `full`, built with nothing set, has the
+# two public names (scripts/test-build-env.py); only a test's build sets this, and only here.
+TIME_SERVERS = "none"
+
+
+def no_public_time_servers():
+    """Every build made from here gets `NACRE_TIME_SERVERS=none`: set once in the environment, which every child process copies."""
+    os.environ["NACRE_TIME_SERVERS"] = TIME_SERVERS
+
+
+def time_servers_self_test():
+    """No build of this script goes without that setting: each `env=` handed to a build is made from `os.environ` (which has it), and nothing
+    here removes or changes the variable but the one function above."""
+    source = open(os.path.abspath(__file__), encoding="utf-8").read()
+    # What could hand a build another environment: `env=` of a name that is not made from os.environ, or an `os.environ` without the setting.
+    for number, line in enumerate(source.splitlines(), 1):
+        code = line.split("#")[0]
+        if re.search(r"env=(dict\(\)|\{|None)", code) and "os.environ" not in code:
+            raise AssertionError(f"test-matrix.py:{number}: a build environment that does not start from os.environ: {line.strip()}")
+    # Set as main() sets it, the environment of a child has it.
+    saved = os.environ.get("NACRE_TIME_SERVERS")
+    try:
+        os.environ.pop("NACRE_TIME_SERVERS", None)
+        no_public_time_servers()
+        assert dict(os.environ)["NACRE_TIME_SERVERS"] == "none"
+        assert dict(os.environ, X="1")["NACRE_TIME_SERVERS"] == "none"
+    finally:
+        if saved is None:
+            os.environ.pop("NACRE_TIME_SERVERS", None)
+        else:
+            os.environ["NACRE_TIME_SERVERS"] = saved
+
+
 def self_test():
     nvme_trace_self_test()
+    time_servers_self_test()
     """Checks of this script's own checks, with no machine. Raises."""
     # The parts of the daily run are together every machine, once.
     for size in (0, 1, 5, 6, 7, 240):
@@ -4996,7 +5216,7 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 27  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
+FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
 USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
@@ -6741,9 +6961,10 @@ NO_FILES_SCRIPT = [
 # Two of them since 2026-12-31: the copy of the clock and the boot identifier's page that root keeps for the disk's file service.
 SHELL_FREE = 39
 # The fewest free up to then, and those, with a network card and without:
-# `full` carries 17 images, and its fewest are at its console's start
+# `full` carries 18 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((27, SHELL_FREE), (29, SHELL_FREE))
+# 27 and 29 before `time`: its image is one more capability of root's at the shell's start (it gives it to the shell, and gives its own up after).
+FULL_PLACES = ((26, SHELL_FREE), (28, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -6933,18 +7154,30 @@ def translate_elf():
             return f.read()
 
 
+@functools.cache
+def std_files_elf():
+    """rust-std/files, built with `std` for Nacre (scripts/rust-std.py)."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "files")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()[-1]
+        with open(made, "rb") as f:
+            return f.read()
+
+
 _translate_spec = importlib.util.spec_from_file_location("translate_inputs", os.path.join(ROOT, "scripts", "translate_inputs.py"))
 translate_components = importlib.util.module_from_spec(_translate_spec)
 _translate_spec.loader.exec_module(translate_components)
 
 # The components `x86-full-translate` compiles: the name on the stick, the file scripts/wasm-build.sh leaves, and what the
 # compiler tool on Linux made of it, in W1_DIR.
-TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"))
+TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"),
+              ("TOOL.WSM", "w3-guest-tool.wasm", "tool.cwasm"))
 
 
 @functools.cache
 def translate_inputs():
-    """{name on the stick: (the component, what Linux made of it)}: two that scripts/wasm-build.sh builds, and those
+    """{name on the stick: (the component, what Linux made of it)}: three that scripts/wasm-build.sh builds, and those
     scripts/translate_inputs.py makes, compiled here by the compiler tool wasm-build.sh built."""
     folder = os.environ.get("W1_DIR")
     if not folder:
@@ -6968,7 +7201,7 @@ def translate_inputs():
 
 
 # The inputs of `x86-full-translate` that are not to be compiled.
-TRANSLATE_REFUSED = ("MEBI.WSM", "DEEPB.WSM", "DEEPV.WSM")
+TRANSLATE_REFUSED = ("DEEPB.WSM", "DEEPV.WSM")
 
 
 def translate_case(elf):
@@ -6995,7 +7228,7 @@ def translate_case(elf):
         translate(name, "48M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes"],
                   [f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
 
-    # The largest comes only to be refused, and the two deep ones need more than the shell has.
+    # The two deep ones need more than the shell has.
     for name in inputs:
         if name not in TRANSLATE_REFUSED:
             same(name)
@@ -7004,10 +7237,10 @@ def translate_case(elf):
               ["translate: nothing was written to /out/BROKEN.WSM"])
     run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
     run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
-    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"])
+    translate("MEBI.WSM", "16M", 3, ["translate: too little memory for an input of"], out="little")
     # Memory that runs out in the middle is said, and nothing is written.
     for name in ("DEEPB.WSM", "DEEPV.WSM"):
-        translate(name, "48M", 2, ["translate: the memory ran out before the work was done"],
+        translate(name, "48M", 3, ["translate: the memory ran out before the work was done"],
                   [f"translate: nothing was written to /out/{name}"])
     # Last: onto a file that is there and good, which stays as it was (run_posix reads it).
     translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
@@ -7198,6 +7431,93 @@ def std_hello_case(elf):
         (["asked to panic", "hello crashed", "> "], None),
     ]
     return {"bin/hello": elf}, script
+
+
+# What `rust-std/files` says, in order, when it is run with `--read /in --write /out` (docs/plan-rust-std.md, S2): `std::fs` over the
+# C library's file logic, so the refusals are those of `x86-full-posix-files`.
+STD_FILES_SAID = [
+    'read: "first line"', 'relative: "deeper"', 'dots: "first line"', "up: NotFound", "secret: NotFound",
+    "missing: NotFound", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
+    "stat: file 11 readonly=true | dir 0 readonly=true | dir 0 readonly=false", "big: 262144 true",
+    "seek: Ok(262140) Ok(262138)", "read only: ReadOnlyFilesystem", "outside: NotFound", "remove in: ReadOnlyFilesystem",
+    "sync read only: ok", 'appended: "one two"', "in place: one TWO at Ok(7)", 'cut: Ok("one") 3', "synced: ok",
+    "data synced: ok", "big written: true", "mkdir: ok AlreadyExists", "mkdir all: ok", 'moved: ok Ok("a")',
+    "not empty: DirectoryNotEmpty", 'copied: Some(3) Some("one")', "copy of a folder: InvalidInput", "new twice: AlreadyExists",
+    "no access mode: InvalidInput", "removed: ok NotFound", "removed a tree: ok Some(false)", 'listing out: Ok("big keep x/")',
+    "symlink: Unsupported", "hard link: Unsupported", "read link: Unsupported", "clone: Unsupported", "lock: Unsupported",
+    "permissions: Unsupported", "times: Unsupported Unsupported", 'cwd: Some("/") Unsupported',
+    'canonical: Some("/in/a") NotFound', "descriptors: 16 TooManyOpenFiles",
+]
+
+
+# std's own tests (rust-std/std-tests), one program for each test file. The tests that are left out, each with the reason:
+# the list only shrinks. A test that fails ends the run (panic=abort), and the boot names it.
+STD_TESTS_SKIPPED = {
+    "path": {
+        "test_extension_path_sep": "`#[should_panic]`: a panic ends the program (panic=abort)",
+        "test_push": "chooses its expected results by `cfg!(unix)`, else Windows': Nacre is not `unix` and its separator is `/`",
+        "test_set_file_name": "as `test_push`: `cfg!(unix)` or Windows' results",
+    },
+}
+# How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
+# Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
+STD_TESTS_PASSED = {"path": 29}
+STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
+
+
+def std_tests_elf(name):
+    """The test program `name` of rust-std/std-tests, built with `std` for Nacre."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "std-tests")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()
+    for line in made:
+        if os.path.basename(line).startswith(name + "-"):
+            with open(line, "rb") as f:
+                return f.read()
+    raise OSError(f"no test program {name} among {made}")
+
+
+def std_tests_case(name):
+    def case(elf):
+        skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
+        script = [(["nacre shell; type help", "> "], f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
+                  (["running %d tests" % STD_TESTS_PASSED[name],
+                   "test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; %d filtered out"
+                   % (STD_TESTS_PASSED[name], len(STD_TESTS_SKIPPED[name])), posix_said(1, name, 0), "> "], None)]
+        return {f"bin/{name}": elf}, script
+    return case
+
+
+def std_tests_failed(text):
+    """What a red run of std's tests says: the test it ended in, which is the last one begun."""
+    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", text)
+    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in text else []
+
+
+def std_files_case(elf):
+    """A program built with `std` reads and writes the folders it was handed, and is refused the rest."""
+    script = [(["nacre shell; type help", "> "], "run --mem 8M --read /in --write /out --space 1M /bin/files\r"),
+              (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], "run --write /out /bin/files hold\r"),
+              # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
+              (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
+              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], None)]
+    files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
+             "secret/s": b"no\n", "out/keep": b"kept\n"}
+    return files, script
+
+
+def std_files_lost_case(elf):
+    """The file service ends under a write of a program built with `std` (the `full-crash` kernel does that at `END.FS!`):
+    the write, the old handle and a new open answer EIO, `sync_all` says the loss once, and the program goes on to exit 0.
+    The program's folders are derived grants of the instance that ended, so they are gone for the rest of the run
+    (docs/design-restart.md)."""
+    script = [(["nacre shell; type help", "> "], "run --mem 8M --write /out /bin/files lost\r"),
+              (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
+                "reopened: error InputOutputError",
+                # The lost write is counted and the descriptor has not said it: an error, once; then ok.
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
+    return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
 # What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
@@ -8213,7 +8533,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_SKIPPED}, "translate": translate_case}
 
 
 def posix_machine(what, note):
@@ -8307,6 +8627,27 @@ def std_machine():
                 note="a program built with Rust's `std` for Nacre: arguments, heap, output, exit code, panic")
 
 
+def std_files_machine():
+    """`rust-std/files` on the machine of the other programs that are files."""
+    return dict(shell_files_machine(), name="x86-full-std-files", runner=run_posix, what="std-files",
+                note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
+
+
+def std_tests_machine(name):
+    """std's own test file `name`, on the machine of the other programs that are files."""
+    return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
+                note=f"std's own tests of `{name}`, run one after another in one program, less the list of those left out")
+
+
+def std_files_lost_machine():
+    """`rust-std/files` on the `full-crash` kernel, whose file service ends at a write that asks for it."""
+    machine = std_files_machine()
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fullcrash")) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, name="x86-full-std-files-lost", command=command, kernel="fullcrash", what="std-files-lost",
+                note="the file service ends under a write of a program built with `std`: what it held answers EIO, the loss is said once")
+
+
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
@@ -8320,6 +8661,11 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
+    elif what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
+        elf = std_tests_elf(what[4:])
+        print(f"std-{what[4:]}: the test program is {len(elf)} bytes", flush=True)
+    elif what in ("std-files", "std-files-lost"):
+        elf = std_files_elf()
     elif what == "translate":
         elf = translate_elf()
     else:
@@ -8363,7 +8709,7 @@ def run_posix(machine, name, log, timeout):
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script, ends=what == "translate")
+            problem = type_script(process, log, timeout, script=script, ends=what == "translate" or what.startswith("std-"))
             if what == "needed" and not problem:
                 problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
@@ -8384,7 +8730,7 @@ def run_posix(machine, name, log, timeout):
         for name, (_, compiled) in translate_inputs().items():
             if name not in TRANSLATE_REFUSED:
                 problems += host_file_is(disk, f"out/{name}", compiled)
-        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
+        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
@@ -8393,6 +8739,8 @@ def run_posix(machine, name, log, timeout):
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
             problems.append("`library deny` did not read a program of 8 MiB")
+    if what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
+        problems += std_tests_failed(text)
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -13392,7 +13740,7 @@ def run_laptop_write(machine, name, log, timeout):
             raise OSError(f"{step}: THE DRIVE WAS WRITTEN OUTSIDE THE NACRE PARTITION, blocks (first, end): "
                           f"{[(a // 512, b // 512) for a, b in new[:8]]}")
 
-    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None):
+    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None, more=None):
         """With `off`, the script ends with it, and the trace must show it.
         `killed`: the script stops the machine in the middle of a command.
         `sticks` as `full_nvme_boot`'s, with `note` as the file NOTE.TXT."""
@@ -13411,7 +13759,7 @@ def run_laptop_write(machine, name, log, timeout):
             os.remove(trace)
         try:
             said = full_nvme_boot(machine, name, log, timeout, kind, [nvme], started, commands=trace, sticks=sticks,
-                                  more_files={"NOTE.TXT": note} if note else None)
+                                  more_files=more or ({"NOTE.TXT": note} if note else None))
         except OSError as error:
             problems.append(f"{step}: {error}")
             said = log_text(log)
@@ -13455,7 +13803,24 @@ def run_laptop_write(machine, name, log, timeout):
                 raise OSError(f"the drive as made does not hold the pattern at blocks {first} to {first + count - 1}")
         compare("made")
         problems += pool_differs(read_back("made"), wanted)
-        if case.startswith("boot-"):
+        if case == "boot-copied-big":
+            # The files the WebAssembly runner and translator are (about 1.5 and 5 MiB), on the ordinary FAT32 stick the computer
+            # was started from (`docs/design-wasm-direct.md`, section 7): each must come to the pool whole.
+            bigs = {"WASMRUN.BIN": pattern_bytes(3 << 19, 21), "TRANSLAT.BIN": pattern_bytes(5 << 20, 22)}
+
+            def copy_bigs(b):
+                listed = b.answered("files VOLUME-0000:", "WASMRUN.BIN", "TRANSLAT.BIN")
+                # The stick the computer was started from holds EFI/.
+                if "EFI/" not in listed:
+                    raise OSError(f"`files` lists another stick than the one the machine was started from: {listed[-600:]!r}")
+                for stick_name, pool_name in (("WASMRUN.BIN", "wasmrun"), ("TRANSLAT.BIN", "translat")):
+                    b.answered(f"copy VOLUME-0000:{stick_name} {pool_name}", f"copied {len(bigs[stick_name])} bytes")
+                ended(b)
+
+            boot("copy the big files and off", copy_bigs, off=True, sticks="copied", more=bigs)
+            wanted.update({"wasmrun": bigs["WASMRUN.BIN"], "translat": bigs["TRANSLAT.BIN"]})
+            problems += pool_differs(read_back("copy the big files and off"), wanted)
+        elif case.startswith("boot-"):
             sticks, data = case.removeprefix("boot-"), b"a note from the stick\n"
 
             def copy_note(b):
@@ -13662,6 +14027,7 @@ def full_stick_boot_machines():
     laptop's drive: `copy` from the stick to be read, then `off`."""
     cases = {
         "copied": "one ordinary FAT32 stick with EFI/ and NOTE.TXT, started from and read",
+        "copied-big": "the same stick holding files of the size of the WebAssembly runner and translator (1.5 and 5 MiB): copied whole to the pool",
         "img-lower": "started from the image, with an ordinary stick on a lower port, which is read",
         "img-higher": "started from the image, listed first, which makes way for an ordinary stick on a higher port",
     }
@@ -15171,6 +15537,7 @@ def full_machines():
         tls_machine("speed"),
         tls_machine("history"),
         tls_machine("redirect"),
+        time_machine(),
         full_cards_machine(),
         full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),
@@ -18036,6 +18403,7 @@ def main():
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
     args.list = args.list or args.needs_c or args.needs_wasm
+    no_public_time_servers()
     sys.modules[__name__].LISTING = args.list
     if args.self_test:
         self_test()
@@ -18068,6 +18436,9 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
+        std_files_machine(),
+        *[std_tests_machine(name) for name in STD_TESTS_SKIPPED],
+        std_files_lost_machine(),
         translate_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),

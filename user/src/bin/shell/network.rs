@@ -550,11 +550,13 @@ impl<'a> Helper<'a> {
             capabilities.push(Give { from, to: user::link::shell::LENT_CONSOLE, rights: SEND, badge: 0 });
         }
         let program = Program { name: "tls", image: tls.image, argument: 1, capabilities: &capabilities, starts_programs: false };
+        let only = super::nettime::starting();
         let started = spawn_with(&program, budget, TLS_STACK_PAGES, &mut |child| {
             if let Err(error) = fault_handler(child, tls.faults, tls.badge) {
                 user::println!("shell: WRONG, could not handle the faults of tls: {error:?}");
             }
         });
+        drop(only);
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);

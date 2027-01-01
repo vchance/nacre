@@ -230,13 +230,15 @@ mod programs {
     /// both network drivers, both disk drivers, and the USB keyboard's, stick's
     /// and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 17 + cfg!(feature = "full-save") as usize] = [
+    pub const IMAGES: [(&str, &[u8]); 18 + cfg!(feature = "full-save") as usize] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
         // The TLS client, started by the shell for one `fetch https://` (docs/design-tls.md 4); `run tls` runs its
         // known-answer self-test.
         ("tls", program!("tls")),
+        // Network time, one round at a time, started by the shell (`docs/design-time.md` 5).
+        ("time", program!("time")),
         ("block", program!("block")),
         // Or this one: root keeps the one whose disk is there.
         ("nvme", program!("nvme")),

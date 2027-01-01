@@ -9,7 +9,7 @@
 # and `ring`) is not unified with the one `nacre-tls` is built with (no_std).
 [workspace]
 resolver = "3"
-members = ["server", "tests", "pki"]
+members = ["server", "tests", "pki", "nts"]
 
 [profile.dev]
 panic = "unwind"

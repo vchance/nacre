@@ -1,7 +1,7 @@
 //! The test authority of the QEMU boots.
 //!
 //!   nacre-tls-test-pki make-root DIR            writes DIR/test-root.der and DIR/test-root-key.der (done once; the certificate goes to tls/program/test-root.der and the key to tls-host/pki/, both checked in)
-//!   nacre-tls-test-pki issue KEY OUT KIND [IP]  writes OUT/chain.bin and OUT/key.der for the test server (`--chain`, `--key`)
+//!   nacre-tls-test-pki issue KEY OUT KIND [IP [NAME...]]  writes OUT/chain.bin and OUT/key.der for the test server (`--chain`, `--key`)
 //!
 //! KEY is `test-root-key.der`. KIND: `good` (valid on the boots' clock), `expired`, `notyet`, `name` (a good certificate for another
 //! address), `stranger` (good, signed by an authority the image does not trust), `deep` (good: a P-384 leaf under three P-384
@@ -124,13 +124,18 @@ fn main() {
             // The stranger is an authority of another name: a chain the image has no issuer for, not a wrong signature.
             let params = root_params(if kind == "stranger" { "Some other authority" } else { ROOT_NAME });
             let issuer = Issuer::from_params(&params, &root_key);
-            let leaf = leaf_params(ip, from, to).signed_by(&leaf_key, &issuer).unwrap();
+            let mut leaf_p = leaf_params(ip, from, to);
+            // Names after the address (`issue KEY OUT good 10.0.2.2 a.test b.test`): the certificate is for those too (the time servers of the boots).
+            for name in args.iter().skip(6) {
+                leaf_p.subject_alt_names.push(SanType::DnsName(name.clone().try_into().unwrap()));
+            }
+            let leaf = leaf_p.signed_by(&leaf_key, &issuer).unwrap();
             let der = leaf.der();
             let mut chain = (der.len() as u32).to_be_bytes().to_vec();
             chain.extend_from_slice(der.as_ref());
             std::fs::write(format!("{out}/chain.bin"), chain).unwrap();
             std::fs::write(format!("{out}/key.der"), leaf_key.serialize_der()).unwrap();
         }
-        _ => panic!("make-root DIR | issue KEY OUT KIND [IP]"),
+        _ => panic!("make-root DIR | issue KEY OUT KIND [IP [NAME...]]"),
     }
 }

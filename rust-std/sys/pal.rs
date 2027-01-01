@@ -17,6 +17,12 @@ mod common;
 pub mod abi;
 pub mod blocks;
 mod consts;
+pub mod guarded;
+#[allow(unexpected_cfgs)]
+pub mod posix;
+pub mod rt;
+pub mod session;
+pub mod slots;
 pub mod start;
 pub mod sys;
 

@@ -1,0 +1,21 @@
+# `std`'s own tests for Nacre (docs/plan-rust-std.md, S2): the test files of the pinned library, built as they are
+# with libtest, and run in the daily boot `x86-full-std-path`. Nothing of them is copied into the repository.
+[package]
+name = "std-tests"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# `library/std/tests/path.rs`: the public API of `Path` and `PathBuf`, no file and no thread.
+[[test]]
+name = "path"
+path = "../../target/rust-std/library/std/tests/path.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+strip = true
+
+[workspace]

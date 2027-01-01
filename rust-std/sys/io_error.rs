@@ -1,0 +1,68 @@
+//! What an operating system error number is: the numbers of C's `errno` that
+//! the file layer gives (`posix-logic/src/errno.rs`, picolibc's values), so that
+//! `std::fs` says what C says (docs/plan-rust-std.md, S2). `errno()` is 0: there
+//! is no variable; every error comes with its number.
+
+use crate::fmt;
+use crate::io::ErrorKind;
+use crate::sys::pal::posix::errno::*;
+
+pub fn errno() -> i32 {
+    0
+}
+
+pub fn is_interrupted(code: i32) -> bool {
+    code == EINTR
+}
+
+pub fn decode_error_kind(code: i32) -> ErrorKind {
+    use ErrorKind::*;
+    match code {
+        ENOENT => NotFound,
+        EPERM | EACCES => PermissionDenied,
+        EEXIST => AlreadyExists,
+        ENOTDIR => NotADirectory,
+        EISDIR => IsADirectory,
+        EINVAL => InvalidInput,
+        ENOSPC => StorageFull,
+        EROFS => ReadOnlyFilesystem,
+        EFBIG => FileTooLarge,
+        ENOTEMPTY => DirectoryNotEmpty,
+        ENAMETOOLONG => InvalidFilename,
+        EMFILE | ENFILE => TooManyOpenFiles,
+        EAGAIN => WouldBlock,
+        EINTR => Interrupted,
+        EIO => InputOutputError,
+        ENOMEM => OutOfMemory,
+        ESPIPE => NotSeekable,
+        ENOSYS => Unsupported,
+        _ => Uncategorized,
+    }
+}
+
+pub fn format_error(code: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match code {
+        EPERM => "operation not permitted",
+        ENOENT => "no such file or directory",
+        EINTR => "interrupted",
+        EIO => "input/output error",
+        EBADF => "bad file descriptor",
+        EAGAIN => "try again",
+        ENOMEM => "out of memory",
+        EACCES => "permission denied",
+        EEXIST => "file exists",
+        ENOTDIR => "not a directory",
+        EISDIR => "is a directory",
+        EINVAL => "invalid argument",
+        ENFILE | EMFILE => "too many open files",
+        EFBIG => "file too large",
+        ENOSPC => "no space left on device",
+        ESPIPE => "illegal seek",
+        EROFS => "read-only file system",
+        ENOSYS => "function not implemented",
+        ENOTEMPTY => "directory not empty",
+        ENAMETOOLONG => "file name too long",
+        EOVERFLOW => "value too large for its type",
+        _ => return write!(f, "error {code}"),
+    })
+}
