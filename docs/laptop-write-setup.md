@@ -284,6 +284,6 @@ run --read /in /jaq.cwm -M -c ".b | map(. * 2)" /in/orders.json
 
 `wasm setup` copies the runner and translator to where the shell finds them for a plain `.wasm`; a compiled file is run by `/bin/wasm-run`, so the runner
 is copied there as well. Nothing says `--mem`: the shell gives hexyl 8M and jaq 12M. `-M` keeps colour codes out of jaq's answer. Expected: the first
-`hexyl.wsm` run says it is the first start of the file, translates it and keeps the result (the second start takes the kept one), then prints
-`48 65 6c 6c 6f 2c 20 4e  61 63 72 65 21 0a`; `hexyl.cwm` prints its offset, those bytes, and `Hello, Nacre!` in the side panel; jaq prints `42`, then
+`hexyl.wsm` run says it is the first start of the file, translates it (9 s on the runner's emulated computer; it said "translated in 9 s and kept") and keeps the result (the second start takes the kept one), then prints
+`48 65 6c 6c 6f 2c 20 4e  61 63 72 65 21 0a`; `hexyl.cwm` prints its offset, those bytes, and the text in its side panel (`Hello, N` and `acre!_`); jaq prints `42`, then
 `[2,4,6]`; each ends with `<name> exited with code 0`.
