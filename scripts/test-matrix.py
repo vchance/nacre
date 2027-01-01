@@ -3052,7 +3052,10 @@ def build_time_server():
 
 
 def prepare_time_host():
-    """The names and the low ports, for a host that may `sudo`; the problem, or None."""
+    """The names and the low ports, for a GitHub runner (which may `sudo` and is thrown away); the problem, or None. Not on a machine of
+    anybody's: there the boot says so and does not run."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return "this boot changes /etc/hosts and takes UDP port 123 of the host with sudo, which it does only on a GitHub runner (GITHUB_ACTIONS is not set)"
     lines = "".join(f"10.0.2.2 {name}\n" for name in TIME_NAMES)
     for command in (["sudo", "-n", "sysctl", "-q", "-w", "net.ipv4.ip_unprivileged_port_start=0"],
                     ["sudo", "-n", "sh", "-c", f"grep -q {TIME_NAMES[0]} /etc/hosts || printf '{lines}' >> /etc/hosts"]):
@@ -3060,6 +3063,13 @@ def prepare_time_host():
         if done.returncode != 0:
             return f"the host is not ready for the time servers ({' '.join(command[:4])}: {done.stderr.strip()[:120]})"
     return None
+
+
+def restore_time_host():
+    """Puts back what `prepare_time_host` changed."""
+    for command in (["sudo", "-n", "sed", "-i", "/nacre.test/d", "/etc/hosts"],
+                    ["sudo", "-n", "sysctl", "-q", "-w", "net.ipv4.ip_unprivileged_port_start=1024"]):
+        subprocess.run(command, capture_output=True)
 
 
 class TimeServer:
@@ -3101,6 +3111,13 @@ def run_time(machine, name, log, timeout):
     unready = prepare_time_host()
     if unready:
         return "", [unready]
+    try:
+        return run_time_prepared(machine, name, log, timeout)
+    finally:
+        restore_time_host()
+
+
+def run_time_prepared(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
     with open(disk, "wb") as f:
@@ -3108,7 +3125,7 @@ def run_time(machine, name, log, timeout):
     folder = os.path.join(OUT, name + "-pki")
     base = calendar.timegm(time.strptime(TLS_CLOCK, "%Y-%m-%dT%H:%M:%S"))
     a, b = TIME_NAMES
-    booted, started, servers = [None], [0], []
+    booted, started, servers, quiet = [None], [0], [], []
 
     def serve(operators):
         """The wait step that stops the server there is and starts one with `operators` (mode and millis for each of the two names)."""
@@ -3142,6 +3159,14 @@ def run_time(machine, name, log, timeout):
         ([], f"date server {a} {b}\r"), ([f"time servers: {a}, {b}", "> "], None),
         ([f"time: set from the network, within"], "date\r"),
         ([f"network time: {a} and {b} agree:", "ms", "from the network, authenticated", "> "], None),
+        # A typed time that differs from the network's by half an hour stays, and is said with both; `date auto` takes the network's.
+        serve(("normal", "normal")),
+        ([], "date set 2027-03-01 12:30:00\r"), (["it is now 2027-03-01 12:30:00 UTC", "> "], "date network on\r"),
+        (["network time is on", "> "], None), seen(f"ntp {b} normal", 8),
+        ([], "date\r"), (["the time you typed stays", "date auto takes the network's", "> "], None),
+        serve(("normal", "normal")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} normal", 8),
+        ([], "date\r"), (["from the network, authenticated", "> "], None),
         # One that says nothing: the other one's answer alone does not make the first time, and is said.
         serve(("normal", "mute")),
         ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} mute", 10),
@@ -3158,7 +3183,10 @@ def run_time(machine, name, log, timeout):
         serve(("normal", "other-server")),
         ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ke {b} other-server", 6),
         ([], "date\r"), ([f"{b} refused: it named another server", "> "], None),
-        ([], "date network off\r"), (["network time is off", "> "], "date\r"), (["network time: off", "> "], None),
+        ([], "date network off\r"), (["network time is off", "> "], None),
+        ([], ("wait", lambda: quiet.append(len(servers[-1].events)) or True)), ([], ("wait", lambda: time.sleep(10) or True)),
+        ([], ("wait", lambda: quiet.append(len(servers[-1].events)) or True)),
+        ([], "date\r"), (["network time: off", "> "], None),
     ]
     text, problem = "", None
     try:
@@ -3177,6 +3205,8 @@ def run_time(machine, name, log, timeout):
     problems = [problem] if problem else []
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if len(quiet) != 2 or quiet[0] != quiet[1]:
+        problems.append(f"the servers heard from the guest after `date network off` (events {quiet})")
     for once in (f"time: asking {a}, {b}", "time: set from the network, within"):
         if text.count(once) != 1:
             problems.append(f"the boot log says '{once}' {text.count(once)} times, not once")

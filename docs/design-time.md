@@ -201,6 +201,8 @@ steps it (`Report` of kind alone). If both answer and disagree nothing moves. Wi
 one operator and no clock the clock stays unset and `date` says which operator
 is missing.
 
+*When it is saved:* the newest agreed time (`last` in the file) is saved by the shell's main loop when a line of input arrives and whenever `date` runs, and only if it is newer than what was saved. A shell that sits at the prompt untouched for days does not save it until the next line typed; the saving is a short write that does not wait on the network.
+
 *Settings* are in `.nacre/time-network` on the pool (`console::date::Network`):
 on or off, two names, and the last agreed time. A file that cannot be read turns
 network time off and says so. `date network on|off`, `date server A B|default`
