@@ -1,7 +1,9 @@
 //! Drives the WASI 0.1 of the WebAssembly runner (`wasm/engine/src/wasi1.rs`) with a guest that is the attacker: a series of calls made
 //! of the bytes, against a small service in memory (`start/tests/wasm_fake`), with one folder handed over for writing, one for reading,
 //! and a file outside both. It must never panic, and whatever the guest did, nothing outside the folder for writing changed (the folder for
-//! reading, the file beside them, the top), and rights given up by `fd_fdstat_set_rights` never came back wider.
+//! reading, the file beside them, the top), and rights given up never came back: not by `fd_fdstat_set_rights` (which never widens), and not
+//! by opening again (what is opened has what the folder it was opened through still has, and the right to truncate only if that folder's
+//! own rights have it). Pointers, lengths and counts are often the bytes' own, wild.
 //!
 //! Run with `cargo +nightly fuzz run wasi1` from the repository root.
 #![no_main]
@@ -42,6 +44,15 @@ fn random(b: &mut [u8]) -> bool {
     true
 }
 fn notice(_: &str) {}
+
+/// The right to set a size by a path: the one that is given up for good.
+const SIZE: u64 = 1 << 19;
+
+/// What a descriptor says its rights are: base and inheriting; none if it is not one.
+fn rights_of(host: &mut Host, mem: &mut [u8], fd: u32) -> Option<(u64, u64)> {
+    host.fd_fdstat_get(&mut Mem(&mut *mem), fd, 400).ok()?;
+    Some((u64::from_le_bytes(mem[408..416].try_into().unwrap()), u64::from_le_bytes(mem[416..424].try_into().unwrap())))
+}
 
 /// Names that a guest tries, and the bytes that stand for any other.
 const NAMES: &[&str] = &[".", "..", "a", "sub", "sub/b", "sub/..", "../secret", "../../x", "/a", "a/", "a/b", "", "x", "y", "sub/c/d", "secret", "in/a", ".nacre"];
@@ -85,15 +96,19 @@ impl Cursor<'_> {
     }
 }
 
-/// Everything in the service that is not in the folder `inside`, and not that folder itself.
+/// Everything in the service that is not below the folder `inside`: the folder itself too (its name and its parent).
 fn outside(fake: &Fake, inside: u64) -> BTreeMap<u64, Node> {
     let s = fake.0.lock().unwrap();
-    let below = |mut id: u64| {
-        while let Some(n) = s.nodes.get(&id) {
-            if id == inside {
+    let below = |id: u64| {
+        let mut up = s.nodes.get(&id).map_or(0, |n| n.parent);
+        for _ in 0..1000 {
+            if up == inside {
                 return true;
             }
-            id = n.parent;
+            match s.nodes.get(&up) {
+                Some(n) => up = n.parent,
+                None => return false,
+            }
         }
         false
     };
@@ -104,12 +119,17 @@ fuzz_target!(|data: &[u8]| {
     let mut fake = Fake::new();
     let writing = fake.create(1, "in", true).unwrap();
     let reading = fake.create(1, "ro", true).unwrap();
-    for (dir, name, folder) in [(1, "secret", false), (writing, "a", false), (writing, "sub", true), (reading, "r", false)] {
+    let mut kept = 0;
+    for (dir, name, folder) in [(1, "secret", false), (writing, "a", false), (writing, "sub", true), (reading, "r", false), (writing, ".nacre", false)] {
         let h = fake.create(dir, name, folder).unwrap();
         if !folder {
             fake.write(h, 0, b"hello").unwrap();
         }
+        if name == ".nacre" {
+            kept = h;
+        }
     }
+    let kept_node = fake.0.lock().unwrap().nodes.get(&kept).cloned();
     let before = outside(&fake, writing);
     let roots = vec![Root { name: "/in".into(), handle: writing, write: true }, Root { name: "/ro".into(), handle: reading, write: false }];
     let io = Io { name: "f".into(), args: vec!["f".into()], env: Vec::new(), out, err: out, input, now, random, notice };
@@ -122,17 +142,33 @@ fuzz_target!(|data: &[u8]| {
         }
         let m = &mut Mem(&mut mem);
         // Not a byte of the guest's own memory is looked at: only what the calls do.
-        let _ = match c.byte() % 22 {
+        let wild = c.byte() & 7 == 0;
+        let _ = match c.byte() % 28 {
             0 => {
                 let (fd, p) = (c.fd(), c.path(m.0));
                 let (oflags, fdflags, rights_base) = (u32::from(c.byte() & 15), u32::from(c.byte() & 31), c.long());
-                host.path_open(m, fd, p, (oflags, fdflags), rights_base, 100)
+                let parent = rights_of(&mut host, m.0, fd);
+                let said = host.path_open(m, fd, p, (oflags, fdflags), rights_base, if wild { c.word() } else { 100 });
+                if said.is_ok() && !wild {
+                    let new = u32::from_le_bytes(m.0[100..104].try_into().unwrap());
+                    if let (Some((pb, pi)), Some((nb, ni))) = (parent, rights_of(&mut host, m.0, new)) {
+                        // What is opened has no more than the folder lets below it, and the right to truncate only if the folder itself has it.
+                        assert!(nb & !pi == 0 && ni & !pi == 0, "opened with more than the folder lets below it");
+                        assert!(pb & SIZE != 0 || (nb | ni) & SIZE == 0, "the right to truncate came back by opening again");
+                    }
+                }
+                said
             }
             1 => {
                 let (fd, at) = (c.fd(), if c.byte() & 1 == 0 { None } else { Some(c.long()) });
                 m.0[200..204].copy_from_slice(&1000u32.to_le_bytes());
                 m.0[204..208].copy_from_slice(&u32::from(c.byte()).to_le_bytes());
-                host.fd_read(m, fd, 200, 1, 300, at)
+                if wild {
+                    let (iovs, count, out) = (c.word(), c.word(), c.word());
+                    host.fd_read(m, fd, iovs, count, out, at)
+                } else {
+                    host.fd_read(m, fd, 200, 1, 300, at)
+                }
             }
             2 => {
                 let (fd, at) = (c.fd(), if c.byte() & 1 == 0 { None } else { Some(c.long()) });
@@ -142,7 +178,12 @@ fuzz_target!(|data: &[u8]| {
                 }
                 m.0[200..204].copy_from_slice(&1000u32.to_le_bytes());
                 m.0[204..208].copy_from_slice(&(n as u32).to_le_bytes());
-                host.fd_write(m, fd, 200, 1, 300, at)
+                if wild {
+                    let (iovs, count, out) = (c.word(), c.word(), c.word());
+                    host.fd_write(m, fd, iovs, count, out, at)
+                } else {
+                    host.fd_write(m, fd, 200, 1, 300, at)
+                }
             }
             3 => {
                 let (fd, offset, whence) = (c.fd(), c.long() as i64, c.byte() % 4);
@@ -151,7 +192,12 @@ fuzz_target!(|data: &[u8]| {
             4 => host.fd_tell(m, c.fd(), 300),
             5 => {
                 let (fd, len, cookie) = (c.fd(), u32::from(c.byte()) * 4, c.long() % 4096);
-                host.fd_readdir(m, fd, 1000, len, cookie, 300)
+                if wild {
+                    let (buf, len, used) = (c.word(), c.word(), c.word());
+                    host.fd_readdir(m, fd, buf, len, cookie, used)
+                } else {
+                    host.fd_readdir(m, fd, 1000, len, cookie, 300)
+                }
             }
             6 => host.fd_close(c.fd()),
             7 => {
@@ -166,12 +212,9 @@ fuzz_target!(|data: &[u8]| {
                 // Rights that are given up never come back: what it says afterwards is within what it said before.
                 let fd = c.fd();
                 let (base, inherit) = (c.long(), c.long());
-                let look = |host: &mut Host, mem: &mut [u8]| {
-                    host.fd_fdstat_get(&mut Mem(&mut *mem), fd, 400).ok().map(|()| (u64::from_le_bytes(mem[408..416].try_into().unwrap()), u64::from_le_bytes(mem[416..424].try_into().unwrap())))
-                };
-                let had = look(&mut host, m.0);
+                let had = rights_of(&mut host, m.0, fd);
                 let said = host.fd_fdstat_set_rights(fd, base, inherit);
-                let now = look(&mut host, m.0);
+                let now = rights_of(&mut host, m.0, fd);
                 if let (Some((b, i)), Some((nb, ni))) = (had, now) {
                     assert!(nb & !b == 0 && ni & !i == 0, "rights widened: {b:#x} {i:#x} -> {nb:#x} {ni:#x}");
                     if said.is_ok() {
@@ -219,9 +262,44 @@ fuzz_target!(|data: &[u8]| {
             }
             19 => host.fd_allocate(c.fd(), c.long() % 100_000, c.long() % 100_000),
             20 => host.fd_prestat_get(m, c.fd(), 400),
-            _ => host.fd_filestat_set_times(c.fd(), c.word()),
+            21 => host.fd_filestat_set_times(c.fd(), c.word()),
+            22 => {
+                // A subscription of the bytes' own (48 bytes each), and the wait that may follow.
+                for i in 0..96 {
+                    m.0[2000 + i] = c.byte();
+                }
+                let count = if wild { c.word() } else { u32::from(c.byte() % 3) };
+                let said = host.poll_oneoff(m, 2000, 3000, count, 400).map(|_| ());
+                if host.sleeping() {
+                    let _ = host.poll_resume(m);
+                }
+                said
+            }
+            23 => {
+                let (a, b) = if wild { (c.word(), c.word()) } else { (1000, 1200) };
+                let said = host.args_get(m, a, b);
+                let _ = host.args_sizes_get(m, a, b);
+                said
+            }
+            24 => {
+                let (a, b) = if wild { (c.word(), c.word()) } else { (1000, 1200) };
+                let said = host.environ_get(m, a, b);
+                let _ = host.environ_sizes_get(m, a, b);
+                said
+            }
+            25 => {
+                let (buf, len) = if wild { (c.word(), c.word()) } else { (1000, u32::from(c.byte())) };
+                host.random_get(m, buf, len)
+            }
+            26 => {
+                let fd = c.fd();
+                let _ = host.fd_sync(fd);
+                host.fd_advise(fd, u32::from(c.byte() % 8))
+            }
+            _ => host.fd_datasync(c.fd()),
         };
     }
     // Nothing outside the folder handed over for writing was touched.
     assert!(outside(&fake, writing) == before, "a change outside the folder handed over for writing");
+    assert!(fake.0.lock().unwrap().nodes.get(&kept) == kept_node.as_ref(), "a change of the file `.nacre` in the folder handed over for writing");
 });

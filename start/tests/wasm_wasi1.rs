@@ -21,7 +21,7 @@ use std::sync::Mutex;
 mod fake;
 
 use fake::{Fake, Node};
-use volume::Root;
+use volume::{Errno, Root};
 use wasi1::{Host, Io, Mem, Polled, e, rights};
 
 // ---- A service in memory ------------------------------------------------------------------------------------------------------
@@ -745,5 +745,46 @@ fn every_handle_of_the_service_is_given_back_when_a_descriptor_is_closed_or_a_ca
     assert_eq!(h.path_remove_directory(&mut Mem(&mut v), 3, p), Ok(()));
     let p = text_of(&mut v, "a");
     assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, p), Ok(()));
-    assert_eq!(fake.open_handles(), before, "handles of the service that were not given back");
+    // Failures after the lookup: an exclusive create of what is there, a folder asked for writing, a file named as a folder, a rename to a parent that
+    // is not there. Whatever each says, what it opened is closed and the count stays.
+    let sub = text(&mut v, 4000, "sub");
+    assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, sub), Ok(()));
+    fake.add("sub/a", b"x");
+    fake.add("a", b"x");
+    let before = fake.open_handles();
+    for (name, oflags, base) in [("a", 1 | 4, rights::FD_WRITE), (".", 2, rights::FD_WRITE), ("a/", 0, rights::FD_READ), ("a/b", 0, rights::FD_READ), ("sub", 2 | 8, rights::FD_WRITE)] {
+        let p = text(&mut v, 4000, name);
+        if h.path_open(&mut Mem(&mut v), 3, p, (oflags, 0), base, 100).is_ok() {
+            let opened = u32_at(&v, 100);
+            assert_eq!(h.fd_close(opened), Ok(()), "{name}");
+        }
+    }
+    let (old, new) = (text(&mut v, 4000, "sub/a"), text(&mut v, 4100, "nothing/x"));
+    assert_ne!(h.path_rename(&mut Mem(&mut v), 3, old, 3, new), Ok(()));
+    let (old, new) = (text(&mut v, 4000, "sub"), text(&mut v, 4100, "sub/x"));
+    assert_ne!(h.path_rename(&mut Mem(&mut v), 3, old, 3, new), Ok(()));
+    assert_eq!(fake.open_handles(), before, "handles of the service that were not given back after a failure");
+}
+
+#[test]
+fn the_service_of_the_tests_refuses_what_the_real_one_does() {
+    use volume::Volume;
+    let mut fake = Fake::new();
+    let file = fake.create(1, "f", false).unwrap();
+    let folder = fake.create(1, "sub", true).unwrap();
+    // A file is not given a size beyond what it may hold: a write, an append and a truncation at a size that is not there to be had.
+    assert_eq!(fake.write(file, u64::MAX, b"x"), Err(Errno::FileTooLarge));
+    assert_eq!(fake.write(file, (fake::FILE_MOST as u64) + 1, b"x"), Err(Errno::FileTooLarge));
+    assert_eq!(fake.truncate(file, u64::MAX), Err(Errno::FileTooLarge));
+    assert_eq!(fake.append(file, &vec![0u8; fake::FILE_MOST + 1]), Err(Errno::FileTooLarge));
+    // A folder is not moved into itself or below itself.
+    let inner = fake.create(folder, "in", true).unwrap();
+    assert_eq!(fake.rename(1, "sub", folder, "x"), Err(Errno::Invalid));
+    assert_eq!(fake.rename(1, "sub", inner, "x"), Err(Errno::Invalid));
+    // Nothing is made in what is gone or in a file.
+    fake.remove(inner, "nothing").unwrap_err();
+    fake.remove(folder, "in").unwrap();
+    assert_eq!(fake.create(inner, "x", true), Err(Errno::NoEntry));
+    assert_eq!(fake.create(file, "x", true), Err(Errno::NotDirectory));
+    assert_eq!(fake.rename(1, "f", inner, "x"), Err(Errno::NoEntry));
 }

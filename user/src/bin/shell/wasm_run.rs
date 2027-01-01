@@ -210,7 +210,7 @@ impl Jobs {
         if *pages < COMPONENT_LEAST / 4096 {
             let how = if self.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
             return Err(self.cannot(format_args!(
-                "a WebAssembly component needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger component needs more)",
+                "a WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
                 *pages * 4
             )));
         }

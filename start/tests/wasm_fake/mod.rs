@@ -24,8 +24,12 @@ pub struct State {
 #[derive(Clone)]
 pub struct Fake(pub Arc<Mutex<State>>);
 
+/// What a file may hold here: the real service refuses more (the guest's offset is the service's to judge), and a test must not run out of memory.
+pub const FILE_MOST: usize = 1 << 20;
+
 impl Fake {
     /// How many handles are out: the test that opens and closes, and asks again, must find the same number.
+    /// (The fake gives the same number for two lookups of one object, where the real service gives two handles: the count is right while nothing is open twice.)
     pub fn open_handles(&self) -> i64 {
         self.0.lock().unwrap().open
     }
@@ -75,6 +79,10 @@ impl Volume for Fake {
     }
     fn create(&mut self, dir: u64, name: &str, folder: bool) -> Result<u64, Errno> {
         let mut s = self.0.lock().unwrap();
+        // Not in what is gone, nor in a file.
+        if !s.nodes.get(&dir).ok_or(Errno::NoEntry)?.folder {
+            return Err(Errno::NotDirectory);
+        }
         if Fake::child(&s, dir, name).is_some() {
             return Err(Errno::Exist);
         }
@@ -95,7 +103,7 @@ impl Volume for Fake {
     fn write(&mut self, f: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let mut s = self.0.lock().unwrap();
         let d = &mut s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data;
-        let end = offset as usize + data.len();
+        let end = usize::try_from(offset).ok().and_then(|o| o.checked_add(data.len())).filter(|e| *e <= FILE_MOST).ok_or(Errno::FileTooLarge)?;
         if d.len() < end {
             d.resize(end, 0);
         }
@@ -104,12 +112,17 @@ impl Volume for Fake {
     }
     fn append(&mut self, f: u64, data: &[u8]) -> Result<(), Errno> {
         let mut s = self.0.lock().unwrap();
-        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.extend_from_slice(data);
+        let d = &mut s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data;
+        if d.len().saturating_add(data.len()) > FILE_MOST {
+            return Err(Errno::FileTooLarge);
+        }
+        d.extend_from_slice(data);
         Ok(())
     }
     fn truncate(&mut self, f: u64, size: u64) -> Result<(), Errno> {
         let mut s = self.0.lock().unwrap();
-        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.resize(size as usize, 0);
+        let size = usize::try_from(size).ok().filter(|n| *n <= FILE_MOST).ok_or(Errno::FileTooLarge)?;
+        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.resize(size, 0);
         Ok(())
     }
     fn remove(&mut self, dir: u64, name: &str) -> Result<(), Errno> {
@@ -124,6 +137,17 @@ impl Volume for Fake {
     fn rename(&mut self, from: u64, name: &str, to: u64, new: &str) -> Result<(), Errno> {
         let mut s = self.0.lock().unwrap();
         let id = Fake::child(&s, from, name).ok_or(Errno::NoEntry)?;
+        if !s.nodes.get(&to).ok_or(Errno::NoEntry)?.folder {
+            return Err(Errno::NotDirectory);
+        }
+        // A folder is not moved into itself or below itself: walk up from the target.
+        let mut up = to;
+        while let Some(n) = s.nodes.get(&up) {
+            if up == id {
+                return Err(Errno::Invalid);
+            }
+            up = n.parent;
+        }
         let n = s.nodes.get_mut(&id).unwrap();
         n.parent = to;
         n.name = new.to_string();
