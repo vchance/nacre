@@ -10,8 +10,9 @@ extern crate alloc;
 use alloc::string::String;
 use nacre_rt::mapping::Spot;
 use nacre_start::wasm::{File, classify};
-use nacre_wasm_runner::command::{arguments, command, refuse};
-use nacre_wasm_runner::files::{self, folders_but};
+use nacre_wasm_runner::command::{arguments, command, module_command, refuse};
+use nacre_wasm_engine::Fs;
+use nacre_wasm_runner::files::{self, folder_parts};
 use nacre_wasm_runner::{early, pool, setup, start};
 
 nacre_rt::program!(main, early);
@@ -44,17 +45,22 @@ fn main(argument: usize) {
     // SAFETY: the shell starts this program with a start block or with 0.
     let start = unsafe { start::adopt(argument) };
     let name = named(start.as_ref());
-    let code = match (setup(), arguments(start.as_ref(), &name), folders_but(start.as_ref(), &["component"]), component(start.as_ref())) {
-        (Ok(engine), Ok(args), Ok(fs), Ok(bytes)) => match classify(bytes) {
+    nacre_wasm_runner::command::give_generator(start.as_ref());
+    let code = match (setup(), arguments(start.as_ref(), &name), folder_parts(start.as_ref(), &["component"]), component(start.as_ref())) {
+        (Ok(engine), Ok(args), Ok(parts), Ok(bytes)) => match classify(bytes) {
             // The shell has said it in words; the engine below checks the version and the processor itself.
-            // A core module is taken by the header and the version, and is run by the next change (WASI 0.1); until then it is said plainly.
-            File::Compiled(made) if made.fits().is_ok() && !made.component => refuse(&name, "a compiled core module (WASI 0.1) is not run by this runner yet"),
-            File::Compiled(made) if made.fits().is_ok() => {
+            // A core module (WASI 0.1) and a component (WASI 0.3) are told apart by the header, and each is run with what the run was given.
+            File::Compiled(made) if made.fits().is_ok() && !made.component => {
                 // SAFETY: the file is trusted as a native program is: the person chose to run it, with these rights and no more.
-                unsafe { command(&engine, &name, bytes, args, &fs) }
+                unsafe { module_command(&engine, &name, bytes, args, parts) }
             }
+            File::Compiled(made) if made.fits().is_ok() => match Fs::new(parts.0, parts.1) {
+                // SAFETY: as above.
+                Ok(fs) => unsafe { command(&engine, &name, bytes, args, &fs) },
+                Err(what) => refuse(&name, &what),
+            },
             File::Compiled(made) => refuse(&name, &made.fits().map_or_else(|e| alloc::format!("{e}"), |()| String::new())),
-            _ => refuse(&name, "that is not a compiled component"),
+            _ => refuse(&name, "that is not a compiled WebAssembly file"),
         },
         (Err(e), ..) => refuse(&name, &alloc::format!("no engine: {e:#}")),
         (_, Err(what), ..) | (_, _, Err(what), _) => refuse(&name, &what),

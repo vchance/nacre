@@ -2,7 +2,9 @@
 # (`scripts/wasm-build.sh`), with crates.io and a current stable compiler. Nothing here is in an image or in `third_party/`: a
 # component is the attacker in the tests, and these are the friendly ones.
 [workspace]
-members = ["probe", "cli", "tool"]
+members = ["probe", "cli", "tool", "wasi1"]
+# What `cargo build --target wasm32-wasip3` builds: `wasi1` is a module for wasm32-wasip1 (scripts/wasm-build.sh builds it with that target).
+default-members = ["probe", "cli", "tool"]
 resolver = "3"
 
 [profile.release]
