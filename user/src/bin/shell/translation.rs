@@ -96,7 +96,7 @@ impl Jobs {
         match command {
             TranslationCommand::List => self.translation_list(),
             TranslationCommand::Remove(which) => self.translation_remove(which),
-            TranslationCommand::Install => self.wasm_install(),
+            TranslationCommand::Setup => self.wasm_setup(),
         }
     }
 

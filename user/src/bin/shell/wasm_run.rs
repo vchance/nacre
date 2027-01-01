@@ -7,7 +7,7 @@
 //!
 //! The runner and the translator are files of `.nacre/wasm/` named by their SHA-256, which this build's image holds
 //! (`NACRE_WASM_RUNNER_SHA256`, `NACRE_WASM_TRANSLATE_SHA256`; way C of the design, section 7): only bytes with that hash are started. The
-//! files are copied there by the shell from a stick that holds them (`wasm install`, or by itself at the first need). A compiled
+//! files are copied there by the shell from a stick that holds them (`wasm setup`, or by itself at the first need). A compiled
 //! component (`.cwasm`) is not touched by any of this: it runs from `/bin/wasm-run` in every build, as it always did.
 
 use alloc::format;
@@ -217,14 +217,14 @@ impl Jobs {
                     }
                     let _ = delete(file.memory);
                     return Err(self.cannot(format_args!(
-                        "{path} is not the {what} this Nacre was made with (SHA-256 {}, not {}): put in the stick it was made with and type `wasm install`",
+                        "{path} is not the {what} this Nacre was made with (SHA-256 {}, not {}): put in the stick it was made with and type `wasm setup`",
                         &hex(&found)[..8],
                         &hex(&want)[..8]
                     )));
                 }
                 Err(Refusal::Said(why)) if why == storage::NOT_THERE && !fetched => {
                     fetched = true;
-                    if self.install_from_sticks(false)? == 0 {
+                    if self.setup_from_sticks(false)? == 0 {
                         return Err(self.cannot(format_args!(
                             "a WebAssembly file needs the {what} of this Nacre ({}...), which is not here: put in the stick it was made with (an ordinary FAT32 stick with WASMRUN.BIN and TRANSLAT.BIN beside the EFI folder; not the boot .img) and run it again",
                             &hex(&want)[..8]
@@ -232,7 +232,7 @@ impl Jobs {
                     }
                 }
                 Err(Refusal::Said(why)) if why == storage::NOT_THERE => {
-                    return Err(self.cannot(format_args!("the {what} of this Nacre could not be put in place: `wasm install`")));
+                    return Err(self.cannot(format_args!("the {what} of this Nacre could not be put in place: `wasm setup`")));
                 }
                 Err(other) => return Err(other),
             }
@@ -255,7 +255,7 @@ impl Jobs {
 
     /// Copies the runner and the translator from a stick to `.nacre/wasm/`, each only if its bytes have the image's hash; with `force`
     /// also those that are there. The number of files put. Says one line for each.
-    fn install_from_sticks(&mut self, force: bool) -> Result<usize, Refusal> {
+    fn setup_from_sticks(&mut self, force: bool) -> Result<usize, Refusal> {
         let Some((runner, translator)) = hashes() else {
             return Err(self.cannot(format_args!("{WITHOUT}")));
         };
@@ -296,10 +296,10 @@ impl Jobs {
         Ok(put)
     }
 
-    /// `wasm install`.
-    pub(super) fn wasm_install(&mut self) -> Result<(), Refusal> {
+    /// `wasm setup`.
+    pub(super) fn wasm_setup(&mut self) -> Result<(), Refusal> {
         self.files_there()?;
-        if self.install_from_sticks(true)? == 0 {
+        if self.setup_from_sticks(true)? == 0 {
             return Err(self.cannot(format_args!(
                 "no stick that is in holds the runner and translator of this Nacre: put in the stick it was made with (an ordinary FAT32 stick with WASMRUN.BIN and TRANSLAT.BIN beside EFI; the boot .img does not hold them)"
             )));
