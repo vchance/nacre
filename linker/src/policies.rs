@@ -25,10 +25,12 @@ pub const VARS_MOST: usize = 4;
 pub const NAME_MOST: usize = 32;
 pub const IDENT_MOST: usize = 96;
 pub const VALUE_MOST: usize = 128;
-/// The largest file that holds a list: every entry at its longest (about 1.6 KiB) is less.
-pub const FILE_MOST: usize = 64 << 10;
+/// The most libraries named by path that one entry pins.
+pub const LIBS_MOST: usize = 4;
+/// The largest file that holds a list: every entry at its longest (about 3 KiB) is less.
+pub const FILE_MOST: usize = 128 << 10;
 /// The bytes of heap that reading, changing and writing the list take at the most: to be asked for before the list is read.
-pub const ROOM: usize = 256 << 10;
+pub const ROOM: usize = 512 << 10;
 
 const HEAD: &str = "nacre policies 1\n";
 
@@ -66,15 +68,57 @@ pub struct Entry {
     pub copy: Hash,
     /// Each volume named, by the name or alias the policy uses, and its identity as an alias keeps it.
     pub volumes: Vec<(String, String)>,
+    /// Each library the policy names by path, with the SHA-256 of the file that was allowed: it runs with the program's rights.
+    pub libs: Vec<(String, Hash)>,
+    /// For a compiled component, the SHA-256 of the runner that was allowed.
+    pub runner: Option<Hash>,
     /// Each `--var` given at the yes.
     pub vars: Vec<(String, String)>,
 }
 
+/// What a start differs in from what was allowed, by the first thing found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Difference {
+    /// The library at this path is another file than the one allowed.
+    Library(String),
+    /// A library that was not allowed is read, or one that was is not.
+    Libraries(String),
+    /// The runner is not the one allowed.
+    Runner,
+    /// A stick handed over, by its identity, that was not allowed.
+    Stick(String),
+    /// A stick that was allowed, by its identity, and is not handed over.
+    Missing(String),
+}
+
 impl Entry {
+    /// What a start with these libraries (by path), this runner and these sticks (by identity) differs in from what was allowed.
+    pub fn differs(&self, libs: &[(String, Hash)], runner: Option<Hash>, sticks: &[String]) -> Option<Difference> {
+        for (path, hash) in libs {
+            match self.libs.iter().find(|(allowed, _)| allowed == path) {
+                Some((_, was)) if was == hash => {}
+                Some(_) => return Some(Difference::Library(path.clone())),
+                None => return Some(Difference::Libraries(path.clone())),
+            }
+        }
+        if let Some((path, _)) = self.libs.iter().find(|(path, _)| !libs.iter().any(|(read, _)| read == path)) {
+            return Some(Difference::Libraries(path.clone()));
+        }
+        if self.runner != runner {
+            return Some(Difference::Runner);
+        }
+        if let Some(stick) = sticks.iter().find(|stick| !self.volumes.iter().any(|(_, identity)| identity == *stick)) {
+            return Some(Difference::Stick(stick.clone()));
+        }
+        self.volumes.iter().find(|(_, identity)| !sticks.contains(identity)).map(|(_, identity)| Difference::Missing(identity.clone()))
+    }
+
     fn fits(&self) -> bool {
         keepable(&self.path)
             && self.volumes.len() <= VOLUMES_MOST
             && self.vars.len() <= VARS_MOST
+            && self.libs.len() <= LIBS_MOST
+            && self.libs.iter().all(|(path, _)| keepable(path))
             && self.volumes.iter().all(|(name, identity)| word(name) && line(identity, IDENT_MOST) && !identity.is_empty())
             && self.vars.iter().all(|(name, value)| word(name) && !name.contains('=') && line(value, VALUE_MOST))
     }
@@ -138,6 +182,12 @@ impl Policies {
             for (name, identity) in &entry.volumes {
                 let _ = writeln!(out, "volume {name} {identity}");
             }
+            for (path, hash) in &entry.libs {
+                let _ = writeln!(out, "lib {} {path}", hex(hash));
+            }
+            if let Some(runner) = &entry.runner {
+                let _ = writeln!(out, "runner {}", hex(runner));
+            }
             for (name, value) in &entry.vars {
                 let _ = writeln!(out, "var {name} {value}");
             }
@@ -167,7 +217,7 @@ impl Policies {
                 if self.entries.len() == ENTRIES_MOST || self.at(&path).is_some() {
                     return None;
                 }
-                let entry = Entry { path, program, copy, volumes: Vec::new(), vars: Vec::new() };
+                let entry = Entry { path, program, copy, volumes: Vec::new(), libs: Vec::new(), runner: None, vars: Vec::new() };
                 if !entry.fits() {
                     return None;
                 }
@@ -176,13 +226,31 @@ impl Policies {
             "volume" => {
                 let (name, identity) = rest.split_once(' ')?;
                 let entry = self.entries.last_mut()?;
-                if entry.vars.len() != 0 || entry.volumes.len() == VOLUMES_MOST || entry.volumes.iter().any(|(had, _)| had == name) {
+                if !entry.vars.is_empty() || !entry.libs.is_empty() || entry.runner.is_some() || entry.volumes.len() == VOLUMES_MOST || entry.volumes.iter().any(|(had, _)| had == name) {
                     return None;
                 }
                 entry.volumes.push((String::from(name), String::from(identity)));
                 if !entry.fits() {
                     return None;
                 }
+            }
+            "lib" => {
+                let (hash, path) = rest.split_once(' ')?;
+                let entry = self.entries.last_mut()?;
+                if !entry.vars.is_empty() || entry.runner.is_some() || entry.libs.len() == LIBS_MOST || entry.libs.iter().any(|(had, _)| had == path) {
+                    return None;
+                }
+                entry.libs.push((String::from(path), unhex(hash)?));
+                if !entry.fits() {
+                    return None;
+                }
+            }
+            "runner" => {
+                let entry = self.entries.last_mut()?;
+                if !entry.vars.is_empty() || entry.runner.is_some() {
+                    return None;
+                }
+                entry.runner = Some(unhex(rest)?);
             }
             "var" => {
                 let (name, value) = rest.split_once(' ')?;

@@ -305,6 +305,11 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
     Ok(at)
 }
 
+/// Every volume that is there now, the pool first: to tell by identity which of them a remembered policy names.
+pub fn plugged(sources: Sources, interrupt: u64) -> Result<alloc::vec::Vec<Named>, Failure> {
+    Ok(ask_all(sources, interrupt)?.known)
+}
+
 /// The volume called `typed`, which must be there, to be given an alias.
 pub fn there(sources: Sources, held: &Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Named, Failure> {
     let there = ask_all(sources, interrupt)?;

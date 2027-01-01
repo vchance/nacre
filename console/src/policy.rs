@@ -400,6 +400,10 @@ pub struct Start<'s> {
     pub memory: u64,
     pub said_memory: bool,
     pub linked: bool,
+    /// Lines that go after the list, in its rows (the paging counts them): what `policy allow` says of volumes and of what a yes means.
+    pub notes: &'s str,
+    /// The last lines: how many things may be read and changed, and each that may be changed by name, directly above the question.
+    pub summary: bool,
 }
 
 /// What begins a row that goes on with the one before it. **No path can print
@@ -456,6 +460,10 @@ impl Start<'_> {
         if self.linked {
             writeln!(out, "  {:<17}(net = \"linked\" reaches nobody here)", "")?;
         }
+        out.write_str(self.notes)?;
+        if self.summary {
+            self.say_summary(out)?;
+        }
         Ok(())
     }
 }
@@ -481,6 +489,19 @@ pub fn say_reach<'g>(out: &mut impl Write, given: impl IntoIterator<Item = (How,
 }
 
 impl Start<'_> {
+    /// What will be given, in two lines: how many things are read and changed, and each that may be changed, by name.
+    fn say_summary(&self, out: &mut impl Write) -> fmt::Result {
+        let count = |how| self.given.iter().filter(|given| given.how == how).count();
+        write!(out, "  {:<17}{} read, {} may be changed", "in all", count(How::Read), count(How::Change))?;
+        let mut first = true;
+        for given in self.given.iter().filter(|given| given.how == How::Change) {
+            out.write_str(if first { ": " } else { ", " })?;
+            path(out, given.path)?;
+            first = false;
+        }
+        out.write_str("\n")
+    }
+
     /// The one line at a start with a remembered policy: `tool runs with its policy: read /src, change /out`.
     pub fn brief(&self, out: &mut impl Write) -> fmt::Result {
         let name = self.program.rsplit(['/', ':']).next().unwrap_or(self.program);
@@ -584,7 +605,7 @@ impl<W: Write> Write for Rows<'_, W> {
 /// The question before a start.
 pub const QUESTION: &str = "start it? y/n ";
 /// And at `policy allow`.
-pub const ALLOW_QUESTION: &str = "allow it from now on, without asking? y/n ";
+pub const ALLOW_QUESTION: &str = "allow it, with any arguments, until the file changes or policy remove? y/n ";
 /// The one line that is yes to it.
 pub const YES: &[u8] = b"y\n";
 

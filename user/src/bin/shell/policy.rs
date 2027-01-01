@@ -46,6 +46,10 @@ pub struct Allowing {
     pub copy: Vec<u8>,
     /// Each `--var` given.
     pub vars: Vec<(String, String)>,
+    /// Each library read by path, and the runner of a component, with the SHA-256 of the bytes that are mapped: set when the question
+    /// is built.
+    pub libs: Vec<(String, Hash)>,
+    pub runner: Option<Hash>,
 }
 
 /// How a start with a policy is asked about.
@@ -116,8 +120,10 @@ impl Showing {
     /// Notes the volume of `place`, if it is a stick's.
     fn volume(&mut self, place: &Place) {
         if let Place::Stick { called, session } = place {
-            if !self.stick.iter().any(|(name, _)| name == called) {
-                self.stick.push((called.clone(), super::volumes::named_of(session)));
+            // A second stick under the name is looked at too: there is one entry for each identity.
+            let named = super::volumes::named_of(session);
+            if !self.stick.iter().any(|(name, had)| name == called && had.identity == named.identity) {
+                self.stick.push((called.clone(), named));
             }
         }
     }
@@ -155,7 +161,7 @@ impl Jobs {
             // Before the policy is read, and before anything is asked: a list that cannot be read, or is full, is said first.
             self.attended(|shell| shell.allowable())?;
             let vars = asked.vars.iter().flatten().map(|(name, value)| (String::from(*name), String::from(*value))).collect();
-            Kind::Allow(Allowing { key: Self::key_of(asked.program), copy: Vec::new(), vars })
+            Kind::Allow(Allowing { key: self.key_of(asked.program)?, copy: Vec::new(), vars, libs: Vec::new(), runner: None })
         } else if asked.look {
             Kind::Look
         } else {
@@ -266,7 +272,7 @@ impl Jobs {
 
     /// Shows what the program is about to be started with, and asks. An error
     /// is every answer but yes. `read` are its libraries, `pages` its memory.
-    pub fn wanted(&mut self, showing: Showing, read: &[(Cow<'_, str>, ProgramFile)], pages: usize) -> Result<(), Refusal> {
+    pub fn wanted(&mut self, mut showing: Showing, read: &[(Cow<'_, str>, ProgramFile)], pages: usize) -> Result<(), Refusal> {
         // A program that can write its own policy, or what it is made of,
         // gives itself more the next time. By where each is, not by how it was
         // typed.
@@ -288,6 +294,15 @@ impl Jobs {
             None => Given { how: How::Listed, path: name, opened: None },
         });
         let given = paths.chain(libraries).collect::<Vec<_>>();
+        // What runs with these rights and is read by a path: its bytes are hashed as they are mapped, and are those that start.
+        let libs: Vec<(String, Hash)> = showing.libraries.iter().map(|(n, shown)| (shown.path.clone(), super::library::digest(*n, &read[*n].1))).collect();
+        let runner = if showing.runner { self.runner_read.map(|(_, hash, _)| hash) } else { None };
+        let mut notes = String::new();
+        if let Some(allowing) = showing.allow.take() {
+            let allowing = Allowing { libs: libs.clone(), runner, ..allowing };
+            notes = self.allowing_notes(&showing, &allowing)?;
+            showing.allow = Some(allowing);
+        }
         let start = Start {
             program: &showing.from,
             given: &given,
@@ -295,10 +310,13 @@ impl Jobs {
             memory: pages as u64 * 4096,
             said_memory: showing.said_memory,
             linked: showing.linked,
+            notes: &notes,
+            summary: showing.allow.is_some(),
         };
-        // What was allowed is not asked about again: the program is the file that was allowed, and every stick is the one.
+        // What was allowed is not asked about again: the program, the policy, each library by path and the runner are the files that
+        // were allowed, and every stick is the one.
         if let Some(entry) = &showing.remembered {
-            self.same_as_allowed(entry, &showing)?;
+            self.same_as_allowed(entry, &showing, &libs, runner)?;
             start.brief(self).map_err(|_| Refusal::Print)?;
             return Ok(());
         }
@@ -315,9 +333,6 @@ impl Jobs {
             let all = start.say(self, columns - 1, from, page).map_err(|_| Refusal::Print)?;
             from += page;
             if from >= all {
-                if let Some(allowing) = &showing.allow {
-                    self.say_allowing(&showing, allowing)?;
-                }
                 let question = if showing.allow.is_some() { ALLOW_QUESTION } else { QUESTION };
                 break showing.look || self.ask(question, YES, showing.interrupts)?;
             }

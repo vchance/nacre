@@ -8,12 +8,14 @@ fn h(n: u8) -> Hash {
 }
 
 fn entry(n: u8, path: &str) -> Entry {
-    Entry { path: path.into(), program: h(n), copy: h(n + 100), volumes: vec![], vars: vec![] }
+    Entry { path: path.into(), program: h(n), copy: h(n + 100), volumes: vec![], libs: vec![], runner: None, vars: vec![] }
 }
 
 fn two() -> Policies {
     let mut list = Policies::default();
     let mut first = entry(1, "/bin/tool");
+    first.libs = vec![("/lib/a.so".into(), h(50)), ("PHOTOS:/b.so".into(), h(51))];
+    first.runner = Some(h(52));
     first.vars = vec![("dir".into(), "/data".into()), ("x".into(), "a b".into())];
     assert_eq!(list.put(first), Ok(()));
     let mut second = entry(2, "PHOTOS:/tools/show");
@@ -49,12 +51,23 @@ fn a_damaged_or_cut_list_gives_nothing() {
 fn a_list_that_breaks_a_rule_is_damaged() {
     let sealed = |lines: &str| seal("nacre policies 1\n", lines);
     let (a, c) = (hex(&h(1)), hex(&h(101)));
-    let ok = format!("policy {a} {c} /bin/tool\nvolume v fat 1 2 3 -\nvar n v\n");
+    let l = hex(&h(50));
+    let ok = format!("policy {a} {c} /bin/tool\nvolume v fat 1 2 3 -\nlib {l} /lib/a.so\nrunner {l}\nvar n v\n");
     assert!(Policies::read(&sealed(&ok)).is_ok());
     for lines in [
         format!("policy {a} {c} /bin/tool\npolicy {a} {c} /bin/tool\n"),
         "volume v x\n".to_string(),
         "var n v\n".to_string(),
+        format!("policy {a} {c} /bin/tool\nvar n v\nlib {l} /lib/a.so\n"),
+        format!("policy {a} {c} /bin/tool\nrunner {l}\nlib {l} /lib/a.so\n"),
+        format!("policy {a} {c} /bin/tool\nvar n v\nrunner {l}\n"),
+        format!("policy {a} {c} /bin/tool\nrunner {l}\nrunner {l}\n"),
+        format!("policy {a} {c} /bin/tool\nlib {l} /lib/a.so\nlib {l} /lib/a.so\n"),
+        format!("policy {a} {c} /bin/tool\nlib {l} \n"),
+        format!("policy {a} {c} /bin/tool\nlib zz /lib/a.so\n"),
+        format!("policy {a} {c} /bin/tool\nrunner zz\n"),
+        format!("policy {a} {c} /bin/tool\nlib {l} /lib/a\u{e9}.so\n"),
+        (0..=LIBS_MOST).map(|n| format!("lib {l} /lib/{n}.so\n")).fold(format!("policy {a} {c} /bin/tool\n"), |all, line| all + &line),
         format!("policy {a} {c} /bin/tool\nvar n v\nvolume v x\n"),
         format!("policy {a} {c} /bin/tool\nvar n v\nvar n w\n"),
         format!("policy {a} {c} /bin/tool\nvolume v x\nvolume v y\n"),
@@ -113,10 +126,34 @@ fn the_fullest_list_fits_its_file() {
     for n in 0..ENTRIES_MOST {
         let mut e = entry(n as u8, &format!("{n:02}{}", "p".repeat(PATH_MOST - 2)));
         e.volumes = (0..VOLUMES_MOST).map(|v| (format!("{v}{}", "v".repeat(NAME_MOST - 1)), "i".repeat(IDENT_MOST))).collect();
+        e.libs = (0..LIBS_MOST).map(|v| (format!("/{v}{}", "l".repeat(PATH_MOST - 2)), h(v as u8))).collect();
+        e.runner = Some(h(9));
         e.vars = (0..VARS_MOST).map(|v| (format!("{v}{}", "n".repeat(NAME_MOST - 1)), "x".repeat(VALUE_MOST))).collect();
         assert_eq!(list.put(e), Ok(()), "{n}");
     }
     let file = list.write();
     assert!(file.len() <= FILE_MOST, "{}", file.len());
     assert_eq!(Policies::read(&file), Ok(list));
+}
+
+#[test]
+fn a_start_is_told_from_what_was_allowed() {
+    let mut e = entry(1, "/bin/tool");
+    e.libs = vec![("/lib/a.so".into(), h(50))];
+    e.runner = Some(h(52));
+    e.volumes = vec![("photos".into(), "fat 1 2 3 -".into())];
+    let libs = vec![("/lib/a.so".to_string(), h(50))];
+    let stick = vec!["fat 1 2 3 -".to_string()];
+    assert_eq!(e.differs(&libs, Some(h(52)), &stick), None);
+    assert_eq!(e.differs(&[("/lib/a.so".into(), h(51))], Some(h(52)), &stick), Some(Difference::Library("/lib/a.so".into())));
+    assert_eq!(e.differs(&[], Some(h(52)), &stick), Some(Difference::Libraries("/lib/a.so".into())));
+    let more = vec![libs[0].clone(), ("/lib/b.so".to_string(), h(1))];
+    assert_eq!(e.differs(&more, Some(h(52)), &stick), Some(Difference::Libraries("/lib/b.so".into())));
+    assert_eq!(e.differs(&libs, Some(h(53)), &stick), Some(Difference::Runner));
+    assert_eq!(e.differs(&libs, None, &stick), Some(Difference::Runner));
+    // A stick by its identity, whatever it is called: another one, one more, and none.
+    assert_eq!(e.differs(&libs, Some(h(52)), &["fat 9 2 3 -".to_string()]), Some(Difference::Stick("fat 9 2 3 -".into())));
+    let two = vec![stick[0].clone(), "fat 9 2 3 -".to_string()];
+    assert_eq!(e.differs(&libs, Some(h(52)), &two), Some(Difference::Stick("fat 9 2 3 -".into())));
+    assert_eq!(e.differs(&libs, Some(h(52)), &[]), Some(Difference::Missing("fat 1 2 3 -".into())));
 }
