@@ -9043,7 +9043,8 @@ def run_policy_wasm(machine, name, log, timeout):
         ([OFF_SAFE, "> "], None),
     ]
     # A list as the shell writes it, made here, whose copy of the policy was never written.
-    body = (f"nacre policies 1\npolicy {hashlib.sha256(component).hexdigest()} {hashlib.sha256(b'no such copy').hexdigest()} /bin/cli.cwasm\n").encode()
+    body = (f"nacre policies 1\npolicy {hashlib.sha256(component).hexdigest()} {hashlib.sha256(b'no such copy').hexdigest()} /bin/cli.cwasm\n"
+            f"reach {hashlib.sha256(b'reach').hexdigest()}\n").encode()
     lost = dict(base, **{".nacre/policies": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode()})
     second = [
         (start, "run /bin/cli.cwasm hello\r"),
