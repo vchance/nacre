@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use nacre_fs::format::TimeKind;
 use nacre_fs::{FaultDevice, FormatOptions, Fs, MemDevice, Retention, Rights, Stamp, WallClock};
 use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, ROOT_HANDLE, SESSIONS, kind, mark, op, status};
 use nacre_files::service::{Clock, Config, Service};
@@ -2175,6 +2176,34 @@ fn gone(rig: &mut Rig<MemDevice>, slot: usize, dir: u64) -> Vec<String> {
         after = if words[2] & proto::GONE_CUT == 0 { String::new() } else { last };
         cursor = words[2];
     }
+}
+
+/// `versions` is told how far each time can be trusted: what the program said of the clock when the commit was made, and nothing
+/// for a commit made before it said anything.
+#[test]
+fn a_version_and_a_gone_name_carry_their_clocks_kind() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "a", kind::FILE);
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    rig.service.time_is(TimeKind::Hand);
+    rig.now += SECOND;
+    rig.write(s, file, 0, b"by hand");
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    rig.service.time_is(TimeKind::Network);
+    rig.now += SECOND;
+    rig.write(s, file, 0, b"by the network");
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    let entries = past(&mut rig, s, "a");
+    let kinds: Vec<u8> = entries.iter().filter(|e| e.commit != 0).map(|e| e.clock).collect();
+    assert_eq!(kinds, [TimeKind::Network as u8, TimeKind::Hand as u8, TimeKind::Unknown as u8]);
+    assert!(entries.iter().filter(|e| e.commit != 0).all(|e| e.wall != i64::MIN));
+    rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 1, 0], b"a");
+    let (_, out) = rig.ok(s, op::GONE, [ROOT_HANDLE, 0, 0, 0], &[]);
+    let ((commit, _, _, name, wall, clock), _) = proto::gone(&out).unwrap();
+    assert_eq!((name, clock), (&b"a"[..], TimeKind::Network as u8));
+    assert_eq!(wall as i64, entries.iter().find(|e| e.commit == commit).unwrap().wall);
+    rig.sound();
 }
 
 #[test]

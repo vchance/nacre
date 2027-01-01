@@ -70,6 +70,8 @@ fn set(clock: u64, seconds: u64, https: bool, out: &mut impl Write) -> Result<()
         None => writeln!(out, "the time is now {}", Stamp(seconds)),
     }
     .map_err(|_| Failure::Print)?;
+    // `TIME_SET` moves the kernel's clock only: the machine's own is never written.
+    writeln!(out, "this lasts until the next start: the machine's own clock is not changed").map_err(|_| Failure::Print)?;
     if https {
         writeln!(out, "certificates' dates are checked against this time, and a time before the list of authorities in the system is refused by https").map_err(|_| Failure::Print)?;
     }
