@@ -113,6 +113,7 @@ const INPUT_MOST: usize = 4 << 20;
 /// The name the file of `--input` is handed over under: a `start::kind::FILE`, told from one a person gave with `--read` by the shell,
 /// which refuses a `--read` of that name beside it.
 const INPUT_NAME: &str = "input";
+const OUTPUT_NAME: &str = "output";
 /// Where the output of a run is read when the program has ended (and written, once, when it is made ready).
 const OUTPUT_AT: Spot = user::spot!(0x4e00_0000, nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
@@ -387,6 +388,9 @@ fn is_hex(digest: &[u8; 32], hex: &str) -> bool {
 /// What a running program was handed: the paths, as it opens them, each with
 /// whether it may write there too, and the libraries mapped into it.
 struct Handed {
+    /// The file of `--input` and the file `--output` makes, as resolved.
+    input: Option<alloc::string::String>,
+    output: Option<alloc::string::String>,
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     libraries: alloc::vec::Vec<alloc::string::String>,
 }
@@ -489,6 +493,8 @@ struct Jobs {
     runner: Option<(usize, nacre_linker::list::Hash, u64)>,
     /// The output of each running program that has one: made into its file when it has ended with exit code 0.
     outputs: alloc::vec::Vec<Option<Output>>,
+    /// The resolved paths of the `--input` and the `--output` of the run being started, for `access`.
+    next_io: (Option<alloc::string::String>, Option<alloc::string::String>),
     /// The same, of the runner read for the start that is being made: `runner` once it has started.
     runner_read: Option<(usize, nacre_linker::list::Hash, u64)>,
 }
@@ -550,6 +556,11 @@ impl Jobs {
             said(self, format_args!("{name}: nothing was written to {path}: it did not end with exit code 0"));
             return;
         }
+        if self.off.files_off() {
+            let _ = delete(memory);
+            said(self, format_args!("{name}: its output is lost: files are off until the next start, and {path} was not written"));
+            return;
+        }
         let object = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
         if user::map(memory, OUTPUT_AT.at(object)).is_err() {
             let _ = delete(memory);
@@ -603,6 +614,10 @@ impl Jobs {
                 let how = if replaced { "replaced" } else { "made" };
                 let _ = writeln!(self, "{name}: wrote {length} bytes to {path} ({how})");
             }
+            Err(Refusal::Said(storage::UNCERTAIN)) => said(
+                self,
+                format_args!("{name}: the last step of writing {path} ({length} bytes) got no answer: the file may or may not be there, and may or may not be whole: look at it with `show`"),
+            ),
             Err(failure) => said(self, format_args!("{name}: its output ({length} bytes) is lost: {path} was not written: {}", Self::why(&failure))),
         }
     }
@@ -1077,6 +1092,8 @@ impl Jobs {
 
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
+        // Taken whether or not it starts: what was read for one run is not shown of another.
+        let (input, output) = core::mem::take(&mut self.next_io);
         let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
         let (domain, budget, status) = self.start(start, notes).inspect_err(|_| {
             self.failed += 1;
@@ -1092,7 +1109,8 @@ impl Jobs {
         // The same record as the program's handles are made from: a handed
         // folder says whether it may be written, a file that was read may not.
         let folders = start.folders.iter().flat_map(|f| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
-        let files = start.files.iter().map(|(path, _)| (*path, false));
+        // The input is shown with its path, as the output is, and not as a file named `input`.
+        let files = start.files.iter().filter(|(path, _)| input.is_none() || *path != INPUT_NAME).map(|(path, _)| (*path, false));
         // A stick's folder is handed over to be read and no more.
         let sticks = start.on_stick.iter().flat_map(|s| &s.paths).map(|path| (path.as_str(), false));
         let handed: alloc::vec::Vec<(alloc::string::String, bool)> =
@@ -1100,8 +1118,8 @@ impl Jobs {
         // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
-        if !handed.is_empty() || !libraries.is_empty() {
-            self.handed.push((self.number, Handed { paths: handed, libraries }));
+        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() {
+            self.handed.push((self.number, Handed { input, output, paths: handed, libraries }));
         }
         self.jobs[start.place] = Some(Job {
             number: self.number,
@@ -1570,24 +1588,33 @@ impl Jobs {
             )));
         }
         self.files_there()?;
-        let interrupt = self.interrupt;
-        let no_room = "no room for the input and the output: they come out of the shell's own memory (4 MiB each at most, beside the program's file), and not of --mem";
-        if let Some(typed) = launch.input {
-            if files.iter().any(|(name, _)| name == INPUT_NAME) {
-                return Err(self.cannot(format_args!("--input hands over a file named {INPUT_NAME}, and a --read of that name is handed over too")));
+        // A --read or --write handed over under the name of one of these beside it is refused, whatever its kind: a program finds its
+        // input and its output by kind and name, and two of one name is a thing to get wrong.
+        let taken = [(launch.input.is_some(), INPUT_NAME, "--input"), (launch.output.is_some(), OUTPUT_NAME, "--output")];
+        for (used, name, option) in taken {
+            let by_name = files.iter().map(|(opened, _)| opened.as_str()).chain(launch.reads.iter().copied().flatten());
+            if used && by_name.into_iter().any(|opened| opened == name) {
+                return Err(self.cannot(format_args!("{option} hands over a handle named {name}, and a --read or --write of that name is handed over too: name it another way")));
             }
+        }
+        let interrupt = self.interrupt;
+        let no_room = if launch.input.is_some() && launch.output.is_some() {
+            "no room for the input and the output: they come out of the shell's own memory (4 MiB each at most, beside the program's file), and not of --mem"
+        } else if launch.input.is_some() {
+            "no room for the input: it comes out of the shell's own memory (4 MiB at most, beside the program's file), and not of --mem"
+        } else {
+            "no room for the output: it comes out of the shell's own memory (4 MiB, beside the program's file), and not of --mem"
+        };
+        if let Some(typed) = launch.input {
             let mut at = alloc::string::String::new();
             console::policy::resolve(typed, &mut at).map_err(Refusal::Said)?;
-            let file = match storage::read_program(at.trim_start_matches('/'), FILES, interrupt, INPUT_AT) {
+            let file = match storage::read_input(at.trim_start_matches('/'), FILES, interrupt, INPUT_AT, INPUT_MOST as u64) {
                 Ok(file) => file,
                 Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}"))),
                 Err(Refusal::Said(why)) => return Err(self.cannot(format_args!("--input {typed}: {why}"))),
                 Err(other) => return Err(other),
             };
-            if file.bytes > INPUT_MOST {
-                let _ = delete(file.memory);
-                return Err(self.cannot(format_args!("--input {typed} is {} bytes; the most is {INPUT_MOST} (4 MiB)", file.bytes)));
-            }
+            self.next_io.0 = Some(at);
             *input = Some(file);
         }
         let Some(typed) = launch.output else { return Ok(()) };
@@ -1639,6 +1666,7 @@ impl Jobs {
         let Ok(kept) = kept else {
             return Err(self.cannot(format_args!("{no_room}")));
         };
+        self.next_io.1 = Some(at.clone());
         *output = Some(Output { memory: kept, path: at });
         Ok(())
     }
@@ -2138,6 +2166,17 @@ impl System for Jobs {
             writeln!(self, "safe to power off")?;
             return Ok(());
         }
+        // What has ended is written first; then every program that would still put an output in a file is named, for it will not be.
+        self.reap();
+        let waiting: alloc::vec::Vec<(u32, alloc::string::String)> = (0..RUNNING)
+            .filter(|&place| self.outputs[place].is_some())
+            .filter_map(|place| self.jobs[place].map(|job| (job.number, alloc::string::String::from(job.name.text()))))
+            .collect();
+        if !waiting.is_empty() && !self.off.files_off() {
+            for (number, name) in &waiting {
+                writeln!(self, "{number} {name} is still running, with an output waiting for a file: it will be lost if the files are finished now (`end {number}` to end it)")?;
+            }
+        }
         let report = match self.off.step() {
             Step::Ask => {
                 signal(OFF_ASK).map_err(|_| Refusal::Said("the files cannot be finished: nobody can be asked"))?;
@@ -2315,6 +2354,9 @@ impl System for Jobs {
             held.push((INPUT_NAME, file.memory));
         }
         let made = output.as_ref().map(|o| o.memory);
+        if read.is_err() {
+            self.next_io = (None, None);
+        }
         let started = read.and_then(|()| {
             // Said before the program can write: what it opens a volume's
             // file as.
@@ -2471,6 +2513,8 @@ impl System for Jobs {
     }
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
+        // A program that ended has its output written before a command looks at the files.
+        self.reap();
         self.attended(|shell| shell.file_watched(command))
     }
 
@@ -2481,9 +2525,19 @@ impl System for Jobs {
         for n in 0..self.handed.len() {
             let number = self.handed[n].0;
             let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
-            let handed = core::mem::replace(&mut self.handed[n].1, Handed { paths: Default::default(), libraries: Default::default() });
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { input: None, output: None, paths: Default::default(), libraries: Default::default() });
             let said = (|| {
                 writeln!(self, "{number} {}", job.name.text())?;
+                if let Some(path) = &handed.input {
+                    write!(self, "  input (read)  ")?;
+                    print_bytes(self, path.as_bytes(), false)?;
+                    writeln!(self)?;
+                }
+                if let Some(path) = &handed.output {
+                    write!(self, "  output (written when it ends with code 0)  ")?;
+                    print_bytes(self, path.as_bytes(), false)?;
+                    writeln!(self)?;
+                }
                 let paths = handed.paths.iter().map(|(path, write)| (path, if *write { "read and write" } else { "read" }));
                 for (path, how) in paths.chain(handed.libraries.iter().map(|path| (path, "library"))) {
                     write!(self, "  {how}  ")?;
@@ -2520,11 +2574,13 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
     }
 
     fn copy(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        self.reap();
         self.attended(|shell| shell.copy_watched(from, to))
     }
 
     #[cfg(feature = "stick-save")]
     fn copy_all(&mut self, from: Sources<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        self.reap();
         self.attended(|shell| shell.copy_all_watched(from, to))
     }
 
@@ -2689,6 +2745,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         runner: None,
         runner_read: None,
         outputs: (0..RUNNING).map(|_| None).collect(),
+        next_io: (None, None),
         showing: None,
         library_pending: None,
     })

@@ -102,8 +102,8 @@ pub mod kind {
     /// the untouched word is always above it, by 8) or a program that ends otherwise than with code 0 (a crash, `end`, another code)
     /// leaves no file, and the shell says which. A block of version 3 is written for it and for nothing else.
     pub const OUTPUT: u32 = 8;
-    // The one input of the program (`run --input FILE`) is a [`FILE`] named `input`: the shell refuses a `--read` of a file that is handed
-    // over under that name beside it, so that the name is the input's alone.
+    // The one input of the program (`run --input FILE`) is a [`FILE`] named `input`. The shell refuses a `--read` or a `--write` handed
+    // over under the name `input` (or `output`) beside it, and a program finds either by name AND kind (`Start::handle_of`).
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +389,10 @@ pub fn parse(bytes: &[u8]) -> Result<Start<'_>, Error> {
     if outputs != usize::from(version == Some(WITH_OUTPUT)) {
         return Err(Error::Version);
     }
+    // Exports belong to libraries, and a start function is one a library has: a block with none has neither.
+    if libraries == 0 && (exports != 0 || starts != 0) {
+        return Err(Error::Count);
+    }
     for i in 0..libraries {
         let at = start.library_at(i);
         start.check(at, entries)?;
@@ -473,6 +477,12 @@ impl<'a> Start<'a> {
     /// The handle of that name.
     pub fn handle(&self, name: &str) -> Option<Handle<'a>> {
         self.handles().find(|h| h.name == name)
+    }
+
+    /// The handle of that name AND kind: how a program finds its `output` or its `input`, so that a path of the same name in front of it
+    /// (a `--read` or a `--write` is named as it was typed) is not taken for it.
+    pub fn handle_of(&self, name: &str, kind: u32) -> Option<Handle<'a>> {
+        self.handles().find(|h| h.name == name && h.kind == kind)
     }
 
     /// The names of the libraries, in their order.

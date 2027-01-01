@@ -155,7 +155,7 @@ says "the program put nothing into its output" and writes nothing. A block that 
 gets the same bytes as before. A program built for version 1 and 2 refuses a block of version 3 with its own version error, and the shell's
 line says that nothing was written; a program built for version 3 under an older shell finds no handle named `output` and says so.
 
-What the shell does: before the start it checks the target (a folder is there, a name that may be made, not a file that is kept, room by
+What the shell does: before the start it checks the target (a folder is there, a name that may be made and is not in the shell's `.nacre`, not a file that is kept, room by
 estimate: 4 MiB and a megabyte over) and that the output is not the program itself, one of its libraries or the WebAssembly runner;
 `--output` goes with a program that is a file, not with `--policy` (refused for now, the file has no word for it), not with a
 compiled component, and not into a stick (it names the pool; with `default` on another volume it is refused). After the program has ended
@@ -165,14 +165,22 @@ does: a file that is there is replaced, and the line says *replaced*). The targe
 changed: if it cannot be written the output is lost, and the shell says so with the reason. Any other end (a crash, `end`, another exit
 code, a length above the capacity) writes nothing and says so.
 
-*Why the read is safe.* The kernel has ended the program's domain before the shell looks, so nothing of it runs. The one way the object
-could still be written is a capability the program passed on; the only capabilities it holds that can carry one are its console and its
-folders, which are services of the system that never write it. If something did write it during the copy, the file would hold bytes the
-program chose in an order it chose, which it could have written itself, and the shell's reads are bounded by the length it took once.
+*Why the read is safe.* The kernel has ended the program's domain before the shell looks, so nothing of it runs. What can still write the
+object is a capability the program passed on before it ended (to the console, for one: its stream protocol does store words into memory
+it is handed, so "services never write" is not what this rests on). It does not rest on that. The shell's one read of the object is
+bounded: it reads the length once, into a local, checks it against the room it kept in its own memory, and copies that many bytes, each
+once, out of the object into its own window. Whatever is written into the object at any time, the shell reads at most the room's bytes from
+inside the mapping, and the file is then bytes some writer chose in an order it chose, which the program could have written itself.
 *Budget:* both objects (4 MiB each at most) are the shell's, from its own memory and not from `--mem`, until the program has ended and its
 output has been read; on a shell of 16 MiB, with a program's file (up to 8 MiB) held beside them, they may not both fit, which is said in
 words. `--output` and `--write` of the folder that holds the target are allowed: the file written at the end wins. The same file as input
 and output is allowed: it is read whole before and written at the end.
+*When it is written.* At the next command of the shell that reaps, and before any command on files (`files`, `show`, `copy`, ...) looks at
+them, so that what a program that ended in the background made is there to be seen. `off` reaps first, and names every running program
+that has an output waiting, for it will be lost; an output that is read after `off` is lost with "files are off until the next start". A
+last step that got no answer is said as it is (the file may or may not be there, and may or may not be whole), not as "was not written". A
+`--read` or `--write` typed as `input` or `output` beside the option of that name is refused, and a program finds either by name and kind
+(`Start::handle_of`). `access` shows the input with its path and the output with its target.
 
 ### 4.3 What a program may reach
 

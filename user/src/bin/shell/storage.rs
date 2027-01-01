@@ -236,6 +236,9 @@ fn said_why(status: u32) -> &'static str {
     }
 }
 
+/// Said when the last request of a change got no answer that proves it was refused.
+pub const UNCERTAIN: &str = "the file system failed: the change may or may not be on the disk";
+
 /// The same for the request that makes a change durable: only an answer that
 /// says the change was refused proves that it was not made.
 fn said_of_change(error: Error) -> Failure {
@@ -258,7 +261,7 @@ fn said_of_change(error: Error) -> Failure {
             | status::NO_HISTORY
             | status::ABORTED,
         ) => said(error),
-        _ => Failure::Said("the file system failed: the change may or may not be on the disk"),
+        _ => Failure::Said(UNCERTAIN),
     }
 }
 
@@ -823,6 +826,10 @@ pub const HEADER: usize = 8;
 /// those, and what is given back is the file's part.
 pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static mut [u8]), Failure> {
     let no_room = |_| Failure::Said("no room to read it");
+    // A read is never given more than its spot holds, whatever limit its caller took: a mapping past its spot ends the shell.
+    if header.checked_add(bytes).is_none_or(|all| all > at.size()) {
+        return Err(Failure::Said("too large to read here"));
+    }
     let memory = user::allocate((header + bytes).div_ceil(4096)).map_err(no_room)?;
     if let Err(error) = user::map(memory, at.at(header + bytes)) {
         let _ = user::delete(memory);
@@ -991,6 +998,18 @@ pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<
     read
 }
 
+/// What is said of a file read to be handed over whole as `--input`: an empty one is allowed.
+pub(super) const INPUT: Words = Words { not_a_file: "that is not a file", empty: "", large: "too large an input: 4 MiB at most" };
+
+/// Reads the file at `path`, of at most `most` bytes (an empty one too), for `--input`: with the length before it, as a program's file
+/// is, so that the object can be handed over as a file.
+pub fn read_input(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+    let mut session = open(grant)?;
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &INPUT, most, HEADER);
+    let _ = session.close();
+    read
+}
+
 /// Reads the file at `path`, a shared library of at most `most` bytes, as
 /// [`read_program`] reads a program.
 pub fn read_library(
@@ -1073,7 +1092,8 @@ pub fn target(grant: u64, path: &str, blocks: u64) -> Result<bool, Failure> {
     if name.starts_with(PREFIX) {
         return Err(RESERVED);
     }
-    if parent.is_empty() && name == SHELLS {
+    // The shell's own folder, whatever way the path was spelt: this looks at the resolved one, here and at the write.
+    if in_shells(parent, name) {
         return Err(Failure::Said(SHELLS_NAME));
     }
     Temporary::of(name).ok_or(Failure::Said("too long a name"))?;
@@ -1224,9 +1244,12 @@ fn take_program(
     if stat.kind != kind::FILE {
         return Err(Failure::Said(words.not_a_file));
     }
-    if stat.size == 0 {
+    if stat.size == 0 && !words.empty.is_empty() {
         return Err(Failure::Said(words.empty));
     }
+    // The limit is the caller's, but never more than the spot has room for (after the header): the size is refused before anything is
+    // mapped.
+    let most = most.min(at.size().saturating_sub(header) as u64);
     if stat.size > most {
         return Err(Failure::Said(words.large));
     }

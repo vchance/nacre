@@ -214,6 +214,29 @@ fn a_block_of_the_wrong_version_for_its_handles_is_refused() {
 }
 
 #[test]
+fn no_libraries_and_yet_exports_or_starts_is_refused() {
+    // Version 3 may have no libraries; its exports and start functions are then none.
+    let mut bytes = with_output(true);
+    bytes[28..32].copy_from_slice(&0u32.to_le_bytes());
+    assert!(parse(&bytes).is_err());
+    assert!(parse(&with_output(false)).is_ok());
+}
+
+#[test]
+fn a_handle_is_found_by_its_kind_as_well_as_its_name() {
+    let mut out = vec![0xaa; 4096];
+    let handles = [
+        Handle { name: "output", kind: kind::PATH, slot: 3, rights: 1 },
+        Handle { name: "output", kind: kind::OUTPUT, slot: 9, rights: 7 },
+    ];
+    let n = write_with(&mut out, &[b"/bin/x"], &[], &handles, 0x7000, &Libraries::default()).unwrap();
+    let start = parse(&out[..n]).unwrap();
+    assert_eq!(start.handle("output").unwrap().kind, kind::PATH);
+    assert_eq!(start.handle_of("output", kind::OUTPUT).unwrap().slot, 9);
+    assert!(start.handle_of("input", kind::FILE).is_none());
+}
+
+#[test]
 fn every_cut_and_every_changed_byte_with_an_output() {
     let bytes = with_output(true);
     for cut in 0..bytes.len() {

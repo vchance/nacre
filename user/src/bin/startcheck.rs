@@ -77,7 +77,7 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
         }
         b"reach" => reach(console),
         // The output of the run (`run --output`), made as the next word says: ok, exit (with 1), crash, over (a length above the
-        // capacity), copy (the input, in capitals), none (no length put).
+        // capacity), copy (the input, in capitals), none (no length put), hold and brief (complete, and then they stay).
         b"output" => output(start, console, start.args().nth(2).unwrap_or(b"")),
         b"handed" => handed(start, console),
         b"folders" => folders(start, console),
@@ -146,7 +146,7 @@ const IN: Spot = user::spot!(0x7_4100_0000, 1 << 20);
 const OUT: Spot = user::spot!(0x7_4200_0000, (4 << 20) + 4096);
 
 fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, core::fmt::Error> {
-    let Some(handle) = start.handle("output").filter(|h| h.kind == start::kind::OUTPUT) else {
+    let Some(handle) = start.handle_of("output", start::kind::OUTPUT) else {
         writeln!(console, "startcheck: no handle named output")?;
         return Ok(3);
     };
@@ -181,8 +181,25 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
             Ok(0)
         }
         b"none" => Ok(0),
+        // The output is complete, and the program stays: `hold` until it is ended, `brief` for 6 seconds and then 1 more after it has said
+        // it is released, and exits with 0.
+        b"hold" | b"brief" => {
+            let text = b"hello output\n";
+            put(text);
+            say(text.len());
+            writeln!(console, "startcheck: holding")?;
+            let asleep = never()?;
+            if what == b"hold" {
+                hold(console, asleep);
+                return Ok(0);
+            }
+            let _ = user::wait_until(asleep, 1, user::clock() + 6_000_000_000);
+            writeln!(console, "startcheck: released")?;
+            let _ = user::wait_until(asleep, 1, user::clock() + 1_000_000_000);
+            Ok(0)
+        }
         b"copy" => {
-            let Some(input) = start.handle("input").filter(|h| h.kind == start::kind::FILE) else {
+            let Some(input) = start.handle_of("input", start::kind::FILE) else {
                 writeln!(console, "startcheck: no handle named input")?;
                 return Ok(4);
             };
