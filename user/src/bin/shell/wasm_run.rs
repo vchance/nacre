@@ -197,8 +197,8 @@ impl Jobs {
         let Ok(read) = through else {
             return Err(self.cannot(format_args!("the compiled program could not be sealed: it was not started")));
         };
-        // Asked for, and refused: nothing is left that could write.
-        match derive(read, rights::READ | rights::WRITE, 0) {
+        // Asked for, through the slot it was written through, and refused: that capability is gone, and the one that is left cannot give a right it lacks.
+        match derive(memory, rights::READ | rights::WRITE, 0) {
             Err(_) => self.write_refused += 1,
             Ok(writer) => {
                 let _ = delete(writer);
