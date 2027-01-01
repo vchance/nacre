@@ -7397,7 +7397,7 @@ def run_pearl_read(machine, name, log, timeout):
 
             monitor = Monitor(path, process)
 
-            def answered(line, expected):
+            def answered(line, expected, absent=()):
                 mark = len(output())
                 serial(line + "\r")
                 prompt_after(output, wait, serial, mark, line)
@@ -7405,6 +7405,9 @@ def run_pearl_read(machine, name, log, timeout):
                 missing = [e for e in expected if e not in said]
                 if missing:
                     raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
                 return said
 
             until(r"files: opened a pool .* sessions at most.*$")
@@ -7424,13 +7427,21 @@ def run_pearl_read(machine, name, log, timeout):
             volume = volume.rstrip(":") + ":"
             answered(f"files {volume}", ["hello.txt"])
             answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
-            answered(f"copy {volume}hello.txt copied.txt", ["Pearl stick"])
+            # A copy from the stick goes to the pool: read through the stick's service, written through the pool's.
+            answered(f"copy {volume}hello.txt copied.txt", ["copied ", "bytes from"], absent=("Pearl stick cannot",))
+            answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered(f"copy {volume}missing.txt other.txt", [], absent=("copied ",))
+            answered("files", ["copied.txt"], absent=("other.txt",))
+            answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
             answered(f"run {volume}hello.txt", ["Pearl stick"])
             gone = len(lines_found(USB_GONE, whole()))
             monitor.command("device_del pearl")
             until(USB_GONE, gone + 1)
             time.sleep(3.5)
             answered(f"files {volume}", ["no volume"])
+            answered(f"copy {volume}hello.txt again.txt", [], absent=("copied ",))
+            answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered("files", [], absent=("again.txt",))
         except OSError as error:
             problems.append(str(error))
         finally:
