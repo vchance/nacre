@@ -10,10 +10,20 @@ use core::arch::asm;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Where the input and the stack are mapped: in program memory (from 0x4000_0000_0000, 512 GiB of it), above where a
-/// parent places anything (`loader::place`: image, stack, heap, and mapping windows that start below 448 GiB).
+/// The input is mapped, and the stack, somewhere in the 512 MiB from here, in program memory (from 0x4000_0000_0000,
+/// 512 GiB of it). A parent places image, stack and heap below 384 GiB and starts the mapping windows below 448 GiB
+/// (`loader::place`); what a program then puts in its windows is near their start.
 const INPUT_AT: usize = 0x4000_0000_0000 + (500 << 30);
 const STACK_AT: usize = 0x4000_0000_0000 + (501 << 30);
+
+/// A page's offset below 512 MiB, as random as where the heap starts, which the parent draws: a start block gives a
+/// program built with `std` no random bytes of its own. `which` gives each use other bits of it.
+fn shift(which: u32) -> usize {
+    let on_the_heap = Box::new(0u8);
+    let page = (&raw const *on_the_heap) as u64 >> 12;
+    let mixed = (page ^ u64::from(which)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 47) as usize) << 12
+}
 /// The most bytes of input: what the shell hands over of files.
 const MOST: usize = 4 << 20;
 
@@ -46,16 +56,20 @@ unsafe fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
 
 /// Maps the input handed over in `slot`: its bytes, which nothing writes.
 pub fn map_input(slot: u64) -> Result<&'static [u8], &'static str> {
+    let at = INPUT_AT + shift(1);
     // SAFETY: maps at an address where nothing is; once, as `main` calls it.
-    if unsafe { syscall(abi::call::MAP, slot, INPUT_AT as u64, 0) } != abi::status::OK {
+    if unsafe { syscall(abi::call::MAP, slot, at as u64, 0) } != abi::status::OK {
         return Err("the input could not be mapped");
     }
     // SAFETY: the parent made the object with its length in the first eight bytes and the file after it, and the
     // capability has no right to write, so nothing changes it. The parent is trusted for the length; it is held to the
     // most a file handed over has.
     unsafe {
-        let length = (INPUT_AT as *const u64).read() as usize;
-        Ok(core::slice::from_raw_parts((INPUT_AT + 8) as *const u8, length.min(MOST)))
+        let length = (at as *const u64).read() as usize;
+        if length > MOST {
+            return Err("the input is larger than 4 MiB, which is the most a file handed over has");
+        }
+        Ok(core::slice::from_raw_parts((at + 8) as *const u8, length))
     }
 }
 
@@ -70,8 +84,9 @@ pub fn on_stack<R, F: FnOnce() -> R>(pages: usize, work: F) -> Option<(R, usize)
             _ => false,
         }
     })?;
+    let bottom = STACK_AT + shift(2);
     // SAFETY: maps new memory where nothing is, with nothing below it.
-    if unsafe { syscall(abi::call::MAP, slot, STACK_AT as u64, 0) } != abi::status::OK {
+    if unsafe { syscall(abi::call::MAP, slot, bottom as u64, 0) } != abi::status::OK {
         return None;
     }
 
@@ -85,7 +100,7 @@ pub fn on_stack<R, F: FnOnce() -> R>(pages: usize, work: F) -> Option<(R, usize)
         run.out = run.work.take().map(|work| work());
     }
     let mut run = Run { work: Some(work), out: None };
-    let top = STACK_AT + pages * 4096;
+    let top = bottom + pages * 4096;
     // SAFETY: the new stack is mapped, writable and aligned at its top, and used by nothing else. `r15`, which a call
     // keeps, holds the old stack. A panic ends the program (`panic=abort`), so nothing unwinds across the change.
     unsafe {
@@ -103,7 +118,7 @@ pub fn on_stack<R, F: FnOnce() -> R>(pages: usize, work: F) -> Option<(R, usize)
     }
     // A new object is all zero: what is not is what was written.
     // SAFETY: mapped above, and nothing runs on it any more.
-    let stack = unsafe { core::slice::from_raw_parts(STACK_AT as *const u8, pages * 4096) };
+    let stack = unsafe { core::slice::from_raw_parts(bottom as *const u8, pages * 4096) };
     let deepest = stack.len() - stack.iter().position(|&byte| byte != 0).unwrap_or(stack.len());
     run.out.map(|out| (out, deepest))
 }

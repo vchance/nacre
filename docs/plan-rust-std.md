@@ -273,4 +273,12 @@ smallest. The compiler's stack is still not measured (512 KiB today).
 "`std`'s own crates").
 
 The memory limits (D2) and the program file's (D1) are in the shell (`docs/filesystem-service.md`, "The shell's memory").
-The start block's object for the result (D3) and `translate` itself are not built yet.
+The start block's object for the result (D3) is not built yet. `translate` (`rust-std/translate`) compiles a file that
+was handed over and, until there is that object, says the length and SHA-256 of the result; `x86-full-translate` holds
+them to what the compiler tool on Linux makes of the same components.
+
+**What is trusted.** `translate` itself holds no right but its input, and a fault in it ends it alone. **Its output is not
+like other data.** The runner runs a compiled file as native code is run, trusting the compiler that made it: a compiler
+led astray by a hostile input could make a file that, run, does whatever the rights of **that later run** allow, whatever
+the component itself could have done. So the system never keeps or shares a compiled file by itself: one exists because a
+person asked for it, and is run because a person runs it, with the rights given then.

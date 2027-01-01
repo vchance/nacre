@@ -6842,35 +6842,70 @@ def translate_elf():
             return f.read()
 
 
+_translate_spec = importlib.util.spec_from_file_location("translate_inputs", os.path.join(ROOT, "scripts", "translate_inputs.py"))
+translate_components = importlib.util.module_from_spec(_translate_spec)
+_translate_spec.loader.exec_module(translate_components)
+
 # The components `x86-full-translate` compiles: the name on the stick, the file scripts/wasm-build.sh leaves, and what the
 # compiler tool on Linux made of it, in W1_DIR.
 TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"))
 
 
+@functools.cache
 def translate_inputs():
-    """{name on the stick: (the component, what Linux made of it)}."""
+    """{name on the stick: (the component, what Linux made of it)}: two that scripts/wasm-build.sh builds, and those
+    scripts/translate_inputs.py makes, compiled here by the compiler tool wasm-build.sh built."""
     folder = os.environ.get("W1_DIR")
     if not folder:
         raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
     guests = os.path.join(ROOT, "wasm-guests", "target", "wasm32-wasip3", "release")
+    tool = os.path.join(ROOT, "wasm-tools", "target", "release", "nacre-wasm-compile")
     found = {}
     for name, source, compiled in TRANSLATED:
         with open(os.path.join(guests, source), "rb") as f, open(os.path.join(folder, compiled), "rb") as g:
             found[name] = (f.read(), g.read())
+    with tempfile.TemporaryDirectory() as made:
+        for name, make in translate_components.MADE.items():
+            wasm = make()
+            source, out = os.path.join(made, name), os.path.join(made, name + ".cwasm")
+            with open(source, "wb") as f:
+                f.write(wasm)
+            subprocess.run([tool, source, out], check=True, stdout=subprocess.DEVNULL)
+            with open(out, "rb") as f:
+                found[name] = (wasm, f.read())
     return found
 
 
 def translate_case(elf):
-    """`translate` of a file of a stick: its bytes are those the compiler tool on Linux makes, told by their length and
-    SHA-256, since there is no object for the result yet. Without an input it says so."""
+    """`translate` of files of a stick: its bytes are those the compiler tool on Linux makes, told by their length and
+    SHA-256, since there is no object for the result yet. Then what it says of bad input and of too little memory."""
     steps = []
-    for number, (name, (wasm, compiled)) in enumerate(translate_inputs().items(), 1):
-        path = f"/vol/VOLUME-0000/{name}"
-        steps.append((f"run --mem 48M --read VOLUME-0000:{name} /bin/translate {path}\r",
-                      [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes, sha256 {hashlib.sha256(compiled).hexdigest()}",
-                       posix_said(number, "translate", 0), "> "]))
-    steps.append(("run --mem 48M /bin/translate\r", ["translate: no input called input was handed over",
-                                           posix_said(len(steps) + 1, "translate", 2), "> "]))
+    number = 0
+
+    def run(name, memory, said, code):
+        nonlocal number
+        number += 1
+        path = f" /vol/VOLUME-0000/{name}" if name else ""
+        read = f" --read VOLUME-0000:{name}" if name else ""
+        steps.append((f"run --mem {memory}{read} /bin/translate{path}\r", said + [posix_said(number, "translate", code), "> "]))
+
+    def same(name):
+        wasm, compiled = translate_inputs()[name]
+        run(name, "64M", [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes, sha256 {hashlib.sha256(compiled).hexdigest()}"], 0)
+
+    names = list(translate_inputs())
+    for name in names:
+        if not name.startswith("DEEP"):
+            same(name)
+    run("BROKEN.WSM", "48M", ["translate: /vol/VOLUME-0000/BROKEN.WSM cannot be compiled:"], 2)
+    run(None, "48M", ["translate: no input called input was handed over"], 2)
+    # What is said when the memory runs out in the middle: to be seen, then to be held to.
+    number += 1
+    steps.append(("run --mem 16M --read VOLUME-0000:MEBI.WSM /bin/translate /vol/VOLUME-0000/MEBI.WSM\r", ["> "]))
+    # Last, as these are the ones that may not end well.
+    for name in names:
+        if name.startswith("DEEP"):
+            same(name)
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
         script.append((expected, typed))
@@ -8068,7 +8103,7 @@ def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB, its inputs on a stick."""
     base = usb_keyboard_machine("x86-full-translate", "full",
                                 "Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
-    return dict(with_memory(base, "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True, timeout=900)
+    return dict(with_memory(base, "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True, timeout=1800)
 
 
 def run_posix(machine, name, log, timeout):
@@ -8096,6 +8131,7 @@ def run_posix(machine, name, log, timeout):
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
         if what == "translate":
             on_stick = {name: wasm for name, (wasm, _) in translate_inputs().items()}
+            on_stick["BROKEN.WSM"] = translate_components.broken()
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)

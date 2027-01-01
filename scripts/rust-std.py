@@ -610,9 +610,9 @@ def self_test():
 
         # The pinned versions.
         for name, other in PINNED_WITH.items():
-            of = [{(p["name"], p["version"]) for p in lock_packages(lock) if "source" in p}
+            of = [{(p["name"], p["version"], p.get("checksum")) for p in lock_packages(lock) if "source" in p}
                   for lock in (os.path.join(HOME, name, "Cargo.lock"), os.path.join(ROOT, other))]
-            assert of[0] <= of[1], f"rust-std/{name}/Cargo.lock has versions {other} has not: {sorted(of[0] - of[1])}"
+            assert of[0] <= of[1], f"rust-std/{name}/Cargo.lock has versions or checksums {other} has not: {sorted(of[0] - of[1])}"
 
         # What was compiled, with its licence.
         packages = {f"path+file://{program}#0.0.0": program}
