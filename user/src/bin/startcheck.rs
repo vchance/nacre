@@ -82,6 +82,7 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
         b"output" => output(start, console, start.args().nth(2).unwrap_or(b"")),
         b"handed" => handed(start, console),
         b"folders" => folders(start, console),
+        b"reading" => reading(start, console),
         b"written" => written(start, console),
         b"notes" => notes(start, console),
         // The block is the parent's words: writing it is to fault.
@@ -565,6 +566,40 @@ fn notes(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Erro
     }
     writeln!(console, "startcheck: noted")?;
     Ok(0)
+}
+
+/// Reads the file named next, in the folder handed over, again and again until a read fails, and says what the failure was: what a program
+/// sees when the stick that holds its folder is pulled out (`docs/design-pearl-sticks.md`, PS2c part 3). Asked of it, it may not hang: the
+/// read after the pull fails, and the program ends by itself with 3; 9 if no read failed in half a minute.
+fn reading(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let Some(grant) = start.handles().find(|h| h.kind == start::kind::PATH).map(|h| h.slot) else {
+        writeln!(console, "startcheck: no folder was handed over")?;
+        return Ok(1);
+    };
+    let name = start.args().nth(2).and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("a");
+    let Ok(mut session) = Session::open(grant) else {
+        writeln!(console, "startcheck: WRONG, no session")?;
+        return Ok(1);
+    };
+    let Ok(file) = session.lookup(ROOT_HANDLE, 0, name) else {
+        writeln!(console, "startcheck: WRONG, {name} is not in the folder")?;
+        return Ok(1);
+    };
+    let asleep = never()?;
+    let mut piece = [0u8; 64];
+    for round in 0..120 {
+        match session.read(file, 0, 0, &mut piece) {
+            Ok(_) if round == 0 => writeln!(console, "startcheck: reading {name}: ok")?,
+            Ok(_) => {}
+            Err(error) => {
+                writeln!(console, "startcheck: the read failed after {round} reads: {error:?}")?;
+                return Ok(3);
+            }
+        }
+        let _ = user::wait_until(asleep, 1, user::clock() + 250_000_000);
+    }
+    writeln!(console, "startcheck: WRONG, no read failed")?;
+    Ok(9)
 }
 
 /// What a program that skips the C library does with a folder it may write

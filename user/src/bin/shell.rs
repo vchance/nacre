@@ -237,6 +237,8 @@ struct Job {
     budget: u64,
     /// The number of its derived grant of folders, taken away when it ends.
     folders: Option<u64>,
+    /// Whether those folders are a Pearl stick's: the grant is of the stick's own file service.
+    pearl: bool,
     /// And of its grant of the stick's.
     on_stick: Option<u64>,
     /// What is kept to remove the hidden files it may leave.
@@ -354,6 +356,8 @@ struct Folders {
     /// What the program opens each as, and whether `--write` gave it, in the
     /// order of the grant's handles.
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
+    /// Whether they are of a Pearl stick's file service and not of the pool's.
+    pearl: bool,
 }
 
 /// The folders of the stick that a program is handed to read: one grant of its
@@ -507,6 +511,8 @@ struct Jobs {
     stale: alloc::vec::Vec<u64>,
     /// As `stale`, of the stick's reader.
     stale_on_stick: alloc::vec::Vec<u64>,
+    /// The grants of ended programs on a Pearl stick's file service.
+    stale_on_pearl: alloc::vec::Vec<u64>,
     /// How many of `jobs` are used.
     running_most: usize,
     /// The last number given.
@@ -981,7 +987,11 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
-                self.stale.extend(job.folders);
+                if job.pearl {
+                    self.stale_on_pearl.extend(job.folders);
+                } else {
+                    self.stale.extend(job.folders);
+                }
                 self.stale_on_stick.extend(job.on_stick);
                 self.jobs[place] = None;
                 self.ended += 1;
@@ -995,6 +1005,11 @@ impl Jobs {
         if !self.off.files_off() {
             self.stale.retain(|&number| !storage::ungrant(number, FILES));
         }
+        // A Pearl stick's service that is gone holds nothing, and one that does not know a number has nothing of it.
+        self.stale_on_pearl.retain(|&number| match user::stick::grant() {
+            None => false,
+            Some(slot) => !storage::ungrant(number, slot),
+        });
         // A reader that does not know one, or that is gone, holds nothing.
         // One that does not answer in a moment is not asked about the rest:
         // the next command asks again.
@@ -1425,6 +1440,7 @@ impl Jobs {
             domain,
             budget,
             folders: start.folders.map(|f| f.number),
+            pearl: start.folders.is_some_and(|f| f.pearl),
             on_stick: start.on_stick.map(|s| s.number),
             notes,
             component: start.component,
@@ -1473,6 +1489,8 @@ impl Jobs {
         // The stick's folders: the volume as it was named, the path there,
         // and what the program opens it as; and the reader they were seen by.
         let (mut stick_folders, mut reader) = (alloc::vec::Vec::new(), None);
+        // A Pearl stick's: the path there, what the program opens it as, the volume's name, and how it was typed.
+        let mut pearl_folders: alloc::vec::Vec<(alloc::string::String, alloc::string::String, alloc::string::String, Option<&str>, &str)> = alloc::vec::Vec::new();
         for (n, path) in launch.reads.iter().copied().flatten().enumerate() {
             let write = launch.writes & (1 << n) != 0;
             let at = At::typed(path);
@@ -1514,7 +1532,23 @@ impl Jobs {
                     there.push((alloc::string::String::from(resolved), write));
                     opened_as.push((opened, write));
                 }
-                Place::Pearl { .. } => return Err(Refusal::Said(PEARL_NOT_FOR_PROGRAMS)),
+                // A Pearl stick's folder is handed over to be read, through the stick's own file service: one grant of it (below). Nothing of
+                // the stick is written, its top is not handed over, and its `.nacre` is not the program's (the shell's name).
+                Place::Pearl { called, .. } => {
+                    if write {
+                        return Err(Refusal::Said(PEARL_READ_ONLY));
+                    }
+                    if self.showing.is_some() {
+                        return Err(Refusal::Said("not yet: folders of a Pearl stick have no policy"));
+                    }
+                    if resolved.is_empty() {
+                        return Err(Refusal::Said("a whole stick is not handed over: name a folder on it"));
+                    }
+                    if console::shell::in_shells(resolved, "") {
+                        return Err(Refusal::Said("a stick's .nacre is not handed over to a program"));
+                    }
+                    pearl_folders.push((alloc::string::String::from(resolved), opened, called, at.volume, at.path));
+                }
                 Place::Stick { called, .. } if write => return Err(self.stick_not_for_programs(&called)),
                 Place::Stick { called, mut session } => {
                     let folder = stick::is_folder(&mut session, at.path);
@@ -1560,7 +1594,36 @@ impl Jobs {
                 showing.store = (launch.writes != 0).then_some(space);
             }
             let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
-            *folders = Some(Folders { capability, number, paths: opened_as });
+            *folders = Some(Folders { capability, number, paths: opened_as, pearl: false });
+        }
+        if let Some((_, _, called, volume, path)) = pearl_folders.first() {
+            // A program holds one file service for all its folders (`posix/libc/src/fd.rs`): the pool's and a stick's are not handed to one.
+            if folders.is_some() {
+                return Err(Refusal::Said("folders of the pool and of a Pearl stick are not handed to one program: a program holds one file service"));
+            }
+            if pearl_folders.iter().any(|(_, _, other, _, _)| other != called) {
+                return Err(Refusal::Said("folders of two sticks are not handed to one program"));
+            }
+            let paths: alloc::vec::Vec<(alloc::string::String, bool)> = pearl_folders.iter().map(|(path, _, _, _, _)| (path.clone(), false)).collect();
+            if nacre_posix::path::twice(paths.iter().map(|(path, _)| path.as_bytes())) {
+                return Err(Refusal::Said("one file or folder is named twice: name it once"));
+            }
+            // The place is made again, so that its capability is newer than any other look at the volumes: the same stick.
+            let place = match volume {
+                Some(name) => self.place(name, path)?,
+                None => self.unnamed()?,
+            };
+            let Place::Pearl { called: now, grant } = place else {
+                return Err(Refusal::Said("the stick was changed: try again"));
+            };
+            if &now != called {
+                return Err(Refusal::Said("the stick was changed: try again"));
+            }
+            self.ungrant();
+            let slot = grant.slot();
+            let (capability, number) = self.attended(|_| storage::grant(&paths, 0, slot).map_err(storage::stick_failure))?;
+            let opened_as = pearl_folders.into_iter().map(|(_, opened, _, _, _)| (opened, false)).collect();
+            *folders = Some(Folders { capability, number, paths: opened_as, pearl: true });
         }
         if let Some(&(volume, path, _)) = stick_folders.first() {
             // The session of the last look was replaced by the reading of any
@@ -2344,7 +2407,7 @@ impl Jobs {
             Place::Pearl { .. } if changes || to.is_some() => return Err(Refusal::Said(PEARL_READ_ONLY)),
             Place::Pearl { grant, .. } => {
                 self.read_names()?;
-                storage::run(command, grant, interrupt, self)
+                storage::run_on_stick(command, grant.slot(), interrupt, self)
             }
             Place::Pool => {
                 if to_stick {
@@ -2400,7 +2463,10 @@ impl Jobs {
         let interrupt = self.interrupt;
         match place {
             // Read through the stick's own file service, written through the pool's: two grants, and nothing is written to the stick.
-            Place::Pearl { grant, .. } => self.attended(|shell| storage::copy(from.path, to, grant, FILES, interrupt, shell)),
+            Place::Pearl { grant, .. } => {
+                let stick = grant.slot();
+                self.attended(|shell| storage::copy(from.path, to, stick, FILES, interrupt, shell))
+            }
             Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, FILES, interrupt, shell)),
             Place::Stick { called, session } => {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
@@ -2642,7 +2708,7 @@ impl System for Jobs {
                             if console::shell::in_shells(at.path.trim_matches('/'), "") {
                                 return Err(Refusal::Said("a program is not started from a stick's .nacre: copy it to the pool"));
                             }
-                            let file = storage::read_program(at.path, grant, interrupt, IMAGE);
+                            let file = storage::read_program(at.path, grant.slot(), interrupt, IMAGE).map_err(storage::stick_failure);
                             let file = file.map_err(|failure| stick::said_on(shell, &alloc::format!("{called}:"), failure))?;
                             from_pearl = true;
                             elsewhere = Some((called, at.path));
@@ -3222,6 +3288,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         handed: alloc::vec::Vec::new(),
         stale: alloc::vec::Vec::new(),
         stale_on_stick: alloc::vec::Vec::new(),
+        stale_on_pearl: alloc::vec::Vec::new(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
         faults,

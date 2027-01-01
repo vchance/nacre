@@ -308,7 +308,32 @@ pub(super) fn open(grant: u64) -> Result<Session, Failure> {
 /// Carries out `command` through `grant`, printing to `out`. `interrupt` is
 /// signalled when Ctrl-C or the attention key is pressed.
 pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
-    let mut session = open(grant)?;
+    run_in(command, grant, interrupt, out, false)
+}
+
+/// [`run`] on a Pearl stick's own file service: a failure of the service is the stick's (pulled out or failed), not the pool's.
+pub fn run_on_stick(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    run_in(command, grant, interrupt, out, true)
+}
+
+/// What a failure of a Pearl stick's own file service says: that the stick is gone or failed. The service's words ("the file system failed",
+/// "restarted") are about the pool.
+pub fn stick_failure(failure: Failure) -> Failure {
+    match failure {
+        Failure::Said(why)
+            if why == RESTARTED || why == unmade(Unmade::Failed, false) || why == unmade(Unmade::Failed, true) || why == NO_ANSWER =>
+        {
+            Failure::Said(STICK_GONE_READING)
+        }
+        other => other,
+    }
+}
+
+const STICK_GONE_READING: &str = "the stick was pulled out or failed: plug it in again to read it";
+const NO_ANSWER: &str = "the file system does not answer";
+
+fn run_in(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write, stick: bool) -> Result<(), Failure> {
+    let mut session = open(grant).map_err(|failure| if stick { stick_failure(failure) } else { failure })?;
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     // Every message names the volume (`docs/design-volumes.md` 7).
     let v = super::volumes::prefix(&mut session, grant);
@@ -336,7 +361,8 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
         FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
         FileCommand::Rename(from, is_folder, to) => rename(&mut session, &v, from.path, is_folder, to, out),
     }
-    .map_err(|failure| explained(&mut session, failure));
+    .map_err(|failure| explained(&mut session, failure))
+    .map_err(|failure| if stick { stick_failure(failure) } else { failure });
     // Whatever was begun and not committed goes with the session.
     let _ = session.close();
     let called = v.strip_suffix(':').unwrap_or_default();
