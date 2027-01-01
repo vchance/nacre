@@ -2389,6 +2389,7 @@ impl Jobs {
             | FileCommand::Keep(at, _) => (at, None),
         };
         let changes = command.changes();
+        let is_rename = matches!(command, FileCommand::Rename(..));
         // The second name first: the session that is kept is then `at`'s.
         let to_stick = match to {
             Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
@@ -2412,13 +2413,16 @@ impl Jobs {
         match place {
             // Only the build of the Pearl stick's writes changes a Pearl stick (`docs/design-pearl-sticks.md` 7.1); the others refuse, as they did.
             Place::Pearl { .. } if !PEARL_WRITES && (changes || to.is_some()) => return Err(Refusal::Said(PEARL_READ_ONLY)),
-            // A rename to a name on another volume is a copy and a remove, which is not done as one.
-            Place::Pearl { .. } if to.is_some() && !to_pearl => return Err(Refusal::Said(ACROSS)),
+            // A rename to a name on another volume, or to one with no volume (the pool's), is a copy and a remove, which is not done as one.
+            Place::Pearl { .. } if is_rename && !(to_pearl && to == at.volume) => return Err(Refusal::Said(ACROSS)),
             Place::Pearl { grant, .. } => {
                 self.read_names()?;
                 storage::run_on_stick(command, grant.slot(), interrupt, self)
             }
             Place::Pool => {
+                if to_pearl && is_rename {
+                    return Err(Refusal::Said(ACROSS));
+                }
                 if to_stick {
                     return Err(Refusal::Said(ACROSS));
                 }

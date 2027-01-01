@@ -342,7 +342,10 @@ pub fn stick_failure(failure: Failure) -> Failure {
     }
 }
 
+#[cfg(feature = "pearl-writes")]
 const STICK_GONE_READING: &str = "the stick was pulled out or failed: plug it in again; what was written in its last seconds may be lost";
+#[cfg(not(feature = "pearl-writes"))]
+const STICK_GONE_READING: &str = "the stick was pulled out or failed: plug it in again to read it";
 const NO_ANSWER: &str = "the file system does not answer";
 
 fn run_in(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write, stick: bool) -> Result<(), Failure> {
@@ -366,7 +369,7 @@ fn run_in(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl W
             file.and_then(|file| show(&mut session, file, &mut stop, out))
         }
         FileCommand::Versions(at) => past::versions(&mut session, at.path, &mut stop, out),
-        FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, &mut stop, out),
+        FileCommand::Restore(at, number) => past::restore(&mut session, at.path, number, &v, grant, stick, &mut stop, out),
         FileCommand::Info(at) => past::info(&mut session, at.path, &mut stop, out),
         FileCommand::Keep(at, on) => keep(&mut session, &v, at.path, on, out),
         FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
@@ -571,8 +574,13 @@ impl<'a> Incoming<'a> {
 
     /// The same, for a file that is to have the marks `marks`.
     pub fn start_marked(parent: &'a str, name: &'a str, grant: u64, marks: u64) -> Result<Self, Failure> {
+        Self::start_on(parent, name, grant, marks, false)
+    }
+
+    /// The same on a service that is a Pearl stick's when `stick`: what it says of itself is then the stick's, and is not kept as the pool's.
+    pub fn start_on(parent: &'a str, name: &'a str, grant: u64, marks: u64, stick: bool) -> Result<Self, Failure> {
         let mut session = open(grant)?;
-        let prefix = super::volumes::prefix(&mut session, false);
+        let prefix = super::volumes::prefix(&mut session, stick);
         match Self::begin(&mut session, parent, name, marks) {
             Ok((dir, temporary, file, txn)) => {
                 Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
@@ -949,7 +957,7 @@ pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, to_stick: 
             return Err(Failure::Said("interrupted"));
         }
         on_source = false;
-        let mut incoming = match Incoming::start_marked(folder, name, grant, stat.marks & mark::NO_HISTORY) {
+        let mut incoming = match Incoming::start_on(folder, name, grant, stat.marks & mark::NO_HISTORY, to_stick) {
             Err(Failure::Kept) => return Err(say_kept(out, &v, folder, name)),
             started => started?,
         };
