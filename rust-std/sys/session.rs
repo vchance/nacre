@@ -245,8 +245,13 @@ fn refused(failure: Failure) -> Refused {
     }
 }
 
-/// Where a stick session's buffer is mapped: a program has one such session at a time (`user/src/stick.rs`, `AT`).
+/// Where a stick session's buffer is mapped, as an offset from the windows' start: a program has one such session at a time
+/// (`user/src/stick.rs`, `AT`).
 const STICK_AT: usize = 0xe900_0000;
+
+fn stick_at() -> usize {
+    windows() + STICK_AT
+}
 
 /// What carries the calls on a stick's reader: the calls and the buffer, as `user/src/stick.rs` has them. The buffer is this
 /// program's own memory, so that a reader that dies takes nothing from under it; what the reader put in it is copied out once
@@ -260,7 +265,7 @@ fn stick_link(endpoint: u64) -> Result<StickShared, rt::Error> {
     let memory = rt::allocate(stick::PAGES)?;
     // The drop gives the memory back if the map fails.
     let shared = StickShared { endpoint, memory };
-    rt::map(memory, STICK_AT)?;
+    rt::map(memory, stick_at())?;
     Ok(shared)
 }
 
@@ -284,16 +289,16 @@ impl StickLink for StickShared {
 
     fn put(&mut self, from: &[u8]) {
         let len = from.len().min(stick::BUFFER);
-        // SAFETY: the buffer is `BUFFER` bytes of this program's own memory, mapped at `STICK_AT` as long as `self` is, and
+        // SAFETY: the buffer is `BUFFER` bytes of this program's own memory, mapped at `stick_at()` as long as `self` is, and
         // `from` is not part of it.
-        unsafe { crate::ptr::copy_nonoverlapping(from.as_ptr(), STICK_AT as *mut u8, len) };
+        unsafe { crate::ptr::copy_nonoverlapping(from.as_ptr(), stick_at() as *mut u8, len) };
     }
 
     fn take(&mut self, into: &mut [u8]) {
         fence(Acquire);
         let len = into.len().min(stick::BUFFER);
         // SAFETY: as in `put`, read this time.
-        unsafe { crate::ptr::copy_nonoverlapping(STICK_AT as *const u8, into.as_mut_ptr(), len) };
+        unsafe { crate::ptr::copy_nonoverlapping(stick_at() as *const u8, into.as_mut_ptr(), len) };
     }
 }
 
