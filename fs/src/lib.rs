@@ -32,6 +32,8 @@ mod ops;
 mod paged;
 mod runs;
 mod store;
+#[cfg(feature = "stick")]
+pub mod stick;
 mod tree;
 
 pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
