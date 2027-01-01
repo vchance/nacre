@@ -17,6 +17,8 @@ library source is in the repository.
   rust-std.py deny             cargo-deny, by rust-std/deny.toml: the advisories
                                of the library's lock and, for every program, its
                                advisories, licences, bans and sources
+  rust-std.py notices DIR OUT  build the program in DIR and write the licence texts of every outside crate it compiled, and of the
+                               standard library, to the file OUT; a crate with no licence file ends it
   rust-std.py digest           the digest of rust-src's library/ (to raise the pin)
   rust-std.py self-test        the checks of this script on made-up builds
 
@@ -597,6 +599,79 @@ def verify(tests=False):
         raise SystemExit("what was compiled is not what crates.io has:\n" + "\n".join(wrong))
 
 
+LICENCE_FILE = re.compile(r"^(LICENSE|LICENCE|COPYING|COPYRIGHT|UNLICENSE|NOTICE)([-_.].*)?$", re.I)
+
+
+def source_of(folder):
+    """(the git commit the crate's archive records in `.cargo_vcs_info.json`, the repository its manifest states or None), or None if the
+    archive records no commit."""
+    try:
+        sha = json.loads(read(os.path.join(folder, ".cargo_vcs_info.json")))["git"]["sha1"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    said = re.search(r'(?m)^repository = "https://([^/"]+/[^/"]+/[^/"]+)', read(os.path.join(folder, "Cargo.toml")))
+    return sha, (said[1].removesuffix(".git") if said else None)
+
+
+def choose_lender(source, lenders):
+    """The lender (an item of `lenders`: (source, crate, version, folder)) whose text a crate with no licence file of the given `source` takes:
+    the same commit, and the same repository where both state one (a crate that states none cannot contradict; a commit is of one repository).
+    None if there is none, and then the build ends."""
+    if source is None:
+        return None
+    for lender in lenders:
+        if lender[0] is not None and lender[0][0] == source[0] and (lender[0][1] == source[1] or None in (lender[0][1], source[1])):
+            return lender
+    return None
+
+
+LIBRARY_NOTICE = "COPYRIGHT-library.html"
+
+
+def notices(program):
+    """The licence texts that go with a program built from `program`: one block for each outside crate it compiled (the licence it
+    states, and every file of its folder that is a licence or a notice), then the standard library's (MIT OR Apache-2.0). A crate with no
+    such file takes the text of a crate of the same commit (and repository), says so, and the loan is printed; a crate with none anywhere
+    is an error: nothing is handed out without its text."""
+    _, packages = build(program)
+    blocks, missing = [], []
+    compiled = sorted(outside(program, packages).items())
+
+    def files_of(folder):
+        return sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
+
+    lenders = [(source_of(folder), name, version, folder) for (name, version), folder in compiled if files_of(folder)]
+    for (name, version), folder in compiled:
+        files, source, note = files_of(folder), folder, ""
+        if not files:
+            lender = choose_lender(source_of(folder), lenders)
+            if lender:
+                source, files = lender[3], files_of(lender[3])
+                note = f" (the archive holds no licence file; the text of {lender[1]} {lender[2]}, packaged from the same commit {lender[0][0]})"
+                print(f"notices: {name} {version} takes the text of {lender[1]} {lender[2]} (commit {lender[0][0]}, repository {lender[0][1]})", flush=True)
+        if not files:
+            missing.append(f"{name} {version}")
+            continue
+        blocks.append(f"=== {name} {version}: {licence(folder)}{note}\n\n" + "\n".join(f"--- {f}\n{read(os.path.join(source, f)).strip()}\n" for f in files))
+    library = rust_src()
+    sysroot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(library)))))
+    found = {}
+    for folder in (os.path.join(sysroot, "share", "doc", "rust"), os.path.dirname(library), library):
+        if os.path.isdir(folder):
+            for f in sorted(os.listdir(folder)):
+                # COPYRIGHT.html is the compiler's and the documentation's (17 MB): the library's own is COPYRIGHT-library.html.
+                if LICENCE_FILE.match(f) and f != "COPYRIGHT.html" and os.path.isfile(os.path.join(folder, f)):
+                    found.setdefault(f, os.path.join(folder, f))
+    if LIBRARY_NOTICE not in found:
+        missing.append(f"the Rust standard library ({LIBRARY_NOTICE} is not in the toolchain)")
+    if missing:
+        raise SystemExit("no licence text for: " + "; ".join(missing))
+    blocks.append("=== the Rust standard library (`core`, `alloc`, `std`, compiler_builtins): MIT OR Apache-2.0. It is in every program made with Rust "
+                  "here: this one, the WebAssembly runner and the Rust parts of the others.\n\n"
+                  + "\n".join(f"--- {f}\n{read(path).strip()}\n" for f, path in sorted(found.items())))
+    return "Licence texts of the outside code in this program (made by scripts/rust-std.py notices).\n\n" + "\n".join(blocks)
+
+
 def deny():
     found = programs()
     check_config()
@@ -626,6 +701,14 @@ def check_sources():
 def self_test():
     """What must be refused is."""
     check_sources()
+    # Who may lend a licence text: the same commit, and the same repository where both state one; nobody else.
+    lenders = [(("a1", "github.com/o/r"), "bforest", "1", "/x"), (("b2", None), "plain", "2", "/y")]
+    assert choose_lender(("a1", "github.com/o/r"), lenders) == lenders[0]
+    assert choose_lender(("a1", None), lenders) == lenders[0]
+    assert choose_lender(("a1", "github.com/o/other"), lenders) is None
+    assert choose_lender(("zz", "github.com/o/r"), lenders) is None
+    assert choose_lender(("b2", "github.com/x/y"), lenders) == lenders[1]
+    assert choose_lender(None, lenders) is None and choose_lender(("a1", None), []) is None
     def refused(check, *args):
         try:
             check(*args)
@@ -788,7 +871,7 @@ def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
     if what == "self-test":
         return self_test()
-    if what not in ("digest", "prepare", "build", "verify", "deny"):
+    if what not in ("digest", "prepare", "build", "verify", "deny", "notices"):
         raise SystemExit(__doc__)
     with locked():
         if what == "digest":
@@ -801,6 +884,13 @@ def main():
             print(made)
         elif what == "deny":
             deny()
+        elif what == "notices":
+            if len(sys.argv) != 4:
+                raise SystemExit(__doc__)
+            text = notices(os.path.abspath(sys.argv[2]))
+            with open(sys.argv[3], "w", encoding="utf-8") as f:
+                f.write(text)
+            print(f"{sys.argv[3]}: {len(text)} characters")
         else:
             if sys.argv[2:] not in ([], ["--tests"]):
                 raise SystemExit(__doc__)
