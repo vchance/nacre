@@ -484,7 +484,7 @@ kernel that holds other hashes refusing the same start).
 
 | Point | State after T1 to T4 | Next |
 |---|---|---|
-| Core modules, WASI 0.1 | **Refused.** `translate` compiles components (`precompile_component`) and the runner runs components. Most `.wasm` made by `wasm32-wasip1`, wasi-sdk C, TinyGo, Lua and SQLite builds are core modules **[G]** | **T5**, when `wasi-01` (another agent, being built) gives the host. The shell adds `Plain { component: false }` to the same path; the translator picks `precompile_module` by the header (`01 00 00 00` against `0d 00 01 00`); `translate/src/count.rs` is to be checked for modules; the store needs no change (the copy says which it is) |
+| Core modules, WASI 0.1 | **Refused until T5, which is built (see "As built in T5").** `translate` compiles components (`precompile_component`) and the runner runs components. Most `.wasm` made by `wasm32-wasip1`, wasi-sdk C, TinyGo, Lua and SQLite builds are core modules **[G]** | **T5**, when `wasi-01` (another agent, being built) gives the host. The shell adds `Plain { component: false }` to the same path; the translator picks `precompile_module` by the header (`01 00 00 00` against `0d 00 01 00`); `translate/src/count.rs` is to be checked for modules; the store needs no change (the copy says which it is) |
 | WASI 0.2 | Not taken; only 0.3 **[R]** `design-wasm-programs.md` section 4 | With the adapter, as decided |
 | A name without a path | `run tool.wasm` finds nothing: a bare name is an image program (`embedded`); a file is `run /bin/tool.wasm`. Same for every file program today | Not a wasm matter: the same gap as for any file. The store is keyed by content, so any future naming works unchanged |
 | `list`, `end`, `access`, Ctrl-C, exit codes, `--mem/--read/--write` | Same as a compiled component (part 3) | none |
@@ -506,6 +506,17 @@ Lines are **[G]**, counted from the size of the comparable pieces (`linker/src/l
 | **T3 translate in `run`** | The arm `File::Plain { component: true }` in `launch`: the checks of section 5 first, the translator in the job's place with the **same** object, Ctrl-C, the 10-minute limit, the first-start lines, the keep, then the component path as today. `Output` without a path. Sentences of section 4. With way C (section 7): both files read from `.nacre/wasm-*` and started only against the image's hashes, the translator with no console and a larger stack like `tls` (about 250 of the 900) | 900 | Host tests of the choice of `--mem`, the sentences; `nacre_start::wasm` tests for the new `Plain` use | `x86-full-translate-run`: first start translates and keeps, the second is fast and prints its time; a broken file; Ctrl-C typed; `--mem` too large is refused **before** translating; a pool too full to keep (the run goes on); a restart keeps the entry; a `.wasm` from a stick; the translator replaced within the boot (said). **An extra line prints the time of each fast start**, to settle 3.2 | none |
 | **T4 policies** | `policy allow` and a remembered start for a plain component, the `runner` line; the same refusals after an update (a boot that changes the runner) | 150 | the existing `policies` tests, extended | `x86-full-wasm-policy` extended | D2 |
 | **T5 core modules** | `precompile_module` in `translate` by the header, the shell's `Plain { component: false }`, the runner's module path from `wasi-01` | 250 in this stage (the runner's part is `wasi-01`'s) | as `x86-full-translate` with a module | `x86-full-translate-run` with a wasip1 `.wasm` | D6 |
+
+**As built in T5 (2027-01-01).** The translator already picked `precompile_module` or `precompile_component` by the header itself
+(`rust-std/translate`), and the runner already ran a compiled module (`wasi-01`, `wasi-02`, `wasi-03`); what was left is the shell. The arm of
+`launch` is `Plain { component }` for both kinds, and the same start screen, policy and 8 MiB default apply. The kind is part of what a kept copy
+must be: after its size and SHA-256, `nacre_start::wasm::copy_is_of_kind` says it is compiled for this Wasmtime and processor **and of the kind of
+the source** (and the same is asked of a fresh translation), so a module is never started as a component, nor the other way round, whatever the
+list says; no new field in the store, since the kind follows from the bytes the key hashes. A core module that exports no `_start` is a library:
+`module_exports_start` reads the export section (every length checked) and the shell says so before anything is translated or kept. A module that
+asks for what WASI 0.1 does not give is named, all of it, by the runner at its start (its translation is kept like any other's). Tests: host
+(`start/tests/wasm_file.rs`: the kind check on copies of the other kind, the export reader on cut and false bytes) and the boot
+`x86-full-translate-module`.
 
 Total about 2,300 lines of code here plus tests; about 2,700 with them. **Each PR is useful alone** (T1 and T2 change nothing a
 person sees but `translation list`; T3 is the feature).

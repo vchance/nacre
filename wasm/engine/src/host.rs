@@ -1,12 +1,11 @@
-//! Loading a compiled component and giving it what a policy gives. Part 2a: the monotonic clock, and the random numbers that are
-//! not meant for secrets. What is not given is a plain refusal when called: every import the component has that is not defined here
+//! Loading a compiled component and giving it what a policy gives. Part 2a: the monotonic clock, and the random numbers of
+//! Nacre's generator. What is not given is a plain refusal when called: every import the component has that is not defined here
 //! (or by the caller) becomes a trap that names it (`define_unknown_imports_as_traps`), and the runner goes on.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use wasmtime::component::{Accessor, Component, Instance, Linker};
 use wasmtime::{Engine, Error, Result, Store};
@@ -14,7 +13,7 @@ use wasmtime::{Engine, Error, Result, Store};
 use crate::cli::{Cli, Exit, add_cli};
 use crate::filesystem::{Fs, add_filesystem};
 use crate::exec::{Pause, block_on};
-use crate::now;
+use crate::{hooks, now};
 
 /// The interfaces given, without version. The version is the one the component names, as long as it is a 0.3 one: a component
 /// built against another release of 0.3 (the release candidates have dates in them) asks for another name, and this lets it start
@@ -22,41 +21,47 @@ use crate::now;
 const MONOTONIC: &str = "wasi:clocks/monotonic-clock@0.3.";
 const INSECURE: &str = "wasi:random/insecure@0.3.";
 const INSECURE_SEED: &str = "wasi:random/insecure-seed@0.3.";
+const RANDOM: &str = "wasi:random/random@0.3.";
 /// The most bytes a component may ask for at once.
 const MOST: u64 = 64 << 10;
 
-/// The state of the generator for numbers that are not for secrets (`wasi:random/insecure`): splitmix64, seeded from the
-/// monotonic clock and the address of a static the first time. Anyone can predict it; that is what "insecure" says. The secret
-/// generator (`wasi:random/random`) is not given: it needs the capability the permission file's stage 2 lends.
-static WEAK: AtomicU64 = AtomicU64::new(0);
+// Every number a component gets from `wasi:random` (the secret generator and the "insecure" one; its seed too, but see `seed`) comes from Nacre's generator
+// (`Hooks::random`, which fills the whole buffer or says it could not) and from nothing else, the owner's decision of 2027-01-01: no number
+// that can be guessed, so if there is no generator or it fails the call is an error, a trap that names what happened.
 
-fn weak() -> u64 {
-    let mut seed = WEAK.load(Relaxed);
-    if seed == 0 {
-        seed = now() ^ (core::ptr::addr_of!(WEAK) as u64).rotate_left(32) | 1;
-    }
-    seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    WEAK.store(seed, Relaxed);
-    let mut z = seed;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
+const NO_GENERATOR: &str = "this program asked for random numbers, and Nacre has no generator ready to give them";
 
-fn weak_bytes(len: u64) -> Result<Vec<u8>> {
-    if len > MOST {
-        return Err(Error::msg("more random bytes asked for at once than the runner gives"));
+/// Up to `len` bytes from the generator, whole or an error: WASI 0.3's `max-len` allows fewer than asked for (a short read), so more than
+/// `MOST` is cut to it, and 0 is an empty list that never asks the generator (the WIT says it must not trap).
+fn draw(len: u64) -> Result<Vec<u8>> {
+    let len = len.min(MOST) as usize;
+    let mut out = alloc::vec![0u8; len];
+    if len != 0 && !(hooks().random)(&mut out) {
+        return Err(Error::msg(NO_GENERATOR));
     }
-    let mut out = Vec::with_capacity(len as usize);
-    while (out.len() as u64) < len {
-        out.extend_from_slice(&weak().to_le_bytes());
-    }
-    out.truncate(len as usize);
     Ok(out)
 }
 
-/// The monotonic clock of `wasi:clocks` and the insecure random numbers of `wasi:random`, under the names in `imports` (those of
-/// the component about to be linked). Nothing else: not the date and time, not the secret generator (they are refused when called).
+/// The seed for a hash map (`get-insecure-seed`): the WIT says it "may even be entirely deterministic", and Rust's `std` for WASI 0.3 takes
+/// its `HashMap` keys from it, so a trap here would end every component with a map on a machine with no generator. So: the generator's
+/// numbers when it gives them, otherwise the monotonic clock and a constant: **no secret**, they only slow down an attacker's chosen
+/// collisions, as `rust-std/sys/random.rs` does for Nacre's own `std`. No address of the runner is in it.
+fn seed() -> (u64, u64) {
+    if let Ok(bytes) = draw(16)
+        && let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(&bytes[..8]), <[u8; 8]>::try_from(&bytes[8..]))
+    {
+        return (u64::from_le_bytes(a), u64::from_le_bytes(b));
+    }
+    (now(), 0x9E37_79B9_7F4A_7C15)
+}
+
+fn draw_u64() -> Result<u64> {
+    let bytes = draw(8)?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| Error::msg(NO_GENERATOR))?))
+}
+
+/// The monotonic clock of `wasi:clocks` and the random numbers of `wasi:random` (the secret generator and the insecure one from Nacre's
+/// generator, the seed too when there is one: see `seed`), under the names in `imports` (those of the component about to be linked). Nothing else: not the date and time.
 pub fn add_clocks_and_random(linker: &mut Linker<()>, imports: &[String]) -> Result<()> {
     for name in imports {
         if name.starts_with(MONOTONIC) {
@@ -76,11 +81,15 @@ pub fn add_clocks_and_random(linker: &mut Linker<()>, imports: &[String]) -> Res
                 })
             })?;
         } else if name.starts_with(INSECURE_SEED) {
-            linker.instance(name)?.func_wrap("get-insecure-seed", |_, (): ()| Ok(((weak(), weak()),)))?;
+            linker.instance(name)?.func_wrap("get-insecure-seed", |_, (): ()| Ok((seed(),)))?;
         } else if name.starts_with(INSECURE) {
             let mut insecure = linker.instance(name)?;
-            insecure.func_wrap("get-insecure-random-bytes", |_, (len,): (u64,)| Ok((weak_bytes(len)?,)))?;
-            insecure.func_wrap("get-insecure-random-u64", |_, (): ()| Ok((weak(),)))?;
+            insecure.func_wrap("get-insecure-random-bytes", |_, (len,): (u64,)| Ok((draw(len)?,)))?;
+            insecure.func_wrap("get-insecure-random-u64", |_, (): ()| Ok((draw_u64()?,)))?;
+        } else if name.starts_with(RANDOM) {
+            let mut random = linker.instance(name)?;
+            random.func_wrap("get-random-bytes", |_, (len,): (u64,)| Ok((draw(len)?,)))?;
+            random.func_wrap("get-random-u64", |_, (): ()| Ok((draw_u64()?,)))?;
         }
     }
     Ok(())

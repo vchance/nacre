@@ -7,7 +7,7 @@ world probe {
 
   // Three readings of the monotonic clock around a wait of 20 ms: before, just before the wait, after.
   export clocks: async func() -> list<u64>;
-  // Two insecure random numbers, the seed's two words, and the length of 16 random bytes: five numbers.
+  // Two insecure random numbers, the seed's two words, and the length of 16 insecure bytes, a random number, the lengths of 16, 0 and 100 KiB random bytes: nine numbers.
   export random: func() -> list<u64>;
   // The date and time, which the runner does not give: calling this must trap, and nothing more.
   export wall: func(unused: u32) -> u32;

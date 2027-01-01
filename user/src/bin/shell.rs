@@ -2694,10 +2694,11 @@ impl System for Jobs {
                             showing.runner = true;
                         }
                     }
-                    nacre_start::wasm::File::Plain { component: true } => {
+                    // A component (WASI 0.3) or a core module (WASI 0.1): both are translated, kept and started by the runner, told by their bytes.
+                    nacre_start::wasm::File::Plain { component } => {
                         // Every refusal that needs no work, and the runner, before anything is translated or kept.
                         plain_run = true;
-                        plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages)?);
+                        plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages, component)?);
                         runner = Some(shell.read_wasm_tool(RUNNER, true)?);
                         // A policy pins what is really started: the `.wasm` by its own hash (above), and the runner and translator of this Nacre by the
                         // one value of both (`wasm_run::pin`). The runner was just read and is the image's (`read_wasm_tool`); the translator is the
@@ -2707,9 +2708,6 @@ impl System for Jobs {
                             showing.pin = wasm_run::pin();
                             showing.tools = wasm_run::tool_paths();
                         }
-                    }
-                    nacre_start::wasm::File::Plain { component: false } => {
-                        return Err(shell.cannot(format_args!("{}", nacre_start::wasm::PLAIN_MODULE)));
                     }
                     nacre_start::wasm::File::Native | nacre_start::wasm::File::Other => {
                         // Those of the owner's list first: they may need the system's.
