@@ -96,7 +96,9 @@ default [name]       the volume of a path with no name, until the next start
 
 /// And where there is a clock to read and set.
 const DATE_HELP: &str = "date                 the time, where it came from, and how often it was set
-date set <day> <time>  set the time (UTC) until the next start: date set 2027-03-01 12:00:00
+date set <day> <time>  set the time (in your zone, else UTC), until the next start
+date zone [+01:00|none]  the zone times are shown in; change it with daylight saving
+date hardware [local|utc|none]  what the machine's clock keeps (local: Windows)
 ";
 
 /// And where the kernel's lines are kept.
@@ -612,8 +614,13 @@ pub enum NetCommand<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateCommand {
     Show,
-    /// The time to set, in seconds since 1970 (UTC).
+    /// The time to set, in seconds since 1970, as if the zone were UTC: the
+    /// shell takes the zone from it.
     Set(u64),
+    /// Show the zone, or give one (`Some(None)`: none).
+    Zone(Option<Option<i16>>),
+    /// Show or say whether the machine's clock keeps local time.
+    Hardware(Option<Option<bool>>),
 }
 
 /// What the name of a file on its way begins with: a `copy` or a `fetch` takes
@@ -673,6 +680,8 @@ pub enum ParseError {
     Name,
     /// Not a day and a time in the form `date set` takes.
     Date,
+    /// Not a zone `date zone` takes.
+    Zone,
     /// A `/` at the end of what is to be a file.
     Slash,
     /// A name that begins with [`INCOMING`] for a file to be made.
@@ -735,7 +744,8 @@ impl ParseError {
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 64M",
-            ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
+            ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (the year 1970 to 2261)",
+            ParseError::Zone => "not a zone; date zone +01:00, -05:30, utc or none",
         }
     }
 }
@@ -916,6 +926,18 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
                 };
                 Command::Date(DateCommand::Set(crate::date::parse(day, time).ok_or(ParseError::Date)?))
             }
+            Some("zone") => Command::Date(DateCommand::Zone(match words.next() {
+                None => None,
+                Some("none") => Some(None),
+                Some(zone) => Some(Some(crate::date::parse_zone(zone).ok_or(ParseError::Zone)?)),
+            })),
+            Some("hardware") => Command::Date(DateCommand::Hardware(match words.next() {
+                None => None,
+                Some("none") => Some(None),
+                Some("local") => Some(Some(true)),
+                Some("utc") => Some(Some(false)),
+                Some(_) => return Err(ParseError::Unknown),
+            })),
             Some(_) => return Err(ParseError::Unknown),
         },
         "network" => Command::Net(NetCommand::Address),
