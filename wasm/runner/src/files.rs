@@ -462,6 +462,12 @@ pub fn folders(start: Option<&nacre_start::Start<'_>>) -> Result<Arc<Fs>, String
 
 /// As [`folders`], for a program that is also handed files by these names (the component of `wasm-run`).
 pub fn folders_but(start: Option<&nacre_start::Start<'_>>, handed: &[&str]) -> Result<Arc<Fs>, String> {
+    let (volume, roots) = folder_parts(start, handed)?;
+    Fs::new(volume, roots)
+}
+
+/// The folders of the run as the engine takes them, for either host: the service's session, and each folder by its handle.
+pub fn folder_parts(start: Option<&nacre_start::Start<'_>>, handed: &[&str]) -> Result<(Box<dyn Volume + Send>, Vec<Root>), String> {
     let mut given: Vec<(String, bool, u64)> = Vec::new();
     for h in start.iter().flat_map(|s| s.handles()) {
         match h.kind {
@@ -477,9 +483,9 @@ pub fn folders_but(start: Option<&nacre_start::Start<'_>>, handed: &[&str]) -> R
         }
     }
     let Some(&(_, _, grant)) = given.first() else {
-        return Fs::new(Box::new(Nothing), Vec::new());
+        return Ok((Box::new(Nothing), Vec::new()));
     };
     let session = Session::open(grant).map_err(|e| alloc::format!("the folders could not be opened ({e:?})"))?;
     let roots = given.into_iter().enumerate().map(|(n, (name, write, _))| Root { name, handle: n as u64 + 1, write }).collect();
-    Fs::new(Box::new(Served { grant, session, epoch: 1, room: vec![0; BUFFER], last: None, lost: false }), roots)
+    Ok((Box::new(Served { grant, session, epoch: 1, room: vec![0; BUFFER], last: None, lost: false }), roots))
 }
