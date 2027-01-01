@@ -1031,6 +1031,21 @@ fn translation_commands() {
 }
 
 #[test]
+fn memory_counts_as_asked_for_when_a_person_asked_or_confirmed_it() {
+    use console::shell::counts_as_asked as counts;
+    // (component, memory named, by a policy, confirmed)
+    assert!(counts(false, true, false, false), "--mem on the line");
+    assert!(counts(false, true, true, true), "a permission file's memory, confirmed");
+    assert!(counts(true, true, true, true));
+    assert!(!counts(false, true, true, false), "a file's memory that nobody confirmed does not claim what is kept");
+    assert!(!counts(true, true, true, false));
+    assert!(counts(true, false, false, false), "a component with no memory has its 8 MiB counted");
+    assert!(counts(true, false, true, true));
+    assert!(!counts(false, false, false, false), "a program with no memory named is not asked for");
+    assert!(!counts(false, false, true, true));
+}
+
+#[test]
 fn the_generator_is_for_programs_a_person_runs_and_not_the_translator() {
     use console::shell::is_given_the_generator as given;
     assert!(given(true, true, true));

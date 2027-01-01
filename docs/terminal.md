@@ -292,7 +292,7 @@ name. It is tied to this attachment: once the stick has been out, nothing falls 
 `run /bin/x.cwasm ARGS` starts a compiled WebAssembly component the way it starts any program, told by the file's content and not
 its name: the shell starts `/bin/wasm-run` (a fixed place in the pool, hashed at each start) and hands it the component as a file.
 The component has the options and exactly the rights of that run, no more than a native program, and is never called sandboxed.
-It is given 8 MiB, the least that runs one, when `--mem` is not typed (and a policy file says no `memory`); `--mem` with less is refused, with a larger component it needs more; on a machine with a 64 MiB shell those 8 MiB are counted as `--mem` is, under `--policy` too when the policy names no memory (the question shows "8 MiB, as the policy names none"); what a policy itself names does not count. Its name is the one in `list`, `end` and the "exited with code" line, and the exit code
+It is given 8 MiB, the least that runs one, when `--mem` is not typed (and a policy file says no `memory`); `--mem` with less is refused, with a larger component it needs more; on a machine with a 64 MiB shell those 8 MiB are counted as `--mem` is, under `--policy` too when the policy names no memory (the question shows "8 MiB, as the policy names none"); what a policy names counts the same once the person has confirmed the file (a yes to the screen that shows it, or `policy allow`), at most 16 MiB. Its name is the one in `list`, `end` and the "exited with code" line, and the exit code
 2147483137 is the runner's refusal (`docs/design-wasm-programs.md`, part 3). A `--policy` may not let it write over `/bin`.
 
 `alias photos NACRE-4F2A` gives a volume a name of the owner's, used wherever the made one is; `alias` lists them and
@@ -318,10 +318,9 @@ fs.write = ["/out"]
 
 [limits]
 memory = "8MiB"            # 64 KiB to 16 MiB; without it, 2 MiB. More: `run --mem`
-                           # on a shell with 64 MiB this memory is not "asked for": most of the shell's memory is kept for programs
-                           # started with --mem (a file's word does not claim it), so with a line here the start can be refused
-                           # with "no room". Leave the line out and `policy allow` it again (a remembered start reads the kept copy of
-                           # the file; a WebAssembly component then gets 8 MiB, counted), or give --mem, which starts it without the policy.
+                           # on a shell with 64 MiB most of the memory is kept for programs "asked for" (--mem). This line counts
+                           # as asked for once you have confirmed the file (a yes to the screen that shows the amount, or a program
+                           # allowed with `policy allow`); a file that is only found, or changed since, is refused before it starts.
 
 [determinism]
 enabled = false            # must be there

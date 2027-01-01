@@ -695,8 +695,9 @@ included. A program started without `--mem` starts only if what is kept and not
 yet taken would still be free beside it. So it may start where a shell of 16 MiB
 would refuse it, because the running programs that were asked for took nothing
 from the 16. The TLS helper's 2 MiB is not checked in this way. A policy file's
-`memory` is not the person's asking: it counts as not asked for, and stays at
-16 MiB at most.
+`memory` counts as asked for once the person has confirmed that file (a yes to
+the screen that shows the amount, or an entry of `policy allow` whose pins
+match), as `--mem` does, and stays at 16 MiB at most.
 
 A budget is taken from its parent when it is split, so a program that was let
 start has its memory until it ends; a shortage is said at the start. The
