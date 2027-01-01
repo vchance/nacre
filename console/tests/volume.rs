@@ -177,3 +177,22 @@ fn the_same_eight_digits_of_two_identities_get_numbers() {
         assert_eq!(find(&volumes, name), Found::One(at), "{name}");
     }
 }
+
+/// A copy of a pool, on a stick or not, is found whichever order the volumes come in, and a volume is never its own twin.
+#[test]
+fn a_volume_with_the_identifier_of_another_is_its_twin_in_either_order() {
+    use console::volume::twin;
+    let (pool, stick) = (Identity::Pool { pool: [5; 16], number: 0 }, Identity::StickPool { pool: [5; 16], number: 0 });
+    let (other, number) = (Identity::StickPool { pool: [6; 16], number: 0 }, Identity::StickPool { pool: [5; 16], number: 1 });
+    for order in [[named(pool, b"x"), named(stick, b"x")], [named(stick, b"x"), named(pool, b"x")]] {
+        assert!(twin(&order, 0) && twin(&order, 1));
+        // The names are the same digits, and are told apart by the mark.
+        assert_eq!(said(&order).len(), 2);
+    }
+    assert!(!twin(&[named(pool, b"x")], 0));
+    assert!(!twin(&[named(pool, b"x"), named(other, b"x"), named(number, b"x")], 0));
+    assert!(!twin(&[named(fat(1, None), b"x"), named(fat(1, None), b"x")], 0));
+    assert!(!twin(&[], 0));
+    // A stick's pool has the name the same pool had before sticks had a kind of their own.
+    assert_eq!(said(&[named(stick, b"")]), said(&[named(pool, b"")]));
+}
