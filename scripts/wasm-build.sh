@@ -64,7 +64,9 @@ if [ "${WASM_TOOLS:-}" = 1 ]; then
       if (cd "$root/wasm-guests" && CARGO_TARGET_DIR="$made/target" cargo install --locked --path "$dir" --root "$made/$name" --target wasm32-wasip1 $flags \
           && cd "$root/wasm-tools" && ./target/release/nacre-wasm-compile "$made/$name/bin/$name.wasm" "$out/tools/$name.cwasm") < /dev/null > "$out/tools/$name.refused" 2>&1; then
         rm -f "$out/tools/$name.refused"
+        echo "known tool $name: $(wc -c < "$made/$name/bin/$name.wasm") bytes -> $(wc -c < "$out/tools/$name.cwasm") bytes" >&2
       else
+        echo "known tool $name was not built: $(tail -n 5 "$out/tools/$name.refused")" >&2
         rm -f "$out/tools/$name.cwasm"
       fi
     done < "$made/list"
