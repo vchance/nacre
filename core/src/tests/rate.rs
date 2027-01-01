@@ -135,3 +135,28 @@ fn the_apic_must_agree_as_well() {
     assert!(matches!(choose(&[Some(a), Some(b)], 1_000), Verdict::Disagreed { .. }));
     assert!(matches!(choose(&[Some(a), Some(b)], 30_000), Verdict::Agreed { .. }));
 }
+
+fn counters(a: u64, b: u64) -> [Option<Rates>; 2] {
+    [Some(Rates { counter_hz: a, apic_hz: 62_500_000 }), Some(Rates { counter_hz: b, apic_hz: 62_500_000 })]
+}
+
+#[test]
+fn the_mean_is_exact_at_the_bound() {
+    // 1,000 ppm apart at a bound of 1,000: agreed, and the mean of the two, not the first.
+    match choose(&counters(1_000_000, 999_000), 1_000) {
+        Verdict::Agreed { rates, passes, ppm } => {
+            assert_eq!((rates.counter_hz, rates.apic_hz, passes, ppm), (999_500, 62_500_000, 2, 1_000));
+        }
+        other => panic!("{other:?}"),
+    }
+    // 1,001 ppm: not agreed, and the lower of the two is the middle one.
+    match choose(&counters(1_000_000, 998_999), 1_000) {
+        Verdict::Disagreed { rates, valid, passes } => assert_eq!((rates.counter_hz, valid, passes), (998_999, 2, 2)),
+        other => panic!("{other:?}"),
+    }
+    // Two odd rates: the mean rounds down.
+    match choose(&counters(1_000_001, 1_000_003), 1_000) {
+        Verdict::Agreed { rates, .. } => assert_eq!(rates.counter_hz, 1_000_002),
+        other => panic!("{other:?}"),
+    }
+}

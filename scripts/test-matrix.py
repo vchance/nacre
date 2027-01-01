@@ -7165,17 +7165,18 @@ def run_shell_date(machine, name, log, timeout):
 
 
 def clock_rate_machine():
-    """How fast the guest's clock runs against the host's: 36 readings of the shell's `date`, 5 s apart by the host's clock, fitted by a line
-    over 182 s, on two boots. The kernel measures its counter's frequency at each boot (`calibrate`, `nacre_core::rate`); a counter taken
+    """How fast the guest's clock runs against the host's: 42 readings of the shell's `date`, about 4.4 s apart by the host's clock, fitted by a line
+    over about 180 s, on two boots. The kernel measures its counter's frequency at each boot (`calibrate`, `nacre_core::rate`); a counter taken
     for 1% faster than it is gave a clock 1% slow (measured on the runners: 1.011%, with the calibration's single window)."""
     return dict(shell_files_machine(), name="x86-full-clock-rate", runner=run_clock_rate, timeout=1200,
-                note="the guest's clock against the host's over 182 s, fitted by a line, two boots: off by more than 0.3% is a failure")
+                note="the guest's clock against the host's over about 180 s, fitted by a line, two boots: off by more than 0.3% is a failure")
 
 
-# The fit: 36 readings of whole seconds, each uncertain by up to 1 s (the guest's truncation) over 182 s, give a slope with an error of about
-# 0.08% (uniform noise of 0.29 s, a spread of 53 s in the times, 36 readings); 0.3% is nearly four times that, and a quarter of the 1.1% that
-# the calibration's cold window gave.
-CLOCK_RATE_BOUND = 0.003
+# The fit: 42 readings of whole seconds, each uncertain by up to 1 s (the guest's truncation). The step is 4.33 s of waiting and the harness's own time, far from
+# a whole number of seconds, so the truncation goes round the second about 15 times and is noise (a step near 5 s would not: the line is then off by up to 0.5%). The slope's error is about 0.09% (uniform noise of 0.29 s, a spread of 52 s in the times, 42 readings); 0.3% leaves room for 0.1% of calibration, and is well under the 1.1% of the old one.
+# a whole number of seconds, so the truncation goes round the second about 15 times and is noise (a step near 5 s would not: the line is then off by up to 0.5%).
+# The slope's error is about 0.09% (uniform noise of 0.29 s, a spread of 52 s in the times, 42 readings); 0.3% leaves room for 0.1% of calibration, and is
+# well under the 1.1% of the old calibration.
 
 
 def run_clock_rate(machine, name, log, timeout):
@@ -7187,8 +7188,8 @@ def run_clock_rate(machine, name, log, timeout):
     for number in range(1, 3):
         marks = []
         script = [(["nacre shell; type help", "> "], "date\r")]
-        for _ in range(36):
-            script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], ("wait", lambda: time.sleep(5) or True)), ([], "date\r")]
+        for _ in range(41):
+            script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], ("wait", lambda: time.sleep(4.33) or True)), ([], "date\r")]
         script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], None)]
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)

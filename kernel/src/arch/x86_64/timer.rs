@@ -6,7 +6,9 @@
 //! without, it counts the APIC timer's own clock down. The kernel's clock is
 //! the time stamp counter, in nanoseconds. Neither frequency is known, so core
 //! 0 measures both against the legacy interval timer, whose 1.19 MHz clock
-//! every PC has had since the first, over a centisecond at start-up. Values
+//! every PC has had since the first, at start-up: windows of 5 and 20 ms, of
+//! which the difference gives the rates (the costs at a window's ends cancel),
+//! twice or more until two passes agree, about 55 ms in all. Values
 //! that cannot be measured fall back to guesses that make slices and deadlines
 //! longer or shorter, never wrong, though the clock then runs fast or slow.
 
@@ -36,6 +38,8 @@ const LONG_WINDOW: u16 = 23_864;
 const PASSES: usize = 4;
 const AGREE_PPM: u64 = 1_000;
 const WINDOWS_PER_SECOND: u64 = 100;
+/// The most the counter's rate can be for `nacre_core::timer::scale` to convert exactly against a billion (2^64 / 10^9 is 18.4 GHz).
+const COUNTER_HZ_MOST: u64 = 16_000_000_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static X2APIC: AtomicBool = AtomicBool::new(false);
@@ -152,7 +156,7 @@ fn inb(port: u16) -> u8 {
 
 /// One window of `ticks` of the interval timer's channel 2, gated by port 0x61 so that it needs no interrupt, measured with the time stamp
 /// counter and the APIC timer: from the stamp taken as the gate is opened to the stamp taken as the end is seen. The ends carry costs that are
-/// not the window's (the port accesses, the look at the end); they are the same for every window, and `nacre_core::rate` takes them away by
+/// not the window's (the port accesses; the look at the end, late by 0 to one turn of the loop, which sets how closely passes can agree); they are the same for every window, and `nacre_core::rate` takes them away by
 /// using the difference of two windows. `None` if the end never comes: no such timer, as on machines that gate its clock. The wait is bounded:
 /// 20,000 counter ticks for each tick of the timer is more than a 10 GHz counter needs twice over.
 fn measured_window(ticks: u16) -> Option<Window> {
@@ -166,14 +170,21 @@ fn measured_window(ticks: u16) -> Option<Window> {
     let start = timestamp();
     let patience = u64::from(ticks) * 20_000;
     loop {
-        let seen = inb(0x61) & 1 << 5 != 0;
-        let end = timestamp();
+        let mut seen = inb(0x61) & 1 << 5 != 0;
+        let mut end = timestamp();
+        // Out of patience: look once more before giving up. A virtual processor that was not run between the read and the stamp
+        // makes `end` late with `seen` still "not yet"; only a port that still says no is no timer.
+        if !seen && end - start > patience {
+            seen = inb(0x61) & 1 << 5 != 0;
+            end = timestamp();
+            if !seen {
+                return None;
+            }
+        }
         if seen {
+            // A wrong length from a hold-up is out-voted by the other passes.
             let apic = u32::MAX - read(0x390);
             return Some(Window { pit_ticks: u32::from(ticks), counter: end - start, apic: u64::from(apic) });
-        }
-        if end - start > patience {
-            return None;
         }
         core::hint::spin_loop();
     }
@@ -186,6 +197,7 @@ fn pass() -> Result<Option<Rates>, ()> {
     let long = measured_window(LONG_WINDOW).ok_or(())?;
     Ok(rates(short, long).filter(|r| r.counter_hz > 100_000_000 && r.apic_hz > 0))
 }
+
 /// What the CPU says of its clocks: the time stamp counter's frequency, and the
 /// crystal's, which the APIC timer counts where it is given. 0 is unknown.
 fn cpuid_clocks() -> (u64, u64) {
@@ -284,14 +296,26 @@ fn calibrate() {
         (tsc_hz, apic_hz)
     };
     write(0x380, 0);
-    TSC_HZ.store(per_second_tsc.clamp(1, u32::MAX.into()), Relaxed);
+    // `scale` is exact while the product of its two frequencies fits a u64: a counter up to 16 GHz against a billion, an APIC timer up to
+    // 2^32 Hz against a billion. Beyond that the value is cut, and the clock would run fast: say so.
+    let per_second_tsc_used = per_second_tsc.clamp(1, COUNTER_HZ_MOST);
+    if per_second_tsc_used != per_second_tsc {
+        let _ = writeln!(super::Console, "warning: timer: the counter's {per_second_tsc} Hz is beyond what the clock can convert: {per_second_tsc_used} Hz is used, and the clock runs fast");
+    }
+    TSC_HZ.store(per_second_tsc_used, Relaxed);
     APIC_HZ.store(per_second_apic.clamp(1, u32::MAX.into()), Relaxed);
-    let millis = scale(timestamp() - began, 1000, per_second_tsc.clamp(1, u32::MAX.into()));
+    let millis = scale(timestamp() - began, 1000, per_second_tsc_used);
     match verdict {
         Verdict::Agreed { passes, ppm, .. } => {
             let _ = writeln!(
                 super::Console,
                 "timer: counter {per_second_tsc} Hz, APIC timer {per_second_apic} Hz, from the interval timer: {passes} passes, two agree within {ppm} ppm; took {millis} ms"
+            );
+        }
+        Verdict::Disagreed { valid, passes: _, .. } if valid < 2 => {
+            let _ = writeln!(
+                super::Console,
+                "warning: timer: only {valid} pass of the calibration gave a rate, so none could be checked against another: counter {per_second_tsc} Hz, APIC timer {per_second_apic} Hz; the clock may be off by a percent; took {millis} ms"
             );
         }
         Verdict::Disagreed { valid, passes, .. } => {
