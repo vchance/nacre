@@ -1,0 +1,10 @@
+[package]
+name = "nacre-timerule"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "When the clock is moved by network time (docs/design-time.md 4): the rule root applies to what the `time` program reports, and the report. No dependencies, no unsafe, no system calls, no_std."
+
+[lib]
+bench = false
