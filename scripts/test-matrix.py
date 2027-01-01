@@ -7164,6 +7164,62 @@ def run_shell_date(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def clock_rate_machine():
+    """How fast the guest's clock runs against the host's: 36 readings of the shell's `date`, 5 s apart by the host's clock, fitted by a line
+    over 182 s, on two boots. The kernel measures its counter's frequency at each boot (`calibrate`, `nacre_core::rate`); a counter taken
+    for 1% faster than it is gave a clock 1% slow (measured on the runners: 1.011%, with the calibration's single window)."""
+    return dict(shell_files_machine(), name="x86-full-clock-rate", runner=run_clock_rate, timeout=1200,
+                note="the guest's clock against the host's over 182 s, fitted by a line, two boots: off by more than 0.3% is a failure")
+
+
+# The fit: 36 readings of whole seconds, each uncertain by up to 1 s (the guest's truncation) over 182 s, give a slope with an error of about
+# 0.08% (uniform noise of 0.29 s, a spread of 53 s in the times, 36 readings); 0.3% is nearly four times that, and a quarter of the 1.1% that
+# the calibration's cold window gave.
+CLOCK_RATE_BOUND = 0.003
+
+
+def run_clock_rate(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    texts, problems = [], []
+    for number in range(1, 3):
+        marks = []
+        script = [(["nacre shell; type help", "> "], "date\r")]
+        for _ in range(36):
+            script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], ("wait", lambda: time.sleep(5) or True)), ([], "date\r")]
+        script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], None)]
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, 900, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        stamps = [calendar.timegm(time.strptime(m, "%Y-%m-%d %H:%M:%S")) for m in re.findall(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC$", text, re.MULTILINE)]
+        if problem:
+            problems.append(f"boot {number}: {problem}")
+        for line in re.findall(r"^(?:warning: )?timer:[^\n]*", text, re.MULTILINE)[:6]:
+            print(f"{name}: boot {number}: {line}", flush=True)
+        count = min(len(stamps), len(marks))
+        if count < 30:
+            problems.append(f"boot {number}: only {count} readings of `date`")
+            continue
+        xs = [m - marks[0] for m in marks[:count]]
+        ys = [s - stamps[0] for s in stamps[:count]]
+        mx, my = sum(xs) / count, sum(ys) / count
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+        said = f"boot {number}: {count} readings over {xs[-1]:.0f} s of the host's clock: the guest's seconds run at {slope:.5f} of them ({(slope - 1) * 100:+.3f}%)"
+        print(f"{name}: {said}", flush=True)
+        if abs(slope - 1) > CLOCK_RATE_BOUND:
+            problems.append(f"{said}, more than {CLOCK_RATE_BOUND * 100:.1f}% off")
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def run_shell_files(machine, name, log, timeout):
     """The boots of `shell_files_machine`: the shell's commands on files, each
     boot ended by killing QEMU, and the host's own look at the disk after each."""
@@ -21638,7 +21694,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

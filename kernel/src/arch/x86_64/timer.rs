@@ -19,6 +19,7 @@ use core::sync::atomic::{
 
 use super::local;
 use super::exception::CORE_SELECTOR;
+use nacre_core::rate::{Rates, Verdict, Window, apart_ppm, choose, rates};
 use nacre_core::timer::scale;
 
 pub const VECTOR: u64 = 0x20;
@@ -26,8 +27,14 @@ pub const VECTOR: u64 = 0x20;
 pub const KICK: u64 = 0xf0;
 pub const SPURIOUS: u64 = 0xff;
 const TSC_DEADLINE: u32 = 0x6e0;
-/// Calibration window: 1/100 s of the interval timer's clock.
-const PIT_WINDOW: u16 = 11_932;
+/// Calibration windows, in ticks of the interval timer (1,193,182 Hz): a warm-up, discarded (the first port accesses of a boot are cold and
+/// cost a hundred microseconds), and the short and the long window of a pass, 5 ms and 20 ms. A pass takes 25 ms.
+const WARM_WINDOW: u16 = 5_966;
+const SHORT_WINDOW: u16 = 5_966;
+const LONG_WINDOW: u16 = 23_864;
+/// At most this many passes; two that agree within `AGREE_PPM` (a tenth of a percent) end it. Normally two are enough: 5 + 50 ms.
+const PASSES: usize = 4;
+const AGREE_PPM: u64 = 1_000;
 const WINDOWS_PER_SECOND: u64 = 100;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -143,27 +150,42 @@ fn inb(port: u16) -> u8 {
     value
 }
 
-/// Waits `PIT_WINDOW` ticks of the interval timer's channel 2, gated by port
-/// 0x61 so it needs no interrupt. False if it never finishes: no such timer,
-/// as on machines that gate its clock.
-fn pit_window() -> bool {
-    // Gate off and speaker off, program channel 2 for one count, gate on.
+/// One window of `ticks` of the interval timer's channel 2, gated by port 0x61 so that it needs no interrupt, measured with the time stamp
+/// counter and the APIC timer: from the stamp taken as the gate is opened to the stamp taken as the end is seen. The ends carry costs that are
+/// not the window's (the port accesses, the look at the end); they are the same for every window, and `nacre_core::rate` takes them away by
+/// using the difference of two windows. `None` if the end never comes: no such timer, as on machines that gate its clock. The wait is bounded:
+/// 20,000 counter ticks for each tick of the timer is more than a 10 GHz counter needs twice over.
+fn measured_window(ticks: u16) -> Option<Window> {
+    // Gate off and speaker off, program channel 2 for one count, start the APIC timer's count down, gate on.
     outb(0x61, inb(0x61) & !0b11);
     outb(0x43, 0b1011_0000);
-    outb(0x42, PIT_WINDOW as u8);
-    outb(0x42, (PIT_WINDOW >> 8) as u8);
+    outb(0x42, ticks as u8);
+    outb(0x42, (ticks >> 8) as u8);
+    write(0x380, u32::MAX);
     outb(0x61, (inb(0x61) & !0b10) | 1);
-    // A twentieth of a second at 10 GHz, five window lengths at least.
     let start = timestamp();
-    while timestamp() - start < 500_000_000 {
-        if inb(0x61) & 1 << 5 != 0 {
-            return true;
+    let patience = u64::from(ticks) * 20_000;
+    loop {
+        let seen = inb(0x61) & 1 << 5 != 0;
+        let end = timestamp();
+        if seen {
+            let apic = u32::MAX - read(0x390);
+            return Some(Window { pit_ticks: u32::from(ticks), counter: end - start, apic: u64::from(apic) });
+        }
+        if end - start > patience {
+            return None;
         }
         core::hint::spin_loop();
     }
-    false
 }
 
+/// One pass: a short window and a long one, and what they say of the rates. `Err(())` if a window did not end (no interval timer); `Ok(None)`
+/// if they give no rate, or one that no clock has (a port that answers all ones "finishes" at once).
+fn pass() -> Result<Option<Rates>, ()> {
+    let short = measured_window(SHORT_WINDOW).ok_or(())?;
+    let long = measured_window(LONG_WINDOW).ok_or(())?;
+    Ok(rates(short, long).filter(|r| r.counter_hz > 100_000_000 && r.apic_hz > 0))
+}
 /// What the CPU says of its clocks: the time stamp counter's frequency, and the
 /// crystal's, which the APIC timer counts where it is given. 0 is unknown.
 fn cpuid_clocks() -> (u64, u64) {
@@ -209,22 +231,43 @@ fn calibrate() {
         );
     }
     // The APIC counts down from the top at its divider of 16, in one-shot
-    // mode, masked, while the window passes.
+    // mode, masked, while the windows pass.
     write(0x3e0, 0x3);
     write(0x320, 1 << 16 | VECTOR as u32);
-    write(0x380, u32::MAX);
-    let start = timestamp();
-    let finished = pit_window();
-    let tsc = timestamp() - start;
-    let apic = u32::MAX - read(0x390);
-    let per_second = tsc.saturating_mul(WINDOWS_PER_SECOND);
-    // A port that answers all ones "finishes" at once: no clock is that slow.
-    let (per_second_tsc, per_second_apic) = if finished && per_second > 100_000_000 && apic > 0 {
-        (per_second, u64::from(apic) * WINDOWS_PER_SECOND)
+    let began = timestamp();
+    // A warm-up, discarded: the first port accesses cost a hundred microseconds more than the later ones. Then passes of a short and a long
+    // window, until two agree (`nacre_core::rate`): the costs at the windows' ends cancel in the difference, and a window that a system
+    // management interrupt or a hypervisor held up is out-voted.
+    let mut taken = [None; PASSES];
+    let mut count = 0;
+    let mut timer = measured_window(WARM_WINDOW).is_some();
+    while timer && count < PASSES {
+        match pass() {
+            Ok(rates) => taken[count] = rates,
+            Err(()) => timer = false,
+        }
+        if timer {
+            count += 1;
+            if count >= 2 && matches!(choose(&taken[..count], AGREE_PPM), Verdict::Agreed { .. }) {
+                break;
+            }
+        }
+    }
+    let verdict = choose(&taken[..count], AGREE_PPM);
+    let measured = match verdict {
+        Verdict::Agreed { rates, .. } | Verdict::Disagreed { rates, .. } => Some(rates),
+        Verdict::Unmeasured => None,
+    };
+    let (per_second_tsc, per_second_apic) = if let Some(rates) = measured {
+        (rates.counter_hz, rates.apic_hz)
     } else {
         // What the CPU says, else 2 GHz and 62.5 MHz, which is 1 GHz at divide
         // 16: wrong by a small factor on most machines, which only changes how
         // long slices and deadlines are.
+        let _ = writeln!(
+            super::Console,
+            "warning: timer: no interval timer answered, or no window of it gave a rate: the clock's rate is what the CPU says, or a guess"
+        );
         let (tsc_hz, crystal_hz) = cpuid_clocks();
         let tsc_hz = if tsc_hz != 0 { tsc_hz } else { 2_000_000_000 };
         let apic_hz = if crystal_hz != 0 {
@@ -243,6 +286,34 @@ fn calibrate() {
     write(0x380, 0);
     TSC_HZ.store(per_second_tsc.clamp(1, u32::MAX.into()), Relaxed);
     APIC_HZ.store(per_second_apic.clamp(1, u32::MAX.into()), Relaxed);
+    let millis = scale(timestamp() - began, 1000, per_second_tsc.clamp(1, u32::MAX.into()));
+    match verdict {
+        Verdict::Agreed { passes, ppm, .. } => {
+            let _ = writeln!(
+                super::Console,
+                "timer: counter {per_second_tsc} Hz, APIC timer {per_second_apic} Hz, from the interval timer: {passes} passes, two agree within {ppm} ppm; took {millis} ms"
+            );
+        }
+        Verdict::Disagreed { valid, passes, .. } => {
+            let _ = writeln!(
+                super::Console,
+                "warning: timer: no two of {passes} passes of the calibration agree within {AGREE_PPM} ppm ({valid} gave a rate): the rates of the middle one are used, \
+                 counter {per_second_tsc} Hz, APIC timer {per_second_apic} Hz; the clock may be off by a percent; took {millis} ms"
+            );
+        }
+        Verdict::Unmeasured => {}
+    }
+    // What the CPU says of the counter, beside what was measured; the measurement is not replaced by it (a hypervisor may say what the host has).
+    if measured.is_some() {
+        let (says, crystal) = cpuid_clocks();
+        if says != 0 && crystal != 0 {
+            let _ = writeln!(
+                super::Console,
+                "timer: CPUID leaf 0x15 says the counter runs at {says} Hz, {} ppm from the measurement (the measurement is used)",
+                apart_ppm(says, per_second_tsc)
+            );
+        }
+    }
 }
 
 /// Every core: its timer, off, and its entry in the table of cores.

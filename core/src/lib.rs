@@ -20,6 +20,7 @@ pub mod name;
 pub mod object;
 pub mod pager;
 pub mod queue;
+pub mod rate;
 pub mod records;
 pub mod admit;
 pub mod reserve;

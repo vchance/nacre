@@ -50,5 +50,6 @@ mod teardown;
 mod window;
 mod world;
 mod threads;
+mod rate;
 mod timer;
 mod tree;
