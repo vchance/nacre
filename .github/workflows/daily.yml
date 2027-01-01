@@ -276,7 +276,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           truncate -s 400M "$RUNNER_TEMP/disk.img"
-          echo "NACRE_TEST_DEVICE=$(sudo losetup --find --show "$RUNNER_TEMP/disk.img")" >> "$GITHUB_ENV"
+          echo "NACRE_TEST_DEVICE=$(sudo losetup --partscan --find --show "$RUNNER_TEMP/disk.img")" >> "$GITHUB_ENV"
       - name: An attached disk image
         if: runner.os == 'macOS'
         run: |
@@ -288,6 +288,7 @@ jobs:
       - name: The disk, read by other programs
         if: runner.os == 'Linux'
         run: |
+          command -v fsck.fat >/dev/null || { echo "::error::fsck.fat is not on this runner: the boot partition was not checked by another program"; exit 1; }
           sudo sfdisk --verify "$NACRE_TEST_DEVICE"
           sudo sfdisk --dump "$NACRE_TEST_DEVICE"
           # The boot partition: 36 MiB from the first mebibyte (the test asks for 36).
