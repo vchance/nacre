@@ -255,7 +255,25 @@ fn main() {
             println!("w1: std write /out/w: {:?}", std::fs::File::create("/out/w").and_then(|mut f| f.write_all(b"via std")).is_ok());
             println!("w1: std read /out/w: {:?}", std::fs::read_to_string("/out/w").unwrap_or_default());
             println!("w1: std write /in/x: {}", std::fs::File::create("/in/x").is_err());
-            println!("w1: std list /in: {}", std::fs::read_dir("/in").map(|d| d.count()).unwrap_or(0));
+            match std::fs::read_dir("/in") {
+                Ok(dir) => {
+                    let mut names = Vec::new();
+                    let mut broken = 0;
+                    for entry in dir {
+                        match entry {
+                            Ok(entry) => names.push(entry.file_name().to_string_lossy().into_owned()),
+                            Err(error) => {
+                                broken += 1;
+                                println!("w1: std list /in: an entry failed: {error}");
+                            }
+                        }
+                    }
+                    names.sort();
+                    println!("w1: std list /in: {}", names.len() + broken);
+                    println!("w1: std list /in: names {names:?}");
+                }
+                Err(error) => println!("w1: std list /in: cannot open: {error}"),
+            }
             println!("w1: std remove /out/w: {:?}", std::fs::remove_file("/out/w").is_ok());
         }
         _ => {}
