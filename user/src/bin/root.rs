@@ -1263,10 +1263,15 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         argument |= user::link::shell::WITH_CLOCK;
         count += 1;
     }
-    if let Some(entropy) = terminal.tls {
-        capabilities[count] = give(entropy, user::link::shell::TLS_ENTROPY, READ, 0);
-        argument |= user::link::shell::WITH_TLS;
+    // The generator, read only, whatever else the kernel has: the shell gives every program it starts a copy (the owner's decision of
+    // 2027-01-01), and lends `tls` one. Never `WRITE` or `CONTROL`.
+    if let Some(entropy) = terminal.entropy {
+        capabilities[count] = give(entropy, user::link::shell::ENTROPY, READ, 0);
+        argument |= user::link::shell::WITH_ENTROPY;
         count += 1;
+    }
+    if terminal.tls {
+        argument |= user::link::shell::WITH_TLS;
     }
     if let Some(stick) = terminal.stick {
         capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
@@ -1290,7 +1295,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // Its commands on files and the network go deeper than most programs do.
     let shell = start_parent(boot, "shell", argument, &capabilities[..count], shell_pages)
         .ok_or("no shell")?;
-    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.tls].into_iter().flatten() {
+    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log`, `tls` and `time` are the shell's alone from here.
@@ -1317,9 +1322,11 @@ struct Terminal {
     /// The wall clock with `READ | WRITE`, for `date` and `date set` (docs/design-tls.md 7): in every kernel with a shell. Made, as the
     /// generator's copy is, while this program still holds the original.
     clock: Option<u64>,
-    /// A read-only copy of the generator, which the shell lends `tls`, with a `READ` copy of the clock, for one fetch. Only when there is a
-    /// clock, a network and the image: where `https` is.
-    tls: Option<u64>,
+    /// A read-only copy of the generator, for the shell to give every program it starts and to lend `tls` (with a `READ` copy of the clock)
+    /// for one fetch.
+    entropy: Option<u64>,
+    /// `https` is possible: there is a clock, a network and the image of `tls`.
+    tls: bool,
 }
 
 /// Starts the network of a `full` kernel: its root grant, which outlives
@@ -1660,18 +1667,16 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
             None
         }
     };
-    // `fetch https://`: the shell is given the generator to lend `tls` with the clock, one fetch at a time.
-    let tls = if network.is_some() && clock.is_some() && !boot.image("tls").is_empty() {
-        match derive(ENTROPY_SLOT as u64, READ, 0) {
-            Ok(entropy) => Some(entropy),
-            Err(_) => {
-                println!("root: no https: could not derive the generator");
-                None
-            }
+    // The shell is given the generator, read only, in every kernel that has a shell: to give every program it starts, and to lend `tls`
+    // with the clock, one fetch at a time (`fetch https://`).
+    let entropy = match derive(ENTROPY_SLOT as u64, READ, 0) {
+        Ok(entropy) => Some(entropy),
+        Err(_) => {
+            println!("root: no random numbers for programs: could not derive the generator");
+            None
         }
-    } else {
-        None
     };
+    let tls = network.is_some() && clock.is_some() && entropy.is_some() && !boot.image("tls").is_empty();
     // The network's supervisor has its own capability to the generator, and
     // nothing here reads it or the clock again.
     for slot in [ENTROPY_SLOT, CLOCK_SLOT] {
@@ -1700,7 +1705,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
-    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, save, clock, tls }));
+    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, save, clock, entropy, tls }));
     if !(boot.image("block").is_empty() && boot.image("nvme").is_empty())
         && let Err(what) = virtio(boot, &terminal)
     {

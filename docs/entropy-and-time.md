@@ -328,6 +328,11 @@ with credit. To restrict a program to reading, derive with `READ` only; to let
 a driver feed the pool and not read it, `WRITE | CONTROL` only. A capability
 to one service is `NO_CAPABILITY` for the other's calls.
 
+**Who holds it (the owner's decision of 2027-01-01).** Every program the shell starts with a start block is given a `READ` copy of the
+generator (`start::kind::ENTROPY`, `docs/design-posix.md` 4.2), so that a program gets real random numbers without asking each time. Never
+`WRITE` or `CONTROL`: no program can add to the pool or credit it. If the generator is not seeded (a CPU with no source, and no driver that
+added one), `fill` is `NotReady` and a program gets an error, not weak numbers; `fill_weak` stays a call a program must name.
+
 **When there is no source.** `ENTROPY_READ` answers `NOT_READY` at once, with
 the quality word (which sources exist, `SEEDED` clear) and no bytes. It does
 not block: nothing in the kernel would ever wake it, since only a driver's

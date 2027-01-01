@@ -6,7 +6,10 @@ license = "Apache-2.0"
 description = "The file system's core (docs/filesystem.md, stage F1): a versioned, verified copy-on-write store over a block device the caller supplies. No unsafe, no I/O of its own, no_std with alloc."
 
 [features]
-default = ["std"]
+default = ["std", "stick"]
+# The builder of a stick (docs/design-pearl-sticks.md): a GPT, a FAT32 boot
+# volume and a pool. Host only.
+stick = ["std", "dep:nacre-gpt", "dep:nacre-fat"]
 # For tests: a checkpoint writes its changed nodes early after every entry and not past 256 nodes.
 small-spill = []
 # The file-backed device, the host tool, and `std::error::Error`. Without it
@@ -19,9 +22,13 @@ bench = false
 [[bin]]
 name = "nacre-fs"
 path = "src/bin/nacre-fs.rs"
-required-features = ["std"]
+required-features = ["std", "stick"]
 test = false
 bench = false
+
+[dependencies]
+nacre-gpt = { path = "../gpt", optional = true }
+nacre-fat = { path = "../fat", optional = true }
 
 [dev-dependencies]
 proptest = "1"

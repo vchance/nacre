@@ -429,7 +429,7 @@ fn end_of(response: &Response) -> Result<(), Ended> {
 }
 
 /// What `fetch https://` needs beyond the network (docs/design-tls.md 4): the image of `tls` and where a crash of
-/// it is reported. The generator and the clock are in the slots `user::link::shell::TLS_ENTROPY` and `CLOCK`.
+/// it is reported. The generator and the clock are in the slots `user::link::shell::ENTROPY` and `CLOCK`.
 #[derive(Clone, Copy)]
 pub struct Tls {
     pub image: &'static [u8],
@@ -543,7 +543,7 @@ impl<'a> Helper<'a> {
             Give { from: call_wire, to: slot::WIRE, rights: SEND, badge: 0 },
             Give { from: pool, to: slot::POOL, rights: READ | WRITE, badge: 0 },
             Give { from: endpoint, to: slot::GRANT, rights: SEND | GRANT, badge: 0 },
-            Give { from: user::link::shell::TLS_ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
+            Give { from: user::link::shell::ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
             Give { from: user::link::shell::CLOCK, to: slot::CLOCK, rights: READ, badge: 0 },
         ];
         if let Some(from) = console {

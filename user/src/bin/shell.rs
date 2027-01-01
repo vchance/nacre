@@ -25,7 +25,7 @@ use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
-    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, CLOCK, TLS_ENTROPY, WITH_CLOCK, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, CLOCK, ENTROPY, WITH_CLOCK, WITH_ENTROPY, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
 use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
@@ -1196,6 +1196,13 @@ impl Jobs {
         if let Some(memory) = start.output {
             capabilities.push(Give { from: memory, to: granted + 3, rights: rights::READ | rights::WRITE, badge: 0 });
         }
+        // The generator, read only (never `WRITE` or `CONTROL`), for a program that has a start block to say where it is
+        // (`start::kind::ENTROPY`): the owner's decision of 2027-01-01 is that every program gets real random numbers. A program started
+        // `--bare` has no block to name the slot, and is given nothing it could not find.
+        let entropy = console::shell::is_given_the_generator(self.argument & WITH_ENTROPY != 0, start.arguments.is_some(), start.console);
+        if entropy {
+            capabilities.push(Give { from: ENTROPY, to: granted + 4, rights: rights::READ, badge: 0 });
+        }
         let program = Program {
             name,
             image: start.image,
@@ -1255,6 +1262,9 @@ impl Jobs {
                 if start.output.is_some() {
                     let both = (rights::READ | rights::WRITE) as u32;
                     handles.push(start::Handle { name: "output", kind: start::kind::OUTPUT, slot: granted + 3, rights: both });
+                }
+                if entropy {
+                    handles.push(start::Handle { name: "entropy", kind: start::kind::ENTROPY, slot: granted + 4, rights: rights::READ as u32 });
                 }
                 for path in start.on_stick.iter().flat_map(|s| &s.paths) {
                     let kind = start::kind::STICK_PATH;
@@ -3138,7 +3148,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_CLOCK, CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }

@@ -69,6 +69,8 @@ jobs:
       matrix:
         part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/6","2/6","3/6","4/6","5/6","6/6"]' || '["1/1"]') }}
     needs: placement
+    # The device test is its own job: no matrix machine has that name.
+    if: inputs.only != '=stick-device'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 120
     steps:
@@ -94,6 +96,9 @@ jobs:
             fi
           fi
           qemu-system-x86_64 --version | head -1
+      # The boot of a stick that mkstick made is also read by `sfdisk --verify` and `fsck.fat -n`.
+      - name: dosfstools
+        run: command -v fsck.fat >/dev/null || sudo -n apt-get install -y -qq dosfstools
       # Only a part with a line that builds a C program asks for the compiler.
       - name: Does this part build a C program
         id: c
@@ -244,6 +249,54 @@ jobs:
           name: persist-logs
           path: target/matrix/*.log
           retention-days: 7
+
+  # docs/making-a-pearl-stick.md: the program that makes a stick, on a virtual disk
+  # of the host (the only device a hosted runner has): a loop device on Linux, an
+  # attached raw disk image on macOS. Nothing of this touches a real disk; the
+  # decision about USB is a separate function (`refuse`), which the test
+  # supplies, and the program refuses the virtual disk as it is.
+  #   gh workflow run daily.yml --ref <branch> -f only==stick-device
+  stick-device:
+    name: The stick program on a virtual disk (${{ matrix.os }})
+    if: inputs.only == '' || inputs.only == null || inputs.only == '=stick-device'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build the test as this user
+        run: cargo test --locked -p nacre-fs --test stick_device --no-run
+      - name: A loop device
+        if: runner.os == 'Linux'
+        run: |
+          truncate -s 400M "$RUNNER_TEMP/disk.img"
+          echo "NACRE_TEST_DEVICE=$(sudo losetup --find --show "$RUNNER_TEMP/disk.img")" >> "$GITHUB_ENV"
+      - name: An attached disk image
+        if: runner.os == 'macOS'
+        run: |
+          truncate -s 400m "$RUNNER_TEMP/disk.img"
+          dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/disk.img" | awk 'NR==1{print $1}')
+          echo "NACRE_TEST_DEVICE=$dev" >> "$GITHUB_ENV"
+      - name: The program, as root, on it
+        run: sudo env "PATH=$PATH" "HOME=$HOME" "NACRE_TEST_DEVICE=$NACRE_TEST_DEVICE" cargo test --locked -p nacre-fs --test stick_device -- --ignored --nocapture
+      - name: The disk, read by other programs
+        if: runner.os == 'Linux'
+        run: |
+          sudo sfdisk --verify "$NACRE_TEST_DEVICE"
+          sudo sfdisk --dump "$NACRE_TEST_DEVICE"
+          # The boot partition: 36 MiB from the first mebibyte (the test asks for 36).
+          boot=$(sudo losetup --offset $((2048 * 512)) --sizelimit $((36 * 1024 * 1024)) --find --show "$RUNNER_TEMP/disk.img")
+          sudo fsck.fat -n -v "$boot"
+      - name: Detach
+        if: always()
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo losetup -D; else hdiutil detach "$NACRE_TEST_DEVICE" -force || true; fi
 
   # docs/third-party.md: the newest advisory database against the crates of the `tls`
   # program and of the `wasm` runner, and the age of the trusted roots. A failure here is looked into the next day.

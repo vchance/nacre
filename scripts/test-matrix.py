@@ -6978,7 +6978,11 @@ SHELL_FREE = 39
 # `full` carries 18 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
 # 27 and 29 before `time`: its image is one more capability of root's at the shell's start (it gives it to the shell, and gives its own up after).
-FULL_PLACES = ((26, SHELL_FREE), (28, SHELL_FREE))
+# 28 without a network card before 2027-01-01: root now derives the generator's copy for the shell in every kernel (not only where `https` is),
+# so that the shell gives every program it starts a read-only copy; that copy is one more held place at the shell's start. Measured on
+# 2027-01-01 (x86-full-posix-denied and -entropy, no card): "39 slots are free beside the shell, 27 at the least so far". With a card it is 26 as before
+# (not measured by these boots); with a USB stick, FULL_USB_PLACES, measured 26 again (x86-full-lib-policy).
+FULL_PLACES = ((26, SHELL_FREE), (27, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -7114,6 +7118,134 @@ def run_shell_files(machine, name, log, timeout):
             problems.append("a disk with no table was written")
     os.remove(disk)
     return "\n".join(texts), problems
+
+
+# docs/making-a-pearl-stick.md: a stick that `nacre-fs mkstick` made is booted, as an image file on the runner; nothing is written
+# to a real disk. The firmware finds the boot file on its FAT32 partition and the kernel starts; the Pearl partition, which the host
+# cuts out, passes `nacre-fs check` before the boot and after it.
+PEARL_TYPE_GUID = bytes([0x8e, 0xbc, 0xb6, 0x48, 0xe2, 0x8e, 0x16, 0x49, 0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca])
+ESP_TYPE_GUID = bytes([0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b])
+
+
+def made_stick_machine():
+    machine = shell_files_machine()
+    return dict(machine, name="x86-full-made-stick", runner=run_made_stick,
+                note="a stick made by `nacre-fs mkstick` boots, and its Pearl partition passes `check` on the host")
+
+
+def made_stick_check(made, partition):
+    """`nacre-fs check` on the Pearl partition of `made` (first byte, bytes), cut out on the host; the problems."""
+    cut = made + ".pearl"
+    with open(made, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        left = partition[1]
+        while left:
+            chunk = source.read(min(left, 1 << 20))
+            if not chunk:
+                break
+            out.write(chunk)
+            left -= len(chunk)
+    checked = subprocess.run([NACRE_FS, "check", cut], capture_output=True, text=True)
+    os.remove(cut)
+    if checked.returncode != 0:
+        return ["nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; ")]
+    return []
+
+
+def made_stick_others(made, esp):
+    """What programs that share no code with ours say of the table (`sfdisk --verify`) and of the boot partition
+    (`fsck.fat -n`, on a copy of it); a program that is not there is a problem, not a pass."""
+    problems = []
+    for tool, command in (("sfdisk", ["sfdisk", "--verify", made]), ("fsck.fat", None)):
+        if shutil.which(tool) is None:
+            problems.append(f"{tool} is not installed")
+    if shutil.which("sfdisk"):
+        checked = subprocess.run(["sfdisk", "--verify", made], capture_output=True, text=True)
+        if checked.returncode != 0:
+            problems.append("sfdisk --verify: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    if shutil.which("fsck.fat"):
+        cut = made + ".esp"
+        with open(made, "rb") as source, open(cut, "wb") as out:
+            source.seek(esp[0])
+            out.write(source.read(esp[1]))
+        checked = subprocess.run(["fsck.fat", "-n", cut], capture_output=True, text=True)
+        os.remove(cut)
+        if checked.returncode != 0:
+            problems.append("fsck.fat -n: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    return problems
+
+
+def run_made_stick(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    # The look at the kernel's bytes that every stick gets, into a file that nobody boots.
+    scratch = os.path.join(OUT, name + "-scratch.img")
+    make_stick(kernel, scratch)
+    os.remove(scratch)
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    made = os.path.join(OUT, name + "-stick.img")
+    if os.path.exists(made):
+        os.remove(made)
+    done = subprocess.run([NACRE_FS, "mkstick", made, "--size-mib", "256", "--boot-file", kernel],
+                          capture_output=True, text=True)
+    said = done.stdout + done.stderr
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        return said, [f"nacre-fs mkstick: {said.strip()!r}"]
+    with open(made, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    kinds = [entries[:16], entries[128:144]]
+    if kinds != [ESP_TYPE_GUID, PEARL_TYPE_GUID]:
+        return said, [f"the table of the stick holds {kinds!r}"]
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    problems += [f"before the boot: {p}" for p in made_stick_others(made, (1024 * 1024, 64 * 1024 * 1024))]
+    def hashes():
+        with open(made, "rb") as image:
+            data = image.read()
+        # The whole image, the Pearl partition alone, and the boot partition (the first mebibyte to the 65th).
+        return (hashlib.sha256(data).hexdigest(),
+                hashlib.sha256(data[partition[0]:partition[0] + partition[1]]).hexdigest(),
+                hashlib.sha256(data[1024 * 1024:65 * 1024 * 1024]).hexdigest())
+
+    before = hashes()
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    stick = nvme_file(STICK, machine["kernel"])
+    # Not a snapshot: what QEMU wrote to the stick would be in the file, and the hash below would say so.
+    command = [a.replace(stick, made).replace(f"snapshot=on,file={made}", f"file={made}") for a in on_disk(machine, disk)]
+    assert command != on_disk(machine, disk) and any(f"format=raw,file={made}" in a for a in command)
+    # The firmware keeps its variables in a flash of its own, and not in a file on the stick.
+    variables = os.path.join(OUT, f"{name}-vars.fd")
+    with open(variables, "wb") as f:
+        f.write(laptop_stick_test().empty_variables())
+    at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+    command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=[(["nacre shell; type help", "> "], None)])
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if problem:
+        problems.append(problem)
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    after = hashes()
+    if after[1] != before[1]:
+        problems.append("the booted stick's Pearl partition was written")
+    if after[2] != before[2]:
+        problems.append("the booted stick's boot partition was written")
+    if after[0] != before[0] and after[1] == before[1] and after[2] == before[2]:
+        problems.append("the booted stick was written outside its two partitions")
+    os.remove(disk)
+    os.remove(variables)
+    return said + text, problems
 
 
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
@@ -7506,10 +7638,25 @@ def posix_denied_case(elf):
     """What the program was not given is not there."""
     script = [
         (["nacre shell; type help", "> "], "run /check reach\r"),
-        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(1, "check", 0), "> "],
+        (["holds places 0 5 31\n", "files: not there", "network: not there", posix_said(1, "check", 0), "> "],
          "run /check write-block\r"),
         (["writing the start block", "check crashed: write of", "> "], "run /check exit 4\r"),
-        ([posix_said(3, "check", 4), "> "], None),
+        # The generator the shell gives every program, read only, on a machine whose generator is not seeded (qemu64 has no source): an
+        # error that says so, nothing drawn, and never weaker numbers; and it cannot be written to.
+        ([posix_said(3, "check", 4), "> "], "run /check entropy\r"),
+        (["startcheck: entropy: not ready, nothing drawn: true", "startcheck: entropy: add refused: true",
+          "startcheck: entropy: a copy asked to write refused: true", posix_said(4, "check", 0), "> "], None),
+    ]
+    return {"check": elf}, script
+
+
+def posix_entropy_case(elf):
+    """The generator the shell gives every program: two draws differ, and it cannot be written to (on a machine whose generator is seeded)."""
+    script = [
+        (["nacre shell; type help", "> "], "run /check entropy\r"),
+        (["startcheck: entropy: two draws differ: true", "startcheck: entropy: add refused: true",
+          "startcheck: entropy: a copy asked to write refused: true", posix_said(1, "check", 0), "> "], "run /check reach\r"),
+        (["holds places 0 5 31\n", "files: not there", "network: not there", posix_said(2, "check", 0), "> "], None),
     ]
     return {"check": elf}, script
 
@@ -7886,7 +8033,7 @@ def lib_policy_case(elf):
     words = "--policy /etc/tool.toml --var script=/policy.lua /bin/../bin/lua /policy.lua\r"
     shown = ["/bin/lua may", "read             /src\n", "read             /policy.lua\n", "read and change  /out\n", "library          /lib/vector.so\n",
              "store            1 MiB at most", "memory           8 MiB\n", "console          this one", "clock            time since the start (every program can read it)",
-             "not              date and time, random numbers, network"]
+             "random numbers   real ones, read only (every program has them)", "not              date and time, network"]
     question = shown + ["start it? y/n "]
     own = lambda where, policy="/etc/self.toml": f"run --policy {policy} --var where={where} /bin/lua\r"
     pool = lambda log: re.findall(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", log)[-1]
@@ -8865,7 +9012,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case}
 
 
@@ -8875,6 +9022,13 @@ def posix_machine(what, note):
     # The stick's line has the USB controllers of the `copy` lines.
     base = usb_keyboard_machine(name, "full", note) if what == "stick" else shell_files_machine()
     return dict(base, name=name, runner=run_posix, what=what, note=note)
+
+
+def posix_entropy_machine():
+    """As `x86-full-posix-denied` on a CPU that has a random source (`-cpu max`), so that the generator is seeded."""
+    machine = posix_machine("entropy", "every program is given the generator, read only: two draws differ, and nothing can be written to it")
+    machine["command"] = machine["command"] + ["-cpu", "max"]
+    return dict(machine, entropy=("seed", "generator"))
 
 
 def with_memory(machine, memory):
@@ -9732,7 +9886,7 @@ def run_posix_arm(machine, name, log, timeout):
         (["argument 0: [startcheck]", "argument 1: [exit]", "argument 2: [5]", "argument 3: [two words]",
           "handle console at 0", "handle budget at 31", posix_said(1, "startcheck", 5), "> "],
          "run startcheck reach\r"),
-        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(2, "startcheck", 0), "> "],
+        (["holds places 0 5 31\n", "files: not there", "network: not there", posix_said(2, "startcheck", 0), "> "],
          "run startcheck write-block\r"),
         (["writing the start block", "startcheck crashed: write of", "> "], "run startcheck heap 4096\r"),
         (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
@@ -13117,7 +13271,7 @@ def programs_from_files(b, program_bytes):
 
     b.answered("copy VOLUME-0000:STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
-    said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    said("run /check reach", "holds places 0 5 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
     # A program writes below what it was handed, and nowhere else: the owner
     # allowed it on 2026-12-30 (docs/design-posix.md 9.1).
@@ -19058,12 +19212,13 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
-        posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
+        posix_machine("denied", "a program from a file holds the console, its budget and the generator (read only), and reaches for more; the generator is not seeded"),
+        posix_entropy_machine(),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
