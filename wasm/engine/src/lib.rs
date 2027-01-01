@@ -24,7 +24,7 @@ use wasmtime::{Config, Engine, Result};
 pub use wasmtime;
 
 pub use cli::{Cli, Exit};
-pub use config::{STACK_LIMIT, STACK_SIZE, config};
+pub use config::{STACK_LIMIT, STACK_SIZE, config, is_component};
 pub use exec::{Pause, block_on};
 pub use filesystem::{Entry, Errno, Fs, MOST_OPEN, Root, STEP, Stat, Volume};
 pub use host::{Loaded, add_clocks_and_random, escape, load, load_with, plain};

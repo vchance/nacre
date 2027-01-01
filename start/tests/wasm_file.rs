@@ -67,8 +67,14 @@ fn another_version_processor_or_kind_is_said() {
     assert!(compiled(&small).fits().unwrap_err().to_string().contains("32-bit Pulley"));
     let native = elf(200, COMPONENT, 0x3e, WASMTIME);
     assert!(compiled(&native).fits().unwrap_err().to_string().contains("(x86-64)"));
+    // A core module of the right version and processor fits, and is told from a component by the header alone.
     let module = elf(200, MODULE | PULLEY64, RISCV, WASMTIME);
-    assert_eq!(compiled(&module).fits(), Err(Misfit::Module));
+    assert_eq!(compiled(&module).fits(), Ok(()));
+    assert!(!compiled(&module).component);
+    assert!(compiled(&elf(200, COMPONENT | PULLEY64, RISCV, WASMTIME)).component);
+    // The other refusals hold for a module as they do for a component.
+    assert_eq!(compiled(&elf(200, MODULE | PULLEY64, RISCV, "47")).fits(), Err(Misfit::Version("47")));
+    assert!(matches!(compiled(&elf(200, MODULE | PULLEY32, RISCV, WASMTIME)).fits(), Err(Misfit::Processor(_))));
 }
 
 #[test]

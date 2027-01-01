@@ -25,3 +25,10 @@ pub fn config() -> Result<Config> {
 /// What the guest's own stack may use of a fiber stack, and the size of that stack. The rest is for the host's frames.
 pub const STACK_LIMIT: usize = 256 << 10;
 pub const STACK_SIZE: usize = 512 << 10;
+
+/// Whether a WebAssembly file is a component and not a core module, by its eight-byte header: `\0asm`, then version and layer. A core
+/// module is `01 00 00 00`, a component `0d 00 01 00` (layer 1). The compiler tool and `translate` choose what to compile by this, so
+/// that the two cannot disagree; what is neither is left to the compiler to refuse. Both kinds are compiled with [`config`].
+pub fn is_component(wasm: &[u8]) -> bool {
+    wasm.get(4..8) == Some(&[0x0d, 0x00, 0x01, 0x00])
+}
