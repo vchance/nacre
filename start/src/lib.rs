@@ -102,6 +102,13 @@ pub mod kind {
     /// the untouched word is always above it, by 8) or a program that ends otherwise than with code 0 (a crash, `end`, another code)
     /// leaves no file, and the shell says which. A block of version 3 is written for it and for nothing else.
     pub const OUTPUT: u32 = 8;
+    /// The generator of random numbers, read only (`abi::call::ENTROPY_READ`; the rights are `READ` and never `WRITE` or `CONTROL`): every
+    /// program the shell starts for a person is given it, named `entropy`, at the slot the handle says (the owner's decision of
+    /// 2027-01-01: every program gets real random numbers, without asking each time). A program finds it by kind, so no slot is reserved
+    /// for it; one that never looks is not changed, and a program built before this kind ignores a handle of a kind it does not know. It is
+    /// not there if the shell has no generator; a program that asks for bytes of a generator that is not seeded gets an error, never weak
+    /// ones. The block is of the version it was (a handle is a handle).
+    pub const ENTROPY: u32 = 9;
     // The one input of the program (`run --input FILE`) is a [`FILE`] named `input`. The shell refuses a `--read` or a `--write` handed
     // over under the name `input` (or `output`) beside it, and a program finds either by name AND kind (`Start::handle_of`).
 }
