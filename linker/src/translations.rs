@@ -15,7 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::list::{Damaged, Hash, hex, seal_whole, unhex, unseal};
+use crate::list::{Damaged, Hash, SHOWN, hex, seal_whole, unhex, unseal};
 
 /// The most entries.
 pub const ENTRIES_MOST: usize = 64;
@@ -121,6 +121,20 @@ impl Translations {
     /// The bytes of copies the list holds.
     pub fn bytes(&self) -> u64 {
         self.entries.iter().map(|entry| u64::from(entry.size)).sum()
+    }
+
+    /// The first digits of `wasm` that no other entry's `.wasm` begins with, at least [`SHOWN`]: two files can be made to agree in those, so
+    /// `list` shows this many and `remove` finds one.
+    pub fn digits(&self, wasm: &Hash) -> String {
+        let own = hex(wasm);
+        let shared = self
+            .entries
+            .iter()
+            .filter(|entry| &entry.wasm != wasm)
+            .map(|entry| hex(&entry.wasm).bytes().zip(own.bytes()).take_while(|(a, b)| a == b).count())
+            .max()
+            .unwrap_or(0);
+        String::from(&own[..(shared + 1).clamp(SHOWN, own.len())])
     }
 
     /// The `.wasm` hashes whose digits, as `list` shows them, begin with `digits` (at least [`DIGITS_LEAST`]): the command is to go on only if

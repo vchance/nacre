@@ -93,6 +93,11 @@ library remove <name>|all          drop it, and who may use it
 library needs <file> what a program or library needs
 ";
 
+/// And the translated WebAssembly files the shell keeps (`docs/design-wasm-direct.md`, section 8).
+const TRANSLATION_HELP: &str = "translation          the WebAssembly files translated and kept, with what each cost
+translation remove <digits>|all  forget one (digits as listed), or all
+";
+
 /// And where there are volumes to name (`docs/design-volumes.md`).
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
 files NAME:[folder]  a path that begins with a volume's name and : is on that volume
@@ -177,6 +182,8 @@ pub enum Command<'a> {
     Volumes,
     Alias(AliasCommand<'a>),
     Library(LibraryCommand<'a>),
+    /// `translation list` and `translation remove`: the translated WebAssembly files kept (`docs/design-wasm-direct.md`, section 8).
+    Translation(TranslationCommand<'a>),
     /// The volume a path with no name is on from here; with none, the usual
     /// one.
     Default(Option<&'a str>),
@@ -198,6 +205,37 @@ pub enum AliasCommand<'a> {
     Make(&'a str, &'a str),
     Drop(&'a str),
     DropAll,
+}
+
+/// `translation`: what the shell keeps of the WebAssembly files it has translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslationCommand<'a> {
+    List,
+    /// The digits of a file's hash as `list` shows them (at least 8), or `all`.
+    Remove(&'a str),
+}
+
+/// What comes after `translation`.
+fn translation<'a>(words: &mut Words<'a>) -> Result<TranslationCommand<'a>, ParseError> {
+    let command = match words.next() {
+        None | Some("list") => {
+            words.next().map_or(Ok(()), |_| Err(ParseError::Extra))?;
+            TranslationCommand::List
+        }
+        Some("remove") => {
+            let which = words.needed()?;
+            if words.next().is_some() {
+                return Err(ParseError::Extra);
+            }
+            let digits = (8..=64).contains(&which.len()) && which.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if which != "all" && !digits {
+                return Err(ParseError::Translation);
+            }
+            TranslationCommand::Remove(which)
+        }
+        Some(_) => return Err(ParseError::Translation),
+    };
+    Ok(command)
 }
 
 /// `library` (`docs/design-shared-libraries.md`, stage 3). A library is
@@ -799,6 +837,8 @@ pub enum ParseError {
     Bare,
     /// `policy` with what it does not take.
     Remember,
+    /// `translation` with what it does not take.
+    Translation,
 }
 
 impl ParseError {
@@ -826,6 +866,7 @@ impl ParseError {
             ParseError::Output => "--output and --input, once each, go with a program that is a file, /path, and name a file of the pool, with no volume's name",
             ParseError::Bare => "--bare goes with a program that is a file, /path: it starts with the console alone, whatever policy was allowed it",
             ParseError::Remember => "policy allow [--var name=value] <file> </path>, policy list, policy remove </path>|all",
+            ParseError::Translation => "translation list, translation remove <digits that list shows, 8 or more>|all",
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
@@ -1033,6 +1074,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "run" => run(&mut words)?,
         "inspect" => inspect(&mut words)?,
         "policy" => remembered(&mut words)?,
+        "translation" => Command::Translation(translation(&mut words)?),
         "end" => {
             let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -1367,6 +1409,10 @@ pub trait System: Write {
     fn library(&mut self, _command: LibraryCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// `translation`, where there are files.
+    fn translation(&mut self, _command: TranslationCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -1406,6 +1452,7 @@ pub fn execute(
                 system.write_str(FILE_HELP)?;
                 system.write_str(RUN_HELP)?;
                 system.write_str(LIBRARY_HELP)?;
+                system.write_str(TRANSLATION_HELP)?;
             }
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
@@ -1437,6 +1484,10 @@ pub fn execute(
         }
         Ok(Command::Library(command)) => {
             let done = system.library(command);
+            outcome(system, done)
+        }
+        Ok(Command::Translation(command)) => {
+            let done = system.translation(command);
             outcome(system, done)
         }
         Ok(Command::Default(volume)) => {

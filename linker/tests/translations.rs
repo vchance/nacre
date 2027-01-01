@@ -281,3 +281,23 @@ fn what_is_put_is_read_back() {
         assert_eq!(Translations::read(&list.write()), Ok(list.clone()));
     }
 }
+
+/// What `list` shows is enough for `remove` to find one entry, even of two files that agree in the first digits.
+#[test]
+fn the_digits_shown_tell_one_entry_from_another() {
+    use nacre_linker::list::SHOWN;
+    let mut list = Translations::default();
+    list.insert(entry(1, 10), &h(T)).unwrap();
+    assert_eq!(list.digits(&h(1)).len(), SHOWN);
+    // Another file whose hash begins with the same 20 digits.
+    let mut near = h(1);
+    near[10] = 0xff;
+    list.insert(Entry { wasm: near, ..entry(2, 10) }, &h(T)).unwrap();
+    let (a, b) = (list.digits(&h(1)), list.digits(&near));
+    assert_eq!((a.len(), b.len()), (21, 21));
+    assert_eq!(list.find_digits(&a), vec![h(1)]);
+    assert_eq!(list.find_digits(&b), vec![near]);
+    assert_eq!(list.find_digits(&a[..SHOWN]).len(), 2);
+    // A hash that is not on the list is told by the same rule.
+    assert_eq!(list.digits(&h(9)).len(), SHOWN);
+}
