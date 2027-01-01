@@ -14,7 +14,7 @@ use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{
     self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KNOWN_INCOMPAT,
     KNOWN_RO_COMPAT, Kind, Label, NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS,
-    Stamp, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION, VERSION_2, VolumeRecord, item, key, key_numbers, object_key, table,
+    Stamp, TimeSaid, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION, VERSION_2, VolumeRecord, item, key, key_numbers, object_key, table,
 };
 
 use crate::store::{Bytes, Spot, Store, Written};
@@ -456,6 +456,8 @@ pub struct Fs<D: BlockDevice> {
     made: u64,
     stamp: Stamp,
     note: String,
+    /// What commits made from now say of their clock (format note, 5.3), where they have no note of their own.
+    time_said: TimeSaid,
     tick: u64,
     pub(crate) log: ConflictLog,
     /// Format version of the root in use.
@@ -709,6 +711,7 @@ impl<D: BlockDevice> Fs<D> {
             made: 0,
             stamp: options.stamp,
             note: String::new(),
+            time_said: TimeSaid::default(),
             tick: 0,
             log: ConflictLog::new(),
             version: options.version,
@@ -904,6 +907,7 @@ impl<D: BlockDevice> Fs<D> {
                         made: 0,
                         stamp: Stamp::default(),
                         note: String::new(),
+                        time_said: TimeSaid::default(),
                         tick: 0,
                         log: ConflictLog::new(),
                         version,
@@ -1137,9 +1141,25 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Sets the time the next checkpoints are stamped with. The core has no
-    /// clock: time is an input.
+    /// clock: time is an input. Nothing is said of its wall clock until
+    /// [`Self::set_time_kind`] says it: what was said of another time does not
+    /// go with this one.
     pub fn set_time(&mut self, stamp: Stamp) {
         self.stamp = stamp;
+        self.time_said = TimeSaid::default();
+    }
+
+    /// Says how far the time just given to [`Self::set_time`] can be trusted, for the commits with it.
+    pub fn set_time_kind(&mut self, said: impl Into<TimeSaid>) {
+        self.time_said = said.into();
+    }
+
+    /// The note of the commit being made: the one that was set, or else what is to be said of its time.
+    fn take_note(&mut self) -> String {
+        match self.note.is_empty() && self.stamp.wall.is_some() {
+            true => self.time_said.note(),
+            false => core::mem::take(&mut self.note),
+        }
     }
 
     /// Sets the note of the next commit.
@@ -2339,7 +2359,7 @@ impl<D: BlockDevice> Fs<D> {
                 parent_id: self.head_id,
                 stamp: self.stamp,
                 next_object: self.vol.next_object,
-                note: core::mem::take(&mut self.note),
+                note: self.take_note(),
             };
             self.head_id = record.id();
             self.pool

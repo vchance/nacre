@@ -8,6 +8,7 @@
 
 use core::arch::asm;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The input is mapped, and the stack, somewhere in the 512 MiB from here, in program memory (from 0x4000_0000_0000,
@@ -171,6 +172,14 @@ pub fn heap_peak() -> usize {
     HEAP_PEAK.load(Relaxed)
 }
 
+/// Memory that runs out in the middle of the work: said in a sentence and ended with 2, where `std` would end the program
+/// by a fault. Nothing here asks the heap for anything.
+fn out_of_memory() -> ! {
+    let said = b"translate: the memory ran out before the work was done: give it more (--mem), if the shell has it\n";
+    let _ = std::io::stderr().write_all(said);
+    std::process::exit(2)
+}
+
 struct Counted;
 
 // SAFETY: `std`'s allocator, with a count.
@@ -178,10 +187,11 @@ unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's.
         let block = unsafe { System.alloc(layout) };
-        if !block.is_null() {
-            let now = HEAP_NOW.fetch_add(layout.size(), Relaxed) + layout.size();
-            HEAP_PEAK.fetch_max(now, Relaxed);
+        if block.is_null() {
+            out_of_memory();
         }
+        let now = HEAP_NOW.fetch_add(layout.size(), Relaxed) + layout.size();
+        HEAP_PEAK.fetch_max(now, Relaxed);
         block
     }
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {

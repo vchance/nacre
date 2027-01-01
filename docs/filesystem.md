@@ -1889,6 +1889,10 @@ annotation. *Choice:* the last.
 - A time a program wants to *declare* (the modification time inside an
   archive being unpacked) is an attribute. The core never orders by it.
 
+*As built* (`docs/filesystem-format.md` 5.3 and section 12): the identifier is
+drawn once a boot by the root task, and each commit holds its own wall-clock
+seconds, with what they rest on in its note. There is no boot table.
+
 *Cost:* tools that sort by modification time read a derived value that
 can change when a clock is corrected. *Would change it:* nothing
 foreseen.

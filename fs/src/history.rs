@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
-    CommitRecord, Hash, Kind, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key, object_key_parts,
+    CommitRecord, Hash, Kind, Retention, Stamp, TimeKind, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key, object_key_parts,
     table,
 };
 use crate::fs::{Fs, Src, VOLUME};
@@ -191,10 +191,16 @@ impl<D: BlockDevice> Fs<D> {
     /// The newest kept commits older than `before` (0: than all that will
     /// be), newest first, `limit` at most: each with the wall-clock time it
     /// was made at, if there was one.
-    pub fn commits_before(&mut self, before: u64, limit: usize) -> Result<Vec<(u64, Option<i64>)>, Error> {
+    pub fn commits_before(&mut self, before: u64, limit: usize) -> Result<Vec<(u64, Option<i64>, TimeKind)>, Error> {
         let end = if before == 0 { u64::MAX } else { before };
         let found: Vec<u64> = self.commits.range(..end).rev().take(limit).copied().collect();
-        found.into_iter().map(|sequence| Ok((sequence, self.commit_record(sequence)?.stamp.wall))).collect()
+        found
+            .into_iter()
+            .map(|sequence| {
+                let record = self.commit_record(sequence)?;
+                Ok((sequence, record.stamp.wall, TimeKind::of_note(&record.note)))
+            })
+            .collect()
     }
 
     /// The oldest kept commit that is `sequence` or newer.

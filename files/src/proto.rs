@@ -134,6 +134,8 @@ pub struct Past {
     pub kind: u8,
     /// `mark` bits.
     pub marks: u8,
+    /// How far `wall` can be trusted: a `nacre_fs::format::TimeKind` by number.
+    pub clock: u8,
 }
 
 impl Past {
@@ -145,7 +147,7 @@ impl Past {
     /// The entry as the buffer holds it.
     pub fn encode(&self) -> [u8; PAST_BYTES] {
         let mut out = [0; PAST_BYTES];
-        let words = [self.commit, self.wall as u64, self.changed, self.size, self.object, u64::from(self.kind) | u64::from(self.marks) << 8];
+        let words = [self.commit, self.wall as u64, self.changed, self.size, self.object, u64::from(self.kind) | u64::from(self.marks) << 8 | u64::from(self.clock) << 16];
         for (into, word) in out.chunks_exact_mut(8).zip(words) {
             into.copy_from_slice(&word.to_le_bytes());
         }
@@ -157,7 +159,7 @@ impl Past {
         let (head, rest) = bytes.split_first_chunk::<PAST_BYTES>()?;
         let word = |n: usize| u64::from_le_bytes(core::array::from_fn(|i| head[n * 8 + i]));
         let (commit, wall, changed, size, object) = (word(0), word(1) as i64, word(2), word(3), word(4));
-        Some((Past { commit, wall, changed, size, object, kind: head[40], marks: head[41] }, rest))
+        Some((Past { commit, wall, changed, size, object, kind: head[40], marks: head[41], clock: head[42] }, rest))
     }
 }
 
@@ -167,13 +169,15 @@ impl Past {
 pub const GONE_CUT: u64 = 1 << 63;
 
 /// The first entry of an answer to `GONE` and what follows it: (the newest
-/// kept commit that has the name, the size there, the kind, the name).
+/// kept commit that has the name, the size there, the kind, the name, when that
+/// commit was made in seconds or 0 where not known, and how far that can be
+/// trusted as [`Past::clock`] says it).
 #[allow(clippy::type_complexity)]
-pub fn gone(bytes: &[u8]) -> Option<((u64, u64, u8, &[u8]), &[u8])> {
+pub fn gone(bytes: &[u8]) -> Option<((u64, u64, u8, &[u8], u64, u8), &[u8])> {
     let (head, rest) = bytes.split_first_chunk::<GONE_BYTES>()?;
     let (name, rest) = rest.split_at_checked(usize::from(head[17]))?;
     let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| head[at + i]));
-    Some(((word(0), word(8), head[16], name), rest))
+    Some(((word(0), word(8), head[16], name, word(16) >> 24, head[18]), rest))
 }
 
 /// Beyond this, what the open transactions of a session hold

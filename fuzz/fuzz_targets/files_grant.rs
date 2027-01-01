@@ -38,7 +38,7 @@ impl Rig {
         let n = input.len().min(BUFFER);
         self.buffer[..n].copy_from_slice(&input[..n]);
         let stamp = Stamp { boot: [7; 16], monotonic: self.now, wall: None };
-        let clock = Clock { monotonic: self.now, wall: WallClock::Unconfirmed, stamp };
+        let clock = Clock { monotonic: self.now, wall: WallClock::Unconfirmed, stamp, time: Default::default() };
         let reply = self.service.request(slot, label, words, &mut self.buffer, &clock);
         assert!(reply.out <= BUFFER);
         (reply.status, reply.words, self.buffer[..reply.out].to_vec())
