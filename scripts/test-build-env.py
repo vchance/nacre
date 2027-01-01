@@ -46,8 +46,12 @@ def build(feature, environment):
 
 def main():
     stick, matrix = load("stick", "laptop-stick.py"), load("matrix", "test-matrix.py")
-    environment = dict(os.environ, **DIRTY, **GATE)
+    # Nothing set: the time servers are the two public ones, as people run it (a test's build says `none`: scripts/test-matrix.py).
+    environment = {k: v for k, v in dict(os.environ, **DIRTY, **GATE).items() if k != "NACRE_TIME_SERVERS"}
     reading = build("full", environment)
+    # The shell says in its image what the build's setting was: nothing set is the default (the two public servers), which no test's build has.
+    if b"NACRE-TIME-SERVERS-DEFAULT" not in reading or b"NACRE-TIME-SERVERS-SET" in reading:
+        sys.exit("test-build-env: `full`, built with nothing set, does not say that it has the public time servers")
     try:
         stick.check_full_image(reading, matrix)
     except stick.Refused as why:

@@ -361,6 +361,9 @@ once, on a file open at the time and on one opened again at that path). If the s
 mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick answers `EIO`: its reader is not
 asked from here yet.
 `x86-full-std-files` runs `rust-std/files` with `--read /in --write /out`.
+`x86-full-std-files-lost` (the `full-crash` kernel) ends the file service itself under a write: the write, the handles held and
+every later open answer `EIO` for the rest of that run, because a program's folders are grants derived from the instance that
+ended and the new instance does not know them (docs/design-restart.md). Only the root grants, such as the shell's, survive.
 
 ### 10.1 std's own tests (`rust-std/std-tests`)
 
@@ -374,3 +377,4 @@ builds none of it. A test that fails ends the run, as all are `panic=abort`; the
 left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
 tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
 of the folder; it is in the library's own lock file).
+

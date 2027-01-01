@@ -232,6 +232,10 @@ name = "nacre-supervise"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-timerule"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-tlswire"
 version = "0.1.0"
 
@@ -405,6 +409,7 @@ dependencies = [
  "nacre-stick",
  "nacre-store",
  "nacre-supervise",
+ "nacre-timerule",
  "nacre-tlswire",
  "nacre-usb",
  "nacre-usbnic",

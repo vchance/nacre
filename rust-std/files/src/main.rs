@@ -55,6 +55,18 @@ fn main() {
             println!("held: {} {text}", kind(File::open("/out/held")));
             std::process::exit(0);
         }
+        // The file service ends under a write (the test build `full-crash` ends it at a write that begins `END.FS!`). What
+        // the program holds answers `EIO`, and so does a new open: its folders are derived grants of the instance that
+        // ended, and the new instance does not know them (docs/design-restart.md). `sync_all` says the loss once.
+        Some("lost") => {
+            let old = File::open("/out/keep").unwrap();
+            let mut target = File::create("/out/l").unwrap();
+            println!("lost: write {}", kind(target.write_all(b"END.FS!\n")));
+            println!("old handle: {}", kind((&old).read(&mut [0u8; 4])));
+            show("reopened", fs::read_to_string("/out/keep"));
+            println!("sync after a loss: {} {}", kind(target.sync_all()), kind(target.sync_all()));
+            return;
+        }
         Some("after") => {
             println!("after: {:?}", list("/out"));
             return;
