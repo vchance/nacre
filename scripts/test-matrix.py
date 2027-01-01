@@ -8731,7 +8731,9 @@ def std_files_drv_machine():
 def std_stick_machine():
     """`rust-std/files` copied from a stick and given a folder of it, on the machine of `x86-full-posix-stick`."""
     note = "a program built with `std` reads a folder of the stick it was handed, through the stick's reader, and is refused the rest"
-    return dict(usb_keyboard_machine("x86-full-std-stick", "full", note), runner=run_posix, what="std-stick", note=note)
+    # The card and the two USB controllers take what `FULL_PLACES` says of a machine with a card: 26 at the fewest.
+    return dict(usb_keyboard_machine("x86-full-std-stick", "full", note), runner=run_posix, what="std-stick", note=note,
+                places=(FULL_PLACES[0], FULL_PLACES[0]))
 
 
 def translate_machine():
