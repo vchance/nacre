@@ -7461,6 +7461,219 @@ def run_pearl_read(machine, name, log, timeout):
     return said, problems
 
 
+# PS2b: one stick, plugged and pulled more than five times, says nothing against its port and leaks no place; a stick whose Pearl
+# partition is under 1 MiB is refused and says why, beside the others; and a `.nacre` on the stick (an alias file that names
+# volumes, a list of policies and a list of libraries, the last two damaged on purpose) is a folder like any other: the shell reads
+# none of it, and it is listed.
+PEARL_CYCLES = 7
+PEARL_SHELL_FILES = "aliases", "policies", "libraries"
+
+
+def pearl_alias_file():
+    """A whole alias file (console/src/alias.rs) that names the volume `pool 030303...03 0` as `evil`."""
+    text = "nacre aliases 1\nevil pool " + "03" * 16 + " 0 DISK\n"
+    digest = hashlib.sha256(text.encode()).digest()[:8].hex()
+    return (text + f"end {digest}\n").encode()
+
+
+def gpt_put_small_pearl(image, blocks):
+    """Makes the Pearl partition of the stick `image` (the second entry) `blocks` 512-byte blocks long, in both copies of the
+    table, with the CRCs put right."""
+    with open(image, "r+b") as f:
+        data = bytearray(f.read())
+    total = len(data) // 512
+    for header, entries in ((1, 2), (total - 1, total - 33)):
+        at = entries * 512 + 128
+        first = struct.unpack_from("<Q", data, at + 32)[0]
+        struct.pack_into("<Q", data, at + 40, first + blocks - 1)
+        crc = binascii.crc32(bytes(data[entries * 512:entries * 512 + 128 * 128]))
+        struct.pack_into("<I", data, header * 512 + 88, crc)
+        struct.pack_into("<I", data, header * 512 + 16, 0)
+        struct.pack_into("<I", data, header * 512 + 16, binascii.crc32(bytes(data[header * 512:header * 512 + 92])))
+    with open(image, "wb") as f:
+        f.write(data)
+
+
+def pearl_cycles_machine():
+    machine = full_stick_machine("x86-full-pearl-cycles", "full", "")
+    return dict(machine, runner=run_pearl_cycles, timeout=420,
+                note=f"a Pearl stick plugged and pulled {PEARL_CYCLES} times: served each time, its port not turned off, no place lost; "
+                     "a Pearl partition under 1 MiB refused with its reason; a `.nacre` on the stick is listed and none of it is read")
+
+
+def run_pearl_cycles(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    tree = os.path.join(OUT, name + "-tree")
+    shutil.rmtree(tree, ignore_errors=True)
+    os.makedirs(os.path.join(tree, ".nacre"))
+    with open(os.path.join(tree, "hello.txt"), "wb") as f:
+        f.write(PEARL_READ_TEXT)
+    for file, bytes_ in zip(PEARL_SHELL_FILES, (pearl_alias_file(), b"not a list of policies\n", b"not a list of libraries\n")):
+        with open(os.path.join(tree, ".nacre", file), "wb") as f:
+            f.write(bytes_)
+    made, small = os.path.join(OUT, name + "-pearl.img"), os.path.join(OUT, name + "-small.img")
+    for image, extra in ((made, ["--pearl-dir", tree]), (small, [])):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(image)
+        done = subprocess.run([NACRE_FS, "mkstick", image, "--size-mib", "160", "--boot-file", kernel, *extra],
+                              capture_output=True, text=True)
+        if done.returncode != 0 or "finished and read back" not in done.stdout:
+            return done.stdout + done.stderr, [f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}"]
+    # 2040 blocks of 512 bytes: whole 4,096-byte blocks, and under 1 MiB.
+    gpt_put_small_pearl(small, 2040)
+    shutil.rmtree(tree, ignore_errors=True)
+    with open(made, "rb") as f:
+        before = hashlib.sha256(f.read()).hexdigest()
+    deadline = time.monotonic() + timeout
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(kernel, boot, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        # A `-blockdev` stays when its device is pulled; a `-drive` does not. The Pearl stick is written to by nothing, and its
+        # hash at the end says so; the small one cannot be written at all.
+        "-blockdev", f"driver=file,node-name=pearlfile,filename={made}",
+        "-blockdev", "driver=raw,node-name=pearl,file=pearlfile",
+        "-blockdev", f"driver=file,node-name=smallfile,filename={small},read-only=on",
+        "-blockdev", "driver=raw,node-name=small,file=smallfile,read-only=on",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$"
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$",
+                                                               whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected, absent=()):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
+                return said
+
+            def plug(drive):
+                said = monitor.command(f"device_add usb-storage,id={drive},drive={drive},bus=usb.0,port=1,removable=on")
+                if "Error" in said:
+                    raise OSError(f"the stick {drive} was not plugged: {said!r}")
+
+            def unplug(drive):
+                gone = len(lines_found(USB_GONE, whole()))
+                monitor.command(f"device_del {drive}")
+                until(USB_GONE, gone + 1)
+                time.sleep(3.5)
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            # The Pearl stick, many times over: each is served, and the port is not turned off.
+            for cycle in range(1, PEARL_CYCLES + 1):
+                plug("pearl")
+                until(served, cycle)
+                time.sleep(3.5)
+                if cycle == 1:
+                    listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+                    volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+                    if not volume:
+                        raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+                    volume = volume.rstrip(":") + ":"
+                    # `.nacre` on the stick is a folder like any other: listed, and none of it is the shell's.
+                    answered(f"files {volume}", ["hello.txt", ".nacre"])
+                    answered("alias", ["there are no aliases"], absent=("evil",))
+                    answered("policy list", ["no policy is allowed"], absent=("cannot be read", "could not be read", "evil"))
+                    answered("library list", [], absent=("cannot be read", "could not be read", "evil"))
+                    # An alias given to the stick is the stick's: it names it while it is there, and is not anything else when it is not.
+                    answered(f"alias usbcopy {volume}", ["usbcopy is"])
+                    answered("alias", ["usbcopy"], absent=("evil",))
+                elif cycle > 1:
+                    answered("files usbcopy:", ["hello.txt"])
+                unplug("pearl")
+                if cycle == 1:
+                    answered("files usbcopy:", ["is not here"])
+            plug("pearl")
+            until(served, PEARL_CYCLES + 1)
+            time.sleep(3.5)
+            answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
+            unplug("pearl")
+            # A Pearl partition of a block short of 1 MiB: refused, with its reason, and it costs the others nothing.
+            plug("small")
+            until(r"root: usb: port [\d.]+: the Pearl partition's place is refused: Some\(Small\)$")
+            time.sleep(3.5)
+            answered("volumes", ["Pearl partition whose place is not one that can be served"], absent=("Pearl, USB stick",))
+            unplug("small")
+            plug("pearl")
+            until(served, PEARL_CYCLES + 2)
+            time.sleep(3.5)
+            answered(f"files {volume}", ["hello.txt"])
+            answered("files usbcopy:", ["hello.txt"])
+            text = whole()
+            if re.search(r"turned off: the stick's driver failed too often", text):
+                problems.append("the port of the Pearl stick was turned off")
+            places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
+            if len(places) < PEARL_CYCLES:
+                problems.append(f"the USB supervisor said its free places {len(places)} times: {places}")
+            problems += flat_places([low for _, low in places])
+            # No place is lost over the cycles: what is free when the last stick is served is what was free when the first was.
+            if len(places) > 2 and int(places[-1][0]) < int(places[1][0]):
+                problems.append(f"free places fell over the cycles: {[free for free, _ in places]}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    with open(made, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() != before:
+            problems.append("the stick's image was written")
+    for path in (disk, boot, small):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return said, problems
+
+
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
 # `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
 # How the kernel's build links a program (kernel/build.rs `PIE`).
@@ -20236,7 +20449,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -20887,9 +21100,9 @@ def stack_checked(result):
     said_deepest = re.findall(r"root: (?:supervisor )?stack: (\d+) of (\d+) bytes used at the deepest so far", text)
     for used, size in said_deepest:
         if int(used) == 0:
-            result["problems"].append(f"the root task's stack line says 0 of {size} bytes: nothing was measured")
+            result["problems"].append(f"a stack line says 0 of {size} bytes (root has 24576, a supervisor 65536): nothing was measured")
         elif int(used) * 4 > int(size) * 3:
-            result["problems"].append(f"the root task's stack went deeper than three quarters: {used} of {size} bytes")
+            result["problems"].append(f"a stack went deeper than three quarters: {used} of {size} bytes (root has 24576, a supervisor 65536)")
     if result["machine"]["name"] in STACK_MEASURED and not lines_found(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
         result["problems"].append("the root task said nothing about how deep its stack went")
     return result

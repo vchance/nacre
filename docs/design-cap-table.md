@@ -206,8 +206,8 @@ Also depending on 32:
   `large.rs:342` search below the budget and would pass without using places above 31. The harness
   (`harness.rs:627-635`) takes the lowest free place, so random tests would rarely reach above 31.
 - **Root's stack.** `root.rs:173` and `:885` build arrays of `Give` (32 bytes) sized by `SLOTS`: about 1 KiB more
-  each. Root's own stack is 16 KiB, of which 7 480 bytes was the deepest measured (**doc**,
-  `design-one-kernel.md` 10.4). With both live it would be about 9.5 KiB (**estimate**). Measure it again.
+  each. Root's own stack was 16 KiB and is 24 KiB since 2027-01-01 (`ROOT_STACK_PAGES`); 7 480 bytes was the deepest measured then (**doc**,
+  `design-one-kernel.md` 10.4), and the boots of the matrix say what it is now (`root: stack:`, at most three quarters). With both live it would be about 9.5 KiB (**estimate**). Measure it again.
 
 **The version.** `abi/CHANGELOG.md` says a change in the meaning of an argument, result or status is a major
 version, and a new call or feature bit a minor one. It does not name a larger constant. Read strictly, a place from
