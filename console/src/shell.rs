@@ -1188,14 +1188,14 @@ pub trait System: Write {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str));
     /// Starts a program and returns its number.
     fn run(&mut self, name: &str) -> Result<u32, RunError>;
-    /// Starts a program of a file, or one with arguments or memory of its
-    /// own choosing, and returns its number. One that could not be started
-    /// says why.
     /// The memory the shell could give now, in MiB, said with a start that it had no room for; none where nobody can tell.
     fn free_mib(&mut self) -> Option<usize> {
         None
     }
 
+    /// Starts a program of a file, or one with arguments or memory of its
+    /// own choosing, and returns its number. One that could not be started
+    /// says why.
     fn launch(&mut self, _launch: Launch<'_>) -> Result<u32, Failure> {
         Err(Failure::Said("there is no file system"))
     }
@@ -1450,7 +1450,6 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
     }
 }
 
-/// Prints a line that says something went wrong.
 /// What follows a refusal for memory: how much there is, and what else is paid for out of it.
 pub struct FreeNow(pub usize);
 
@@ -1471,6 +1470,7 @@ fn not_started(system: &mut impl System, failed: Failure) -> core::fmt::Result {
     outcome(system, Err(failed))
 }
 
+/// Prints a line that says something went wrong.
 fn complain(system: &mut impl System, what: core::fmt::Arguments<'_>) -> core::fmt::Result {
     writeln!(system, "{ERROR}{what}{PLAIN}")
 }
