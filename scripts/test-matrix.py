@@ -10430,7 +10430,8 @@ def run_wasm_tools(machine, name, log, timeout):
         f.write(virtio_gpt())
     command = on_disk(machine, disk)
     posix_pool(disk, files)
-    hexyl = "run --mem 16M --read /in /bin/tools/hexyl.cwasm"
+    # The machine has a shell of 16 MiB: the runner (1.4 MiB) and the program (1.6 MiB) are read out of it, and --mem comes out of what is left.
+    hexyl = "run --mem 10M --read /in /bin/tools/hexyl.cwasm"
     script = [
         (["nacre shell; type help", "> "], f"{hexyl} --plain /in/sample.bin\r"),
         (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
