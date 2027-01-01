@@ -7245,9 +7245,10 @@ def desk_machine():
     return dict(machine, command=command + ["-display", "none", "-serial", "stdio"])
 
 
-def desk_rendered(width, height, mark):
-    """The pixels of the console's part in the space, from the host's drawing."""
-    out = os.path.join(OUT, f"desk-picture-{width}x{height}{'-mark' if mark else ''}.ppm")
+def desk_rendered(name, width, height, mark):
+    """The pixels of the console's part in the space, from the host's drawing, in a file of the machine `name`'s own:
+    repeats of it run at once."""
+    out = os.path.join(OUT, f"{name}-picture{'-mark' if mark else ''}.ppm")
     subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height), out]
                    + (["mark"] if mark else []), cwd=ROOT, check=True)
     with open(out, "rb") as f:
@@ -7270,7 +7271,7 @@ def run_desk(machine, name, log, timeout):
     # A file long enough that showing it is still going on when the text key is pressed.
     big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(40000))
     host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
-    texts, problems, seen_size = [], [], {}
+    texts, problems, seen_size = [], [], {"name": name}
     for boot, ending in enumerate(("f11", "f12"), 1):
         deadline = time.monotonic() + timeout / 2
         with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
@@ -7364,7 +7365,8 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
                  "the screen's size in `stats`")
     width, height = int(found.group(1)), int(found.group(2))
     if "plain" not in seen_size:
-        seen_size.update(height=height, plain=desk_rendered(width, height, False), mark=desk_rendered(width, height, True))
+        plain, marked = (desk_rendered(seen_size["name"], width, height, mark) for mark in (False, True))
+        seen_size.update(height=height, plain=plain, mark=marked)
     text_face()
 
     # Ctrl-] at the prompt goes to the picture, below the console's line.
