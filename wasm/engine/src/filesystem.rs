@@ -20,7 +20,6 @@
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -36,7 +35,7 @@ use wasmtime::component::{
 use wasmtime::{AsContextMut, Error, Result, StoreContextMut};
 
 use crate::cli::Ended;
-use crate::tree::{Desc, MOST_FOLDERS, Tree, Want, mix, root_ident};
+use crate::tree::{Desc, MOST_FOLDERS, Tree, Want};
 pub use crate::volume::{Entry, Errno, MOST_OPEN, Root, STEP, Stat, Volume};
 
 /// The most entries a directory stream gives at once.
@@ -327,24 +326,9 @@ pub struct Fs {
 impl Fs {
     /// The service's handle of each folder is held for as long as this lives. Each is looked at first: what is not a folder is refused,
     /// in words for a person (a component is given folders; it finds a file by its name in one).
-    pub fn new(mut volume: Box<dyn Volume + Send>, roots: Vec<Root>) -> Result<Arc<Fs>, String> {
-        let mut users = BTreeMap::new();
-        let mut idents = Vec::new();
-        for root in &roots {
-            match volume.stat(root.handle) {
-                Ok(stat) if stat.folder => idents.push(mix(root_ident(&root.name), stat.created)),
-                Ok(_) => {
-                    return Err(alloc::format!("{} is a file, not a folder: name the folder it is in (--read or --write)", crate::text::escape(&root.name)));
-                }
-                Err(e) => return Err(alloc::format!("{} could not be looked at ({e:?})", crate::text::escape(&root.name))),
-            }
-            users.insert(root.handle, 1);
-        }
-        Ok(Arc::new(Fs {
-            inner: Locked::new(Tree::new(volume, users)),
-            roots,
-            idents,
-        }))
+    pub fn new(volume: Box<dyn Volume + Send>, roots: Vec<Root>) -> Result<Arc<Fs>, String> {
+        let (tree, idents) = Tree::with_roots(volume, &roots)?;
+        Ok(Arc::new(Fs { inner: Locked::new(tree), roots, idents }))
     }
 
     fn directories(&self) -> Result<Vec<(Resource<Descriptor>, String)>> {

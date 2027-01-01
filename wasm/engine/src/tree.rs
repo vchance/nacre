@@ -8,9 +8,10 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::path::{Parsed, parse};
-use crate::volume::{Errno, MOST_OPEN, Stat, Volume};
+use crate::volume::{Errno, MOST_OPEN, Root, Stat, Volume};
 
 /// The most descriptors of the folders themselves that a host may have made and its guest not yet dropped.
 pub(crate) const MOST_FOLDERS: usize = 64;
@@ -166,8 +167,23 @@ pub(crate) struct Want {
 }
 
 impl Tree {
-    pub(crate) fn new(volume: Box<dyn Volume + Send>, users: BTreeMap<u64, u32>) -> Tree {
-        Tree { volume, table: BTreeMap::new(), next: 1, open: 0, folders: 0, users }
+    /// The tree of a run over `volume`, and the identity of each of `roots`. The service's handle of each folder is held for as long as
+    /// this lives. Each is looked at first: what is not a folder is refused, in words for a person (a guest is given folders; it finds a
+    /// file by its name in one).
+    pub(crate) fn with_roots(mut volume: Box<dyn Volume + Send>, roots: &[Root]) -> Result<(Tree, Vec<u64>), String> {
+        let mut users = BTreeMap::new();
+        let mut idents = Vec::new();
+        for root in roots {
+            match volume.stat(root.handle) {
+                Ok(stat) if stat.folder => idents.push(mix(root_ident(&root.name), stat.created)),
+                Ok(_) => {
+                    return Err(alloc::format!("{} is a file, not a folder: name the folder it is in (--read or --write)", crate::text::escape(&root.name)));
+                }
+                Err(e) => return Err(alloc::format!("{} could not be looked at ({e:?})", crate::text::escape(&root.name))),
+            }
+            users.insert(root.handle, 1);
+        }
+        Ok((Tree { volume, table: BTreeMap::new(), next: 1, open: 0, folders: 0, users }, idents))
     }
 
     /// Opens `path` below the folder `rep`. The new descriptor's number.
