@@ -16061,6 +16061,9 @@ def run_full_nvme(machine, name, log, timeout):
                 for line in left_out:
                     texts.append("(said by the script of the stick: " + line + ")")
                 b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+                # A compiled file is run by /bin/wasm-run of the pool (`wasm setup` keeps the runner for a plain .wasm, where the shell finds it by its hash).
+                b.ended(b.start("folder bin"))
+                b.answered("copy VOLUME-0000:WASMRUN.BIN bin/wasm-run", f"copied {len(runner)} bytes")
                 for stick_name, pool_name, data in (("HEXYL.CWM", "hexyl.cwm", programs["HEXYL.CWM"]), ("JAQ.CWM", "jaq.cwm", programs["JAQ.CWM"]),
                                                     ("SAMPLE.BIN", "in/sample.bin", sample), ("ORDERS.JSN", "in/orders.json", orders),
                                                     *((("HEXYL.WSM", "hexyl.wsm", programs["HEXYL.WSM"]),) if "HEXYL.WSM" in programs else ())):
