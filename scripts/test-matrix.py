@@ -6964,7 +6964,9 @@ SHELL_FREE = 39
 # `full` carries 18 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
 # 27 and 29 before `time`: its image is one more capability of root's at the shell's start (it gives it to the shell, and gives its own up after).
-FULL_PLACES = ((26, SHELL_FREE), (28, SHELL_FREE))
+# 28 without a network card before 2027-01-01: root now derives the generator's copy for the shell in every kernel (not only where `https` is),
+# so that the shell gives every program it starts a read-only copy; that copy is one more held place at the shell's start.
+FULL_PLACES = ((26, SHELL_FREE), (27, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -7388,10 +7390,25 @@ def posix_denied_case(elf):
     """What the program was not given is not there."""
     script = [
         (["nacre shell; type help", "> "], "run /check reach\r"),
-        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(1, "check", 0), "> "],
+        (["holds places 0 5 31\n", "files: not there", "network: not there", posix_said(1, "check", 0), "> "],
          "run /check write-block\r"),
         (["writing the start block", "check crashed: write of", "> "], "run /check exit 4\r"),
-        ([posix_said(3, "check", 4), "> "], None),
+        # The generator the shell gives every program, read only, on a machine whose generator is not seeded (qemu64 has no source): an
+        # error that says so, nothing drawn, and never weaker numbers; and it cannot be written to.
+        ([posix_said(3, "check", 4), "> "], "run /check entropy\r"),
+        (["startcheck: entropy: not ready, nothing drawn: true", "startcheck: entropy: add refused: true",
+          "startcheck: entropy: a copy asked to write refused: true", posix_said(4, "check", 0), "> "], None),
+    ]
+    return {"check": elf}, script
+
+
+def posix_entropy_case(elf):
+    """The generator the shell gives every program: two draws differ, and it cannot be written to (on a machine whose generator is seeded)."""
+    script = [
+        (["nacre shell; type help", "> "], "run /check entropy\r"),
+        (["startcheck: entropy: two draws differ: true", "startcheck: entropy: add refused: true",
+          "startcheck: entropy: a copy asked to write refused: true", posix_said(1, "check", 0), "> "], "run /check reach\r"),
+        (["holds places 0 5 31\n", "files: not there", "network: not there", posix_said(2, "check", 0), "> "], None),
     ]
     return {"check": elf}, script
 
@@ -8549,7 +8566,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_SKIPPED}, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_SKIPPED}, "translate": translate_case}
 
 
 
@@ -8558,6 +8575,13 @@ def posix_machine(what, note):
     # The stick's line has the USB controllers of the `copy` lines.
     base = usb_keyboard_machine(name, "full", note) if what == "stick" else shell_files_machine()
     return dict(base, name=name, runner=run_posix, what=what, note=note)
+
+
+def posix_entropy_machine():
+    """As `x86-full-posix-denied` on a CPU that has a random source (`-cpu max`), so that the generator is seeded."""
+    machine = posix_machine("entropy", "every program is given the generator, read only: two draws differ, and nothing can be written to it")
+    machine["command"] = machine["command"] + ["-cpu", "max"]
+    return dict(machine, entropy=("seed", "generator"))
 
 
 def with_memory(machine, memory):
@@ -9268,7 +9292,7 @@ def run_posix_arm(machine, name, log, timeout):
         (["argument 0: [startcheck]", "argument 1: [exit]", "argument 2: [5]", "argument 3: [two words]",
           "handle console at 0", "handle budget at 31", posix_said(1, "startcheck", 5), "> "],
          "run startcheck reach\r"),
-        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(2, "startcheck", 0), "> "],
+        (["holds places 0 5 31\n", "files: not there", "network: not there", posix_said(2, "startcheck", 0), "> "],
          "run startcheck write-block\r"),
         (["writing the start block", "startcheck crashed: write of", "> "], "run startcheck heap 4096\r"),
         (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
@@ -12653,7 +12677,7 @@ def programs_from_files(b, program_bytes):
 
     b.answered("copy VOLUME-0000:STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
-    said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    said("run /check reach", "holds places 0 5 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
     # A program writes below what it was handed, and nowhere else: the owner
     # allowed it on 2026-12-30 (docs/design-posix.md 9.1).
@@ -18459,7 +18483,8 @@ def main():
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
-        posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
+        posix_machine("denied", "a program from a file holds the console, its budget and the generator (read only), and reaches for more; the generator is not seeded"),
+        posix_entropy_machine(),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
