@@ -188,21 +188,14 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
             put(text);
             say(text.len());
             writeln!(console, "startcheck: holding")?;
+            let asleep = never()?;
             if what == b"hold" {
-                // Reads a line: until it is given one or ended; what is not a line of the console ends the wait the same.
-                hold(console, 0);
+                hold(console, asleep);
                 return Ok(0);
             }
-            // No object to wait on: the clock is looked at until the time has come.
-            let until = |seconds: u64| {
-                let end = user::clock() + seconds * 1_000_000_000;
-                while user::clock() < end {
-                    core::hint::spin_loop();
-                }
-            };
-            until(6);
+            let _ = user::wait_until(asleep, 1, user::clock() + 6_000_000_000);
             writeln!(console, "startcheck: released")?;
-            until(1);
+            let _ = user::wait_until(asleep, 1, user::clock() + 1_000_000_000);
             Ok(0)
         }
         b"copy" => {

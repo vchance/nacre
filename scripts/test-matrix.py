@@ -7965,7 +7965,12 @@ def posix_output_more_case(elf):
     files = {"bin/check": elf, "bin/wasm-run": b"not a runner, only a name", "in/words": b"hello input\n", "in/empty": b"",
              "in/five": bytes(5 << 20), "out/kept": b"kept\n", "output": b"a file named output", "input": b"a file named input"}
     held = "console taken back"
-    script = [
+    # The host waits for the whole line, not `type_script`, which finds a line also with other text between its letters: Ctrl-] typed
+    # too early takes the console from the program in the middle of a write, and the write then fails.
+    def stays(text, n):
+        return ([], ("wait", lambda: text().count("startcheck: holding") >= n))
+
+    steps = lambda text: [
         (["nacre shell; type help", "> "], "keep /out/kept\r"),
         ([], "run --output /out/kept /bin/check output ok\r"),
         (["--output /out/kept: that file is kept", "> "], "run --output /.nacre/x /bin/check output ok\r"),
@@ -7977,25 +7982,29 @@ def posix_output_more_case(elf):
         (["--output hands over a handle named output", "> "], "run --read input --input /in/words /bin/check output copy\r"),
         (["--input hands over a handle named input", "> "], "run --mem 8M --output /out/h /bin/check output hold\r"),
         # A program that stays: the console is taken back, `access` shows where its output goes, and `end` writes nothing.
-        (["startcheck: holding"], "\x1d"),
+        stays(text, 1),
+        ([], "\x1d"),
         ([held, "> "], "access\r"),
         (["2 check", "output (written when it ends with code 0)  /out/h", "> "], "end 2\r"),
         (["check: nothing was written to /out/h: it did not end with exit code 0", "> "], "run --mem 8M --input /in/words --output /out/w /bin/check output brief\r"),
-        (["startcheck: holding"], "\x1d"),
+        stays(text, 2),
+        ([], "\x1d"),
         ([held, "> "], "access\r"),
         (["3 check", "input (read)  /in/words", "output (written when it ends with code 0)  /out/w", "> ",
           # It ends by itself with the console elsewhere: the file is made by the next command that looks at the files.
           "startcheck: released"], "show /out/w\r"),
         (["check: wrote 13 bytes to /out/w (made)", "hello output", "> "], "run --mem 8M --output /out/o /bin/check output hold\r"),
-        (["startcheck: holding"], "\x1d"),
+        stays(text, 3),
+        ([], "\x1d"),
         ([held, "> "], "run --mem 8M --output /out/p /bin/check output brief\r"),
-        (["startcheck: holding"], "\x1d"),
+        stays(text, 4),
+        ([], "\x1d"),
         # `off` names what would be lost; a program that ends after it has its output lost, with the reason.
         ([held, "> "], "off\r"),
         (["4 check is still running, with an output waiting for a file", "5 check is still running, with an output waiting for a file", OFF_SAFE, "> ", "startcheck: released"], "access\r"),
         (["check: its output is lost: files are off until the next start", "> "], None),
     ]
-    return files, script
+    return files, steps
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
