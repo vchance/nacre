@@ -6,6 +6,9 @@ name: Stick programs
 #   gh workflow run stick-programs.yml --ref <branch> [-f revision=<commit>]
 # The artifact is kept three days; its SHA256SUMS lists name, size and SHA-256. Nothing of the laptop's is here: no report, serial or kernel.
 on:
+  # TEMPORARY, taken out before the merge: a workflow that is not on master cannot be started by hand, so the branch's own pushes start it.
+  push:
+    branches: [wasm-artifacts]
   workflow_dispatch:
     inputs:
       revision:
