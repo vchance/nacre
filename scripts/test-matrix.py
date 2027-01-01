@@ -6933,6 +6933,17 @@ def translate_elf():
             return f.read()
 
 
+@functools.cache
+def std_files_elf():
+    """rust-std/files, built with `std` for Nacre (scripts/rust-std.py)."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "files")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()[-1]
+        with open(made, "rb") as f:
+            return f.read()
+
+
 _translate_spec = importlib.util.spec_from_file_location("translate_inputs", os.path.join(ROOT, "scripts", "translate_inputs.py"))
 translate_components = importlib.util.module_from_spec(_translate_spec)
 _translate_spec.loader.exec_module(translate_components)
@@ -7199,6 +7210,35 @@ def std_hello_case(elf):
         (["asked to panic", "hello crashed", "> "], None),
     ]
     return {"bin/hello": elf}, script
+
+
+# What `rust-std/files` says, in order, when it is run with `--read /in --write /out` (docs/plan-rust-std.md, S2): `std::fs` over the
+# C library's file logic, so the refusals are those of `x86-full-posix-files`.
+STD_FILES_SAID = [
+    'read: "first line"', 'relative: "deeper"', 'dots: "first line"', "up: NotFound", "secret: NotFound",
+    "missing: NotFound", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
+    "stat: file 11 readonly=true | dir 0 readonly=true | dir 0 readonly=false", "big: 262144 true",
+    "seek: Ok(262140) Ok(262138)", "read only: ReadOnlyFilesystem", "outside: NotFound", "remove in: ReadOnlyFilesystem",
+    "sync read only: ok", 'appended: "one two"', "in place: one TWO at Ok(7)", 'cut: Ok("one") 3', "synced: ok",
+    "data synced: ok", "big written: true", "mkdir: ok AlreadyExists", "mkdir all: ok", 'moved: ok Ok("a")',
+    "not empty: DirectoryNotEmpty", 'copied: Some(3) Some("one")', "copy of a folder: InvalidInput", "new twice: AlreadyExists",
+    "no access mode: InvalidInput", "removed: ok NotFound", "removed a tree: ok Some(false)", 'listing out: Ok("big keep x/")',
+    "symlink: Unsupported", "hard link: Unsupported", "read link: Unsupported", "clone: Unsupported", "lock: Unsupported",
+    "permissions: Unsupported", "times: Unsupported Unsupported", 'cwd: Some("/") Unsupported',
+    'canonical: Some("/in/a") NotFound', "descriptors: 16 TooManyOpenFiles",
+]
+
+
+def std_files_case(elf):
+    """A program built with `std` reads and writes the folders it was handed, and is refused the rest."""
+    script = [(["nacre shell; type help", "> "], "run --mem 8M --read /in --write /out --space 1M /bin/files\r"),
+              (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], "run --write /out /bin/files hold\r"),
+              # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
+              (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
+              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], None)]
+    files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
+             "secret/s": b"no\n", "out/keep": b"kept\n"}
+    return files, script
 
 
 # What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
@@ -8214,7 +8254,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "translate": translate_case}
 
 
 def posix_machine(what, note):
@@ -8308,6 +8348,12 @@ def std_machine():
                 note="a program built with Rust's `std` for Nacre: arguments, heap, output, exit code, panic")
 
 
+def std_files_machine():
+    """`rust-std/files` on the machine of the other programs that are files."""
+    return dict(shell_files_machine(), name="x86-full-std-files", runner=run_posix, what="std-files",
+                note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
+
+
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
@@ -8321,6 +8367,8 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
+    elif what == "std-files":
+        elf = std_files_elf()
     elif what == "translate":
         elf = translate_elf()
     else:
@@ -18087,6 +18135,7 @@ def main():
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
+        std_files_machine(),
         translate_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),

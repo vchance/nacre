@@ -1,0 +1,147 @@
+//! An ordinary program: nothing in it is Nacre's. `x86-full-std-files`
+//! (scripts/test-matrix.py) runs it with `--read /in --write /out` and reads what it
+//! says. Files only through `std::fs`: what the run handed over is there, what it
+//! did not is not, and what Nacre cannot do says `Unsupported`.
+
+use std::fmt::Debug;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+/// `ok`, or the kind of the error.
+fn kind<T>(result: io::Result<T>) -> String {
+    match result {
+        Ok(_) => "ok".into(),
+        Err(error) => format!("{:?}", error.kind()),
+    }
+}
+
+fn show<T: Debug>(label: &str, result: io::Result<T>) {
+    match result {
+        Ok(value) => println!("{label}: {value:?}"),
+        Err(error) => println!("{label}: error {:?}", error.kind()),
+    }
+}
+
+/// The names in a folder, sorted, a folder's with a `/`.
+fn list(path: &str) -> io::Result<String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let folder = entry.file_type()?.is_dir();
+        names.push(format!("{}{}", entry.file_name().to_string_lossy(), if folder { "/" } else { "" }));
+    }
+    names.sort();
+    Ok(names.join(" "))
+}
+
+fn stat(path: &str) -> String {
+    match fs::metadata(path) {
+        Ok(m) => format!("{} {} readonly={}", if m.is_dir() { "dir" } else { "file" }, if m.is_dir() { 0 } else { m.len() }, m.permissions().readonly()),
+        Err(error) => format!("error {:?}", error.kind()),
+    }
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        // A file removed while it is open, and the program ends with it open: the name it was hidden under
+        // goes with the program, by `Files::close_all` at exit or by the shell from the notes page, not left in the folder.
+        Some("hold") => {
+            let mut held = OpenOptions::new().read(true).write(true).create(true).truncate(true).open("/out/held").unwrap();
+            held.write_all(b"still here").unwrap();
+            fs::remove_file("/out/held").unwrap();
+            let mut text = String::new();
+            held.seek(SeekFrom::Start(0)).unwrap();
+            held.read_to_string(&mut text).unwrap();
+            println!("held: {} {text}", kind(File::open("/out/held")));
+            std::process::exit(0);
+        }
+        Some("after") => {
+            println!("after: {:?}", list("/out"));
+            return;
+        }
+        _ => {}
+    }
+    // What was handed over, read in several ways.
+    show("read", fs::read_to_string("/in/a").map(|s| s.trim().to_string()));
+    show("relative", fs::read_to_string("in/sub/b").map(|s| s.trim().to_string()));
+    show("dots", fs::read_to_string("/in/sub/../a").map(|s| s.trim().to_string()));
+    println!("up: {}", kind(fs::read_to_string("/in/../secret/s")));
+    println!("secret: {}", kind(File::open("/secret/s")));
+    println!("missing: {}", kind(File::open("/in/none")));
+    println!("not a folder: {}", kind(File::open("/in/a/b")));
+    show("listing", list("/in"));
+    show("listing of a file", list("/in/a"));
+    println!("stat: {} | {} | {}", stat("/in/a"), stat("/in"), stat("/out"));
+    let mut file = File::open("/in/big").unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    println!("big: {} {}", bytes.len(), bytes.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    println!("seek: {:?} {:?}", file.seek(SeekFrom::End(-4)), file.seek(SeekFrom::Current(-2)));
+    drop(file);
+
+    // What was not handed over to be written is not.
+    println!("read only: {}", kind(File::create("/in/new")));
+    println!("outside: {}", kind(File::create("/new")));
+    println!("remove in: {}", kind(fs::remove_file("/in/a")));
+    println!("sync read only: {}", kind(File::open("/in/a").and_then(|f| f.sync_all())));
+
+    // What was, is written, and durable when the service says so.
+    fs::write("/out/a", "one").unwrap();
+    OpenOptions::new().append(true).open("/out/a").unwrap().write_all(b" two").unwrap();
+    show("appended", fs::read_to_string("/out/a"));
+    let mut both = OpenOptions::new().read(true).write(true).open("/out/a").unwrap();
+    both.seek(SeekFrom::Start(4)).unwrap();
+    both.write_all(b"TWO").unwrap();
+    let mut text = String::new();
+    both.seek(SeekFrom::Start(0)).unwrap();
+    both.read_to_string(&mut text).unwrap();
+    println!("in place: {text} at {:?}", both.stream_position());
+    both.set_len(3).unwrap();
+    println!("cut: {:?} {}", fs::read_to_string("/out/a"), both.metadata().unwrap().len());
+    println!("synced: {}", kind(both.sync_all()));
+    println!("data synced: {}", kind(both.sync_data()));
+    drop(both);
+    let big: Vec<u8> = (0..262_144).map(|i| (i % 251) as u8).collect();
+    fs::write("/out/big", &big).unwrap();
+    println!("big written: {}", fs::read("/out/big").unwrap() == big);
+
+    // Names: made, moved, copied, removed.
+    println!("mkdir: {} {}", kind(fs::create_dir("/out/d")), kind(fs::create_dir("/out/d")));
+    println!("mkdir all: {}", kind(fs::create_dir_all("/out/x/y/z")));
+    println!("moved: {} {:?}", kind(fs::rename("/out/a", "/out/d/a")), list("/out/d"));
+    println!("not empty: {}", kind(fs::remove_dir("/out/d")));
+    println!("copied: {:?} {:?}", fs::copy("/out/d/a", "/out/b").ok(), fs::read_to_string("/out/b").ok());
+    println!("copy of a folder: {}", kind(fs::copy("/out/d", "/out/c")));
+    println!("new twice: {}", kind(OpenOptions::new().write(true).create_new(true).open("/out/b")));
+    println!("no access mode: {}", kind(OpenOptions::new().open("/out/b")));
+    println!("removed: {} {}", kind(fs::remove_file("/out/b")), kind(fs::remove_file("/out/b")));
+    println!("removed a tree: {} {:?}", kind(fs::remove_dir_all("/out/d")), fs::exists("/out/d").ok());
+    println!("listing out: {:?}", list("/out"));
+
+    // What Nacre cannot do says so.
+    #[allow(deprecated)]
+    let link = fs::soft_link("/in/a", "/out/link");
+    println!("symlink: {}", kind(link));
+    println!("hard link: {}", kind(fs::hard_link("/in/a", "/out/hard")));
+    println!("read link: {}", kind(fs::read_link("/in/a")));
+    let writable = File::open("/out/big").unwrap();
+    println!("clone: {}", kind(writable.try_clone()));
+    println!("lock: {}", kind(writable.lock()));
+    let mut permissions = writable.metadata().unwrap().permissions();
+    permissions.set_readonly(true);
+    println!("permissions: {}", kind(writable.set_permissions(permissions)));
+    println!("times: {} {}", kind(writable.metadata().unwrap().modified()), kind(writable.set_modified(std::time::SystemTime::UNIX_EPOCH)));
+    drop(writable);
+
+    // The folder, the names, and the descriptors.
+    println!("cwd: {:?} {}", std::env::current_dir().ok(), kind(std::env::set_current_dir("/out")));
+    println!("canonical: {:?} {}", fs::canonicalize("/in/sub/../a").ok(), kind(fs::canonicalize("/in/none")));
+    let mut held = Vec::new();
+    let error = loop {
+        match File::open("/in/a") {
+            Ok(file) => held.push(file),
+            Err(error) => break error,
+        }
+    };
+    println!("descriptors: {} {:?}", held.len(), error.kind());
+}

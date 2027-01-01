@@ -107,7 +107,14 @@ EDITS = [
     # No random source: `HashMap`'s keys from addresses, and `fill_bytes` panics.
     ("src/sys/random/mod.rs", '        target_os = "l4re",\n    ) => {', f'        target_os = "l4re",\n        {NACRE},\n    ) => {{'),
     ("src/sys/random/mod.rs", '\n    target_os = "l4re",\n)))]', f'\n    target_os = "l4re",\n    {NACRE},\n)))]'),
-    ("src/sys/io/error/mod.rs", 'any(target_os = "vexos", ', f'any({NACRE}, target_os = "vexos", '),
+    # `errno` is C's (`posix-logic/src/errno.rs`), so that `std::fs` says what C says.
+    ("src/sys/io/error/mod.rs", '    any(target_os = "vexos", target_family = "wasm"',
+     f'    {NACRE} => {{\n        mod nacre;\n        pub use nacre::*;\n    }}\n    any(target_os = "vexos", target_family = "wasm"'),
+    # Files (S2); the working folder is `/` and there is no other.
+    ("src/sys/fs/mod.rs", '    target_os = "vexos" => {\n        mod vexos;\n        use vexos as imp;\n    }\n',
+     f'    {NACRE} => {{\n        mod nacre;\n        use nacre as imp;\n    }}\n    target_os = "vexos" => {{\n        mod vexos;\n        use vexos as imp;\n    }}\n'),
+    ("src/sys/paths/mod.rs", '    target_os = "uefi" => {\n        mod uefi;\n        use uefi as imp;\n    }\n',
+     f'    {NACRE} => {{\n        mod nacre;\n        #[expect(dead_code)]\n        mod unsupported;\n        mod imp {{\n            pub use super::nacre::{{chdir, getcwd, temp_dir}};\n            pub use super::unsupported::{{\n                JoinPathsError, SplitPaths, SplitPathsRef, current_exe, home_dir, join_paths, split_paths,\n                split_paths_ref,\n            }};\n        }}\n    }}\n    target_os = "uefi" => {{\n        mod uefi;\n        use uefi as imp;\n    }}\n'),
     # One thread, so thread locals are statics.
     ("src/sys/thread_local/mod.rs", '        target_os = "vexos",\n    ) => {\n        mod no_threads;',
      f'        target_os = "vexos",\n        {NACRE},\n    ) => {{\n        mod no_threads;'),
@@ -144,12 +151,34 @@ FILES = [
     ("rust-std/sys/args.rs", "args/nacre.rs"),
     ("rust-std/sys/time.rs", "time/nacre.rs"),
     ("rust-std/sys/os.rs", "../os/nacre.rs"),
+    # Files (S2): `std::fs` and what it stands on. `posix.rs` is the module that holds the copies of PORTED.
+    ("rust-std/sys/fs.rs", "fs/nacre.rs"),
+    ("rust-std/sys/io_error.rs", "io/error/nacre.rs"),
+    ("rust-std/sys/paths.rs", "paths/nacre.rs"),
+    ("rust-std/sys/rt.rs", "pal/nacre/rt.rs"),
+    ("rust-std/sys/session.rs", "pal/nacre/session.rs"),
+    ("rust-std/sys/posix.rs", "pal/nacre/posix/mod.rs"),
+]
+# (from the repository, to below library/std/src/sys/pal/nacre, how its paths are made over). The C library's own
+# source, taken whole so that `std::fs` and C answer alike; `scripts/rust-std.py` only turns each crate's paths into
+# module paths (`port`). `posix` is the folder of the copies of `posix-logic`, the file service's protocol and the
+# stick reader's client.
+PORTED = [
+    ("posix-logic/src/errno.rs", "posix/errno.rs", "posix"),
+    ("posix-logic/src/files.rs", "posix/files.rs", "posix"),
+    ("posix-logic/src/notes.rs", "posix/notes.rs", "posix"),
+    ("posix-logic/src/path.rs", "posix/path.rs", "posix"),
+    ("files/src/proto.rs", "posix/proto.rs", "posix"),
+    ("stick/src/lib.rs", "posix/stick/mod.rs", "stick"),
+    ("stick/src/client.rs", "posix/stick/client.rs", "posix"),
+    ("rt/src/slots.rs", "slots.rs", "rt"),
+    ("rt/src/guarded.rs", "guarded.rs", "rt"),
 ]
 # Two constants of this file are taken into `std` too.
 PLACE = "loader/src/place.rs"
 # Every file of the repository that goes into `std` or into a program from outside rust-std/, or that a check here reads
 # (scripts/ci-changed.py).
-COPIED = [name for name, _ in FILES] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", *PINNED_WITH.values()]
+COPIED = [name for name, _ in FILES] + [name for name, _, _ in PORTED] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", *PINNED_WITH.values()]
 
 
 # What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can
@@ -261,6 +290,21 @@ def write(path, text):
         f.write(text)
 
 
+def port(text, kind):
+    """A crate's source as a module of `std`: its inner attributes have no place in one, and the paths of the crates it
+    names are those of the modules the copies are (`PORTED`). 'alloc' is `std`'s own `crate::`, so it goes last."""
+    text = re.sub(r"(?m)^#!\[[^\n]*\]\n", "", text)
+    text = re.sub(r"(?m)^extern crate alloc;\n", "", text)
+    if kind == "rt":
+        text = re.sub(r"\bcrate::(Error|has_recovery|recover)\b", r"super::rt::\1", text)
+        text = re.sub(r"\babi::", "super::abi::", text)
+    else:
+        text = re.sub(r"\bnacre_files::proto\b", "super::proto", text)
+        text = re.sub(r"\bnacre_stick::", "super::stick::", text)
+        text = re.sub(r"\bcrate::", "self::" if kind == "stick" else "super::", text)
+    return re.sub(r"\balloc::", "crate::", text)
+
+
 def prepare():
     source = rust_src()
     shutil.rmtree(COPY, ignore_errors=True)
@@ -280,6 +324,8 @@ def prepare():
     for name, to in FILES:
         # A crate's own `no_std` has no place in a module of `std`.
         write(os.path.join(sys_dir, to), re.sub(r"(?m)^#!\[no_std\]\n", "", read(os.path.join(ROOT, name))))
+    for name, to, kind in PORTED:
+        write(os.path.join(sys_dir, "pal", "nacre", to), port(read(os.path.join(ROOT, name)), kind))
     place = read(os.path.join(ROOT, PLACE))
     consts = [re.search(rf"(?m)^(?:pub )?const {name}: [^\n]*;$", place) for name in ("BLOCK", "MAGIC")]
     if not all(consts):

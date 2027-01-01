@@ -1,0 +1,17 @@
+# Files through `std::fs` (docs/plan-rust-std.md, S2).
+# A workspace of its own: it has its own compiler (../rust-toolchain.toml).
+[package]
+name = "files"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = true
+
+[workspace]
