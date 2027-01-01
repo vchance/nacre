@@ -329,9 +329,11 @@ fn mend_gpt(disk: &mut [u8], blocks: usize) {
     }
 }
 
-/// A table that lies, at every byte of what it holds (the header, and the first three entries, in both copies, each changed
-/// three ways, with the CRCs put right so that the change reaches the reader): a disk is never sorted as a Pearl volume whose
-/// place is outside the disk, inside the table's room, or overlapping another partition's.
+/// A table that lies, at every byte of what it holds, changed three ways: the header's fields that the two copies must agree
+/// on, and the first three entries, the same in both copies (a change in one copy is refused as a difference between
+/// them), with the CRCs put right so that the change reaches the reader. A disk is never sorted as a Pearl volume whose
+/// place is outside the disk, inside the table's room, or overlapping another partition's; and the test sees some places
+/// that differ from the disk's own and some refusals from an overlap, so that it looks at something.
 #[test]
 fn a_table_that_lies_at_any_byte_never_gives_a_pearl_place_that_overlaps_or_leaves_the_disk() {
     use nacre_fat::{classify, Class, PEARL};
@@ -339,39 +341,73 @@ fn a_table_that_lies_at_any_byte_never_gives_a_pearl_place_that_overlaps_or_leav
     let n = v.len() / 512;
     let blocks = 200 + 2 * n;
     let base = gpt_parts(blocks, &[(nacre_gpt::ESP, 64, n, &v), (PEARL, 64 + n, 40, b"")]);
-    let entry = |disk: &[u8], i: usize| {
-        let e = &disk[2 * 512 + i * 128..2 * 512 + (i + 1) * 128];
-        let u64_at = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().unwrap());
-        (e[..16].iter().any(|b| *b != 0), u64_at(32), u64_at(40))
+    let original = match classify(&mut Mem::new(base.clone(), 512), usize::MAX) {
+        Ok(Class::Pearl(place)) => place,
+        other => panic!("the disk itself is not a Pearl disk: {other:?}"),
     };
-    let mut places = 0;
-    for copy in 0..2 {
-        let (header, entries) = if copy == 0 { (1, 2) } else { (blocks - 1, blocks - 33) };
-        let offsets = (header * 512..header * 512 + 92).chain(entries * 512..entries * 512 + 3 * 128);
-        for at in offsets {
-            for change in [|b: u8| b ^ 1, |_| 0x00, |_| 0xFF] {
-                let mut disk = base.clone();
-                disk[at] = change(disk[at]);
-                mend_gpt(&mut disk, blocks);
-                let Ok(Class::Pearl(place)) = classify(&mut Mem::new(disk.clone(), 512), usize::MAX) else {
+    // The used entries of the primary table: (is Pearl, start, last).
+    let entries = |disk: &[u8]| {
+        (0..3)
+            .filter_map(|i| {
+                let e = &disk[2 * 512 + i * 128..2 * 512 + (i + 1) * 128];
+                let u64_at = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().unwrap());
+                e[..16].iter().any(|b| *b != 0).then(|| (e[..16] == PEARL, u64_at(32), u64_at(40)))
+            })
+            .collect::<Vec<_>>()
+    };
+    let headers = [1, blocks - 1];
+    let tables = [2, blocks - 33];
+    // Where a byte is changed, in both copies: the header's fields that must agree, and the entries.
+    let mut spots: Vec<[usize; 2]> = Vec::new();
+    for at in (0..24).chain(40..72).chain(80..88) {
+        spots.push([headers[0] * 512 + at, headers[1] * 512 + at]);
+    }
+    for at in 0..3 * 128 {
+        spots.push([tables[0] * 512 + at, tables[1] * 512 + at]);
+    }
+    let (mut changed, mut refused_overlap) = (0, 0);
+    for [first, second] in spots {
+        for change in [|b: u8| b ^ 1, |_| 0x00, |_| 0xFF] {
+            let mut disk = base.clone();
+            let was = disk[first];
+            let now = change(was);
+            if now == was {
+                continue;
+            }
+            disk[first] = now;
+            disk[second] = now;
+            mend_gpt(&mut disk, blocks);
+            // One copy changed alone is a difference, and is never another place.
+            let mut alone = base.clone();
+            alone[first] = now;
+            mend_gpt(&mut alone, blocks);
+            if let Ok(Class::Pearl(place)) = classify(&mut Mem::new(alone, 512), usize::MAX) {
+                assert_eq!(place, original, "byte {first}: a change in one copy gave another place");
+            }
+            let result = classify(&mut Mem::new(disk.clone(), 512), usize::MAX);
+            let Ok(Class::Pearl(place)) = result else {
+                // The entries as they now are: two that overlap are refused, whatever the way.
+                let used = entries(&disk);
+                let overlap = used.iter().enumerate().any(|(i, a)| used[i + 1..].iter().any(|b| a.1 <= b.2 && b.1 <= a.2));
+                refused_overlap += usize::from(overlap && result.is_err());
+                continue;
+            };
+            if place != original {
+                changed += 1;
+            }
+            assert!(place.blocks > 0 && place.start >= 34, "byte {first}: {place:?}");
+            assert!(place.start + place.blocks <= blocks as u64, "byte {first}: {place:?} leaves a disk of {blocks} blocks");
+            for (is_pearl, start, last) in entries(&disk) {
+                if is_pearl {
                     continue;
-                };
-                places += 1;
-                assert!(place.blocks > 0 && place.start >= 34, "byte {at}: {place:?}");
-                assert!(place.start + place.blocks <= blocks as u64, "byte {at}: {place:?} leaves a disk of {blocks} blocks");
-                // Every other partition the primary table names, apart from the Pearl one.
-                for i in 0..3 {
-                    let (used, start, last) = entry(&disk, i);
-                    if !used || start == place.start {
-                        continue;
-                    }
-                    assert!(
-                        place.start + place.blocks <= start || last < place.start,
-                        "byte {at}: {place:?} overlaps partition {i} ({start}..={last})"
-                    );
                 }
+                assert!(
+                    place.start + place.blocks <= start || last < place.start,
+                    "byte {first}: {place:?} overlaps a partition ({start}..={last})"
+                );
             }
         }
     }
-    assert!(places > 0, "no change left a Pearl partition: the test looks at nothing");
+    assert!(changed > 0, "no change gave another Pearl place: the test looks at nothing");
+    assert!(refused_overlap > 0, "no overlap was refused: the test looks at nothing");
 }
