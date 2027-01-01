@@ -111,8 +111,8 @@ impl Policies {
         if !entry.fits() {
             return Err(Refused::Unkeepable);
         }
-        match self.entries.iter_mut().find(|had| same_path(&had.path, &entry.path)) {
-            Some(had) => *had = entry,
+        match self.entries.iter().position(|had| same_path(&had.path, &entry.path)) {
+            Some(at) => self.entries[at] = entry,
             None if self.entries.len() == ENTRIES_MOST => return Err(Refused::Full),
             None => self.entries.push(entry),
         }
