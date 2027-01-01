@@ -7325,13 +7325,21 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
         said(expected, mark)
         wait(lambda: output()[mark:].rstrip(" ").endswith(">"), f"a prompt after '{line}'")
 
-    def top():
-        return monitor.screen()[0].split("\n")[0].strip()
+    def shot():
+        """The screen now, whole: the monitor can answer before the dump is written, and it is then read again."""
+        for _ in range(50):
+            with contextlib.suppress(FileNotFoundError):
+                picture = monitor.picture()
+                header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+                if header and len(picture) - header.end() >= int(header.group(1)) * int(header.group(2)) * 3:
+                    return picture
+            time.sleep(0.1)
+        raise OSError("no whole picture of the screen")
 
     def text_face(line="text   keys: Nacre"):
         """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
         def ready():
-            picture = monitor.picture()
+            picture = shot()
             console = read_screen(picture)[0].split("\n")
             if console[0].strip() != line or "?" * 4 in "".join(console):
                 return False
@@ -7346,7 +7354,7 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     def space(mark=False):
         """The console's part is, pixel for pixel, what the host draws."""
         want = seen_size["mark" if mark else "plain"]
-        wait(lambda: ppm_pixels(monitor.picture())[2][:len(want)] == want,
+        wait(lambda: ppm_pixels(shot())[2][:len(want)] == want,
              "the picture the host drew" + (" with the mark" if mark else ""), 30)
 
     said("nacre shell; type help", 0)
