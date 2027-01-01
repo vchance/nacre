@@ -5238,12 +5238,29 @@ TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
+# The USB supervisor's floors below count what 2a of the Pearl sticks (docs/design-pearl-sticks.md) holds for the whole of a stick's start,
+# a fixed cost and not a leak: an image of the file service for a Pearl stick (1, as soon as a controller is served, stick or
+# none), and while a stick is started and read the badge for the range (`supervisor`), the badge `pinned` for the file
+# service, and the page `usbread` reports on (3 more), given up only when `usbread` has classified the stick. So
+# 37 with no stick read (was 38), 29 with one read (was 33), 29 in the build that saves (was 32). The number has to stay
+# FLAT from stick to stick: `flat_places`.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
 FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
-USBROOT_PLACES = 38
+USBROOT_PLACES = 37
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
-USBREAD_PLACES = 33
+USBREAD_PLACES = 29
+
+
+def flat_places(lows):
+    """The USB supervisor's fewest free places, as it says them (`at the least so far`), in order: the cost of a stick is
+    paid once, in the first half, and the second half is one number. A number that keeps falling is a leak of a place per
+    stick, which a floor catches only when it has fallen to it."""
+    lows = [int(n) for n in lows]
+    rest = lows[len(lows) // 2:]
+    if len(set(rest)) > 1:
+        return [f"the USB supervisor's fewest free places keep falling: {lows}"]
+    return []
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5536,6 +5553,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            problems += flat_places([low for _, low in places])
             if kind == "full":
                 problems += [f"a test option had an effect: {m.group(0)}" for m in
                              re.finditer(r"^(root: (WRONG|ended the |usb: test:|files rewired|driver)|.*as the test asks).*$",
@@ -5738,6 +5756,7 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", whole())
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            problems += flat_places([low for _, low in places])
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -11575,6 +11594,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+                problems += flat_places([low for _, low in places])
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -12253,6 +12273,7 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+            problems += flat_places([low for _, low in places])
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -16388,8 +16409,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 26
-SAVE_USBROOT_PLACES = 32
+SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
+SAVE_USBROOT_PLACES = 29
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
@@ -16597,6 +16618,7 @@ def run_full_save(machine, name, log, timeout):
         low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
+        problems += flat_places(low)
 
     try:
         with open(disk, "wb") as f:
