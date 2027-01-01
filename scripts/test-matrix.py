@@ -10391,6 +10391,77 @@ def wasm_testsuite_rust_machine():
                 fs_dir="rust-fs-tests.dir", slash="", note="the official WASI 0.1 tests in Rust (files and folders, a pinned commit): each passes or is on the list, which only shrinks")
 
 
+# The files the known tools are given (scripts/known-tools.py): what they read.
+TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
+
+
+def wasm_tools_machine():
+    """Programs of other people, built unchanged for wasm32-wasip1 on the runner (scripts/known-tools.py: jaq and hexyl, pinned by SHA-256),
+    translated like any module and run as any program: what they read is what the pool gives them in a folder, what they write is the console."""
+    machine = shell_files_machine()
+    machine["command"] = machine["command"] + ["-cpu", "max"]
+    return dict(machine, name="x86-full-wasm-tools", runner=run_wasm_tools, timeout=900, what="tools", wasm=True, tools=True,
+                entropy=("seed", "generator"),
+                note="jaq and hexyl, built unchanged for wasm32-wasip1 from crates pinned by SHA-256, run as programs and say what they say on Linux")
+
+
+def run_wasm_tools(machine, name, log, timeout):
+    """One boot of `wasm_tools_machine`: the runner, the compiled tools and their two input files on the pool."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh (WASM_TOOLS=1)")
+        here = os.path.join(folder, "tools")
+        if not os.path.isdir(here):
+            raise OSError("the known tools could not be fetched and checked (no tools/ folder): see the build log of the part")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            files = {"bin/wasm-run": f.read()}
+        for tool in ("jaq", "hexyl"):
+            if os.path.exists(os.path.join(here, tool + ".refused")):
+                with open(os.path.join(here, tool + ".refused"), errors="replace") as said:
+                    raise OSError(f"{tool} was not built: {said.read().strip().splitlines()[-1:]}")
+            with open(os.path.join(here, tool + ".cwasm"), "rb") as f:
+                files[f"bin/tools/{tool}.cwasm"] = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    files.update(TOOLS_INPUT)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    jaq, hexyl = "run --mem 16M --read /in /bin/tools/jaq.cwasm", "run --mem 16M --read /in /bin/tools/hexyl.cwasm"
+    script = [
+        (["nacre shell; type help", "> "], f'{jaq} ".a + 1" /in/data.json\r'),
+        (["42", "jaq.cwasm exited with code 0", "> "], f'{jaq} -c ".b | map(. * 2)" /in/data.json\r'),
+        (["[2,4,6]", "jaq.cwasm exited with code 0", "> "], f'{jaq} -n "1 + 2"\r'),
+        (["3", "jaq.cwasm exited with code 0", "> "], f'{jaq} ".a" /in/missing.json\r'),
+        (["jaq.cwasm exited with code ", "> "], f"{hexyl} --plain /in/sample.bin\r"),
+        (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
+        (["00000000", "48 65 6c 6c 6f 2c 20 4e", "hexyl.cwasm exited with code 0", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    # A tool that fails on a path that stays in its folder is a finding for the owner (design: `..` anywhere is notcapable).
+    if re.search(r"notcapable|Capabilities insufficient", text):
+        problems.append("a tool was refused by the rule of the folder (notcapable): tell the owner, the rule is not changed for it")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def run_wasm_testsuite(machine, name, log, timeout):
     """One boot of `wasm_testsuite_machine`: every module of the suite on the pool and its folder, run one after the other."""
     folder = os.environ.get("W1_DIR")
@@ -20480,7 +20551,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -20698,6 +20769,8 @@ def main():
         print(f"wasm={str(any(m.get('wasm') for m in chosen)).lower()}")
         # The official WASI test suite is fetched and compiled only for the part that runs its machine.
         print(f"suite={str(any(m.get('suite') for m in chosen)).lower()}")
+        # The known tools (scripts/known-tools.py) likewise.
+        print(f"tools={str(any(m.get('tools') for m in chosen)).lower()}")
         return 0
     if args.list:
         for m in chosen:

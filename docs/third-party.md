@@ -396,3 +396,36 @@ The commit is named in the script (a commit names its whole tree) and the SHA-25
 not the one in the table ends the run before anything of it is compiled. The download uses no token and no secret, and the
 step that makes it has the workflow's read-only permission (`contents: read`). Moving to another commit is a change of the
 table, read like any other change.
+
+## Known tools (programs of other people, run as input, never part of Nacre)
+
+`scripts/known-tools.py` names two tools that are built on a runner for `wasm32-wasip1` and run by the boot `x86-full-wasm-tools` (daily only), to
+see that what people really use runs on Nacre. Nothing of them is in the repository; this section is their notice.
+
+| Tool | Version | SHA-256 of its `.crate` (the checksum of crates.io) | Licence | Source |
+|---|---|---|---|---|
+| jaq, a JSON query tool | 3.3.0 | `d937448a41dd569c373b6579a12b5392466248c37a1b9f5bd933182f8bfd2477` | MIT (Michael Färber) | <https://github.com/01mf02/jaq>, commit `aba8cad2067e7e854a6fc4f1879bb728150e1a0a`, folder `jaq` |
+| hexyl, a hex viewer | 0.17.0 | `e0df0c7b9afa020673c0942ae257a938b257d79e6395d8f1b8b45898f3391c5e` | MIT OR Apache-2.0 (David Peter) | <https://github.com/sharkdp/hexyl> |
+
+- **How they are built:** the crate is downloaded without a token, its SHA-256 is checked against the table (a crate that is not the one ends the
+  run before anything is built), and it is built with `cargo install --locked --path`: the crates it depends on are those of the crate's own
+  `Cargo.lock`, each checked by the checksum in it. Nothing of the source is changed; the only choice is jaq's feature set, `--no-default-features`,
+  which leaves out `mimalloc` (a C allocator; the build would need a C compiler for `wasm32-wasip1`). The compiler is that of `wasm-guests/`.
+  The step has the workflow's read-only permission. If a tool needed a patch, it would be left out, with the reason.
+- **What is kept:** nothing. The boot reads the result from the runner's temporary folder; the tools are not a program of Nacre, are not
+  handed out, and their dependencies are not in `Cargo.lock`, `deny.toml` or `THIRD-PARTY-NOTICES`. Whoever hands such a program out needs the notices
+  of its whole tree (`scripts/rust-std.py notices` makes them for a program of `rust-std/`).
+- **The licence of jaq** (`LICENSE-MIT` at the commit above, as published; the copyright holder is named in its `Cargo.toml`: Michael Färber):
+
+  > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the
+  > "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish,
+  > distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to
+  > the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+  > the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+  > OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR
+  > ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+  > SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+- **The licence of hexyl** is MIT OR Apache-2.0 (`LICENSE-MIT` and `LICENSE-APACHE` in its crate, the same MIT text as above without a holder's
+  line; Apache-2.0 is the standard text).
+
