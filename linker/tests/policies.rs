@@ -196,6 +196,29 @@ fn a_start_is_told_from_what_was_allowed() {
     assert_eq!(e.differs(&libs, Some(h(52)), &reach, &[]), Some(Difference::Missing("fat 1 2 3 -".into())));
 }
 
+/// A remembered entry is a confirmation (and so its memory counts as asked for, `counts_as_asked`) only while `differs` finds nothing: any change of
+/// a pin, of the library, runner, reach or stick, is a difference, and the shell then refuses the start before it gets to the memory.
+#[test]
+fn a_remembered_entry_whose_pins_no_longer_match_is_not_a_confirmation() {
+    let mut e = entry(1, "/bin/tool");
+    e.libs = vec![("pool /lib/a.so".into(), h(50))];
+    e.runner = Some(h(52));
+    let reach = e.reach;
+    let libs = vec![("pool /lib/a.so".to_string(), h(50))];
+    assert_eq!(e.differs(&libs, Some(h(52)), &reach, &[]), None, "all pins match: confirmed");
+    let mut other = reach;
+    other[0] ^= 1;
+    for changed in [
+        e.differs(&[("pool /lib/a.so".into(), h(51))], Some(h(52)), &reach, &[]),
+        e.differs(&libs, Some(h(53)), &reach, &[]),
+        e.differs(&libs, None, &reach, &[]),
+        e.differs(&libs, Some(h(52)), &other, &[]),
+        e.differs(&[], Some(h(52)), &reach, &[]),
+    ] {
+        assert!(changed.is_some(), "a pin that changed must be a difference");
+    }
+}
+
 #[test]
 fn what_a_wasm_pins_changes_with_either_tool_and_is_never_a_compiled_components() {
     let pin = wasm_pin(&h(1), &h(2));

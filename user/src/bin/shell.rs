@@ -2081,7 +2081,7 @@ impl Jobs {
         if theirs >= pages as u64 {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
-        // Its memory is a policy file's word, not the person's.
+        // Its memory is a policy file's word: it counts as asked for only once the person has confirmed the file (`confirmed`, below).
         // A `.wasm` asked its policy question before it translated: then `policy_done` says a policy was there, and it passed `wanted`.
         let asked_before = self.policy_done.take();
         let by_policy = asked_before.unwrap_or_else(|| self.showing.is_some());

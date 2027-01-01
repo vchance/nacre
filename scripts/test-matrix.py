@@ -8926,7 +8926,7 @@ def limits_case(elf, large):
     # A program that takes plugins, past the 4 MiB of a library, under two paths.
     lua = lua_elf()
     lua += bytes((9 << 19) - len(lua))
-    # A policy's memory is not asked for: on the large machine it is not paid from what is kept.
+    # A policy's memory counts as asked for once the person said yes to it: on the large machine it is paid from what is kept, as `--mem` is.
     policy = ("[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
 
     def script_of(said):
@@ -8953,14 +8953,15 @@ def limits_case(elf, large):
                 # What was asked for is not paid from the 16 MiB of the others.
                 ([posix_said(3, "full8", 5), "> "], "run --policy /etc/large.toml /bin/check\r"),
                 (["start it? y/n "], "y\r"),
-                (["with --mem it may have more", "> "], "run --mem 57M /bin/check\r"),
+                # The owner's decision of 2027-01-01: the memory of a file the person has said yes to counts as asked for, as `--mem` does, so it starts.
+                ([posix_said(4, "check", 0), "> "], "run --mem 57M /bin/check\r"),
                 (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
-                ([posix_said(4, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
-                (["40000 KiB: got", posix_said(5, "check", 0), "> "], "run --mem 56M /bin/check\r"),
-                ([posix_said(6, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
+                ([posix_said(5, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+                (["40000 KiB: got", posix_said(6, "check", 0), "> "], "run --mem 56M /bin/check\r"),
+                ([posix_said(7, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
                 # A program's file of 8 MiB, held while it starts, and 56 more are not in 64.
                 (["no room to start it", "MiB of the shell's memory is free now", "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(7, "check", 1), "> "], None),
+                (["4096 KiB: no memory", posix_said(8, "check", 1), "> "], None),
             ]
         else:
             script += [
