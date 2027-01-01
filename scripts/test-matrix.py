@@ -7462,6 +7462,19 @@ def std_files_case(elf):
     return files, script
 
 
+def std_files_lost_case(elf):
+    """The file service ends under a write of a program built with `std` (the `full-crash` kernel does that at `END.FS!`):
+    the write, the old handle and a new open answer EIO, `sync_all` says the loss once, and the program goes on to exit 0.
+    The program's folders are derived grants of the instance that ended, so they are gone for the rest of the run
+    (docs/design-restart.md)."""
+    script = [(["nacre shell; type help", "> "], "run --mem 8M --write /out /bin/files lost\r"),
+              (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
+                "reopened: error InputOutputError",
+                # The lost write is counted and the descriptor has not said it: an error, once; then ok.
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
+    return {"bin/files": elf, "out/keep": b"kept\n"}, script
+
+
 # What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
 # file it was handed, one it was not, and its own exit code.
 LUA_SCRIPT = b"""local n = tonumber(arg[1])
@@ -8475,7 +8488,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "translate": translate_case}
 
 
 def posix_machine(what, note):
@@ -8575,6 +8588,15 @@ def std_files_machine():
                 note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
 
 
+def std_files_lost_machine():
+    """`rust-std/files` on the `full-crash` kernel, whose file service ends at a write that asks for it."""
+    machine = std_files_machine()
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fullcrash")) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, name="x86-full-std-files-lost", command=command, kernel="fullcrash", what="std-files-lost",
+                note="the file service ends under a write of a program built with `std`: what it held answers EIO, the loss is said once")
+
+
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
@@ -8588,7 +8610,7 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
-    elif what == "std-files":
+    elif what in ("std-files", "std-files-lost"):
         elf = std_files_elf()
     elif what == "translate":
         elf = translate_elf()
@@ -18359,6 +18381,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
+        std_files_lost_machine(),
         translate_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
