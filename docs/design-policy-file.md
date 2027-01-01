@@ -84,7 +84,7 @@ paths are shown escaped, so that a file cannot paint over the question.
 | `env` | The named variables, nothing of the shell's. They are data and grant nothing | The start block | The C library has the variable list; the shell fills none. Stage 2 |
 | `clocks = "wall"` | The date and time, to read only | The kernel, by a capability | The shell holds it where `fetch https://` works, and lends it to the TLS helper alone. Stage 2 |
 | `clocks = "monotonic"` or absent | Time since the start | **Cannot be denied**, see below | Exists |
-| `random = true` or absent | The system's generator, read only | The kernel, by a capability | **Every program has it** (the owner's decision of 2027-01-01, `design-posix.md` 4.2): the key changes nothing, and the screen says so. Exists |
+| (no key) | The system's generator, read only | The kernel, by a capability | **Every program has it** (the owner's decision of 2027-01-01, `design-posix.md` 4.2): a policy neither gives nor takes it, so there is no `random` key, and a file that names one is refused like any unknown key. The screen says so |
 | `logging` | Refused for a program: it has its console | | |
 
 **One difference that has to be said.** In watoots a missing `clocks` denies every clock. On Nacre each program can read

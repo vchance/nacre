@@ -275,8 +275,8 @@ fn a_program_built_before_version_3_refuses_it_by_its_own_error() {
     assert_eq!(old_length(&with_output(true)), Err(Error::Version));
 }
 
-/// The handles of a big `run`: four files and folders (`console::shell::READS`), a stick's folder, notes, an output, and the generator. (The
-/// most is a slot more: files hold up to 4 `--read` files, `--input`, and a component, so the generator can be at slot 11.)
+/// The handles of the biggest `run`: six files (four `--read`, `--input` and a component), a stick's folder, notes, an output, and the
+/// generator, which is then at slot 11.
 fn with_entropy(libraries: bool, output: bool) -> Vec<u8> {
     let mut out = vec![0xaa; MOST];
     let mut handles = vec![
