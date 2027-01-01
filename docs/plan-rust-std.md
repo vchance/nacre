@@ -283,37 +283,38 @@ and writes into the start block's object for the result (D3) what the compiler t
 
 **What fits.** The shell has 64 MiB for itself and everything it starts: its own use, the program's file, `--read` files,
 `--input`, `--output` and every program's `--mem`. With `--input` and `--output` the most `translate` can be given is about
-52M (less by the size of a large input), so **48M works with any input** that is handed over; `--mem 64M`, which the option
-accepts, never starts. (Measured with a shell of 256 MiB and taken down to 64: 8 MiB of overhead with nothing handed over,
-12 MiB with an input of a few bytes and an output.) The compiler's memory goes with the number of functions and the size
-of their code more than with the size of the file: **ordinary components up to a few hundred KiB fit, and one of 1.8 MiB
-does not.**
+52M (less by the size of a large input), so **48M works with any input** that is handed over. **An ordinary Rust program of
+1.6 MB as a component fits** (`clap`, `regex` and `serde_json`: 46M worked, 44M did not).
 
-Measured on Nacre (QEMU without hardware virtualisation), with a stack of 2 MiB of its own that it no longer has, so that
-each `--mem` here is about 2M more than is needed now:
+**Its heap is not `std`'s.** `translate` takes `talc` 4.4.3 (`src/heap.rs`, `docs/third-party.md`); every other program
+keeps `std`'s. Recording what the compiler asks for and replaying it showed why: for a component of 1.8 MB it asked for
+33 MiB at most and `std`'s heap needed 55: about 14 went to blocks over 2 KiB taking whole 4 KiB pages and smaller ones a
+power of two, and about 7 to freed memory that could not serve the next request. The same replay gave 37 for `talc`,
+39 for `rlsf`, and on the command of `wasm-guests` 20 for `std`'s and 15 for `talc`.
 
-| Component (Rust, `wasm32-wasip2` or `-wasip3`, release) | Bytes | Functions | Result, bytes | Heap asked for at most | Time | `--mem`: worked / failed |
-|---|---|---|---|---|---|---|
-| `std` only (arguments, a map, a line read) | 134,014 | 340 | 287,592 | 4.9 MiB | 2.4 s | 17M / 13M |
-| the probe of `wasm-guests` | 98,762 | 245 | 218,984 | 4.6 MiB | 2.0 s | 17M / 13M |
-| `serde_json`, reading and writing a list | 220,178 | 440 | 423,992 | 6.0 MiB | 3.2 s | 18M / 14M |
-| the command of `wasm-guests` | 354,604 | 615 | 741,688 | 14.5 MiB | 5.3 s | 35M / 27M |
-| `clap`, `regex` and `serde_json` | 1,808,963 | 2,261 | 3,221,432 | 33 MiB | 21 s | none / 54M |
-| made up: 3,000 small functions | 81,045 | 3,000 | 372,496 | 14.6 MiB | 6.6 s | none / 35M |
-| made up: 3,600 functions, nearly 1 MiB of code | 932,445 | 3,600 | 2,035,088 | 27 MiB | 15 s | none / 48M |
-| made up: 900,000 bytes of data | 900,142 | 1 | 903,024 | 1.8 MiB | 0.2 s | 14M / 10M |
-| made up: 100,000 values on the operand stack | 300,046 | 1 | 510,240 | 102 MiB | 2.6 s | none within the shell |
-| made up: 100,000 blocks one in another | 300,048 | 1 | - | over 190 MiB | - | none |
+Measured on Nacre (QEMU without hardware virtualisation), release, `--mem` in MiB:
 
-"None" means the largest tried failed. The heap needs far more than is asked for at once: its free lists keep what is
-given back, and grow by objects (the command above asks for 14.5 MiB at most and needs more than 19 MiB of heap). That
-allocator is the one lever seen on this side: the compiler already works on one function at a time, the input is mapped and
-not copied, and Wasmtime gives no way to change the rest without changing what comes out.
+| Component | Bytes | Result, bytes | Heap asked for at most | Time | `--mem`: worked / failed |
+|---|---|---|---|---|---|
+| the probe of `wasm-guests` | 98,762 | 218,984 | 4.6 MiB | 2.3 s | 13M / 11M |
+| the command of `wasm-guests` | 354,604 | 741,688 | 14.5 MiB | 6.5 s | 21M / 19M |
+| `clap`, `regex` and `serde_json` (`wasm-guests/tool`) | 1,605,408 | 2,902,192 | 34.2 MiB | 23 s | 46M / 44M |
+| made up: 2,000 small functions | 54,045 | 248,408 | 9.6 MiB | 6.4 s | 17M / - |
+| made up: 1,800 functions, half a MiB of code | 466,245 | 1,018,008 | 13.8 MiB | 11 s | 23M / 20M |
+| made up: 3,600 functions, nearly 1 MiB of code | 932,445 | 2,035,088 | 27.4 MiB | 22 s | 38M / 34M |
+| made up: 900,000 bytes of data | 900,142 | 903,024 | 1.8 MiB | 0.2 s | 9M / - |
+| made up: 100,000 values on the operand stack | 300,046 | 510,240 | about 100 MiB | 3 s | none within the shell |
+| made up: 100,000 blocks one in another | 300,048 | - | over 190 MiB | - | none |
+
+The compiler's memory goes with the number of functions and the size of their code more than with the size of the file.
+It already works on one function at a time, the input is mapped and not copied, and Wasmtime gives no way to change the
+rest without changing what comes out.
 
 **What it says.** Before it starts: when the input cannot fit (a bound below everything measured: 2 bytes of heap for a
 byte of input and 4 KiB for a function, which it counts first), so much that passes it still needs more; and when the
-result will probably not fit the 4 MiB an output holds. When the memory runs out in the middle it says so and ends with
-2. It does not say what `--mem` running the result will need.
+result will probably not fit the 4 MiB an output holds. When the memory runs out in the middle it says so. **It ends with 3
+where memory was what was missing**, before the work or in the middle of it, and with 2 where it says anything else, so
+that whoever starts it can tell the two apart. It does not say what `--mem` running the result will need.
 
 **What is trusted.** `translate` itself holds no right but its input and its one output, and a fault in it ends it alone.
 **Its output is not like other data.** The runner runs a compiled file as native code is run, trusting the compiler that

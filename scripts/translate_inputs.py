@@ -138,11 +138,6 @@ def large_data():
     return component([work(0, 4)], data)
 
 
-def near_half_a_mebibyte():
-    """About half of `near_a_mebibyte`: as large as fits in the memory the shell has."""
-    return component([work(i, 12) for i in range(1800)])
-
-
 def near_a_mebibyte():
     """About 1 MiB, nearly all of it code."""
     made = component([work(i, 12) for i in range(3600)])
@@ -165,5 +160,5 @@ def broken():
 
 
 # The name on the stick: what makes it.
-MADE = {"TINY.WSM": tiny, "FLOATS.WSM": floats, "MANY.WSM": many, "DATA.WSM": large_data, "HALF.WSM": near_half_a_mebibyte, "MEBI.WSM": near_a_mebibyte,
+MADE = {"TINY.WSM": tiny, "FLOATS.WSM": floats, "MANY.WSM": many, "DATA.WSM": large_data, "MEBI.WSM": near_a_mebibyte,
         "DEEPB.WSM": deep_blocks, "DEEPV.WSM": deep_values}

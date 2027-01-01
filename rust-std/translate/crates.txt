@@ -79,6 +79,7 @@ slab 0.4.12 MIT
 smallvec 1.16.8 MIT OR Apache-2.0
 syn 2.0.119 MIT OR Apache-2.0
 syn 3.0.14 MIT OR Apache-2.0
+talc 4.4.3 MIT
 target-lexicon 0.13.6 Apache-2.0 WITH LLVM-exception
 termcolor 1.4.1 Unlicense OR MIT
 thiserror 2.0.28 MIT OR Apache-2.0

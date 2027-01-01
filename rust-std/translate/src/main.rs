@@ -8,9 +8,9 @@
 //! runner as native code is**, so a compiler led astray by its input could make a file that, run, does anything the rights
 //! of that run allow.
 //!
-//! It ends with 0 when the result is in its output, and with 2 when it says why there is none; memory that runs out in the
-//! middle is one of the things it says. A fault ends it otherwise, with nothing of its own said. Only after a 0 is a file
-//! written.
+//! It ends with 0 when the result is in its output. Where it says why there is none, it ends with 3 if memory was what was
+//! missing (before the work or in the middle of it), and with 2 otherwise. A fault ends it in another way, with nothing of its
+//! own said. Only after a 0 is a file written.
 #![feature(nacre_ext)]
 #![deny(unsafe_code)]
 
@@ -25,6 +25,8 @@ mod count;
 mod filekind;
 #[allow(unsafe_code)]
 mod hooks;
+#[allow(unsafe_code)]
+mod heap;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -58,25 +60,36 @@ fn printable(text: &str) -> String {
     said
 }
 
+/// The exit code where memory was what was missing, and more of it (`--mem`) may do; 2 says anything else.
+const NO_MEMORY: i32 = 3;
+
 fn end(why: core::fmt::Arguments<'_>) -> ! {
     eprintln!("translate: {why}");
     exit(2)
+}
+
+/// An object handed over could not be used: 3 where memory was why.
+fn unusable(failed: sys::Unusable) -> ! {
+    eprintln!("translate: {}", failed.why);
+    exit(if failed.memory { NO_MEMORY } else { 2 })
 }
 
 fn main() {
     let how = "start it as `run --input FILE.wasm --output FILE.cwasm /bin/translate`";
     let Some(input) = handle(kind::FILE, "input") else { end(format_args!("no input was handed over: {how}")) };
     let Some(output) = handle(kind::OUTPUT, "output") else { end(format_args!("no output was handed over: {how}")) };
-    let wasm = sys::map_input(input.slot).unwrap_or_else(|why| end(format_args!("{why}")));
+    let wasm = sys::map_input(input.slot).unwrap_or_else(|failed| unusable(failed));
+    let output = sys::map_output(output.slot).unwrap_or_else(|failed| unusable(failed));
     // Said before the work, where it is sure: an input that cannot fit.
     let functions = count::functions(wasm);
     let least = least_heap(wasm.len(), functions);
     if !sys::memory_for(least) {
-        end(format_args!(
-            "too little memory for an input of {} KiB with {functions} functions: it needs at least --mem {}M, and may need more",
+        eprintln!(
+            "translate: too little memory for an input of {} KiB with {functions} functions: it needs at least --mem {}M, and may need more",
             wasm.len().div_ceil(1024),
             (PROGRAM + least).div_ceil(1 << 20)
-        ));
+        );
+        exit(NO_MEMORY)
     }
     // A compiled file has mostly been about twice its component: a guess, so only said, and the work goes on.
     if wasm.len() > sys::OUTPUT_MOST / 2 {
@@ -88,7 +101,7 @@ fn main() {
     if compiled.len() > sys::OUTPUT_MOST {
         end(format_args!("the compiled file has {} bytes, more than the output holds (4 MiB)", compiled.len()));
     }
-    sys::write_output(output.slot, &compiled).unwrap_or_else(|why| end(format_args!("{why}")));
+    output.write(&compiled).unwrap_or_else(|why| end(format_args!("{why}")));
     println!("translate: {} bytes -> {} bytes", wasm.len(), compiled.len());
-    println!("translate: {took} ms, {} KiB of heap at most", sys::heap_peak().div_ceil(1024));
+    println!("translate: {took} ms, {} KiB of heap at most", heap::peak().div_ceil(1024));
 }
