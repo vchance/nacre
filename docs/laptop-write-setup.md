@@ -249,3 +249,41 @@ build only knows how to read, is opened read-only (`files: the newest root does
 not read; opened READ-ONLY at an older one`): the shell's line still says it can
 be written, and every write is refused. The first run on the laptop, with the report stick before and after
 it, is `docs/design-laptop-write.md` section 5.
+
+## 9. hexyl and jaq on the everyday stick
+
+`gh workflow run stick-programs.yml --ref <branch>` (see the workflow's own header) builds, besides the runner and translator, two programs of other
+people (docs/third-party.md, "Known tools"), each from a crate pinned by SHA-256, and two small files for them to read. Put these on the stick beside
+`WASMRUN.BIN` and `TRANSLAT.BIN`, from the same artifact (they belong together; `sha256sum -c SHA256SUMS`):
+
+| File on the stick | What it is |
+|---|---|
+| `HEXYL.WSM` | hexyl as its authors ship it: a plain `.wasm`, translated by the laptop at its first run and kept (left out by the script, with a line, if it were over what the translator takes) |
+| `HEXYL.CWM` | the same, compiled on the runner: no translation on the laptop |
+| `JAQ.CWM` | jaq, compiled only (its `.wasm` is over what the translator takes); built for size, 6.5 MiB |
+| `SAMPLE.BIN`, `ORDERS.JSN` | 14 bytes of text for hexyl; a small JSON for jaq (`{"a":41,"b":[1,2,3]}`) |
+| `NOTE-HEX.TXT`, `NOTE-JAQ.TXT` | the licence texts of each program and of the crates it was built from |
+
+The commands, once the shell is up (a computer with 512 MiB or more of memory free gives the shell 64 MiB, which jaq needs; hexyl runs on 16 MiB):
+
+```
+wasm setup
+folder bin
+copy VOLUME-0000:WASMRUN.BIN bin/wasm-run
+folder in
+copy VOLUME-0000:HEXYL.WSM hexyl.wsm
+copy VOLUME-0000:HEXYL.CWM hexyl.cwm
+copy VOLUME-0000:JAQ.CWM jaq.cwm
+copy VOLUME-0000:SAMPLE.BIN in/sample.bin
+copy VOLUME-0000:ORDERS.JSN in/orders.json
+run --read /in /hexyl.wsm --plain /in/sample.bin
+run --read /in /hexyl.cwm /in/sample.bin
+run --read /in /jaq.cwm ".a + 1" /in/orders.json
+run --read /in /jaq.cwm -M -c ".b | map(. * 2)" /in/orders.json
+```
+
+`wasm setup` copies the runner and translator to where the shell finds them for a plain `.wasm`; a compiled file is run by `/bin/wasm-run`, so the runner
+is copied there as well. Nothing says `--mem`: the shell gives hexyl 8M and jaq 12M. `-M` keeps colour codes out of jaq's answer. Expected: the first
+`hexyl.wsm` run says it is the first start of the file, translates it and keeps the result (the second start takes the kept one), then prints
+`48 65 6c 6c 6f 2c 20 4e  61 63 72 65 21 0a`; `hexyl.cwm` prints its offset, those bytes, and `Hello, Nacre!` in the side panel; jaq prints `42`, then
+`[2,4,6]`; each ends with `<name> exited with code 0`.
