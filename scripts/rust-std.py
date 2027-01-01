@@ -602,10 +602,37 @@ def verify(tests=False):
 LICENCE_FILE = re.compile(r"^(LICENSE|LICENCE|COPYING|COPYRIGHT|UNLICENSE|NOTICE)([-_.].*)?$", re.I)
 
 
+def source_of(folder):
+    """(the git commit the crate's archive records in `.cargo_vcs_info.json`, the repository its manifest states or None), or None if the
+    archive records no commit."""
+    try:
+        sha = json.loads(read(os.path.join(folder, ".cargo_vcs_info.json")))["git"]["sha1"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    said = re.search(r'(?m)^repository = "https://([^/"]+/[^/"]+/[^/"]+)', read(os.path.join(folder, "Cargo.toml")))
+    return sha, (said[1].removesuffix(".git") if said else None)
+
+
+def choose_lender(source, lenders):
+    """The lender (an item of `lenders`: (source, crate, version, folder)) whose text a crate with no licence file of the given `source` takes:
+    the same commit, and the same repository where both state one (a crate that states none cannot contradict; a commit is of one repository).
+    None if there is none, and then the build ends."""
+    if source is None:
+        return None
+    for lender in lenders:
+        if lender[0] is not None and lender[0][0] == source[0] and (lender[0][1] == source[1] or None in (lender[0][1], source[1])):
+            return lender
+    return None
+
+
+LIBRARY_NOTICE = "COPYRIGHT-library.html"
+
+
 def notices(program):
     """The licence texts that go with a program built from `program`: one block for each outside crate it compiled (the licence it
     states, and every file of its folder that is a licence or a notice), then the standard library's (MIT OR Apache-2.0). A crate with no
-    such file is an error: nothing is handed out without its text."""
+    such file takes the text of a crate of the same commit (and repository), says so, and the loan is printed; a crate with none anywhere
+    is an error: nothing is handed out without its text."""
     _, packages = build(program)
     blocks, missing = [], []
     compiled = sorted(outside(program, packages).items())
@@ -613,35 +640,15 @@ def notices(program):
     def files_of(folder):
         return sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
 
-    def families(folder, name):
-        """What says that two crates are of one project: the repository (its host, owner and name, without a path below it), and the authors
-        with the licence expression stated."""
-        manifest = read(os.path.join(folder, "Cargo.toml"))
-        found = []
-        said = re.search(r'(?m)^repository = "https://([^/"]+/[^/"]+/[^/"]+)', manifest)
-        if said:
-            found.append(said[1].removesuffix(".git"))
-        authors = re.search(r'(?ms)^authors = (\[.*?\])', manifest)
-        if authors:
-            found.append((authors[1], licence(folder)))
-        # A crate of a family of crates (`cranelift-…`) that says neither: the name's first word and the licence stated.
-        found.append((name.split("-")[0], licence(folder)))
-        return found
-
-    # The archive of some crates holds no licence file, because the repository keeps it once for all of its crates (Wasmtime's): such a crate
-    # has the text of a crate of the same project that has one, said as such. A crate with none anywhere is an error.
-    lent = {}
-    for (name, version), folder in compiled:
-        if files_of(folder):
-            for key in families(folder, name):
-                lent.setdefault(key, (name, version, folder))
+    lenders = [(source_of(folder), name, version, folder) for (name, version), folder in compiled if files_of(folder)]
     for (name, version), folder in compiled:
         files, source, note = files_of(folder), folder, ""
-        lenders = [lent[key] for key in families(folder, name) if key in lent] if not files else []
-        if lenders:
-            lender = lenders[0]
-            source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same project or family of crates)"
-            files = files_of(source)
+        if not files:
+            lender = choose_lender(source_of(folder), lenders)
+            if lender:
+                source, files = lender[3], files_of(lender[3])
+                note = f" (the archive holds no licence file; the text of {lender[1]} {lender[2]}, packaged from the same commit {lender[0][0]})"
+                print(f"notices: {name} {version} takes the text of {lender[1]} {lender[2]} (commit {lender[0][0]}, repository {lender[0][1]})", flush=True)
         if not files:
             missing.append(f"{name} {version}")
             continue
@@ -655,12 +662,14 @@ def notices(program):
                 # COPYRIGHT.html is the compiler's and the documentation's (17 MB): the library's own is COPYRIGHT-library.html.
                 if LICENCE_FILE.match(f) and f != "COPYRIGHT.html" and os.path.isfile(os.path.join(folder, f)):
                     found.setdefault(f, os.path.join(folder, f))
-    if not found:
-        missing.append("the Rust standard library (no licence file in the toolchain)")
+    if LIBRARY_NOTICE not in found:
+        missing.append(f"the Rust standard library ({LIBRARY_NOTICE} is not in the toolchain)")
     if missing:
         raise SystemExit("no licence text for: " + "; ".join(missing))
-    blocks.append("=== the Rust standard library: MIT OR Apache-2.0\n\n" + "\n".join(f"--- {f}\n{read(path).strip()}\n" for f, path in sorted(found.items())))
-    return ("Licence texts of the outside code in this program (made by scripts/rust-std.py notices).\n\n" + "\n".join(blocks))
+    blocks.append("=== the Rust standard library (`core`, `alloc`, `std`, compiler_builtins): MIT OR Apache-2.0. It is in every program made with Rust "
+                  "here: this one, the WebAssembly runner and the Rust parts of the others.\n\n"
+                  + "\n".join(f"--- {f}\n{read(path).strip()}\n" for f, path in sorted(found.items())))
+    return "Licence texts of the outside code in this program (made by scripts/rust-std.py notices).\n\n" + "\n".join(blocks)
 
 
 def deny():
@@ -692,6 +701,14 @@ def check_sources():
 def self_test():
     """What must be refused is."""
     check_sources()
+    # Who may lend a licence text: the same commit, and the same repository where both state one; nobody else.
+    lenders = [(("a1", "github.com/o/r"), "bforest", "1", "/x"), (("b2", None), "plain", "2", "/y")]
+    assert choose_lender(("a1", "github.com/o/r"), lenders) == lenders[0]
+    assert choose_lender(("a1", None), lenders) == lenders[0]
+    assert choose_lender(("a1", "github.com/o/other"), lenders) is None
+    assert choose_lender(("zz", "github.com/o/r"), lenders) is None
+    assert choose_lender(("b2", "github.com/x/y"), lenders) == lenders[1]
+    assert choose_lender(None, lenders) is None and choose_lender(("a1", None), []) is None
     def refused(check, *args):
         try:
             check(*args)
