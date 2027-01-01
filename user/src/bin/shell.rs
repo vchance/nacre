@@ -59,6 +59,8 @@ mod volumes;
 mod policy;
 #[path = "shell/remembered.rs"]
 mod remembered;
+#[path = "shell/translation.rs"]
+mod translation;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -2909,6 +2911,10 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
 
     fn library(&mut self, command: LibraryCommand<'_>) -> Result<(), Refusal> {
         self.attended(|shell| shell.library_watched(command))
+    }
+
+    fn translation(&mut self, command: console::shell::TranslationCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.translation_watched(command))
     }
 
     fn volumes(&mut self) -> Result<(), Refusal> {
