@@ -481,7 +481,7 @@ new format before S3 has passed, so that a fault of the format found there costs
 - **Power cuts at every write,** with every subset of what no flush covered, as `fs/tests/crash.rs` does *(read)*, on
   **separate test devices** that each lose their own subset. So nothing rests on "one flush covers the drive", and two drives
   later stand on the same tests. In long runs, cuts at seeded moments, with a second cut while it goes on.
-- **Missing parts:** each part taken away at every point of a run, also right after a joining: never writable.
+- **Missing parts:** each part taken away at every point of a run, also right after a joining: once the joining counted, never writable.
 - **After each cut:** it opens writable, the checker passes, and the move can be finished **and** can be stopped.
 - **Failed flushes:** `roots_lost_in_a_row` (`fs/tests/crash.rs`) runs on strands and must end writable, as it does today.
 - **The checker** learns 3.3: each block exactly one thing, no chains, no pool-tree node in the table, nothing on a part that is out.
