@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 use alloc::string::{String, ToString};
 use console::shell::{ERROR, Failure, PLAIN, Port, print_bytes};
-use console::volume::{Found, Identity, LABEL_MOST, Named, chosen, clean, find, name};
+use console::volume::{Found, Identity, LABEL_MOST, Named, chosen, clean, find, name, twin};
 use user::files::Session;
 use user::files::proto::flag;
 use user::link::shell::{ON_NVME, READ_ONLY, SAYS_FILES};
@@ -58,6 +58,15 @@ fn pool_of(grant: u64, keep: bool) -> Result<Pool, Failure> {
         let _ = session.close();
         asked
     })
+}
+
+/// A volume that is read from a stick is a stick's even if its pool has the identifier of the built-in drive's
+/// (`Identity::StickPool`): it is never taken for the pool, and a name given to one is not the other's.
+fn on_stick(mut named: Named) -> Named {
+    if let Identity::Pool { pool, number } = named.identity {
+        named.identity = Identity::StickPool { pool, number };
+    }
+    named
 }
 
 /// What the pool was the last time it said, kept for the boot: identity (2
@@ -223,7 +232,7 @@ fn ask_all(sources: Sources, interrupt: u64) -> Result<There, Failure> {
             match user::stick::grant().map(|grant| pool_of(grant, false)) {
                 Some(Ok(volume)) => {
                     pearl = Some(known.len());
-                    known.push(volume.named);
+                    known.push(on_stick(volume.named));
                 }
                 Some(Err(failure)) => unread = Some((why_not(failure), 0)),
                 None => unread = Some(("its file service gave no way to it", 0)),
@@ -271,6 +280,10 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
         // An alias holds no `-` and a made name always does.
         let mut hits = known.iter().enumerate().filter(|(_, volume)| volume.identity == alias.identity);
         match (hits.next(), hits.next()) {
+            (Some((at, _)), None) if twin(known, at) && matches!(alias.identity, Identity::StickPool { .. }) => {
+                writeln!(out, "{typed} is {}, which has the same identifier as another volume: name it by {}{PLAIN}", made_name(alias), called(at))?;
+                None
+            }
             (Some((at, _)), None) => Some(at),
             (Some(_), Some(_)) => {
                 writeln!(out, "there are two of {}{PLAIN}", made_name(alias))?;
@@ -356,6 +369,15 @@ pub fn plugged(sources: Sources, interrupt: u64) -> Result<alloc::vec::Vec<Named
 pub fn there(sources: Sources, held: &Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Named, Failure> {
     let there = ask_all(sources, interrupt)?;
     let at = which(sources, held, &there, typed, "", out)?;
+    // A volume with the identifier of another that is there is named by what it is, never by an alias: what is named for it
+    // could be taken for the other's.
+    if twin(&there.known, at) && matches!(there.known[at].identity, Identity::StickPool { .. }) {
+        let with = there.known.iter().enumerate().find(|(i, v)| *i != at && v.identity.pool_and_number() == there.known[at].identity.pool_and_number());
+        return Err(Failure::Said(match with {
+            Some((_, other)) if matches!(other.identity, Identity::StickPool { .. }) => "this stick has the same identifier as another stick: it is given no alias",
+            _ => "this stick has the same identifier as the built-in drive: it is given no alias",
+        }));
+    }
     Ok(there.known[at])
 }
 
@@ -420,7 +442,7 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
     let volume = there.known[at];
     #[cfg(feature = "stick-save")]
     let mut doubtful = false;
-    let called = match held.of(volume.identity) {
+    let called = match held.of(volume.identity).filter(|_| !twin(&there.known, at)) {
         Some(alias) => {
             let alias_name = alias.name().to_string();
             if alias.label != volume.label {
@@ -668,14 +690,18 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
         // A Pearl partition, read through a file service of its own.
         Err((Error::Status(Status::Pearl), _)) => match user::stick::grant().map(|grant| pool_of(grant, false)) {
             Some(Ok(volume)) => {
-                known.push(volume.named);
+                known.push(on_stick(volume.named));
                 let at = known.len() - 1;
                 let called = name(&known, at).ok_or(Failure::Said("no name"))?;
                 let default = usual.is_some_and(|chosen| chosen.identity == volume.named.identity);
                 let state = "read-only: a Pearl stick is not written yet";
                 say(out, called, format_args!("Pearl, USB stick"), state, default)?;
                 say_label(out, &volume.label[..volume.length], &volume.named)?;
-                say_alias(out, held, &volume.named)?;
+                if twin(&known, at) {
+                    writeln!(out, "    its identifier is the same as another volume's: no alias is used for it")?;
+                } else {
+                    say_alias(out, held, &on_stick(volume.named))?;
+                }
             }
             Some(Err(Failure::Said(why))) => writeln!(out, "USB stick, a Pearl volume: {why}")?,
             Some(Err(failure)) => return Err(failure),

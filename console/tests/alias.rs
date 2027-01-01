@@ -124,3 +124,28 @@ fn a_file_that_was_not_read_or_is_damaged_is_never_replaced() {
         }
     }
 }
+
+/// A stick's pool is a volume of its own even with the built-in pool's identifier and number: what is named for one is never
+/// the other's, in either order, and a file written before sticks had a kind of their own reads as it did.
+#[test]
+fn a_stick_with_the_pools_identifier_is_not_the_pool_and_its_alias_keeps_its_kind() {
+    let (pool, stick) = (Identity::Pool { pool: [3; 16], number: 0 }, Identity::StickPool { pool: [3; 16], number: 0 });
+    assert_ne!(pool, stick);
+    assert_eq!(pool.pool_and_number(), stick.pool_and_number());
+    // Either alias first: both are allowed, and neither is taken for the other.
+    for order in [[pool, stick], [stick, pool]] {
+        let mut held = vec![alias("first", order[0])];
+        assert_eq!(may_add(&held, "second", order[1]), Ok(()));
+        held.push(alias("second", order[1]));
+        assert_eq!(may_add(&held, "third", pool), Err(Refused::Has(order.iter().position(|i| *i == pool).unwrap())));
+        assert_eq!(may_add(&held, "third", stick), Err(Refused::Has(order.iter().position(|i| *i == stick).unwrap())));
+        assert_eq!(all(&file(&held)), Ok(held.clone()));
+    }
+    // An old file, with no word for sticks, is read and written back as it was.
+    let old = file(&[alias("disk", pool)]);
+    assert!(std::str::from_utf8(&old).unwrap().contains("disk pool "));
+    assert_eq!(all(&old), Ok(vec![alias("disk", pool)]));
+    // And an entry of a stick is not read as the pool's.
+    let text = std::str::from_utf8(&file(&[alias("usb", stick)])).unwrap().to_string();
+    assert!(text.contains("usb stickpool "), "{text}");
+}
