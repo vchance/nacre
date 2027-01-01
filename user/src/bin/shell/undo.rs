@@ -518,8 +518,9 @@ impl Jobs {
                 && put != 0
             {
                 self.number += 1;
-                writeln!(self, "(`undo {}` takes this back)", self.number)?;
-                self.runs.keep(self.number, undone);
+                let number = self.number;
+                writeln!(self, "(`undo {number}` takes this back)")?;
+                self.runs.keep(number, undone);
             }
             Ok::<(), core::fmt::Error>(())
         })();
