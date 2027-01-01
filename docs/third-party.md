@@ -295,12 +295,12 @@ stick.
 ### `translate`'s crates
 
 `rust-std/translate` is Wasmtime's compiler as a program on Nacre (`docs/plan-rust-std.md`, S1). Its crates are listed in
-`rust-std/translate/crates.txt` (105, under the rules above: from crates.io, not in the tree, in no kernel image and on no
-stick). Each version is the one in `wasm-tools/Cargo.lock`, so that the compiler on Linux and the one on Nacre are built from
+`rust-std/translate/crates.txt` (106, under the rules above: from crates.io, not in the tree, in no kernel image and on no
+stick). Each version is the one in `wasm-tools/Cargo.lock` (but `talc`'s, below), so that the compiler on Linux and the one on Nacre are built from
 the same source; `scripts/rust-std.py self-test` holds that. It also builds by path the repository's own `abi` (the system
 call numbers). No crate compiles C: the build runs with `CC` and `CXX` set to `/bin/false`.
 
-Those also in `third_party/` are there at the same version. These 24 are not:
+Those also in `third_party/` are there at the same version. These 25 are not:
 
 | Crate | Version | Licence | Why it is there |
 | --- | --- | --- | --- |
@@ -324,10 +324,19 @@ Those also in `third_party/` are there at the same version. These 24 are not:
 | `regalloc2` | 0.15.4 | Apache-2.0 WITH LLVM-exception | the compiler's register allocator |
 | `rustc-hash` | 2.1.5 | Apache-2.0 OR MIT | the compiler |
 | `smallvec` | 1.16.8 | MIT OR Apache-2.0 | the compiler and Wasmtime |
+| `talc` | 4.4.3 | MIT | the heap of `translate` alone, below |
 | `termcolor` | 1.4.1 | Unlicense OR MIT | `wasmprinter` |
 | `wasmprinter` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `wasmtime-environ` |
 | `wasmtime-internal-cranelift` | 48.0.12 | Apache-2.0 WITH LLVM-exception | joins Wasmtime to the compiler |
 | `wasmtime-internal-jit-icache-coherence` | 48.0.12 | Apache-2.0 WITH LLVM-exception | Wasmtime, with its `runtime` feature |
+
+`talc` is `translate`'s allocator, in place of `std`'s, and is not in `wasm-tools/Cargo.lock`: it is no part of what the
+compiler makes. It is taken without its default features, so that it has no dependency and builds on stable Rust, and has
+no build script. It holds about 100 lines with `unsafe` in 2,600; `translate` trusts it as it trusts its compiler, and
+what it holds is `translate`'s own memory. 4.4.3 was chosen over 5.2.0 (four weeks old when chosen, needs
+`allocator-api2`, and about 1.4 MiB more on the largest component tried) and over `rlsf` 0.2.3, which depends on
+`rustversion`, a crate with a build script. It is the older line of the crate (last release June 2025): what is found in
+it will be mended in 5, and this is to be looked at again then.
 
 ## Wasmtime
 

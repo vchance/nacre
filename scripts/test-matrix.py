@@ -6939,12 +6939,13 @@ _translate_spec.loader.exec_module(translate_components)
 
 # The components `x86-full-translate` compiles: the name on the stick, the file scripts/wasm-build.sh leaves, and what the
 # compiler tool on Linux made of it, in W1_DIR.
-TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"))
+TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"),
+              ("TOOL.WSM", "w3-guest-tool.wasm", "tool.cwasm"))
 
 
 @functools.cache
 def translate_inputs():
-    """{name on the stick: (the component, what Linux made of it)}: two that scripts/wasm-build.sh builds, and those
+    """{name on the stick: (the component, what Linux made of it)}: three that scripts/wasm-build.sh builds, and those
     scripts/translate_inputs.py makes, compiled here by the compiler tool wasm-build.sh built."""
     folder = os.environ.get("W1_DIR")
     if not folder:
@@ -6968,7 +6969,7 @@ def translate_inputs():
 
 
 # The inputs of `x86-full-translate` that are not to be compiled.
-TRANSLATE_REFUSED = ("MEBI.WSM", "DEEPB.WSM", "DEEPV.WSM")
+TRANSLATE_REFUSED = ("DEEPB.WSM", "DEEPV.WSM")
 
 
 def translate_case(elf):
@@ -6995,7 +6996,7 @@ def translate_case(elf):
         translate(name, "48M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes"],
                   [f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
 
-    # The largest comes only to be refused, and the two deep ones need more than the shell has.
+    # The two deep ones need more than the shell has.
     for name in inputs:
         if name not in TRANSLATE_REFUSED:
             same(name)
@@ -7004,10 +7005,10 @@ def translate_case(elf):
               ["translate: nothing was written to /out/BROKEN.WSM"])
     run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
     run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
-    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"])
+    translate("MEBI.WSM", "16M", 3, ["translate: too little memory for an input of"], out="little")
     # Memory that runs out in the middle is said, and nothing is written.
     for name in ("DEEPB.WSM", "DEEPV.WSM"):
-        translate(name, "48M", 2, ["translate: the memory ran out before the work was done"],
+        translate(name, "48M", 3, ["translate: the memory ran out before the work was done"],
                   [f"translate: nothing was written to /out/{name}"])
     # Last: onto a file that is there and good, which stays as it was (run_posix reads it).
     translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
@@ -8526,7 +8527,7 @@ def run_posix(machine, name, log, timeout):
         for name, (_, compiled) in translate_inputs().items():
             if name not in TRANSLATE_REFUSED:
                 problems += host_file_is(disk, f"out/{name}", compiled)
-        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
+        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
@@ -13619,7 +13620,7 @@ def run_laptop_write(machine, name, log, timeout):
             raise OSError(f"{step}: THE DRIVE WAS WRITTEN OUTSIDE THE NACRE PARTITION, blocks (first, end): "
                           f"{[(a // 512, b // 512) for a, b in new[:8]]}")
 
-    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None):
+    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None, more=None):
         """With `off`, the script ends with it, and the trace must show it.
         `killed`: the script stops the machine in the middle of a command.
         `sticks` as `full_nvme_boot`'s, with `note` as the file NOTE.TXT."""
@@ -13638,7 +13639,7 @@ def run_laptop_write(machine, name, log, timeout):
             os.remove(trace)
         try:
             said = full_nvme_boot(machine, name, log, timeout, kind, [nvme], started, commands=trace, sticks=sticks,
-                                  more_files={"NOTE.TXT": note} if note else None)
+                                  more_files=more or ({"NOTE.TXT": note} if note else None))
         except OSError as error:
             problems.append(f"{step}: {error}")
             said = log_text(log)
@@ -13682,7 +13683,24 @@ def run_laptop_write(machine, name, log, timeout):
                 raise OSError(f"the drive as made does not hold the pattern at blocks {first} to {first + count - 1}")
         compare("made")
         problems += pool_differs(read_back("made"), wanted)
-        if case.startswith("boot-"):
+        if case == "boot-copied-big":
+            # The files the WebAssembly runner and translator are (about 1.5 and 5 MiB), on the ordinary FAT32 stick the computer
+            # was started from (`docs/design-wasm-direct.md`, section 7): each must come to the pool whole.
+            bigs = {"WASMRUN.BIN": pattern_bytes(3 << 19, 21), "TRANSLAT.BIN": pattern_bytes(5 << 20, 22)}
+
+            def copy_bigs(b):
+                listed = b.answered("files VOLUME-0000:", "WASMRUN.BIN", "TRANSLAT.BIN")
+                # The stick the computer was started from holds EFI/.
+                if "EFI/" not in listed:
+                    raise OSError(f"`files` lists another stick than the one the machine was started from: {listed[-600:]!r}")
+                for stick_name, pool_name in (("WASMRUN.BIN", "wasmrun"), ("TRANSLAT.BIN", "translat")):
+                    b.answered(f"copy VOLUME-0000:{stick_name} {pool_name}", f"copied {len(bigs[stick_name])} bytes")
+                ended(b)
+
+            boot("copy the big files and off", copy_bigs, off=True, sticks="copied", more=bigs)
+            wanted.update({"wasmrun": bigs["WASMRUN.BIN"], "translat": bigs["TRANSLAT.BIN"]})
+            problems += pool_differs(read_back("copy the big files and off"), wanted)
+        elif case.startswith("boot-"):
             sticks, data = case.removeprefix("boot-"), b"a note from the stick\n"
 
             def copy_note(b):
@@ -13889,6 +13907,7 @@ def full_stick_boot_machines():
     laptop's drive: `copy` from the stick to be read, then `off`."""
     cases = {
         "copied": "one ordinary FAT32 stick with EFI/ and NOTE.TXT, started from and read",
+        "copied-big": "the same stick holding files of the size of the WebAssembly runner and translator (1.5 and 5 MiB): copied whole to the pool",
         "img-lower": "started from the image, with an ordinary stick on a lower port, which is read",
         "img-higher": "started from the image, listed first, which makes way for an ordinary stick on a higher port",
     }

@@ -66,6 +66,9 @@ PATH_CRATES = {"abi": "abi"}
 # A program whose crates from crates.io are each at the version of another lock file, so that the two build one source:
 # `translate` and the compiler tool on Linux, whose output it must give byte for byte.
 PINNED_WITH = {"translate": "wasm-tools/Cargo.lock"}
+# The crates of such a program that the other has not, each by name, version and checksum: none may be part of what it
+# makes. `talc` is the heap of `translate` (its src/heap.rs).
+OWN = {"translate": {("talc", "4.4.3", "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d")}}
 # What deny.toml here may say that the repository's does not, or leave out: (table, key). `targets` is left out so that
 # no crate is left out for the system it is for.
 DENY_DIFFERS = [("graph", "targets")]
@@ -146,7 +149,7 @@ FILES = [
 PLACE = "loader/src/place.rs"
 # Every file of the repository that goes into `std` or into a program from outside rust-std/, or that a check here reads
 # (scripts/ci-changed.py).
-COPIED = [name for name, _ in FILES] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", *PINNED_WITH.values()]
+COPIED = [name for name, _ in FILES] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", *PINNED_WITH.values()]
 
 
 # What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can
@@ -612,7 +615,10 @@ def self_test():
         for name, other in PINNED_WITH.items():
             of = [{(p["name"], p["version"], p.get("checksum")) for p in lock_packages(lock) if "source" in p}
                   for lock in (os.path.join(HOME, name, "Cargo.lock"), os.path.join(ROOT, other))]
-            assert of[0] <= of[1], f"rust-std/{name}/Cargo.lock has versions or checksums {other} has not: {sorted(of[0] - of[1])}"
+            own = OWN.get(name, set())
+            assert own <= of[0] - of[1], f"rust-std.py names crates of {name} as its own that are not: {sorted(own - (of[0] - of[1]))}"
+            beyond = of[0] - of[1] - own
+            assert not beyond, f"rust-std/{name}/Cargo.lock has versions or checksums {other} has not: {sorted(beyond)}"
 
         # What was compiled, with its licence.
         packages = {f"path+file://{program}#0.0.0": program}
