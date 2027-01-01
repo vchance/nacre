@@ -130,6 +130,8 @@ pub(super) struct Plain {
     pub bytes: usize,
     /// The object it was read into: the input of the translator, read only.
     pub memory: u64,
+    /// A component (WASI 0.3), else a core module (WASI 0.1): what a kept copy and the translation must be too.
+    pub component: bool,
 }
 
 /// A stranger's words as they may be said: printable ASCII, and no more than [`SAID_MOST`] of it.
@@ -141,9 +143,9 @@ fn cleaned(bytes: &[u8]) -> String {
     text
 }
 
-/// Whether `bytes` is a compiled component that this runner takes.
-fn fitted(bytes: &[u8]) -> bool {
-    matches!(nacre_start::wasm::classify(bytes), nacre_start::wasm::File::Compiled(made) if made.component && made.fits().is_ok())
+/// Whether `bytes` is a compiled file of the kind of the source (`component`) that this runner takes.
+fn fitted(bytes: &[u8], component: bool) -> bool {
+    nacre_start::wasm::copy_is_of_kind(bytes, component)
 }
 
 /// How the wait for the translator ended.
@@ -161,7 +163,11 @@ impl Jobs {
 
     /// The refusals of a plain component that need no work: what `--input`, `--output`, `--lib`, the build, the size and the memory say.
     /// `pages` is what the run has, which is made the least that runs a component where `--mem` said nothing.
-    pub(super) fn plain_first(&mut self, launch: &Launch<'_>, image: &[u8], memory: u64, pages: &mut usize) -> Result<Plain, Refusal> {
+    pub(super) fn plain_first(&mut self, launch: &Launch<'_>, image: &[u8], memory: u64, pages: &mut usize, component: bool) -> Result<Plain, Refusal> {
+        // A core module that is a library has no program in it: said before anything is translated or kept.
+        if !component && nacre_start::wasm::module_exports_start(image) == Some(false) {
+            return Err(self.cannot(format_args!("{}", nacre_start::wasm::MODULE_WITHOUT_START)));
+        }
         if launch.input.is_some() || launch.output.is_some() {
             return Err(self.cannot(format_args!(
                 "--input and --output are for programs that are native code: a WebAssembly component is given its files with --read and --write"
@@ -195,7 +201,7 @@ impl Jobs {
             return Err(self.cannot(format_args!("no room to start it with that memory{}", FreeNow(super::free_pages() / 256))));
         }
         let name = hint(At::typed(launch.program).path.rsplit('/').next().unwrap_or("?"));
-        Ok(Plain { wasm: hash(image), name, bytes: image.len(), memory })
+        Ok(Plain { wasm: hash(image), name, bytes: image.len(), memory, component })
     }
 
     /// The runner (`runner`) or the translator of this Nacre, read whole from `.nacre` into `at`, and hashed: only bytes with the
@@ -341,7 +347,7 @@ impl Jobs {
                         Some(file) => {
                             // SAFETY: `translation_copy` left `bytes` bytes mapped at `OUTPUT_AT` after the length, which nothing writes.
                             let bytes = unsafe { core::slice::from_raw_parts((OUTPUT_AT.here() + storage::HEADER) as *const u8, file.bytes) };
-                            if fitted(bytes) {
+                            if fitted(bytes, plain.component) {
                                 // A Ctrl-C typed while the copy was read stops the start: it would be lost when the watch ends.
                                 if let Err(stopped) = self.unstopped() {
                                     let _ = delete(file.memory);
@@ -524,12 +530,12 @@ impl Jobs {
         }
         // What it made is checked as the runner's own file is: a compiled component, for this Wasmtime and this processor.
         match nacre_start::wasm::classify(bytes) {
-            nacre_start::wasm::File::Compiled(made) if made.component => {
+            nacre_start::wasm::File::Compiled(made) if made.component == plain.component => {
                 if let Err(why) = made.fits() {
                     return Err(self.cannot(format_args!("{name}: the translation does not fit this runner: {}", cleaned(format!("{why}").as_bytes()))));
                 }
             }
-            _ => return Err(self.cannot(format_args!("{name}: what the translator made is not a compiled WebAssembly component: nothing was kept"))),
+            _ => return Err(self.cannot(format_args!("{name}: what the translator made is not a compiled WebAssembly {}: nothing was kept", if plain.component { "component" } else { "module" }))),
         }
         if bytes.len() > COPY_MOST as usize {
             return Err(self.cannot(format_args!("{name}: the translation is over 4 MiB, which is the most the runner takes")));

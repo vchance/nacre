@@ -2662,7 +2662,8 @@ impl System for Jobs {
                             showing.runner = true;
                         }
                     }
-                    nacre_start::wasm::File::Plain { component: true } => {
+                    // A component (WASI 0.3) or a core module (WASI 0.1): both are translated, kept and started by the runner, told by their bytes.
+                    nacre_start::wasm::File::Plain { component } => {
                         // Until the policy names the runner that is started (T4), a permission is not remembered for a .wasm: it is asked each time.
                         if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some() || showing.remembered.is_some()) {
                             return Err(shell.cannot(format_args!(
@@ -2671,14 +2672,11 @@ impl System for Jobs {
                         }
                         // Every refusal that needs no work, and the runner, before anything is translated or kept.
                         plain_run = true;
-                        plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages)?);
+                        plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages, component)?);
                         runner = Some(shell.read_wasm_tool(RUNNER, true)?);
                         if let Some(showing) = &mut shell.showing {
                             showing.runner = true;
                         }
-                    }
-                    nacre_start::wasm::File::Plain { component: false } => {
-                        return Err(shell.cannot(format_args!("{}", nacre_start::wasm::PLAIN_MODULE)));
                     }
                     nacre_start::wasm::File::Native | nacre_start::wasm::File::Other => {
                         // Those of the owner's list first: they may need the system's.
