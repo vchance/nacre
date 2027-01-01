@@ -55,6 +55,38 @@ fn main() {
             println!("held: {} {text}", kind(File::open("/out/held")));
             std::process::exit(0);
         }
+        // The storage driver ends under a write (the test build `full-crash` does that at a write that begins `END.DRV!`).
+        // The file service, the session and the program's folders survive it (docs/design-rewire.md): the write may or may
+        // not have been done, a later read answers as before once the pool is open again, and `sync_all` says a loss at most
+        // once. Nothing here asserts the write's own answer.
+        Some("drv") => {
+            let old = File::open("/out/keep").unwrap();
+            let mut target = File::create("/out/d").unwrap();
+            println!("drv: write {}", kind(target.write_all(b"END.DRV!\n")));
+            // Root ends the driver while the write goes on; two seconds (a busy wait, as there is no sleep yet) are more
+            // than it needs, so the loss is there before the first `sync_all` asks.
+            let wait = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < wait {}
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut tries = 0;
+            let text = loop {
+                tries += 1;
+                match fs::read_to_string("/out/keep") {
+                    Ok(text) => break Some(text),
+                    Err(_) if std::time::Instant::now() < until => {}
+                    Err(_) => break None,
+                }
+            };
+            println!("drv: read again: {:?}", text);
+            println!("drv: tries: {}", if tries > 0 { "some" } else { "none" });
+            println!("drv: sync said: {}", kind(target.sync_all()));
+            println!("drv: sync settled: {}", target.sync_all().is_ok());
+            println!("drv: old handle: {}", kind((&old).read(&mut [0u8; 4])));
+            let mut fresh = File::create("/out/e").unwrap();
+            println!("drv: new file: {} {}", kind(fresh.write_all(b"after\n")), kind(fresh.sync_all()));
+            show("drv: read back", fs::read_to_string("/out/e"));
+            return;
+        }
         // The file service ends under a write (the test build `full-crash` ends it at a write that begins `END.FS!`). What
         // the program holds answers `EIO`, and so does a new open: its folders are derived grants of the instance that
         // ended, and the new instance does not know them (docs/design-restart.md). `sync_all` says the loss once.

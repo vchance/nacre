@@ -364,6 +364,8 @@ asked from here yet.
 `x86-full-std-files-lost` (the `full-crash` kernel) ends the file service itself under a write: the write, the handles held and
 every later open answer `EIO` for the rest of that run, because a program's folders are grants derived from the instance that
 ended and the new instance does not know them (docs/design-restart.md). Only the root grants, such as the shell's, survive.
+`x86-full-std-files-drv` ends the storage driver instead (`END.DRV!`): the service, the session and the folders survive it
+(docs/design-rewire.md), so the program reads again, `sync_all` says the loss once (`EIO`, then ok) and a new file is written.
 
 ### 10.1 std's own tests (`rust-std/std-tests`)
 
@@ -377,4 +379,5 @@ builds none of it. A test that fails ends the run, as all are `panic=abort`; the
 left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
 tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
 of the folder; it is in the library's own lock file).
+
 
