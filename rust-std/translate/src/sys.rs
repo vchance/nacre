@@ -1,13 +1,9 @@
 //! The `unsafe` of `translate` but for Wasmtime's hooks (hooks.rs): what `std` has no safe way to do, each with why.
 //!
-//! - A system call, to use the two objects below: `std` offers none.
+//! - A system call, to use the two objects below and to map the heap'''s memory: `std` offers none.
 //! - Mapping the input and the output, memory objects the parent handed over.
-//! - A count of the heap, which needs an allocator of its own around `std`'s.
 
 use core::arch::asm;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The input and the output are mapped somewhere in the 512 MiB from here, in program memory (from 0x4000_0000_0000,
 /// 512 GiB of it). A parent places image, stack and heap below 384 GiB and starts the mapping windows below 448 GiB
@@ -15,13 +11,18 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 const INPUT_AT: usize = 0x4000_0000_0000 + (500 << 30);
 const OUTPUT_AT: usize = 0x4000_0000_0000 + (502 << 30);
 
-/// A page's offset below 512 MiB, as random as where the heap starts, which the parent draws: a start block gives a
-/// program built with `std` no random bytes of its own. `which` gives each use other bits of it.
-fn shift(which: u32) -> usize {
-    let on_the_heap = Box::new(0u8);
-    let page = (&raw const *on_the_heap) as u64 >> 12;
+/// A page's offset below 512 MiB, as random as where `address` is. A start block gives a program built with `std` no
+/// random bytes of its own. `which` gives each use other bits of it.
+pub fn shift_by(address: *const u8, which: u32) -> usize {
+    let page = address as u64 >> 12;
     let mixed = (page ^ u64::from(which)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     ((mixed >> 47) as usize) << 12
+}
+
+/// [`shift_by`] where something on the heap is.
+fn shift(which: u32) -> usize {
+    let on_the_heap = Box::new(0u8);
+    shift_by(&raw const *on_the_heap, which)
 }
 /// The most bytes of input: what the shell hands over of files.
 const MOST: usize = 4 << 20;
@@ -104,6 +105,18 @@ pub fn memory_for(bytes: usize) -> bool {
     true
 }
 
+/// A new memory object of `pages` pages mapped at `at`, where nothing is: whether the budget paid for it and its tables.
+pub fn map_new(pages: usize, at: usize) -> bool {
+    let Some(slot) = new_object(pages) else { return false };
+    // SAFETY: maps new memory at an address where, as the caller says, nothing is.
+    if unsafe { syscall(abi::call::MAP, slot, at as u64, 0) } == abi::status::OK {
+        return true;
+    }
+    // SAFETY: the object is mapped nowhere.
+    unsafe { syscall(abi::call::DELETE, slot, 0, 0) };
+    false
+}
+
 /// A new memory object of `pages` pages, if the budget pays for it: its slot.
 fn new_object(pages: usize) -> Option<u64> {
     // A free place in the table: what the parent gave is at its start, and `std`'s heap takes from its end.
@@ -117,43 +130,3 @@ fn new_object(pages: usize) -> Option<u64> {
     }
     None
 }
-
-static HEAP_NOW: AtomicUsize = AtomicUsize::new(0);
-static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
-
-/// The most bytes of the heap asked for at once.
-pub fn heap_peak() -> usize {
-    HEAP_PEAK.load(Relaxed)
-}
-
-/// Memory that runs out in the middle of the work: said in a sentence and ended with 2, where `std` would end the program
-/// by a fault. Nothing here asks the heap for anything.
-fn out_of_memory() -> ! {
-    let said = b"translate: the memory ran out before the work was done: give it more (--mem), if the shell has it\n";
-    let _ = std::io::stderr().write_all(said);
-    std::process::exit(2)
-}
-
-struct Counted;
-
-// SAFETY: `std`'s allocator, with a count.
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's.
-        let block = unsafe { System.alloc(layout) };
-        if block.is_null() {
-            out_of_memory();
-        }
-        let now = HEAP_NOW.fetch_add(layout.size(), Relaxed) + layout.size();
-        HEAP_PEAK.fetch_max(now, Relaxed);
-        block
-    }
-    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        HEAP_NOW.fetch_sub(layout.size(), Relaxed);
-        // SAFETY: the caller's.
-        unsafe { System.dealloc(block, layout) }
-    }
-}
-
-#[global_allocator]
-static HEAP: Counted = Counted;

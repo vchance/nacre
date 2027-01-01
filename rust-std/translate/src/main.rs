@@ -24,6 +24,8 @@ mod count;
 #[allow(unsafe_code)]
 mod hooks;
 #[allow(unsafe_code)]
+mod heap;
+#[allow(unsafe_code)]
 mod sys;
 
 /// Heap that the compiler asks for at the least, in bytes, for an input of `length` bytes with `functions` functions. Less
@@ -86,5 +88,5 @@ fn main() {
     }
     sys::write_output(output.slot, &compiled).unwrap_or_else(|why| end(format_args!("{why}")));
     println!("translate: {} bytes -> {} bytes", wasm.len(), compiled.len());
-    println!("translate: {took} ms, {} KiB of heap at most", sys::heap_peak().div_ceil(1024));
+    println!("translate: {took} ms, {} KiB of heap at most", heap::peak().div_ceil(1024));
 }
