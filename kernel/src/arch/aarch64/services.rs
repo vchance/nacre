@@ -111,12 +111,12 @@ pub fn entropy_failures() -> u64 {
 
 /// The wall-clock time at boot: its source, the time in nanoseconds since
 /// 1970 UTC, and what the monotonic clock read then.
-pub fn boot_time() -> Option<(u64, u64, u64)> {
+pub fn boot_time() -> Option<(u64, u64, u64, u64)> {
     let seconds = RTC_SECONDS.load(Relaxed);
     // The register has 32 bits, so this cannot be out of range; checked all
     // the same, as every clock's reading is.
     let wall = nanoseconds(seconds, 0).filter(|_| seconds != 0)?;
-    Some((source::PL031, wall, RTC_AT.load(Relaxed)))
+    Some((source::PL031, wall, RTC_AT.load(Relaxed), nacre_core::wallclock::standing::NONE))
 }
 
 /// What else there is to say of the boot time, for the log: nothing.

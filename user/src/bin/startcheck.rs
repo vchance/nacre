@@ -26,7 +26,7 @@ use user::{Error, allocate, delete, derive, guarded, map, revoke, rights};
 const NOTED: user::mapping::Spot = user::spot!(0x7_5000_0000, 4096);
 /// Only its address is looked at: where this program's windows are.
 const WINDOW: user::mapping::Spot = user::spot!(0, 1);
-const _: () = assert!(user::mapping::apart(&[&[WINDOW, OWN, HANDED, NOTED], user::start::SPOTS, user::stream::SPOTS, user::files::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[WINDOW, OWN, HANDED, NOTED, IN, OUT], user::start::SPOTS, user::stream::SPOTS, user::files::SPOTS]));
 
 user::program!(main);
 
@@ -76,6 +76,9 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             Ok(0)
         }
         b"reach" => reach(console),
+        // The output of the run (`run --output`), made as the next word says: ok, exit (with 1), crash, over (a length above the
+        // capacity), copy (the input, in capitals), none (no length put), hold and brief (complete, and then they stay).
+        b"output" => output(start, console, start.args().nth(2).unwrap_or(b"")),
         b"handed" => handed(start, console),
         b"folders" => folders(start, console),
         b"written" => written(start, console),
@@ -135,6 +138,87 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             writeln!(console, "startcheck: no such check")?;
             Ok(2)
         }
+    }
+}
+
+/// Where `output` maps its input, and its output (the capacity of 4 MiB and 8 bytes).
+const IN: Spot = user::spot!(0x7_4100_0000, 1 << 20);
+const OUT: Spot = user::spot!(0x7_4200_0000, (4 << 20) + 4096);
+
+fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, core::fmt::Error> {
+    let Some(handle) = start.handle_of("output", start::kind::OUTPUT) else {
+        writeln!(console, "startcheck: no handle named output")?;
+        return Ok(3);
+    };
+    if user::map(handle.slot, OUT.part(0, (4 << 20) + 8)).is_err() {
+        writeln!(console, "startcheck: output not mapped")?;
+        return Ok(1);
+    }
+    let base = OUT.here() as *mut u8;
+    // SAFETY: the object is mapped there, and its first 8 bytes are the size of the whole object, which the shell wrote.
+    let size = unsafe { base.cast::<u64>().read() } as usize;
+    let capacity = size.saturating_sub(8);
+    writeln!(console, "startcheck: output object {size} bytes, room {capacity}")?;
+    // SAFETY (both): the object is mapped writable there for `capacity` bytes after its first 8; the length goes over the capacity, last.
+    let put = |bytes: &[u8]| unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(8), bytes.len().min(capacity)) };
+    let say = |length: usize| unsafe { base.cast::<u64>().write(length as u64) };
+    match what {
+        b"ok" | b"exit" => {
+            let text = b"hello output\n";
+            put(text);
+            say(text.len());
+            Ok(u32::from(what == b"exit"))
+        }
+        b"crash" => {
+            put(b"half");
+            say(4);
+            // SAFETY: none: nothing is mapped at 0, and the write faults.
+            unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut::<u8>(0), 0) };
+            Ok(1)
+        }
+        b"over" => {
+            say(capacity + 1);
+            Ok(0)
+        }
+        b"none" => Ok(0),
+        // The output is complete, and the program stays: `hold` until it is ended, `brief` for 6 seconds and then 1 more after it has said
+        // it is released, and exits with 0.
+        b"hold" | b"brief" => {
+            let text = b"hello output\n";
+            put(text);
+            say(text.len());
+            writeln!(console, "startcheck: holding")?;
+            let asleep = never()?;
+            if what == b"hold" {
+                hold(console, asleep);
+                return Ok(0);
+            }
+            let _ = user::wait_until(asleep, 1, user::clock() + 6_000_000_000);
+            // No line here: the console has been taken back by now, and a write to it fails.
+            let _ = user::wait_until(asleep, 1, user::clock() + 1_000_000_000);
+            Ok(0)
+        }
+        b"copy" => {
+            let Some(input) = start.handle_of("input", start::kind::FILE) else {
+                writeln!(console, "startcheck: no handle named input")?;
+                return Ok(4);
+            };
+            if user::map(input.slot, IN.part(0, 1 << 20)).is_err() {
+                writeln!(console, "startcheck: input not mapped")?;
+                return Ok(1);
+            }
+            // SAFETY: the object is mapped there and starts with its length, which the shell wrote; the length is cut to the mapping.
+            let bytes = unsafe {
+                let base = IN.here() as *const u8;
+                core::slice::from_raw_parts(base.add(8), (base.cast::<u64>().read() as usize).min((1 << 20) - 8))
+            };
+            writeln!(console, "startcheck: input {} bytes", bytes.len())?;
+            let upper: Vec<u8> = bytes.iter().map(u8::to_ascii_uppercase).collect();
+            put(&upper);
+            say(upper.len());
+            Ok(0)
+        }
+        _ => Ok(2),
     }
 }
 

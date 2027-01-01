@@ -52,7 +52,7 @@ pub fn entropy_failures() -> u64 {
 /// read, now; the firmware's time, if it gave one, was read before boot
 /// services ended. Which is used, and what the log may say of it, is
 /// `wallclock::pc_boot_time`'s to decide. After the timer has started.
-pub fn boot_time() -> Option<(u64, u64, u64)> {
+pub fn boot_time() -> Option<(u64, u64, u64, u64)> {
     let cmos = rtc::read()
         .and_then(|civil| civil.unix_seconds())
         .and_then(|seconds| nanoseconds(seconds, 0))
@@ -60,7 +60,7 @@ pub fn boot_time() -> Option<(u64, u64, u64)> {
     let firmware = firmware::time().map(|(wall, cycles, zoned)| (wall, timer::ns_of_cycles(cycles), zoned));
     let (from, wall, monotonic, standing) = pc_boot_time(firmware, cmos)?;
     STANDING.store(standing as u8 + 1, Relaxed);
-    Some((from, wall, monotonic))
+    Some((from, wall, monotonic, standing.code()))
 }
 
 /// What else there is to say of the boot time, for the log: what the clock

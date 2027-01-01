@@ -391,6 +391,77 @@ fn a_derived_capability_has_no_more_than_it_kept() {
 }
 
 #[test]
+fn a_time_set_with_its_source_says_how_good_it_is() {
+    use abi::time::{BOUND_UNKNOWN, ZONE_CLEAR, standing, zone_word};
+    let (mut rig, p) = world();
+    let time = EARLIEST + 1_000_000_000;
+    let (hour, west) = (zone_word(60), zone_word(-300));
+    let from = |slot, wall, source, bound, zone| [slot, wall, source, bound, zone, 0, 0, 0];
+    let set = call::TIME_SET_FROM;
+    // No time, so no zone to keep beside one.
+    assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, hour)), failed(status::NOT_READY));
+    rig.advance(5_000);
+    let [_, now, _] = rig.ok(p, call::CLOCK, [0; 4]);
+    assert!(rig.scheduler.wall_clock().start(source::CMOS, time, now, standing::CONFIRMED));
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    assert_eq!(rig.answer(p)[5..], [BOUND_UNKNOWN, 0, standing::CONFIRMED]);
+    // The zone alone: no step, and what the reading rests on stays.
+    assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, hour)), failed(status::OK));
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    assert_eq!(rig.answer(p)[3], source::CMOS);
+    assert_eq!(rig.answer(p)[5..], [BOUND_UNKNOWN, hour, standing::CONFIRMED]);
+
+    // The write right, the sources a program may name, and nothing else.
+    let refused = from(CLOCK_READ_ONLY, time, source::NETWORK, 1, 0);
+    assert_eq!(rig.call8(p, set, refused), failed(status::NOT_PERMITTED));
+    assert_eq!(rig.call8(p, set, from(CLOCK_READ_ONLY, 0, 0, 0, hour)), failed(status::NOT_PERMITTED));
+    for bad in [source::NONE, source::FIRMWARE, source::CMOS, source::PL031, 8] {
+        assert_eq!(rig.call8(p, set, from(CLOCK, time, bad, 0, 0)), failed(status::INVALID));
+    }
+    for bad in [
+        from(CLOCK, EARLIEST - 1, source::NETWORK, 1, 0),
+        from(CLOCK, time, source::NETWORK, 1, 2),
+        from(CLOCK, time, source::NETWORK, 1, zone_word(1441)),
+        from(CLOCK, 0, source::SET, 0, hour),
+        from(CLOCK, 0, 0, 0, 0),
+        [CLOCK, time, source::NETWORK, 1, 0, 1, 0, 0],
+        [CLOCK, time, source::NETWORK, 1, 0, 0, 1, 0],
+        [CLOCK, time, source::NETWORK, 1, 0, 0, 0, 1],
+    ] {
+        assert_eq!(rig.call8(p, set, bad), failed(status::INVALID));
+    }
+
+    // A network time: its bound grows with age, the zone stays, the boot's
+    // standing is gone.
+    assert_eq!(rig.call8(p, set, from(CLOCK, time, source::NETWORK, 300_000_000, 0)), failed(status::OK));
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    let first = rig.answer(p);
+    assert_eq!(first[3], source::NETWORK | 1 << abi::time::STEPS_SHIFT);
+    assert_eq!(first[6..], [hour, standing::NONE]);
+    rig.advance(20_000_000);
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    let later = rig.answer(p);
+    assert!(later[5] > first[5]);
+    assert!((later[5] - first[5]).abs_diff((later[2] - first[2]) / abi::time::BOUND_GROWTH) <= 1);
+
+    // A zone can be taken away, but not from a time that rests on it.
+    assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, ZONE_CLEAR)), failed(status::OK));
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    assert_eq!(rig.answer(p)[6], 0);
+    assert_eq!(rig.call8(p, set, from(CLOCK, time, source::ZONE, 0, 0)), failed(status::INVALID));
+    assert_eq!(rig.call8(p, set, from(CLOCK, time, source::ZONE, 0, west)), failed(status::OK));
+    assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, ZONE_CLEAR)), failed(status::INVALID));
+    assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, hour)), failed(status::INVALID));
+    // The old call says nothing of how good the time is, and keeps the zone.
+    rig.ok(p, call::TIME_SET, [CLOCK, time, 0, 0]);
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    let old = rig.answer(p);
+    assert_eq!(old[3] & abi::time::SOURCE_MASK, source::SET);
+    assert_eq!(old[5..], [BOUND_UNKNOWN, west, standing::NONE]);
+    rig.check();
+}
+
+#[test]
 fn the_wall_clock_follows_the_monotonic_clock_until_it_is_set() {
     let (mut rig, p) = world();
     assert_eq!(rig.call(p, call::TIME_READ, [CLOCK, 0, 0, 0]), failed(status::NOT_READY));
@@ -398,7 +469,7 @@ fn the_wall_clock_follows_the_monotonic_clock_until_it_is_set() {
     rig.advance(5_000);
     let [_, now, _] = rig.ok(p, call::CLOCK, [0; 4]);
     let boot = EARLIEST + 1_000_000_000;
-    assert!(rig.scheduler.wall_clock().start(source::PL031, boot + now, now));
+    assert!(rig.scheduler.wall_clock().start(source::PL031, boot + now, now, 0));
     rig.ok(p, call::TIME_READ, [CLOCK_READ_ONLY, 0, 0, 0]);
     let [_, wall, monotonic, info, at_boot, ..] = rig.answer(p);
     assert_eq!((wall - monotonic, info, at_boot), (boot, source::PL031, boot));
@@ -433,9 +504,9 @@ fn the_wall_clock_follows_the_monotonic_clock_until_it_is_set() {
 #[test]
 fn a_clock_that_lost_its_battery_is_no_clock() {
     let clock = WallClock::new();
-    assert!(!clock.start(source::CMOS, 946_684_800_000_000_000, 5));
+    assert!(!clock.start(source::CMOS, 946_684_800_000_000_000, 5, 0));
     assert_eq!(clock.read(10), None);
-    assert!(clock.start(source::CMOS, EARLIEST, 5));
+    assert!(clock.start(source::CMOS, EARLIEST, 5, 0));
     assert_eq!(clock.read(10).map(|r| r.wall), Some(EARLIEST + 5));
 }
 
@@ -821,25 +892,33 @@ fn a_boot_seed_that_is_all_one_value_is_no_seed() {
 #[test]
 fn readings_pair_the_time_with_its_step_count_while_the_clock_is_set() {
     let clock = WallClock::new();
-    assert!(clock.start(source::PL031, EARLIEST, 0));
+    assert!(clock.start(source::PL031, EARLIEST, 0, 0));
     let second = 1_000_000_000;
     let sets = if cfg!(miri) { 200u64 } else { 20_000 };
+    // Every word of step `n` says `n`: any other pairing is two moments.
+    let growth = abi::time::BOUND_GROWTH;
+    let zone = |step: u64| abi::time::zone_word((step % 1000) as i16);
+    let late = 1 << 40;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for step in 1..=sets {
-                assert!(clock.set(EARLIEST + step * second, 0));
+                let at = step * growth;
+                let wall = EARLIEST + step * second + at;
+                assert!(clock.set_from(wall, at, source::NETWORK, step * 1000, zone(step)));
             }
         });
         for _ in 0..2 {
             scope.spawn(|| {
                 let mut last = 0;
                 while last < sets {
-                    let reading = clock.read(7).expect("started");
+                    let reading = clock.read(late).expect("started");
                     let steps = reading.info >> abi::time::STEPS_SHIFT;
-                    // Step `n` set the time at boot to `n` seconds past
-                    // `EARLIEST`: any other pairing is two moments.
                     assert_eq!(reading.boot, EARLIEST + steps * second);
-                    assert_eq!(reading.wall, reading.boot + 7);
+                    assert_eq!(reading.wall, reading.boot + late);
+                    if steps != 0 {
+                        assert_eq!(reading.bound, steps * 1000 + late / growth - steps);
+                        assert_eq!(reading.zone, zone(steps));
+                    }
                     assert!(steps >= last, "the count went back");
                     last = steps;
                 }
@@ -866,8 +945,13 @@ fn the_clock_is_not_set_to_a_time_it_could_not_carry() {
     let (mut rig, p) = world();
     assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, u64::MAX, 0, 0]), failed(status::INVALID));
     assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, LATEST, 0, 0]), failed(status::INVALID));
+    let args = [CLOCK, LATEST, source::NETWORK, 1, 0, 0, 0, 0];
+    assert_eq!(rig.call8(p, call::TIME_SET_FROM, args), failed(status::INVALID));
     assert_eq!(rig.scheduler.wall_clock().steps(), 0);
     rig.check();
+    // A bound as large as there is stays there.
+    assert!(clock.set_from(EARLIEST, 0, source::NETWORK, u64::MAX - 1, 0));
+    assert_eq!(clock.read(1 << 40).expect("set").bound, u64::MAX);
 }
 
 /// E8: what a PC's boot time rests on. The firmware's time is the CMOS
