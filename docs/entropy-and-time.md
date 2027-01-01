@@ -303,8 +303,9 @@ key is old and makes it again from the seeded base key (review E1).
 |---|---|---|
 | 39 `ENTROPY_READ` | entropy, flags (`ALLOW_WEAK` or 0) | quality, w0..w3 (32 bytes) |
 | 40 `ENTROPY_ADD` | entropy, length \| credit << 32, w0..w3, 0, 0 | |
-| 41 `TIME_READ` | clock | wall, monotonic, info, boot |
+| 41 `TIME_READ` | clock | wall, monotonic, info, boot, and from 6.1 bound, zone, standing |
 | 42 `TIME_SET` | clock, wall | |
+| 70 `TIME_SET_FROM` (6.1) | clock, wall, source, bound, zone | |
 
 Programs use `user::entropy::{fill, fill_weak, quality, add}` and
 `user::time::{now, set}`; the numbers are not the stable interface.
@@ -430,9 +431,20 @@ kernel, and say so.**
 
 No NTP, no time zones, no calendar.
 
+**How good the time is (6.1, `docs/design-time.md`).** `TIME_SET_FROM` sets
+with a source (`SET`, `NETWORK`, `UNPROVEN`, `ZONE`), a bound and the zone the
+owner gave, and needs `WRITE` as `TIME_SET` does; with no time it changes the
+zone alone and counts no step; not the zone of a `ZONE` time, which was worked
+out with it. `TIME_READ` gives every reader the same three:
+the bound, grown by 100 parts per million of its age, or 0 for unknown (every
+boot reading, and `TIME_SET`); the zone; and the standing of a boot reading, so
+that a program can say what the log says (`abi::time::standing`). The kernel
+does not apply the zone: the time is UTC as it was given. A zone is a word a
+person gave, and nothing checks it.
+
 ## 8. Locks and the hot path
 
-None of the four calls takes the world lock. Each looks its capability up in
+None of the five calls takes the world lock. Each looks its capability up in
 the caller's table (that table's lock), lets it go, and then:
 
 - `ENTROPY_READ`: the lock of this core's generator state, uncontended by
@@ -441,15 +453,16 @@ the caller's table (that table's lock), lets it go, and then:
   instructions) runs with no lock held. After the locks are let go, the stack
   the call used is overwritten (section 3).
 - `ENTROPY_ADD`: the shared entropy lock, for one hash update.
-- `TIME_READ`: none, unless a `TIME_SET` is in its way four times running.
-  The clock's two words (the time at boot, and the source with the count of
-  steps) are read as a pair by a sequence count: the count is odd while a
-  setter replaces them, and a reader that finds it odd, or changed when it
-  has loaded the words, loads them again. After four tries it takes the
-  setters' lock once, so a read is bounded whatever setters do. No reading
-  pairs the time of one step with the count of another (review E7).
-- `TIME_SET`: the clock's own lock, which only setters (and a reader as
-  above) take: four stores.
+- `TIME_READ`: none, unless a setter is in its way four times running.
+  The clock's five words (the time at boot, the source with the count of
+  steps, the bound, when it was given, and the zone with the standing) are
+  read as one by a sequence count: the count is odd while a setter replaces
+  them, and a reader that finds it odd, or changed when it has loaded the
+  words, loads them again. After four tries it takes the setters' lock once,
+  so a read is bounded whatever setters do. No reading pairs the time of one
+  step with the count of another (review E7).
+- `TIME_SET` and `TIME_SET_FROM`: the clock's own lock, which only setters
+  (and a reader as above) take, over a few loads and stores.
 
 The generator's atomic words are ordered where a reader relies on it (the
 generation is stored before `SEEDED` is set, with `Release`; a reader loads
@@ -465,8 +478,8 @@ Model-checked with loom (`core/src/loom_services.rs`): two cores taking their
 first keys at once never share output; a reseed racing a reader; exactly one
 of two cores does a reseed that is due; a read racing the `ENTROPY_ADD` that
 seeds is never answered as seeded from a key made before (the review's model
-for E1, which fails with the old order); a `TIME_READ` racing two `TIME_SET`s
-always has the time and count of one step, and the count never goes back;
+for E1, which fails with the old order); a `TIME_READ` racing two sets
+always has the time, count, bound and zone of one step, and the count never goes back;
 two `TIME_SET`s at once are both counted.
 
 ## 9. Metrics
