@@ -77,6 +77,9 @@ DENY_DIFFERS = [("graph", "targets")]
 ROOT_MAY_SET = ["target.aarch64-unknown-none-softfloat.rustflags"]
 
 NACRE = 'target_os = "nacre"'
+# The test targets of rust-std/std-tests that are one module of another crate's tests: name, (crate, what precedes the module).
+TESTS_OUT = os.path.join(OUT, "std-tests")
+WRAPPED = {"alloc_io": ("alloctests", "extern crate alloc;\n"), "core_io": ("coretests", "")}
 
 
 def arm(module, use="pub use"):
@@ -338,6 +341,17 @@ def prepare():
         raise SystemExit(f"{PLACE}: BLOCK or MAGIC is not where it was")
     write(os.path.join(sys_dir, "pal", "nacre", "consts.rs"),
           f"//! From `{PLACE}`.\n" + "".join(f"pub {c[0].removeprefix('pub ')}\n" for c in consts))
+    # The test targets that are made of a library's test folder (rust-std/std-tests): what the folder's own `lib.rs` says of
+    # features, and its `io` module, taken from the copy as it is.
+    shutil.rmtree(TESTS_OUT, ignore_errors=True)
+    for name, (crate, extra) in WRAPPED.items():
+        features = re.findall(r"(?m)^#!\[feature\([^\n]*\)\]$", read(os.path.join(COPY, crate, "tests", "lib.rs")))
+        if not features:
+            raise SystemExit(f"{crate}/tests/lib.rs: no feature lines")
+        write(os.path.join(TESTS_OUT, name + ".rs"),
+              f"//! `{crate}/tests/io` of the pinned library, as it is (made by scripts/rust-std.py).\n"
+              "#![allow(internal_features, unused)]\n" + "\n".join(features) + "\n" + extra
+              + f'#[path = "{os.path.join(COPY, crate, "tests", "io", "mod.rs")}"]\nmod io;\n')
 
 
 def programs(home=HOME):
@@ -460,15 +474,17 @@ def build(program, more=()):
     done = subprocess.run(command, cwd=program, env=env, stdout=subprocess.PIPE, text=True)
     if done.returncode:
         raise SystemExit(f"cargo build of {program} failed")
-    packages, made = {}, None
+    packages, made, every = {}, None, []
     for line in done.stdout.splitlines():
         said = json.loads(line)
         if said.get("reason") != "compiler-artifact":
             continue
         packages[said["package_id"]] = os.path.dirname(said["manifest_path"])
         made = said.get("executable") or made
+        every += [said["executable"]] if said.get("executable") else []
     check_crates(program, packages)
-    return made, packages
+    # A program of tests has one for each test target: all are said, a line each.
+    return ("\n".join(every) if tests else made), packages
 
 
 def outside(program, packages):

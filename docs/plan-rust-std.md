@@ -371,8 +371,10 @@ The test files of the pinned library are built as they are, with its libtest, an
 another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). There are two edits to libtest:
 `target_os = "nacre"` is a platform without threads, as wasm and UEFI are (it runs a test on the main thread, where it
 would start a thread for each), and it takes `-Zunstable-options` on a stable release, as it has no environment to say
-`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). First `library/std/tests/path.rs` (the `#[test]`s of the file that are built for Nacre; the `io` tests are `alloctests/tests/io` and
-`coretests/tests/io`, which need their own crates). Daily only (`x86-full-std-path`, and `verify --tests`): a pull request
+`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). The boot `x86-full-std-path` runs
+`library/std/tests/path.rs`; `x86-full-std-io` runs two programs, `alloc_io` and `core_io`: `alloctests/tests/io/` and
+`coretests/tests/io/`, the `io` traits and types that `std::io` re-exports, each taken as it is from the copy as a module of a
+file that `scripts/rust-std.py` makes (with the feature lines of the folder's own `lib.rs`). Daily only (`x86-full-std-path`, `x86-full-std-io` and `verify --tests`): a pull request
 builds none of it. A test that fails ends the run, as all are `panic=abort`; the boot names the last test begun. The tests
 left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
 tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
