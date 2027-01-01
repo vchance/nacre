@@ -27,6 +27,7 @@
 extern crate alloc;
 
 pub mod list;
+pub mod policies;
 mod wire;
 pub use wire::{Joined, PARSE_ROOM, Unjoined, Wiring, room, wire};
 

@@ -6965,7 +6965,9 @@ SHELL_FREE = 39
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
 # 27 and 29 before `time`: its image is one more capability of root's at the shell's start (it gives it to the shell, and gives its own up after).
 # 28 without a network card before 2027-01-01: root now derives the generator's copy for the shell in every kernel (not only where `https` is),
-# so that the shell gives every program it starts a read-only copy; that copy is one more held place at the shell's start.
+# so that the shell gives every program it starts a read-only copy; that copy is one more held place at the shell's start. Measured on
+# 2027-01-01 (x86-full-posix-denied and -entropy, no card): "39 slots are free beside the shell, 27 at the least so far". With a card it is 26 as before
+# (not measured by these boots); with a USB stick, FULL_USB_PLACES, measured 26 again (x86-full-lib-policy).
 FULL_PLACES = ((26, SHELL_FREE), (27, SHELL_FREE))
 
 
@@ -7475,41 +7477,79 @@ STD_TESTS_SKIPPED = {
         "test_push": "chooses its expected results by `cfg!(unix)`, else Windows': Nacre is not `unix` and its separator is `/`",
         "test_set_file_name": "as `test_push`: `cfg!(unix)` or Windows' results",
     },
+    # `alloctests/tests/io` and `coretests/tests/io`, as the library has them. The tests that need a thread would be here;
+    # none does (`buffered.rs` asks `thread::panicking`, which is there).
+    "alloc_io": {
+        "io::buffered::dont_panic_in_drop_on_panicked_flush": "`#[should_panic]`: a panic ends the program (panic=abort)",
+        "io::borrowed_cursor_advance_overflow": "`#[should_panic]`, as above",
+        "io::test_take_wrong_length": "`#[should_panic]`, as above",
+        "io::read_buf_broken_read": "`#[should_panic]`, as above",
+    },
+    "core_io": {
+        "io::io_slice::io_slice_mut_advance_slices_empty_slice": "`#[should_panic]`, as above",
+        "io::io_slice::io_slice_mut_advance_slices_beyond_total_length": "`#[should_panic]`, as above",
+        "io::io_slice::io_slice_advance_slices_empty_slice": "`#[should_panic]`, as above",
+        "io::io_slice::io_slice_advance_slices_beyond_total_length": "`#[should_panic]`, as above",
+    },
 }
+# The boots of std's tests: each runs its programs one after another. A program is built for each test target.
+STD_TESTS_BOOTS = {"path": ("path",), "io": ("alloc_io", "core_io")}
 # How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
 # Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
-STD_TESTS_PASSED = {"path": 29}
+# `alloc_io`: 42+6+29+41+6 `#[test]`s (one more is for 32-bit pointers) and 8 `#[bench]`s, which libtest runs once each without
+# `--bench`: 132, less the four `#[should_panic]` left out: 128 run, of which two are ignored (`ignore` unless
+# `panic = "unwind"`: they use `catch_unwind`); `core_io`: 26+1+8, less four. Counted by reading the files.
+STD_TESTS_PASSED = {"path": 29, "alloc_io": 126, "core_io": 31}
+STD_TESTS_IGNORED = {"path": 0, "alloc_io": 2, "core_io": 0}
+# The programs that leave every `#[should_panic]` out by the flag, not by name: the shell takes a line of 256 bytes.
+STD_TESTS_BY_FLAG = ("alloc_io", "core_io")
 STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
 
 
-def std_tests_elf(name):
-    """The test program `name` of rust-std/std-tests, built with `std` for Nacre."""
+def std_tests_elves(group):
+    """The test programs of the boot `group`, by name, built with `std` for Nacre (one build makes them all)."""
     with STD_HELLO:
         made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
                                os.path.join(ROOT, "rust-std", "std-tests")],
                               cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()
+    found = {}
     for line in made:
-        if os.path.basename(line).startswith(name + "-"):
+        name = os.path.basename(line).rsplit("-", 1)[0]
+        if name in STD_TESTS_BOOTS[group]:
             with open(line, "rb") as f:
-                return f.read()
-    raise OSError(f"no test program {name} among {made}")
+                found[name] = f.read()
+    if sorted(found) != sorted(STD_TESTS_BOOTS[group]):
+        raise OSError(f"the test programs of {group} are not among {made}")
+    return found
 
 
-def std_tests_case(name):
-    def case(elf):
-        skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
-        script = [(["nacre shell; type help", "> "], f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
-                  (["running %d tests" % STD_TESTS_PASSED[name],
-                   "test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; %d filtered out"
-                   % (STD_TESTS_PASSED[name], len(STD_TESTS_SKIPPED[name])), posix_said(1, name, 0), "> "], None)]
-        return {f"bin/{name}": elf}, script
+def std_tests_case(group):
+    def case(elves):
+        script, files = [], {}
+        for number, name in enumerate(STD_TESTS_BOOTS[group], 1):
+            skipped = " --exclude-should-panic" if name in STD_TESTS_BY_FLAG else "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
+            passed, ignored = STD_TESTS_PASSED[name], STD_TESTS_IGNORED[name]
+            # Without the number asserted, "ok. 0 passed" would be green.
+            said = ["running %d tests" % (passed + ignored),
+                    "test result: ok. %d passed; 0 failed; %d ignored; 0 measured; %d filtered out" % (passed, ignored, len(STD_TESTS_SKIPPED[name]))]
+            first = ["nacre shell; type help", "> "] if number == 1 else ["> "]
+            line = f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}"
+            # The shell's line is 256 bytes and the rest of what is typed is dropped (console/src/line.rs).
+            assert len(line) <= 256, f"{line!r} is too long for the shell"
+            script += [(first, line + "\r"),
+                       (said + [posix_said(number, name, 0)], None)]
+            files[f"bin/{name}"] = elves[name]
+        script[-1] = (script[-1][0] + ["> "], None)
+        return files, script
     return case
 
 
 def std_tests_failed(text):
     """What a red run of std's tests says: the test it ended in, which is the last one begun."""
-    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", text)
-    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in text else []
+    # Of the last program that started only: an earlier one's "ok" says nothing of it.
+    last = text[text.rfind("running "):] if "running " in text else text
+    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", last)
+    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in last else []
 
 
 def std_files_case(elf):
@@ -7533,7 +7573,13 @@ def std_files_lost_case(elf):
               (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
                 "reopened: error InputOutputError",
                 # The lost write is counted and the descriptor has not said it: an error, once; then ok.
-                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], "run --mem 8M --write /out /bin/files late\r"),
+              # The shell's grants outlive the service, so a program started now has folders again. Its service answers a
+              # write and ends; root says it has restarted the service (it revoked the old one's grants first) before the
+              # program's next write starts with a copy into a buffer that is no longer mapped. The program is still here
+              # afterwards, and the write is EIO: `guarded` recovered the fault (docs/plan-rust-std.md, section 10).
+              (["late: first write ok", "late: waited", "late: second write InputOutputError",
+                "late: still here", posix_said(2, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
@@ -8110,6 +8156,134 @@ def lib_little_left(process, log, timeout):
         return str(problem)
 
 
+# `policy allow` (docs/design-policy-file.md, section 5): what a program was allowed is used at a plain `run`, over a restart.
+ALLOW_SCRIPT = b"""local function try(path, mode)
+  local f = io.open(path, mode)
+  if not f then return "not there" end
+  if mode == "w" then f:write("made") f:close() return "written" end
+  local line = f:read("l")
+  f:close()
+  return line
+end
+print("src: " .. try("/src/a", "r"))
+print("out: " .. try("/out/made", "w"))
+os.exit(7)
+"""
+ALLOW_POLICY = ("[permissions]\nfs.read = [\"/src\", \"/tool.lua\"]\nfs.write = [\"/out\"]\n[limits]\nmemory = \"8MiB\"\n[nacre]\nlibs = [\"/lib/vector.so\"]\n" + POLICY_REST).encode()
+ALLOW_USED = "lua runs with its policy: read /src, read /tool.lua, change /out"
+ALLOW_REASON = "the list of allowed policies cannot be read"
+
+
+def policy_allow_boots(elf):
+    """The boots of `x86-full-policy-allow`. The first: a no is nothing, a yes is kept, a plain run has the policy and says so,
+    `--bare` and any option do not, and the same file at another path does not either (and says where it is allowed). The second,
+    after a restart: the list is there; a program that is another file is refused, and the same file at the path is used again;
+    `policy remove` takes it back. The third: a list that cannot be read is said at each start, refuses `policy allow`, and
+    `policy remove all` sets it aside."""
+    files = {"bin/lua": elf, "bin/other": b"another file\n", "tool.lua": ALLOW_SCRIPT, "src/a": b"from src\n", "out/first": b"",
+             "etc/tool.toml": ALLOW_POLICY, "lib/vector.so": plugin_so("vector"), "lib/keep.so": plugin_so("vector"),
+             "lib/dir.so": plugin_so("dir")}
+    start = ["nacre shell; type help", "> "]
+    allow, plain = "policy allow /etc/tool.toml /bin/lua\r", "run /bin/lua /tool.lua\r"
+    bare = ["src: not there", "out: not there"]
+    question = ["/bin/lua may", "read             /src\n", "read             /tool.lua\n", "read and change  /out\n",
+                "library          /lib/vector.so\n", "run /bin/lua with any arguments",
+                "in all           2 read, 1 may be changed: /out", "allow it, with any arguments? y/n "]
+    first = [
+        (start, allow),
+        (question, "n\r"),
+        (["not allowed", "> "], "policy list\r"),
+        (["no policy is allowed", "> "], allow),
+        (question, "y\r"),
+        (["/bin/lua is allowed its policy: run /bin/lua uses it", "> "], "policy list\r"),
+        (["/bin/lua\n", "the file is the one that was allowed", "may reach  read /src, read /tool.lua, change /out", "> "], plain),
+        ([ALLOW_USED, "src: from src", "out: written", posix_said(1, "lua", 7), "> "], "run --bare --read /tool.lua /bin/lua /tool.lua\r"),
+        (["/bin/lua has an allowed policy, not used with --bare"] + bare + [posix_said(2, "lua", 7), "> "],
+         "run --read /tool.lua /bin/lua /tool.lua\r"),
+        (["/bin/lua has an allowed policy, not used with options on the line"] + bare + [posix_said(3, "lua", 7), "> "],
+         "copy /bin/lua /bin/lua2\r"),
+        (["copied", "> "], "run --read /tool.lua /bin/lua2 /tool.lua\r"),
+        (["allowed at /bin/lua, not here (/bin/lua2): starts with the console alone"] + bare + [posix_said(4, "lua2", 7), "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    second = [
+        (start, "policy list\r"),
+        (["/bin/lua\n", "the file is the one that was allowed", "> "], plain),
+        # A library the policy names by path is pinned too: another file there is not started, and nothing of it runs.
+        ([ALLOW_USED, "src: from src", posix_said(1, "lua", 7), "> "], "copy /lib/dir.so /lib/vector.so\r"),
+        (["copied", "> "], plain),
+        (["/bin/lua: pool lib/vector.so is not the file that was allowed with it: it has changed since", "> "], "copy /lib/keep.so /lib/vector.so\r"),
+        (["copied", "> "], "copy /bin/lua /bin/keep\r"),
+        (["copied", "> "], "copy /bin/other /bin/lua\r"),
+        (["copied", "> "], "policy list\r"),
+        (["the file is not the one that was allowed", "> "], plain),
+        (["/bin/lua is not the file that was allowed its policy: it has changed since", "> "], "copy /bin/keep /bin/lua\r"),
+        (["copied", "> "], plain),
+        ([ALLOW_USED, "src: from src", posix_said(2, "lua", 7), "> "], "policy remove /bin/lua\r"),
+        (["/bin/lua is no longer allowed a policy", "> "], "policy list\r"),
+        (["no policy is allowed", "> "], "run --read /tool.lua /bin/lua /tool.lua\r"),
+        (bare + [posix_said(3, "lua", 7), "> "], "policy remove /bin/lua\r"),
+        (["no policy is allowed for that program", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    damaged = dict(files, **{".nacre/policies": b"nacre policies 1\nend 0000000000000000\n"})
+    third = [
+        (start, "run --read /tool.lua /bin/lua /tool.lua\r"),
+        (["the list of allowed policies cannot be read: starting with the console alone (policy remove all)"] + bare
+         + [posix_said(1, "lua", 7), "> "], allow),
+        ([ALLOW_REASON + ", so none is used", "policy remove all", "> "], "policy remove all\r"),
+        (["the list that could not be read is .nacre/policies.damaged", "> "], allow),
+        (question, "y\r"),
+        (["/bin/lua is allowed its policy", "> "], plain),
+        ([ALLOW_USED, "src: from src", posix_said(2, "lua", 7), "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    return [(files, first), (None, second), (damaged, third)]
+
+
+def run_policy_allow(machine, name, log, timeout):
+    """The boots of `x86-full-policy-allow`, on a scratch disk."""
+    elf = lua_elf()
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    copy = ".nacre/pol-" + hashlib.sha256(ALLOW_POLICY).hexdigest()
+    for number, (files, script) in enumerate(policy_allow_boots(elf), 1):
+        if files is not None:
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            posix_pool(disk, files)
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+        found += host_check(disk)
+        # `policy remove` took the copy, and a power cut leaves none that the list names.
+        if number == 2 and not problem and not host_reads_nothing(disk, copy):
+            found.append(f"{copy} is still there after policy remove")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def policy_allow_machine():
+    return dict(shell_files_machine(), name="x86-full-policy-allow", runner=run_policy_allow, c=True, libs=False,
+                note="`policy allow` keeps a policy: a plain `run` uses it over a restart, a changed program is refused, `--bare` and options do not use it")
+
+
 def lib_machine(what, note):
     name = f"x86-full-lib-{what}"
     # These have a stick too, and so the USB controllers of the `copy` lines.
@@ -8566,7 +8740,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_SKIPPED}, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case}
 
 
 
@@ -8675,9 +8849,10 @@ def std_files_machine():
 
 
 def std_tests_machine(name):
-    """std's own test file `name`, on the machine of the other programs that are files."""
+    """std's own tests of the boot `name`, on the machine of the other programs that are files: one program for each test target."""
     return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
-                note=f"std's own tests of `{name}`, run one after another in one program, less the list of those left out")
+                note=f"std's own tests of `{name}` ({', '.join(STD_TESTS_BOOTS[name])}), each program running them one after another, "
+                     "less the list of those left out")
 
 
 def std_files_lost_machine():
@@ -8708,9 +8883,9 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
-    elif what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
-        elf = std_tests_elf(what[4:])
-        print(f"std-{what[4:]}: the test program is {len(elf)} bytes", flush=True)
+    elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
+        elf = std_tests_elves(what[4:])
+        print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv"):
 
         elf = std_files_elf()
@@ -8774,6 +8949,22 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "std-files-lost":
+        if "files: ending after the answer, as the test asks" not in text:
+            problems.append("the file service did not end after its answer")
+        # Its second restart is the `late` program's: root has revoked the ended instance's grants before it says so, so the
+        # program's second write meets a buffer that is gone only if the line stands before that write.
+        restarts = [m.start() for m in re.finditer(r"root: files restarted \(instance ", text)]
+        waited = text.find("late: waited")
+        if len(restarts) < 2 or (waited >= 0 and restarts[1] > waited):
+            problems.append("root had not said that it restarted the file service before `late` wrote again "
+                            "(the 2 s of waiting were not enough): that write did not start with a copy into a buffer that was gone")
+        # The proof: the kernel counts the faults a recovery range took, in the program's exit line. The copy into the buffer
+        # that was gone is the one fault `late` had, taken and recovered.
+        after = text[text.find("late: second write"):] if "late: second write" in text else ""
+        recovered = re.search(r"\[kernel\] files exited, [^\n]*?(\d+) faults recovered", after)
+        if not recovered or int(recovered.group(1)) != 1:
+            problems.append("the kernel did not count one recovered fault in the exit line of `late`: the copy did not fault")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
@@ -8789,9 +8980,11 @@ def run_posix(machine, name, log, timeout):
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
             problems.append("`library deny` did not read a program of 8 MiB")
-    if what.startswith("std-") and what[4:] in STD_TESTS_SKIPPED:
+    if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
-    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
+    floor = FULL_USB_PLACES if what in ("plugin", "policy") else machine["places"][1][0]
+    problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
     if stick:
@@ -9269,6 +9462,92 @@ def run_wasm4(machine, name, log, timeout):
     problems += host_check(disk)
     os.remove(disk)
     return text, problems
+
+
+def policy_wasm_machine():
+    """`policy allow` of a compiled component: the runner is pinned with the rest, a `--var` is fixed at the yes, and a copy that is gone
+    is said."""
+    return dict(shell_files_machine(), name="x86-full-wasm-policy", runner=run_policy_wasm, timeout=900, what="cli", wasm=True,
+                note="a remembered policy of a compiled component: the runner is pinned, `--var` fixed at the yes, a missing copy said")
+
+
+WASM_POLICY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode()
+
+
+def run_policy_wasm(machine, name, log, timeout):
+    """Two boots of `full` with `/bin/wasm-run` and a component: the first allows, starts, has the runner replaced (refused, nothing
+    started) and put back (starts); the second has a list whose copy of the policy is not there."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            runner = f.read()
+        with open(os.path.join(folder, "cli.cwasm"), "rb") as f:
+            component = f.read()
+        with open(os.path.join(folder, "w2"), "rb") as f:
+            other = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    base = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "etc/c.toml": WASM_POLICY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+            "bin/other": other, "bin/keep": runner}
+    start = ["nacre shell; type help", "> "]
+    rights = "cli.cwasm runs with its policy: read /in, read /in/sub"
+    first = [
+        (start, "policy allow --var dir=/in/sub /etc/c.toml /bin/cli.cwasm\r"),
+        (["/bin/cli.cwasm may", "and the runner", "in all           2 read, 0 may be changed",
+          "allow it, with any arguments? y/n "], "y\r"),
+        (["/bin/cli.cwasm is allowed its policy", "> "], "run /bin/cli.cwasm hello\r"),
+        ([rights, "cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "remove /bin/wasm-run\r"),
+        (["> "], "copy /bin/other /bin/wasm-run\r"),
+        (["copied", "> "], "run /bin/cli.cwasm hello\r"),
+        (["/bin/cli.cwasm: /bin/wasm-run is not the runner that was allowed", "> "], "copy /bin/keep /bin/wasm-run\r"),
+        (["copied", "> "], "run /bin/cli.cwasm hello\r"),
+        ([rights, "cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    # A list as the shell writes it, made here, whose copy of the policy was never written.
+    body = (f"nacre policies 1\npolicy {hashlib.sha256(component).hexdigest()} {hashlib.sha256(b'no such copy').hexdigest()} /bin/cli.cwasm\n"
+            f"reach {hashlib.sha256(b'reach').hexdigest()}\n").encode()
+    lost = dict(base, **{".nacre/policies": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode()})
+    second = [
+        (start, "run /bin/cli.cwasm hello\r"),
+        (["the policy allowed /bin/cli.cwasm is gone or has changed", "policy allow it again, or run --bare", "> "], "run --bare --mem 8M /bin/cli.cwasm hello\r"),
+        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    for number, (files, script) in enumerate([(base, first), (lost, second)], 1):
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        posix_pool(disk, files)
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"]) + host_check(disk)
+        # Two runs in the first boot, and the refused one started nothing; one in the second, with `--bare`.
+        if number == 1 and not problem and text.count("cli: argument 1: [hello]") != 2:
+            found.append("the component ran other than twice: a refused start ran something")
+        if number == 2 and not problem and text.count("runs with its policy") != 0:
+            found.append("a start with a missing copy used a policy")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    os.remove(disk)
+    return "".join(texts), problems
 
 
 def posix_arm_machine():
@@ -14486,7 +14765,7 @@ def run_full_volumes(machine, name, log, timeout):
     def look(b, *expected):
         """`volumes`, which says the pool and each of `expected`."""
         said = b.answered("volumes", "Nacre pool, virtio disk", *expected)
-        found = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool, virtio disk +read and write +default$", said, re.MULTILINE)
+        found = re.search(r"(\S+) +Nacre pool, virtio disk +read and write +default$", said, re.MULTILINE)
         if not found:
             raise OSError(f"no line of the pool: {said!r}")
         pools.append(found.group(1))
@@ -14594,8 +14873,8 @@ def run_full_volumes_paths(machine, name, log, timeout):
     def script(b):
         # The names are what this line is about.
         b.unnamed = False
-        shown = b.answered("volumes", "Nacre pool, virtio disk")
-        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", shown).group(1)
+        b.answered("volumes", "Nacre pool, virtio disk")
+        pool = re.search(r"(NACRE-[0-9A-F]+) +Nacre pool", b.output()).group(1)
 
         def unplug(ident):
             gone = len(b.lines(USB_GONE))
@@ -14736,7 +15015,7 @@ def run_full_volumes_alias(machine, name, log, timeout):
 
         b.unnamed = False
         shown = b.answered("volumes", "Nacre pool, virtio disk")
-        pools.append(re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", shown).group(1))
+        pools.append(re.search(r"(\S+) +Nacre pool", shown).group(1))
         unplug("main")
         return plug, unplug
 
@@ -14809,6 +15088,145 @@ def run_full_volumes_alias(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def policy_stick_machine():
+    return dict(full_nvme_machine("x86-full-policy-stick", "full", "volumes",
+                                  "a policy that names a stick: starts with that stick, is refused without it, and with another stick of the same label"),
+                runner=run_policy_stick, c=True)
+
+
+def run_policy_stick(machine, name, log, timeout):
+    """One boot of `full` on a pool that holds Lua and a policy naming the alias `photos`, and two sticks of one label."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    one = usb_volume({"B.TXT": b"from the stick\n", "LUA": lua_elf()}, label=b"My Stick", serial=0x1234ABCD)
+    other = usb_volume({"B.TXT": b"from the other\n"}, label=b"My Stick", serial=0x5678CDEF)
+    called, called_other = volume_name("MY-STICK", one), volume_name("MY-STICK", other)
+    sticks = {"one": stick_disk(one), "other": stick_disk(other)}
+    images = {what: os.path.join(OUT, f"stick-{what}-{name}.img") for what in sticks}
+    for what, data in sticks.items():
+        with open(images[what], "wb") as f:
+            f.write(data)
+        machine = dict(machine, command=machine["command"] + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
+    policy = ("[permissions]\nfs.read = [\"/tool.lua\", \"photos:B.TXT\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
+    made = policy.replace(b"photos:", called.encode() + b":")
+    # A path with no volume's name: the default's. The same name is in the pool, with other content.
+    by_default = ("[permissions]\nfs.read = [\"/B.TXT\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
+    elf = lua_elf()
+    files = {"bin/lua": elf, "bin/lua2": elf, "tool.lua": b"print('hello')\nos.exit(7)\n", "etc/stick.toml": policy, "etc/made.toml": made,
+             "etc/default.toml": by_default, "B.TXT": b"from the pool\n", "out/first": b""}
+    problems = []
+
+    def script(b):
+        served = [1]
+
+        def unplug(ident):
+            gone = len(b.lines(USB_GONE))
+            b.monitor.command(f"device_del {ident}")
+            b.until(USB_GONE, gone + 1)
+            time.sleep(1)
+            b.idle()
+
+        def plug(ident, what):
+            b.monitor.command(f"device_add usb-storage,id={ident},drive={what},bus=usb.0,port=1,removable=on")
+            served[0] += 1
+            b.until(FULL_NVME_SERVED, served[0])
+            time.sleep(3.5)
+            b.idle()
+
+        def once(line, *expected):
+            text = b.ended(b.start(line))
+            if missing := [e for e in expected if e not in text]:
+                raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+
+        def allow(line, *expected):
+            """Types `line`, waits for the question itself (Enter at it would be no), and says yes."""
+            mark = len(b.output())
+            b.serial(line + "\r")
+            b.wait(lambda: "y/n " in b.output()[mark:], "the question")
+            # A row that goes on begins with 17 blanks and `|`: the rows are joined, as the list's own words are whole.
+            said = b.output()[mark:].replace("\n" + " " * 17 + "| ", "")
+            if missing := [e for e in expected if e not in said]:
+                raise OSError(f"'{line}' did not say {missing}: {said[-900:]!r}")
+            b.serial("y\r")
+            b.wait(lambda: " is allowed its policy" in b.output()[mark:], "the yes taken")
+            b.idle()
+
+        def refused(line, why):
+            """Said in words, and nothing of the program ran."""
+            said = b.answered(line, why)
+            ran = [w for w in ("hello", "runs with its policy", "exited with code", "started") if w in said]
+            if ran:
+                raise OSError(f"'{line}' was refused and still said {ran}: {said[-700:]!r}")
+
+        rights = "lua runs with its policy: read /tool.lua, read photos:B.TXT"
+        run = "run /bin/lua /tool.lua"
+        b.unnamed = False
+        pool = re.search(r"(\S+) +Nacre pool", (b.answered("volumes", "Nacre pool, virtio disk"), b.output())[1]).group(1)
+        unplug("main")
+        plug("s1", "one")
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        allow("policy allow /etc/stick.toml /bin/lua", "photos = ", "plugged in now", "a full copy of it cannot be told apart from it",
+              "in all           2 read, 0 may be changed", "allow it, with any arguments? y/n ")
+        once(run, rights, "hello", "exited with code 7")
+        b.answered("policy list", "photos = ", "plugged in now")
+        # Without the stick: in words, and nothing started.
+        unplug("s1")
+        refused(run, "is not plugged in")
+        b.answered("policy list", "not plugged in")
+        # Another stick with the same label: not the one, whatever `photos` is made to mean.
+        plug("s2", "other")
+        refused(run, "is not plugged in")
+        b.answered("unalias photos", "photos dropped")
+        b.answered(f"alias photos {called_other}", f"photos is {called_other}")
+        refused(run, "is not one that was allowed")
+        # The first stick again, its alias dropped and made again: the same stick, and it starts.
+        unplug("s2")
+        plug("s1", "one")
+        b.answered("unalias photos", "photos dropped")
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        once(run, rights, "hello", "exited with code 7")
+        # Named by its made name, with no alias.
+        b.answered("unalias photos", "photos dropped")
+        allow("policy allow /etc/made.toml /bin/lua2", f"{called} = ", "plugged in now")
+        once("run /bin/lua2 /tool.lua", f"lua2 runs with its policy: read /tool.lua, read {called}:B.TXT", "hello", "exited with code 7")
+        # A program that is on the stick.
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        allow("policy allow /etc/stick.toml photos:LUA", "photos = ", "plugged in now")
+        once("run photos:LUA /tool.lua", "LUA runs with its policy: read /tool.lua, read photos:B.TXT", "hello", "exited with code 7")
+        # The stick is the default when a policy is allowed that reads `/B.TXT`, which is the stick's then and the pool's later.
+        b.answered("default photos", "paths with no name are on")
+        allow(f"policy allow {pool}:etc/default.toml /LUA", "photos = ", "photos:B.TXT")
+        b.answered("default", "paths with no name are on the pool")
+        refused("run photos:LUA", "what its paths mean is not what they meant")
+        unplug("s1")
+        refused("run photos:LUA /tool.lua", "is not plugged in")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        posix_pool(disk, files)
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+        except OSError as error:
+            problems.append(str(error))
+            said = log_text(log)
+        if PANIC.search(said):
+            problems.append(f"saw '{PANIC.search(said).group(0)}'")
+        problems += host_check(disk)
+        for what, data in sticks.items():
+            with open(images[what], "rb") as f:
+                if f.read() != data:
+                    problems.append(f"the stick {what} was written")
+    finally:
+        for image in images.values():
+            os.remove(image)
+    os.remove(disk)
+    return said, problems
+
+
 def full_volumes_copy_machine():
     return dict(full_nvme_machine("x86-full-volumes-copy", "full", "volumes",
                                   "`copy` within the pool, never onto itself; `default` and what it refuses; a copy "
@@ -14830,7 +15248,7 @@ def run_full_volumes_copy(machine, name, log, timeout):
 
     def pool_of(b):
         b.unnamed = False
-        return re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+        return re.search(r"(\S+) +Nacre pool", (b.answered("volumes", "Nacre pool, virtio disk"), b.output())[1]).group(1)
 
     def first_boot(b):
         pool = pool_of(b)
@@ -14940,7 +15358,7 @@ def run_full_volumes_run(machine, name, log, timeout):
 
     def script(b):
         b.unnamed = False
-        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+        pool = re.search(r"(\S+) +Nacre pool", (b.answered("volumes", "Nacre pool, virtio disk"), b.output())[1]).group(1)
 
         def once(line, *expected, prompt="\n> "):
             """Enters `line` once: running a program again would not be the same."""
@@ -15642,6 +16060,7 @@ def full_machines():
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
+        policy_stick_machine(),
         full_volumes_copy_machine(),
         full_volumes_run_machine(),
     ]
@@ -18478,7 +18897,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -18488,7 +18907,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
-        *[std_tests_machine(name) for name in STD_TESTS_SKIPPED],
+        *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),
         std_files_drv_machine(),
         translate_machine(),
@@ -18498,7 +18917,7 @@ def main():
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
-        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("policy", "`run --policy` shows what a file gives a program and asks; only `y` starts it"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("policy", "`run --policy` shows what a file gives a program and asks; only `y` starts it"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), lib_machine("list", "a program starts with no `--lib` because the owner's list allows it, over restarts and damage"), policy_allow_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"), message_machine(),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),

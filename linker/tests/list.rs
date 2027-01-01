@@ -275,3 +275,20 @@ fn a_copy_is_known_by_its_name() {
         assert!(!is_copy(name), "{name}");
     }
 }
+
+/// The file a list made before `seal` and `unseal` were taken out of it: written here by hand, with its own digest, so that what the
+/// library list keeps on disks already out there is read as it was, and written as it was.
+#[test]
+fn a_library_list_of_before_is_the_same_bytes() {
+    let (a, b, p) = (hex(&h(1)), hex(&h(2)), hex(&h(10)));
+    let body = format!("nacre libraries 1\nlib {a} libz.so.1 libc.so.1\nlib {b} libpng.so libz.so.1\nuse {a} {p} needs /bin/png\nuse {b} any\n");
+    let digest = hash(body.as_bytes())[..8].iter().fold(0u64, |held, &x| held << 8 | u64::from(x));
+    let old = format!("{body}end {digest:016x}\n").into_bytes();
+    assert_eq!(two().write(), old);
+    assert_eq!(List::read(&old), Ok(two()));
+    assert_eq!(List::default().write(), {
+        let body = "nacre libraries 1\n";
+        let digest = hash(body.as_bytes())[..8].iter().fold(0u64, |held, &x| held << 8 | u64::from(x));
+        format!("{body}end {digest:016x}\n").into_bytes()
+    });
+}

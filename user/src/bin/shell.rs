@@ -57,6 +57,8 @@ mod alias;
 mod volumes;
 #[path = "shell/policy.rs"]
 mod policy;
+#[path = "shell/remembered.rs"]
+mod remembered;
 #[path = "shell/waiting.rs"]
 mod waiting;
 use volumes::Place;
@@ -383,6 +385,10 @@ fn free_pages() -> usize {
 fn room_for(heap: usize, pages: usize) -> bool {
     // And what the heap's objects take beside their pages.
     let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
+    // No pages of a program's own: the kernel refuses 0 pages, so only the heap is asked for.
+    if pages == 0 {
+        return user::delete(ours).is_ok();
+    }
     let theirs = user::allocate(pages);
     let _ = user::delete(ours);
     theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
@@ -414,6 +420,8 @@ struct Handed {
     output: Option<alloc::string::String>,
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     libraries: alloc::vec::Vec<alloc::string::String>,
+    /// It was started with a policy that was allowed it.
+    remembered: bool,
 }
 
 /// The bytes of addresses a program's image and its libraries take.
@@ -513,6 +521,11 @@ struct Jobs {
     /// What a policy gives the program that `launch` is to start: with it, that
     /// is shown and asked about first.
     showing: Option<policy::Showing>,
+    /// The list of allowed policies as a plain start of a program found it, when the program's path was not on it: for the one that says
+    /// where the same file is allowed (`remembered.rs`).
+    policy_seen: Option<(nacre_linker::policies::Policies, alloc::string::String)>,
+    /// The start being made is by an allowed policy: `access` says so.
+    from_remembered: bool,
     /// The runner of compiled components as it was when it was last started in this boot: its size and its SHA-256, and how long
     /// the hash took (`user::clock`, nanoseconds). A runner that is not that one when it is started again is said.
     runner: Option<(usize, nacre_linker::list::Hash, u64)>,
@@ -1372,8 +1385,9 @@ impl Jobs {
         // Not the soname, which the file's maker chose.
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
-        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() {
-            self.handed.push((self.number, Handed { input, output, paths: handed, libraries }));
+        let remembered = core::mem::take(&mut self.from_remembered);
+        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() || remembered {
+            self.handed.push((self.number, Handed { input, output, paths: handed, libraries, remembered }));
         }
         self.jobs[start.place] = Some(Job {
             number: self.number,
@@ -2042,6 +2056,7 @@ impl Jobs {
         let by_policy = self.showing.is_some();
         // Everything is read and checked, and what is handed over is there.
         if let Some(showing) = self.showing.take() {
+            self.from_remembered = showing.remembered.is_some();
             self.wanted(showing, read, pages)?;
         }
         let start = Start {
@@ -2470,6 +2485,7 @@ impl System for Jobs {
 
     fn run(&mut self, name: &str) -> Result<u32, RunError> {
         self.next_io = (None, None);
+        self.from_remembered = false;
         self.reap();
         let Some((image, index)) = self.embedded(name) else {
             return Err(RunError::NoSuchProgram);
@@ -2486,6 +2502,15 @@ impl System for Jobs {
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
+        self.policy_seen = None;
+        self.from_remembered = false;
+        // A program that is a file has what the owner allowed it, if anything (`remembered.rs`); a start that says its own policy, or is
+        // being asked about, goes on as it is.
+        if launch.is_file() && self.showing.is_none() {
+            if let Some(started) = self.remembered_start(&launch)? {
+                return started;
+            }
+        }
         // What an earlier run read for its `--input` and `--output` and did not start with is of no other: every start begins with none
         // (`take_on`, which takes it, is reached from here and from `run` alone).
         self.next_io = (None, None);
@@ -2568,6 +2593,8 @@ impl System for Jobs {
                 // bytes of it after the length that goes before them, which
                 // nothing writes until it has started.
                 let image = unsafe { core::slice::from_raw_parts((IMAGE.here() + storage::HEADER) as *const u8, file.bytes) };
+                // Of the same bytes: whether it is the file that was allowed a policy, or where the same file is.
+                shell.hashed(image)?;
                 // What it is is told by its bytes, once: the same that are handed over or started.
                 match nacre_start::wasm::classify(image) {
                     nacre_start::wasm::File::Compiled(made) => {
@@ -2726,6 +2753,10 @@ impl System for Jobs {
         self.run_policy(asked)
     }
 
+    fn remembered(&mut self, command: console::shell::RememberedCommand<'_>) -> Result<(), Refusal> {
+        self.attended(|shell| shell.remembered_watched(command))
+    }
+
     /// `start` has said it, before the program could write.
     fn announce(&mut self, _number: u32) -> fmt::Result {
         Ok(())
@@ -2799,9 +2830,12 @@ impl System for Jobs {
         for n in 0..self.handed.len() {
             let number = self.handed[n].0;
             let Some(job) = self.jobs.iter().flatten().find(|job| job.number == number).copied() else { continue };
-            let handed = core::mem::replace(&mut self.handed[n].1, Handed { input: None, output: None, paths: Default::default(), libraries: Default::default() });
+            let handed = core::mem::replace(&mut self.handed[n].1, Handed { input: None, output: None, paths: Default::default(), libraries: Default::default(), remembered: false });
             let said = (|| {
                 writeln!(self, "{number} {}", job.name.text())?;
+                if handed.remembered {
+                    writeln!(self, "  from a remembered policy (policy list)")?;
+                }
                 if let Some(path) = &handed.input {
                     write!(self, "  input (read)  ")?;
                     print_bytes(self, path.as_bytes(), false)?;
@@ -3087,6 +3121,8 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         outputs: (0..RUNNING).map(|_| None).collect(),
         next_io: (None, None),
         showing: None,
+        policy_seen: None,
+        from_remembered: false,
         library_pending: None,
         time: date::State::default(),
         net_time: NetTime::default(),

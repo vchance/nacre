@@ -99,6 +99,21 @@ fn main() {
             println!("sync after a loss: {} {}", kind(target.sync_all()), kind(target.sync_all()));
             return;
         }
+        // The file service answers a write and then ends (the test build `full-crash`, a write that begins `END.ANS!`). Root
+        // revokes the ended instance's grants, and with them the mapping of the session's buffer in this program; after
+        // root's line, which the boot orders before `late: waited`, the next write starts with a copy into memory that is
+        // gone. `std`'s guarded copy answers `Lost` and the write is `EIO`: a fault would have ended this program, which
+        // the boot sees by the lines after it (docs/plan-rust-std.md, section 10).
+        Some("late") => {
+            let mut target = File::create("/out/late").unwrap();
+            println!("late: first write {}", kind(target.write_all(b"END.ANS!\n")));
+            let wait = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < wait {}
+            println!("late: waited");
+            println!("late: second write {}", kind(target.write_all(b"more")));
+            println!("late: still here");
+            return;
+        }
         Some("after") => {
             println!("after: {:?}", list("/out"));
             return;

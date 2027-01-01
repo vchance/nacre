@@ -150,6 +150,11 @@ pub enum Place {
     Stick { called: String, session: user::stick::Session },
 }
 
+/// What a stick is, as an alias keeps it: the same that `alias` is made from.
+pub fn named_of(session: &user::stick::Session) -> Named {
+    named_stick(session)
+}
+
 fn named_stick(session: &user::stick::Session) -> Named {
     let facts = session.facts();
     Named { identity: identity(facts), label: clean(chosen(&facts.label, facts.partition.as_bytes())) }
@@ -298,6 +303,11 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
         _ => out.write_str(PLAIN)?,
     }
     Ok(at)
+}
+
+/// Every volume that is there now, the pool first: to tell by identity which of them a remembered policy names.
+pub fn plugged(sources: Sources, interrupt: u64) -> Result<alloc::vec::Vec<Named>, Failure> {
+    Ok(ask_all(sources, interrupt)?.known)
 }
 
 /// The volume called `typed`, which must be there, to be given an alias.

@@ -126,6 +126,11 @@ pub fn discard(grant: u64, parent: &str, name: &str) -> Result<(), Failure> {
 /// Removes every file of the folder `parent` of the top one whose name `mine`
 /// takes.
 pub fn discard_all(grant: u64, parent: &str, mine: fn(&str) -> bool) -> Result<(), Failure> {
+    discard_where(grant, parent, &mine)
+}
+
+/// As [`discard_all`], for any test of a name.
+pub fn discard_where(grant: u64, parent: &str, mine: &dyn Fn(&str) -> bool) -> Result<(), Failure> {
     let mut session = open(grant)?;
     let done = (|| {
         let dir = match folder(&mut session, 0, parent) {
