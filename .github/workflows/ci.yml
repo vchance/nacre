@@ -82,13 +82,13 @@ jobs:
         run: python3 scripts/test-matrix.py --self-test
       - name: Every fuzz target is in the nightly and has a floor
         run: python3 scripts/fuzz-floor.py --whole
-      # A full run of the matrix is in six parts; the part that has the machines of the wasm runner must build their programs.
+      # A full run of the matrix is in eight parts; the part that has the machines of the wasm runner must build their programs.
       - name: A full run's parts ask for the wasm test programs exactly where they have the machines
         shell: bash
         run: |
           set -euo pipefail
           yes=0
-          for part in 1/6 2/6 3/6 4/6 5/6 6/6; do
+          for part in 1/8 2/8 3/8 4/8 5/8 6/8 7/8 8/8; do
             answer=$(python3 scripts/test-matrix.py --ci --max-cores 4 --needs-wasm --shard "$part" | grep '^wasm=')
             listed=$(python3 scripts/test-matrix.py --ci --max-cores 4 --list --shard "$part" | grep -cE '^x86-full-(wasm|translate)' || true)
             echo "part $part: $answer, machines of the runner: $listed"

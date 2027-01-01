@@ -60,6 +60,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import time
 import uuid
 
@@ -3890,10 +3891,29 @@ def self_test():
     """Checks of this script's own checks, with no machine. Raises."""
     # The parts of the daily run are together every machine, once.
     for size in (0, 1, 5, 6, 7, 240):
-        for count in (1, 6):
+        for count in (1, 6, 8):
             parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
             assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
     assert shard_of("2/6") == (2, 6)
+    # A machine whose own script raises is that machine's failure, with the end of the traceback, and its log has all of it.
+    global OUT
+    kept, OUT = OUT, tempfile.mkdtemp()
+    try:
+        def crash(*_):
+            raise AttributeError("'NoneType' object has no attribute 'group'")
+        broken = dict(name="crashes", runner=crash, supported=True, gating=True, note="a machine that raises", cores=1)
+        result = run_caught(broken, 0, 5)
+        assert verdict_of(result) == ("FAIL", True), result
+        assert "AttributeError" in result["problems"][0] and "crashed" in result["problems"][0], result["problems"]
+        assert "Traceback" in log_text(result["log"]) and "crashes" in result_lines(result)[0], result_lines(result)
+        def gives_up(*_):
+            raise SystemExit("the test time server did not start")
+        result = run_caught(dict(broken, runner=gives_up), 0, 5)
+        assert verdict_of(result) == ("FAIL", True) and "did not start" in result["problems"][0], result
+    finally:
+        shutil.rmtree(OUT, ignore_errors=True)
+        OUT = kept
+    assert shard_of("8/8") == (8, 8)
     # A run of plain machines builds the kernels they name, and any other run builds everything.
     arm_one = dict(name="a", command=["qemu-system-aarch64", "-kernel", ARM_IMAGE])
     assert plain_named([arm_one]) == {ARM_IMAGE}
@@ -3910,7 +3930,7 @@ def self_test():
             assert "daily.yml" in str(refusal), refusal
         else:
             raise AssertionError(f"boots on a Mac were not refused: {environ}")
-    for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
+    for bad in ("0/8", "9/8", "8", "a/8", "1/0", "-1/8"):
         try:
             shard_of(bad)
         except argparse.ArgumentTypeError:
@@ -5268,15 +5288,33 @@ USBROOT_PLACES = 37
 USBREAD_PLACES = 29
 
 
-def flat_places(lows):
-    """The USB supervisor's fewest free places, as it says them (`at the least so far`), in order: the cost of a stick is
-    paid once, in the first half, and the second half is one number. A number that keeps falling is a leak of a place per
-    stick, which a floor catches only when it has fallen to it."""
-    lows = [int(n) for n in lows]
-    rest = lows[len(lows) // 2:]
-    if len(set(rest)) > 1:
-        return [f"the USB supervisor's fewest free places keep falling: {lows}"]
+def flat_places(places, served=False):
+    """The USB supervisor's free places, as it says them (`N slots are free, M at the least so far`), in order: what a stick costs is paid
+    while it is served and given back when it is gone, so the number of places that are free comes back to its high again and again. A place
+    that is lost for good makes that number fall from stick to stick, and the high is never reached again in the second half. (The *lowest*
+    number is not judged here: it falls once, by one, when the keyboard is started while the reader of an empty drive waits, which is an overlap
+    of two things that are each given back, and stays there for ever, as it is a minimum; the floors above are its check.)
+    `places`: the pairs that the regular expression found. The first is the supervisor before any stick. The last number said must be back at the high too (a place lost in the
+    last step or two is seen): a boot that ends while something is still served says so at its call (`served=True`), and is exempt by name."""
+    frees = [int(free) for free, _ in places][1:]
+    if len(frees) < 4:
+        return []
+    rest = frees[len(frees) // 2:]
+    if max(rest) < max(frees) or (not served and frees[-1] < max(frees)):
+        return [f"the USB supervisor's free places do not come back: {frees}"]
     return []
+
+
+def flat_places_selftest():
+    """The check of a lost place is shown on paper: a dip of one, once, is not one; a place lost for each stick is."""
+    dip = [("42", "37")] + [("35", "31")] * 7 + [("35", "30"), ("35", "30")]
+    keyboard = [("43", "38")] + [("39", "34")] * 7 + [("38", "33"), ("39", "33")]
+    leak = [("42", "37")] + [(str(35 - n // 2), str(31 - n // 2)) for n in range(10)]
+    assert flat_places(dip) == [] and flat_places(keyboard) == [], "a single dip was taken for a leak"
+    assert flat_places(leak), "a place lost for each stick was not seen"
+    late = [("42", "37")] + [("35", "31")] * 7 + [("35", "31"), ("34", "30"), ("34", "30")]
+    assert flat_places(late), "a place lost in the last step was not seen"
+    assert not flat_places(late, served=True), "a boot that says it ends with a stick served was not let off"
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5569,7 +5607,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
             if kind == "full":
                 problems += [f"a test option had an effect: {m.group(0)}" for m in
                              re.finditer(r"^(root: (WRONG|ended the |usb: test:|files rewired|driver)|.*as the test asks).*$",
@@ -5772,7 +5810,7 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", whole())
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -8030,7 +8068,7 @@ def run_pearl_cycles(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if len(places) < PEARL_CYCLES:
                 problems.append(f"the USB supervisor said its free places {len(places)} times: {places}")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
             # No place is lost over the cycles: what is free when the last stick is served is what was free when the first was.
             if len(places) > 2 and int(places[-1][0]) < int(places[1][0]):
                 problems.append(f"free places fell over the cycles: {[free for free, _ in places]}")
@@ -10740,6 +10778,77 @@ def wasm_testsuite_rust_machine():
                 fs_dir="rust-fs-tests.dir", slash="", note="the official WASI 0.1 tests in Rust (files and folders, a pinned commit): each passes or is on the list, which only shrinks")
 
 
+# The files the known tools are given (scripts/known-tools.py): what they read.
+TOOLS_INPUT = {"in/sample.bin": b"Hello, Nacre!\n"}
+
+
+def wasm_tools_machine():
+    """Programs of other people, built unchanged for wasm32-wasip1 on the runner (scripts/known-tools.py: hexyl, pinned by SHA-256),
+    translated like any module and run as any program: what they read is what the pool gives them in a folder, what they write is the console."""
+    machine = shell_files_machine()
+    machine["command"] = machine["command"] + ["-cpu", "max"]
+    return dict(machine, name="x86-full-wasm-tools", runner=run_wasm_tools, timeout=900, what="tools", wasm=True, tools=True,
+                entropy=("seed", "generator"),
+                note="hexyl, built unchanged for wasm32-wasip1 from a crate pinned by SHA-256, run as a program and says what its source says it prints")
+
+
+def run_wasm_tools(machine, name, log, timeout):
+    """One boot of `wasm_tools_machine`: the runner, the compiled tool and its input file on the pool."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh (WASM_TOOLS=1)")
+        here = os.path.join(folder, "tools")
+        if not os.path.isdir(here):
+            raise OSError("the known tools could not be fetched and checked (no tools/ folder): see the build log of the part")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            files = {"bin/wasm-run": f.read()}
+        for tool in ("hexyl",):
+            if os.path.exists(os.path.join(here, tool + ".refused")):
+                with open(os.path.join(here, tool + ".refused"), errors="replace") as said:
+                    raise OSError(f"{tool} was not built: {said.read().strip().splitlines()[-1:]}")
+            with open(os.path.join(here, tool + ".cwasm"), "rb") as f:
+                files[f"bin/tools/{tool}.cwasm"] = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    files.update(TOOLS_INPUT)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    # The machine has a shell of 16 MiB: the runner (1.4 MiB) and the program (1.6 MiB) are read out of it, and --mem comes out of what is left.
+    hexyl = "run --mem 10M --read /in /bin/tools/hexyl.cwasm"
+    script = [
+        (["nacre shell; type help", "> "], f"{hexyl} --plain /in/sample.bin\r"),
+        (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
+        # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
+        # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
+        # and the character panel).
+        (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script, ends=True)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    # A tool that fails on a path that stays in its folder is a finding for the owner (design: `..` anywhere is notcapable).
+    if re.search(r"notcapable|Capabilities insufficient", text):
+        problems.append("a tool was refused by the rule of the folder (notcapable): tell the owner, the rule is not changed for it")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def run_wasm_testsuite(machine, name, log, timeout):
     """One boot of `wasm_testsuite_machine`: every module of the suite on the pool and its folder, run one after the other."""
     folder = os.environ.get("W1_DIR")
@@ -12538,7 +12647,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-                problems += flat_places([low for _, low in places])
+                problems += flat_places(places)
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -13217,7 +13326,7 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-            problems += flat_places([low for _, low in places])
+            problems += flat_places(places)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -16804,7 +16913,11 @@ def run_full_volumes_paths(machine, name, log, timeout):
         # The names are what this line is about.
         b.unnamed = False
         b.answered("volumes", "Nacre pool, virtio disk")
-        pool = re.search(r"(NACRE-[0-9A-F]+) +Nacre pool", b.output()).group(1)
+        # The pool is named by what the shell says (`VOLUME-` and four digits when it has no label, `NACRE-` when it has one).
+        pool = re.search(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", b.output())
+        if not pool:
+            raise OSError(f"'volumes' names no Nacre pool: {b.output()[-600:]!r}")
+        pool = pool.group(1)
 
         def unplug(ident):
             gone = len(b.lines(USB_GONE))
@@ -17559,10 +17672,11 @@ def run_full_save(machine, name, log, timeout):
         if machine["kernel"] == "fullsave" and any(faults):
             problems.append(f"DMA faults: {faults}")
         problems.extend(check_places(text, SAVE_PLACES, SHELL_FREE))
-        low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
+        said_places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
+        low = [int(n) for _, n in said_places]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
-        problems.extend(flat_places(low))
+        problems.extend(flat_places(said_places))
 
     try:
         with open(disk, "wb") as f:
@@ -19168,7 +19282,9 @@ def read_screen(picture, console_too=True):
 
 # Typed at a PC with no serial port, each with what the screen then shows.
 SCREEN_SCRIPT = [
-    (None, ["nacre shell; type help\n>"]),
+    # The shell says the time it has, between its banner and the prompt, while the clock is not confirmed (`date.rs`, since 2026-12-31); the
+    # pieces are the banner with the line, and the line's end with the prompt: nothing else may stand between them.
+    (None, ["nacre shell; type help\ntime: ", "not confirmed: zone not known: may be hours off (date)\n>"]),
     ("help\r", ["stats       counters"]),
     # Backspace, on the screen too.
     ("lisx\x08t\r", ["> list\nprograms:"]),
@@ -20817,6 +20933,7 @@ def part(machines, index, count):
 def main():
     parser = argparse.ArgumentParser()
     pearl_gate_selftest()
+    flat_places_selftest()
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=150)
@@ -20867,7 +20984,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -21085,6 +21202,8 @@ def main():
         print(f"wasm={str(any(m.get('wasm') for m in chosen)).lower()}")
         # The official WASI test suite is fetched and compiled only for the part that runs its machine.
         print(f"suite={str(any(m.get('suite') for m in chosen)).lower()}")
+        # The known tools (scripts/known-tools.py) likewise.
+        print(f"tools={str(any(m.get('tools') for m in chosen)).lower()}")
         return 0
     if args.list:
         for m in chosen:
@@ -21530,13 +21649,63 @@ def stack_checked(result):
     return result
 
 
+def run_caught(machine, attempt, timeout):
+    """`run`, except that an exception of the machine's own script is that machine's failure: the last lines of its traceback are its
+    problem and the whole of it is in its log, and the other machines of the part go on (one crash used to end the part and lose every result)."""
+    name = machine["name"] + (f"-{attempt}" if attempt else "")
+    log = os.path.join(OUT, name + ".log")
+    start = time.monotonic()
+    try:
+        return run(machine, attempt, timeout)
+    except (Exception, SystemExit):
+        # `SystemExit` too: a machine's script ends with it where it cannot go on ("the test time server did not start"), and that ended the whole part.
+        said = traceback.format_exc()
+        os.makedirs(OUT, exist_ok=True)
+        with open(log, "a") as f:
+            f.write("\n" + said)
+        last = " | ".join(line.strip() for line in said.strip().splitlines()[-4:])
+        return dict(name=name, machine=machine, seconds=time.monotonic() - start, log=log,
+                    problems=[f"the machine's script crashed (a fault of the test, not what Nacre said): {last}"])
+
+
+def verdict_of(r):
+    """The verdict of one result, and whether it is a regression."""
+    supported = r["machine"]["supported"]
+    if not r["problems"]:
+        return ("pass" if supported else "PASS (unexpected: marked not yet supported)"), False
+    if supported and not r["machine"]["gating"]:
+        return "FAIL (not gating)", False
+    if supported:
+        return "FAIL", True
+    return "fails, not yet supported", False
+
+
+def result_lines(r):
+    """What is printed for one machine: its line, a note, and up to three problems."""
+    verdict, _ = verdict_of(r)
+    lines = [f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}"]
+    if r.get("note"):
+        lines.append(f"    {r['note']}")
+    if r.get("stack_line"):
+        lines.append(f"    {r['stack_line']}")
+    lines += [f"    {problem}" for problem in r["problems"][:3]]
+    return lines
+
+
+PRINTING = threading.Lock()
+
+
 def run_all(chosen, args):
     cores = Cores(host_cores())
 
     def booted(w):
         machine, attempt = w
         with cores.take(machine["cores"]):
-            return stack_checked(run(machine, attempt, args.timeout if machine["supported"] else 20))
+            result = stack_checked(run_caught(machine, attempt, args.timeout if machine["supported"] else 20))
+        # Said as soon as it is known (a part that is cut off at its time still says what it had); all of them are said again, together, at the end.
+        with PRINTING:
+            print("ended: " + "\n".join(result_lines(result)), flush=True)
+        return result
 
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -21546,30 +21715,15 @@ def run_all(chosen, args):
     # machines at once, is booted again alone.
     for i, r in enumerate(results):
         if r["machine"]["supported"] and r["problems"] and all(p in TIMING for p in r["problems"]):
-            again = stack_checked(run(r["machine"], f"retry{i}", args.timeout))
+            again = stack_checked(run_caught(r["machine"], f"retry{i}", args.timeout))
             again["note"] = "passed on a rerun alone; first run: " + "; ".join(r["problems"]) if not again["problems"] \
                 else "failed again alone"
             results[i] = again
 
     regressions = 0
     for r in results:
-        supported = r["machine"]["supported"]
-        if not r["problems"]:
-            verdict = "pass" if supported else "PASS (unexpected: marked not yet supported)"
-        elif supported and not r["machine"]["gating"]:
-            verdict = "FAIL (not gating)"
-        elif supported:
-            verdict = "FAIL"
-            regressions += 1
-        else:
-            verdict = "fails, not yet supported"
-        print(f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}")
-        if r.get("note"):
-            print(f"    {r['note']}")
-        if r.get("stack_line"):
-            print(f"    {r['stack_line']}")
-        for problem in r["problems"][:3]:
-            print(f"    {problem}")
+        regressions += verdict_of(r)[1]
+        print("\n".join(result_lines(r)))
     print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")
     return 1 if regressions else 0
 

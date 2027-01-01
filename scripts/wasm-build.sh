@@ -52,6 +52,29 @@ if [ "${WASI_SUITE:-}" = 1 ]; then
     rm -rf "$fetched"
   fi
 fi
+# Known tools (scripts/known-tools.py: crates of other people, pinned by SHA-256 and built unchanged with their own lock), when WASM_TOOLS=1
+# (the part that runs x86-full-wasm-tools): each built for wasm32-wasip1 and compiled like the others into $out/tools/NAME.cwasm. A tool that does not
+# build or compile leaves NAME.refused with what was said, and the boot says so; a download that fails leaves `tools/` out.
+if [ "${WASM_TOOLS:-}" = 1 ]; then
+  made=$(mktemp -d)
+  if python3 "$root/scripts/known-tools.py" fetch "$made/src" > "$made/list"; then
+    mkdir -p "$out/tools"
+    while read -r name dir flags; do
+      # `$flags` is empty or words.
+      if (cd "$root/wasm-guests" && CARGO_TARGET_DIR="$made/target" cargo install --locked --path "$dir" --root "$made/$name" --target wasm32-wasip1 $flags \
+          && cd "$root/wasm-tools" && ./target/release/nacre-wasm-compile "$made/$name/bin/$name.wasm" "$out/tools/$name.cwasm") < /dev/null > "$out/tools/$name.refused" 2>&1; then
+        rm -f "$out/tools/$name.refused"
+        echo "known tool $name: $(wc -c < "$made/$name/bin/$name.wasm") bytes -> $(wc -c < "$out/tools/$name.cwasm") bytes" >&2
+      else
+        echo "known tool $name was not built: $(tail -n 5 "$out/tools/$name.refused")" >&2
+        rm -f "$out/tools/$name.cwasm"
+      fi
+    done < "$made/list"
+  else
+    echo "::error::the known tools could not be fetched and checked; their boot will say so" >&2
+  fi
+  rm -rf "$made"
+fi
 (cd "$root/wasm" && rustup toolchain install --no-self-update)
 # `$locked` is empty or one word.
 for bin in w1 w1-smash w2 wasm-run; do

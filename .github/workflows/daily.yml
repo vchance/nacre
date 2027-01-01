@@ -1,6 +1,6 @@
 name: Daily
 
-# The long boot tests of master, once a day: the QEMU matrix (in six parts at once) and
+# The long boot tests of master, once a day: the QEMU matrix (in eight parts at once) and
 # the pool on a disk (about 20 minutes), and every check of ci.yml, of which a pull
 # request runs a part. Neither boot test is a pull request check, nor
 # waited for before a merge (owner, 2026-12-24): a failure here is looked into the
@@ -62,12 +62,12 @@ jobs:
     # GitHub's own runners are free for this repository and have 4 cores, so
     # everything that fits there runs there; the rest is matrix-large.
     # The whole matrix does not fit one job's 120 minutes (it was cut off on
-    # 2026-12-26 and -27), so it runs in six parts; a run of a few named
+    # 2026-12-26 and -27), so it runs in eight parts (six were not enough: part 5 was cut off at 120 minutes on 2027-01-01); a run of a few named
     # machines is one part.
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/6","2/6","3/6","4/6","5/6","6/6"]' || '["1/1"]') }}
+        part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/8","2/8","3/8","4/8","5/8","6/8","7/8","8/8"]' || '["1/1"]') }}
     needs: placement
     # The device test is its own job: no matrix machine has that name.
     if: inputs.only != '=stick-device'
@@ -129,7 +129,7 @@ jobs:
         if: steps.wasm.outputs.wasm == 'true'
         run: |
           set -euo pipefail
-          WASI_SUITE="${{ steps.wasm.outputs.suite == 'true' && '1' || '' }}" scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
+          WASM_TOOLS="${{ steps.wasm.outputs.tools == 'true' && '1' || '' }}" WASI_SUITE="${{ steps.wasm.outputs.suite == 'true' && '1' || '' }}" scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
           echo "W1_DIR=$(tail -1 "$RUNNER_TEMP/w1-build.log")" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         if: steps.c.outputs.needed == 'true'
@@ -153,7 +153,7 @@ jobs:
           if [ "$PART" != 1/1 ] || [ "$LARGE" != true ]; then extra+=(--shard "$PART"); fi
           python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 4 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
       - name: Logs
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: matrix-logs-small-${{ strategy.job-index }}
