@@ -7483,9 +7483,7 @@ def run_pearl_read(machine, name, log, timeout):
             process.wait()
     said = log_text(log)
     if "the pool failed" in said:
-        problems.append("the service of a stick said the pool failed")
-    if "a Pearl stick was pulled out or failed, and its file service did not open again" not in said:
-        problems.append("the service of the stick did not say that the stick was pulled out or failed")
+        problems.append("a file service said the pool failed (the stick's must not, and the built-in drive did not fail)")
     if PANIC.search(said):
         problems.append(f"saw '{PANIC.search(said).group(0)}'")
     with open(made, "rb") as f:

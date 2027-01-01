@@ -867,10 +867,11 @@ pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static
 const STICK_GONE: &str = "the stick was pulled out or failed: nothing was copied; plug it in again and copy again";
 
 fn said_of_source(error: Error, stick: bool) -> Failure {
-    match said(error) {
-        Failure::Said(why) if stick && why == RESTARTED || why == unmade(Unmade::Failed, false) || why == unmade(Unmade::Failed, true) => Failure::Said(STICK_GONE),
-        other => other,
+    // Asked of the error, not of its words: `said` gives "the file system failed" for every status it has no words for.
+    if stick && (error.session_lost() || matches!(error, Error::Status(status::FAILED))) {
+        return Failure::Said(STICK_GONE);
     }
+    said(error)
 }
 
 /// Copies the file at `from` of the file service behind `source` to `to` on the one behind `grant`, whole, or what was there stays. They
