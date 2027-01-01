@@ -10857,21 +10857,24 @@ def measure_translate_case(elf):
     print("measure: " + ", ".join(f"{name} {len(files['in/' + name])}" for name in names), flush=True)
 
     def script_of(said):
-        def command(name, factor):
+        def command(name, extra):
             def typed(text):
-                if factor is None:
-                    memory = 1500
-                else:
-                    peaks = re.findall(r"measured \d+ KiB input, [^\r\n]*?(\d+) KiB of heap", text)
-                    memory = max(8, int(int(peaks[-1]) * factor / 1024) + 8) if peaks else 1500
+                peaks = re.findall(r"measured \d+ KiB input, [^\r\n]*?(\d+) KiB of heap", text)
+                memory = 1500 if extra is None or not peaks else int(peaks[-1]) // 1024 + extra
                 print(f"measure: {name} with {memory}M", flush=True)
                 return f"run --mem {memory}M --input /in/{name} --output /out/{name} /bin/translate\r"
             return typed
 
-        script, expected = [], ["nacre shell; type help", "> "]
+        def done(count):
+            ran = lambda: len(re.findall(r"\d+ translate (?:exited|ended)[^\r\n]*|no room to start it", said())) >= count
+            return ([], ("wait", ran))
+
+        script, expected, count = [], ["nacre shell; type help", "> "], 0
         for name in names:
-            for factor in (None, 1.0, 1.2, 1.4, 1.7, 2.2):
-                script.append((expected, command(name, factor)))
+            for extra in (None, 6, 10, 16, 32):
+                script.append((expected, command(name, extra)))
+                count += 1
+                script.append(done(count))
                 expected = ["> "]
         script.append((expected, None))
         return script
