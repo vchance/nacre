@@ -12218,7 +12218,9 @@ class UsbnetBoot:
         # fall just after the command is entered, long before the fetch has ended.
         before = self.count(r"fetched .*")
         self.start(f"fetch {self.at}/{what} {name}")
-        self.until(r"fetched .*", before + 1)
+        # An error of the fetch ("fetch: ...") ends the wait at once, by name.
+        self.wait(lambda: self.count(r"fetched .*") > before or bool(re.search(r"^fetch: (?!note:|status ).*$", self.output()[self.mark:], re.MULTILINE)),
+                  f"the end of fetch {what}")
         self.ends(f"fetch {self.at}/{what} {name}", ["fetched"])
         # Lines of other programs can fall inside the shell's, so the length is
         # looked at on the host alone.
