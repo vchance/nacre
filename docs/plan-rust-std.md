@@ -466,3 +466,9 @@ console's lines, and the error and exit code for a file it was not given. **Ther
 standard input, so the boot leaves that out. Mapping the `input` handle to `Stdin` would be a change to `std`'s files, not to the
 kernel; it is not done. The words of an operating system error (`No such file or directory (os error 2)`) are glibc's, as `std` on
 Linux says them, so that an error of a program reads the same.
+
+**When a program's files are on the disk.** The first boot of `x86-full-std-jsonxf` read the three files `jsonxf -o` had written as empty on
+the host, though the shell listed them with the right sizes: the machine was ended before the pool's next checkpoint. A program that
+ends without `sync_all` has its files on the disk within 5 seconds (docs/design-posix.md, "no `fsync`"); a power cut before that can
+leave them empty or missing, as it can on Linux. The boot now lists and shows the files in the shell, has a second run of `jsonxf` read one
+of them, and finishes the files (`off`) before the host looks.
