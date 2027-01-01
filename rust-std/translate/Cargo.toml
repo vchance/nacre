@@ -13,6 +13,8 @@ abi = { path = "../../abi" }
 # The release of the runner (wasm/Cargo.toml). `custom-virtual-memory`: without it `std` does not compile for a system
 # Wasmtime does not know.
 wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "runtime", "component-model", "component-model-async", "pulley", "anyhow", "custom-virtual-memory"] }
+# `force-soft`: no SHA-NI on a soft-float target. A feature of the crate, no patch.
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 
 [profile.release]
 panic = "abort"
