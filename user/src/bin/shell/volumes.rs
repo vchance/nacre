@@ -428,6 +428,46 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
     }
 }
 
+/// `off`: a Pearl stick that is served is ejected first, before the pool is put away (`docs/design-pearl-sticks.md` 7.1, (b) 2). Nothing is said
+/// of a stick that is not a served Pearl volume. What cannot be made safe is said, and `off` goes on: the power is going, and what cannot be made
+/// safe is told, not waited on beyond a minute.
+pub fn eject_served(endpoint: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    use nacre_stick::client::Ejecting;
+    let until = user::clock().saturating_add(EJECT_WAIT_NS);
+    let mut asked = false;
+    loop {
+        match user::stick::eject(endpoint) {
+            Ok(Ejecting::Working) => asked = true,
+            Ok(Ejecting::Safe { lost }) => {
+                let loss = if lost { "; the last changes to it were lost" } else { "" };
+                writeln!(out, "the stick is safe to remove{loss}")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Lost) => {
+                writeln!(out, "the stick: changes to it were lost, and it is NOT safe to remove")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Not) => {
+                writeln!(out, "the stick could not be made safe to remove")?;
+                return Ok(());
+            }
+            // Not a Pearl stick, or none: nothing to eject.
+            Err(_) if !asked => return Ok(()),
+            Err(_) => {
+                writeln!(out, "the stick: not confirmed safe to remove")?;
+                return Ok(());
+            }
+        }
+        if user::clock() >= until {
+            writeln!(out, "the stick: NOT safe to remove yet: it takes too long")?;
+            return Ok(());
+        }
+        if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
+    }
+}
+
 /// How long the shell asks for an eject, and how long it waits between two asks.
 const EJECT_WAIT_NS: u64 = 60_000_000_000;
 const EJECT_ROUND_NS: u64 = 200_000_000;

@@ -2558,6 +2558,11 @@ impl System for Jobs {
     }
 
     fn off(&mut self) -> Result<(), Refusal> {
+        // A Pearl stick that is served is put away first, so that its line comes before the pool's and "safe to power off" is the last.
+        if let Some(endpoint) = self.sources().stick {
+            let interrupt = self.interrupt;
+            volumes::eject_served(endpoint, interrupt, self)?;
+        }
         if self.argument & WITH_OFF == 0 {
             writeln!(self, "there are no files to finish")?;
             if self.argument & DISK_IN_DOUBT != 0 {
