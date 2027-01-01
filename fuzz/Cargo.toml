@@ -317,6 +317,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "policies"
+path = "fuzz_targets/policies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "liblist"
 path = "fuzz_targets/liblist.rs"
 test = false
