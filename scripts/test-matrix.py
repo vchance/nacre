@@ -7877,7 +7877,7 @@ def run_pearl_eject(machine, name, log, timeout):
 
 
 # PS4 (c), the first writing boot (docs/design-pearl-sticks.md 7.1): the `full-pearl` kernel writes a Pearl stick. A file goes to it from the pool, a folder
-# is made, a file is renamed and one removed; the stick is written slowly (256 KiB a second), so that `eject` has changes to make durable and the
+# is made, a file is renamed and one removed; the stick is written slowly (64 KiB a second), so that `eject` has changes to make durable and the
 # quiesce takes several rounds of root's (the USB supervisor goes on meanwhile); after the eject the stick is not served until it was pulled;
 # plugged in again it holds what was done, and the image passes `nacre-fs check`. Not in this boot: the check of "last written by another start",
 # a stick pulled in the middle of a write ((d)), `xhci` killed, and a FAT stick's refusal.
@@ -7910,7 +7910,7 @@ def run_pearl_write(machine, name, log, timeout):
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
         # Written to, and slowly: the writes of a checkpoint take seconds.
-        "-object", "throttle-group,id=slowwrite,x-bps-write=262144",
+        "-object", "throttle-group,id=slowwrite,x-bps-write=65536",
         "-blockdev", f"driver=file,node-name=onefile,filename={one}",
         "-blockdev", "driver=throttle,node-name=one,throttle-group=slowwrite,file=onefile",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
@@ -8017,10 +8017,12 @@ def run_pearl_write(machine, name, log, timeout):
             time.sleep(1.0)
             serial("\x03")
             time.sleep(2.5)
-            answered(f"eject {said}", ["safe to remove"], absent=("lost",))
+            # The first `eject` may have finished before the key was typed (then the stick is gone: "no volume") or have been stopped (then this one
+            # ends it): either way nothing is said safe before the checkpoint was flushed.
+            answered(f"eject {said}", [], absent=("lost",))
             shown = output()[mark:]
             made, safe = shown.find("made safe: durable"), shown.find("safe to remove")
-            if made < 0 or not made < safe:
+            if made < 0 or safe < 0 or not made < safe:
                 raise OSError(f"the shell said safe before the stick was made durable: {shown[-700:]!r}")
             monitor.command("device_del pearl")
             time.sleep(4)
