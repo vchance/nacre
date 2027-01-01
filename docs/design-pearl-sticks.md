@@ -444,6 +444,13 @@ Each is one pull request. Lines are *(guess)*, code then tests.
 | PS5 | **Backup by sending commits** (section 9), with its format note first | 2,000 + 2,000 | PS4 and the owner's go |
 | PS6 | **Nacre makes sticks.** `full-pearl-make`: the make program, the question, the format; `--full-pearl-make` and its refusals | 650 + 900 | PS5 (decision B) and the owner's go for the build |
 
+**Left for PS2c** (reading from a Pearl stick beyond `files` and `show`): `copy` from a Pearl stick to the pool, `run` of a program on it,
+and folders of it handed to programs, each with the conditions the PS2c pull request states. One of them is about `.nacre`: the wasm
+engine hides the name `.nacre` wherever it is in a tree handed to a program (`wasm/engine/src/path.rs`, `HIDDEN`), whichever volume the tree is
+of. A stick's `.nacre` is an ordinary folder for every shell command and is never read as the owner's list, policies, translations or
+settings (those are read through the shell's own pool grant, 2b's boot step checks it), so **whether a program handed a stick folder may see a
+`.nacre` in it is a decision of PS2c**: hiding it there hides the stick owner's data; showing it leaves the engine with no hidden name on a stick.
+
 ### 10.2 Tests
 
 **Host** (pull requests, seconds): the writer against the strict reader at 512 and 4096, every field mutated; the
