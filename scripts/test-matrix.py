@@ -14390,8 +14390,8 @@ def run_full_volumes_paths(machine, name, log, timeout):
     def script(b):
         # The names are what this line is about.
         b.unnamed = False
-        shown = b.answered("volumes", "Nacre pool, virtio disk")
-        pool = re.search(r"(NACRE-[0-9A-F]+) +Nacre pool", shown).group(1)
+        b.answered("volumes", "Nacre pool, virtio disk")
+        pool = re.search(r"(NACRE-[0-9A-F]+) +Nacre pool", b.output()).group(1)
 
         def unplug(ident):
             gone = len(b.lines(USB_GONE))
