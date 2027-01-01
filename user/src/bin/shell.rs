@@ -2174,7 +2174,7 @@ impl System for Jobs {
             .collect();
         if !waiting.is_empty() && !self.off.files_off() {
             for (number, name) in &waiting {
-                writeln!(self, "{number} {name} is still running, with an output waiting for a file: it will be lost if the files are finished now (`end {number}` to end it)")?;
+                writeln!(self, "{number} {name} is still running, with an output waiting for a file: it cannot be written once the files are finished, so it is lost (let the program end first; `end {number}` loses it too)")?;
             }
         }
         let report = match self.off.step() {
@@ -2220,6 +2220,14 @@ impl System for Jobs {
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
+        self.next_io = (None, None);
+        let result = self.launch_run(launch);
+        // What was read for this run is of this run alone: a start that was not made leaves nothing for the next program.
+        self.next_io = (None, None);
+        result
+    }
+
+    fn launch_run(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
         let embedded = if launch.is_file() {
             None

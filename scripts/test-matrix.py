@@ -7993,17 +7993,24 @@ def posix_output_more_case(elf):
         (["--input /in/five: too large an input: 4 MiB at most", "> "], "run --input /in/empty --output /out/e /bin/check output copy\r"),
         (["input 0 bytes", "check: wrote 0 bytes to /out/e (made)", "> "], "run --read output --output /out/n /bin/check output ok\r"),
         (["--output hands over a handle named output", "> "], "run --read input --input /in/words /bin/check output copy\r"),
-        (["--input hands over a handle named input", "> "], "run --mem 8M --output /out/h /bin/check output hold\r"),
+        # A start that is refused leaves nothing for the next program: /in/words is no program, and `access` of the next shows none of it.
+        (["--input hands over a handle named input", "> "], "run --output /out/stale /in/words\r"),
+        (["not a program", "> "], "run --mem 8M --read /in/words /bin/check wait\r"),
+        ([], ("wait", lambda: text().count("startcheck: waiting") >= 1)),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["2 check", "read  /in/words", "> "], "end 2\r"),
+        (["ended 2", "> "], "run --mem 8M --output /out/h /bin/check output hold\r"),
         # A program that stays: the console is taken back, `access` shows where its output goes, and `end` writes nothing.
         stays(text, 1),
         ([], "\x1d"),
         ([held, "> "], "access\r"),
-        (["2 check", "output (written when it ends with code 0)  /out/h", "> "], "end 2\r"),
+        (["3 check", "output (written when it ends with code 0)  /out/h", "> "], "end 3\r"),
         (["check: nothing was written to /out/h: it did not end with exit code 0", "> "], "run --mem 8M --input /in/words --output /out/w /bin/check output brief\r"),
         stays(text, 2),
         ([], "\x1d"),
         ([held, "> "], "access\r"),
-        (["3 check", "input (read)  /in/words", "output (written when it ends with code 0)  /out/w", "> ",
+        (["4 check", "input (read)  /in/words", "output (written when it ends with code 0)  /out/w", "> ",
           # It ends by itself with the console elsewhere: the file is made by the next command that looks at the files.
           ], later(9)),
         ([], "show /out/w\r"),
@@ -8012,7 +8019,7 @@ def posix_output_more_case(elf):
         ([], "\x1d"),
         # `off` names what would be lost; a program that ends after it has its output lost, with the reason.
         ([held, "> "], "off\r"),
-        (["4 check is still running, with an output waiting for a file", OFF_SAFE, "> "], later(9)),
+        (["5 check is still running, with an output waiting for a file", "`end 5` loses it too", OFF_SAFE, "> "], later(9)),
         ([], "access\r"),
         (["check: its output is lost: files are off until the next start", "> "], None),
     ]
@@ -8179,6 +8186,8 @@ def run_posix(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
+    if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
+        problems.append("`access` showed the output of a start that was refused")
     if what.startswith("limits"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
