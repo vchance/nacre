@@ -366,8 +366,10 @@ At most 16 files and folders are open at once (`EMFILE`, `TooManyOpenFiles`): th
 `TooManyOpenFiles`, and what it had removed is gone. **A loss noticed only at close is said to nobody**: the drop of a `File` and the
 end of the program say nothing, as Unix's `std` and C's `close` here; a program that must know calls `sync_all` (it says `EIO`
 once, on a file open at the time and on one opened again at that path). If the start block's files or notes page cannot be
-mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick answers `EIO`: its reader is not
-asked from here yet.
+mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick (`--read VOLUME-0000:IN`, shown
+as `/vol/VOLUME-0000/IN`) is read through the stick's reader (`StickShared` in `session.rs`, as `user/src/stick.rs` has it: a
+buffer of the program's own memory at `0xe900_0000`, one session at a time) and is read only: a change answers `EROFS`.
+`x86-full-std-stick` runs `rust-std/files stick` on the machine of `x86-full-posix-stick`.
 `x86-full-std-files` runs `rust-std/files` with `--read /in --write /out`.
 `x86-full-std-files-lost` (the `full-crash` kernel) ends the file service itself under a write: the write, the handles held and
 every later open answer `EIO` for the rest of that run, because a program's folders are grants derived from the instance that
