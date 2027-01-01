@@ -18507,6 +18507,8 @@ def save_works(s, wanted):
     s.refused(f"write {called}:NEW.TXT words", "takes new files alone")
     s.refused(f"remove {called}:KEEP.TXT", "takes new files alone")
     s.refused(f"run --write {called}:DOCS /check exit 0", "is read-only for programs")
+    # `eject` is for a Pearl stick: a FAT stick is safe to remove as it is, and is told so (the reader does not make way for it).
+    s.refused(f"eject {called}", "is not a Pearl stick")
     if b.lines(SAVE_AWAY):
         raise OSError("the reader made way for a save that was refused")
     # A folder a program holds is not taken from it.
