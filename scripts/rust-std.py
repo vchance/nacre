@@ -113,8 +113,9 @@ EDITS = [
     ("../test/src/lib.rs", '&& !cfg!(target_os = "uefi");', '&& !cfg!(target_os = "uefi")\n                && !cfg!(target_os = "nacre");'),
     ("src/sys/exit.rs", '        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n',
      f'        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n        {NACRE} => crate::sys::pal::sys::exit(code),\n'),
-    # No random source: `HashMap`'s keys from addresses, and `fill_bytes` panics.
-    ("src/sys/random/mod.rs", '        target_os = "l4re",\n    ) => {', f'        target_os = "l4re",\n        {NACRE},\n    ) => {{'),
+    # The generator the shell lends (`rust-std/sys/random.rs`): `fill_bytes` from it, `HashMap`'s keys from it or, without it, from addresses.
+    ("src/sys/random/mod.rs", '    any(\n        all(target_family = "wasm", target_os = "unknown"),\n        target_os = "xous",',
+     f'    {NACRE} => {{\n        mod nacre;\n        pub use nacre::{{fill_bytes, hashmap_random_keys}};\n    }}\n    any(\n        all(target_family = "wasm", target_os = "unknown"),\n        target_os = "xous",'),
     ("src/sys/random/mod.rs", '\n    target_os = "l4re",\n)))]', f'\n    target_os = "l4re",\n    {NACRE},\n)))]'),
     # `errno` is C's (`posix-logic/src/errno.rs`), so that `std::fs` says what C says.
     ("src/sys/io/error/mod.rs", '    any(target_os = "vexos", target_family = "wasm"',
@@ -164,6 +165,7 @@ FILES = [
     ("rust-std/sys/fs.rs", "fs/nacre.rs"),
     ("rust-std/sys/io_error.rs", "io/error/nacre.rs"),
     ("rust-std/sys/paths.rs", "paths/nacre.rs"),
+    ("rust-std/sys/random.rs", "random/nacre.rs"),
     ("rust-std/sys/rt.rs", "pal/nacre/rt.rs"),
     ("rust-std/sys/session.rs", "pal/nacre/session.rs"),
     ("rust-std/sys/posix.rs", "pal/nacre/posix/mod.rs"),
@@ -465,7 +467,7 @@ def build(program, more=()):
         command = ["cargo", "build", "--release", "--locked", "--target", TARGET, "-Zjson-target-spec",
                    "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem",
                    "--target-dir", target_dir, *more]
-    # A program that is only the place to build a crate of crates.io from (rust-std/hexyl): that package's binaries are built,
+    # A program that is only the place to build a crate of crates.io from (rust-std/jsonxf): that package's binaries are built,
     # as its archive has them.
     of_crate = manifest.get("package", {}).get("metadata", {}).get("nacre", {}).get("package")
     if of_crate:

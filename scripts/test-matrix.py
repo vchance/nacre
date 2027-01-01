@@ -7880,12 +7880,18 @@ def std_jsonxf_elf():
             return f.read()
 
 
+def std_jsonxf_environment():
+    """The small environment of outside code: what it is built and run with here, nothing of the runner's own."""
+    env = {name: os.environ[name] for name in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR") if name in os.environ}
+    env["RUSTUP_AUTO_INSTALL"] = "0"
+    return env
+
+
 def std_jsonxf_reference():
     """The same crate, version and lock file built for this machine: what `jsonxf` says on Linux. Its path."""
     target = os.path.join(OUT, "jsonxf-host")
     folder = os.path.join(ROOT, "rust-std", "jsonxf")
-    env = {name: os.environ[name] for name in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR") if name in os.environ}
-    env["RUSTUP_AUTO_INSTALL"] = "0"
+    env = std_jsonxf_environment()
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "jsonxf@1.1.1", "--target-dir", target], cwd=folder, env=env,
                    check=True, stdout=subprocess.DEVNULL)
     return os.path.join(target, "release", "jsonxf")
@@ -7931,7 +7937,10 @@ def std_jsonxf_case(elf):
                     .replace("/out/", f"{folder}/"))
 
         for name, args, written in runs:
-            done = subprocess.run([reference, *map(here, args)], capture_output=True, cwd=folder)
+            done = subprocess.run([reference, *map(here, args)], capture_output=True, cwd=folder, env=std_jsonxf_environment())
+            # A broken reference would be matched by an equally broken program.
+            assert done.returncode == (1 if name == "missing" else 0), f"jsonxf {name} on this machine ended with {done.returncode}"
+            assert (done.stdout + done.stderr) or written, f"jsonxf {name} on this machine said nothing"
             data = None
             if written:
                 with open(os.path.join(folder, written), "rb") as f:
@@ -7957,7 +7966,7 @@ def std_jsonxf_check(text, disk):
     for name, (args, written, code, said, data) in STD_JSONXF.items():
         if written:
             problems += host_file_is(disk, "out/" + written, data)
-        elif said.decode("utf-8", "replace") not in plain:
+        elif not said or said.decode("utf-8", "replace") not in plain:
             problems.append(f"jsonxf {' '.join(args)}: the console did not say what the same version says on this machine: {said!r}")
     return problems
 

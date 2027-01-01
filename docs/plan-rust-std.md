@@ -459,8 +459,8 @@ the 22 errno numbers the file layer uses are `posix-logic/src/errno.rs`). That i
 on it.
 
 **jsonxf 1.1.1** (MIT; `getopts`, `memchr`, `unicode-width`) is built unchanged (`rust-std/jsonxf`, a fresh lock on a runner), and the
-daily boot `x86-full-std-jsonxf` compares what it does with the same version, crate and lock built for Linux on the runner, byte
-for byte: a file read and written (`-i`, `-o`) pretty and minimised, its indent string (`-t`), its input as an argument (`-s`), the
+daily boot `x86-full-std-jsonxf` compares what it does with the same version, crate and lock built for Linux on the runner: byte
+for byte for the files, and the same text, line ends aside, for the console: a file read and written (`-i`, `-o`) pretty and minimised, its indent string (`-t`), its input as an argument (`-s`), the
 console's lines, and the error and exit code for a file it was not given. **There is no standard input for a program on Nacre**
 (`Stdin` says `Unsupported`; the one input a program has is `run --input FILE`, a file handle): `jsonxf` with no `-i` or `-s` reads
 standard input, so the boot leaves that out. Mapping the `input` handle to `Stdin` would be a change to `std`'s files, not to the
