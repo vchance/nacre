@@ -105,7 +105,7 @@ Only a folder with no partner is walked as made or removed.
   removed: **replaced** (a save by writing anew and renaming over).
 
 Telling "removed" from "renamed" needs the arrivals first, so the walk takes two
-passes. Memory: only renames, moves and objects moved in are held (4,096; with
+passes. Memory: only renames, moves and objects moved in are held (1,024, to fit the shell's heap; with
 more, `undo` refuses and says why). Everything else is handled as the walk passes
 it, so `undo` does all changes however many, and `changes` prints the first 200
 and counts the rest.

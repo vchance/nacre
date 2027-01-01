@@ -15,7 +15,7 @@ use crate::proto::{BUFFER, DURABLE, ROOT_HANDLE, kind, mark, op, status};
 
 /// The most renames, moves and objects moved in that are held: past it a run
 /// is listed and not undone.
-pub const MOVES_MOST: usize = 4096;
+pub const MOVES_MOST: usize = 1024;
 /// The start of the names on their way in: neither listed nor undone.
 pub const HIDDEN: &str = ".nacre-";
 /// What the undo writes a file as before it takes its place.
