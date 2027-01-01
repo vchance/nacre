@@ -159,8 +159,9 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
     let size = unsafe { base.cast::<u64>().read() } as usize;
     let capacity = size.saturating_sub(8);
     writeln!(console, "startcheck: output object {size} bytes, room {capacity}")?;
-    // SAFETY (both): the object is mapped writable there for `capacity` bytes after its first 8; the length goes over the capacity, last.
+    // SAFETY: the object is mapped writable there for `capacity` bytes after its first 8, and the length is cut to that.
     let put = |bytes: &[u8]| unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(8), bytes.len().min(capacity)) };
+    // SAFETY: the first 8 bytes of the same writable mapping, aligned: the base is a page's start.
     let say = |length: usize| unsafe { base.cast::<u64>().write(length as u64) };
     match what {
         b"ok" | b"exit" => {

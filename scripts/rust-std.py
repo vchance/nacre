@@ -62,7 +62,10 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 # The one set of rules `deny` goes by.
 DENY = os.path.join(HOME, "deny.toml")
 # The crates of this repository a program may depend on by path: name, folder.
-PATH_CRATES = {}
+PATH_CRATES = {"abi": "abi"}
+# A program whose crates from crates.io are each at the version of another lock file, so that the two build one source:
+# `translate` and the compiler tool on Linux, whose output it must give byte for byte.
+PINNED_WITH = {"translate": "wasm-tools/Cargo.lock"}
 # What deny.toml here may say that the repository's does not, or leave out: (table, key). `targets` is left out so that
 # no crate is left out for the system it is for.
 DENY_DIFFERS = [("graph", "targets")]
@@ -107,6 +110,9 @@ EDITS = [
      f'        target_os = "vexos",\n        {NACRE},\n    ) => {{\n        mod no_threads;'),
     ("src/sys/thread_local/mod.rs", '            target_os = "vexos",\n        ) => {\n            pub(crate) fn enable() {',
      f'            target_os = "vexos",\n            {NACRE},\n        ) => {{\n            pub(crate) fn enable() {{'),
+    # `std::os::nacre`.
+    ("src/os/mod.rs", '#[cfg(target_os = "motor")]\npub mod motor;\n',
+     f'#[cfg(target_os = "motor")]\npub mod motor;\n#[cfg({NACRE})]\npub mod nacre;\n'),
     ("src/sys/env_consts.rs", '#[cfg(target_os = "zkvm")]\npub mod os {',
      f'#[cfg({NACRE})]\npub mod os {{\n' + "".join(
          f'    pub const {name}: &str = "{value}";\n' for name, value in (
@@ -134,11 +140,13 @@ FILES = [
     ("rust-std/sys/stdio.rs", "stdio/nacre.rs"),
     ("rust-std/sys/args.rs", "args/nacre.rs"),
     ("rust-std/sys/time.rs", "time/nacre.rs"),
+    ("rust-std/sys/os.rs", "../os/nacre.rs"),
 ]
 # Two constants of this file are taken into `std` too.
 PLACE = "loader/src/place.rs"
-# Every file of the repository that goes into `std` (scripts/ci-changed.py).
-COPIED = [name for name, _ in FILES] + [PLACE]
+# Every file of the repository that goes into `std` or into a program from outside rust-std/, or that a check here reads
+# (scripts/ci-changed.py).
+COPIED = [name for name, _ in FILES] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", *PINNED_WITH.values()]
 
 
 # What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can
@@ -152,6 +160,9 @@ def environment():
     env["RUSTUP_AUTO_INSTALL"] = "0"
     # Over `build.rustc-wrapper` of any configuration: nothing stands between cargo and the compiler.
     env["RUSTC_WRAPPER"] = ""
+    # No crate compiles C: a build script that tried would fail (as for wasm/, docs/third-party.md). The C and C++
+    # compilers a build script finds by these.
+    env["CC"] = env["CXX"] = "/bin/false"
     return env
 
 
@@ -181,7 +192,11 @@ def check_config(folder=HOME, root=ROOT):
     while os.path.dirname(above[-1]) != above[-1]:
         above.append(os.path.dirname(above[-1]))
     folders = [os.path.join(at, ".cargo") for at in above]
-    folders.append(os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
+    home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+    # cargo would take a relative one from the folder it runs in, which is not the folder looked at here.
+    if not os.path.isabs(home):
+        raise SystemExit(f"CARGO_HOME is {home!r}: it must be an absolute path")
+    folders.append(home)
     for at in folders:
         for name in ("config.toml", "config"):
             path = os.path.join(at, name)
@@ -487,7 +502,7 @@ def deny():
     for program in found:
         check_lock(program)
     prepare()
-    env = dict(os.environ, RUSTC_BOOTSTRAP="1", RUSTC_WRAPPER="")
+    env = dict(environment(), RUSTC_BOOTSTRAP="1")
     checks = [(COPY, ["advisories"])] + [(p, ["bans", "licenses", "sources", "advisories"]) for p in found]
     for folder, what in checks:
         print(f"cargo-deny: {os.path.relpath(folder, ROOT)}: {' '.join(what)}", flush=True)
@@ -577,6 +592,27 @@ def self_test():
                 else:
                     os.environ["CARGO_HOME"] = before
         assert environment()["RUSTC_WRAPPER"] == ""
+
+        # `build` and `deny` themselves, with a configuration in place that must stop them, and a relative CARGO_HOME.
+        before = os.environ.get("CARGO_HOME")
+        try:
+            os.environ["CARGO_HOME"] = empty_home = os.path.join(home, "cargo-home")
+            write(os.path.join(empty_home, "config.toml"), '[env]\nX = "y"\n')
+            assert "may change" in said(build, os.path.join(HOME, "hello"))
+            assert "may change" in said(deny)
+            os.environ["CARGO_HOME"] = "relative"
+            assert "absolute" in said(build, os.path.join(HOME, "hello"))
+        finally:
+            if before is None:
+                os.environ.pop("CARGO_HOME", None)
+            else:
+                os.environ["CARGO_HOME"] = before
+
+        # The pinned versions.
+        for name, other in PINNED_WITH.items():
+            of = [{(p["name"], p["version"]) for p in lock_packages(lock) if "source" in p}
+                  for lock in (os.path.join(HOME, name, "Cargo.lock"), os.path.join(ROOT, other))]
+            assert of[0] <= of[1], f"rust-std/{name}/Cargo.lock has versions {other} has not: {sorted(of[0] - of[1])}"
 
         # What was compiled, with its licence.
         packages = {f"path+file://{program}#0.0.0": program}

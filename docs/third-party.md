@@ -292,6 +292,43 @@ stick.
   changed, missing or added file fails the step.
 - **Not done:** no `THIRD-PARTY-NOTICES` for a program built this way; one that is shipped needs it.
 
+### `translate`'s crates
+
+`rust-std/translate` is Wasmtime's compiler as a program on Nacre (`docs/plan-rust-std.md`, S1). Its crates are listed in
+`rust-std/translate/crates.txt` (105, under the rules above: from crates.io, not in the tree, in no kernel image and on no
+stick). Each version is the one in `wasm-tools/Cargo.lock`, so that the compiler on Linux and the one on Nacre are built from
+the same source; `scripts/rust-std.py self-test` holds that. It also builds by path the repository's own `abi` (the system
+call numbers). No crate compiles C: the build runs with `CC` and `CXX` set to `/bin/false`.
+
+Those also in `third_party/` are there at the same version. These 24 are not:
+
+| Crate | Version | Licence | Why it is there |
+| --- | --- | --- | --- |
+| `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | `bumpalo` and `regalloc2`: allocation |
+| `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | `cranelift-control` |
+| `cranelift-assembler-x64` | 0.135.12 | Apache-2.0 WITH LLVM-exception | the compiler's own assembler |
+| `cranelift-assembler-x64-meta` | 0.135.12 | Apache-2.0 WITH LLVM-exception | generates the assembler, at build time |
+| `cranelift-codegen` | 0.135.12 | Apache-2.0 WITH LLVM-exception | the compiler |
+| `cranelift-codegen-meta` | 0.135.12 | Apache-2.0 WITH LLVM-exception | generates the compiler's tables, at build time |
+| `cranelift-codegen-shared` | 0.135.12 | Apache-2.0 WITH LLVM-exception | shared by the compiler and its generator |
+| `cranelift-control` | 0.135.12 | Apache-2.0 WITH LLVM-exception | the compiler |
+| `cranelift-frontend` | 0.135.12 | Apache-2.0 WITH LLVM-exception | builds the compiler's input |
+| `cranelift-isle` | 0.135.12 | Apache-2.0 WITH LLVM-exception | the compiler's rule language, at build time |
+| `cranelift-native` | 0.135.12 | Apache-2.0 WITH LLVM-exception | a dependency of Wasmtime's use of the compiler; the target is named, not detected |
+| `cranelift-srcgen` | 0.135.12 | Apache-2.0 WITH LLVM-exception | writes source for the two generators, at build time |
+| `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | `object`, which writes the compiled file |
+| `either` | 1.19.0 | MIT OR Apache-2.0 | `itertools` |
+| `fnv` | 1.0.7 | Apache-2.0 / MIT | `gimli` |
+| `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | 0.16, `gimli` |
+| `itertools` | 0.14.0 | MIT OR Apache-2.0 | Wasmtime's use of the compiler |
+| `regalloc2` | 0.15.4 | Apache-2.0 WITH LLVM-exception | the compiler's register allocator |
+| `rustc-hash` | 2.1.5 | Apache-2.0 OR MIT | the compiler |
+| `smallvec` | 1.16.8 | MIT OR Apache-2.0 | the compiler and Wasmtime |
+| `termcolor` | 1.4.1 | Unlicense OR MIT | `wasmprinter` |
+| `wasmprinter` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `wasmtime-environ` |
+| `wasmtime-internal-cranelift` | 48.0.12 | Apache-2.0 WITH LLVM-exception | joins Wasmtime to the compiler |
+| `wasmtime-internal-jit-icache-coherence` | 48.0.12 | Apache-2.0 WITH LLVM-exception | Wasmtime, with its `runtime` feature |
+
 ## Wasmtime
 
 The `wasm/` workspace (`docs/design-wasm-programs.md`) is held as `tls/` is: its own lock file, every outside dependency pinned with
