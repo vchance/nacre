@@ -9432,7 +9432,8 @@ def run_wasm_wasi1(machine, name, log, timeout):
                 files[pool_name] = f.read()
     except OSError as why:
         return "", [f"the test programs are not there: {why}"]
-    files.update({"in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n"})
+    files.update({"in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n",
+                  "out/keep": b"kept\n"})
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -9454,11 +9455,11 @@ def run_wasm_wasi1(machine, name, log, timeout):
           "w1: random numbers again: 58", "exited with code 0", "> "], f"{run} sleep\r"),
         (["w1: slept at least 60 ms: true", "exited with code 0", "> "], f"{folders} std\r"),
         (['w1: std read /in/a: Ok("first line")', "w1: std write /out/w: true", 'w1: std read /out/w: "via std"', "w1: std write /in/x: true",
-          "w1: std list /in: 3", "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
+          "w1: std list /in: 2", "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
         (["w1: waiting for a line"], "typed line\r"),
         (["w1: read 11 bytes [typed line]", "exited with code 0", "> "], f"{run} trap\r"),
-        ([f"wasi1.cwasm: refused: ", f"exited with code {REFUSED}", "> "], "run --mem 12M /bin/wasi1-bad.cwasm\r"),
-        (["wasi1-bad.cwasm: refused: the module asked for `", "which it is not given", f"exited with code {REFUSED}", "> "], f"{run} pause\r"),
+        (["wasi1.cwasm: refused: ", "was refused or stopped by the WebAssembly runner", "> "], "run --mem 12M /bin/wasi1-bad.cwasm\r"),
+        (["wasi1-bad.cwasm: refused: the module asked for `", "which it is not given", "wasi1-bad.cwasm was refused or stopped by the WebAssembly runner", "> "], f"{run} pause\r"),
         (["w1: pausing"], "\x03"),
         (["exited with code 130", "> "], None),
     ]
@@ -9475,6 +9476,9 @@ def run_wasm_wasi1(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
+    for asked in ("`env::not_given`", "`wasi_snapshot_preview1::sock_fly_away`"):
+        if not re.search(r"the module asked for [^\n]*" + re.escape(asked), text):
+            problems.append(f"the refusal of the bad module does not name {asked}")
     if "w1: bad started" in text:
         problems.append("a module that asks for what it is not given was started")
     if text.count("asked for the time of day") != 1 or text.count("asked for random numbers") != 1:
@@ -9487,7 +9491,7 @@ def run_wasm_wasi1(machine, name, log, timeout):
     image = disk + ".pool"
     with open(image, "wb") as f:
         f.write(pool_partition(disk))
-    for path in ("in/a", "in/sub/b", "in/.nacre/x", "secret/s"):
+    for path in ("in/a", "in/sub/b", "in/.nacre/x", "secret/s", "out/keep"):
         cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
         if cat.returncode != 0 or cat.stdout != files[path]:
             problems.append(f"{path} is not as it was on the disk after the run")

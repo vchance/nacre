@@ -102,7 +102,7 @@ fn files() {
         say("in: close a", unsafe { fd_close(fd) });
         say("in: close a again", unsafe { fd_close(fd) });
     }
-    // Asking for the right to write in a folder for reading is no error; the right is not there.
+    // Asking for the right to write in a folder for reading is refused at the open: rofs (69).
     if let Some(fd) = opened("in: open a asking for all rights", IN, "a", 0, ALL) {
         say("in: write a, asked for all", write_fd(fd, b"x").err().unwrap_or(0));
     }
