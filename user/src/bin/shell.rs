@@ -2211,7 +2211,7 @@ fn why(error: Error) -> RunError {
 
 /// What `rename` from one volume to another is told.
 const ACROSS: &str = "rename is within one volume: copy it, look at the copy, then remove the old one";
-/// What is refused of a stick's Pearl partition for now: libraries are not handed to programs, and nothing is written to it.
+/// What is refused of a stick's Pearl partition for now: libraries are not handed to programs, and (but in the `pearl-writes` build) nothing is written to it.
 const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: a Pearl stick's libraries are not handed to programs; copy them to the pool with copy";
 const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
 /// Whether this kernel writes a Pearl stick at all (`pearl-writes`).

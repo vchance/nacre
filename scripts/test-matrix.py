@@ -7665,7 +7665,7 @@ def pearl_eject_machine():
                      "holding a folder gets its error), of a write-protected one, refusals, and `off` with a stick in: the stick first, the pool after")
 
 
-def pearl_eject_image(kernel, path):
+def pearl_eject_image(kernel, path, extra=()):
     with contextlib.suppress(FileNotFoundError):
         os.remove(path)
     done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel], capture_output=True, text=True)
@@ -7680,7 +7680,7 @@ def pearl_eject_image(kernel, path):
     with open(path, "rb") as source, open(cut, "wb") as out:
         source.seek(partition[0])
         out.write(source.read(partition[1]))
-    for where, body in (("hello.txt", PEARL_READ_TEXT), ("STARTCHK", startcheck_elf()), ("data/a", b"a file in a folder of the stick\n")):
+    for where, body in (("hello.txt", PEARL_READ_TEXT), ("STARTCHK", startcheck_elf()), ("data/a", b"a file in a folder of the stick\n"), *extra):
         with open(text, "wb") as f:
             f.write(body)
         put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
@@ -7894,7 +7894,7 @@ def run_pearl_write(machine, name, log, timeout):
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
     one = os.path.join(OUT, name + "-one.img")
     try:
-        partition = pearl_eject_image(kernel, one)
+        partition = pearl_eject_image(kernel, one, (("big.bin", bytes(range(256)) * 8192),))
     except OSError as error:
         return "", [str(error)]
     problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
@@ -7971,6 +7971,20 @@ def run_pearl_write(machine, name, log, timeout):
                 until(r"files: a block outside the stick's partition was refused$", count)
                 time.sleep(3.5)
 
+            def dirty(volume):
+                # Something the service has not made durable, on a stick that takes seconds to write it: a copy written slowly and stopped by Ctrl-C.
+                # (A `folder`, `rename`, `remove` or the end of a `copy` is durable when it answers.)
+                if "big.bin" not in answered("files", []):
+                    answered(f"copy {volume}big.bin big.bin", ["copied "])
+                mark = len(output())
+                line = f"copy big.bin {volume}big2.bin"
+                serial(line + "\r")
+                time.sleep(3.0)
+                serial("\x03")
+                prompt_after(output, wait, serial, mark, line)
+                if "interrupted" not in output()[mark:]:
+                    raise OSError(f"the copy was not interrupted: {output()[mark:][-400:]!r}")
+
             def volume_of():
                 listed = answered("volumes", ["Pearl, USB stick"])
                 found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
@@ -8011,10 +8025,11 @@ def run_pearl_write(machine, name, log, timeout):
             answered(f"show {volume}made/back.txt", [PEARL_READ_TEXT.decode().strip()])
             # Ctrl-C while a slow stick is made durable, then `eject` again: one clear answer, and "safe" only after the checkpoint was flushed.
             said = volume.rstrip(":")
-            answered(f"folder {volume}slow", [])
+            dirty(volume)
             mark = len(output())
             serial(f"eject {said}\r")
-            time.sleep(1.0)
+            # Root says once that it is still waiting: the quiesce took more than one round, and the supervisor went on meanwhile.
+            until(r"root: usb: port [\d.]+: the stick's file service is still making its changes durable; the supervisor goes on meanwhile$")
             serial("\x03")
             time.sleep(2.5)
             # The first `eject` may have finished before the key was typed (then the stick is gone: "no volume") or have been stopped (then this one
@@ -8029,17 +8044,18 @@ def run_pearl_write(machine, name, log, timeout):
             # The same with `off`: interrupted while the stick is put away, typed again: the pool is put away after the stick, "safe to power off" last.
             plug(3)
             volume = volume_of()
-            answered(f"folder {volume}slow3", [])
+            dirty(volume)
             mark = len(output())
             serial("off\r")
-            time.sleep(1.0)
+            until(r"root: usb: port [\d.]+: the stick's file service is still making its changes durable; the supervisor goes on meanwhile$", 2)
             serial("\x03")
             time.sleep(2.5)
             serial("off\r")
             until(r"safe to power off$")
             shown = output()[mark:]
             made, safe, power = shown.find("made safe: durable"), shown.find("the stick is safe to remove"), shown.rfind("safe to power off")
-            if made < 0 or not made < safe < power:
+            # (A stick that was put away before the key was typed is not named again by the second `off`: `safe` is then from the first, or none.)
+            if made < 0 or power < 0 or not made < power or (safe >= 0 and not made < safe < power):
                 raise OSError(f"off said the stick safe before it was made durable, or did not end with safe to power off: {shown[-800:]!r}")
         except OSError as error:
             problems.append(str(error))

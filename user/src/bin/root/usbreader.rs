@@ -530,13 +530,17 @@ impl Reports {
             self.eject = Eject::Idle;
             return false;
         };
-        if started == 0 {
+        let first = started == 0;
+        if first {
             started = clock();
             again = core::mem::take(&mut self.eject_lost);
         }
         let generation = if again { 0 } else { nacre_files::attach::first_generation(running.pearl_instance) };
         let mut found = quiesce(grants, generation);
         if matches!(found, Quiesce::Busy) {
+            if first {
+                println!("root: usb: port {place}: the stick's file service is still making its changes durable; the supervisor goes on meanwhile");
+            }
             if clock().saturating_sub(started) < QUIESCE_NS {
                 // The service is in a checkpoint: the supervisor goes on with the rest and asks again at its next pass.
                 self.eject = Eject::Asked { started, again };

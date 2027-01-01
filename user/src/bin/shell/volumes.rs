@@ -170,7 +170,7 @@ pub enum Place {
     /// The stick, with the session that was asked what it is: **what follows is
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
-    /// A stick's Pearl partition, read through its own file service: read only. The place holds a capability of its own on that
+    /// A stick's Pearl partition, read through its own file service: read only except in the `pearl-writes` build. The place holds a capability of its own on that
     /// service, derived from the one grant the shell holds (`user::stick::grant()`), so that a later `place` (which brings a newer grant and
     /// deletes the older slot) does not take it from under whoever holds this one: several places can be held at once, as a program's
     /// several folders need.
