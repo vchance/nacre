@@ -31,18 +31,32 @@ const TABLES_MOST: usize = 8;
 #[derive(Default)]
 pub struct Budget {
     used: usize,
+    /// What the growth that is being asked for would add: given back if it fails (`memory_grow_failed`).
+    asked: usize,
 }
 
 impl ResourceLimiter for Budget {
-    fn memory_growing(&mut self, current: usize, desired: usize, _maximum: Option<usize>) -> Result<bool> {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+        // Wasmtime asks before it looks at the memory's own maximum: a growth past it fails whatever is said here, and is not counted.
+        if maximum.is_some_and(|most| desired > most) {
+            return Ok(false);
+        }
         let more = desired.saturating_sub(current);
         match self.used.checked_add(more) {
             Some(total) if total <= MEMORY_MOST => {
                 self.used = total;
+                self.asked = more;
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+
+    /// A growth that was allowed and then failed (the allocation did not come) is not kept.
+    fn memory_grow_failed(&mut self, _error: Error) -> Result<()> {
+        self.used = self.used.saturating_sub(self.asked);
+        self.asked = 0;
+        Ok(())
     }
 
     fn table_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> Result<bool> {
@@ -93,8 +107,10 @@ fn check(module: &Module) -> Result<()> {
     if !matches!(module.get_export("memory"), Some(ExternType::Memory(_))) {
         return Err(Error::msg("the module does not export its memory as `memory`, which WASI needs"));
     }
-    if !matches!(module.get_export("_start"), Some(ExternType::Func(_))) {
-        return Err(Error::msg("the module has no `_start`: it is not a command"));
+    match module.get_export("_start") {
+        Some(ExternType::Func(f)) if f.params().len() == 0 && f.results().len() == 0 => {}
+        Some(ExternType::Func(_)) => return Err(Error::msg("the module's `_start` takes or gives something: it is not a command")),
+        _ => return Err(Error::msg("the module has no `_start`: it is not a command")),
     }
     Ok(())
 }

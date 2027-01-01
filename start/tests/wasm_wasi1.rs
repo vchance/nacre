@@ -165,6 +165,12 @@ impl Volume for Fake {
 static OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static NOW: AtomicU64 = AtomicU64::new(1000);
+/// The statics above are shared: a test that reads them holds this for its whole length.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn out(b: &[u8]) -> bool {
     OUT.lock().unwrap().extend_from_slice(b);
@@ -219,6 +225,7 @@ fn open(h: &mut Host, m: &mut Vec<u8>, name: &str, oflags: u32, rights_base: u64
 
 #[test]
 fn every_pointer_is_checked() {
+    let _alone = alone();
     let fake = Fake::new();
     let mut h = host(&fake, &[("/in", true)]);
     let mut v = vec![0u8; SIZE];
@@ -256,6 +263,7 @@ fn every_pointer_is_checked() {
 
 #[test]
 fn iovecs_are_checked_one_by_one() {
+    let _alone = alone();
     let fake = Fake::new();
     let mut h = host(&fake, &[]);
     let mut v = vec![0u8; SIZE];
@@ -291,6 +299,7 @@ fn iovecs_are_checked_one_by_one() {
 
 #[test]
 fn a_path_never_leaves_its_folder() {
+    let _alone = alone();
     let fake = Fake::new();
     fake.add("a.txt", b"hello");
     fake.add(".nacre", b"secret");
@@ -327,12 +336,13 @@ fn a_path_never_leaves_its_folder() {
 
 #[test]
 fn a_folder_given_for_reading_changes_nothing() {
+    let _alone = alone();
     let fake = Fake::new();
     fake.add("a.txt", b"hello");
     let mut h = host(&fake, &[("/in", false)]);
     let mut v = vec![0u8; SIZE];
-    // The right to write is not given, and asking for it is no error.
-    assert!(open(&mut h, &mut v, "a.txt", 0, rights::FD_WRITE | rights::FD_READ).is_ok());
+    // Asking to write in a folder given for reading is refused at the open (a program may fall back to reading on `rofs`).
+    assert_eq!(open(&mut h, &mut v, "a.txt", 0, rights::FD_WRITE | rights::FD_READ), Err(e::ROFS));
     assert_eq!(open(&mut h, &mut v, "new", 1, rights::FD_WRITE), Err(e::NOTCAPABLE));
     assert_eq!(open(&mut h, &mut v, "a.txt", 8, rights::FD_WRITE), Err(e::ROFS));
     let p = text(&mut v, 4000, "d");
@@ -341,7 +351,7 @@ fn a_folder_given_for_reading_changes_nothing() {
     assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, a), Err(e::NOTCAPABLE));
     assert_eq!(h.path_rename(&mut Mem(&mut v), 3, a, 3, b), Err(e::NOTCAPABLE));
     // A file opened for reading cannot be written, whatever the bits asked for were.
-    let fd = open(&mut h, &mut v, "a.txt", 0, u64::MAX).unwrap();
+    let fd = open(&mut h, &mut v, "a.txt", 0, rights::FD_READ).unwrap();
     v[0..4].copy_from_slice(&200u32.to_le_bytes());
     v[4..8].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(h.fd_write(&mut Mem(&mut v), fd, 0, 1, 300, None), Err(e::NOTCAPABLE));
@@ -352,6 +362,7 @@ fn a_folder_given_for_reading_changes_nothing() {
 
 #[test]
 fn a_folder_given_for_writing_is_written_and_only_it() {
+    let _alone = alone();
     let fake = Fake::new();
     let mut h = host(&fake, &[("/out", true)]);
     let mut v = vec![0u8; SIZE];
@@ -398,6 +409,7 @@ fn a_folder_given_for_writing_is_written_and_only_it() {
 
 #[test]
 fn rights_only_narrow() {
+    let _alone = alone();
     let fake = Fake::new();
     fake.add("a.txt", b"hello");
     let mut h = host(&fake, &[("/in", true)]);
@@ -421,10 +433,14 @@ fn rights_only_narrow() {
     let fd2 = u32_at(&v, 100);
     assert_eq!(h.fd_write(&mut Mem(&mut v), fd2, 0, 1, 300, None), Err(e::NOTCAPABLE));
     assert_eq!(open(&mut h, &mut v, "new", 1, rights::FD_WRITE), Err(e::NOTCAPABLE));
+    // Truncating is a change: a folder narrowed to less cannot be made to empty a file.
+    assert_eq!(open(&mut h, &mut v, "a.txt", 8, rights::FD_WRITE), Err(e::NOTCAPABLE));
+    assert_eq!(fake.bytes("a.txt").unwrap(), b"hello");
 }
 
 #[test]
 fn renumber_moves_a_descriptor_and_counts_it_once() {
+    let _alone = alone();
     let fake = Fake::new();
     fake.add("a.txt", b"x");
     let mut h = host(&fake, &[("/in", false)]);
@@ -450,6 +466,7 @@ fn renumber_moves_a_descriptor_and_counts_it_once() {
 
 #[test]
 fn preopens_are_the_folders_given_and_no_others() {
+    let _alone = alone();
     let fake = Fake::new();
     let none = &mut host(&fake, &[]);
     let mut v = vec![0u8; SIZE];
@@ -468,6 +485,7 @@ fn preopens_are_the_folders_given_and_no_others() {
 
 #[test]
 fn a_directory_is_listed_from_any_cookie() {
+    let _alone = alone();
     let fake = Fake::new();
     for n in 0..150 {
         fake.add(&format!("f{n:03}"), b"x");
@@ -508,6 +526,7 @@ fn a_directory_is_listed_from_any_cookie() {
 
 #[test]
 fn the_time_of_day_and_what_is_not_given_are_said_plainly() {
+    let _alone = alone();
     let fake = Fake::new();
     let mut h = host(&fake, &[]);
     let mut v = vec![0u8; SIZE];
@@ -540,6 +559,7 @@ fn the_time_of_day_and_what_is_not_given_are_said_plainly() {
 
 #[test]
 fn polling_is_bounded() {
+    let _alone = alone();
     let fake = Fake::new();
     let mut h = host(&fake, &[]);
     let mut v = vec![0u8; SIZE];
@@ -591,6 +611,7 @@ fn polling_is_bounded() {
 
 #[test]
 fn arguments_and_environment_are_copied_inside_the_memory_or_refused() {
+    let _alone = alone();
     let fake = Fake::new();
     let mut h = host(&fake, &[]);
     let mut v = vec![0u8; SIZE];

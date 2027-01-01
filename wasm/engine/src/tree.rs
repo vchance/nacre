@@ -110,7 +110,7 @@ impl Tree {
     }
 
     /// The folder a name is made, removed or renamed in, and the name: the descriptor's own handle for a name directly in it, else a
-    /// new handle (to be given up with [`Inner::done_with`]).
+    /// new handle (to be given up with [`Tree::done_with`]).
     pub(crate) fn parent(&mut self, base: &Desc, path: &Parsed) -> Result<(u64, bool, String), Errno> {
         let Some((name, above)) = path.names.split_last() else { return Err(Errno::Invalid) };
         if above.is_empty() {

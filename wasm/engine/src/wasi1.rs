@@ -10,7 +10,8 @@
 //! - A path is parsed by [`crate::path`] and goes down from its folder: `..` and a leading `/` are `notcapable`, `.nacre` is not there.
 //!   The descriptors, and every rule about folders given for reading, are [`crate::tree`]'s, the same as for 0.3.
 //! - Rights bits only narrow: a descriptor has what its folder and its open allow, and `fd_fdstat_set_rights` can take bits away and
-//!   never add any. What a guest asks for in `path_open` widens nothing (it is not even compared: the folder decides).
+//!   never add any. What a guest asks for in `path_open` widens nothing (the folder decides), except that asking to write in a folder
+//!   given for reading is `rofs`, and truncating needs the right to set the size.
 //! - Not given, and said plainly: the time of day and random numbers (`notsup`, and one line to the person at the first ask), the CPU clocks, sockets,
 //!   links, and the setting of times. Times in a `filestat` are 0: not known.
 //! - Nothing is pretended: standard input is taken as always ready by `poll_oneoff` (its read then waits), and the directory listing
@@ -187,7 +188,13 @@ impl Mem<'_> {
         if count > IOV_MOST {
             return Err(e::INVAL);
         }
-        self.get(ptr, count * 8).map(|_| ())
+        self.get(ptr, count * 8)?;
+        // Every buffer is checked before any byte moves, so that a bad one at the end is not found after the first was written or read.
+        for i in 0..count {
+            let (at, len) = self.iovec(ptr, count, i)?;
+            self.get(at, len)?;
+        }
+        Ok(())
     }
 
     /// A path of the guest, as text.
@@ -827,7 +834,7 @@ impl Host {
                     }
                     let mut header = [0u8; 24];
                     header[0..8].copy_from_slice(&(cur.cookie + 1).to_le_bytes());
-                    header[8..16].copy_from_slice(&ident_of(d.ident, core::slice::from_ref(&entry.name)).to_le_bytes());
+                    // d_ino stays 0: the service has no number for an object, and `filestat` gives one for a name below a folder, which is not this one.
                     header[16..20].copy_from_slice(&(entry.name.len() as u32).to_le_bytes());
                     header[20] = if entry.folder { 3 } else { 4 };
                     let room = out.len() - filled;
@@ -885,10 +892,18 @@ impl Host {
         let inherit = parent.inherit;
         let rep = parent.node()?;
         let truncate = oflags & 8 != 0;
-        // Asking for the right to write in a folder that is given for reading only is not an error: the right is not given (it only narrows).
-        // Asking to create, truncate or append there is a change, and is refused by the tree.
+        // Asking for the right to write (`fd_write`) in a folder that is given for reading only is refused at the open, as 0.3 does: a program
+        // that tries to open for writing and falls back to reading on `rofs` must get `rofs`. (The other bits a module may ask for, allocating
+        // and setting the size, are not looked at: the folder decides.) Truncating is a change: it needs the right to set the size, so a folder
+        // narrowed to less cannot be made to empty a file.
         let parent_read_only = self.tree.desc(rep).guest()?.read_only;
-        let write = (rights_base & (r::FD_WRITE | r::FD_ALLOCATE | r::FD_FILESTAT_SET_SIZE) != 0 && !parent_read_only) || fdflags & APPEND != 0 || truncate;
+        if rights_base & r::FD_WRITE != 0 && parent_read_only {
+            return Err(e::ROFS);
+        }
+        if truncate && inherit & r::FD_FILESTAT_SET_SIZE == 0 {
+            return Err(e::NOTCAPABLE);
+        }
+        let write = rights_base & (r::FD_WRITE | r::FD_ALLOCATE | r::FD_FILESTAT_SET_SIZE) != 0 && !parent_read_only || fdflags & APPEND != 0 || truncate;
         let want = Want {
             read: rights_base & (r::FD_READ | r::FD_READDIR) != 0,
             write,
@@ -997,7 +1012,8 @@ impl Host {
                         ready += 1;
                         continue;
                     }
-                    let deadline = if flags & ABSTIME != 0 { timeout } else { now.saturating_add(timeout) };
+                    // One less than the most: `u64::MAX` means "no pause" to the program's wait, which would then wake every millisecond.
+                    let deadline = (if flags & ABSTIME != 0 { timeout } else { now.saturating_add(timeout) }).min(u64::MAX - 1);
                     clocks.push((userdata, deadline));
                 }
                 tag @ (1 | 2) => {
