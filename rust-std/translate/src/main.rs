@@ -27,6 +27,15 @@ mod sys;
 /// started with is the shell's choice.
 const STACK_PAGES: usize = 512;
 
+/// The heap the compiler is taken to need for an input of `length` bytes: measured, with room to spare
+/// (docs/plan-rust-std.md, section 9).
+fn heap_for(length: usize) -> usize {
+    (1 << 20) + 48 * length
+}
+
+/// What `--mem` is taken to hold besides the stack and the heap: the program itself and the stack it is started with.
+const PROGRAM: usize = 6 << 20;
+
 fn compile(wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
     wasmtime::Engine::new(&config::config()?)?.precompile_component(wasm)
 }
@@ -41,6 +50,16 @@ fn main() {
     let Some(input) = handle(kind::FILE, "input") else { end(format_args!("no input was handed over: {how}")) };
     let Some(output) = handle(kind::OUTPUT, "output") else { end(format_args!("no output was handed over: {how}")) };
     let wasm = sys::map_input(input.slot).unwrap_or_else(|why| end(format_args!("{why}")));
+    // Said before the work: memory that runs out in the middle ends the program with nothing said of why.
+    let stack = STACK_PAGES * 4096;
+    if !sys::memory_for(stack + heap_for(wasm.len())) {
+        let wanted = (PROGRAM + stack + heap_for(wasm.len())).div_ceil(1 << 20);
+        end(format_args!("too little memory for an input of {} KiB: give it about --mem {wanted}M", wasm.len().div_ceil(1024)));
+    }
+    // A compiled file is about 2.4 times its component: a guess, so only said, and the work goes on.
+    if wasm.len() / 5 * 12 > sys::OUTPUT_MOST {
+        eprintln!("translate: the result will probably be larger than 4 MiB, which is the most an output holds");
+    }
     let from = Instant::now();
     let Some((compiled, stack)) = sys::on_stack(STACK_PAGES, || compile(wasm)) else {
         end(format_args!("there is not enough memory for the compiler's stack (--mem)"));

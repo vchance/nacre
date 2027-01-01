@@ -6882,33 +6882,41 @@ def translate_inputs():
 
 
 def translate_case(elf):
-    """`translate` of files of a stick: its bytes are those the compiler tool on Linux makes, told by their length and
-    SHA-256, since there is no object for the result yet. Then what it says of bad input and of too little memory."""
+    """`translate` of files of the pool, into files of the pool: they are byte for byte what the compiler tool on Linux
+    makes (run_posix reads them on the host), one of them is then run, and what is said of bad input, of a missing handle
+    and of too little memory."""
+    with open(os.path.join(os.environ["W1_DIR"], "wasm-run"), "rb") as f:
+        runner = f.read()
+    inputs = translate_inputs()
+    files = {"bin/translate": elf, "bin/wasm-run": runner, "in/BROKEN.WSM": translate_components.broken(), "out/keep": b"kept\n"}
+    files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
     steps = []
     number = 0
 
-    def run(name, memory, said, code):
+    def run(typed, name, code, said):
         nonlocal number
         number += 1
-        path = f" /vol/VOLUME-0000/{name}" if name else ""
-        read = f" --read VOLUME-0000:{name}" if name else ""
-        steps.append((f"run --mem {memory}{read} /bin/translate{path}\r", said + [posix_said(number, "translate", code), "> "]))
+        steps.append((typed + "\r", said + [posix_said(number, name, code), "> "]))
+
+    def translate(name, memory, code, said, out=None):
+        run(f"run --mem {memory} --input /in/{name} --output /out/{out or name} /bin/translate", "translate", code, said)
 
     def same(name):
-        wasm, compiled = translate_inputs()[name]
-        run(name, "64M", [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes, sha256 {hashlib.sha256(compiled).hexdigest()}"], 0)
+        wasm, compiled = inputs[name]
+        translate(name, "56M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes",
+                                   f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
 
-    names = list(translate_inputs())
-    for name in names:
+    for name in inputs:
         if not name.startswith("DEEP"):
             same(name)
-    run("BROKEN.WSM", "48M", ["translate: /vol/VOLUME-0000/BROKEN.WSM cannot be compiled:"], 2)
-    run(None, "48M", ["translate: no input called input was handed over"], 2)
-    # What is said when the memory runs out in the middle: to be seen, then to be held to.
-    number += 1
-    steps.append(("run --mem 16M --read VOLUME-0000:MEBI.WSM /bin/translate /vol/VOLUME-0000/MEBI.WSM\r", ["> "]))
+    run("run /out/CLI.WSM exit 7", "CLI.WSM", 7, ["cli: argument 2: [7]"])
+    translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:",
+                                       "translate: nothing was written to /out/BROKEN.WSM"])
+    run("run --mem 48M /bin/translate", "translate", 2, ["translate: no input was handed over"])
+    run("run --mem 48M --input /in/CLI.WSM /bin/translate", "translate", 2, ["translate: no output was handed over"])
+    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"], out="little")
     # Last, as these are the ones that may not end well.
-    for name in names:
+    for name in inputs:
         if name.startswith("DEEP"):
             same(name)
     script, expected = [], ["nacre shell; type help", "> "]
@@ -6916,7 +6924,7 @@ def translate_case(elf):
         script.append((expected, typed))
         expected = said
     script.append((expected, None))
-    return {"bin/translate": elf}, script
+    return files, script
 
 
 def lua_elf():
@@ -8205,10 +8213,9 @@ def std_machine():
 
 
 def translate_machine():
-    """`translate` (rust-std/translate) on a machine where the shell has 64 MiB, its inputs on a stick."""
-    base = usb_keyboard_machine("x86-full-translate", "full",
-                                "Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
-    return dict(with_memory(base, "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True, timeout=1800)
+    """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
+    return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
+                timeout=900, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
 
 
 def run_posix(machine, name, log, timeout):
@@ -8234,9 +8241,6 @@ def run_posix(machine, name, log, timeout):
         if callable(script):
             script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
-        if what == "translate":
-            on_stick = {name: wasm for name, (wasm, _) in translate_inputs().items()}
-            on_stick["BROKEN.WSM"] = translate_components.broken()
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
@@ -8255,7 +8259,7 @@ def run_posix(machine, name, log, timeout):
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
         ] + stick_script
-    elif what in ("plugin", "policy", "translate"):
+    elif what in ("plugin", "policy"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -8282,6 +8286,9 @@ def run_posix(machine, name, log, timeout):
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
     if what == "translate":
+        for name, (_, compiled) in translate_inputs().items():
+            problems += host_file_is(disk, f"out/{name}", compiled)
+        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little") if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
@@ -8834,6 +8841,17 @@ def host_reads(disk, path, wanted):
     cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
     os.remove(image)
     return [] if cat.returncode == 0 and cat.stdout == wanted else [f"{path} is {cat.stdout!r}, not {wanted!r}"]
+
+
+def host_file_is(disk, path, wanted):
+    """As `host_reads`, for a file too large to be shown: lengths and SHA-256."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    of = lambda data: f"{len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}"
+    return [] if cat.returncode == 0 and cat.stdout == wanted else [f"{path} is {of(cat.stdout)}, not {of(wanted)}"]
 
 
 def shell_net_machine():
