@@ -774,7 +774,9 @@ pub mod call {
     ///
     /// With `wall` 0, only the zone changes: `source` and `bound` are 0 and
     /// `zone` is not; the time, its source and the count of steps stay.
-    /// `NOT_READY` if there is no time to keep.
+    /// `NOT_READY` if there is no time to keep. The zone of a time with source
+    /// `ZONE` was used to work it out and is not changed this way: set the
+    /// time again with the new zone.
     ///
     /// `INVALID` for anything else, a time `TIME_SET` does not take, or a
     /// nonzero word past the fifth.
@@ -1062,7 +1064,8 @@ pub mod entropy {
     }
 }
 
-/// `call::TIME_READ` and `call::TIME_SET` (`docs/entropy-and-time.md`).
+/// `call::TIME_READ`, `call::TIME_SET` and `call::TIME_SET_FROM`
+/// (`docs/entropy-and-time.md`).
 pub mod time {
     /// The low bits of the info word: where the time came from.
     pub const SOURCE_MASK: u64 = 0xff;

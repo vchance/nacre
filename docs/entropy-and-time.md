@@ -434,7 +434,8 @@ No NTP, no time zones, no calendar.
 **How good the time is (6.1, `docs/design-time.md`).** `TIME_SET_FROM` sets
 with a source (`SET`, `NETWORK`, `UNPROVEN`, `ZONE`), a bound and the zone the
 owner gave, and needs `WRITE` as `TIME_SET` does; with no time it changes the
-zone alone and counts no step. `TIME_READ` gives every reader the same three:
+zone alone and counts no step; not the zone of a `ZONE` time, which was worked
+out with it. `TIME_READ` gives every reader the same three:
 the bound, grown by 100 parts per million of its age, or 0 for unknown (every
 boot reading, and `TIME_SET`); the zone; and the standing of a boot reading, so
 that a program can say what the log says (`abi::time::standing`). The kernel
@@ -443,7 +444,7 @@ person gave, and nothing checks it.
 
 ## 8. Locks and the hot path
 
-None of the four calls takes the world lock. Each looks its capability up in
+None of the five calls takes the world lock. Each looks its capability up in
 the caller's table (that table's lock), lets it go, and then:
 
 - `ENTROPY_READ`: the lock of this core's generator state, uncontended by

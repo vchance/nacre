@@ -425,6 +425,8 @@ fn a_time_set_with_its_source_says_how_good_it_is() {
         from(CLOCK, 0, source::SET, 0, hour),
         from(CLOCK, 0, 0, 0, 0),
         [CLOCK, time, source::NETWORK, 1, 0, 1, 0, 0],
+        [CLOCK, time, source::NETWORK, 1, 0, 0, 1, 0],
+        [CLOCK, time, source::NETWORK, 1, 0, 0, 0, 1],
     ] {
         assert_eq!(rig.call8(p, set, bad), failed(status::INVALID));
     }
@@ -449,6 +451,7 @@ fn a_time_set_with_its_source_says_how_good_it_is() {
     assert_eq!(rig.call8(p, set, from(CLOCK, time, source::ZONE, 0, 0)), failed(status::INVALID));
     assert_eq!(rig.call8(p, set, from(CLOCK, time, source::ZONE, 0, west)), failed(status::OK));
     assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, ZONE_CLEAR)), failed(status::INVALID));
+    assert_eq!(rig.call8(p, set, from(CLOCK, 0, 0, 0, hour)), failed(status::INVALID));
     // The old call says nothing of how good the time is, and keeps the zone.
     rig.ok(p, call::TIME_SET, [CLOCK, time, 0, 0]);
     rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
@@ -892,22 +895,30 @@ fn readings_pair_the_time_with_its_step_count_while_the_clock_is_set() {
     assert!(clock.start(source::PL031, EARLIEST, 0, 0));
     let second = 1_000_000_000;
     let sets = if cfg!(miri) { 200u64 } else { 20_000 };
+    // Every word of step `n` says `n`: any other pairing is two moments.
+    let growth = abi::time::BOUND_GROWTH;
+    let zone = |step: u64| abi::time::zone_word((step % 1000) as i16);
+    let late = 1 << 40;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for step in 1..=sets {
-                assert!(clock.set(EARLIEST + step * second, 0));
+                let at = step * growth;
+                let wall = EARLIEST + step * second + at;
+                assert!(clock.set_from(wall, at, source::NETWORK, step * 1000, zone(step)));
             }
         });
         for _ in 0..2 {
             scope.spawn(|| {
                 let mut last = 0;
                 while last < sets {
-                    let reading = clock.read(7).expect("started");
+                    let reading = clock.read(late).expect("started");
                     let steps = reading.info >> abi::time::STEPS_SHIFT;
-                    // Step `n` set the time at boot to `n` seconds past
-                    // `EARLIEST`: any other pairing is two moments.
                     assert_eq!(reading.boot, EARLIEST + steps * second);
-                    assert_eq!(reading.wall, reading.boot + 7);
+                    assert_eq!(reading.wall, reading.boot + late);
+                    if steps != 0 {
+                        assert_eq!(reading.bound, steps * 1000 + late / growth - steps);
+                        assert_eq!(reading.zone, zone(steps));
+                    }
                     assert!(steps >= last, "the count went back");
                     last = steps;
                 }
@@ -934,8 +945,13 @@ fn the_clock_is_not_set_to_a_time_it_could_not_carry() {
     let (mut rig, p) = world();
     assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, u64::MAX, 0, 0]), failed(status::INVALID));
     assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, LATEST, 0, 0]), failed(status::INVALID));
+    let args = [CLOCK, LATEST, source::NETWORK, 1, 0, 0, 0, 0];
+    assert_eq!(rig.call8(p, call::TIME_SET_FROM, args), failed(status::INVALID));
     assert_eq!(rig.scheduler.wall_clock().steps(), 0);
     rig.check();
+    // A bound as large as there is stays there.
+    assert!(clock.set_from(EARLIEST, 0, source::NETWORK, u64::MAX - 1, 0));
+    assert_eq!(clock.read(1 << 40).expect("set").bound, u64::MAX);
 }
 
 /// E8: what a PC's boot time rests on. The firmware's time is the CMOS

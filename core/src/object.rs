@@ -244,7 +244,7 @@ pub const NO_PAYER: u8 = u8::MAX;
 pub enum Service {
     /// The random number generator: `ENTROPY_READ`, `ENTROPY_ADD`.
     Entropy = 0,
-    /// The wall clock: `TIME_READ`, `TIME_SET`.
+    /// The wall clock: `TIME_READ`, `TIME_SET`, `TIME_SET_FROM`.
     WallClock = 1,
     /// The kernel's console, for text: `PRINT`.
     Print = 2,

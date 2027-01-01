@@ -6,7 +6,7 @@
 //! `offset`, the wall-clock time at which the monotonic clock read 0. So it
 //! never goes back unless it is set (`set`), which replaces the offset and
 //! counts a step. Nothing here slews, disciplines or knows of leap seconds:
-//! that is a time service's work, through `TIME_SET`.
+//! that is a time service's work, through `TIME_SET_FROM`.
 //!
 //! **A reading is one moment's.** The clock is a few words (the offset, the
 //! info word of source and count of steps, the bound and when it was given,
@@ -211,8 +211,9 @@ impl WallClock {
     }
 
     /// `TIME_SET_FROM` with no time: the zone word alone. `Err` says why not:
-    /// `NoZone` for a word that does not change a zone or would take it from a
-    /// time that rests on it, `NoTime` if there is no time yet.
+    /// `NoZone` for a word that is no zone, or that would change the zone of a
+    /// time worked out with it (source `ZONE`: the caller sets the time again,
+    /// with `set_from`), `NoTime` if there is no time yet.
     pub fn set_zone(&self, zone: u64) -> Result<(), ZoneRefused> {
         if zone == 0 || !zone_to_set(zone) {
             return Err(ZoneRefused::NoZone);
@@ -223,7 +224,7 @@ impl WallClock {
                 return None;
             }
             let new = zoned(old.rests, zone);
-            if old.info & SOURCE_MASK == source::ZONE && new == 0 {
+            if old.info & SOURCE_MASK == source::ZONE && new != old.rests & ZONE_MASK {
                 why = ZoneRefused::NoZone;
                 return None;
             }
