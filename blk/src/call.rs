@@ -1039,13 +1039,15 @@ mod badge_tests {
         let mut pins = Pins::new();
         assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, false, 1 << 20, true), Ok(()));
         let read_only = pinned_limits(pins.get(PINNED_BADGE).unwrap());
-        assert_eq!(admit(&read_only, op::WRITE, [0, 1, 0, 0]), Err(Status::ReadOnly));
+        assert_eq!(admit(&read_only, op::WRITE, [100, 1, 0, 0]), Err(Status::ReadOnly));
         assert_eq!(admit(&read_only, op::FLUSH, [0, 0, 0, 0]), Err(Status::ReadOnly));
         assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, true, 1 << 20, true), Ok(()));
         let writes = pinned_limits(pins.get(PINNED_BADGE).unwrap());
-        assert!(admit(&writes, op::WRITE, [0, 1, 0, 0]).is_ok());
-        assert!(admit(&writes, op::WRITE, [49, 1, 0, 0]).is_ok());
-        assert_eq!(admit(&writes, op::WRITE, [50, 1, 0, 0]), Err(Status::Invalid));
+        assert!(admit(&writes, op::WRITE, [100, 1, 0, 0]).is_ok());
+        assert!(admit(&writes, op::WRITE, [149, 1, 0, 0]).is_ok());
+        assert_eq!(admit(&writes, op::WRITE, [150, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&writes, op::WRITE, [99, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&writes, op::WRITE, [0, 1, 0, 0]), Err(Status::Invalid));
         assert_eq!(admit(&writes, op::WRITE, [u64::MAX, 1, 0, 0]), Err(Status::Invalid));
         // A disk that takes no writes refuses a write pin.
         assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, true, 1 << 20, false), Err(answer::READ_ONLY));
