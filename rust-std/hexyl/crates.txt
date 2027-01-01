@@ -1,0 +1,1 @@
+# The crates of crates.io that hexyl 0.17.0 is built from (a fresh lock): name, version, licence as each states it.
