@@ -3633,8 +3633,46 @@ def refuse_mac_boots(platform=sys.platform, environ=os.environ):
                  "Only if the user of this Mac has asked for boots here, set NACRE_MAC_BOOTS=allowed for that one command.")
 
 
+# The names of the time servers a build asks, for the builds of every test (docs/design-time.md 5): `none`, so that no build made here asks a
+# public server for the time; the shell asks nobody until `date server A B` names two of ours. `full`, built with nothing set, has the
+# two public names (scripts/test-build-env.py); only a test's build sets this, and only here.
+TIME_SERVERS = "none"
+
+
+def no_public_time_servers():
+    """Every build made from here gets `NACRE_TIME_SERVERS=none`: set once in the environment, which every child process copies."""
+    os.environ["NACRE_TIME_SERVERS"] = TIME_SERVERS
+
+
+def time_servers_self_test():
+    """No build of this script goes without that setting: each `env=` handed to a build is made from `os.environ` (which has it), and nothing
+    here removes or changes the variable but the one function above."""
+    source = open(os.path.abspath(__file__), encoding="utf-8").read()
+    # What could hand a build another environment: `env=` of a name that is not made from os.environ, or an `os.environ` without the setting.
+    for number, line in enumerate(source.splitlines(), 1):
+        code = line.split("#")[0]
+        if "NACRE_TIME_SERVERS" in code and "TIME_SERVERS = " not in code and "def " not in code and "self_test" not in code:
+            if "os.environ[" not in code and "environ.get" not in code:
+                raise AssertionError(f"test-matrix.py:{number}: another use of NACRE_TIME_SERVERS")
+        if re.search(r"env=(dict\(\)|\{|None)", code) and "os.environ" not in code:
+            raise AssertionError(f"test-matrix.py:{number}: a build environment that does not start from os.environ: {line.strip()}")
+    # Set as main() sets it, the environment of a child has it.
+    saved = os.environ.get("NACRE_TIME_SERVERS")
+    try:
+        os.environ.pop("NACRE_TIME_SERVERS", None)
+        no_public_time_servers()
+        assert dict(os.environ)["NACRE_TIME_SERVERS"] == "none"
+        assert dict(os.environ, X="1")["NACRE_TIME_SERVERS"] == "none"
+    finally:
+        if saved is None:
+            os.environ.pop("NACRE_TIME_SERVERS", None)
+        else:
+            os.environ["NACRE_TIME_SERVERS"] = saved
+
+
 def self_test():
     nvme_trace_self_test()
+    time_servers_self_test()
     """Checks of this script's own checks, with no machine. Raises."""
     # The parts of the daily run are together every machine, once.
     for size in (0, 1, 5, 6, 7, 240):
@@ -18035,6 +18073,7 @@ def main():
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
     args.list = args.list or args.needs_c or args.needs_wasm
+    no_public_time_servers()
     sys.modules[__name__].LISTING = args.list
     if args.self_test:
         self_test()

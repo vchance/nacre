@@ -46,8 +46,12 @@ def build(feature, environment):
 
 def main():
     stick, matrix = load("stick", "laptop-stick.py"), load("matrix", "test-matrix.py")
-    environment = dict(os.environ, **DIRTY, **GATE)
+    # Nothing set: the time servers are the two public ones, as people run it (a test's build says `none`: scripts/test-matrix.py).
+    environment = {k: v for k, v in dict(os.environ, **DIRTY, **GATE).items() if k != "NACRE_TIME_SERVERS"}
     reading = build("full", environment)
+    for name in (b"time.cloudflare.com", b"nts.netnod.se"):
+        if name not in reading:
+            sys.exit(f"test-build-env: `full`, built with nothing set, does not have the public time server {name.decode()}")
     try:
         stick.check_full_image(reading, matrix)
     except stick.Refused as why:
