@@ -2445,6 +2445,12 @@ impl System for Jobs {
                         }
                     }
                     nacre_start::wasm::File::Plain { component: true } => {
+                        // Until the policy names the runner that is started (T4), a permission is not remembered for a .wasm: it is asked each time.
+                        if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some()) {
+                            return Err(shell.cannot(format_args!(
+                                "a permission is not remembered for a .wasm yet: its policy does not name the runner that is started, so it is asked each time: use run --policy FILE instead of policy allow"
+                            )));
+                        }
                         // Every refusal that needs no work, and the runner, before anything is translated or kept.
                         plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages)?);
                         runner = Some(shell.read_wasm_tool(RUNNER, true)?);
