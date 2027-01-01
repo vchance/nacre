@@ -260,6 +260,7 @@ fn calibrate() {
     let tsc = timestamp() - start;
     let apic = u32::MAX - read(0x390);
     let per_second = tsc.saturating_mul(WINDOWS_PER_SECOND);
+    let _ = writeln!(super::Console, "calibration: as made: {tsc} counter ticks and {apic} APIC counts in the window (finished {finished}); per second {per_second} and {}", u64::from(apic) * WINDOWS_PER_SECOND);
     // A port that answers all ones "finishes" at once: no clock is that slow.
     let (per_second_tsc, per_second_apic) = if finished && per_second > 100_000_000 && apic > 0 {
         (per_second, u64::from(apic) * WINDOWS_PER_SECOND)
