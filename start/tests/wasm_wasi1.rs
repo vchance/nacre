@@ -797,8 +797,9 @@ fn a_listing_gives_the_dots_and_the_numbers_filestat_gives() {
 fn truncating_is_a_right_of_the_folder_given_for_writing_and_once_given_up_it_is_gone() {
     let _alone = alone();
     let fake = Fake::new();
-    fake.add("a", b"hello");
+    // The second folder is made by `host`, so the file is added after it.
     let mut h = host(&fake, &[("/in", true), ("/ro", false)]);
+    fake.add("a", b"hello");
     let mut v = vec![0u8; SIZE];
     let rights_of = |h: &mut Host, v: &mut Vec<u8>, fd: u32| {
         assert_eq!(h.fd_fdstat_get(&mut Mem(v), fd, 0), Ok(()));
