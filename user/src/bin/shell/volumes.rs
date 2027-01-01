@@ -368,7 +368,7 @@ pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, ou
         None => name(&there.known, at).map(|name| name.to_string()).unwrap_or_default(),
     };
     if there.pearl == Some(at) {
-        return Ok(Place::Pearl { called });
+        return Err(Failure::Said("a Pearl stick cannot be the default volume yet: name it in each command"));
     }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));
