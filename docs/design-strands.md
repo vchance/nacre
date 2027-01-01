@@ -26,12 +26,15 @@ general knowledge, not checked. **Words.** A **part** is one partition of a volu
 4. **Any part can be taken out, also the one the volume began on.** No part is special in the new format.
 5. **It needs room, and says so first:** as much free space on the other parts as the leaving one holds, older versions
    included. Scattered free space will do. If there is too little, it says how much is missing and does not start.
-   It never gives up older versions by itself to make room for the move.
+   It never gives up older versions by itself to make room for the move. You can remove files or drop old versions, or
+   join another partition first, and try again.
 6. **Joining one while another leaves is allowed.** That is how a partition is replaced.
 7. **What a person notices:** a single file operation may wait about 3 thousandths of a second longer during a move
    (estimate for your laptop). Real-time programs notice nothing unless they use files.
 8. **One new disk format for every volume,** with no support for the earlier ones. That makes this design simpler, and
-   about 1,700 lines of old code can go. The files on the laptop and on sticks we move by hand, with the old version.
+   about 1,700 lines of old code can go. We move the files on the laptop and on sticks by hand: the old version copies them
+   to an ordinary FAT32 stick, and the new one copies them back. Their older versions stay behind. Nothing is cleared before
+   you say yes.
 9. **Parts on one fixed drive only, for now.** Two drives wait for a second copy of the file system's own records, since
    either drive's failure would lose the volume. Sticks are refused.
 10. **All parts must be there.** If one is deleted by another system, the volume does not open. If one is an old copy of
@@ -90,17 +93,23 @@ limit in use is four**, leaving ones included.
 
 ### 3.2 When a commit counts
 
-**The root is written to every part, and it counts when it is on all the parts it names.**
+**The root is written to every part, and it counts when it is on all the parts it names.** In this section "names" means
+as in use, leaving or emptied. A part that is "out" gets no record and is not needed.
 
 | Step of checkpoint `n` | |
 |---|---|
 | 1 | Chunks and nodes, on any part. Flush |
-| 2 | The same root record `n` in both rings of every part it names as in use, leaving or emptied. Flush. **Now it counts** |
+| 2 | The same root record `n` in both rings of every part it names. Flush. **Now it counts** |
 
 On one drive these are two flushes, as today, and two more 4 KiB writes for each further part.
 
-**Opening.** Take the highest number whose record is the same, byte for byte, on all the parts that it names. One ring of
-a part is enough. Call it `h`.
+**Opening, in this order.**
+
+1. **Is a part missing?** Look at the newest record on any part that is here. If it names a part that is not here, that part
+   is missing, whatever older records say. This comes first: a root from before a joining does not name the part that
+   joined, and would else pass for a whole volume.
+2. **Which root counts?** The highest number whose record is the same, byte for byte, on all the parts that it names. One
+   ring of a part is enough. Call it `h`.
 
 **One rule keeps this tight: record `n + 1` is written nowhere before record `n` is on the medium of every part.** For
 records that an instance wrote itself, the flush shows it. The record it *read* at opening may be in the drive's cache
@@ -112,8 +121,13 @@ flush, ring B, flush. That costs two more flushes for each opening that writes. 
 | `h` on all, nothing newer | Normal | The volume |
 | `h` on all, `h + 1` on some, or two different `h + 1` | Cuts during step 2. `h + 1` was never confirmed to anybody | The volume at `h` |
 | Anything newer than `h + 1` on a part of this volume | A part is an old copy, or two copies were both written on, or the drive said "flushed" and did not | Read-only (section 6) |
+| No root counts at all | A part is a copy more than 64 roots old | Read-only, if the trees of some root read. Never "no volume" |
+| `h` counts, and its trees do not read | Damage, as today (`OlderRoot`) | Read-only, at the newest root that reads |
 | Both rings of a part do not read | The drive | Read-only, and the error is said |
-| A part that `h` names is not there | Deleted, or not on this drive | Nothing |
+| A part is missing (1 above) | Deleted, or not on this drive | Nothing |
+| A part is missing, and the root one before the newest counts on the parts that are here | A joining that was cut, or only just done, and then the new partition was deleted. The two look the same | Read-only, at the root before the joining. `accept` is the way out |
+
+"Read-only" shows the newest root whose trees read, which may be newer than `h`.
 
 So neither a power cut nor a failed flush leads to a refusal, as long as the drive keeps what it called flushed. That
 sentence is a test. What cannot be told from a cut: a part put back to exactly one checkpoint earlier. The volume then opens one
@@ -132,12 +146,14 @@ would change. So a **moved table** says where an address is now.
 |---|---|
 | `07`, old address | new place, number of blocks |
 
-- It is consulted only for addresses of a part from which something has moved. An address that is not in it is its own place.
+- It is consulted only for addresses of a part from which something has moved, or that is no longer in the table of parts.
+  If a present part's address is not in it, the address is its own place. If a gone part's address is not in it, that is damage.
 - **No chains.** A new place belongs to the table and to no pointer. If it must move again, the entry is changed.
 - **The pool tree's own nodes are never in it.** That tree keeps no history, so its nodes are simply written anew
   elsewhere. Therefore the table can be found: the root names the pool tree directly.
 - An old address in the table is **held**: neither free nor waiting, and not given out, until nothing points to it.
-- When the last version that uses an address goes, its entry goes, and its new place is freed with the usual delay.
+- When the last version that uses an address goes, its entry goes. **Both** the new place and the old address (if its part is
+  still there) then go to the waiting table, with the usual delay: roots from before the move name the old one directly.
   New writes never need it. So the table shrinks as files are rewritten and old versions dropped.
 - It is not kept in memory. It is read like any part of the pool tree, through the cache of nodes.
 
@@ -181,7 +197,8 @@ more in interior nodes *(guess)* and nothing else. The second copy itself is not
 | 4 | One checkpoint whose root names the new part, on **all** parts, with its blocks in the free table | Before the last flush: as after step 3. After it: **joined** |
 
 - Steps 1 to 3 touch only the new partition. The service does them between requests. Step 4 is a checkpoint like those
-  the service makes all the time. The next checkpoint is an ordinary one.
+  the service makes all the time. What programs have changed goes into one checkpoint before it, so that this one holds
+  the joining and nothing else. The next checkpoint is an ordinary one.
 - **A full volume can be joined.** Step 4 may put its nodes on the new part, since nothing counts before the root does.
 - **A try that was cut can be repeated.** Before every try both rings are zero, and a second root is written to the new
   part only when the first one counts. So:
@@ -203,7 +220,8 @@ includes a volume of an earlier format.
 
 The service counts, from tables it has in memory, and says:
 
-- **used:** the blocks of the part that are neither free nor waiting, older versions included;
+- **used:** the blocks of the part that are neither free nor waiting nor held (moved already in a try that was stopped),
+  older versions included;
 - **room:** the free blocks of the other parts, less the reserve, less a bound for the moved table (64 bytes for each run to
   move, and for each free run it may be split over) *(guess)*.
 
@@ -218,12 +236,12 @@ person's decision, with the commands for it. At least one part in use must remai
 | | **a.** Pool-tree nodes on the part are written anew elsewhere, at most 32 in each checkpoint | Some moved; the rest follows |
 | | **b.** Entries of the moved table that point to the part: copied, entry changed | The same |
 | | **c.** All other used runs, in order of address: copied, entry made | The same |
-| | **d.** Compared: every copy is read and compared with the original, which is still there. One that differs is copied again | Comparing begins again |
+| | **d.** Compared: every copy is read and compared with the original, which is still there. One that differs is copied again, to a new place, since a root may name the first | Comparing begins again |
 | | Checkpoints until nothing on the part waits | |
 | **Emptied** | Its free entries are taken out of the free table, some in each checkpoint | Goes on |
 | **Out** | One checkpoint, written to the **other** parts only, no longer needs it. **Now the volume stands without it** | Emptied, or out |
 | | Three more checkpoints, so that no older root which may still be wanted lies on it | Out |
-| | Its labels are zeroed, flush; its rings are zeroed, flush | Out. Clearing begins again |
+| | Its rings are zeroed, flush; **then** its labels, flush. The label is what the next start finds it by | Out. Clearing begins again. Torn labels over zero rings are a partition that `join` takes (4) |
 | Gone | One checkpoint drops the entry. "Partition 4 is free" | Gone |
 
 **Why a power cut at any write is safe.** A copy goes to free blocks and is written before the checkpoint whose table names
@@ -266,7 +284,9 @@ took 0.84 ms, and a durable request 2.25 ms in the middle and 3.4 ms for the slo
 | Programs are at work | One slice in 50 ms | 5 MiB/s, at most about 6 % of the service's time. 20 GiB in about 70 minutes, and comparing on top |
 | Checkpoints | Those that programs cause, and one after every 64 MiB moved | 2 to 4 ms for each, beside the 800 ms that 64 MiB take |
 
-Both numbers, 256 KiB and 50 ms, are settings of the build and are to be measured. Afterwards, reading a moved block
+These figures hold for long runs. Where free space is in single blocks, a slice is up to 64 places and 64 entries, so a
+slice is also bounded by its number of pieces (16 to begin with), and the move is then slower. All three numbers are settings
+of the build and are to be measured. Afterwards, reading a moved block
 costs up to three more node reads when they are not in the cache.
 
 **`off`** finishes the slice, makes the last checkpoint and ends as now. It does not wait for the move. **The next start**
@@ -291,7 +311,7 @@ behind.
 
 | Found | What happens | In words |
 |---|---|---|
-| A part is not there | The volume does not open | `NACRE-4F2A is made of 2 partitions and 1 is missing, 30.0 GiB. It cannot be opened without it.` |
+| A part is missing, told by the newest record that is here (3.2) | The volume does not open; but for the last row of 3.2 | `NACRE-4F2A is made of 2 partitions and 1 is missing, 30.0 GiB. It cannot be opened without it.` |
 | A missing part that was already "out" | It opens, and the entry is dropped | Nothing |
 | The parts do not agree (3.2) | Read-only | `NACRE-4F2A can only be read: its partitions are not of the same time. Type accept NACRE-4F2A to look at what can be kept.` |
 | Two partitions say they are the same part | The volume does not open | `There are two copies of one partition of NACRE-4F2A. Remove one.` |
@@ -305,7 +325,8 @@ hashes can show what is lost. Read-only, the volume is opened at the newest root
 
 1. reads everything that root names, records and contents, and compares the hashes: a few minutes for 20 GiB *(guess)*;
 2. refuses if a record does not read, since the volume's order would not be known. It stays read-only;
-3. otherwise lists the files and versions that do not read, often none, and what time the volume goes back to;
+3. otherwise lists the files and versions that do not read, often none, and says what time the volume goes back to, and if
+   that is before a joining, which partition is then no part of it any more;
 4. after the typed word, erases every other newer root on all parts, flushes, and writes this one to all parts.
 
 A cut in between leaves it read-only, and it can be typed again. Files that did not read stay as files that give an error.
@@ -344,8 +365,8 @@ widened. A new area gets a new session, and only the root task can allow it.
 | | Today *(read)* | Needed |
 |---|---|---|
 | Badge | One for each instance of the service | Instance and part. `needs_pin` must cover them all, and a badge with no bound must still be refused |
-| `MAX_SESSIONS`, `PINS_MAX` | 4, 2 | 8, 8: four parts, for an instance and its successor |
-| Who is told of a failed flush (`Unflushed`) | By badge | By instance. Otherwise one failure would be told once more by each other session |
+| `MAX_SESSIONS`, `PINS_MAX` | 4, 2 | At least 8 each: four parts, for an instance and its successor. Other clients of the driver (the storage manager, test clients) use places only in the first start, before the file service's supervised instance; if that is not so in some build, more are needed *(to be checked)* |
+| Who is told of a failed flush (`Unflushed`) | By badge. `RELEASE` of a badge ends its record | By instance, or one failure would be told once more by each other session. **Releasing one part's badge must keep the instance's record;** only the release of the whole instance ends it. Otherwise a failure not yet told would be forgotten, and a commit called durable that is not |
 | Capabilities with one call to the service | It takes 1 | 4, so that `REWIRE` can bring all ranges of a new driver at once |
 
 A flush covers the whole drive (`docs/filesystem.md` 4.3, rule 7) *(read)*, so one is enough for all parts.
@@ -460,6 +481,7 @@ new format before S3 has passed, so that a fault of the format found there costs
 - **Power cuts at every write,** with every subset of what no flush covered, as `fs/tests/crash.rs` does *(read)*, on
   **separate test devices** that each lose their own subset. So nothing rests on "one flush covers the drive", and two drives
   later stand on the same tests. In long runs, cuts at seeded moments, with a second cut while it goes on.
+- **Missing parts:** each part taken away at every point of a run, also right after a joining: never writable.
 - **After each cut:** it opens writable, the checker passes, and the move can be finished **and** can be stopped.
 - **Failed flushes:** `roots_lost_in_a_row` (`fs/tests/crash.rs`) runs on strands and must end writable, as it does today.
 - **The checker** learns 3.3: each block exactly one thing, no chains, no pool-tree node in the table, nothing on a part that is out.
@@ -526,5 +548,7 @@ I found no size too small: hashes of 32 bytes, addresses and file offsets of 64 
 - Freeing a moved block changes more of the pool tree than freeing another. Whether the reserve of a full volume still
   always allows a removal has to be worked out in the format document.
 - Whether the service has enough free capability slots for four sessions and ranges was not counted.
+- Moving the laptop's files by a FAT32 stick: today's `full-save` takes at most 16 files in one copy, each at most 4 MiB, and no
+  folders (`docs/design-stick-write.md`, `docs/terminal.md`) *(read)*. Whether that is enough for what is there was not looked at.
 - How Windows places the space when `C:` is shrunk was not looked at on the laptop.
 - No volume much larger than 20 GiB has been measured.
