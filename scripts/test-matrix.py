@@ -8055,12 +8055,14 @@ def run_pearl_write(machine, name, log, timeout):
             time.sleep(0.2)
             serial("\x03")
             time.sleep(2.5)
+            # (The key may also come before the shell has asked anything, on a slow machine: the first `eject` is then only "interrupted", and the second
+            # is the one that puts the stick away. Every case has one eject that ended the stick, and nothing said safe before "durable".)
             # The eject goes on after the key (root quiesces in the pass of the first ask), so the stick may be gone before the second `eject`: then the shell
             # said "interrupted: the eject goes on" and the second says there is no volume; or the key came after the answer and "safe to remove" was
             # printed. Either way the service said "durable" and root ended the stick before anything said it safe.
+            answered(f"eject {said}", [], absent=("lost",))
             until(r"root: usb: port [\d.]+: the stick's file service is made safe: durable$", 2)
             until(r"root: usb: port [\d.]+: ejected; wait a few seconds before plugging it in again$", 2)
-            answered(f"eject {said}", [], absent=("lost",))
             shown = output()[mark:]
             made, safe = shown.find("made safe: durable"), shown.find("safe to remove")
             if made < 0 or (safe >= 0 and not made < safe):
