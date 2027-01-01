@@ -123,9 +123,9 @@ fn an_insert_takes_the_place_of_the_entry_of_its_file() {
     let mut again = entry(1, 77);
     again.copy = h(7);
     assert_eq!(list.insert(again.clone(), &h(T)), Ok(vec![]));
-    assert_eq!(list.entries.len(), 2);
+    assert_eq!(list.entries().len(), 2);
     // It is now the newest.
-    assert_eq!(list.entries.last(), Some(&again));
+    assert_eq!(list.entries().last(), Some(&again));
     assert_eq!(list.find(&h(1), &h(T)), Some(&again));
     assert_eq!(list.find(&h(1), &h(T + 1)), None);
     assert_eq!(list.get(&h(1)), Some(&again));
@@ -146,14 +146,14 @@ fn another_translator_makes_every_entry_stale() {
     // The next translator's first insert takes the others off, and says which.
     let gone = list.insert(old.clone(), &h(T + 1)).unwrap();
     assert_eq!(gone.iter().map(|e| e.wasm).collect::<Vec<_>>(), vec![h(1), h(2)]);
-    assert_eq!(list.entries, vec![old.clone()]);
+    assert_eq!(list.entries(), vec![old.clone()]);
     assert_eq!(list.find(&h(1), &h(T)), None);
     assert!(!list.names(&h(1)));
     // `remove_stale` alone.
     let mut list = two();
     assert!(list.remove_stale(&h(T)).is_empty());
     assert_eq!(list.remove_stale(&h(T + 1)).len(), 2);
-    assert!(list.entries.is_empty());
+    assert!(list.entries().is_empty());
 }
 
 #[test]
@@ -162,12 +162,12 @@ fn the_oldest_goes_first_when_there_are_too_many() {
     for n in 0..ENTRIES_MOST {
         assert_eq!(list.insert(entry(n as u8, 10), &h(T)), Ok(vec![]));
     }
-    assert_eq!(list.entries.len(), ENTRIES_MOST);
+    assert_eq!(list.entries().len(), ENTRIES_MOST);
     let gone = list.insert(entry(100, 10), &h(T)).unwrap();
     assert_eq!(gone.iter().map(|e| e.wasm).collect::<Vec<_>>(), vec![h(0)]);
-    assert_eq!(list.entries.len(), ENTRIES_MOST);
-    assert_eq!(list.entries[0].wasm, h(1));
-    assert_eq!(list.entries.last().map(|e| e.wasm), Some(h(100)));
+    assert_eq!(list.entries().len(), ENTRIES_MOST);
+    assert_eq!(list.entries()[0].wasm, h(1));
+    assert_eq!(list.entries().last().map(|e| e.wasm), Some(h(100)));
     // Putting an entry again is the newest insert: the one after it is not the next to go.
     assert_eq!(list.insert(entry(1, 10), &h(T)), Ok(vec![]));
     let gone = list.insert(entry(101, 10), &h(T)).unwrap();
@@ -195,7 +195,7 @@ fn the_oldest_goes_first_when_there_are_too_many_bytes() {
         full.insert(entry(n, COPY_MOST), &h(T)).unwrap();
     }
     assert_eq!(full.insert(entry(5, COPY_MOST), &h(T)), Ok(vec![]));
-    assert_eq!(full.entries.len(), 16);
+    assert_eq!(full.entries().len(), 16);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn an_entry_is_taken_off_by_its_file_or_by_digits() {
     assert!(list.find_digits(&hex(&h(9))).is_empty());
     assert_eq!(list.remove(&h(1)).map(|e| e.wasm), Some(h(1)));
     assert_eq!(list.remove(&h(1)), None);
-    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries().len(), 1);
     assert!(Translations::read(&list.write()).is_ok());
 }
 
@@ -277,7 +277,7 @@ fn what_is_put_is_read_back() {
     for n in 0..200u32 {
         let e = Entry { wasm: h((n % 90) as u8), copy: h(n as u8), size: 1 + n * 7919 % COPY_MOST, secs: n % 50, name: hint(&format!("f{n} x")), translator: h(T) };
         list.insert(e, &h(T)).unwrap();
-        assert!(list.entries.len() <= ENTRIES_MOST && list.bytes() <= BYTES_MOST);
+        assert!(list.entries().len() <= ENTRIES_MOST && list.bytes() <= BYTES_MOST);
         assert_eq!(Translations::read(&list.write()), Ok(list.clone()));
     }
 }

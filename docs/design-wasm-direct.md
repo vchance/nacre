@@ -107,7 +107,7 @@ no command but `translation`, no `--write`, no component filesystem, no `restore
 "what is read must be what `write` makes"):
 
 ```
-tr  WASM-SHA256  TRANSLATOR-SHA256  COPY-SHA256  SIZE  NAME-HINT
+tr  WASM-SHA256  TRANSLATOR-SHA256  COPY-SHA256  SIZE  SECS  NAME-HINT
 ```
 
 - **The key is the wasm's hash and the translator's hash.** The translator's hash carries everything that changes the output:

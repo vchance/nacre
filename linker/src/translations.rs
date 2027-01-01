@@ -84,8 +84,8 @@ impl Entry {
 /// What is kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Translations {
-    /// The oldest insert first.
-    pub entries: Vec<Entry>,
+    /// The oldest insert first. Private: what gets on the list is what [`Translations::insert`] takes.
+    entries: Vec<Entry>,
 }
 
 /// Why an entry was not put on the list.
@@ -98,6 +98,11 @@ pub enum Refused {
 }
 
 impl Translations {
+    /// Every entry, the oldest insert first.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     /// The entry for this `.wasm` made by this translator: the one entry of the file, if it is not stale.
     pub fn find(&self, wasm: &Hash, translator: &Hash) -> Option<&Entry> {
         self.entries.iter().find(|entry| &entry.wasm == wasm && &entry.translator == translator)

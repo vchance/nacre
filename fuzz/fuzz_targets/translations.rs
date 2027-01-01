@@ -22,9 +22,9 @@ fuzz_target!(|data: &[u8]| {
 
 fn look(file: &[u8]) {
     let Ok(list) = Translations::read(file) else { return };
-    assert!(list.entries.len() <= ENTRIES_MOST && file.len() <= FILE_MOST && list.bytes() <= BYTES_MOST);
+    assert!(list.entries().len() <= ENTRIES_MOST && file.len() <= FILE_MOST && list.bytes() <= BYTES_MOST);
     assert_eq!(list.write(), file);
-    for entry in &list.entries {
+    for entry in list.entries() {
         assert!(is_copy(&copy_of(&entry.wasm)));
         assert_eq!(list.find(&entry.wasm, &entry.translator), Some(entry));
         let mut after = list.clone();
@@ -33,9 +33,9 @@ fn look(file: &[u8]) {
         // The same entry again replaces itself, and makes every entry of another translator stale.
         let mut again = list.clone();
         assert!(again.insert(entry.clone(), &entry.translator).is_ok());
-        assert!(again.entries.len() <= ENTRIES_MOST && again.bytes() <= BYTES_MOST);
-        assert!(again.entries.iter().all(|had| had.translator == entry.translator));
-        assert_eq!(again.entries.last(), Some(entry));
+        assert!(again.entries().len() <= ENTRIES_MOST && again.bytes() <= BYTES_MOST);
+        assert!(again.entries().iter().all(|had| had.translator == entry.translator));
+        assert_eq!(again.entries().last(), Some(entry));
         assert!(Translations::read(&again.write()).is_ok());
     }
 }
