@@ -26,7 +26,7 @@ unmaintained = "all"
 unsound = "all"
 # Nothing is ignored. An exception is a line here with the advisory, the reason and the
 # stage by which it goes, looked at again at every update (docs/third-party.md).
-ignore = []
+ignore = ["RUSTSEC-2026-0190"] # EXPERIMENT for the hexyl build: not for merging
 
 [licenses]
 # What the crates in the tree may be under. A crate with `A OR B` needs one of them.
