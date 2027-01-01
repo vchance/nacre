@@ -7924,7 +7924,9 @@ def std_jsonxf_case(elf):
             ("tab", ["-t", "ab", "-i", "/in/small.json", "-o", "/out/tab.json"], "tab.json"),
             ("console", ["-i", "/in/small.json"], None),
             ("string", ["-s", "[1,2,[3]]"], None),
-            ("missing", ["-i", "/in/none.json"], None)]
+            ("missing", ["-i", "/in/none.json"], None),
+            # What the third run wrote, read by another program while the shell is still up.
+            ("readback", ["-m", "-i", "/out/tab.json"], None)]
     STD_JSONXF.clear()
     with tempfile.TemporaryDirectory() as folder:
         os.makedirs(os.path.join(folder, "in"))
@@ -7948,13 +7950,20 @@ def std_jsonxf_case(elf):
             STD_JSONXF[name] = (args, written, done.returncode, done.stdout + done.stderr, data)
     lines = []
     for number, (name, args, written) in enumerate(runs, 1):
-        prefix = "run --mem 8M /bin/jsonxf " if name == "missing" else "run --mem 8M --read /in --write /out /bin/jsonxf "
+        prefix = {"missing": "run --mem 8M /bin/jsonxf ", "readback": "run --mem 8M --read /out /bin/jsonxf "}.get(
+            name, "run --mem 8M --read /in --write /out /bin/jsonxf ")
         lines.append((prefix + " ".join(args), posix_said(number, "jsonxf", STD_JSONXF[name][2])))
     assert all(len(typed) < 250 for typed, _ in lines), "a typed line is at most 256 bytes"
     # Each run is typed once the one before it has ended and the prompt is back.
     script = [(["nacre shell; type help", "> "], lines[0][0] + "\r")]
     for (_, said), following in zip(lines, lines[1:] + [None]):
-        script.append(([said, "> "], following[0] + "\r" if following else None))
+        script.append(([said, "> "], following[0] + "\r" if following else "files /out\r"))
+    # What the shell sees of the three files, before the machine is ended, and then the files finished (`off`): the host reads
+    # the pool only after that.
+    tab = STD_JSONXF["tab"][4].decode().splitlines()
+    script += [(["pretty.json", "min.json", "tab.json", "> "], "show /out/tab.json\r"),
+               (tab + ["> "], "off\r"),
+               ([OFF_SAFE, "> "], None)]
     return {"bin/jsonxf": elf, "in/doc.json": doc, "in/small.json": STD_JSONXF_SMALL, "out/keep": b"kept\n"}, script
 
 
