@@ -455,16 +455,12 @@ unit variant or constant ESPIPE in crate libc`); more may follow in its `main.rs
 it does not know, and has almost no names there. **For a tool that names C constants itself, `libc` needs a Nacre module** (errno
 numbers, a few `fcntl`, `stat` and `seek` constants, and the types): an estimate of 300 to 500 lines in a new `src/unix/nacre/`
 beside the one `cfg` line that selects it, with the numbers taken from picolibc's headers (the C library Nacre ships, docs/design-posix.md 9;
-the 22 errno numbers the file layer uses are `posix-logic/src/errno.rs`). That is a question for the owner, later; no work has been done
-on it.
+the 22 errno numbers the file layer uses are `posix-logic/src/errno.rs`). The owner's decision (2027-01-01): the Nacre part of `libc` is not built; it waits until a tool that somebody wants needs it.
 
 **jsonxf 1.1.1** (MIT; `getopts`, `memchr`, `unicode-width`) is built unchanged (`rust-std/jsonxf`, a fresh lock on a runner), and the
 daily boot `x86-full-std-jsonxf` compares what it does with the same version, crate and lock built for Linux on the runner: byte
 for byte for the files, and the same text, line ends aside, for the console: a file read and written (`-i`, `-o`) pretty and minimised, its indent string (`-t`), its input as an argument (`-s`), the
-console's lines, and the error and exit code for a file it was not given. **There is no standard input for a program on Nacre**
-(`Stdin` says `Unsupported`; the one input a program has is `run --input FILE`, a file handle): `jsonxf` with no `-i` or `-s` reads
-standard input, so the boot leaves that out. Mapping the `input` handle to `Stdin` would be a change to `std`'s files, not to the
-kernel; it is not done. The words of an operating system error (`No such file or directory (os error 2)`) are glibc's, as `std` on
+console's lines, and the error and exit code for a file it was not given, and (10.3) its standard input, a file `run --input` hands over. The words of an operating system error (`No such file or directory (os error 2)`) are glibc's, as `std` on
 Linux says them, so that an error of a program reads the same.
 
 **When a program's files are on the disk.** The first boot of `x86-full-std-jsonxf` read the three files `jsonxf -o` had written as empty on
@@ -472,3 +468,29 @@ the host, though the shell listed them with the right sizes: the machine was end
 ends without `sync_all` has its files on the disk within 5 seconds (docs/design-posix.md, "no `fsync`"); a power cut before that can
 leave them empty or missing, as it can on Linux. The boot now lists and shows the files in the shell, has a second run of `jsonxf` read one
 of them, and finishes the files (`off`) before the host looks.
+
+### 10.3 Standard input (built 2027-01-01)
+
+The owner's decision: a Rust program reads what `run --input FILE` gives it. **What a C program gets today:** the input is a `FILE` handle named
+`input`, which the C library maps and opens by that name (`open("input")`, like any handed file); its `read(0)` is *not* the input but the
+console: `read` of descriptor 0 asks the console for a line (`posix/libc/src/fd.rs`, `read_console`), waits for one to be typed, gives 0
+at Ctrl-D on an empty line, `EINTR` at the interrupt key and `EIO` if the console is gone. `std` does both, in `rust-std/sys/stdio.rs`
+(no kernel, ABI, start block or shell change):
+
+- `Stdin::read` reads the `input` handle if the start block has a `FILE` of that name, opened once through the file layer (one of the 16
+  descriptors); its place is the descriptor's. A `--read` of a file named `input` beside `--input` is refused by the shell; without
+  `--input` such a `--read` would be taken for the input (the same name, and both are `FILE`s).
+- With none, it reads the console as C does, one call for at most 24 bytes of the line being typed (the console keeps the rest),
+  so a `read_line` comes back when a line is whole. Ctrl-D is the end, a console that was
+  taken back, a program with none, or a reply of 0 bytes that is not the end is `EIO`: never an end of file that is not the end. The
+  interrupt key (Ctrl-C) while the program waits for a line ends it with **130**, as the WebAssembly runner does (`Interrupted` would be
+  retried by `read_line`, `lines` and `read_to_end`, so Ctrl-C would do nothing).
+- A read of 0 bytes is 0 and does not wait for a line when it is `Stdin::read`; through `std`'s buffer (`read` on a `StdinLock`), a 0-byte
+  read with nothing buffered fills the buffer first, and on the console that waits for a line. The buffer of `Stdin` is std's usual 8 KiB (it was 0, which made `read_line` see an end).
+- The input is a memory object the shell made before the program began: nothing in it can end in the middle, and a file of a stick or of
+  the file service is not the input. A file that ends in the middle of a UTF-8 character gives `InvalidData` from `read_line`/`lines()`
+  (std's own check), and `read_to_end` gives the bytes.
+
+Boots: `x86-full-std-files` reads a 1 MiB input (a read of 0 bytes, of 1, the rest, and the end twice), `read_line` and `lines()`, an
+input cut in a character, and the console with a typed line and Ctrl-D; `x86-full-std-jsonxf` runs jsonxf with no `-i` on a 19 KB
+input and a small one, compared with the same version on the runner (the file byte for byte).
