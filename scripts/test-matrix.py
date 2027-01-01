@@ -7608,7 +7608,8 @@ def run_pearl_read(machine, name, log, timeout):
             drive = next((l.split()[0].rstrip(":") for l in unmarked(listed).splitlines() if "Nacre pool" in l), None)
             if not drive:
                 raise OSError(f"no drive name in the listing: {listed[-400:]!r}")
-            for line in (f"rename copied.txt {volume}r.txt", f"rename {volume}hello.txt h2.txt", f"rename {volume}hello.txt {volume}h3.txt"):
+            # (`full-pearl` writes the stick: a rename within it goes through there, so that the boot, which leaves the image as it was, does not ask it.)
+            for line in (f"rename copied.txt {volume}r.txt", f"rename {volume}hello.txt h2.txt", *((f"rename {volume}hello.txt {volume}h3.txt",) if machine["kernel"] == "full" else ())):
                 answered(line, ["one volume"] if "h3" not in line else [])
             answered("files", ["copied.txt"], absent=("r.txt", "h2.txt"))
             answered(f"files {volume}", ["hello.txt"], absent=("r.txt", "h2.txt", "h3.txt"))
