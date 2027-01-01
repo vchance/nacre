@@ -48,6 +48,22 @@ def input_most():
     return int(found.group(1)) << int(found.group(2))
 
 
+def doc_licence(tool):
+    """The licence text that docs/third-party.md quotes for `tool` (the block after "**The licence of TOOL**"), or None."""
+    with open(os.path.join(ROOT, "docs", "third-party.md"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(f"- **The licence of {tool}**"):
+            quoted = []
+            for after in lines[i + 1:]:
+                if after.strip().startswith(">"):
+                    quoted.append(after.strip()[1:].strip())
+                elif after.strip() and quoted:
+                    break
+            return " ".join(quoted) if quoted else None
+    return None
+
+
 def known_tools(inputs, most):
     """What is built of the known tools (scripts/known-tools.py, built by scripts/wasm-build.sh with ) and goes on the stick, by the names the
     stick has (8.3): hexyl as a compiled file (HEXYL.CWM) and, if the translator takes it, as the plain `.wasm` (HEXYL.WSM); jaq as a compiled file only
@@ -77,7 +93,13 @@ def known_tools(inputs, most):
     for tool, name in (("hexyl", "NOTE-HEX.TXT"), ("jaq", "NOTE-JAQ.TXT")):
         text = read(tool + ".notices")
         if b"===== " + tool.encode() + b": LICENSE" not in text:
-            raise SystemExit(f"stick-programs: {tool}.notices holds no licence file of {tool} itself")
+            # A crate's package need not hold the licence file (jaq's is at the top of its repository, not in the crate): the text that
+            # docs/third-party.md quotes for it, as the notice that goes with the program, and said to be so.
+            quoted = doc_licence(tool)
+            if not quoted:
+                raise SystemExit(f"stick-programs: {tool}.notices holds no licence file of {tool} itself, and docs/third-party.md quotes none")
+            text = (f"===== {tool}: licence (the crate's package holds no licence file; this is the text docs/third-party.md quotes, of the file "
+                    f"LICENSE-MIT of its repository) =====\n{quoted}\n\n").encode() + text
         texts[name] = text
     texts["SAMPLE.BIN"] = inputs["in/sample.bin"]
     texts["ORDERS.JSN"] = inputs["in/data.json"]
