@@ -20519,6 +20519,10 @@ def stack_checked(result):
     said = re.search(r"root: WRONG: \d+ of \d+ bytes of the stack have been used", log_text(result["log"]))
     if said:
         result["problems"].append(f"saw '{said.group(0)}'")
+    # Where the root task says how deep its first stack went (where the shell starts): three quarters of it at most.
+    deepest = re.search(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", log_text(result["log"]))
+    if deepest and int(deepest.group(1)) * 4 > int(deepest.group(2)) * 3:
+        result["problems"].append(f"the root task's stack went deeper than three quarters: {deepest.group(0)}")
     return result
 
 
