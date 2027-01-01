@@ -85,6 +85,8 @@ pub enum Refusal {
     Block,
     /// A new image file needs a size.
     NeedsSize,
+    /// A disk larger than [`DEVICE_MOST`]: the size.
+    TooLarge(u64),
 }
 
 impl std::fmt::Display for Refusal {
@@ -126,6 +128,7 @@ Nothing was written. Eject it the way Finder or Disk Utility does (not pulling i
             Refusal::TooSmall => f.write_str("the disk is too small"),
             Refusal::Block => f.write_str("the block size is not 512 or 4096"),
             Refusal::NeedsSize => f.write_str("a new image file needs --size-mib"),
+            Refusal::TooLarge(bytes) => write!(f, "it is {}: more than a stick is ({}); this program does not make a stick of a disk that large, which is more likely one of the person's drives", size_text(*bytes), size_text(DEVICE_MOST)),
         }
     }
 }
@@ -496,14 +499,22 @@ pub struct Facts {
     pub usb: Option<bool>,
     /// Known to have nothing mounted, or to have, or not known.
     pub mounted: Option<bool>,
+    /// What the system calls the disk (vendor and model), if it says: what tells the person which of their disks it is.
+    pub model: Option<String>,
     /// What it holds.
     pub contents: Contents,
 }
+
+/// The most a disk may be that this program makes a stick of: a stick is a few GiB to a few tens; a disk of a terabyte is somebody's drive.
+pub const DEVICE_MOST: u64 = 256 << 30;
 
 /// The refusals that need only the facts. Nothing overrides one but
 /// `overwrite`, which is only for an image file of our own making.
 pub fn refuse(facts: &Facts, overwrite: bool) -> Result<(), Refusal> {
     if facts.device {
+        if facts.bytes > DEVICE_MOST {
+            return Err(Refusal::TooLarge(facts.bytes));
+        }
         if facts.removable != Some(true) || facts.usb != Some(true) {
             return Err(Refusal::NotRemovable);
         }
@@ -536,11 +547,12 @@ pub fn typed_line(facts: &Facts) -> String {
 /// What the person is shown before they type.
 pub fn question(facts: &Facts, plan: &Plan) -> String {
     let mut text = format!(
-        "{}: {} ({} bytes), {}.\nIt holds:\n",
+        "{}: {} ({} bytes), {}{}.\nIt holds:\n",
         facts.name,
         size_text(facts.bytes),
         facts.bytes,
-        if facts.device { "a removable disk" } else { "an image file" }
+        if facts.device { "a removable disk attached by USB" } else { "an image file" },
+        facts.model.as_ref().map(|m| format!(", called \"{m}\" by the system")).unwrap_or_default()
     );
     for line in &facts.contents.lines {
         text.push_str(&format!("  {line}\n"));
@@ -807,6 +819,27 @@ fn probe_system(path: &Path) -> Probe {
     Probe::default()
 }
 
+/// What the system calls the disk at `path` (vendor and model), for the question; `None` if it does not say.
+#[allow(unused_variables)]
+fn model_system(path: &Path) -> Option<String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    {
+        let sys = |file: &str| std::fs::read_to_string(format!("/sys/block/{name}/device/{file}")).ok().map(|t| t.trim().to_string());
+        let text = [sys("vendor"), sys("model")].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        return (!text.is_empty()).then_some(plain(&text));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name = name.strip_prefix('r').unwrap_or(&name).to_string();
+        let info = output("diskutil", &["info", &format!("/dev/{name}")])?;
+        let value = info.lines().find_map(|line| line.trim().strip_prefix("Device / Media Name:")).map(|v| v.trim().to_string())?;
+        return (!value.is_empty()).then_some(plain(&value));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// What the system says of the disk at `path` (a canonical path: `/dev/sdb`,
 /// `/dev/disk4` or `/dev/rdisk4`).
 pub fn probe_device(path: &Path) -> Probe {
@@ -861,6 +894,8 @@ pub struct Options {
     pub device: bool,
     /// What the probe says of it. Ignored for an image file.
     pub probe: Probe,
+    /// What the system calls the disk (for the question only).
+    pub model: Option<String>,
     /// An existing image file may be written over.
     pub overwrite: bool,
     /// The size of an image file that does not exist yet.
@@ -897,6 +932,7 @@ impl Options {
             target,
             device: false,
             probe: Probe::default(),
+            model: None,
             overwrite: false,
             size_mib: None,
             esp_mib: None,
@@ -1102,6 +1138,7 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
         removable: if o.device { o.probe.removable } else { None },
         usb: if o.device { o.probe.usb } else { None },
         mounted: if o.device { o.probe.mounted } else { None },
+        model: if o.device { o.model.clone() } else { None },
         contents: inspect(&mut disk),
     };
     // An image file that this call made is not left behind when it is refused.
@@ -1403,6 +1440,7 @@ pub fn command(target: &str, flags: &[String]) -> Result<bool, String> {
         // macOS the raw disk is opened (no cache, whole sectors), `/dev/rdiskN`.
         o.target = raw_path(canonical.clone());
         o.probe = probe_system(&canonical);
+        o.model = model_system(&canonical);
         o.reprobe = Some(probe_system);
         o.terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     }
