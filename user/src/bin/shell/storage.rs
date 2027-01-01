@@ -866,11 +866,13 @@ pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static
 /// are one service for a copy within the pool, and two for a copy from a Pearl stick (`source` is its grant, `grant` the pool's): the
 /// rules that keep a file from being its own copy are for one service alone.
 pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
-    let mut source_session = open(source)?;
     let one_service = source == grant;
+    // The pool's name is asked for before the source is opened: a failure of it leaves nothing open.
+    let pool = if one_service { None } else { Some(prefix(grant)?) };
+    let mut source_session = open(source)?;
     let v_from = super::volumes::prefix(&mut source_session, source);
     let mut source = source_session;
-    let v = if one_service { v_from.clone() } else { prefix(grant)? };
+    let v = pool.unwrap_or_else(|| v_from.clone());
     // Who a failure is said for: the source until the first thing is asked of the destination.
     let mut on_source = true;
     let done = (|| {
