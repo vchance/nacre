@@ -58,6 +58,7 @@ impl Io for Server {
 fn the_keys_are_the_server_s_and_the_secret_is_gone() {
     let root = Node::root("nts root", Alg::P256);
     let leaf = root.leaf(&["time.test"], Alg::P256, |_| {});
+    #[allow(deprecated)] // no post-quantum groups: ours has none
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
