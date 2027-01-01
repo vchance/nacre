@@ -39,6 +39,7 @@ nacre-report = { path = "../report" }
 # (scripts/check-tls.py).
 nacre-tls = { path = "../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../tls/nacre-tls-provider" }
+nacre-nts = { path = "../tls/nacre-nts" }
 rustls = { version = "=0.23.49", default-features = false }
 # What our reader of policy files is compared with (docs/design-policy-file.md 6). Here and nowhere else.
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }

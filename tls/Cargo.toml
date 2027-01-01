@@ -8,7 +8,7 @@
 # `workspace = true`. The versions are those of the design's trial (docs/design-tls.md 12).
 [workspace]
 resolver = "3"
-members = ["nacre-tls-provider", "nacre-tls", "program"]
+members = ["nacre-tls-provider", "nacre-tls", "nacre-nts", "program"]
 
 
 [workspace.package]
@@ -18,6 +18,8 @@ publish = false
 
 [workspace.dependencies]
 aead = { version = "=0.6.1", default-features = false, features = ["alloc"] }
+# NTS only (nacre-nts). Its key schedule and MAC are wiped because the provider turns on `aes/zeroize` and `digest/zeroize`.
+aes-siv = { version = "=0.8.0", default-features = false, features = ["alloc", "zeroize"] }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 crypto-common = { version = "=0.2.2", default-features = false }
