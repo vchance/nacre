@@ -25,10 +25,16 @@ const WINDOWS: &str = "a machine that also runs Windows keeps local time there, 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct State {
     pub settings: Settings,
-    /// Minutes taken from the machine's clock to make the time, while it is
-    /// that clock set again by the settings.
-    taken: i16,
+    /// Whether the settings are the ones on the pool.
+    pub saved: bool,
+    /// Whether the file on the pool is there and was not understood.
+    pub damaged: bool,
+    /// Whether this start has a reading of the machine's clock that the
+    /// settings can be applied to.
+    machine: bool,
 }
+
+const NOT_WRITTEN: &str = "Nacre does not write the machine's clock: after daylight saving changes, Windows moves it when it next runs, and until then a start of Nacre with the new zone is an hour off";
 
 /// Where a reading came from, in words.
 fn where_from(source_of: u64) -> &'static str {
@@ -60,6 +66,7 @@ pub fn doubt(now: &Time) -> Option<&'static str> {
         source::ZONE => "the zone and the setting you gave are not checked",
         source::SET => "typed by hand",
         _ if now.standing == standing::DISAGREES_ZONED => "the battery clock and the firmware do not agree",
+        _ if now.standing == standing::DISAGREES_UNZONED => "zone not known, and the battery clock and the firmware do not agree: may be wrong",
         _ if firmware_zoned(now) => "the firmware gave a zone for it; nothing here has checked it",
         _ => "zone not known: may be hours off",
     })
@@ -74,40 +81,33 @@ fn reading(now: &Time) -> Reading {
     }
 }
 
-/// Makes the kernel's clock what the settings say. False if that waits for the
-/// next start.
-fn apply(state: &mut State, clock: u64) -> Result<bool, Failure> {
+/// Does to the kernel's clock what `date::change` says for the settings.
+fn apply(settings: Settings, clock: u64) -> Result<(), Failure> {
+    let failed = |_| Failure::Said("the clock could not be set: nothing was changed");
     let now = match time::now(clock) {
         Ok(now) => now,
-        Err(Error::NotReady) => return Ok(true),
-        Err(_) => return Err(Failure::Said("the clock could not be read")),
+        Err(Error::NotReady) => return Ok(()),
+        Err(_) => return Err(Failure::Said("the clock could not be read: nothing was changed")),
     };
-    let done = match date::change(reading(&now), now.zone, state.taken, state.settings) {
+    match date::change(reading(&now), now.zone, settings) {
         Change::Nothing => Ok(()),
-        Change::NextStart => return Ok(false),
-        Change::Zone(zone) => time::set_zone(clock, zone),
-        Change::Correct { shift, zone, taken } => {
+        Change::Zone(zone) => time::set_zone(clock, zone).map_err(failed),
+        Change::Correct { shift, zone } => {
             // Read again just before it is set, so that no time is lost.
-            let now = time::now(clock).map_err(|_| Failure::Said("the clock could not be read"))?;
+            let now = time::now(clock).map_err(failed)?;
             let wall = now.wall.saturating_add_signed(i64::from(shift) * 60 * NS as i64);
-            time::set_from(clock, wall, source::ZONE, None, Some(zone)).map(|()| state.taken = taken)
+            time::set_from(clock, wall, source::ZONE, None, Some(zone)).map_err(failed)
         }
-    };
-    done.map(|()| true).map_err(|_| Failure::Said("the clock could not be set"))
+    }
 }
 
 /// At the shell's start, with the settings as they were saved: applies them,
 /// and says in one line what is doubtful of the time.
 pub fn start(state: &mut State, clock: u64, out: &mut impl Write) -> core::fmt::Result {
-    if let Ok(now) = time::now(clock)
-        && now.source == source::ZONE
-        && state.settings.local == Some(true)
-    {
-        // This shell is not the first of this start: the clock was corrected.
-        state.taken = state.settings.zone.unwrap_or(0);
-    }
-    if apply(state, clock).is_err() {
-        writeln!(out, "time: the saved settings could not be applied")?;
+    state.machine = time::now(clock).is_ok_and(|now| matches!(reading(&now), Reading::Hardware | Reading::Corrected));
+    if apply(state.settings, clock).is_err() {
+        state.machine = false;
+        writeln!(out, "time: the saved zone and hardware settings could not be applied")?;
     }
     match time::now(clock) {
         Ok(now) => {
@@ -134,6 +134,9 @@ pub fn run(command: DateCommand, state: &mut State, clock: u64, https: bool, out
                 None => writeln!(out, "zone: not given, times are in UTC"),
             }
             .map_err(|_| Failure::Print)?;
+            if state.settings.local == Some(true) {
+                writeln!(out, "{NOT_WRITTEN}").map_err(|_| Failure::Print)?;
+            }
             Ok(false)
         }
         DateCommand::Hardware(None) => {
@@ -145,34 +148,36 @@ pub fn run(command: DateCommand, state: &mut State, clock: u64, https: bool, out
             writeln!(out, "the machine's clock keeps: {keeps}").map_err(|_| Failure::Print)?;
             Ok(false)
         }
-        DateCommand::Zone(Some(zone)) => {
-            state.settings.zone = zone;
-            changed(state, clock, out).map(|()| true)
-        }
-        DateCommand::Hardware(Some(local)) => {
-            state.settings.local = local;
-            changed(state, clock, out).map(|()| true)
-        }
+        DateCommand::Zone(Some(zone)) => change_to(state, Settings { zone, ..state.settings }, clock, out).map(|()| true),
+        DateCommand::Hardware(Some(local)) => change_to(state, Settings { local, ..state.settings }, clock, out).map(|()| true),
     }
 }
 
-/// After a setting changed: applies it and says what came of it.
-fn changed(state: &mut State, clock: u64, out: &mut impl Write) -> Result<(), Failure> {
-    let now_applies = apply(state, clock)?;
+/// Takes the new settings, applies them and says what came of it. If the clock
+/// cannot be set, the settings stay as they were.
+fn change_to(state: &mut State, settings: Settings, clock: u64, out: &mut impl Write) -> Result<(), Failure> {
+    let old = state.settings;
+    let before = time::now(clock).ok().map(|now| now.source);
+    apply(settings, clock)?;
+    state.settings = settings;
     let said = |out: &mut dyn Write| -> core::fmt::Result {
-        if !now_applies {
-            writeln!(out, "this start's time was worked out with what was said before: this takes effect at the next start")?;
+        let now = time::now(clock).ok();
+        if settings != old && before == Some(source::ZONE) {
+            writeln!(out, "the time itself was not changed: the machine's clock is read by this at the next start. If what was given before was a mistake, the time stays off by the difference until then (or date set)")?;
+        } else if settings.local != old.local && matches!(before, Some(source::SET | source::NETWORK | source::UNPROVEN)) {
+            writeln!(out, "the time set since the start stays: this is used at the next start")?;
         }
-        match (state.settings.zone, state.settings.local) {
+        match (settings.zone, settings.local) {
             (None, Some(true)) => writeln!(out, "local time needs the zone: date zone +01:00")?,
             (Some(_), None) => writeln!(out, "does this machine's clock keep local time (Windows) or UTC? date hardware local|utc")?,
+            (Some(_), Some(true)) => writeln!(out, "{NOT_WRITTEN}")?,
             _ => {}
         }
-        if let Ok(now) = time::now(clock) {
-            if firmware_zoned(&now) && state.settings.local == Some(true) {
+        if let Some(now) = now {
+            if firmware_zoned(&now) && settings.local == Some(true) {
                 writeln!(out, "the firmware gives a zone for this clock, so date hardware local is not applied")?;
             }
-            writeln!(out, "it is {}", Local(now.seconds(), state.settings.zone))?;
+            writeln!(out, "it is {}", Local(now.seconds(), settings.zone))?;
         }
         Ok(())
     };
@@ -222,10 +227,13 @@ fn set(state: &State, clock: u64, typed: u64, https: bool, out: &mut impl Write)
             Some(was) => writeln!(out, "the time was {}; it is now {}", Local(was.seconds(), zone), Local(seconds, zone))?,
             None => writeln!(out, "the time is now {}", Local(seconds, zone))?,
         }
-        if state.settings.local.is_some() && zone.is_some() {
+        let both = state.settings.local.is_some() && zone.is_some();
+        if both && state.saved && state.machine {
             writeln!(out, "a typed time is lost at the next start, which reads the machine's clock by your zone and setting")?;
+        } else if both {
+            writeln!(out, "a typed time is lost at the next start")?;
         } else {
-            writeln!(out, "a typed time is lost at the next start; date zone and date hardware local|utc make the next start right by itself")?;
+            writeln!(out, "a typed time is lost at the next start; date zone and date hardware local|utc say how that start reads the machine's clock")?;
         }
         if https {
             writeln!(out, "certificates' dates are checked against this time, and a time before the list of authorities in the system is refused by https")?;

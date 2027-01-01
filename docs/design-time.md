@@ -187,22 +187,25 @@ Proposed, additive (a 6.x minor), needing the owner's word:
   year, a few hundred KB compiled **(unverified)**. An old table is wrong only
   where a government has changed a rule since.
 
-**As built (stage 2).** `.nacre/time` on the pool holds a line a setting:
-`zone +01:00`, `hardware local` or `hardware utc`. The shell reads it at its
-start. The machine's clock is set again (source `ZONE`) only when both are
-said: with the zone alone it is shown in the zone and stays "may be hours
-off". Where the firmware gave a zone for the clock, `local` is not applied.
-Once the time has been set again, taking away the zone or the setting takes
-effect at the next start: the kernel takes no boot reading back. Where the
-pool cannot be written the setting holds until the next start, and the shell
-says so. `versions` and the file listings still show UTC.
+**As built (stage 2).** `.nacre/time` on the pool holds a first line `time 1`
+and a line a setting: `zone +01:00`, `hardware local` or `hardware utc`; a file
+that is not that is said to be damaged. The shell reads it at its start. The
+machine's clock is set again (source `ZONE`) **once in a start**, when the zone
+and what the clock keeps are first both said: with the zone alone the time is
+shown in the zone and stays "may be hours off". Where the firmware gave a zone
+for the clock, `local` is not applied. **A later change of either does not move
+the time**: it is shown in the new zone at once, saved, and the machine's clock
+is read by it at the next start, and the shell says so. Where the pool cannot
+be written the setting holds until the next start, and the shell says so.
+`versions` and the file listings still show UTC.
 
-**Around a change of daylight saving**, with `hardware local`: Windows moves the
-machine's clock, and until `date zone` is changed too Nacre's time is an hour
-wrong (`date zone +02:00`, which corrects at once). If Nacre is started after
-the change but before Windows has run, the clock still shows the old hour, and
-changing the zone then makes it wrong the other way until Windows moves it. A
-clock that keeps UTC has no such hour: only the shown time changes.
+**Daylight saving**, with `hardware local`. Nacre does not write the machine's
+clock: the other system (Windows) moves it when **it** next runs. While Nacre
+runs, `date zone` with the new zone keeps the time right and shows the new
+local time. A start of Nacre after Windows has moved the clock reads it rightly
+with the new zone. A start **between** the change and Windows' next run, with
+the new zone, is an hour off (with the old zone it is right). A clock that
+keeps UTC has none of this: only the shown time changes.
 
 ## 7. Machines
 

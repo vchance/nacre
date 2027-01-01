@@ -6754,12 +6754,19 @@ DATE_SCRIPTS = [
         (["date hardware local|utc", "it is 2027-03-01 16:0", " +02:00", "saved on the pool", "> "], "date hardware local\r"),
         (["it is 2027-03-01 14:0", " +02:00", "saved on the pool"], None),
     ]),
-    # Started again: the right local time with nothing typed.
+    # Started again: the right local time with nothing typed. A zone changed
+    # while running, here to one west of Greenwich, moves what is shown only.
     (DATE_RTC, [
         (["nacre shell; type help", "> "], "date\r"),
         (["2027-03-01 14:0", " +02:00", "from the machine's clock, read by your settings; set 1 time(s)", "the zone and the setting you gave are not checked", "> "],
-         "date set 2027-03-01 16:00:00\r"),
-        (["it is now 2027-03-01 16:00:00 +02:00", "which reads the machine's clock by your zone and setting"], None),
+         "date zone -03:00\r"),
+        (["the time itself was not changed", "it is 2027-03-01 09:0", " -03:00", "saved on the pool"], None),
+    ]),
+    # And the next start reads the machine's clock by it.
+    (DATE_RTC, [
+        (["nacre shell; type help", "> "], "date\r"),
+        (["2027-03-01 14:0", " -03:00", "set 1 time(s)", "> "], "date set 2027-03-01 16:00:00\r"),
+        (["it is now 2027-03-01 16:00:00 -03:00", "which reads the machine's clock by your zone and setting"], None),
     ]),
     # A clock that reads a year before the system's floor is none.
     (("-rtc", "base=2001-01-01"), [
@@ -6799,7 +6806,7 @@ def run_shell_date(machine, name, log, timeout):
         # Nothing is said of certificates where nothing fetches.
         if "certificates' dates" in text:
             found.append("a kernel with no network spoke of certificates")
-        if number == 2 and "time: 2027" in text:
+        if number in (2, 3) and "time: 2027" in text:
             found.append("the start doubted a time the settings had set")
         found += check_memory(text, machine["ram"])
         problems.extend(f"boot {number}: {p}" for p in found)

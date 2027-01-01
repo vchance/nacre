@@ -123,11 +123,18 @@ pub struct Settings {
     pub local: Option<bool>,
 }
 
+/// The file's first line: a file without it, an empty one too, is damaged.
+const FIRST: &str = "time 1";
+
 impl Settings {
-    /// Reads the file: a line a setting. `None` if a line is none of them.
+    /// Reads the file: `FIRST`, then a line a setting. `None` for anything else.
     pub fn read(text: &[u8]) -> Option<Settings> {
+        let mut lines = core::str::from_utf8(text).ok()?.lines();
+        if lines.next()? != FIRST {
+            return None;
+        }
         let mut settings = Settings::default();
-        for line in core::str::from_utf8(text).ok()?.lines() {
+        for line in lines {
             match line.split_once(' ')? {
                 ("zone", zone) => settings.zone = Some(parse_zone(zone)?),
                 ("hardware", "local") => settings.local = Some(true),
@@ -142,6 +149,7 @@ impl Settings {
 impl fmt::Display for Settings {
     /// The file.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{FIRST}")?;
         if let Some(zone) = self.zone {
             writeln!(f, "zone {}", Zone(zone))?;
         }
@@ -161,44 +169,38 @@ pub enum Reading {
     /// The same, and the firmware gave a zone, so the kernel has UTC already
     /// (by the firmware's word).
     FirmwareZoned,
-    /// The machine's clock, set again by these settings.
+    /// The machine's clock, already set again by settings in this start.
     Corrected,
     /// Typed, or from the network, or there is none.
     Other,
 }
 
-/// What is to be done to the kernel's clock so that it is as the settings say.
+/// What is to be done to the kernel's clock for the settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Nothing,
     /// Give or take away the zone; the time stays.
     Zone(Option<i16>),
     /// Set the time `shift` minutes from what it is, as the machine's clock
-    /// read with `zone`; `taken` is then what has been taken from that clock.
-    Correct { shift: i32, zone: i16, taken: i16 },
-    /// Nothing now: the time was worked out with what was said before.
-    NextStart,
+    /// read with `zone`.
+    Correct { shift: i32, zone: i16 },
 }
 
-/// `held` is the zone the kernel has; `taken` is how many minutes have been
-/// taken from the machine's clock to make the time (0 unless `Corrected`).
+/// `held` is the zone the kernel has.
 ///
-/// The machine's clock is set again only when both its keeping (`date
-/// hardware`) and the zone are said: with only one, nothing is known that was
-/// not known before.
-pub fn change(reading: Reading, held: Option<i16>, taken: i16, settings: Settings) -> Change {
-    let said = settings.local.zip(settings.zone);
-    match (reading, said) {
-        (Reading::Hardware | Reading::Corrected, Some((local, zone))) => {
-            let now = if local { zone } else { 0 };
-            let shift = i32::from(taken) - i32::from(now);
-            if reading == Reading::Corrected && shift == 0 && held == Some(zone) {
-                Change::Nothing
-            } else {
-                Change::Correct { shift, zone, taken: now }
-            }
+/// The machine's clock is set again **once in a start**, when both its keeping
+/// (`date hardware`) and the zone are first said: with only one, nothing is
+/// known that was not known before. After that **no setting moves the time**.
+/// A time already worked out is right across a change of daylight saving, and
+/// only the zone it is shown in is new; nothing tells that from a zone that was
+/// mistyped. The next start reads the machine's clock by what is saved. The
+/// kernel keeps the zone the time was worked out with.
+pub fn change(reading: Reading, held: Option<i16>, settings: Settings) -> Change {
+    match (reading, settings.local.zip(settings.zone)) {
+        (Reading::Hardware, Some((local, zone))) => {
+            Change::Correct { shift: if local { -i32::from(zone) } else { 0 }, zone }
         }
-        (Reading::Corrected, None) => Change::NextStart,
+        (Reading::Corrected, _) => Change::Nothing,
         _ if held != settings.zone => Change::Zone(settings.zone),
         _ => Change::Nothing,
     }
@@ -225,29 +227,63 @@ mod zone_tests {
 
     #[test]
     fn the_settings_file_is_read_back() {
-        let settings = Settings { zone: Some(-330), local: Some(true) };
-        assert_eq!(Settings::read(settings.to_string().as_bytes()), Some(settings));
-        assert_eq!(Settings::read(b""), Some(Settings::default()));
-        assert_eq!(Settings::read(b"zone here\n"), None);
+        for settings in [Settings { zone: Some(-330), local: Some(true) }, Settings::default()] {
+            assert_eq!(Settings::read(settings.to_string().as_bytes()), Some(settings));
+        }
+        assert_eq!(Settings::read(b""), None);
+        assert_eq!(Settings::read(b"zone +01:00\n"), None);
+        assert_eq!(Settings::read(b"time 1\nzone here\n"), None);
+    }
+
+    /// The machine's clock shows `clock` minutes of some day; a start reads it
+    /// with the settings; the answer is UTC in the same minutes.
+    fn start(clock: i32, settings: Settings) -> i32 {
+        match change(Reading::Hardware, None, settings) {
+            Change::Correct { shift, .. } => clock + shift,
+            _ => clock,
+        }
+    }
+
+    fn local(zone: i16) -> Settings {
+        Settings { zone: Some(zone), local: Some(true) }
     }
 
     #[test]
     fn the_machines_clock_is_corrected_once_and_only_when_both_are_said() {
         use Reading::{Corrected, FirmwareZoned, Hardware, Other};
-        let both = Settings { zone: Some(60), local: Some(true) };
-        let correct = |shift, taken| Change::Correct { shift, zone: 60, taken };
-        assert_eq!(change(Hardware, None, 0, both), correct(-60, 60));
-        assert_eq!(change(Corrected, Some(60), 60, both), Change::Nothing);
-        assert_eq!(change(Corrected, Some(120), 120, both), correct(60, 60));
+        let both = local(60);
+        assert_eq!(change(Hardware, None, both), Change::Correct { shift: -60, zone: 60 });
         let utc = Settings { local: Some(false), ..both };
-        assert_eq!(change(Hardware, None, 0, utc), correct(0, 0));
-        assert_eq!(change(Corrected, Some(60), 60, utc), correct(60, 0));
+        assert_eq!(change(Hardware, None, utc), Change::Correct { shift: 0, zone: 60 });
         let zone = Settings { local: None, ..both };
-        assert_eq!(change(Hardware, None, 0, zone), Change::Zone(Some(60)));
-        assert_eq!(change(Corrected, Some(60), 60, zone), Change::NextStart);
-        assert_eq!(change(FirmwareZoned, None, 0, both), Change::Zone(Some(60)));
-        assert_eq!(change(Other, Some(60), 0, Settings::default()), Change::Zone(None));
-        assert_eq!(change(Other, Some(60), 0, both), Change::Nothing);
+        assert_eq!(change(Hardware, None, zone), Change::Zone(Some(60)));
+        // Once corrected, nothing moves it: not the zone, not the keeping.
+        for settings in [local(120), utc, zone, Settings::default()] {
+            assert_eq!(change(Corrected, Some(60), settings), Change::Nothing);
+        }
+        assert_eq!(change(FirmwareZoned, None, both), Change::Zone(Some(60)));
+        assert_eq!(change(Other, Some(60), Settings::default()), Change::Zone(None));
+        assert_eq!(change(Other, Some(60), both), Change::Nothing);
+    }
+
+    #[test]
+    fn a_change_of_daylight_saving_while_running_keeps_the_time() {
+        // Started at 14:00 on the machine's clock, local, +01:00: 13:00 UTC.
+        let utc = start(14 * 60, local(60));
+        assert_eq!(utc, 13 * 60);
+        // The clocks change and the owner gives the new zone: UTC stays, and
+        // what is shown moves to 15:00.
+        assert_eq!(change(Reading::Corrected, Some(60), local(120)), Change::Nothing);
+        assert_eq!(utc + 120, 15 * 60);
+    }
+
+    #[test]
+    fn a_mistyped_zone_is_right_after_a_restart() {
+        // +03:00 for +02:00: UTC an hour early, and it stays so until the next
+        // start, which reads the machine's clock by the zone then saved.
+        assert_eq!(start(14 * 60, local(180)), 11 * 60);
+        assert_eq!(change(Reading::Corrected, Some(180), local(120)), Change::Nothing);
+        assert_eq!(start(14 * 60, local(120)), 12 * 60);
     }
 }
 

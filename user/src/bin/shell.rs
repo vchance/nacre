@@ -541,13 +541,17 @@ impl Jobs {
         }
         if self.files_there().is_ok() {
             let path = alloc::format!("{SHELLS}/{TIME_FILE}");
-            match storage::read_whole(FILES, &path, 256) {
-                Ok(None) => {}
-                Ok(Some(text)) => match Settings::read(&text) {
-                    Some(settings) => self.time.settings = settings,
-                    None => writeln!(self, "time: {path} cannot be read, so the zone and hardware settings are not in use")?,
-                },
-                Err(_) => writeln!(self, "time: {path} could not be read")?,
+            let read = storage::read_whole(FILES, &path, 256);
+            let settings = match &read {
+                Ok(Some(text)) => Settings::read(text),
+                _ => None,
+            };
+            if let Some(settings) = settings {
+                self.time.settings = settings;
+                self.time.saved = true;
+            } else if !matches!(read, Ok(None)) {
+                self.time.damaged = true;
+                writeln!(self, "time: /{path} is damaged or not understood: no zone or hardware setting is in use; give them again")?;
             }
         }
         let mut time = self.time;
@@ -560,7 +564,15 @@ impl Jobs {
     fn save_time(&mut self) -> Result<(), Refusal> {
         let text = alloc::format!("{}", self.time.settings);
         let saved = self.files_there().is_ok() && storage::replace(FILES, SHELLS, TIME_FILE, text.as_bytes()).is_ok();
-        let said = if saved { "saved on the pool" } else { "not saved (no file system that can be written): it holds until the next start" };
+        self.time.saved = saved;
+        let said = match (saved, core::mem::replace(&mut self.time.damaged, false)) {
+            (true, false) => "saved on the pool",
+            (true, true) => "saved on the pool, over the damaged file that was there",
+            (false, damaged) => {
+                self.time.damaged = damaged;
+                "not saved (no file system that can be written): it holds until the next start"
+            }
+        };
         writeln!(self, "{said}").map_err(|_| Refusal::Print)
     }
 
