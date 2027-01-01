@@ -222,9 +222,11 @@ marks, object, size, the commit that changed it and the one that made it
 (`files/src/changes.rs`). A side with no folder at its path has none. It looks at
 128 names at most, and stops at the service's drive reads as a listing does. With
 the top bit of the last word the one name given is answered whether or not it
-differs, and with a transaction in the bits below it "now" is read in that
-transaction, so that its commit answers `CONFLICT` if the name changed since. It
-needs `HISTORY`, `LIST` and `LOOKUP`, which no derived grant has.
+differs. With the bit below it too, the third word is a transaction: "now", the
+folder's path included, is read in it, so that its commit answers `CONFLICT` if
+the name or the path changed since, and what that notes counts against the
+transaction's limits. Paths are at most 1024 bytes and the one name holds no
+`/`. It needs `HISTORY`, `LIST` and `LOOKUP`, which no derived grant has.
 
 `PAST` says what a path from the folder named: with 0 first what it names now,
 then in each kept commit, one entry for each run of commits that name the same

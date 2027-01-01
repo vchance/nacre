@@ -46,7 +46,10 @@ Nothing of the disk format or of the kernel changes. In the file service:
    `COMMIT` is asked for, whether or not it succeeds, so one begun before
    `DERIVE` and committed during the run does not escape. `UNDERIVE`
    answers the filter. A filter says "yes" for keys never added, never "no" for
-   one that was: the shell says "may have".
+   one that was: the shell says "may have". A `REMOVE` or `RENAME` through a
+   handle without `REMOVE` adds nothing: it is refused. What remains: a grant
+   with `REMOVE` and without `LOOKUP` fills the filter by a request that names
+   nothing it can be shown, which is the safe side.
 3. `DERIVE` with `a` = 1 makes a **watch**, whose filter is of every change but
    those of **the session that asked**. `undo` writes through that one session.
    Any other writer, of the same grant or not, is noted.

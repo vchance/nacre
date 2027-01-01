@@ -376,7 +376,9 @@ pub mod op {
     /// and `LIST`.
     pub const GONE: u32 = 39;
     /// (folder, commit a, commit b or 0 for now, [`crate::changes::lengths`])
-    /// -> (entries, bytes, more, generation). The buffer going in: the path of
+    /// -> (entries, bytes, more, generation). With
+    /// [`crate::changes::IN_TXN`] in the last word the third is a
+    /// transaction, in which "now" is read. The buffer going in: the path of
     /// the folder in a, its path in b, the name to start after. Coming out:
     /// [`crate::changes::answer`]. The names of one folder that differ, and
     /// every folder, [`crate::changes::NAMES`] looked at most

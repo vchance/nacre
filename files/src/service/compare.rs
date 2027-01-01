@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use nacre_fs::{BlockDevice, DirEntry, Error, Fs, Handle, Kind, Rights};
 
 use super::{Derived, Session, Stop, kind_word, refuse, text};
-use crate::changes::{self, ENTRY_BYTES, Entry, Filter, HEAD_BYTES, NAMES, NO_PATH, ONLY, Side, TXN_MOST, TXN_SHIFT};
-use crate::proto::{BUFFER, OP_MASK, kind, op, status};
+use crate::changes::{self, ENTRY_BYTES, Entry, Filter, HEAD_BYTES, IN_TXN, NAMES, NO_PATH, ONLY, Side};
+use crate::proto::{BUFFER, OP_MASK, PATH_MAX, kind, op, status};
 
 /// Adds `keys` (`None`: a change that could not be keyed) to the transaction
 /// `txn`, or, with no transaction, to every watch that is not `session`'s own.
@@ -75,6 +75,15 @@ pub(super) fn note<D: BlockDevice>(fs: &mut Fs<D>, session: &mut Session, watche
             }
         }
         op::CREATE | op::REMOVE | op::RENAME => {
+            // Outside a transaction with nothing to add to, nothing is read.
+            if b == 0 && watches.iter().all(|watch| watch.others.is_none()) {
+                return;
+            }
+            // Refused for certain: it must not fill a filter by what cannot be
+            // looked up.
+            if operation != op::CREATE && session.handle(a).is_ok_and(|from| !from.rights().has(Rights::REMOVE)) {
+                return;
+            }
             // Of a rename: the folder and name it leaves, and where it goes.
             let first = if operation == op::RENAME { (d & 0xffff_ffff) as usize } else { input };
             let ends = [(a, buffer.get(..first)), (c, buffer.get(first..input))];
@@ -110,8 +119,9 @@ pub(super) fn note<D: BlockDevice>(fs: &mut Fs<D>, session: &mut Session, watche
     }
 }
 
-/// A folder of one side, if there is one at the path.
-fn folder<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, commit: u64, path: Option<&str>) -> Result<Option<Handle>, Stop> {
+/// A folder of one side, if there is one at the path, which is looked up in
+/// `view` so that a transaction notes what it leads through.
+fn folder<D: BlockDevice>(fs: &mut Fs<D>, view: Option<&mut nacre_fs::Txn>, dir: &Handle, commit: u64, path: Option<&str>) -> Result<Option<Handle>, Stop> {
     let Some(path) = path else { return Ok(None) };
     let top = match commit {
         0 => *dir,
@@ -125,7 +135,7 @@ fn folder<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, commit: u64, path: Optio
     if path.is_empty() {
         return Ok(Some(top));
     }
-    match fs.lookup(None, &top, path) {
+    match fs.lookup(view, &top, path) {
         Ok(found) if found.kind() == Kind::Dir => Ok(Some(found)),
         Ok(_) | Err(Error::NotFound | Error::NotDir) => Ok(None),
         Err(error) => Err(error.into()),
@@ -173,9 +183,10 @@ pub(super) fn compare<D: BlockDevice>(
         return refuse(status::DENIED);
     }
     let only = lengths & ONLY != 0;
-    let txn = lengths >> TXN_SHIFT & TXN_MOST;
+    let in_txn = lengths & IN_TXN != 0;
+    let (b, txn) = if in_txn { (0, b) } else { (b, 0) };
     // A transaction holds what is read in it: one name's worth, no walk.
-    if a == 0 || txn != 0 && !only {
+    if a == 0 || in_txn && (txn == 0 || !only) {
         return refuse(status::INVALID);
     }
     let asked = buffer[..input].to_vec();
@@ -183,6 +194,9 @@ pub(super) fn compare<D: BlockDevice>(
     let mut take = |length: u64| -> Result<Option<String>, Stop> {
         if length == NO_PATH {
             return Ok(None);
+        }
+        if length > PATH_MAX as u64 {
+            return refuse(status::TOO_LARGE);
         }
         let Some((first, after)) = rest.split_at_checked(length as usize) else {
             return refuse(status::INVALID);
@@ -193,12 +207,13 @@ pub(super) fn compare<D: BlockDevice>(
     let path_a = take(lengths & 0xffff)?;
     let path_b = take(lengths >> 16 & 0xffff)?;
     let after = take(lengths >> 32 & 0xffff)?.unwrap_or_default();
-    if after.len() > nacre_fs::format::NAME_MAX || only && after.is_empty() {
+    // The one name of `ONLY` is a name, not a path.
+    if after.len() > nacre_fs::format::NAME_MAX || only && (after.is_empty() || after.contains('/')) {
         return refuse(status::BAD_NAME);
     }
-    let was = folder(fs, &dir, a, path_a.as_deref())?;
-    let is = folder(fs, &dir, b, path_b.as_deref())?;
     let read = fs.device_reads();
+    let was = folder(fs, None, &dir, a, path_a.as_deref())?;
+    let is = folder(fs, view(session, txn, b)?, &dir, b, path_b.as_deref())?;
     let old = names(fs, None, was.as_ref(), &after, only)?;
     let new = names(fs, view(session, txn, b)?, is.as_ref(), &after, only)?;
     // A side whose page is full may have more: names past its last are not
