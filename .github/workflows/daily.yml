@@ -129,7 +129,7 @@ jobs:
         if: steps.wasm.outputs.wasm == 'true'
         run: |
           set -euo pipefail
-          WASI_SUITE="${{ steps.wasm.outputs.suite == 'true' && '1' || '' }}" scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
+          WASM_TOOLS="${{ steps.wasm.outputs.tools == 'true' && '1' || '' }}" WASI_SUITE="${{ steps.wasm.outputs.suite == 'true' && '1' || '' }}" scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
           echo "W1_DIR=$(tail -1 "$RUNNER_TEMP/w1-build.log")" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         if: steps.c.outputs.needed == 'true'
