@@ -543,8 +543,12 @@ const NETWORK_FILE: &str = "time-network";
 /// (`NACRE_TIME_SERVERS`: two names, or `none`). The tests' builds say `none`, so that nothing of theirs asks a public server.
 fn build_servers() -> Option<[&'static str; 2]> {
     // Kept in the image, so that what the build said is there to be read (`scripts/test-build-env.py`): a plain `full` has the first, a test's build the second.
-    static SAID: &str = if matches!(option_env!("NACRE_TIME_SERVERS"), None | Some("")) { "NACRE-TIME-SERVERS-DEFAULT" } else { "NACRE-TIME-SERVERS-SET" };
-    core::hint::black_box(SAID);
+    let said = match option_env!("NACRE_TIME_SERVERS") {
+        None => "NACRE-TIME-SERVERS-DEFAULT",
+        Some(text) if text.is_empty() => "NACRE-TIME-SERVERS-DEFAULT",
+        Some(_) => "NACRE-TIME-SERVERS-SET",
+    };
+    core::hint::black_box(said);
     match option_env!("NACRE_TIME_SERVERS") {
         None | Some("") => Some(SERVERS),
         Some(text) => {
@@ -572,7 +576,7 @@ struct NetTime {
 
 impl Default for NetTime {
     fn default() -> Self {
-        NetTime { on: true, servers: None, last: 0, damaged: false }
+        NetTime { on: true, servers: None, last: 0, damaged: false, retry: 0 }
     }
 }
 
