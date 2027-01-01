@@ -683,7 +683,10 @@ same test as the file service's largest:
 | Free at the start | The shell's budget | `--mem` gives at most |
 |---|---|---|
 | under 512 MiB | 16 MiB | what of the 16 is free |
-| 512 MiB or more (machines of 1 GiB and up) | 64 MiB | what of the 64 is free |
+| 512 MiB or more (machines of 1 GiB and up) | 64 MiB | what of the 64 is free, 56 MiB at most |
+
+`--mem` takes 64K to 56M: the shell's own use comes out of the same 64 MiB, so more never starts, and with `--input` and
+`--output` the most is about 52M. A start refused for memory says how much is free.
 
 The 48 MiB more are kept for programs asked for with `--mem`: those are paid
 from them first, and the others share the first 16 MiB, the shell's own use
