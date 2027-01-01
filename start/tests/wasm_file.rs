@@ -67,8 +67,14 @@ fn another_version_processor_or_kind_is_said() {
     assert!(compiled(&small).fits().unwrap_err().to_string().contains("32-bit Pulley"));
     let native = elf(200, COMPONENT, 0x3e, WASMTIME);
     assert!(compiled(&native).fits().unwrap_err().to_string().contains("(x86-64)"));
+    // A core module of the right version and processor fits, and is told from a component by the header alone.
     let module = elf(200, MODULE | PULLEY64, RISCV, WASMTIME);
-    assert_eq!(compiled(&module).fits(), Err(Misfit::Module));
+    assert_eq!(compiled(&module).fits(), Ok(()));
+    assert!(!compiled(&module).component);
+    assert!(compiled(&elf(200, COMPONENT | PULLEY64, RISCV, WASMTIME)).component);
+    // The other refusals hold for a module as they do for a component.
+    assert_eq!(compiled(&elf(200, MODULE | PULLEY64, RISCV, "47")).fits(), Err(Misfit::Version("47")));
+    assert!(matches!(compiled(&elf(200, MODULE | PULLEY32, RISCV, WASMTIME)).fits(), Err(Misfit::Processor(_))));
 }
 
 #[test]
@@ -150,4 +156,18 @@ fn a_version_longer_than_its_section_is_damage() {
 fn the_runner_is_pinned_to_the_version_this_file_names() {
     let manifest = include_str!("../../wasm/Cargo.toml");
     assert!(manifest.contains(&format!("version = \"={WASMTIME}.")), "wasm/Cargo.toml pins another Wasmtime");
+}
+
+#[path = "../../wasm/engine/src/kind.rs"]
+mod kind;
+
+#[test]
+fn a_component_is_told_from_a_module_by_the_eight_bytes() {
+    assert!(kind::is_component(b"\0asm\x0d\0\x01\0rest"));
+    assert!(kind::is_component(b"\0asm\x0d\0\x01\0"));
+    assert!(!kind::is_component(b"\0asm\x01\0\0\0rest"));
+    // Short, empty, another version of the component layer, another layer, not WebAssembly at all: none is a component.
+    for not in [&b""[..], b"\0asm", b"\0asm\x0d\0\x01", b"\0asm\x0e\0\x01\0", b"\0asm\x0d\0\x02\0", b"\0asm\x0d\x01\x01\0", b"\x7fELF\x0d\0\x01\0"] {
+        assert!(!kind::is_component(not), "{not:?}");
+    }
 }

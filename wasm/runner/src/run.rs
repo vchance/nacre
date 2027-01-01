@@ -47,6 +47,8 @@ fn main(argument: usize) {
     let code = match (setup(), arguments(start.as_ref(), &name), folders_but(start.as_ref(), &["component"]), component(start.as_ref())) {
         (Ok(engine), Ok(args), Ok(fs), Ok(bytes)) => match classify(bytes) {
             // The shell has said it in words; the engine below checks the version and the processor itself.
+            // A core module is taken by the header and the version, and is run by the next change (WASI 0.1); until then it is said plainly.
+            File::Compiled(made) if made.fits().is_ok() && !made.component => refuse(&name, "a compiled core module (WASI 0.1) is not run by this runner yet"),
             File::Compiled(made) if made.fits().is_ok() => {
                 // SAFETY: the file is trusted as a native program is: the person chose to run it, with these rights and no more.
                 unsafe { command(&engine, &name, bytes, args, &fs) }
