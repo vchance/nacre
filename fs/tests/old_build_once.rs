@@ -85,9 +85,7 @@ fn the_old_build_and_this_one_share_a_pool() {
     assert!(now[written.len()..].iter().all(|c| TimeKind::of_note(&c.note) == TimeKind::Unknown));
     let top = fs.root();
     let added = fs.lookup(None, &top, "from-old.txt").unwrap();
-    let mut got = [0; 64];
-    let read = fs.read(None, &added, 0, &mut got).unwrap();
-    assert_eq!(&got[..read], b"put by the old build\n");
+    assert_eq!(fs.read(None, &added, 0, 64).unwrap(), b"put by the old build\n");
     // And goes on writing.
     fs.set_time(stamp(99));
     fs.set_time_kind(TimeKind::Hand);
