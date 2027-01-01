@@ -3444,6 +3444,17 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         {
             writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
         }
+        // What one start of a machine says of how fast its screen is written.
+        if let Ok(([width, height, stride, bytes], [blank, copy])) = self.console.screen()
+            && bytes != 0
+        {
+            // Bytes in `copy` microseconds, as MiB a second.
+            let rate = bytes.saturating_mul(1_000_000) / copy.max(1) / (1 << 20);
+            writeln!(
+                self,
+                "console: screen {width}x{height} (stride {stride}, {bytes} bytes): blank {blank} us, copy {copy} us, {rate} MiB/s"
+            )?;
+        }
         // Where each Ctrl-C went: one that is kept came between a program's
         // prompt and its read.
         match self.console.interrupts() {

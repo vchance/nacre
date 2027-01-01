@@ -36,7 +36,7 @@ use ring::Guarded;
 use user::guarded;
 use user::stream::Mapped;
 use user::sync::Mutex;
-use user::terminal::{INTERRUPTS, PICTURES, STATS, STREAMS, TEXT, from_message, to_message};
+use user::terminal::{INTERRUPTS, PICTURES, SCREEN as SCREEN_PART, SCREEN_TIMES, STATS, STREAMS, TEXT, from_message, to_message};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, clock, console_write, create_notification, create_reply, delete,
     derive, interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
@@ -236,7 +236,17 @@ mod keyboard {
 /// The console's part of the screen, mapped write-combining and only written.
 struct Screen {
     format: Format,
+    /// The console's part in pixels.
+    width: usize,
+    height: usize,
+    /// Microseconds the blanking at the start took, and one copy of the whole
+    /// part from memory after it (docs/design-ui.md, stage 0).
+    times: [u64; 2],
 }
+
+/// One line's worth of pixels in memory, the source of the copy that is timed:
+/// all black, so that nothing is seen of it.
+static SOURCE: [u32; 1024] = [0; 1024];
 
 /// The most of a screen that is mapped: a larger one is left alone.
 const SCREEN_MOST: usize = 512 << 20;
@@ -286,10 +296,20 @@ impl Screen {
             scale: font::scale(to.width),
             layout: font::Layout::from_code(u64::from(to.layout)),
         };
-        format.blank(&mut Framebuffer, to.width.min(to.stride), to.height);
+        let (width, height) = (to.width.min(to.stride), to.height);
+        let started = clock();
+        format.blank(&mut Framebuffer, width, height);
+        let blanked = clock();
+        // Once more, the pixels read from memory: what showing another
+        // program's picture costs, apart from reading a picture that large.
+        format.tile(&mut Framebuffer, core::hint::black_box(&SOURCE[..]), width, height);
+        let times = [
+            blanked.saturating_sub(started) / 1000,
+            clock().saturating_sub(blanked) / 1000,
+        ];
         let columns = to.width / (font::WIDTH * format.scale);
         let rows = to.height / (font::HEIGHT * format.scale);
-        Ok((Screen { format }, columns, rows))
+        Ok((Screen { format, width, height, times }, columns, rows))
     }
 }
 
@@ -630,6 +650,10 @@ impl State {
                 PICTURES => [self.took.last / 1000, self.took.longest / 1000, self.took.count, 0],
                 TEXT => [self.messages, self.message_bytes, WAKES.load(Relaxed), 0],
                 STREAMS => self.batches,
+                SCREEN_PART => self.screen.as_ref().map_or([0; 4], |s| {
+                    [s.width, s.height, s.format.stride, s.width * s.height * 4].map(|n| n as u64)
+                }),
+                SCREEN_TIMES => self.screen.as_ref().map_or([0; 4], |s| [s.times[0], s.times[1], 0, 0]),
                 _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
             let _ = reply(from, &Message::new(STATS, words));

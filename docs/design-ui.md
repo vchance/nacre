@@ -438,6 +438,13 @@ kernel's five lines, on a runner, emulated, "which does not show a real screen's
 (`user/src/bin/console.rs:296-303`) and `stats` prints them (`docs/terminal.md:528-530`). **Stage 0 is to read those
 numbers on the laptop.** The laptop's resolution is not written down anywhere in the repository either.
 
+**As built (stage 0).** `stats` gives one line: the console's part of the screen (the kernel's strip is not in it), its
+pixels per line and bytes, the microseconds of the blanking at the start and of one more write of the whole part with
+the pixels read from memory, and that write's rate. It is in `stats`, not in `log`: `log` holds the kernel's lines only
+(`docs/terminal.md`). The source of the copy is one row of 1024 pixels, as the console's 1 MiB has no room for a
+picture; so the rate is the screen's, and a large picture read from memory may be slower. Stage 1 times the copy of
+`desk`'s own picture, which is the real case.
+
 Sizes, which are arithmetic:
 
 | Screen | Bytes a frame | At 60 frames a second, every pixel |

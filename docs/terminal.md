@@ -528,6 +528,15 @@ picture's own time) behind it. `stats` in the shell says how many pictures of
 half the screen's lines or more there have been, and how long the last and the
 longest took.
 
+**The screen's copy rate** (`docs/design-ui.md` stage 0). At its start the
+console times the blanking of its part of the screen and, right after, one more
+write of the whole part with the pixels read from memory. `stats` gives the part's
+width, height, pixels per line and bytes, both times in microseconds, and the
+copy's rate. The source of the copy is one row held in memory, as the console has
+no room for a picture of the screen's size: the figure is how fast the screen
+takes pixels, not how fast a large picture is read. The two add one screen's
+write to the start.
+
 **Scrollback** (screen only; a serial terminal has its own, and the kernel's
 strip has none). A line that scrolls off the top of the console's part is kept
 with its colours. **Shift+PageUp** and **Shift+PageDown** on the PS/2 keyboard

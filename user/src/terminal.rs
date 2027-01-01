@@ -30,6 +30,14 @@ pub const TEXT: u64 = 3;
 /// times the console took text from rings, the bytes of it, and the rings it
 /// has taken on and refused.
 pub const STREAMS: u64 = 4;
+/// In the first word of that request: the answer's words are instead the
+/// width and height in pixels of the console's part of the screen, its pixels
+/// per line and the bytes of its pixels; all 0 where there is no screen.
+pub const SCREEN: u64 = 5;
+/// In the first word of that request: the answer's words are instead the
+/// microseconds the blanking at the start took, and one copy of the whole
+/// part from memory right after it.
+pub const SCREEN_TIMES: u64 = 6;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -204,6 +212,15 @@ impl Client {
     /// and refused; for the lender.
     pub fn streams(&self) -> Result<[u64; 4], Failed> {
         self.counters(STREAMS)
+    }
+
+    /// The console's part of the screen ([`SCREEN`]: width, height, pixels
+    /// per line, bytes) and the microseconds its blanking and a copy of it
+    /// took ([`SCREEN_TIMES`]); for the lender.
+    pub fn screen(&self) -> Result<([u64; 4], [u64; 2]), Failed> {
+        let part = self.counters(SCREEN)?;
+        let [blank, copy, ..] = self.counters(SCREEN_TIMES)?;
+        Ok((part, [blank, copy]))
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {
