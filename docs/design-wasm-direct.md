@@ -371,6 +371,18 @@ files (made by `scripts/wasm-build.sh` and `rust-std.py` on a GitHub runner); **
 two builds. It declares `rerun-if-env-changed` for both (they change the image), and a release build fails in words if the
 feature is on and a path is not set. **[G]** about 80 lines. No Wasmtime source is compiled by the kernel's build.
 
+**As built in T3 (the owner's condition: no person and no second build supplies a value).** The image holds the **hashes**, not paths, as it holds
+those of the shipped libraries: `NACRE_WASM_RUNNER_SHA256` and `NACRE_WASM_TRANSLATE_SHA256`, both or neither, 64 lower-case digits each (a value of
+another form, or one without the other, fails the build: `const` checks in `shell/wasm_run.rs`). There is no feature `wasm`: a build without them
+says so in the image (`nacre-wasm: none;`) and refuses a `.wasm` with the words it always had (`nacre_start::wasm::PLAIN`); one with them says
+`nacre-wasm: runner=<digits>; translate=<digits>;`. Each hash is made **from the very file** that goes beside the image, in the same run: the
+matrix reads the runner and the translator once (`wasm_tool_files`), puts those bytes on the pool of `x86-full-translate-run` and hashes them for the
+kernel of that boot alone (`fullwasm`); `make_stick` refuses the hashes in any other kernel, and `laptop-stick.py` (whose builder keeps no
+`NACRE_*` variable, and whose check refuses the mark) never makes a stick that holds them, which `scripts/test-build-env.py` shows with a stray
+value in a dirty environment. A compiled component (`.cwasm`) is not touched: it runs from `/bin/wasm-run` in every build, as before.
+The command for copying the two files from a stick is **`wasm setup`** (the word `install` is the ESP's alone, `kernel/build.rs`).
+**Not yet built:** the release assembly that puts the two files beside a hashed image on an ordinary FAT32 stick.
+
 **How A would be built (for the record, if chosen).** The runner needs the pinned toolchain of `wasm/` (Rust 1.101, Wasmtime 48),
 the translator the patched `std` (`scripts/rust-std.py`, nightly, `-Z build-std`): neither should run inside `kernel/build.rs`, which
 builds the small programs itself. So a **feature `wasm` of the kernel, off by default**, and two paths taken from the environment
