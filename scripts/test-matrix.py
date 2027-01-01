@@ -7586,7 +7586,7 @@ def run_pearl_read(machine, name, log, timeout):
             until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$")
             until(r"files: a block outside the stick's partition was refused$")
             time.sleep(3.5)
-            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            listed = answered("volumes", ["Pearl, USB stick", "read-only" if machine["kernel"] == "full" else "read and write"])
             volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
             if not volume:
                 raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
@@ -7670,7 +7670,7 @@ def run_pearl_read(machine, name, log, timeout):
                 raise OSError(f"the stick was not plugged in again: {said_plug!r}")
             until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$", 2)
             time.sleep(3.5)
-            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            listed = answered("volumes", ["Pearl, USB stick", "read-only" if machine["kernel"] == "full" else "read and write"])
             found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
             if not found:
                 raise OSError(f"no Pearl volume in the listing after the stick was plugged in again: {listed[-400:]!r}")
@@ -8739,7 +8739,7 @@ def run_pearl_boot(machine, name, log, timeout):
                 return said
 
             def volume_of():
-                listed = answered("volumes", ["Pearl, USB stick"])
+                listed = answered("volumes", ["Pearl, USB stick", "read and write"])
                 found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
                 if not found:
                     raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
@@ -8811,10 +8811,17 @@ def run_pearl_nvme(machine, name, log, timeout):
     make_old_pool(disk, dict(LAPTOP_OLD_FILES))
     print(f"{name}: the drive and its pool were made in {time.monotonic() - began:.0f} s", flush=True)
     def whole_disk():
+        # The drive is about a terabyte and sparse: what it holds, and where, is what is summed.
         digest = hashlib.sha256()
         with open(disk, "rb") as f:
-            while chunk := f.read(16 << 20):
-                digest.update(chunk)
+            for start, stop in data_extents(disk, 0, LAPTOP_SECTORS):
+                digest.update(f"{start}-{stop}:".encode())
+                f.seek(start)
+                left = stop - start
+                while left:
+                    chunk = f.read(min(left, 16 << 20))
+                    digest.update(chunk)
+                    left -= len(chunk)
         return digest.hexdigest()
 
     before = whole_disk()
@@ -9009,7 +9016,7 @@ def run_pearl_cycles(machine, name, log, timeout):
                 until(served, cycle)
                 time.sleep(3.5)
                 if cycle == 1:
-                    listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+                    listed = answered("volumes", ["Pearl, USB stick", "read-only" if machine["kernel"] == "full" else "read and write"])
                     volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
                     if not volume:
                         raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")

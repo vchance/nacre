@@ -148,8 +148,18 @@ The kernel's `BUILD.txt` says the image check passed. Both artifacts are kept th
 
 ### 2. Make the stick, and look at what is shown before anything is typed
 
-**Unplug every other external disk and stick first**: the boot sticks made before, and the large external drive. Plug in only the spare stick (nothing on
-it matters: it is erased).
+**Prepare two things first**, in the folder `pearl/`:
+
+- `pearl/NACRE.CFG`: the options file of the laptop's earlier boot stick. Copy it from that stick's `EFI/BOOT/NACRE.CFG` **before that stick is unplugged** and
+  before the spare one is put in (`cp /Volumes/STICKNAME/EFI/BOOT/NACRE.CFG pearl/NACRE.CFG`; the name is in `diskutil list`). It must hold the lines the
+  laptop needs to start with its keyboard (for example `usb-keyboard=N`, N the keyboard's port) and nothing else; a line the laptop does not need is left out.
+  Without the keyboard line the boot shows no typing (`x86-full-pearl-boot` shows that the option is read only from this file).
+- `pearl/files`: a folder whose files are put into the Pearl pool of the new stick, to be read back. Make it with `mkdir pearl/files` and
+  `echo "a file of the Pearl stick" > pearl/files/hello.txt` (step 4 reads `hello.txt`), and a few small files more if wanted.
+
+**Unplug every other external disk and stick**: the boot sticks made before, and the large external drive. Plug in only the spare stick (nothing on it
+matters: it is erased). **If the Mac says "The disk you inserted was not readable by this computer" with Initialize, Ignore or Eject: choose Ignore or Eject, never
+Initialize** (Initialize erases it, and is not what this program does).
 
     diskutil list external physical                       # the stick, as the system names it: /dev/diskN, its size, its partitions
     diskutil unmountDisk /dev/diskN                        # if anything of it is mounted
@@ -170,10 +180,15 @@ anything but a terminal (a piped line). **Then it shows**, and asks for one type
     To go on, type exactly:  disk4 29.8 GiB ERASE
 
 **Compare** the name, the size and the model with the stick in the hand (and with `diskutil list`), and with what was unplugged: if any of them is not
-the spare stick, type nothing. The line has to be typed whole; anything else writes nothing. At its end the program reads the stick back and says
-"finished and read back", then ejects exactly this disk.
+the spare stick, type nothing. The line has to be typed whole; anything else writes nothing. If the stick already holds a Pearl partition the program says so
+(it may be somebody's files). At its end the program reads the stick back and says "written and read back", and then ejects exactly this disk. **Do not pull the stick out before it says
+"Ejected: finished, you can pull it out."** (until then what the stick holds in its own cache may not be on it). If it says "NOT ejected", run the
+`diskutil eject /dev/diskN` it names, and pull the stick only after that.
 
 ### 3. Copy the stick before anything boots from it
+
+This and step 5 each copy the whole stick: the Mac needs room for two copies of its size (the stick's size is in the question of step 2) beside what it has.
+Plug the large external drive in again only after step 2. If the Mac puts up the "not readable" dialog again, choose Ignore or Eject, never Initialize.
 
     diskutil unmountDisk /dev/diskN                        # the system mounts the boot volume when the stick is put in again
     sudo dd if=/dev/rdiskN of=pearl/before.img bs=1m       # reads only
@@ -187,7 +202,7 @@ files the pool already has. `files` lists them with their sizes; pick one of abo
 
 Boot from the stick. At the shell:
 
-    volumes                              # the pool (read only) and the stick: "PEARL-XXXX  Pearl, USB stick  read-only: a Pearl stick is not written yet"
+    volumes                              # the pool (read only) and the stick: "PEARL-XXXX  Pearl, USB stick  read and write"; a stick that says "read-only: ..." is not to be written to, and the reason follows
     files PEARL-XXXX:                    # what mkstick put in: hello.txt and the others
     show PEARL-XXXX:hello.txt            # read
     files                                # the pool's files, and their sizes: pick BIG, and A and B
@@ -215,10 +230,12 @@ Nothing of the stick is mounted or written by these commands. Unmount the boot v
     pearl/tool/nacre-fs check pearl/after.img            # the Pearl partition of a whole-disk copy is read: clean, no errors
     pearl/tool/nacre-fs ls pearl/after.img
     pearl/tool/nacre-fs cat pearl/after.img t1.bin | wc -c           # the size `files` showed for BIG on the laptop
-    cmp -n $((65*1024*1024)) pearl/before.img pearl/after.img           # the table and the boot partition (1 MiB and 64 MiB): no difference
+    cmp <(head -c 20 20 12 61 79 80 81 701 33 98 100 204 250 395 398 399 400 702(65*1024*1024)) pearl/before.img) <(head -c 20 20 12 61 79 80 81 701 33 98 100 204 250 395 398 399 400 702(65*1024*1024)) pearl/after.img)    # the table and the boot partition (1 MiB and 64 MiB)
     cmp <(tail -c 1048576 pearl/before.img) <(tail -c 1048576 pearl/after.img)    # and the last mebibyte (the second table)
 
-Every file that was said "copied" and the ones `eject` called safe are there, **whole**, with the content they were copied with; `t2.bin` is A's or B's
+If the two copies differ in the first 65 MiB, that is not yet a fault of Nacre: the Mac may have written the boot volume between the stick being put
+in and the unmount, so that a difference is looked at with the files of the boot volume (`EFI/BOOT/BOOTX64.EFI` must be the kernel of step 1, by `shasum`), not taken as
+the program's. Every file that was said "copied" and the ones `eject` called safe are there, **whole**, with the content they were copied with; `t2.bin` is A's or B's
 whole (B's, if its copy said "copied"). If the Mac mounts the stick between 4 and 5 the boot volume may be written by the Mac (`.fseventsd`, `.Spotlight`):
 compare the copies taken with nothing mounted, as above.
 

@@ -557,6 +557,9 @@ pub fn question(facts: &Facts, plan: &Plan) -> String {
     for line in &facts.contents.lines {
         text.push_str(&format!("  {line}\n"));
     }
+    if facts.contents.lines.iter().any(|line| line.to_lowercase().contains("pearl")) {
+        text.push_str("It already holds a Pearl partition: that may be somebody's files, and they will be lost.\n");
+    }
     text.push_str(&format!(
         "Everything on it will be erased. It will become: a boot partition of {} and a Pearl partition of {}.\n\
          To go on, type exactly:  {}\n> ",

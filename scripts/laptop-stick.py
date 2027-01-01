@@ -664,6 +664,8 @@ def check_pearl_image(image, matrix):
     problems = matrix.pearl_problems(image, True)
     if problems:
         raise Refused("; ".join(problems))
+    if image.count(NVME_OFF_OPTIONS.encode()) != 0 or image.count(NO_BUILT_IN) != 1:
+        raise Refused("the image holds boot options compiled into it (the options are the stick's file alone), or does not say that it holds none")
     for mark in (READ_ONLY_MARK, b"nacre-gate: none;", b"nacre-gate: "):
         if image.count(mark) != 1:
             raise Refused(f"{mark.decode()!r} is not in the image exactly once")
