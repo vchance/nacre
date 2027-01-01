@@ -210,9 +210,10 @@ fn define(linker: &mut Linker<State>) -> Result<()> {
 /// # Safety
 /// `bytes` must be a file made by our compiler tool (`nacre_wasm_engine::config`, Pulley), or one a person chose to trust: Wasmtime runs it
 /// as native code is run, with all the rights of the program, and checks nothing of it (docs/design-wasm-programs.md section 1).
-pub unsafe fn load_module(engine: &Engine, bytes: &[u8], host: Host) -> Result<Started> {
-    // SAFETY: the caller's: the file is trusted as a native program is.
-    let module = unsafe { Module::deserialize(engine, bytes)? };
+pub unsafe fn load_module(engine: &Engine, bytes: &'static [u8], host: Host) -> Result<Started> {
+    // SAFETY: the caller's: the file is trusted as a native program is, and it is not copied: the engine runs from these very bytes, which the
+    // caller keeps mapped and unwritten for as long as the module lives (the contract of `deserialize_raw`; see `host::load`).
+    let module = unsafe { Module::deserialize_raw(engine, core::ptr::NonNull::from(bytes))? };
     check(&module)?;
     let mut linker = Linker::<State>::new(engine);
     define(&mut linker)?;
