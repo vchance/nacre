@@ -1060,21 +1060,26 @@ impl Jobs {
         }
         let _ = self.out.flush();
         self.watched = true;
-        let watching = derive(CONSOLE, SEND | GRANT, LENT);
         let _ = self.console.reset();
         let _ = wait_until(self.interrupt, 0, 0);
-        if let Ok(endpoint) = watching {
-            if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
-                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
-            }
-            let _ = delete(endpoint);
-        }
+        self.watch_keys();
         let done = work(self);
         self.watched = false;
         // The watch goes, and so does a key pressed as the command ended.
         let _ = self.console.reset();
         let _ = wait_until(self.interrupt, 0, 0);
         done
+    }
+
+    /// Has Ctrl-C signal `interrupt`. A reset of the console takes this away:
+    /// what resets it within a command calls this again.
+    fn watch_keys(&mut self) {
+        if let Ok(endpoint) = derive(CONSOLE, SEND | GRANT, LENT) {
+            if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
+                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
+            }
+            let _ = delete(endpoint);
+        }
     }
 
     /// Refuses what is about to be done if Ctrl-C was typed in the command

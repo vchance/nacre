@@ -183,6 +183,7 @@ fn why(failed: Failed) -> &'static str {
         Failed::Status(status::TOO_LARGE) => "a path there is longer than the file system takes",
         Failed::NoRoom => "the pool has not room enough",
         Failed::Unknown => "who else wrote there is not known",
+        Failed::NoShelf => "a file is called .nacre: rename it",
         Failed::Stopped => "interrupted",
         Failed::Status(status::DENIED) => "not allowed",
         Failed::Status(_) => "the file system refused it",

@@ -141,6 +141,10 @@ does:
    a ring.
 3. **Changed** files (also after their move back), **replaced** and **removed**
    files get the content of `b`. A file that keeps no versions is not replaced.
+   Each is written in the shell's own folder, `.nacre/undo-<object>`, and
+   renamed into its place in the transaction that removes what it replaces: a
+   machine that stops leaves nothing half written among the person's files. What
+   it leaves in `.nacre` is removed when the next undo begins.
 4. **Made files** are removed, last, and **none if any rename back or content
    of steps 1 to 3 was left**, whatever the reason.
 5. **Made folders** are removed, deepest first, only if empty by then.
