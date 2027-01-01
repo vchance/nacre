@@ -388,8 +388,8 @@ that adds one is read before it is let in. The proc-macros and their helpers (`s
 
 ## The official WASI test suite (test programs, not code of Nacre's)
 
-`scripts/wasi-testsuite.py` downloads the prebuilt `wasm32-wasip1` tests of the assemblyscript and C directories of
-<https://github.com/WebAssembly/wasi-testsuite> (Apache-2.0) for the boot `x86-full-wasm-testsuite`, in the daily run only.
+`scripts/wasi-testsuite.py` downloads the prebuilt `wasm32-wasip1` tests of the assemblyscript, C and Rust directories of
+<https://github.com/WebAssembly/wasi-testsuite> (Apache-2.0) for the boots `x86-full-wasm-testsuite` and `x86-full-wasm-testsuite-rust`, in the daily run only.
 They are run as test input by the WebAssembly runner, never built into Nacre or its programs, and none is kept in the repository.
 The commit is named in the script (a commit names its whole tree) and the SHA-256 of every file is in its table: a file that is
 not the one in the table ends the run before anything of it is compiled. The download uses no token and no secret, and the

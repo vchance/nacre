@@ -10252,8 +10252,8 @@ def run_wasm_wasi1(machine, name, log, timeout):
 
 # The tests of the official WASI test suite (scripts/wasi-testsuite.py: assemblyscript and C, `wasm32-wasip1`) that do not pass on Nacre yet:
 # test name: (what kind of failure, why). The kinds are those `run_wasm_testsuite` gives: "not typed", "no environment", "not compiled",
-# "refused", "exit status", "standard output". A test that fails in another way than listed is red, a test that fails and is not listed is
-# red, and a listed test that passes is red (take it off): the list only shrinks. An entry may have a third word that the test's part of the log must
+# "refused", "exit status", "standard output", "skipped" (it says it skips itself and ends with 0). A test that fails in another way than listed is red, a test that fails and is not listed is
+# red, and a listed test that passes is red (take it off): the list only shrinks. An entry may have a third word (or a tuple of them) that the test's part of the log must
 # say, so that another failure of the same kind does not hide behind it. `testsuite_untyped` must change when the shell gets an escape for a
 # double quote or the runner an environment: those four tests are never run, and cannot tell. (Until then no test of the suite has more than one variable.)
 TESTSUITE_EXPECTED_FAILURES = {
@@ -10268,13 +10268,39 @@ TESTSUITE_EXPECTED_FAILURES = {
     "clock_gettime-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused", "asked for the time of day, which no program is given yet"),
 }
 
+# The Rust tests of the suite that do not pass yet (the same kinds and reasons), from the first table of their boot.
+# (b) Left out on purpose.
+LINKS_LEFT_OUT = "links and symbolic links are left out on purpose: path_link, path_symlink and path_readlink answer notsup (docs/design-wasm-programs.md part 5, \"Refused with an errno\")"
+TIMES_LEFT_OUT = "no times are set or known: a filestat has 0 for each, and fd_filestat_set_times and path_filestat_set_times answer notsup (part 5); the test subtracts times"
+TESTSUITE_RUST_EXPECTED_FAILURES = {
+    "dangling_symlink": ("refused", LINKS_LEFT_OUT, ("src/bin/dangling_symlink.rs:8:60", "code: 58")),
+    "nofollow_errors": ("refused", LINKS_LEFT_OUT, ("src/bin/nofollow_errors.rs:9:53", "code: 58")),
+    "path_exists": ("refused", LINKS_LEFT_OUT, ("src/bin/path_exists.rs:30:56", "code: 58")),
+    "readlink": ("refused", LINKS_LEFT_OUT, ("src/bin/readlink.rs:9:53", "code: 58")),
+    "symlink_create": ("refused", LINKS_LEFT_OUT, ("src/bin/symlink_create.rs:11:53", "code: 58")),
+    "symlink_filestat": ("refused", LINKS_LEFT_OUT, ("src/bin/symlink_filestat.rs:33:51", "code: 58")),
+    "symlink_loop": ("refused", LINKS_LEFT_OUT, ("src/bin/symlink_loop.rs:7:58", "code: 58")),
+    "path_link": ("refused", LINKS_LEFT_OUT, ("src/bin/path_link.rs:88:10", "code: 58")),
+    "path_symlink_trailing_slashes": ("refused", LINKS_LEFT_OUT, ("src/bin/path_symlink_trailing_slashes.rs:7:9", "got NOTSUP")),
+    "fd_filestat_set": ("refused", TIMES_LEFT_OUT, ("src/bin/fd_filestat_set.rs:38:20", "attempt to subtract with overflow")),
+    "path_filestat": ("refused", TIMES_LEFT_OUT, ("src/bin/path_filestat.rs:54:20", "attempt to subtract with overflow")),
+    "path_open_preopen": ("refused", "the rights of the folder lack PATH_LINK_SOURCE (and PATH_READLINK, PATH_SYMLINK and the two that set times), because links and times are left out (part 5)", ("src/bin/path_open_preopen.rs:51:9", "PATH_LINK_SOURCE")),
+    "interesting_paths": ("refused", "`..` anywhere in a path is notcapable, even one that stays inside the folder (part 5 and the `path.rs` rule: a path cannot leave its folder)", ("src/bin/interesting_paths.rs:33:6", "opening a file with \"..\" in the path: Errno { code: 76")),
+    "path_rename": ("refused", "a folder is never taken over by a rename, not even an empty one (`exist`; design part 4, \"A rename over a file is whole\"); over a folder that holds something the test wants `notempty`", ("src/bin/path_rename.rs:38:63", "renaming a directory: Errno { code: 20")),
+    # The test skips itself and ends with 0: a skip is never a pass.
+    "truncation_rights": ("skipped", "the rights of the folder do not include PATH_FILESTAT_SET_SIZE, so the test says it is skipping; given it, the test truncates after dropping FD_FILESTAT_SET_SIZE from the inheriting rights, where `path_open` answers notcapable. To be decided", "implementation doesn't support setting file sizes, skipping"),
+    # (a) Faults of the runner, each to be fixed in a small follow-up (wasm/engine/src/wasi1.rs).
+    "fd_readdir": ("refused", "FAULT: a WASI 0.1 listing gives `.` and `..` and the test wants them, and the `d_ino` of `.` and of a file equal to the `filestat`'s; the design (part 5) says the listing has none, to be changed; about 60 lines in fd_readdir, its host tests and the design", ("src/bin/fd_readdir.rs:75:5", "expected two entries in an empty directory")),
+    "fstflags_validate": ("refused", "FAULT: the calls that set times answer notsup before they check the flags (MTIM with MTIM_NOW, then ATIM with ATIM_NOW, are inval); about 15 lines in wasi1.rs and the link", "src/bin/fstflags_validate.rs:24:5"),
+}
+
 TESTSUITE = "/bin/suite"
 
 
-def testsuite_cases(folder):
+def testsuite_cases(folder, langs=("assemblyscript", "c")):
     """The tests in `folder` (`suite/` of scripts/wasm-build.sh), in order: (language, name, its JSON as a dict, compiled or the reason it is not)."""
     cases = []
-    for lang in ("assemblyscript", "c"):
+    for lang in langs:
         here = os.path.join(folder, "suite", lang)
         names = sorted({os.path.splitext(n)[0] for n in os.listdir(here) if n.endswith((".cwasm", ".refused"))})
         for name in names:
@@ -10311,8 +10337,16 @@ def wasm_testsuite_machine():
     machine = shell_files_machine()
     machine["command"] = machine["command"] + ["-cpu", "max"]
     return dict(machine, name="x86-full-wasm-testsuite", runner=run_wasm_testsuite, timeout=900, what="testsuite", wasm=True, suite=True,
-                entropy=("seed", "generator"),
+                entropy=("seed", "generator"), langs=("assemblyscript", "c"), expected=TESTSUITE_EXPECTED_FAILURES, fs_dir="fs-tests.dir", slash="/",
                 note="the official WASI 0.1 tests (assemblyscript and C, a pinned commit): each passes or is on the list of what does not, which only shrinks")
+
+
+def wasm_testsuite_rust_machine():
+    """The Rust tests of the same suite (`tests/rust/testsuite/wasm32-wasip1`, 46 modules: the calls of WASI 0.1 on files and folders), as
+    `wasm_testsuite_machine` runs the others, with their own list. Their folder is given as typed without a slash (`--write fs-tests.dir`):
+    they look for a preopened folder whose name is exactly their argument."""
+    return dict(wasm_testsuite_machine(), name="x86-full-wasm-testsuite-rust", langs=("rust",), expected=TESTSUITE_RUST_EXPECTED_FAILURES,
+                fs_dir="rust-fs-tests.dir", slash="", note="the official WASI 0.1 tests in Rust (files and folders, a pinned commit): each passes or is on the list, which only shrinks")
 
 
 def run_wasm_testsuite(machine, name, log, timeout):
@@ -10323,12 +10357,12 @@ def run_wasm_testsuite(machine, name, log, timeout):
             raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh (WASI_SUITE=1)")
         with open(os.path.join(folder, "wasm-run"), "rb") as f:
             files = {"bin/wasm-run": f.read()}
-        cases = testsuite_cases(folder)
+        cases = testsuite_cases(folder, machine["langs"])
         for lang, case, _, why in cases:
             if why is None:
                 with open(os.path.join(folder, "suite", lang, case + ".cwasm"), "rb") as f:
                     files[f"bin/suite/{lang}/{case}.cwasm"] = f.read()
-        base = os.path.join(folder, "suite", "fs-tests.dir")
+        base = os.path.join(folder, "suite", machine["fs_dir"])
         for here, _, names in os.walk(base):
             for n in names:
                 with open(os.path.join(here, n), "rb") as f:
@@ -10346,7 +10380,7 @@ def run_wasm_testsuite(machine, name, log, timeout):
             continue
         if testsuite_untyped(described):
             continue
-        line = "run --mem 12M " + "".join(f"--write /{d} " for d in described.get("dirs", [])) + f"{TESTSUITE}/{lang}/{case}.cwasm"
+        line = "run --mem 12M " + "".join(f"--write {machine['slash']}{d} " for d in described.get("dirs", [])) + f"{TESTSUITE}/{lang}/{case}.cwasm"
         line += "".join(" " + shell_word(a) for a in described.get("args", []))
         typed.append(line)
     for n, line in enumerate(typed):
@@ -10396,29 +10430,33 @@ def run_wasm_testsuite(machine, name, log, timeout):
             results[case] = ("exit status", f"{said[-1] if said else 'none'}, not {want}")
         elif "stdout" in described and described["stdout"] not in part:
             results[case] = ("standard output", f"does not say {described['stdout']!r}")
+        elif re.search(r"\bskipping\b", part):
+            # A test that says it skips itself and ends with 0 has tested nothing.
+            results[case] = ("skipped", (re.findall(r"[^\n]*\bskipping\b[^\n]*", part) or ["?"])[0][:160])
         else:
             results[case] = ("pass", "")
     passing = sum(kind == "pass" for kind, _ in results.values())
     print(f"wasi-testsuite: {passing} of {len(results)} pass; the others:", flush=True)
     for case, (kind, why) in results.items():
         if kind != "pass":
-            print(f"wasi-testsuite:   {case}: {kind}: {why}" + ("   (on the list)" if case in TESTSUITE_EXPECTED_FAILURES else ""), flush=True)
+            print(f"wasi-testsuite:   {case}: {kind}: {why}" + ("   (on the list)" if case in machine["expected"] else ""), flush=True)
     spec = importlib.util.spec_from_file_location("wasi_testsuite", os.path.join(os.path.dirname(os.path.abspath(__file__)), "wasi-testsuite.py"))
     table = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(table)
-    if len(results) != table.wasm_count():
-        problems.append(f"{len(results)} tests were found, and the pinned commit has {table.wasm_count()}")
+    wanted = table.wasm_count(*machine["langs"])
+    if len(results) != wanted:
+        problems.append(f"{len(results)} tests were found, and the pinned commit has {wanted}")
     for case, (kind, why) in results.items():
-        listed = TESTSUITE_EXPECTED_FAILURES.get(case)
+        listed = machine["expected"].get(case)
         if kind != "pass" and listed is None:
             problems.append(f"the test {case} fails and is not on the list: {kind}: {why}")
         elif kind == "pass" and listed is not None:
             problems.append(f"the test {case} passes and is on the list of failures ({listed[1]}): take it off")
         elif listed is not None and listed[0] != kind:
             problems.append(f"the test {case} is on the list as `{listed[0]}` ({listed[1]}) and now fails as `{kind}`: {why}")
-        elif listed is not None and len(listed) > 2 and listed[2] not in parts.get(case, ""):
-            problems.append(f"the test {case} fails as listed, but its part of the log does not say `{listed[2]}`")
-    for case in TESTSUITE_EXPECTED_FAILURES:
+        elif listed is not None and len(listed) > 2 and any(t not in parts.get(case, "") for t in ((listed[2],) if isinstance(listed[2], str) else listed[2])):
+            problems.append(f"the test {case} fails as listed, but its part of the log does not say all of `{listed[2]}`")
+    for case in machine["expected"]:
         if case not in results:
             problems.append(f"{case} is on the list of failures, and the pinned commit has no such test")
     if "WRONG" in text:
@@ -20400,7 +20438,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
