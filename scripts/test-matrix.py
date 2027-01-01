@@ -8094,6 +8094,69 @@ def run_posix(machine, name, log, timeout):
     return text, problems
 
 
+def wasm_large_machine():
+    """Two components held at once, each with no `--mem`, on the machine whose shell has 64 MiB (1 GiB of RAM): each is given 8 MiB,
+    counted as asked (paid from the extra 48 MiB first). Red if the automatic 8 MiB were not counted as asked."""
+    return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-wasm-large", runner=run_wasm_large, timeout=900, what="cli", wasm=True,
+                note="two components held at once with no --mem, on the shell of 64 MiB: each has 8 MiB, counted as --mem is")
+
+
+def run_wasm_large(machine, name, log, timeout):
+    """One boot of `wasm_large_machine`: the runner and the component on the pool, and two that pause."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            runner = f.read()
+        with open(os.path.join(folder, "cli.cwasm"), "rb") as f:
+            component = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, {"bin/wasm-run": runner, "bin/cli.cwasm": component})
+
+    def pausing(n):
+        # The host waits for the whole line: Ctrl-] typed while the program is writing takes the console from it, and its write fails.
+        return ([], ("wait", lambda: log_text(log).count("cli: pausing") >= n))
+
+    script = [
+        (["nacre shell; type help", "> "], "run /bin/cli.cwasm pause\r"),
+        pausing(1),
+        ([], "\x1d"),
+        (["console taken back", "is still running", "> "], "run /bin/cli.cwasm pause\r"),
+        pausing(2),
+        ([], "\x1d"),
+        (["console taken back", "2 is still running", "> "], "list\r"),
+        (["running:", "> "], "end 1\r"),
+        (["ended 1", "> "], "end 2\r"),
+        (["ended 2", "> "], "stats\r"),
+        (["programs: 2 started, 2 ended, 0 refused", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if "the memory this shell has for programs not asked for" in text or "no room to start it" in text:
+        problems.append("a component with no --mem was refused for room: its 8 MiB was not counted as asked")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    return text, problems
+
+
 def wasm1_machine(smash=False):
     """The WebAssembly runner, part 2a (docs/design-wasm-programs.md): `w1` is read from the pool and run once, and says what the
     clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
@@ -17529,7 +17592,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
