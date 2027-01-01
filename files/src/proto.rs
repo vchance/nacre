@@ -495,6 +495,16 @@ pub mod mark {
     pub const NEVER_PURGE: u64 = 2;
 }
 
+/// A length of `COMPARE` that says the side has no path.
+pub const NO_PATH: u64 = 0xffff;
+
+/// How many bytes of the buffer a `COMPARE` brings, by its fourth word: the
+/// lengths of the two paths (or [`NO_PATH`]) and of the name after them.
+fn compare_input(word: u64) -> u64 {
+    let of = |length: u64| if length == NO_PATH { 0 } else { length };
+    of(word & 0xffff) + of(word >> 16 & 0xffff) + (word >> 32 & 0xffff)
+}
+
 /// How many bytes of the buffer a request brings, which the service copies
 /// out before it looks at them. `None` for a request that says more than
 /// the buffer holds.
@@ -505,7 +515,7 @@ pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
         op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::LIST_STAT | op::DERIVE | op::PAST | op::GONE => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
         op::WRITE | op::APPEND | op::MAP_STORE => d,
-        op::COMPARE => crate::changes::input_len(d),
+        op::COMPARE => compare_input(d),
         _ => 0,
     };
     usize::try_from(bytes).ok().filter(|&bytes| bytes <= BUFFER)

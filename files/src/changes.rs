@@ -72,8 +72,7 @@ pub fn object_key(object: u64) -> u64 {
     hash(&[b"o", &object.to_le_bytes()])
 }
 
-/// A length of `COMPARE` that says the side has no path.
-pub const NO_PATH: u64 = 0xffff;
+pub use crate::proto::NO_PATH;
 /// In `COMPARE`'s last word: the name given is the only one looked at, and it
 /// is answered whether or not it differs.
 pub const ONLY: u64 = 1 << 63;
@@ -93,12 +92,6 @@ pub const ENTRY_BYTES: usize = 72;
 pub fn lengths(a: Option<&str>, b: Option<&str>, name: &str) -> u64 {
     let of = |path: Option<&str>| path.map_or(NO_PATH, |path| path.len() as u64);
     of(a) | of(b) << 16 | (name.len() as u64) << 32
-}
-
-/// How many bytes of the buffer a `COMPARE` with that word brings.
-pub fn input_len(word: u64) -> u64 {
-    let of = |length: u64| if length == NO_PATH { 0 } else { length };
-    of(word & 0xffff) + of(word >> 16 & 0xffff) + (word >> 32 & 0xffff)
 }
 
 /// What one side of an entry is.
