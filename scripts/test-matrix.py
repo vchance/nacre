@@ -8809,8 +8809,14 @@ def run_pearl_nvme(machine, name, log, timeout):
     problems = []
     laptop_disk(disk)
     make_old_pool(disk, dict(LAPTOP_OLD_FILES))
-    with open(disk, "rb") as f:
-        before = hashlib.sha256(f.read()).hexdigest()
+    def whole_disk():
+        digest = hashlib.sha256()
+        with open(disk, "rb") as f:
+            while chunk := f.read(16 << 20):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    before = whole_disk()
     trace = os.path.join(OUT, name + "-trace.txt")
     with contextlib.suppress(FileNotFoundError):
         os.remove(trace)
@@ -8842,9 +8848,8 @@ def run_pearl_nvme(machine, name, log, timeout):
         problems.append(f"QEMU's trace holds no commands: {seen}")
     if seen["write"] or seen["flush"]:
         problems.append(f"THE DRIVE WAS SENT WRITES OR FLUSHES: {seen}")
-    with open(disk, "rb") as f:
-        if hashlib.sha256(f.read()).hexdigest() != before:
-            problems.append("THE DRIVE CHANGED")
+    if whole_disk() != before:
+        problems.append("THE DRIVE CHANGED")
     print(f"{name}: the drive was sent {seen['admin']} admin commands and {seen['read']} reads, {seen['write']} writes, {seen['flush']} flushes", flush=True)
     return said, problems
 
