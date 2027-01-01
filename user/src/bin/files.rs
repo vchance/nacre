@@ -41,6 +41,10 @@ user::program!(main);
 
 /// The service does not group durable commits (`wiring::UNGROUPED`).
 static UNGROUPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Test only, in `full-crash`: set by a write of bytes that begin `END.ANS!`, which this program answers and then ends
+/// (the client's next copy into the buffer meets memory that the revoke has taken away).
+#[cfg(feature = "usb-crash-test")]
+static END_AFTER_ANSWER: AtomicBool = AtomicBool::new(false);
 
 fn main(argument: usize) {
     // What the root task put in the table, before the library hands the
@@ -1019,6 +1023,10 @@ impl<D: BlockDevice + Clone> Server<D> {
                     println!("files: ending, as the test asks");
                     user::exit();
                 }
+                #[cfg(feature = "usb-crash-test")]
+                if label & proto::OP_MASK == op::WRITE && self.private[..input].starts_with(b"END.ANS!\n") {
+                    END_AFTER_ANSWER.store(true, Ordering::Relaxed);
+                }
                 let began = clock();
                 // The same, for the storage driver: the root task ends it
                 // while this write goes on, so that the write meets the end.
@@ -1513,7 +1521,13 @@ fn run_service<D: Rewirable>(
             server.end_orphaned_grants();
         }
         match server.serve(answer, slot, label, words) {
-            Served::Replied => {}
+            Served::Replied => {
+                #[cfg(feature = "usb-crash-test")]
+                if END_AFTER_ANSWER.load(Ordering::Relaxed) {
+                    println!("files: ending after the answer, as the test asks");
+                    user::exit();
+                }
+            }
             Served::Held => {
                 // Not answered: the call stays bound to `answer`.
                 let Some(next) = server.fresh(true) else { return Err(Error::Invalid) };
