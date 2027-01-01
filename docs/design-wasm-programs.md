@@ -448,8 +448,8 @@ is not is named, all of it at once, in one line (`the module asked for `env::x`,
 |---|---|
 | Console, arguments | `fd_write`, `fd_read` on 0, 1 and 2; `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get` (empty); `proc_exit` (a code above 255 is 255) |
 | Folders | `fd_prestat_get`, `fd_prestat_dir_name` (the folders of `--read` and `--write`, from fd 3, in order), `path_open`, `fd_close`, `fd_read`, `fd_pread`, `fd_write`, `fd_pwrite`, `fd_seek`, `fd_tell`, `fd_readdir`, `fd_filestat_get`, `path_filestat_get`, `fd_filestat_set_size`, `fd_allocate` (growth only), `fd_sync`, `fd_datasync`, `fd_advise` (accepted, no effect), `fd_renumber`, `fd_fdstat_get`, `fd_fdstat_set_flags` (`append` only), `fd_fdstat_set_rights` (narrows only), `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_rename` |
-| Time, waiting, numbers | `clock_time_get` and `clock_res_get` of the monotonic clock; `poll_oneoff` (clock subscriptions wait on the runner's own pause, which the interrupt key ends; a descriptor is ready at once, and standard input is taken as ready: its read then waits); `sched_yield`; `random_get` (see below) |
-| Refused with an errno | `clock_*` of the time of day (`notsup`, and **one line to the person at the first ask**: "this program asked for the time of day, which no program is given yet"), of the CPU clocks (`notsup`); `fd_filestat_set_times`, `path_filestat_set_times`, `path_link`, `path_symlink`, `path_readlink`, `proc_raise` (`notsup`); `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` (`notsock` for a descriptor that is there, `badf` for one that is not: there is no network for WebAssembly) |
+| Time, waiting, numbers | `clock_time_get` and `clock_res_get` of the monotonic clock; `poll_oneoff` (clock subscriptions wait on the runner's own pause, which the interrupt key ends; a descriptor is ready at once, and standard input is taken as ready: its read then waits); `sched_yield` |
+| Refused with an errno | `random_get` (`notsup`, one line at the first ask, see below); `clock_*` of the time of day (`notsup`, and **one line to the person at the first ask**: "this program asked for the time of day, which no program is given yet"), of the CPU clocks (`notsup`); `fd_filestat_set_times`, `path_filestat_set_times`, `path_link`, `path_symlink`, `path_readlink`, `proc_raise` (`notsup`); `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` (`notsock` for a descriptor that is there, `badf` for one that is not: there is no network for WebAssembly) |
 
 **What holds.** Every pointer, length and iovec is checked before use (`fault`, or `inval` for more than 1,024 iovecs), never a fault of the
 runner. A path goes down from its folder: `..` and a leading `/` are `notcapable`, `.nacre` is not there. A folder given for reading is
@@ -459,11 +459,11 @@ widens nothing (the folder decides). The times in a `filestat` are 0: *not known
 tables are limited (`wasi1_link.rs`: 128 MiB of linear memory in all, 8 memories, 8 tables, a million elements each), so that too much is a
 `memory.grow` of -1 or a refusal to start, not the runner running out.
 
-**`random_get` is not for secrets.** Nacre has no random generator a program may be given yet (the secret generator belongs to stage 2 of
-the permission file, which is not approved). `random_get` gives the same numbers as `wasi:random/insecure`, anyone can predict them, and the
-person is told once, at the first call: "this program asked for random numbers; it is given numbers anyone can predict, not for secrets".
-Rust's `HashMap` takes its keys from it, so most Rust tools say that line. **Owner's decision if this is not wanted: refuse `random_get`
-(most Rust tools then stop).**
+**`random_get` is `notsup`, for now.** WASI 0.1 promises good random numbers there and a module cannot tell a predictable answer from a good
+one, so none is given: a key or a password made from predictable numbers would be guessable, and a printed line does not repair that. Nacre
+has no generator a program may be given (the secret generator belongs to stage 2 of the permission file, which is not approved). The person
+is told once, at the first call. **Tools that insist on random numbers (Rust's `HashMap` does) stop; the owner decides whether programs may
+be given the real generator.** The answer is in one place (`RANDOM_GIVEN` in `wasi1.rs`).
 
 **Tests.** `start/tests/wasm_wasi1.rs` (a hostile guest over a service in memory), `start/tests/wasm_file.rs` (headers), and the boot
 `x86-full-wasm-wasi1` (a module of `wasm-guests/wasi1` built for `wasm32-wasip1`, and one that asks for what it is not given).

@@ -200,9 +200,13 @@ fn time() {
         say("process time", clock_time_get(2, 1, &mut t));
         say("a clock that is not one", clock_time_get(77, 1, &mut t));
     }
-    let mut seed = std::collections::HashMap::new();
-    seed.insert(1, 2);
-    println!("w1: a map: {}", seed[&1]);
+    // Random numbers are not given (`std`'s `HashMap` would stop the program: it insists on them).
+    let mut buf = [0u8; 8];
+    // SAFETY: `buf` is ours.
+    unsafe {
+        say("random numbers", random_get(buf.as_mut_ptr(), 8));
+        say("random numbers again", random_get(buf.as_mut_ptr(), 8));
+    }
 }
 
 fn main() {

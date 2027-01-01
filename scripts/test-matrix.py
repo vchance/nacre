@@ -9447,10 +9447,11 @@ def run_wasm_wasi1(machine, name, log, timeout):
         (["w1: argument 2: [7]", "exited with code 7", "> "], f"{folders} fs\r"),
         (WASI1_FS + ["exited with code 0", "> "], f"{run} hostile\r"),
         (WASI1_HOSTILE + ["exited with code 0", "> "], f"{run} time\r"),
-        # One line to the person at the first ask for the time of day, one for the first random numbers, and the answers.
+        # One line to the person at the first ask for the time of day, one for the first random numbers (notsup both), and the answers.
         (["w1: monotonic: ok", "w1: monotonic moves: true", "wasi1.cwasm: this program asked for the time of day, which no program is given yet",
           "w1: time of day: 58", "w1: time of day again: 58", "w1: process time: 58", "w1: a clock that is not one: 28",
-          "wasi1.cwasm: this program asked for random numbers", "w1: a map: 2", "exited with code 0", "> "], f"{run} sleep\r"),
+          "wasi1.cwasm: this program asked for random numbers, which no program is given yet", "w1: random numbers: 58",
+          "w1: random numbers again: 58", "exited with code 0", "> "], f"{run} sleep\r"),
         (["w1: slept at least 60 ms: true", "exited with code 0", "> "], f"{folders} std\r"),
         (['w1: std read /in/a: Ok("first line")', "w1: std write /out/w: true", 'w1: std read /out/w: "via std"', "w1: std write /in/x: true",
           "w1: std list /in: 3", "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
@@ -9476,8 +9477,8 @@ def run_wasm_wasi1(machine, name, log, timeout):
         problems.append("saw 'WRONG'")
     if "w1: bad started" in text:
         problems.append("a module that asks for what it is not given was started")
-    if text.count("asked for the time of day") != 1:
-        problems.append("the line for the time of day is not said exactly once (by the one run that asks, at its first ask)")
+    if text.count("asked for the time of day") != 1 or text.count("asked for random numbers") != 1:
+        problems.append("the lines for the time of day and for random numbers are not said exactly once each (by the one run that asks, at its first ask)")
     if re.search(r"w1: [^\n]*secret[^\n]*: ok", text):
         problems.append("a line of the module says it reached the secret folder")
     problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
