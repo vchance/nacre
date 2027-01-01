@@ -3368,7 +3368,8 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
         writeln!(self, "console take-backs: {taken_back}")?;
-        writeln!(self, "compiled programs sealed: {}, writes refused: {}", self.sealed, self.write_refused)?;
+        let (sealed, refused) = (self.sealed, self.write_refused);
+        writeln!(self, "compiled programs sealed: {sealed}, writes refused: {refused}")?;
         // What is left of this program's own table of capabilities: what each helper the shell starts must give back (`translate`, `wasm_run.rs`).
         writeln!(self, "capability places free: {}", free_places())?;
         if let Some((bytes, hash, nanoseconds)) = self.runner {
