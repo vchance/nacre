@@ -571,6 +571,7 @@ fn a_changed_or_missing_medium_ends_the_disk() {
 }
 
 #[test]
+#[cfg(not(feature = "strict-attention"))]
 fn the_reset_this_driver_asked_for_may_be_told_once() {
     let mut d = disk();
     d.pipe().reset_attention = true;
@@ -585,6 +586,19 @@ fn the_reset_this_driver_asked_for_may_be_told_once() {
     d.pipe().fault(opcode::READ_10, Fault::CswTag);
     d.pipe().fault(opcode::READ_10, Fault::Sense(6, 0x28, 0));
     assert_eq!(fails(&mut d, 0), Error::Changed);
+}
+
+/// The Pearl write build (`strict-attention`): the reset this driver asked for is not passed once; its attention ends the disk like any other, so a
+/// medium changed in a reader that does not re-enumerate cannot come back under the same pin. Run by name in CI (`ci-parts.py`).
+#[cfg(feature = "strict-attention")]
+#[test]
+fn in_the_strict_build_the_reset_this_driver_asked_for_ends_the_disk_too() {
+    let mut d = disk();
+    d.pipe().reset_attention = true;
+    d.pipe().fault(opcode::READ_10, Fault::CswTag);
+    assert_eq!(fails(&mut d, 0), Error::Changed);
+    // And what follows stays ended.
+    assert!(d.info().is_none());
 }
 
 #[test]

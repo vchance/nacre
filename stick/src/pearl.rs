@@ -6,8 +6,8 @@
 //! parses a hostile stick.
 
 /// The words of the page, in order: the magic, the first block, the blocks, the
-/// disk's blocks, the bytes of a logical block. The page is zero beyond them.
-pub const WORDS: usize = 5;
+/// disk's blocks, the bytes of a logical block, whether the table marks the partition read only (0 or 1). The page is zero beyond them.
+pub const WORDS: usize = 6;
 /// Tells a page that `usbread` wrote from one that it did not.
 pub const MAGIC: u64 = 0x5045_4152_4c53_5449;
 /// The first word of the page when the stick is not a Pearl stick: the root task then gives up what only a Pearl
@@ -29,6 +29,8 @@ pub struct Report {
     pub total: u64,
     /// The bytes of a logical block.
     pub logical: u64,
+    /// The table marks the partition read only: nothing is written to it (`nacre_fat::Place::read_only`).
+    pub read_only: bool,
 }
 
 /// Why a report is not used.
@@ -48,12 +50,16 @@ pub enum Refused {
     Unaligned,
     /// Under [`LEAST_BYTES`].
     Small,
+    /// A word that is no flag.
+    Flag,
+    /// For a write pin: the partition reaches the table's room at the disk's end, or the table marks it read only.
+    NotWritable,
 }
 
 impl Report {
     /// The words of the page.
     pub fn words(&self) -> [u64; WORDS] {
-        [MAGIC, self.start, self.blocks, self.total, self.logical]
+        [MAGIC, self.start, self.blocks, self.total, self.logical, u64::from(self.read_only)]
     }
 
     /// The report in `words`, not yet checked.
@@ -61,7 +67,10 @@ impl Report {
         if words[0] != MAGIC {
             return Err(Refused::Magic);
         }
-        Ok(Report { start: words[1], blocks: words[2], total: words[3], logical: words[4] })
+        if words[5] > 1 {
+            return Err(Refused::Flag);
+        }
+        Ok(Report { start: words[1], blocks: words[2], total: words[3], logical: words[4], read_only: words[5] == 1 })
     }
 
     /// Whether the partition is one to make a range of: inside the disk and
@@ -95,6 +104,20 @@ impl Report {
         }
         Ok(())
     }
+
+    /// Whether a pin that may write can be asked for: [`Report::check`], and the table does not mark the partition read only, and it ends before
+    /// the backup table at the disk's end (33 blocks of 512 bytes, bounded here from the disk's own size and not from anything `usbread` says
+    /// of the table's usable blocks). What root only reads from `usbread` and trusts it for: that the entry is of type Pearl, the only one of
+    /// its type, and overlaps no other (`docs/design-pearl-sticks.md` 7.1, (a) 3).
+    pub fn check_writable(&self) -> Result<(), Refused> {
+        self.check()?;
+        let backup = (33 * 512u64).div_ceil(self.logical);
+        let end = self.start.checked_add(self.blocks).ok_or(Refused::Past)?;
+        if self.read_only || end > self.total.saturating_sub(backup) {
+            return Err(Refused::NotWritable);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -102,14 +125,14 @@ mod tests {
     use super::*;
 
     fn good() -> Report {
-        Report { start: 2048, blocks: 1 << 20, total: 1 << 22, logical: 512 }
+        Report { start: 2048, blocks: 1 << 20, total: 1 << 22, logical: 512, read_only: false }
     }
 
     #[test]
     fn a_good_report_passes_and_round_trips() {
         assert_eq!(good().check(), Ok(()));
         assert_eq!(Report::from_words(&good().words()), Ok(good()));
-        let big = Report { start: 256, blocks: 1 << 16, total: 1 << 20, logical: 4096 };
+        let big = Report { start: 256, blocks: 1 << 16, total: 1 << 20, logical: 4096, read_only: false };
         assert_eq!(big.check(), Ok(()));
     }
 
@@ -137,5 +160,28 @@ mod tests {
         // The end is the disk's end, exactly, and one more is past it.
         assert_eq!(of(|r| r.blocks = (1 << 22) - 2048), Ok(()));
         assert_eq!(of(|r| r.blocks = (1 << 22) - 2047), Err(Refused::Past));
+    }
+
+    #[test]
+    fn a_write_pin_needs_a_partition_the_table_does_not_mark_read_only_and_that_ends_before_the_backup_table() {
+        assert_eq!(good().check_writable(), Ok(()));
+        let of = |change: fn(&mut Report)| {
+            let mut report = good();
+            change(&mut report);
+            report.check_writable()
+        };
+        assert_eq!(of(|r| r.read_only = true), Err(Refused::NotWritable));
+        // The disk's end is the backup table's: 33 blocks of 512 bytes.
+        assert_eq!(of(|r| r.blocks = (1 << 22) - 2048 - 40), Ok(()));
+        assert_eq!(of(|r| r.blocks = (1 << 22) - 2048 - 32), Err(Refused::NotWritable));
+        assert_eq!(of(|r| r.blocks = (1 << 22) - 2048), Err(Refused::NotWritable));
+        // Whatever `check` refuses is refused.
+        assert_eq!(of(|r| r.start = 0), Err(Refused::Place));
+        // A flag that is none.
+        let mut words = good().words();
+        words[5] = 2;
+        assert_eq!(Report::from_words(&words), Err(Refused::Flag));
+        words[5] = 1;
+        assert!(Report::from_words(&words).unwrap().read_only);
     }
 }

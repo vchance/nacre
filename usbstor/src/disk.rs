@@ -502,7 +502,7 @@ impl<P: Pipe> Disk<P> {
             Fail::Dead { error, .. } => Err(error),
             Fail::Command(s) if s.key == key::NO_SENSE => Err(self.die(Error::Changed)),
             Fail::Command(s) if s.key == key::UNIT_ATTENTION => {
-                if s.asc == asc::RESET && self.reset && !self.dirty && !self.tainted {
+                if s.asc == asc::RESET && self.reset && !self.dirty && !self.tainted && !cfg!(feature = "strict-attention") {
                     self.reset = false;
                     Ok(())
                 } else {

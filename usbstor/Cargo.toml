@@ -9,6 +9,10 @@ description = "USB mass storage: the bulk-only transport and the SCSI commands a
 # The write build: WRITE(10), WRITE(16) and SYNCHRONIZE CACHE exist, and so
 # does the only way to send data to a stick. Off by default.
 write = []
+# The build of the Pearl stick's writes (docs/design-pearl-sticks.md 7.1, (a) 7): every unit attention of a running disk ends it, also the one
+# that a reset this driver asked for causes, because a medium that changed in a reader that does not re-enumerate must not come back under
+# the same pin. Off by default.
+strict-attention = []
 
 [lib]
 bench = false

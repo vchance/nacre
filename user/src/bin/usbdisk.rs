@@ -464,9 +464,16 @@ impl CopyDevice for Stick {
         done
     }
 
-    #[cfg(feature = "stick-writes")]
+    #[cfg(all(feature = "stick-writes", not(feature = "pearl-writes")))]
     fn may_write(&self, badge: u64) -> bool {
         badge == nacre_blk::WRITER_BADGE
+    }
+
+    /// In the build of the Pearl stick's own writes (`docs/design-pearl-sticks.md` 7.1): the stick's file service, inside its pin and where the
+    /// pin says so; the whole-disk writer does not exist here.
+    #[cfg(feature = "pearl-writes")]
+    fn may_write(&self, badge: u64) -> bool {
+        nacre_blk::pearl_may_write(badge)
     }
 
     fn many(&mut self, buffer: &mut ClientBuffer, write: bool, extents: &[Extent]) -> Batch {
@@ -643,8 +650,23 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
         mark: Mark::Confined,
         identity: [0; ID_BYTES],
     };
+    #[cfg(feature = "pearl-writes")]
+    let roots = {
+        // The whole stick's root reads only, and no range derived from it takes writes. A second root over the stick is what a writable
+        // range is derived from, and only the root task can ask for one (`RANGE`); a session's pin narrows it to the Pearl partition.
+        let mut roots = Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None };
+        if !read_only {
+            let wroot = range_create(BUDGET, 0, info.blocks, 1).map_err(|_| Stop::Failed("no writable range"))?;
+            let worigin = range_info(wroot).map_err(|_| Stop::Failed("the writable range could not be read"))?.origin;
+            roots.write = Some(Root { slot: wroot, origin: worigin, start: 0, blocks: info.blocks });
+        }
+        roots
+    };
+    #[cfg(not(feature = "pearl-writes"))]
     let roots = Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None };
     println!("usbdisk: {} blocks of {} bytes, {how}", info.blocks, info.block_size);
+    #[cfg(feature = "pearl-writes")]
+    println!("nacre-pearl: writes inside an existing pool only;");
     report(link::disk::READY, [info.blocks, u64::from(info.block_size), 0, 0]);
     let _ = hang;
     let mut stick = Stick {

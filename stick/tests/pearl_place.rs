@@ -19,7 +19,7 @@ fn a_partition_of_any_size_and_place_is_served_only_if_whole_blocks_and_a_mebiby
                 panic!("a Pearl partition at {start} of {count} blocks is not found");
             };
             assert_eq!((place.start, place.blocks), (start as u64, count as u64));
-            let report = Report { start: place.start, blocks: place.blocks, total: total as u64, logical: 512 };
+            let report = Report { start: place.start, blocks: place.blocks, total: total as u64, logical: 512, read_only: false };
             let expected = if start % 8 != 0 || count % 8 != 0 {
                 Err(Refused::Unaligned)
             } else if count * 512 < 1 << 20 {
@@ -40,7 +40,7 @@ fn a_partition_of_any_size_and_place_is_served_only_if_whole_blocks_and_a_mebiby
 fn at_four_kilobyte_blocks_every_whole_place_is_aligned_and_only_size_is_in_question() {
     for start in [34u64, 35, 256] {
         for blocks in [1u64, 100, 255, 256, 257] {
-            let report = Report { start, blocks, total: 1 << 20, logical: 4096 };
+            let report = Report { start, blocks, total: 1 << 20, logical: 4096, read_only: false };
             let expected = if blocks * 4096 < 1 << 20 { Err(Refused::Small) } else { Ok(()) };
             assert_eq!(report.check(), expected, "start {start}, {blocks} blocks");
         }

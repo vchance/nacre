@@ -37,7 +37,7 @@ HOST_MORE = {
     "fs": ["cargo build -p nacre-fs --lib --no-default-features"],
     "files": ["cargo build -p nacre-files --lib"],
     # docs/design-usb.md stage U5: a fake stick and a hostile one, write build.
-    "usb": ["cargo test -p nacre-usbstor --features write"],
+    "usb": ["cargo test -p nacre-usbstor --features write", "cargo test -p nacre-usbstor --features write,strict-attention in_the_strict_build"],
     "rest": [
         # docs/design-nvme.md 5.2: the command gate is tested in both builds.
         "cargo test -p nacre-nvme --features write",
@@ -76,14 +76,14 @@ HOST_CRATES = """nacre-core nacre-ring abi loader console fdt font pci iommu nac
 KERNEL_X86 = """block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp
     net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report nvme-save usb
     usb-restart-test usb-report usb,usb-write usb-save rt-report usb-write-test usb-report-test full full-crash full-tls-test
-    full-save full-save-crash
+    full-save full-save-crash full-pearl
     full-nvme-write log-wrap-test usb-write""".split()
 # Their builds want the gate of QEMU's test drive.
 KERNEL_NVME = ["nvme-restart-test", "full-nvme-crash"]
 NVME_GATE = ("NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 "
              "NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 ")
 PROGRAMS = ["", "nvme-write", "nvme-write,usb-crash-test", "nvme-zero", "net-crash-test", "ramdisk-test",
-            "usb-crash-test", "usb-report", "usb-save", "nvme-save", "rt-report", "stick-save", "stick-save,usb-crash-test"]
+            "usb-crash-test", "usb-report", "usb-save", "nvme-save", "rt-report", "stick-save", "stick-save,usb-crash-test", "pearl-writes"]
 PROGRAMS_X86 = ["usb-write", "usb-write-test", "usb-report-test"]
 
 
