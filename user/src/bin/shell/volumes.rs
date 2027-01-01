@@ -133,6 +133,17 @@ pub fn pool_named(grant: u64) -> Option<Named> {
 /// What a message about `session`'s pool puts before a path: `NAME:`. Nothing
 /// if the service does not say what it is, and the command goes on.
 pub fn prefix(session: &mut Session) -> String {
+    // While a Pearl stick is served, this session may be its, and its name is not the pool's alias.
+    if user::stick::grant().is_some() {
+        let asked = ask(session, false).ok();
+        let ours = match (&asked, remembered()) {
+            (Some(pool), Some(known)) => pool.named.identity == known.identity,
+            _ => true,
+        };
+        if !ours {
+            return asked.and_then(|pool| name(&[pool.named], 0)).map_or_else(String::new, |called| alloc::format!("{called}:"));
+        }
+    }
     let mut alias = [0; 16];
     for (word, held) in alias.chunks_mut(8).zip(&POOL_ALIAS) {
         word.copy_from_slice(&held.load(Relaxed).to_le_bytes());
@@ -368,7 +379,7 @@ pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, ou
         None => name(&there.known, at).map(|name| name.to_string()).unwrap_or_default(),
     };
     if there.pearl == Some(at) {
-        return Err(Failure::Said("a Pearl stick cannot be the default volume yet: name it in each command"));
+        return Err(Failure::Said("not yet: a Pearl stick cannot be the default volume; name it in each command"));
     }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));

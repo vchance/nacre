@@ -2142,9 +2142,9 @@ fn why(error: Error) -> RunError {
 const ACROSS: &str = "rename is within one volume: copy it, look at the copy, then remove the old one";
 /// What is refused of a stick's Pearl partition for now: programs are not started from it nor handed folders of it, and
 /// nothing is written to it.
-const PEARL_NOT_FOR_PROGRAMS: &str = "a Pearl stick is not for programs yet: read its files with list and show";
-const PEARL_READ_ONLY: &str = "a Pearl stick is read-only: Nacre does not write it yet";
-const PEARL_COPY: &str = "copying from a Pearl stick is not possible yet: read its files with show";
+const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: programs cannot be started from a Pearl stick or be given its folders; read its files with files and show";
+const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
+const PEARL_COPY: &str = "not yet: files cannot be copied from a Pearl stick; read them with show";
 
 impl Jobs {
     fn sources(&self) -> volumes::Sources {
