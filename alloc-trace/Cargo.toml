@@ -1,0 +1,12 @@
+[package]
+name = "alloc-trace"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "cranelift", "runtime", "component-model", "component-model-async", "pulley", "anyhow"] }
+nacre-heap = { path = "../heap" }
+talc = "4"
+rlsf = "0.2"
+
+[workspace]
