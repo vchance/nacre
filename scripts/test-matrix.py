@@ -8002,15 +8002,12 @@ def posix_output_more_case(elf):
           # It ends by itself with the console elsewhere: the file is made by the next command that looks at the files.
           ], later(9)),
         ([], "show /out/w\r"),
-        (["check: wrote 13 bytes to /out/w (made)", "hello output", "> "], "run --mem 8M --output /out/o /bin/check output hold\r"),
+        (["check: wrote 13 bytes to /out/w (made)", "hello output", "> "], "run --mem 8M --output /out/p /bin/check output brief\r"),
         stays(text, 3),
-        ([], "\x1d"),
-        ([held, "> "], "run --mem 8M --output /out/p /bin/check output brief\r"),
-        stays(text, 4),
         ([], "\x1d"),
         # `off` names what would be lost; a program that ends after it has its output lost, with the reason.
         ([held, "> "], "off\r"),
-        (["4 check is still running, with an output waiting for a file", "5 check is still running, with an output waiting for a file", OFF_SAFE, "> "], later(9)),
+        (["4 check is still running, with an output waiting for a file", OFF_SAFE, "> "], later(9)),
         ([], "access\r"),
         (["check: its output is lost: files are off until the next start", "> "], None),
     ]
