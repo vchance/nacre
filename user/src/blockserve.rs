@@ -617,6 +617,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
     let mut sessions: [Option<Session>; MAX_SESSIONS] = [const { None }; MAX_SESSIONS];
     // Who holds which place: the one authority, changed with `sessions`.
     let mut table = Sessions::new();
+    let mut pins = nacre_blk::Pins::new();
     // Whose writes are not yet durable, and who is to be told of a failure:
     // by badge, so it outlasts a session.
     let mut unflushed = Unflushed::new();
@@ -662,6 +663,13 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
             continue;
         }
+        // A badge that must be bound first has no session until it is: never the whole disk.
+        if asked == op::OPEN && nacre_blk::needs_pin(incoming.badge) && pins.get(incoming.badge).is_none() {
+            drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
+            finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
+            continue;
+        }
         // A badge that holds a session opens again (it replaced its own, say
         // after a restart of itself that kept its badge). Another badge takes
         // a free place, and when there is none it is answered `FULL` and every
@@ -694,6 +702,25 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             finish(answer_slot, label, words, grant);
             continue;
         }
+        if asked == op::PIN {
+            drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
+            if !supervisor_only(incoming.badge) {
+                finish(answer_slot, answer::INVALID, [0; 4], None);
+                continue;
+            }
+            let w = incoming.message.words;
+            if w[3] > 1 {
+                finish(answer_slot, answer::INVALID, [0; 4], None);
+                continue;
+            }
+            let label = match pins.pin(&table, w[0], w[1], w[2], w[3] != 0, info.blocks, !info.writes_refused) {
+                Ok(()) => answer::OK,
+                Err(refused) => refused,
+            };
+            finish(answer_slot, label, [0; 4], None);
+            continue;
+        }
         if asked == op::RELEASE {
             drop_slot(brought);
             drop_slot(incoming.message.slots[1]);
@@ -704,6 +731,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             // Between two requests: the driver serves one at a time, so none
             // of the dead client's is in flight when this runs.
             unflushed.release(incoming.message.words[0]);
+            pins.clear(incoming.message.words[0]);
             if let Some(place) = table.release(incoming.message.words[0]) {
                 close_session(&mut backing, &mut sessions[place]);
             }
@@ -751,6 +779,10 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
         let shift = if dropped {
             let found = presented(brought, &roots);
             drop_slot(brought);
+            let found = found.and_then(|shift| match &shift {
+                Some(view) if !pins.allows_presented(incoming.badge, view.start, view.blocks) => Err(Status::Invalid),
+                _ => Ok(shift),
+            });
             match found {
                 Ok(shift) => shift,
                 Err(status) => {
@@ -788,7 +820,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             // The call's block is relative to the presented range.
             limits.range_start = 0;
             limits.range_blocks = view.blocks;
-            limits.range_write = view.write;
+            limits.range_write = view.write && (range_write || !nacre_blk::needs_pin(incoming.badge));
         }
         // Every admitted data call has one (`limits.open`).
         let own_window = mine
@@ -820,6 +852,13 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                         );
                         if reply.0 == answer::OK {
                             table.assign(place, incoming.badge);
+                            if let Some(pin) = pins.get(incoming.badge)
+                                && let Some(s) = sessions[place].as_mut()
+                            {
+                                s.range_start = pin.start;
+                                s.range_blocks = pin.blocks;
+                                s.range_write = s.range_write && pin.write;
+                            }
                         }
                         reply
                     }

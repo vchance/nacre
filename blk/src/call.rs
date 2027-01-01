@@ -61,6 +61,12 @@ pub mod op {
     /// writes each extent from its place in the buffer. The extents' blocks
     /// are pairwise disjoint. Durable only after a later [`FLUSH`], as a `WRITE`.
     pub const WRITEV: u32 = 13;
+    /// (badge, start, blocks, 1 to keep write). Only on the endpoint badged [`super::SHUTDOWN_BADGE`]: the driver
+    /// notes that the session `badge` opens is bound to blocks `start..start + blocks`, and to reading unless the
+    /// last word is 1 and the driver and the build write. Only [`super::PINNED_BADGE`] takes one. The bound only narrows what the driver and the
+    /// build allow, is refused while the badge holds a session, and ends with [`RELEASE`] of the badge or with the
+    /// driver.
+    pub const PIN: u32 = 14;
 }
 
 /// The badge every client's capability to the driver carries. A badge is set
@@ -206,7 +212,97 @@ pub const fn range_allowed(badge: u64) -> bool {
 /// [`RANGE_BADGE`] makes [`op::RANGE`] and nothing else: it cannot shut the
 /// driver down, release a session, or open one.
 pub const fn badge_allows(badge: u64, label: u32) -> bool {
+    if badge == PINNED_BADGE {
+        // A bound session reads, or writes where its bound says so; it mints no range, releases nothing, pins nothing.
+        return matches!(label, op::OPEN | op::INFO | op::READ | op::WRITE | op::FLUSH | op::DERIVE | op::READV | op::WRITEV);
+    }
     badge != RANGE_BADGE || label == op::RANGE
+}
+
+/// The badge of the one client whose session is bound to a range before it opens ([`op::PIN`]): the file service
+/// that serves a stick's Pearl partition. An `OPEN` with it and no pin is refused, never answered with the whole
+/// disk. Not a [`client_badge`] of any instance (it is the last but three of the top numbers).
+pub const PINNED_BADGE: u64 = client_badge(0x7fff_fffc);
+
+/// Whether the session a call with `badge` opens must be bound first.
+pub const fn needs_pin(badge: u64) -> bool {
+    badge == PINNED_BADGE
+}
+
+/// One entry of [`Pins`]: the blocks a badge's session is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub badge: u64,
+    pub start: u64,
+    pub blocks: u64,
+    /// Writes inside it are admitted: only where the driver and the build admit them too.
+    pub write: bool,
+}
+
+/// The driver's bindings: a fixed number, [`PINS_MAX`]. A stick has one file service at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Pins {
+    held: [Option<Pin>; PINS_MAX],
+}
+
+/// How many bindings a driver holds.
+pub const PINS_MAX: usize = 1;
+
+impl Pins {
+    pub const fn new() -> Self {
+        Self { held: [None; PINS_MAX] }
+    }
+
+    /// What `badge` is bound to, if anything.
+    pub fn get(&self, badge: u64) -> Option<Pin> {
+        self.held.iter().flatten().find(|pin| pin.badge == badge).copied()
+    }
+
+    /// [`op::PIN`]: `Err` is the answer's label and nothing changed. The badge must be one that takes a pin; the range must be
+    /// inside the disk (`disk_blocks`, no overflow, not empty); `write` needs a disk that is written
+    /// (`disk_writes`); and a badge that holds a session is refused, so that a live session is never widened.
+    pub fn pin(&mut self, sessions: &Sessions, badge: u64, start: u64, blocks: u64, write: bool, disk_blocks: u64, disk_writes: bool) -> Result<(), u32> {
+        if !needs_pin(badge) || blocks == 0 {
+            return Err(answer::INVALID);
+        }
+        match start.checked_add(blocks) {
+            Some(end) if end <= disk_blocks => {}
+            _ => return Err(answer::INVALID),
+        }
+        if write && !disk_writes {
+            return Err(answer::READ_ONLY);
+        }
+        if sessions.place_of(badge).is_some() {
+            return Err(answer::INVALID);
+        }
+        let pin = Pin { badge, start, blocks, write };
+        let at = self.held.iter().position(|held| held.is_some_and(|p| p.badge == badge)).or_else(|| self.held.iter().position(Option::is_none));
+        match at {
+            Some(at) => {
+                self.held[at] = Some(pin);
+                Ok(())
+            }
+            None => Err(answer::FULL),
+        }
+    }
+
+    /// `badge`'s binding is gone: [`op::RELEASE`].
+    pub fn clear(&mut self, badge: u64) {
+        for held in &mut self.held {
+            if held.is_some_and(|p| p.badge == badge) {
+                *held = None;
+            }
+        }
+    }
+
+    /// Whether a presented range (its first block and blocks) lies inside what `badge` is bound to; a badge with no
+    /// binding is not bound here.
+    pub fn allows_presented(&self, badge: u64, start: u64, blocks: u64) -> bool {
+        match self.get(badge) {
+            Some(pin) => inside(pin.start, pin.blocks, start, blocks),
+            None => true,
+        }
+    }
 }
 
 /// What went wrong under a call, for what it retires.
@@ -839,6 +935,122 @@ mod badge_tests {
         // The others' sessions stand.
         assert_eq!(session_of(&owners, client_badge(7)), Some(0));
         assert_eq!(op::RELEASE, 11);
+    }
+
+    fn pinned_limits(pin: Pin) -> Limits {
+        Limits {
+            logical: 512,
+            blocks: 1 << 20,
+            window: 4096,
+            max_transfer: MAX_TRANSFER,
+            writes_refused: false,
+            flush: true,
+            open: true,
+            gone: false,
+            range_start: pin.start,
+            range_blocks: pin.blocks,
+            range_write: pin.write,
+        }
+    }
+
+    #[test]
+    fn a_pin_binds_only_the_stick_files_badge_and_only_inside_the_disk() {
+        let none = Sessions::new();
+        let mut pins = Pins::new();
+        let disk = 1 << 20;
+        // Not a badge that takes one.
+        assert_eq!(pins.pin(&none, CLIENT_BADGE, 0, 10, false, disk, true), Err(answer::INVALID));
+        assert_eq!(pins.pin(&none, RANGE_BADGE, 0, 10, false, disk, true), Err(answer::INVALID));
+        // Empty, past the end, overflowing.
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 0, 0, false, disk, true), Err(answer::INVALID));
+        assert_eq!(pins.pin(&none, PINNED_BADGE, disk - 1, 2, false, disk, true), Err(answer::INVALID));
+        assert_eq!(pins.pin(&none, PINNED_BADGE, u64::MAX, 2, false, disk, true), Err(answer::INVALID));
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 1, u64::MAX, false, disk, true), Err(answer::INVALID));
+        assert_eq!(pins.get(PINNED_BADGE), None);
+        // A write bound is refused where the disk is not written: it only narrows.
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 0, 10, true, disk, false), Err(answer::READ_ONLY));
+        assert_eq!(pins.get(PINNED_BADGE), None);
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, false, disk, false), Ok(()));
+        assert_eq!(pins.get(PINNED_BADGE), Some(Pin { badge: PINNED_BADGE, start: 100, blocks: 50, write: false }));
+        // The last block of the disk is inside.
+        assert_eq!(pins.pin(&none, PINNED_BADGE, disk - 1, 1, false, disk, false), Ok(()));
+        assert_eq!(PINS_MAX, 1);
+    }
+
+    #[test]
+    fn a_pin_is_never_widened_under_a_session_and_is_gone_with_its_release() {
+        let mut sessions = Sessions::new();
+        let mut pins = Pins::new();
+        assert_eq!(pins.pin(&sessions, PINNED_BADGE, 100, 50, false, 1 << 20, true), Ok(()));
+        sessions.assign(0, PINNED_BADGE);
+        // A second pin, wider or not, while the session lives.
+        assert_eq!(pins.pin(&sessions, PINNED_BADGE, 0, 1 << 20, false, 1 << 20, true), Err(answer::INVALID));
+        assert_eq!(pins.pin(&sessions, PINNED_BADGE, 100, 10, false, 1 << 20, true), Err(answer::INVALID));
+        assert_eq!(pins.get(PINNED_BADGE).map(|p| (p.start, p.blocks)), Some((100, 50)));
+        // The supervisor's `RELEASE` ends the session and the pin; the next stick starts with none.
+        assert!(sessions.release(PINNED_BADGE).is_some());
+        pins.clear(PINNED_BADGE);
+        assert_eq!(pins.get(PINNED_BADGE), None);
+        assert!(needs_pin(PINNED_BADGE) && !needs_pin(CLIENT_BADGE) && !needs_pin(client_badge(1)));
+        // Without a session a new pin replaces the old, and nothing else holds its place.
+        assert_eq!(pins.pin(&sessions, PINNED_BADGE, 5, 5, false, 1 << 20, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, PINNED_BADGE, 7, 5, false, 1 << 20, true), Ok(()));
+        assert_eq!(pins.get(PINNED_BADGE).map(|p| p.start), Some(7));
+    }
+
+    #[test]
+    fn a_presented_range_must_lie_inside_the_pin() {
+        let mut pins = Pins::new();
+        assert_eq!(pins.pin(&Sessions::new(), PINNED_BADGE, 100, 50, false, 1 << 20, true), Ok(()));
+        assert!(pins.allows_presented(PINNED_BADGE, 100, 50));
+        assert!(pins.allows_presented(PINNED_BADGE, 120, 10));
+        assert!(!pins.allows_presented(PINNED_BADGE, 99, 10));
+        assert!(!pins.allows_presented(PINNED_BADGE, 100, 51));
+        assert!(!pins.allows_presented(PINNED_BADGE, 0, 1 << 20));
+        assert!(!pins.allows_presented(PINNED_BADGE, u64::MAX, 2));
+    }
+
+    #[test]
+    fn the_pinned_badge_reads_inside_its_pin_and_nothing_gets_past_it() {
+        let pin = Pin { badge: PINNED_BADGE, start: 100, blocks: 50, write: false };
+        let l = pinned_limits(pin);
+        // A read with no range, inside: what the session is bound to, in the device's own blocks.
+        assert!(admit(&l, op::READ, [100, 1, 0, 0]).is_ok());
+        assert!(admit(&l, op::READ, [149, 1, 0, 0]).is_ok());
+        assert_eq!(admit(&l, op::READ, [99, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&l, op::READ, [150, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&l, op::READ, [0, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&l, op::READ, [149, 2, 0, 0]), Err(Status::Invalid));
+        // DERIVE narrows and never widens.
+        assert!(admit(&l, op::DERIVE, [110, 10, 0, 0]).is_ok());
+        assert_eq!(admit(&l, op::DERIVE, [90, 10, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&l, op::DERIVE, [100, 51, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&l, op::DERIVE, [0, 1 << 20, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&l, op::DERIVE, [110, 10, 1, 0]), Err(Status::ReadOnly));
+        // No write where the pin does not keep write.
+        assert_eq!(admit(&l, op::WRITE, [100, 1, 0, 0]), Err(Status::ReadOnly));
+        // A pin that keeps write writes inside it alone.
+        let w = pinned_limits(Pin { write: true, ..pin });
+        assert!(admit(&w, op::WRITE, [100, 1, 0, 0]).is_ok());
+        assert_eq!(admit(&w, op::WRITE, [150, 1, 0, 0]), Err(Status::Invalid));
+    }
+
+    #[test]
+    fn the_pinned_badge_makes_the_calls_of_a_reader_and_no_others() {
+        for label in [op::OPEN, op::INFO, op::READ, op::WRITE, op::FLUSH, op::DERIVE, op::READV, op::WRITEV] {
+            assert!(badge_allows(PINNED_BADGE, label), "{label}");
+        }
+        // It asks for no range, releases nothing, shuts nothing down, pins nothing, and is not the supervisor's.
+        for label in [op::RANGE, op::HANDOFF, op::SHUTDOWN, op::RELEASE, op::PIN, op::DISCARD] {
+            assert!(!badge_allows(PINNED_BADGE, label), "{label}");
+        }
+        assert!(!range_allowed(PINNED_BADGE) && !supervisor_only(PINNED_BADGE));
+        // Only the supervisor's badge may pin, and the pinned badge is no other's.
+        assert!(supervisor_only(SHUTDOWN_BADGE));
+        for other in [CLIENT_BADGE, FIRST_FILES_BADGE, PROBE_BADGE, WRITER_BADGE, RANGE_BADGE, SHUTDOWN_BADGE, client_badge(0), client_badge(1)] {
+            assert_ne!(PINNED_BADGE, other);
+        }
+        assert_eq!(op::PIN, 14);
     }
 
     #[test]

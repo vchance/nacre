@@ -713,6 +713,25 @@ both directions are host noise; the second run's code path did not change
 except for the session table. The request counts are the same (521 / 137 / 41
 writes, 512 / 128 / 32 reads).
 
+**What a file service that is captured reaches, today (read from the code, 2027-01-01).** A session whose client
+presents no range has the whole disk to read (`user/src/blockserve.rs`, "A client that presents no range"); the range
+on a transfer is a guard against a fault in the client, not a boundary against a captured one. Where writes stop is
+the driver's:
+
+| Driver | Reads | Writes |
+|---|---|---|
+| NVMe | the whole drive | only the window of the build's gate (`nvme/src/controller.rs` `write`, `gate.rs`; and `Roots.write` in `blockserve`); none in a build without a gate |
+| virtio-blk | the whole disk | the whole disk where the disk is writable: the driver has no window (`user/src/bin/block.rs`, `write: None`) |
+| USB disk (`usbdisk`) | the whole stick, until the session is pinned (below) | none, except `WRITER_BADGE` in the save build |
+
+There is no AHCI driver. **PIN** (`nacre_blk::op::PIN`, `PINNED_BADGE`) is the way to make a session reach a range
+and nothing else: the supervisor binds the badge to `start..start + blocks` (and to reading, or to writing where the
+driver and the build allow it: it only narrows) before the client opens, an `OPEN` by that badge with no pin is
+refused, and neither a re-`OPEN`, a `DERIVE`, a presented range nor an info call gets past it. The pin is refused
+while the badge holds a session, ends with the session's `RELEASE`, and with the driver. The driver holds one pin
+(`PINS_MAX`). It is used for the stick's file service of a Pearl partition; the internal pool's file service does not
+use it yet.
+
 ## 9. S3 as built
 
 What changed, against section 4.3. The protocol is built once, on the S2
