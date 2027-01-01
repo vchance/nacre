@@ -8318,36 +8318,40 @@ def pearl_crash_machine():
                 note="`full-pearl-crash` (a test kernel): `xhci` ended between the eject and the pull, and under a write: the checker is clean and every file is whole, and what the eject called safe to remove is there")
 
 
-def pulled_look(image, partition, known, required=()):
-    """The problems of the Pearl partition of `image` on the host: `nacre-fs check`, and every file of the root that is named in `known` (name: the
-    contents it may have, whole) or is a `f<N>.bin` is one of them whole, or is not there."""
+def pulled_look(image, partition, required, before):
+    """What is wrong with the Pearl partition of `image` on the host, and the contents it holds: `nacre-fs check` is clean; every name of `required`
+    (name: the contents it may have, whole) is there with one of them; every file that the look `before` found is there, a `f<N>.bin` with the
+    content it had; and no file is there that nothing wrote (but the temporary name of a copy that was cut). Answers the problems and what was found
+    (name: content) of the files this test writes."""
     cut = image + ".look"
     with open(image, "rb") as source, open(cut, "wb") as out:
         source.seek(partition[0])
         out.write(source.read(partition[1]))
-    found = []
+    problems, found = [], {}
     try:
         checked = subprocess.run([NACRE_FS, "check", cut], capture_output=True, text=True)
         if checked.returncode != 0:
-            found.append(f"nacre-fs check: {(checked.stdout + checked.stderr).strip()[-300:]!r}")
-            return found
+            return [f"nacre-fs check: {(checked.stdout + checked.stderr).strip()[-300:]!r}"], found
         listed = subprocess.run([NACRE_FS, "ls", cut], capture_output=True, text=True)
         names = [line.split(None, 2)[2] for line in listed.stdout.splitlines() if line.startswith("-")]
         for name in names:
-            allowed = known.get(name)
-            if allowed is None and re.fullmatch(r"f\d+\.bin", name):
-                allowed = {PULL_X, PULL_Y}
-            if allowed is None:
+            if name in ("hello.txt", "STARTCHK") or name.startswith(".incoming-"):
+                continue
+            if name not in required and not re.fullmatch(r"f\d+\.bin", name):
+                problems.append(f"{name} is on the stick, and nothing wrote it")
                 continue
             body = subprocess.run([NACRE_FS, "cat", cut, name], capture_output=True).stdout
-            if body not in allowed:
-                found.append(f"{name} is not whole: {len(body)} bytes, neither of the contents it may have")
-        for must in ("hello.txt", *required):
-            if must not in names:
-                found.append(f"{must} is gone")
+            found[name] = body
+            if body not in required.get(name, {PULL_X, PULL_Y}):
+                problems.append(f"{name} is not whole: {len(body)} bytes, none of the contents it may have")
+            if name in before and name != "same.bin" and before[name] != body:
+                problems.append(f"{name} is not what it was in the look before")
+        for name in ("hello.txt", *required, *before):
+            if name not in names:
+                problems.append(f"{name} is gone")
     finally:
         os.remove(cut)
-    return found
+    return problems, found
 
 
 def run_pearl_pulls(machine, name, log, timeout):
@@ -8357,7 +8361,7 @@ def run_pearl_pulls(machine, name, log, timeout):
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
     one = os.path.join(OUT, name + "-one.img")
     try:
-        partition = pearl_eject_image(kernel, one, (("big.bin", PULL_X), ("big2.bin", PULL_Y)))
+        partition = pearl_eject_image(kernel, one, (("big.bin", PULL_X), ("big2.bin", PULL_Y), ("same.bin", PULL_Y)))
     except OSError as error:
         return "", [str(error)]
     problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
@@ -8461,27 +8465,47 @@ def run_pearl_pulls(machine, name, log, timeout):
             answered(f"copy {volume}big.bin big.bin", ["copied "])
             answered(f"copy {volume}big2.bin big2.bin", ["copied "])
             generator = random.Random(0x5EED)
-            pulled_mid_copy = 0
+            pulled_mid_copy = old_kept = new_made = 0
             rounds = CRASH_ROUNDS if crash else PULL_ROUNDS
+            # `same.bin` is on the stick before the first round, and is written again in every odd round with the content it does not have:
+            # the file is replaced, and a pull must leave the old one or the new. What each look found is there in the next.
+            same = PULL_Y
+            bodies = {}
             for n in range(1, rounds + 1):
-                # Each round writes `same.bin` (the one content and the other in turn, so that a whole old or a whole new file is told) or a new
-                # file, with the stick pulled out at a moment drawn from the seed, 8 s or so being the whole of one copy.
-                source = "big.bin" if n % 4 in (1, 2) else "big2.bin"
-                target = "same.bin" if n % 2 else f"f{n}.bin"
+                # Moments of a copy of about 9 s: the seed moves them by half a second. Some are near its end, at the finish and the rename.
+                plan = (3.0, 8.4, 5.0, 9.6, 2.0, 8.8) if not crash else (3.5, 0, 8.6, 0)
+                delay = plan[n - 1] + generator.uniform(-0.5, 0.5)
+                if n % 2:
+                    new = PULL_X if same == PULL_Y else PULL_Y
+                    source, target = ("big.bin" if new == PULL_X else "big2.bin"), "same.bin"
+                else:
+                    new = PULL_X if n % 4 == 2 else PULL_Y
+                    source, target = ("big.bin" if new == PULL_X else "big2.bin"), f"f{n}.bin"
                 mark = len(output())
                 line = f"copy {source} {volume}{target}"
                 serial(line + "\r")
-                delay = generator.uniform(0.3, 9.0)
-                required, types = (), None
+                required, types, cut = {"same.bin": {PULL_X, PULL_Y}, "big.bin": {PULL_X}, "big2.bin": {PULL_Y}}, None, False
                 if crash and n % 2 == 0:
-                    # The copy ends and the eject says it is safe to remove; then `xhci` ends, and the stick is pulled: what was called safe is there.
+                    # The copy ends and the eject says it is safe to remove; then `xhci` ends and the stick is pulled: what was called safe is there.
                     prompt_after(output, wait, serial, mark, line)
                     if "copied " not in output()[mark:]:
                         raise OSError(f"round {n}: the copy did not end: {output()[mark:][-400:]!r}")
                     answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
                     types = end_xhci()
+                    if n == 2:
+                        # `xhci` is back and the ejected stick is still in: it stays unserved (its port is off until a new connection after
+                        # the port has been empty), and is not listed; only then is it pulled.
+                        until(KBD_TYPES, types + 1)
+                        types = None
+                        served_before = len(lines_found(served, whole()))
+                        time.sleep(6)
+                        if len(lines_found(served, whole())) != served_before:
+                            problems.append(f"round {n}: the ejected stick was served again by the new `xhci` while it was still in")
+                        if "Pearl, USB stick" in answered("volumes", []):
+                            problems.append(f"round {n}: the ejected stick is listed after `xhci` came back")
                     monitor.command("device_del pearl")
-                    required, delay = (target,), 0.0
+                    required[target] = {new}
+                    delay = 0.0
                 else:
                     time.sleep(delay)
                     if crash:
@@ -8491,20 +8515,30 @@ def run_pearl_pulls(machine, name, log, timeout):
                     prompt_after(output, wait, serial, mark, line)
                     if "copied " not in output()[mark:]:
                         pulled_mid_copy += 1
+                        cut = True
                 if types is not None:
                     until(KBD_TYPES, types + 1)
                 time.sleep(4)
-                # What the host finds on the medium: the checker is clean, and every file is whole.
-                for problem in pulled_look(one, partition, {"same.bin": {PULL_X, PULL_Y}, "big.bin": {PULL_X}, "big2.bin": {PULL_Y}}, required):
-                    problems.append(f"round {n} (pulled after {delay:.1f} s): {problem}")
+                # What the host finds on the medium: the checker is clean, every file is whole, and nothing that was there is gone.
+                found, now = pulled_look(one, partition, required, bodies)
+                problems += [f"round {n} (pulled after {delay:.1f} s): {problem}" for problem in found]
+                if target == "same.bin" and "same.bin" in now:
+                    if now["same.bin"] == new:
+                        new_made += 1
+                    elif cut and now["same.bin"] == same:
+                        old_kept += 1
+                    same = now["same.bin"]
+                bodies = now
                 plug()
                 volume = volume_of()
                 answered(f"files {volume}", ["hello.txt"])
                 # Read again, and written again: a stick that was cut off is not refused as older than what this start saw.
                 answered(f"folder {volume}r{n}", ["made the folder"], absent=("NOT written",))
-            print(f"{name}: {pulled_mid_copy} of {rounds} pulls cut a copy off", flush=True)
+            print(f"{name}: {pulled_mid_copy} of {rounds} pulls cut a copy off; same.bin was left as it was {old_kept} times and replaced {new_made} times", flush=True)
             if pulled_mid_copy == 0:
-                problems.append("no copy was cut off by a pull: the seeded moments were all after the copies ended")
+                problems.append("no copy was cut off by a pull: the moments were all after the copies ended")
+            if old_kept == 0:
+                problems.append("no pull that cut a copy left the old same.bin: the replacement was never tested")
             answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
         except OSError as error:
             problems.append(str(error))
