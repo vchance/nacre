@@ -2160,7 +2160,7 @@ fn gone(rig: &mut Rig<MemDevice>, slot: usize, dir: u64) -> Vec<String> {
         let (words, out) = rig.ok(slot, op::GONE, [dir, cursor, after.len() as u64, 0], after.as_bytes());
         let mut rest = &out[..];
         let mut last = String::new();
-        while let Some(((commit, _, _, name), more)) = proto::gone(rest) {
+        while let Some(((commit, _, _, name, _, _), more)) = proto::gone(rest) {
             last = String::from_utf8(name.to_vec()).unwrap();
             if commit != 0 {
                 all.push(last.clone());

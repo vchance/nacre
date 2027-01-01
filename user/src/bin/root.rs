@@ -77,6 +77,10 @@ mod ramdisk;
 #[path = "root/netsup.rs"]
 mod netsup;
 
+/// The disk's file service's clock and boot identifier (`docs/design-time.md` 3).
+#[path = "root/disktime.rs"]
+mod disktime;
+
 /// The write build's test of `usbfat` (`docs/design-usb.md` stage U8).
 #[cfg(feature = "usb-write")]
 #[path = "root/usbreport.rs"]
@@ -2067,13 +2071,16 @@ fn virtio_steps(
     // (`docs/design-storage-perf.md` S2).
     let first_driver = derive(driver_ep, SEND | GRANT, nacre_blk::FIRST_FILES_BADGE)
         .map_err(|_| "could not badge the driver for the file service's first start")?;
-    let service = [
+    let mut service = [
         give(files_ep, wiring::SERVICE, ALL, 0),
         give(first_driver, 2, SEND | GRANT, 0),
         give(data_cap, 3, SEND, 0),
+        give(files_ep, 0, 0, 0),
+        give(files_ep, 0, 0, 0),
     ];
+    let count = disktime::give_to(&mut service, 3);
     let (files, files_budget) =
-        start_files_kept(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
+        start_files_kept(boot, wiring::ROLE_DISK_SERVICE as u64, &service[..count]).ok_or("the file service did not start")?;
     kept[1] = Some(files_budget);
     delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
     if shell {
@@ -2268,12 +2275,15 @@ fn virtio_steps(
 fn unsupervised_files(boot: &Boot, files_ep: u64, grants: u64, driver_ep: u64, range: u64, bench: bool) -> Result<(), &'static str> {
     use user::files::wiring;
     let files_driver = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the file service")?;
-    let direct = [
+    let mut direct = [
         give(files_ep, wiring::SERVICE, ALL, 0),
         give(files_driver, 2, SEND | GRANT, 0),
         give(range, 3, READ, 0),
+        give(files_ep, 0, 0, 0),
+        give(files_ep, 0, 0, 0),
     ];
-    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1), &direct)
+    let count = disktime::give_to(&mut direct, 3);
+    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1), &direct[..count])
         .ok_or("the file service did not start again")?;
     delete(files_driver).map_err(|_| "could not release the file service's capability")?;
     let reread = start(
@@ -2902,6 +2912,10 @@ fn main(argument: usize) {
     if !boot.image("files").is_empty() {
         choose_pages();
     }
+    // While this program still has the clock and the generator.
+    if !(boot.image("block").is_empty() && boot.image("nvme").is_empty()) {
+        disktime::prepare();
+    }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
         TAGGED.store(true, Relaxed);
@@ -3099,6 +3113,8 @@ mod spots {
     /// mapped by `REGION_MAP`, and the mailbox.
     pub const WRITE_CODE_AT: Spot = user::spot!(0xb400_0000, 2 * 4096);
     pub const WRITE_MAILBOX_AT: Spot = WRITE_CODE_AT.after::<4096>();
+    /// Where the boot identifier's page is filled.
+    pub const BOOT_ID_AT: Spot = user::spot!(0xa100_0000, 4096);
     /// Where the report's text is made.
     pub const REPORT_TEXT_AT: Spot = user::spot!(0xb000_0000, 16 << 20);
     pub const SENDER_TEXT_AT: Spot = user::spot!(0xb100_0000, 16 << 20);
@@ -3129,7 +3145,7 @@ mod spots {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[spots::SEED_AT, spots::WRITE_CODE_AT, spots::WRITE_MAILBOX_AT, spots::REPORT_TEXT_AT, spots::SENDER_TEXT_AT, spots::SAVE_TEXT_AT, spots::LOOK_BUFFER_AT, spots::TEST_BUFFER_AT, spots::TEST_BAR_AT, spots::CHECK_AT, spots::LOST_AT, spots::DISK_FIRST_AT, spots::DISK_OTHER_AT, spots::DISK_LARGE_AT, spots::DISK_STACK_AT, spots::DISK_RAW_AT, spots::DISK_RAW_LARGE_AT, spots::RAM_BIG_AT, spots::RAM_FIRST_AT, spots::RAM_OTHER_AT],
+    &[spots::SEED_AT, spots::BOOT_ID_AT, spots::WRITE_CODE_AT, spots::WRITE_MAILBOX_AT, spots::REPORT_TEXT_AT, spots::SENDER_TEXT_AT, spots::SAVE_TEXT_AT, spots::LOOK_BUFFER_AT, spots::TEST_BUFFER_AT, spots::TEST_BAR_AT, spots::CHECK_AT, spots::LOST_AT, spots::DISK_FIRST_AT, spots::DISK_OTHER_AT, spots::DISK_LARGE_AT, spots::DISK_STACK_AT, spots::DISK_RAW_AT, spots::DISK_RAW_LARGE_AT, spots::RAM_BIG_AT, spots::RAM_FIRST_AT, spots::RAM_OTHER_AT],
     user::boot::SPOTS,
     user::files::SPOTS,
     user::spawn::SPOTS,

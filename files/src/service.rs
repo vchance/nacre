@@ -12,6 +12,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
+use nacre_fs::format::TimeKind;
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -425,7 +426,7 @@ fn named<D: BlockDevice>(fs: &mut Fs<D>, at: &Handle, path: &str) -> Result<Opti
     };
     let stat = fs.stat(None, &found)?;
     let (kind, marks) = (kind_word(stat.kind) as u8, stat.flags.0);
-    Ok(Some(proto::Past { commit: 0, wall: i64::MIN, changed: stat.changed, size: stat.size, object: stat.id, kind, marks }))
+    Ok(Some(proto::Past { commit: 0, wall: i64::MIN, changed: stat.changed, size: stat.size, object: stat.id, kind, marks, clock: 0 }))
 }
 
 /// `PAST`: fills `buffer` and answers (entries, bytes, where to go on).
@@ -446,7 +447,7 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
     let read = fs.device_reads();
     let mut last = 0;
     let mut stopped = false;
-    for (sequence, wall) in commits {
+    for (sequence, wall, clock) in commits {
         // One at least, so that the answers go on.
         if last != 0 && fs.device_reads() - read >= reads {
             stopped = true;
@@ -459,7 +460,7 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
             Err(Error::NotFound) => None,
             Err(error) => return Err(error.into()),
         };
-        let here = here.map(|one| proto::Past { commit: sequence, wall: wall.unwrap_or(i64::MIN), ..one });
+        let here = here.map(|one| proto::Past { commit: sequence, wall: wall.unwrap_or(i64::MIN), clock: clock as u8, ..one });
         if let Some(ended) = run
             && !here.is_some_and(|one| one.same(&ended))
         {
@@ -477,7 +478,7 @@ fn past<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, path: &str, before: u64, r
 const GONE_NAMES: usize = 64;
 
 /// An entry of an answer to `GONE`.
-fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, name: &str) -> usize {
+fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, name: &str, (wall, clock): (Option<i64>, TimeKind)) -> usize {
     let end = out + proto::GONE_BYTES + name.len();
     let record = &mut buffer[out..end];
     record[..8].copy_from_slice(&commit.to_le_bytes());
@@ -485,6 +486,10 @@ fn put_gone(buffer: &mut [u8], out: usize, commit: u64, size: u64, kind: u8, nam
     record[16..proto::GONE_BYTES].fill(0);
     record[16] = kind;
     record[17] = name.len() as u8;
+    record[18] = clock as u8;
+    // Seconds in the five bytes that are left: 0 where not known, or past what they hold.
+    let wall = wall.and_then(|wall| u64::try_from(wall).ok()).filter(|&wall| wall < 1 << 40).unwrap_or(0);
+    record[19..proto::GONE_BYTES].copy_from_slice(&wall.to_le_bytes()[..5]);
     record[proto::GONE_BYTES..].copy_from_slice(name.as_bytes());
     end
 }
@@ -498,7 +503,7 @@ fn cut(buffer: &mut [u8], mut count: u64, mut out: usize, said: &str, after: &st
     }
     // An entry of commit 0 is no name, only where to go on.
     if said != after {
-        out = put_gone(buffer, out, 0, 0, 0, after);
+        out = put_gone(buffer, out, 0, 0, 0, after, (None, TimeKind::Unknown));
         count += 1;
     }
     (count, out, newer | proto::GONE_CUT)
@@ -526,7 +531,7 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
     let whole = older.len() < proto::PAST_BATCH;
     let (mut count, mut out) = (0, 0);
     let read = fs.device_reads();
-    for (nth, (older, _)) in older.into_iter().enumerate() {
+    for (nth, (older, wall, clock)) in older.into_iter().enumerate() {
         if nth != 0 && fs.device_reads() - read >= reads {
             return Ok((count, out, newer));
         }
@@ -555,7 +560,7 @@ fn gone<D: BlockDevice>(fs: &mut Fs<D>, dir: &Handle, after: &str, cursor: u64, 
                 let full = had.is_some() && out + proto::GONE_BYTES + name.len() + MARKER > BUFFER;
                 if !full {
                     if let Some(had) = had {
-                        out = put_gone(buffer, out, older, had.size, had.kind, &name);
+                        out = put_gone(buffer, out, older, had.size, had.kind, &name, (wall, clock));
                         count += 1;
                         said.clone_from(&name);
                     }
@@ -832,6 +837,14 @@ impl<D: BlockDevice + Clone> Service<D> {
             at = at.min(open.born + self.config.txn_age);
         }
         at.max(now + 10_000_000)
+    }
+
+    /// How far the time of the clock that requests are given can be trusted: what commits from now say of it in their notes
+    /// (format note, 5.3). The program says it as it reads the clock; it confirms nothing to retention.
+    pub fn time_is(&mut self, kind: TimeKind) {
+        if let Some(fs) = self.fs.as_mut() {
+            fs.set_time_kind(kind);
+        }
     }
 
     /// The periodic work: old transactions are aborted, changes are made

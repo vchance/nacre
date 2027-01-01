@@ -345,6 +345,67 @@ impl Label {
     }
 }
 
+/// How far the wall clock of a commit could be trusted when it was made, as the commit's note says it (format note, 5.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TimeKind {
+    /// Nothing says: no note, or one of another form.
+    #[default]
+    Unknown = 0,
+    /// The machine's clock, its zone not known.
+    Hardware = 1,
+    /// The machine's clock, read with a zone that was given.
+    HardwareZone = 2,
+    /// Typed by a person.
+    Hand = 3,
+    /// From the network, with no proof of who said it.
+    Unproven = 4,
+    /// From the network, authenticated.
+    Network = 5,
+}
+
+impl TimeKind {
+    const ALL: [TimeKind; 6] = [Self::Unknown, Self::Hardware, Self::HardwareZone, Self::Hand, Self::Unproven, Self::Network];
+
+    /// The note of a commit made with such a clock; empty where nothing is known.
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Hardware => "time=hw",
+            Self::HardwareZone => "time=hw-zone",
+            Self::Hand => "time=hand",
+            Self::Unproven => "time=net-unproven",
+            Self::Network => "time=net",
+        }
+    }
+
+    /// What a note says. A note is anything anybody wrote: one that is not exactly of the form says nothing.
+    pub fn of_note(note: &str) -> Self {
+        let (word, bound) = match note.split_once(',') {
+            Some((word, bound)) => (word, Some(bound)),
+            None => (note, None),
+        };
+        let well = |bound: &str| {
+            let digits = bound.strip_prefix('±').and_then(|rest| rest.strip_suffix('s'));
+            digits.is_some_and(|d| (1..=10).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if bound.is_some_and(|bound| !well(bound)) {
+            return Self::Unknown;
+        }
+        Self::ALL.into_iter().find(|kind| *kind != Self::Unknown && kind.note() == word).unwrap_or_default()
+    }
+
+    /// The kind with this number, as the file service's answers carry it.
+    pub fn of_number(number: u8) -> Self {
+        Self::ALL.get(usize::from(number)).copied().unwrap_or_default()
+    }
+
+    /// Whether a time of this kind is to be shown with a mark.
+    pub fn doubtful(self) -> bool {
+        !matches!(self, Self::HardwareZone | Self::Network)
+    }
+}
+
 /// When something was written: what is always true, and the wall clock as an
 /// annotation (`docs/filesystem.md` section 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
