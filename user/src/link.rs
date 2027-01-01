@@ -239,14 +239,17 @@ pub mod shell {
     /// There are no files although there is a disk, whose driver ran and did
     /// not confirm that it is ready for the power to go.
     pub const DISK_IN_DOUBT: u64 = 1 << 11;
-    /// `fetch https://` is possible: the shell holds the generator, read only, in [`TLS_ENTROPY`], and the wall clock, `READ | WRITE`,
-    /// in [`TLS_CLOCK`]. It lends `tls` a `READ` copy of both for one fetch (`docs/design-tls.md` 4). The clock it uses itself, for `date`
-    /// and, typed at its console, `date set` (7); it is lent to nothing. It holds them only in a kernel that has both a network and the image.
+    /// `fetch https://` is possible: the shell holds the generator, read only, in [`TLS_ENTROPY`], and with it the clock ([`WITH_CLOCK`]).
+    /// It lends `tls` a `READ` copy of both for one fetch (`docs/design-tls.md` 4). It holds the generator only in a kernel that has both a
+    /// network and the image.
     pub const WITH_TLS: u64 = 1 << 12;
     /// The shell's budget is [`PAGES_MORE`], not [`PAGES`]: a machine with
     /// much memory. What it has beyond [`PAGES`] is for programs that were
     /// asked for with `--mem`.
     pub const WITH_MORE: u64 = 1 << 13;
+    /// The shell holds the wall clock, `READ | WRITE`, in [`TLS_CLOCK`], in any kernel with a shell: it reads it for `date` and, typed at its
+    /// console, sets it for `date set` (`docs/design-tls.md` 7). No program it starts is given it; `tls` is lent a `READ` copy.
+    pub const WITH_CLOCK: u64 = 1 << 14;
     /// Pages of the shell's budget, its own use included.
     pub const PAGES: usize = 4096;
     pub const PAGES_MORE: usize = 16384;
