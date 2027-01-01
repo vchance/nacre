@@ -65,6 +65,8 @@ mod translation;
 mod wasm_run;
 #[path = "shell/waiting.rs"]
 mod waiting;
+#[path = "shell/undo.rs"]
+mod undo;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -513,6 +515,8 @@ struct Jobs {
     stale_on_stick: alloc::vec::Vec<u64>,
     /// The grants of ended programs on a Pearl stick's file service.
     stale_on_pearl: alloc::vec::Vec<u64>,
+    /// What runs that may write are remembered by (`shell/undo.rs`).
+    runs: undo::Runs,
     /// How many of `jobs` are used.
     running_most: usize,
     /// The last number given.
@@ -987,14 +991,21 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
-                if job.pearl {
-                    self.stale_on_pearl.extend(job.folders);
-                } else {
-                    self.stale.extend(job.folders);
-                }
+                let before = self.runs.ended(job.number);
                 self.stale_on_stick.extend(job.on_stick);
+                // Gone from the jobs before its run is looked at, which takes
+                // a while.
                 self.jobs[place] = None;
                 self.ended += 1;
+                if job.pearl {
+                    self.stale_on_pearl.extend(job.folders);
+                } else if let Some(grant) = job.folders {
+                    // Its grant is taken away by what asks it who else wrote.
+                    let gone = before.filter(|_| !self.off.files_off()).is_some_and(|before| self.run_ended(job.number, before, grant));
+                    if !gone {
+                        self.stale.push(grant);
+                    }
+                }
             }
         }
         self.ungrant();
@@ -1405,6 +1416,7 @@ impl Jobs {
         nettime::make_room();
         // Taken whether or not it starts: what was read for one run is not shown of another.
         let (input, output) = core::mem::take(&mut self.next_io);
+        let before = self.runs.next.take();
         let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
         let (domain, budget, status) = self.start(start, notes).inspect_err(|_| {
             self.failed += 1;
@@ -1414,6 +1426,11 @@ impl Jobs {
         })?;
         self.number += 1;
         self.started += 1;
+        if start.folders.is_some_and(|folders| !folders.pearl)
+            && let Some(before) = before
+        {
+            self.runs.going.push((self.number, before));
+        }
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
@@ -1478,6 +1495,7 @@ impl Jobs {
     ) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
         let mut left = storage::HANDED_MOST;
+        self.runs.next = None;
         // Said before anything is looked at.
         if launch.writes != 0
             && let Some(why) = console::shell::write_refusal(cfg!(feature = "never-format"), WRITE_IN_THE_WRITING_BUILD)
@@ -1599,6 +1617,13 @@ impl Jobs {
                 showing.store = (launch.writes != 0).then_some(space);
             }
             let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
+            // After the grant, which notes others from now, and before the start.
+            if launch.writes != 0 {
+                self.runs.next = self.attended(|_| undo::before(&there));
+                if self.runs.next.is_none() {
+                    println!("shell: what this run changes will not be remembered");
+                }
+            }
             *folders = Some(Folders { capability, number, paths: opened_as, pearl: false });
         }
         if let Some((_, _, called, volume, path)) = pearl_folders.first() {
@@ -2372,8 +2397,37 @@ impl Jobs {
     }
 }
 
+/// What a name stands for, to tell whether two names stand for the same.
+#[derive(PartialEq, Eq)]
+enum Stand {
+    Pool,
+    /// A FAT stick, by its session's number, which another stick does not have.
+    Stick(u64),
+    /// A Pearl stick, by what it is called.
+    Pearl(alloc::string::String),
+}
+
+impl Stand {
+    fn of(place: &Place) -> Stand {
+        match place {
+            Place::Pool => Stand::Pool,
+            Place::Stick { session, .. } => Stand::Stick(session.number()),
+            Place::Pearl { called, .. } => Stand::Pearl(called.clone()),
+        }
+    }
+}
+
 /// The commands that may change something, each under one watch.
 impl Jobs {
+    /// What the name of a volume stands for; none is the default's.
+    fn stands(&mut self, volume: Option<&str>) -> Result<Stand, Refusal> {
+        let place = match volume {
+            Some(name) => self.place(name, "")?,
+            None => self.usual()?,
+        };
+        Ok(Stand::of(&place))
+    }
+
     fn file_watched(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
         let (at, to) = match command {
             FileCommand::Rename(from, _, to) => (from, to.volume),
@@ -2389,43 +2443,32 @@ impl Jobs {
             | FileCommand::Keep(at, _) => (at, None),
         };
         let changes = command.changes();
-        let is_rename = matches!(command, FileCommand::Rename(..));
-        // The second name first: the session that is kept is then `at`'s.
-        let to_stick = match to {
-            Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
-            None => false,
-        };
-        let to_pearl = match to {
-            Some(name) => matches!(self.place(name, "")?, Place::Pearl { .. }),
-            None => false,
+        // What the second name of a rename stands for, asked first: the session that is kept is then `at`'s. A name with no volume is the
+        // default's, as it is for the first.
+        let second = match command {
+            FileCommand::Rename(..) => Some(self.stands(to)?),
+            _ => None,
         };
         let place = match at.volume {
             Some(name) => self.place(name, at.path)?,
             None if changes => self.usual()?,
             None => self.unnamed()?,
         };
-        if let FileCommand::Rename(_, _, to) = command
-            && to.volume.is_none()
+        // A rename is within one volume, whichever two names it is given: what they stand for is compared, not their spelling or their kinds.
+        if let Some(second) = second
+            && second != Stand::of(&place)
         {
-            self.usual()?;
+            return Err(Refusal::Said(ACROSS));
         }
         let interrupt = self.interrupt;
         match place {
             // Only the build of the Pearl stick's writes changes a Pearl stick (`docs/design-pearl-sticks.md` 7.1); the others refuse, as they did.
             Place::Pearl { .. } if !PEARL_WRITES && (changes || to.is_some()) => return Err(Refusal::Said(PEARL_READ_ONLY)),
-            // A rename to a name on another volume, or to one with no volume (the pool's), is a copy and a remove, which is not done as one.
-            Place::Pearl { .. } if is_rename && !(to_pearl && to == at.volume) => return Err(Refusal::Said(ACROSS)),
             Place::Pearl { grant, .. } => {
                 self.read_names()?;
                 storage::run_on_stick(command, grant.slot(), interrupt, self)
             }
             Place::Pool => {
-                if to_pearl && is_rename {
-                    return Err(Refusal::Said(ACROSS));
-                }
-                if to_stick {
-                    return Err(Refusal::Said(ACROSS));
-                }
                 self.files_there()?;
                 self.read_names()?;
                 self.unstopped()?;
@@ -2435,7 +2478,6 @@ impl Jobs {
                 let done = match command {
                     FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
                     FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
-                    FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
                     FileCommand::ShowVersion(..) | FileCommand::Versions(_) | FileCommand::Info(_) => {
                         Err(Refusal::Said("a stick keeps no versions"))
                     }
@@ -3038,6 +3080,16 @@ impl System for Jobs {
         self.attended(|shell| shell.file_watched(command))
     }
 
+    fn changes(&mut self, run: Option<u32>) -> Result<(), Refusal> {
+        self.files_there()?;
+        self.changes_of(run)
+    }
+
+    fn undo(&mut self, run: Option<u32>) -> Result<(), Refusal> {
+        self.files_there()?;
+        self.undo_of(run)
+    }
+
     fn access(&mut self) -> Result<(), Refusal> {
         // One that ended by itself is not running.
         self.reap();
@@ -3329,6 +3381,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         stale: alloc::vec::Vec::new(),
         stale_on_stick: alloc::vec::Vec::new(),
         stale_on_pearl: alloc::vec::Vec::new(),
+        runs: Default::default(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
         faults,
