@@ -199,7 +199,12 @@ impl Jobs {
         };
         // Asked for, through the slot it was written through, and refused: that capability is gone, and the one that is left cannot give a right it lacks.
         match derive(memory, rights::READ | rights::WRITE, 0) {
-            Err(_) => self.write_refused += 1,
+            // What it shows: the old place is empty. Another error (a full table) is not a refusal and is not counted as one.
+            Err(user::Error::NoCapability) => self.write_refused += 1,
+            Err(_) => {
+                let _ = delete(read);
+                return Err(self.cannot(format_args!("the compiled program could not be sealed: it was not started")));
+            }
             Ok(writer) => {
                 let _ = delete(writer);
                 let _ = delete(read);

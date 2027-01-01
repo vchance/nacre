@@ -123,7 +123,7 @@ const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
 const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
 /// A lower bound of what a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap. A
 /// component of 0.75 MiB ran in 8 MiB and not in 7 (`COMPONENT_LEAST`), so at least 6.25 MiB; jaq needed 7.5 to 8.5 MiB over its file. The engine
-/// copies the file into its heap, so a run holds the file twice (the shell's object, and the runner's copy) and this much more. The shell
+/// runs the file where it lies (no copy), so a run holds the file once and this much more (the bound on what the shell needs still counts it twice, until measured). The shell
 /// refuses a program that cannot be held by the shell it has at all.
 const COMPONENT_FIXED: usize = 6_400 << 10;
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
@@ -2847,7 +2847,7 @@ impl System for Jobs {
                         compiled_component = made.component;
                         // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
-                        // The least `--mem` for this file: the engine copies the file into its heap, and the fixed part (`COMPONENT_FIXED`) is a lower bound.
+                        // The least `--mem` for this file: the runner runs the file where it lies; the fixed part (`COMPONENT_FIXED`) is a lower bound.
                         let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
                         let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
@@ -2879,12 +2879,13 @@ impl System for Jobs {
                                 COMPONENT_MOST >> 20
                             )));
                         }
-                        // The shell holds the file, and the runner holds it again with its own: what the shell has in all is 16 MiB, or 64 on a
+                        // The shell holds the file, and the runner runs it where it lies (no second copy); this bound still counts the file twice, more than
+                        // is held, until the runner's memory is measured. What the shell has in all is 16 MiB, or 64 on a
                         // machine with much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
                         let holds = 2 * file.bytes + COMPONENT_FIXED;
                         if holds > total {
                             return Err(shell.cannot(format_args!(
-                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held twice (by the shell and by the runner), with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
+                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held by the shell, with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
                                  at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
                                 file.bytes,
                                 COMPONENT_FIXED >> 10,

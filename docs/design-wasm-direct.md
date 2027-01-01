@@ -596,7 +596,7 @@ partition; `wasi-01`, which is not on the remote yet. Each is named where it mat
   do not matter for a `.cwasm` (no translation); for jaq's own 3.6 MB `.wasm` they do: the translator failed at 1.8 MiB **[M]** (section 5), so jaq could only ever be
   compiled elsewhere, as here.
 
-**Is the compiled program held twice?** Yes **[I]**: once as the shell's object (mapped in the runner at `AT`, shared, no copy), and once by the engine.
+**Is the compiled program held twice?** It was (before 13.1 was built) **[I]**: once as the shell's object (mapped in the runner at `AT`, shared, no copy), and once by the engine.
 `Component::deserialize`/`Module::deserialize` (`wasm/engine/src/host.rs:134`, `wasi1_link.rs:215`) take a slice; the engine has no virtual memory
 (`config.rs`: `memory_reservation(0)`, no `wasmtime_mmap_*` hooks in `lib.rs`, only the thread-local ones), so wasmtime's code memory is a heap
 allocation that the bytes are copied into, and that heap is the run's `--mem`. That fits `COMPONENT_LEAST` (`shell.rs:117`): 8 MiB ran and 7 MiB did not, for a 0.75 MiB
@@ -655,7 +655,8 @@ Read in the source of wasmtime `v48.0.12` (paths under `crates/wasmtime/src/` un
 2. That a `.cwasm` of this compiler passes `CodeMemory::new` at an 8-byte (not 16 or 4096) offset from the mapping's start. By the rules above it does (alignment is relative to the slice); the boot `x86-full-wasm` family would prove it.
 3. Instruction-cache and W^X do not apply to Pulley; a change to a native backend (W5, section 11) would need a custom code memory (`engine.rs:876`, alignment and `publish_executable`) and the answer above would not hold: this is Pulley-only.
 4. Whether any crate of the run path needs the copy's 'static lifetime or its alignment: none found; not all were read.
-**The change, if the owner wants it** (not built): `run.rs` / `command.rs` / `wasi1_link.rs` / `host.rs` call `deserialize_raw` on the mapped slice, the shell maps its object read-only before the hand-over, and the runner's `--mem` floor is measured again. No kernel, ABI, or limit change; it makes a higher limit cheaper but does not remove the 4 MiB (`AT`).
+
+**Built (PR "the runner runs a compiled program where it lies")**: `run.rs` / `command.rs` / `wasi1_link.rs` / `host.rs` call `deserialize_raw` on the mapped slice (`&'static [u8]`). The shell's `seal_component` is the condition above: it derives a read-only capability, deletes the writing one (and with it the writing mapping), asks for a write right through the old slot and must be refused (`stats` counts: "compiled programs sealed / writes refused"), maps the object read-only, looks at the bytes again (the file's hash where a policy names one), and only then starts the runner. Boots: `x86-full-wasm4`, `-wasm-tools`, `-wasm-tools-large` (compiled files; an 8-byte offset passes `CodeMemory::new`, which settles open item 2). Not yet booted: a plain `.wasm` (translation) run in place. Not yet measured: the runner's memory before and after; the shell's bound (`COMPONENT_FIXED`, `least`, "too little memory") still counts the file twice until then.
 
 ### 13.2 What stays at 4 MiB after the runner takes 8 MiB (said plainly)
 

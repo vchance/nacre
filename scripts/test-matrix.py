@@ -11094,7 +11094,7 @@ def run_wasm_tools(machine, name, log, timeout):
         jaq = "run --read /in /bin/tools/jaq.cwasm"
         script = [
             (["nacre shell; type help", "> "], f'{jaq} ".a + 1" /in/data.json\r'),
-            (["this computer has too little memory to run this WebAssembly program", "held twice", "the shell has 16 MiB", "> "], f"{hexyl} --plain /in/sample.bin\r"),
+            (["this computer has too little memory to run this WebAssembly program", "held by the shell", "the shell has 16 MiB", "> "], f"{hexyl} --plain /in/sample.bin\r"),
             (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
             # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
             # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
