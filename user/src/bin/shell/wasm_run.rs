@@ -325,20 +325,24 @@ impl Jobs {
         match self.load_translations()? {
             Some(list) => {
                 if let Some(entry) = list.find(&plain.wasm, &translator).cloned() {
+                    // The copy is read into the object the runner is given, and looked at there: the bytes that were checked are the bytes that
+                    // start, and the heap is not touched by them.
                     match self.translation_copy(&entry)? {
-                        Some(bytes) if fitted(&bytes) => {
-                            let file = storage::handed(bytes.len(), OUTPUT_AT, |into| {
-                                into.copy_from_slice(&bytes);
-                                Ok(())
-                            })?;
-                            // A Ctrl-C typed while the copy was read stops the start: it would be lost when the watch ends.
-                            if let Err(stopped) = self.unstopped() {
-                                let _ = delete(file.memory);
-                                return Err(stopped);
+                        Some(file) => {
+                            // SAFETY: `translation_copy` left `bytes` bytes mapped at `OUTPUT_AT` after the length, which nothing writes.
+                            let bytes = unsafe { core::slice::from_raw_parts((OUTPUT_AT.here() + storage::HEADER) as *const u8, file.bytes) };
+                            if fitted(bytes) {
+                                // A Ctrl-C typed while the copy was read stops the start: it would be lost when the watch ends.
+                                if let Err(stopped) = self.unstopped() {
+                                    let _ = delete(file.memory);
+                                    return Err(stopped);
+                                }
+                                return Ok((file.memory, false));
                             }
-                            return Ok((file.memory, false));
+                            let _ = delete(file.memory);
+                            self.wr_say(format_args!("{name}: its kept translation is not whole: translating it again"))?
                         }
-                        _ => self.wr_say(format_args!("{name}: its kept translation is not whole: translating it again"))?,
+                        None => self.wr_say(format_args!("{name}: its kept translation is not whole: translating it again"))?,
                     }
                 }
             }

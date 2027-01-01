@@ -53,15 +53,30 @@ impl Jobs {
     }
 
     /// The copy the list names for `entry`, if it is there whole: its bytes are as many as the list says and have the SHA-256 it says.
-    pub(super) fn translation_copy(&mut self, entry: &Entry) -> Result<Option<Vec<u8>>, Refusal> {
-        // The file as it is read, with one byte more by which a longer one is seen: as large as the list says it is, and no more, so that a
-        // small translation does not make the shell's heap grow by 4 MiB for good (what grows it takes from the memory a translator has).
-        let size = (entry.size as usize).min(COPY_MOST as usize);
-        if !room_for(size.div_ceil(4096) + 2, 0) {
-            return Err(Refusal::Said(NO_ROOM_HERE));
-        }
+    ///
+    /// It is read into a memory object of its own (the length, 8 bytes, and then the bytes: as a program's file is), **never through the
+    /// shell's heap**, which gives nothing back and would leave a translator less than its 48 MiB. The object is mapped at `OUTPUT_AT`, where it
+    /// is looked at, and is the caller's to delete, which takes its mapping with it; it is also the object a runner is given. `None` where
+    /// there is no copy or it is not the one the list names.
+    pub(super) fn translation_copy(&mut self, entry: &Entry) -> Result<Option<storage::ProgramFile>, Refusal> {
         let path = alloc::format!("{SHELLS}/{}", copy_of(&entry.wasm));
-        Ok(storage::read_whole(FILES, &path, size)?.filter(|bytes| bytes.len() == entry.size as usize && hash(bytes) == entry.copy))
+        let file = match storage::read_program(&path, FILES, self.interrupt, super::OUTPUT_AT) {
+            Ok(file) => file,
+            // A Ctrl-C and a lack of room are said as they are.
+            Err(Refusal::Said("interrupted")) => return Err(Refusal::Said("interrupted")),
+            Err(Refusal::Said("no room to read it")) => return Err(Refusal::Said(NO_ROOM_HERE)),
+            // A copy that is not there, is not a file or does not read is a copy that is not whole.
+            Err(Refusal::Said(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        // SAFETY: `read_program` left `bytes` bytes mapped at `OUTPUT_AT` after the length, which nothing writes until the capability is deleted.
+        let bytes = unsafe { core::slice::from_raw_parts((super::OUTPUT_AT.here() + storage::HEADER) as *const u8, file.bytes) };
+        if file.bytes == entry.size as usize && file.bytes <= COPY_MOST as usize && hash(bytes) == entry.copy {
+            Ok(Some(file))
+        } else {
+            let _ = user::delete(file.memory);
+            Ok(None)
+        }
     }
 
     /// Keeps `bytes`, the translation of the `.wasm` whose SHA-256 is `wasm` made by the translator `translator`: the copy first, whole or
@@ -113,7 +128,10 @@ impl Jobs {
         for entry in list.entries() {
             self.unstopped()?;
             let state = match self.translation_copy(entry) {
-                Ok(Some(_)) => "the copy is whole",
+                Ok(Some(file)) => {
+                    let _ = user::delete(file.memory);
+                    "the copy is whole"
+                }
                 Ok(None) => "the copy is missing or damaged: the file is translated again at its next start",
                 // The rest of the list is still shown.
                 Err(Refusal::Said(NO_ROOM_HERE)) => "the copy was not looked at: no memory for it now",

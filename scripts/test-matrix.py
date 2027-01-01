@@ -7326,8 +7326,8 @@ def translate_run_case(_elf):
     run("translation list", ["1 of 64 kept"])
     run("run /in/PROBE.WSM", ["PROBE.WSM: first start of this file", "translated in", "and kept"])
     run("translation list", ["CLI.WSM", "PROBE.WSM", "2 of 64 kept"])
-    # The shell's heap keeps a place of its table for each object it has grown by (rt/src/heap.rs), and a kept copy read whole grows it once:
-    # the count is taken after everything that grows it has run, and then again after more translators.
+    # The shell's heap keeps a place of its table for each object it has grown by (rt/src/heap.rs). A kept copy is read into an object of its own, not through the heap,
+    # so the count stays the same, and the 48 MiB translator after `remove all` below must still be allowed after copies were read.
     run("stats", ["capability places free"])
     run("translation remove all", ["no translation is kept"])
     run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
