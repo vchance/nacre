@@ -52,6 +52,9 @@ fn a_virtual_disk_is_refused_as_it_is_and_made_when_the_system_is_told_it_is_a_s
     let mut fs = Fs::open(device, OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
     assert!(fs.check().unwrap().errors.is_empty());
     assert_eq!(fs.info().pool, done.pool);
+    // Open handles of this test would make the exclusive open of the next call busy (macOS).
+    drop(fs);
+    drop(disk);
     // And it is not made again.
     let again = make(&o, &mut |_| panic!("no question: there is something it boots from"));
     assert!(matches!(again, Err(MakeError::Refused(Refusal::HasEfi(_)))), "{again:?}");
