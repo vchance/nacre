@@ -210,3 +210,27 @@ pub enum AfterBusy {
 pub fn after_busy(started: u64, now: u64, first: bool) -> AfterBusy {
     if now.saturating_sub(started) < QUIESCE_NS { AfterBusy::Again { say: first } } else { AfterBusy::GiveUp }
 }
+
+/// What the shell does before a change to a Pearl stick, given who wrote the newest root of its pool (`WRITER`) and the newest sequence this start
+/// has seen of the same pool (`docs/design-pearl-sticks.md` 7.1, "the writer of a stick").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writing {
+    /// Write. This start wrote the newest root, or this opening has, or nothing will be written at all.
+    Go,
+    /// Write, and say once that the stick was last written by another start (the normal case of a stick that travels; `sequence` is its root).
+    GoSaid,
+    /// Do not write: the stick is older than this start has seen it, whoever wrote it. A copy restored over it, or a clone.
+    Refuse,
+}
+
+/// The rule: older than what was seen is refused; a root written by another start is said and allowed; the rest is allowed. `seen` is the newest
+/// sequence this start has seen of this pool's identifier, if any.
+pub fn may_write(seen: Option<u64>, sequence: u64, this_start: bool, written_here: bool, read_only: bool) -> Writing {
+    if read_only {
+        return Writing::Go;
+    }
+    if seen.is_some_and(|seen| sequence < seen) {
+        return Writing::Refuse;
+    }
+    if this_start || written_here { Writing::Go } else { Writing::GoSaid }
+}
