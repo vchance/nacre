@@ -18,9 +18,9 @@ There is no wait, and no hostile read. The one-day wait (review of
 
 | What | Where | When |
 |---|---|---|
-| Host tests, the kernel's release builds, the scripts' own checks | `ci.yml`, on the runner `RUNS_ON_SMALL__<login>` names (GitHub-hosted) | every pull request |
-| Loom, outside code and TLS, Secure Boot, the report sticks, KVM | `ci.yml` | a pull request that touches them (`scripts/ci-changed.py` says which files), and all once a day on master (`daily.yml`) |
-| Debug builds, the safety comments (clippy), the counters' cost | `ci.yml`, called by `daily.yml` | once a day on master |
+| Host tests of what the change touches, without the longest; the kernel's release builds; the scripts' own checks | `ci.yml`, on the runner `RUNS_ON_SMALL__<login>` names (GitHub-hosted) | every pull request |
+| Loom, outside code and TLS, the C programs | `ci.yml` | a pull request that touches them (`scripts/ci-changed.py` says which files), and all once a day on master (`daily.yml`) |
+| The longest host tests, debug builds, the safety comments (clippy), Secure Boot, the report sticks, KVM, the counters' cost | `ci.yml`, called by `daily.yml` | once a day on master |
 | The QEMU matrix, `scripts/test-matrix.py --ci`, Linux, TCG | `daily.yml` | once a day on master; by hand for any branch, `-f only=<name>` for a few machines |
 | A pool on a disk: two boots, three kills | `daily.yml` | once a day on master |
 | The QEMU matrix, all machines, with Apple's hypervisor | a Mac, by hand: `NACRE_MAC_BOOTS=allowed python3 scripts/test-matrix.py --only hvf` | only when the Mac's user asks for it: without that variable the script refuses to boot on a Mac, and a change's boots run through `daily.yml` |
