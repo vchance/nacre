@@ -108,6 +108,26 @@ fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> Option<R> {
     SHARED.with(note, |shared| shared.as_mut().map(f))
 }
 
+/// Runs `f` with the lock that every setting of the clock takes (a round's report, `date set`, and the zone's correction), so that the
+/// clock is read and set with nothing between. Where the thread of network time does not run, there is no one else to set it: `f` runs.
+pub fn locked<R>(f: impl FnOnce() -> R) -> R {
+    let mut f = Some(f);
+    let mut got = None;
+    let note = LOCK_NOTE.load(SeqCst);
+    if note != 0 {
+        SHARED.with(note, |_| {
+            if let Some(f) = f.take() {
+                got = Some(f());
+            }
+        });
+    }
+    match (got, f) {
+        (Some(done), _) => done,
+        (None, Some(f)) => f(),
+        (None, None) => unreachable!(),
+    }
+}
+
 fn wake() {
     let note = SLEEP_NOTE.load(SeqCst);
     if note != 0 {
@@ -254,11 +274,6 @@ pub fn snapshot() -> Option<Snapshot> {
 
 /// `fetch https://` wants the place: a round that is on is ended and done later. Waits for it to let go (it looks every 200 ms), for a
 /// second at most.
-/// The clock's nanoseconds, for the shell's own waits.
-pub fn monotonic() -> u64 {
-    clock()
-}
-
 pub fn make_room() {
     if !RUNNING.load(SeqCst) {
         return;
@@ -269,6 +284,11 @@ pub fn make_room() {
     while RUNNING.load(SeqCst) && clock() < until {
         let _ = wait_until(sleep, 0, clock().saturating_add(20_000_000));
     }
+}
+
+/// The clock's nanoseconds, for the shell's own waits.
+pub fn monotonic() -> u64 {
+    clock()
 }
 
 /// Words for a status, with the operators' names.
@@ -314,7 +334,7 @@ pub fn describe(snapshot: &Snapshot, zone: Option<i16>, out: &mut dyn Write) -> 
             if snapshot.verdict == Some(Verdict::TooFar.code()) {
                 writeln!(out, "the network's time is too far from what this system can believe, and was not used")
             } else {
-                writeln!(out, "the clock was moved part of the way: the rule lets it go only so far at once, and the rest follows in the next rounds")
+                writeln!(out, "the network has already moved the clock as far as it may for now, so this time was not used (the clock was not moved); date auto takes it")
             }
         }
         Some(Status::Agreed { bound, seconds }) => {

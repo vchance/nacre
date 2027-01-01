@@ -52,6 +52,10 @@ def main():
     # The shell says in its image what the build's setting was: nothing set is the default (the two public servers), which no test's build has.
     if b"NACRE-TIME-SERVERS-DEFAULT" not in reading or b"NACRE-TIME-SERVERS-SET" in reading:
         sys.exit("test-build-env: `full`, built with nothing set, does not say that it has the public time servers")
+    try:
+        stick.check_full_image(reading, matrix)
+    except stick.Refused as why:
+        sys.exit(f"test-build-env: `full` built in a dirty environment: {why}")
     window = dict(serial=GATE["NACRE_NVME_SERIAL"], nsid=1, block=512, first=2048, count=65536)
     writing = build("full-nvme-write", dict(stick.full_write_environment(environment, window), NACRE_FULL_REV=REVISION))
     try:

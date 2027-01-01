@@ -85,6 +85,11 @@ fn reading(now: &Time) -> Reading {
 
 /// Does to the kernel's clock what `date::change` says for the settings.
 fn apply(settings: Settings, clock: u64) -> Result<(), Failure> {
+    // Under the lock of every setting of the clock: the network cannot set it between the reading that decides and the one that is shifted.
+    super::nettime::locked(|| apply_locked(settings, clock))
+}
+
+fn apply_locked(settings: Settings, clock: u64) -> Result<(), Failure> {
     let failed = |_| Failure::Said("the clock could not be set: nothing was changed");
     let now = match time::now(clock) {
         Ok(now) => now,
@@ -96,7 +101,11 @@ fn apply(settings: Settings, clock: u64) -> Result<(), Failure> {
         Change::Zone(zone) => time::set_zone(clock, zone).map_err(failed),
         Change::Correct { shift, zone } => {
             // Read again just before it is set, so that no time is lost.
-            let now = time::now(clock).map_err(failed)?;
+            let again = time::now(clock).map_err(failed)?;
+            if again.source != now.source || again.steps != now.steps {
+                return Err(Failure::Said("the clock was set meanwhile: nothing was changed; try again"));
+            }
+            let now = again;
             let wall = now.wall.saturating_add_signed(i64::from(shift) * 60 * NS as i64);
             time::set_from(clock, wall, source::ZONE, None, Some(zone)).map_err(failed)
         }
