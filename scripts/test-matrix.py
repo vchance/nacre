@@ -6869,7 +6869,7 @@ def translate_case(elf):
         steps.append((f"run --mem 48M --read VOLUME-0000:{name} /bin/translate {path}\r",
                       [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes, sha256 {hashlib.sha256(compiled).hexdigest()}",
                        posix_said(number, "translate", 0), "> "]))
-    steps.append(("run /bin/translate\r", ["translate: no input called input was handed over",
+    steps.append(("run --mem 48M /bin/translate\r", ["translate: no input called input was handed over",
                                            posix_said(len(steps) + 1, "translate", 2), "> "]))
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
