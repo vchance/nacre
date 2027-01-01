@@ -421,14 +421,25 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
             }
         }
         repeat = true;
-        stopped(interrupt)?;
+        if stopped(interrupt).is_err() {
+            return Err(interrupted_eject(out, typed));
+        }
         if user::clock() >= until {
             writeln!(out, "{typed}: NOT safe to remove yet: it takes too long; type eject {typed} to ask again")?;
             return Err(Failure::Reported);
         }
         if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
-            return Err(Failure::Said("interrupted"));
+            return Err(interrupted_eject(out, typed));
         }
+    }
+}
+
+/// What is said when Ctrl-C stops the wait of `eject`: root goes on with the eject by itself, so the stick may be ended and gone from `volumes` by
+/// the time the person types `eject` again (which then says there is no such volume, and not that it is safe).
+fn interrupted_eject(out: &mut impl Write, typed: &str) -> Failure {
+    match writeln!(out, "interrupted: the eject of {typed} goes on; when volumes does not list {typed} any more, it can be removed") {
+        Ok(()) => Failure::Reported,
+        Err(error) => error.into(),
     }
 }
 

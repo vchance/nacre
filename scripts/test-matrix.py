@@ -7890,14 +7890,14 @@ def run_pearl_eject(machine, name, log, timeout):
 
 
 # PS4 (c), the first writing boot (docs/design-pearl-sticks.md 7.1): the `full-pearl` kernel writes a Pearl stick. A file goes to it from the pool, a folder
-# is made, a file is renamed and one removed; the stick is written slowly (64 KiB a second), so that `eject` has changes to make durable and the
-# quiesce is asked again after Ctrl-C (the rounds themselves: stick/tests/quiesce_rounds.rs); after the eject the stick is not served until it was pulled;
+# is made, a file is renamed and one removed; the stick is written slowly (64 KiB a second), so that a copy that is stopped has written
+# something; Ctrl-C after `eject` then `eject` again (the rounds themselves: stick/tests/quiesce_rounds.rs); after the eject the stick is not served until it was pulled;
 # plugged in again it holds what was done, and the image passes `nacre-fs check`. Not in this boot: the check of "last written by another start",
 # a stick pulled in the middle of a write ((d)), `xhci` killed, and a FAT stick's refusal.
 def pearl_write_machine():
     machine = full_stick_machine("x86-full-pearl-write", "fullpearl", "")
     return dict(machine, runner=run_pearl_write, timeout=600,
-                note="`full-pearl`: copy to a Pearl stick, a folder made, a file renamed and one removed; eject makes it durable (slow stick); "
+                note="`full-pearl`: copy to a Pearl stick, a folder made, a file renamed and one removed; eject says durable, not untouched; "
                      "plugged in again it holds the changes, and the image checks clean")
 
 
@@ -7984,9 +7984,9 @@ def run_pearl_write(machine, name, log, timeout):
                 until(r"files: a block outside the stick's partition was refused$", count)
                 time.sleep(3.5)
 
-            def dirty(volume):
-                # Something the service has not made durable, on a stick that takes seconds to write it: a copy written slowly and stopped by Ctrl-C.
-                # (A `folder`, `rename`, `remove` or the end of a `copy` is durable when it answers.)
+            def stopped_copy(volume):
+                # A copy written slowly and stopped by Ctrl-C (a `folder`, `rename`, `remove` or the end of a `copy` is durable when it answers, and
+                # what a stopped copy wrote is flushed: there is no slow quiesce to be had from the shell).
                 if "big.bin" not in answered("files", []):
                     answered(f"copy {volume}big.bin big.bin", ["copied "])
                 mark = len(output())
@@ -8024,7 +8024,7 @@ def run_pearl_write(machine, name, log, timeout):
             answered(f"remove {volume}gone.txt", [])
             answered(f"files {volume}", ["made", "hello.txt"], absent=("gone.txt",))
             answered(f"files {volume}made", ["back.txt"])
-            # Eject at once: the changes since the last checkpoint are made durable, on a stick that takes several seconds for it.
+            # Eject at once: the service says durable (not untouched: something was written) and the stick is ended.
             answered(f"folder {volume}late", [])
             answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
             until(r"root: usb: port [\d.]+: the stick's file service is made safe: durable$")
@@ -8036,9 +8036,9 @@ def run_pearl_write(machine, name, log, timeout):
             answered(f"files {volume}", ["made", "late", "hello.txt"], absent=("gone.txt", "back.txt"))
             answered(f"files {volume}made", ["back.txt"])
             answered(f"show {volume}made/back.txt", [PEARL_READ_TEXT.decode().strip()])
-            # Ctrl-C while a slow stick is made durable, then `eject` again: one clear answer, and "safe" only after the checkpoint was flushed.
+            # Ctrl-C right after `eject`, then `eject` again: never "safe" before the service said "durable".
             said = volume.rstrip(":")
-            dirty(volume)
+            stopped_copy(volume)
             mark = len(output())
             serial(f"eject {said}\r")
             # Whether root had to wait (a "still making its changes durable" line) is not asked: nothing a shell does leaves the pool with anything
@@ -8047,19 +8047,24 @@ def run_pearl_write(machine, name, log, timeout):
             time.sleep(0.2)
             serial("\x03")
             time.sleep(2.5)
-            # The first `eject` may have finished before the key was typed (then the stick is gone: "no volume") or have been stopped (then this one
-            # ends it): either way nothing is said safe before the checkpoint was flushed.
+            # The eject goes on after the key (root quiesces in the pass of the first ask), so the stick may be gone before the second `eject`: then the shell
+            # said "interrupted: the eject goes on" and the second says there is no volume; or the key came after the answer and "safe to remove" was
+            # printed. Either way the service said "durable" and root ended the stick before anything said it safe.
+            until(r"root: usb: port [\d.]+: the stick's file service is made safe: durable$", 2)
+            until(r"root: usb: port [\d.]+: ejected; wait a few seconds before plugging it in again$", 2)
             answered(f"eject {said}", [], absent=("lost",))
             shown = output()[mark:]
             made, safe = shown.find("made safe: durable"), shown.find("safe to remove")
-            if made < 0 or safe < 0 or not made < safe:
+            if made < 0 or (safe >= 0 and not made < safe):
                 raise OSError(f"the shell said safe before the stick was made durable: {shown[-700:]!r}")
+            if safe < 0 and not ("interrupted: the eject of" in shown and "there is no volume" in shown):
+                raise OSError(f"neither safe to remove, nor an interrupted eject and no volume: {shown[-700:]!r}")
             monitor.command("device_del pearl")
             time.sleep(4)
             # The same with `off`: interrupted while the stick is put away, typed again: the pool is put away after the stick, "safe to power off" last.
             plug(3)
             volume = volume_of()
-            dirty(volume)
+            stopped_copy(volume)
             mark = len(output())
             serial("off\r")
             time.sleep(0.2)
@@ -21928,7 +21933,7 @@ class Cores:
 
 
 # The boots that are there to measure root's first stack: each must say it.
-STACK_MEASURED = {"x86-usb-read", "x86-full-nvme-laptop-use", "x86-full-save", "x86-full-pearl-read", "x86-full-pearl-eject"}
+STACK_MEASURED = {"x86-usb-read", "x86-full-nvme-laptop-use", "x86-full-save", "x86-full-pearl-read", "x86-full-pearl-eject", "x86-full-pearl-write"}
 
 
 def stack_checked(result):
