@@ -608,12 +608,31 @@ def notices(program):
     such file is an error: nothing is handed out without its text."""
     _, packages = build(program)
     blocks, missing = [], []
-    for (name, version), folder in sorted(outside(program, packages).items()):
-        files = sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
+    compiled = sorted(outside(program, packages).items())
+
+    def files_of(folder):
+        return sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
+
+    def repository(folder):
+        said = re.search(r'(?m)^repository = "([^"]*)"', read(os.path.join(folder, "Cargo.toml")))
+        return said[1] if said else None
+
+    # The archive of some crates holds no licence file, because the repository keeps it once for all of its crates (Wasmtime's): such a crate
+    # has the text of a crate of the same `repository` that has one, said as such. A crate with none anywhere is an error.
+    lent = {}
+    for (name, version), folder in compiled:
+        if files_of(folder) and repository(folder):
+            lent.setdefault(repository(folder), (name, version, folder))
+    for (name, version), folder in compiled:
+        files, source, note = files_of(folder), folder, ""
+        if not files and repository(folder) in lent:
+            lender = lent[repository(folder)]
+            source, note = lender[2], f" (the archive holds no licence file; the text of {lender[0]} {lender[1]}, of the same repository {repository(folder)})"
+            files = files_of(source)
         if not files:
             missing.append(f"{name} {version}")
             continue
-        blocks.append(f"=== {name} {version}: {licence(folder)}\n\n" + "\n".join(f"--- {f}\n{read(os.path.join(folder, f)).strip()}\n" for f in files))
+        blocks.append(f"=== {name} {version}: {licence(folder)}{note}\n\n" + "\n".join(f"--- {f}\n{read(os.path.join(source, f)).strip()}\n" for f in files))
     library = rust_src()
     sysroot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(library)))))
     found = {}
