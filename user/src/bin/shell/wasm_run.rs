@@ -200,7 +200,7 @@ impl Jobs {
         }
         if image.len() > INPUT_MOST {
             return Err(self.cannot(format_args!(
-                "this WebAssembly file is {} bytes: the translator takes 4 MiB at most: compile it on another machine with nacre-wasm-compile",
+                "this WebAssembly file is {} bytes: the translator takes 4 MiB at most (and makes 4 MiB at most): compile it on another machine with nacre-wasm-compile, and run the .cwasm, which the runner takes up to 8 MiB",
                 image.len()
             )));
         }
@@ -556,7 +556,7 @@ impl Jobs {
             _ => return Err(self.cannot(format_args!("{name}: what the translator made is not a compiled WebAssembly {}: nothing was kept", if plain.component { "component" } else { "module" }))),
         }
         if bytes.len() > COPY_MOST as usize {
-            return Err(self.cannot(format_args!("{name}: the translation is over 4 MiB, which is the most the runner takes")));
+            return Err(self.cannot(format_args!("{name}: the translation is over 4 MiB, which is the most this machine makes and keeps: the runner takes a compiled program of up to 8 MiB, so compile it on another machine with nacre-wasm-compile and run the .cwasm")));
         }
         if !keep {
             return Ok(());
