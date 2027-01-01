@@ -88,3 +88,13 @@ it makes it, reads it back, and refuses to make it again. Its table and boot
 partition are also read by `sfdisk --verify` and `fsck.fat -n`. The answer about
 USB is a separate function (`refuse`), and the program has no option that skips it.
 No run on a real stick is made without the owner.
+
+## Which systems, and what has not run
+
+The daily job `stick-device` runs on GitHub's `ubuntu-latest` and `macos-latest`
+images as they are on the day of the run (neither is pinned; the job prints
+nothing of the version, and what they were is in the run's own log). The program
+uses `/sys/block`, `/proc/mounts`, `blockdev`, `diskutil` and `mount` as the
+systems have had them for years, and it has been run on no other version. It has
+not run on any real stick or real disk, by anyone: every run so far is an image
+file, a loop device or an attached disk image on a runner.
