@@ -152,43 +152,87 @@ Ask a few times a day once good, at random times, and back off when refused.
 
 ## 5. Who may set the clock
 
-A program `time` with exactly: the clock with `READ | WRITE`, a network grant
-(resolve, UDP, TCP to port 4460), the random generator, and what the shell tells
-it of the settings. No disk. The shell keeps `WRITE` for `date set`.
+A program `time` with exactly: the clock to read, a network grant (resolve, TCP
+to port 4460) and one for UDP to port 123, the random generator, and what the
+shell tells it of the settings. No disk. The shell keeps `WRITE`, for `date
+set` and for what the rule lets through (as built, below).
 
 **`date set` against the network.** Proposed: what a person types holds until
 the next authenticated answer; if that differs by more than a few minutes it is
 **not** applied and the shell says both. `date auto` takes the network's.
 `date network off` stops asking.
 
-**As built (stage 4): `time` has no right to set the clock.** With `WRITE` the
-kernel refuses only a time before 2024 or from 2262 on; it knows no newest time
-that has passed and does not protect a typed one. So `time` gets the clock to
-read, and reports each agreed answer to root in one message that nothing
-answers (every word checked, at most one taken in 10 s). Root applies the rule
-(`nacre-timerule`, host tested), one a start, and sets the clock: never before
-the floor; from a typed time the network goes 3 minutes in all (and drift); no
-step over 1000 s; and after the first time the steps together are limited to
-1000 s, which comes back at 200 ppm of the time that passes (so drift never
-uses it up).
+**As built (stage 4): `time` has no right to set the clock, and the shell runs it.**
+With `WRITE` the kernel refuses only a time before 2024 or from 2262 on; it knows
+no newest time that has passed and does not protect a typed one. So `time` gets
+the clock to read only, and tells the shell what it found. The shell already
+holds `WRITE` for `date set`; it applies the rule (`nacre-timerule`, host
+tested) and sets the clock: never before the floor; from a typed time the
+network goes 3 minutes in all (and drift); no step over 1000 s; and after the
+first time the steps together are limited to 1000 s, which comes back at 200 ppm
+of the time that passes (so drift never uses it up).
 
-The person overrules it: `date set` and `date auto` reach root and start the
-rule again. The floor is the newer of the build's date and the last good time
-saved, which is saved only from a time two operators agreed on. `date set` to a
-time before it says so and, after a yes, lowers it; `date auto` keeps it. No
-saved or first time more than ten years past the build is believed. Where the
-floor refuses a time, `date` and a refused `https` say that and how to reset it.
+*Why the shell and not root.* The kernel's tables are 16 domains and 64 threads,
+and the root program gives all of them out (`docs/limits.md`); a program of its
+own that holds the clock could not be started beside the others. `time` is a
+helper of the shell, in the place `tls` has for one `fetch https://` (a fetch
+ends a round that is running, and a round is put off about a minute where no
+place is free). A thread of the shell (`user/src/bin/shell/nettime.rs`) keeps
+the time: it starts `time` once a start after the settings and the network are
+there, then about hourly with a tenth of jitter; a failure is asked again after
+1 minute, doubling to a day; `RATE` asks less often; `DENY` or `RSTR` stops that
+operator until `date auto` or the next start. The prompt never waits on it.
+The one `Guard` of the start is in the shell, which is started once.
 
-**What a `time` program that is taken over can still do.** It can give the first
-time of a start, any time from the floor to ten years past the build, where
-nobody has typed one; it can move the clock afterwards by no more than 1000 s
-and about 17 s a day, and a typed time by no more than 3 minutes and drift. It
-can outlast the start: a false first time that is saved as the last good time is
-the floor of later starts, which refuses the true time until a person resets it
-(`date set`), and `https` is refused meanwhile. And it
-can keep quiet, or say what it likes about itself, which `date` shows as its
-word. It skips both of the checks that are made inside it: that two operators
-agree, and that the time lies within their certificates' validity.
+*What `time` holds:* a grant to resolve names and connect to port 4460 with one
+socket, a grant for UDP to port 123 with one socket (both derived from the
+network's by the shell for each round, and taken back when it ends), the random
+generator to read, the clock to read, its budget and one endpoint to the shell.
+No file, console, device or image. It asks the shell for the names, does NTS key
+establishment (TLS 1.3, ALPN `ntske/1`) with each of the two operators, judges
+the answer by what it says (another server or another port is refused), asks
+each for the time with an authenticated NTP packet, and sends the shell a word
+for each operator and a fixed-size report.
+
+*Rules it sends:* two operators that agree, and a time that lies within both
+certificates' validity, make the first time (`Report` of kind agreed). Later
+one operator alone may only make the clock surer inside its bound, and never
+steps it (`Report` of kind alone). If both answer and disagree nothing moves. With
+one operator and no clock the clock stays unset and `date` says which operator
+is missing.
+
+*When it is saved:* the newest agreed time (`last` in the file) is saved by the shell's main loop when a line of input arrives and whenever `date` runs, and only if it is newer than what was saved. A shell that sits at the prompt untouched for days does not save it until the next line typed; the saving is a short write that does not wait on the network.
+
+*Settings* are in `.nacre/time-network` on the pool (`console::date::Network`):
+on or off, two names, and the last agreed time. A file that cannot be read turns
+network time off and says so. `date network on|off`, `date server A B|default`
+and `date auto` are the shell's commands; the default names are a build setting
+(`NACRE_TIME_SERVERS`: `time.cloudflare.com nts.netnod.se`, or `none`), which
+every build of the tests sets to `none` so that no test asks a public server
+(`scripts/test-matrix.py`, `scripts/test-build-env.py`).
+
+The person overrules it: `date set` and `date auto` reach the rule and start it
+again. The floor is the newer of the build's date and the last good time saved,
+which is saved only from a time two operators agreed on. `date set` to a time
+before it says so and, after a yes, lowers it; `date auto` keeps it. No saved or
+first time more than ten years past the build is believed. Where the floor
+refuses a time, `date` and a refused `https` say that and how to reset it.
+
+**What a `time` program that is taken over can still do.** It has no right to
+the clock, so what it can do is what the shell's rule lets one report do: it
+can give the first time of a start, any time from the floor to ten years past
+the build, where nobody has typed one; it can move the clock afterwards by no
+more than 1000 s and about 17 s a day, and a typed time by no more than 3
+minutes and drift. It can outlast the start: a false first time that is saved as
+the last good time is the floor of later starts, which refuses the true time
+until a person resets it (`date set`), and `https` is refused meanwhile. It can
+keep quiet, or say what it likes about itself, which `date` shows as its word;
+it can say that an operator asked us to stop. It skips both of the checks that
+are made inside it: that two operators agree, and that the time lies within
+their certificates' validity. It cannot read a file, the console or the disk,
+cannot reach any host or port its two grants do not name, has only the two
+sockets, and is ended (with its grants revoked) when its round ends or after 60
+seconds.
 
 **The kernel's ABI.**
 

@@ -24,7 +24,7 @@ never in the kernel**, and kept up to date by us (section "Wasmtime" below).
 | Path | What |
 | --- | --- |
 | `third_party/crates/` | The crates, one folder each, as cargo's directory source wants them. **Never edited by hand.** |
-| `tls/` | A workspace of its own, which the repository's workspace does not see: `nacre-tls` (the client), `nacre-tls-provider` (the cut of `rustls-rustcrypto`), `nacre-nts` (what Network Time Security needs beside TLS; NTS was approved with `docs/design-time.md` on 2026-12-31, and is why an AEAD that TLS does not use, `aes-siv` with `cmac` and `dbl`, is in the tree), `program` (the `tls` program of the images: it calls both, and takes the repository's own `nacre-rt`, `nacre-net`, `nacre-tlswire`, `nacre-ring`, `abi`, `loader` by path; `verify` checks those: no build script, no outside dependency, `publish = false`). Its `Cargo.toml` pins, with `=`, every outside crate (once, in `[workspace.dependencies]`); its `Cargo.lock` names every crate with its checksum; `rust-toolchain.toml` names one exact compiler; `.cargo/config.toml` replaces crates.io by `third_party/crates/` and sets the portable-code cfgs. |
+| `tls/` | A workspace of its own, which the repository's workspace does not see: `nacre-tls` (the client), `nacre-tls-provider` (the cut of `rustls-rustcrypto`), `nacre-nts` (what Network Time Security needs beside TLS; NTS was approved with `docs/design-time.md` on 2026-12-31, and is why an AEAD that TLS does not use, `aes-siv` with `cmac` and `dbl`, is in the tree), `program` (the `tls` program of the images: it calls both, and takes the repository's own `nacre-rt`, `nacre-net`, `nacre-tlswire`, `nacre-ring`, `abi`, `loader` by path), `time` (the `time` program, the shell's helper for network time: `nacre-tls`, `nacre-nts`, and the repository's `nacre-timerule`, `nacre-rt`, `nacre-net` by path; nothing outside it is new; `verify` checks those: no build script, no outside dependency, `publish = false`). Its `Cargo.toml` pins, with `=`, every outside crate (once, in `[workspace.dependencies]`); its `Cargo.lock` names every crate with its checksum; `rust-toolchain.toml` names one exact compiler; `.cargo/config.toml` replaces crates.io by `third_party/crates/` and sets the portable-code cfgs. |
 | `tls-host/` | The host tests, the test server and the known-answer runs: a workspace of its own that uses crates.io (a test tool, in no image). `scripts/check-tls.py` proves that every crate it shares with `tls/` has the same version and checksum. |
 | `third_party/MANIFEST.txt` | Each crate: its archive's SHA-256, full or stub, files kept of files in the archive, and a hash of the kept files. |
 | `third_party/ROOTS_DATE` | Which `webpki-roots` this is, when it was published, and when somebody last looked at it. |
@@ -265,7 +265,9 @@ stick.
   `cfg-if`, `hashbrown`, `libc`, `rustc-demangle`, `rustc-literal-escaper`, all MIT or Apache-2.0. Their versions and
   SHA-256 are in the library's `Cargo.lock`, which the digest covers, and cargo builds with `--locked`. A program (a
   folder directly in `rust-std/` with a `Cargo.toml`) lists those of its own in `crates.txt` beside it, held by its own
-  `Cargo.lock`; one of `std`'s that the program uses itself is in both lists. `compiler_builtins`, `std_detect` and the
+  `Cargo.lock`; one of `std`'s that the program uses itself is in both lists. A program that is std's own tests (it has
+  `[[test]]` targets, built with libtest) also lists in `std-crates.txt` what `test` takes beyond `crates.txt` (`getopts`), and
+  a pull request's `verify` leaves such programs out: `verify --tests`, in the daily, builds them. `compiler_builtins`, `std_detect` and the
   rest of the library are part of `rust-src`, under the digest.
 - **Before anything is compiled**, so before any build script or macro of an outside crate runs on the machine that
   builds, `scripts/rust-std.py` refuses:

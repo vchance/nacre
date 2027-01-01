@@ -37,6 +37,9 @@ static ARGUMENT: AtomicUsize = AtomicUsize::new(0);
 /// Where the heap starts: here, or where the parent said (`rt/src/heap.rs`,
 /// `rt/src/aslr.rs`).
 pub static HEAP: AtomicUsize = AtomicUsize::new(0x4040_0000_0000);
+/// Where the windows start, the addresses a program maps at by choice of its own: the parent's word, or
+/// `rt::mapping::Base::DEFAULT` (`loader/src/place.rs`: `user_base` and `WINDOWS`).
+pub static WINDOWS: AtomicUsize = AtomicUsize::new(0x4060_0000_0000);
 
 /// The start block, if the parent gave one that is one.
 pub fn started() -> Option<start::Start<'static>> {
@@ -71,6 +74,7 @@ fn end_saying(code: u32) -> ! {
 /// `std::process::exit`, and what follows `main`: the low eight bits of `code`,
 /// as the C library's `_exit`.
 pub fn exit(code: i32) -> ! {
+    super::session::close_all();
     end_saying(code as u32 & 0xff)
 }
 
@@ -103,6 +107,7 @@ unsafe extern "C" fn run(argument: usize, stack: *mut u8) -> ! {
         let word = |at: usize| u64::from_le_bytes(block[at..at + 8].try_into().unwrap_or([0; 8]));
         if word(0) == consts::MAGIC {
             HEAP.store(word(8) as usize, Relaxed);
+            WINDOWS.store(word(24) as usize, Relaxed);
             // The seed in it is wiped, as `rt` does.
             // SAFETY: as above.
             unsafe {

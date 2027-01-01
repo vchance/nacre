@@ -324,3 +324,60 @@ settings, not that its contents are sound: **a damaged or forged file is not rel
 a compiled file, and (this replaces "never keeps or shares a compiled file by itself", which the owner reversed on 2026-12-31,
 `design-wasm-direct.md` D9) it keeps one by itself only after a person's own `run` of that `.wasm` or a policy yes, in the
 shell's sealed store in `.nacre`, and runs it only with the rights given at each start.
+
+## 10. S2, files (in progress)
+
+Approved 2026-12-31: `std::fs`, file `io`, `path` and what `env` can, over the same files a C program gets. Not approved, so not
+here: threads (S3), the network and processes (S4), a change to the kernel, the ABI or a disk format, a looser right.
+
+**Nothing is written twice.** `scripts/rust-std.py` copies into `std`, each time the library is prepared, `posix-logic`'s
+`errno`, `files`, `notes` and `path`, the file service's `proto` and the stick reader's client (`PORTED`), and changes only the
+paths of the crates they name. So what a path names, what is refused, what a descriptor holds and what `fsync` says are the
+C library's own code. `nacre-stick` has a cargo feature `server` (on by default) for what is about the volume; `std`'s copy has
+no feature and so none of it. What is new is the wire under `Files` (`rust-std/sys/session.rs`: the session and its buffer,
+as `user/src/files.rs`), the few calls it makes (`rt.rs`, and `slots.rs` and `guarded.rs` copied from `rt`), the mapping of
+`Files` onto `std::fs` (`fs.rs`), `errno` as `io::Error` (`io_error.rs`) and the working folder (`paths.rs`).
+
+**The guarded read** is the C library's: the first session arms `guarded` (the `RECOVER` call, one range a domain), so a buffer
+the service takes back from under a read ends that session and nothing else. No thread is needed and there is no fallback that
+reads the buffer unguarded. `std`'s heap takes its capability slots from the same bitmap now (`slots.rs`), so that the two never
+hand out one slot twice.
+
+| `std` | Here |
+|---|---|
+| `File::open`, `create`, `create_new`, `OpenOptions`, `read`, `write`, `seek`, `set_len`, `metadata` | as C's `open`, `read`, `write`, `lseek`, `ftruncate`, `fstat` |
+| `sync_all`, `sync_data` | `Files::sync`: `Ok` only when the service says the commit landed; a loss is `EIO` once on each file open at the time or reopened at that path, as `fsync`. A close says nothing, as C's |
+| `read_dir`, `create_dir`, `create_dir_all`, `rename`, `remove_file`, `remove_dir`, `remove_dir_all`, `copy`, `metadata`, `exists`, `canonicalize` | as C's; `canonicalize` is the path from the top with `.` and `..` resolved as text, of what exists |
+| `readonly()` | `true` if it was not handed over to be written; `set_permissions` is `Unsupported` |
+| `current_dir` | `/`: there is no working folder (a path without a `/` at its start is read from the top), so `set_current_dir` is `Unsupported` |
+| `temp_dir` | `/tmp`, which is there only if the run handed it over |
+| `symlink`, `hard_link`, `read_link`, `try_clone`, `lock`, `set_times`, `modified`, `accessed`, `created` | `Unsupported`. The service keeps times with a mark of how far they can be trusted; `SystemTime` has no such mark and there is no time of day yet (docs/design-time.md) |
+
+At most 16 files and folders are open at once (`EMFILE`, `TooManyOpenFiles`): the C library's number.
+`remove_dir_all` holds a descriptor for each level it is in, so a tree deeper than about 15 fails in the middle with
+`TooManyOpenFiles`, and what it had removed is gone. **A loss noticed only at close is said to nobody**: the drop of a `File` and the
+end of the program say nothing, as Unix's `std` and C's `close` here; a program that must know calls `sync_all` (it says `EIO`
+once, on a file open at the time and on one opened again at that path). If the start block's files or notes page cannot be
+mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick answers `EIO`: its reader is not
+asked from here yet.
+`x86-full-std-files` runs `rust-std/files` with `--read /in --write /out`.
+`x86-full-std-files-lost` (the `full-crash` kernel) ends the file service itself under a write: the write, the handles held and
+every later open answer `EIO` for the rest of that run, because a program's folders are grants derived from the instance that
+ended and the new instance does not know them (docs/design-restart.md). Only the root grants, such as the shell's, survive.
+`x86-full-std-files-drv` ends the storage driver instead (`END.DRV!`): the service, the session and the folders survive it
+(docs/design-rewire.md), so the program reads again, `sync_all` says the loss once (`EIO`, then ok) and a new file is written.
+
+### 10.1 std's own tests (`rust-std/std-tests`)
+
+The test files of the pinned library are built as they are, with its libtest, and run in one program on Nacre, one after
+another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). There are two edits to libtest:
+`target_os = "nacre"` is a platform without threads, as wasm and UEFI are (it runs a test on the main thread, where it
+would start a thread for each), and it takes `-Zunstable-options` on a stable release, as it has no environment to say
+`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). First `library/std/tests/path.rs` (the `#[test]`s of the file that are built for Nacre; the `io` tests are `alloctests/tests/io` and
+`coretests/tests/io`, which need their own crates). Daily only (`x86-full-std-path`, and `verify --tests`): a pull request
+builds none of it. A test that fails ends the run, as all are `panic=abort`; the boot names the last test begun. The tests
+left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
+tests cannot run and are on it. libtest brings one crate from crates.io that the programs do not, `getopts` (`std-crates.txt`
+of the folder; it is in the library's own lock file).
+
+

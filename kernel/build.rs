@@ -141,6 +141,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // And of the WebAssembly runner and translator (`user/src/bin/shell/wasm_run.rs`): set together, from the files that go beside the image.
     println!("cargo:rerun-if-env-changed=NACRE_WASM_RUNNER_SHA256");
     println!("cargo:rerun-if-env-changed=NACRE_WASM_TRANSLATE_SHA256");
+    // The operators of network time where the owner names none: two names, or `none` (the tests' builds).
+    println!("cargo:rerun-if-env-changed=NACRE_TIME_SERVERS");
+    println!("cargo:rerun-if-changed={}", root.join("third_party").join("ROOTS_DATE").display());
     if cfg!(feature = "nvme-save") {
         features.extend(["--features", "nvme-save"]);
     }
@@ -249,6 +252,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "sha256",
         "start",
         "tlswire",
+        "timerule",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
@@ -260,6 +264,8 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
 
 /// The one marker text of the test image of `tls`, which no other kernel may hold, and the test authority's certificate.
 const TLS_TEST_MARKER: &str = "NACRE-TLS-TEST-IMAGE";
+/// The same for `time`, which holds the test authority in its test image and says so.
+const TIME_TEST_MARKER: &str = "NACRE-TIME-TEST-IMAGE";
 
 /// The environment the `tls` build gets: these and nothing else. What compiles the program's cryptography must not depend on
 /// the caller (a `CARGO_TARGET_*_RUSTFLAGS`, a `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` could put vector code or another compiler in it, and
@@ -533,41 +539,44 @@ fn build_tls(target: &str, root: &std::path::Path, out: &std::path::Path) {
         assert!(said.as_deref().is_some_and(|v| v.starts_with(&format!("{} {channel} (", if tool == "cargo" { "cargo" } else { "rustc" }))), "{install}\n({tool} said: {said:?})");
     }
     let test_image = cfg!(feature = "full-tls-test");
-    // One folder for each, so that the test image and the other never take turns in one.
-    let dir = if test_image { "tls-program-test" } else { "tls-program" };
-    let mut command = cargo();
-    // `cargo rustc`: the linker script of the system's programs goes to the one program's link, and nothing else changes.
-    command
-        .args(["rustc", "--release", "--locked", "--offline", "--package", "nacre-tls-program", "--bin", "tls", "--target", target, "--target-dir"])
-        .arg(root.join("target").join(dir));
-    if test_image {
-        command.args(["--features", "test-image"]);
+    // `tls` and `time` are built the same way, from the one workspace; `time` is the shell's helper for network time.
+    for (package, name, marker_text) in [("nacre-tls-program", "tls", TLS_TEST_MARKER), ("nacre-time-program", "time", TIME_TEST_MARKER)] {
+        // One folder for each, so that the test image and the other never take turns in one.
+        let dir = if test_image { format!("{name}-program-test") } else { format!("{name}-program") };
+        let mut command = cargo();
+        // `cargo rustc`: the linker script of the system's programs goes to the one program's link, and nothing else changes.
+        command
+            .args(["rustc", "--release", "--locked", "--offline", "--package", package, "--bin", name, "--target", target, "--target-dir"])
+            .arg(root.join("target").join(&dir));
+        if test_image {
+            command.args(["--features", "test-image"]);
+        }
+        command.arg("--").arg(format!("-Clink-arg=-T{}", root.join("user").join("user.ld").display()));
+        let status = command.status().unwrap_or_else(|_| panic!("could not run cargo for the {name} program"));
+        assert!(status.success(), "building the {name} program failed (rustc {channel}, target {target}; what cargo said is above; a missing target is installed with `rustup target add {target} --toolchain {channel}`)");
+        let built = root.join("target").join(&dir).join(target).join("release").join(name);
+        check_loads(&built, if target.starts_with("aarch64") { "aarch64" } else { "x86_64" });
+        let bytes = std::fs::read(&built).unwrap_or_else(|_| panic!("missing {name} program"));
+        let marks = bytes.windows(marker_text.len()).filter(|at| *at == marker_text.as_bytes()).count();
+        // The certificate of the test authority, by its bytes: a kernel that holds it trusts it.
+        let root_der = std::fs::read(tls.join("program").join("test-root.der")).expect("tls/program/test-root.der");
+        let roots = bytes.windows(root_der.len()).filter(|at| *at == root_der.as_slice()).count();
+        let agrees = if test_image { marks > 0 && roots == 1 } else { marks == 0 && roots == 0 };
+        assert!(
+            agrees,
+            "the {name} program and the kernel disagree about the test authority: the test image's marker is in the program {marks} times and the \
+             test authority's certificate {roots} times, and this kernel {} a test image (full-tls-test)",
+            if test_image { "is" } else { "is not" }
+        );
+        std::fs::copy(&built, out.join(name)).unwrap_or_else(|_| panic!("could not copy the {name} program"));
     }
-    command.arg("--").arg(format!("-Clink-arg=-T{}", root.join("user").join("user.ld").display()));
-    let status = command.status().expect("could not run cargo for the tls program");
-    assert!(status.success(), "building the tls program failed (rustc {channel}, target {target}; what cargo said is above; a missing target is installed with `rustup target add {target} --toolchain {channel}`)");
-    let built = root.join("target").join(dir).join(target).join("release").join("tls");
-    check_loads(&built, if target.starts_with("aarch64") { "aarch64" } else { "x86_64" });
-    let bytes = std::fs::read(&built).expect("missing tls program");
-    let marks = bytes.windows(TLS_TEST_MARKER.len()).filter(|at| *at == TLS_TEST_MARKER.as_bytes()).count();
-    // The certificate of the test authority, by its bytes: a kernel that holds it trusts it.
-    let root_der = std::fs::read(tls.join("program").join("test-root.der")).expect("tls/program/test-root.der");
-    let roots = bytes.windows(root_der.len()).filter(|at| *at == root_der.as_slice()).count();
-    let agrees = if test_image { marks > 0 && roots == 1 } else { marks == 0 && roots == 0 };
-    assert!(
-        agrees,
-        "the tls program and the kernel disagree about the test authority: the test image's marker is in the program {marks} times and the \
-         test authority's certificate {roots} times, and this kernel {} a test image (full-tls-test)",
-        if test_image { "is" } else { "is not" }
-    );
-    std::fs::copy(&built, out.join("tls")).expect("could not copy the tls program");
     // What the program is made of: `tls/` and the repository's crates it names by path (`tls/Cargo.toml`).
-    for name in ["rt", "abi", "loader", "net", "ring", "sha256", "tlswire"] {
+    for name in ["rt", "abi", "loader", "net", "ring", "sha256", "tlswire", "timerule"] {
         println!("cargo:rerun-if-changed={}", root.join(name).display());
     }
     println!("cargo:rerun-if-changed={}", root.join("user").join("user.ld").display());
     println!("cargo:rerun-if-changed={}", tls.join("program").display());
-    for part in ["nacre-tls", "nacre-tls-provider", "vectors", ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+    for part in ["nacre-tls", "nacre-tls-provider", "nacre-nts", "time", "vectors", ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
         println!("cargo:rerun-if-changed={}", tls.join(part).display());
     }
     println!("cargo:rerun-if-changed={}", root.join("third_party").display());

@@ -108,6 +108,24 @@ fn verdict(clock: Clock, time: u64, bound: u64, floor: u64) -> Verdict {
     }
 }
 
+/// One operator alone, after two agreed: the clock stays where it is and its
+/// bound may come down, when the answer and its bound contain the clock's time.
+/// It never steps the clock, and it does nothing for a clock that the network
+/// did not set in this start.
+fn alone(clock: Clock, time: u64, bound: u64, floor: u64, set: bool) -> Verdict {
+    let Clock::Network { now, bound: ours } = clock else { return Verdict::Keep };
+    if !set || time < floor {
+        return Verdict::Keep;
+    }
+    let off = now.abs_diff(time);
+    let narrower = off.saturating_add(bound);
+    if off <= bound && narrower < ours && ours - narrower > ours / 10 {
+        Verdict::Set { time: now, bound: narrower }
+    } else {
+        Verdict::Keep
+    }
+}
+
 /// The rule with what it remembers from one report to the next.
 ///
 /// The person is never overruled, and overrules it: `person_set` and `auto`
@@ -184,7 +202,11 @@ impl Guard {
             }
             clock => clock,
         };
-        let verdict = verdict(clock, report.offset.saturating_add(monotonic), report.bound, self.floor());
+        let at = report.offset.saturating_add(monotonic);
+        if report.alone {
+            return alone(clock, at, report.bound, self.floor(), self.set);
+        }
+        let verdict = verdict(clock, at, report.bound, self.floor());
         let Verdict::Set { time, .. } = verdict else { return verdict };
         // What was typed holds also after the network has taken over, or small
         // steps would lead away from it.
@@ -216,11 +238,14 @@ pub struct Report {
     /// The time less the monotonic clock: it does not age on the way.
     offset: u64,
     bound: u64,
+    /// One operator answered alone: it may only make a network clock surer.
+    alone: bool,
 }
 
 /// The message's label and what its first word says.
 pub const REPORT: u64 = 0x454d_4954;
 const AGREED: u64 = 1;
+const ALONE: u64 = 2;
 /// Root takes one report in this long and drops the others.
 pub const TAKEN_EVERY: u64 = 10 * NS;
 
@@ -228,11 +253,25 @@ impl Report {
     /// `None` for a bound over `BOUND_MOST`; one under a millisecond is taken
     /// as that.
     pub fn new(offset: u64, bound: u64) -> Option<Report> {
-        (bound <= BOUND_MOST).then_some(Report { offset, bound: if bound < BOUND_LEAST { BOUND_LEAST } else { bound } })
+        Report::make(offset, bound, false)
+    }
+
+    /// What one operator says when the other did not answer.
+    pub fn alone(offset: u64, bound: u64) -> Option<Report> {
+        Report::make(offset, bound, true)
+    }
+
+    fn make(offset: u64, bound: u64, alone: bool) -> Option<Report> {
+        (bound <= BOUND_MOST).then_some(Report { offset, bound: if bound < BOUND_LEAST { BOUND_LEAST } else { bound }, alone })
+    }
+
+    /// Whether one operator said it alone.
+    pub fn is_alone(&self) -> bool {
+        self.alone
     }
 
     pub fn pack(self) -> [u64; 4] {
-        [AGREED, self.offset, self.bound, 0]
+        [if self.alone { ALONE } else { AGREED }, self.offset, self.bound, 0]
     }
 
     /// Every word is checked: the kind, the bound (above 0 and at most
@@ -241,7 +280,43 @@ impl Report {
     pub fn unpack(label: u64, words: [u64; 4], monotonic: u64, earliest: u64, latest: u64) -> Option<Report> {
         let [kind, offset, bound, spare] = words;
         let time = offset.checked_add(monotonic)?;
-        let good = label == REPORT && kind == AGREED && spare == 0 && bound > 0 && (earliest..latest).contains(&time);
-        if good { Report::new(offset, bound) } else { None }
+        let good = label == REPORT && matches!(kind, AGREED | ALONE) && spare == 0 && bound > 0 && (earliest..latest).contains(&time);
+        if good { Report::make(offset, bound, kind == ALONE) } else { None }
     }
+}
+
+pub mod wire;
+
+impl Verdict {
+    /// A number for the shell to say what happened last: 0 set, 1 close
+    /// enough, 2 a typed time stays, 3 too large, 4 below the floor, 5 too far
+    /// past the build, 6 it has walked as far as it may.
+    pub const fn code(&self) -> u64 {
+        match self {
+            Verdict::Set { .. } => 0,
+            Verdict::Keep => 1,
+            Verdict::TypedStays => 2,
+            Verdict::TooLarge => 3,
+            Verdict::BelowFloor => 4,
+            Verdict::TooFar => 5,
+            Verdict::Walked => 6,
+        }
+    }
+}
+
+/// The build's date, in nanoseconds since 1970 at 00:00 UTC, from the
+/// `published=YYYY-MM-DD` line of `third_party/ROOTS_DATE`: the day of the
+/// list of authorities in the build, before which no honest clock is.
+pub fn published(text: &str) -> Option<u64> {
+    let day = text.lines().find_map(|line| line.strip_prefix("published="))?.trim();
+    let mut parts = day.splitn(3, '-').map(|part| part.parse::<i64>().ok());
+    let (year, month, date) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(2000..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&date) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let (era, of_era) = (y.div_euclid(400), y.rem_euclid(400));
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + date - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    u64::try_from(days).ok()?.checked_mul(86_400 * NS)
 }

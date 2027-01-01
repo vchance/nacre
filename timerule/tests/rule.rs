@@ -176,7 +176,7 @@ fn a_report_has_every_word_checked() {
     assert_eq!(read(REPORT + 1, sent.pack()), None);
     let [kind, offset, bound, spare] = sent.pack();
     for words in [
-        [kind + 1, offset, bound, spare],
+        [kind + 2, offset, bound, spare],
         [kind, u64::MAX, bound, spare],
         [kind, offset - 6, bound, spare],
         [kind, offset + DAY, bound, spare],
@@ -186,4 +186,80 @@ fn a_report_has_every_word_checked() {
     ] {
         assert_eq!(read(REPORT, words), None, "{words:?}");
     }
+}
+
+mod wire {
+    use nacre_timerule::wire::*;
+
+    #[test]
+    fn a_status_is_read_back_and_nothing_else_is() {
+        for status in [
+            Status::NotAsked,
+            Status::Asking,
+            Status::Agreed { bound: 5, seconds: 1_800_000_000 },
+            Status::OnlyOne(1),
+            Status::Disagree { a: 1, b: 2 },
+            Status::Slow { who: 0, millis: 2500 },
+            Status::Refused { who: 1, why: Why::OtherPort },
+            Status::Stopped(0),
+            Status::Rate(1),
+        ] {
+            assert_eq!(Status::unpack(status.pack()), Some(status));
+            let mut spare = status.pack();
+            spare[3] = 1;
+            assert_eq!(Status::unpack(spare), None);
+        }
+        assert_eq!(Status::unpack([9, 0, 0, 0]), None);
+        assert_eq!(Status::unpack([3, 2, 0, 0]), None, "there are two operators");
+        assert_eq!(Status::unpack([6, 0, 6, 0]), None);
+        assert_eq!(Status::unpack([0, 1, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_name_goes_in_chunks_and_comes_out_whole() {
+        let name: Vec<u8> = (0..NAME_MOST).map(|k| b'a' + (k % 26) as u8).collect();
+        let mut back = [0u8; NAME_MOST];
+        for index in 0..CHUNKS {
+            assert!(put_chunk(&mut back, index, pack_chunk(&name, index)));
+        }
+        assert_eq!(back.to_vec(), name);
+        assert!(!put_chunk(&mut back, CHUNKS, [0; 3]));
+        assert_eq!(pack_chunk(b"x", 5), [0; 3]);
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        assert_eq!(unpack_settings(pack_settings(3, true, false, [4, 253])), Some((3, true, false, [4, 253])));
+        assert_eq!(unpack_settings([0, 4, 0, 0]), None);
+        assert_eq!(unpack_settings([0, 0, 254, 0]), None);
+        assert_eq!(unpack_settings([0, 0, 1 << 40, 0]), None);
+    }
+}
+
+#[test]
+fn one_operator_alone_only_makes_the_clock_surer() {
+    let mut guard = Guard::new(T - DAY);
+    let agreed = guard.report(Clock::None, report(T, 0, S / 5), 0);
+    assert!(taken(agreed));
+    let alone = |offset: u64, bound: u64| Report::alone(offset, bound).expect("a bound that is taken");
+    // Within its bound, and surer: the clock stays where it is, with the smaller bound.
+    let verdict = guard.report(network(T, S / 5), alone(T - 100 * S + S / 100, S / 20), 100 * S);
+    assert_eq!(verdict, Verdict::Set { time: T, bound: S / 20 + S / 100 });
+    // Not surer, or not containing the clock: nothing moves.
+    assert_eq!(guard.report(network(T + 200 * S, S / 20), alone(T, S / 5), 200 * S), Verdict::Keep);
+    assert_eq!(guard.report(network(T + 300 * S, S / 5), alone(T + 100 * S, S / 20), 300 * S), Verdict::Keep);
+    // Never a first time, and never where the clock is not the network's.
+    for clock in [Clock::None, Clock::Unproven(T), Clock::Typed(T)] {
+        assert_eq!(Guard::new(T - DAY).report(clock, alone(T, S / 20), 0), Verdict::Keep);
+    }
+    // Nor before the network has set the clock in this start.
+    assert_eq!(Guard::new(T - DAY).report(network(T, S / 5), alone(T, S / 20), 0), Verdict::Keep);
+}
+
+#[test]
+fn the_build_s_date_is_read() {
+    assert_eq!(nacre_timerule::published("x=1\npublished=2027-03-01\n"), Some(1_803_859_200 * S));
+    assert_eq!(nacre_timerule::published("published=1970-01-01"), None);
+    assert_eq!(nacre_timerule::published("published=2027-13-01"), None);
+    assert_eq!(nacre_timerule::published("nothing"), None);
 }
