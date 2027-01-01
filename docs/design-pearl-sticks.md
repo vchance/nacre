@@ -17,56 +17,60 @@ Pearl parts used as one store, and the same data on two (both section 8).
 
 1. A stick can hold a small FAT32 partition that the PC starts from and a Pearl partition beside it. Neither the disk
    format nor the kernel has to change for that.
-2. The stick is made on another computer by the stick builder: partition table, FAT and a formatted Pearl pool, with
-   the files the system needs from the stick already in the pool. Nacre only opens it at first.
+2. The builder, on another computer, makes the whole stick anew **only the first time**: table, FAT, a formatted Pearl
+   pool. Later versions of Nacre arrive as a folder copied onto any FAT32 volume, from any computer.
 3. A Pearl stick is served by its own copy of the file service, started where the FAT reader runs today. The kernel's
    full tables (16 domains, 63 of 64 threads) stay as they are, and a hostile stick cannot reach the internal pool.
-4. One Pearl stick at a time, as with FAT sticks now. Two at once need larger kernel tables: your decision.
+4. That place is one: **while a Pearl stick is in, an ordinary FAT32 stick cannot be read**, and a second Pearl stick
+   cannot either (larger kernel tables: your decision). Copying from FAT32 to Pearl goes by way of the internal pool.
 5. A Pearl stick is one more named volume, with the same commands and its history.
-6. Pulling it is a power cut for it. The pool reopens at its newest complete checkpoint; a program with an open file
+6. Pulling it is a power cut for it: the pool reopens at its newest complete checkpoint, a program with an open file
    is told the stick is gone. `eject` and `off` make the removal clean.
 7. Nacre may write a partition table only in a build made for it, after a question that shows the stick and asks for
-   its size and the word ERASE. The internal drive cannot be offered: the code has no way to reach it.
-8. Joining is a disk format change and more than it looks: a second driver running at once, two copies of metadata,
-   moving parts of a pool between drives. Recommended: yes to the direction, **not now**.
-9. Removable parts never join a pool. A second stick's use, a copy of everything with its history, is done by
-   sending commits to another pool, which needs no joining. A plain file copy takes the newest version only.
-10. A new Nacre version reaches a stick by copying a folder onto its FAT partition from any computer; the Pearl
-    partition is never written by that, and Nacre never writes the boot partition.
+   its size and the word ERASE. A drive that is not on USB cannot be offered; the code has no way to reach it.
+8. Joining is a disk format change and more than it looks. Recommended: yes to the direction, **not now**; removable
+   parts never.
+9. What a second stick is really worth on a one-drive laptop is a **backup with history**, made by sending commits
+   to it. That is new work of about 2,000 lines and a small format addition; recommended **before** Nacre makes sticks.
+10. The runner and translator come from the Pearl stick by the way the wasm note already chose (`wasm install`, hash
+    in the image). A new Nacre is a new `BOOTX64.EFI` on partition 1; whether a person can put it there from a
+    Mac or Windows PC is **not established** and is the first real run. Nacre never writes the boot partition.
 
 ## 2. Decisions for the owner
 
-Each has a recommendation. The rest of the note is the reason.
+**Yours first (six).** Each has a recommendation; the rest of the note is the reason.
 
 | # | Question | Recommended | If not |
 |---|---|---|---|
-| 1 | The stick's layout | GPT: an EFI system partition of 64 MiB (FAT32), then one Pearl partition; made by the builder on another computer, the pool formatted there (section 4) | Nacre formats on first use: a blank partition is read whole first |
-| 2 | Largest Pearl partition | 16 GiB by default, more on request. The largest pool measured is 20 GiB, on NVMe; none on USB (section 5) | An unmeasured size |
-| 3 | Where the second pool's service runs | **A second copy of `files`, in `usbread`'s place** while a Pearl stick is in. No kernel change (section 5) | One service for two pools: a stick's faults reach the internal pool |
-| 4 | Two Pearl sticks at once | Not now; needs larger kernel tables, **an ABI change** | — |
-| 5 | A stick pulled out | The service ends, clients get `GONE`, a new start opens the newest complete checkpoint. `docs/filesystem.md` 17.3's "suspend and carry on" is dropped (section 6) | A write log, which nobody asked for |
-| 6 | Safe removal | `eject NAME`; `off` ends every stick first (section 6) | Every removal is a power cut |
-| 7 | Who may write a partition table | Only a build `full-pearl-make`, never `full`, never an EFI partition (section 7) | The builder only |
-| 8 | Which build writes a Pearl stick's files | `full-pearl`, existing pools only; format and table only in `full-pearl-make` | One build with all three rights |
-| 9 | Joining Pearl parts | **Yes in direction, not now.** First: larger tables, two metadata copies, a machine with two internal drives, and a format note you accept (section 8) | Build now: a format change and months |
-| 10 | Removable parts in a joined pool | **Never**, for internal plus stick and for stick plus stick | — |
-| 11 | Copy between pools | Newest version, the file's two marks carried; history by a later "send commits" (section 9) | Replaying versions with forged times: not recommended |
-| 12 | History on a stick | On, as decided for pools; the builder has `--no-history`; `volumes` says so (section 9) | Removed files stay readable on a lost stick |
-| 13 | Identity of pools Nacre makes | From the entropy source, not the clocks (section 6) | Sticks made in one second may share a name |
-| 14 | Remember the newest root seen per pool, warn when a stick is older | Yes, small (section 6) | A rolled-back stick goes unnoticed |
-| 15 | What the system needs from the stick (runner, translator) | In the Pearl partition, by hash; the builder writes them; a copied folder on the FAT partition updates them (section 4.1) | Nacre reads the EFI partition: against the rule that stays |
-| 16 | Nacre updating its own boot stick | **No.** Nacre never writes an EFI partition | An ESP writer in Nacre: a running kernel making what the firmware starts |
+| A | Joining Pearl parts (sections 8) | **Yes in direction, not now.** First: larger tables, two metadata copies, a machine with two internal drives, a format note you accept. Removable parts never | Build now: a format change and months |
+| B | Order of the stages (section 10.1) | Run 0 (can a person put a file on partition 1?), builder (first-time stick), read-only Pearl stick, writing and `eject`, **backup by sending commits**, and only then Nacre making sticks | Make-on-Nacre earlier: one more way to erase a stick, before backup exists |
+| C | Two sticks at once, or a FAT32 stick beside a Pearl one | Not now: needs larger kernel tables, **an ABI change** (section 5) | — |
+| D | May Nacre ever write a partition table | Only in a build `full-pearl-make`, never in `full`, never an EFI partition; the builder makes bootable sticks (section 7) | The builder only |
+| E | May Nacre update its own boot stick | **No.** Nacre never writes an EFI partition (section 4.1) | An ESP writer in a running kernel |
+| F | History on a stick | On, as decided for pools; the builder has `--no-history`; `volumes` says it. Removed files stay readable on a lost stick (section 9) | History off on sticks |
 
+**Settled unless you object.**
+
+| Topic | Settled as | Section |
+|---|---|---|
+| Layout | GPT: 64 MiB EFI partition (FAT32), one Pearl partition; pool formatted by the builder | 4 |
+| Size | 16 GiB default (the largest measured pool is 20 GiB, on NVMe; none on USB) | 5 |
+| Service | A second copy of `files` in `usbread`'s place; not one service for two pools | 5 |
+| Pull | The service ends, clients get `GONE`; `docs/filesystem.md` 17.3's "suspend and carry on" is dropped | 6 |
+| Removal | `eject NAME`; `off` ends every stick first | 6 |
+| Builds | `full-pearl`: writes inside an existing pool only; format and table only in `full-pearl-make` | 7 |
+| Copy | Newest version, the two file marks carried; history by sending commits | 9 |
+| Identity, rollback | Pool identifier from the entropy source; remember the newest root per pool and warn when a stick is older | 6 |
+| Files from the stick | As the wasm note decided: `wasm install` from a volume, the Pearl stick being one; nothing reads the EFI partition | 4.1 |
+
+Real-stick runs you would have to do are in section 10.3.
 
 ## 3. What is there
 
 | Thing | State | Source |
 |---|---|---|
-| Pool on a partition of type `48b6bc8e-…abca`; partitions chosen by type, not position | Built | `store/src/lib.rs` `NACRE_POOL`, `choose` *(read)* |
 | Format only a blank or half-made partition of that type; a foreign label or non-zero rings: refused | Built | `docs/design-files-on-disk.md` 5, 11 *(read)* |
-| GPT read, strict (both headers, CRCs, no overlap). **No writer** | Built | `docs/gpt.md` *(read)* |
 | One stick served at a time, read-only, by `usbread`: FAT32, one volume that is not an EFI partition. A stick with only an EFI partition is refused (`Error::SystemPartition`), **and that rule stays** | Built | `docs/design-volumes.md` 2; `docs/design-usb.md` 7.5; coordinator's note on `fat/src/volume.rs`, `stick/src/server.rs`, `shell/volumes.rs` |
-| Writing a stick: only a build with the write feature, one badge, `usbfat` or `usbput`, only a stick with `NACRE.RPT`, new files in the root | Built / accepted | `docs/design-usb.md` 7.6; `docs/design-stick-write.md` *(read)* |
 | Format: one device, two labels, two root rings of 64 slots, identity address map, one copy of metadata | Version 1 | `docs/filesystem-format.md` 2, 12 *(read)* |
 | Host tool `nacre-fs`: `mkfs <image> <MiB>` (a new file only), `put <image> <path> <file>` (one file, one commit, folders made), `check`, `ls`, `cat`, `export`, `tar`, `rollback` | Built. **Whole-file images only: no partition offset, no raw device** | `fs/src/bin/nacre-fs.rs` *(read)* |
 | Many devices, segments, mirrors, two metadata copies, segment moves | **Designed, not built** (stage F2, 5,000 to 7,000 lines estimated) | `docs/filesystem.md` 5.4, 24 *(read)* |
@@ -81,7 +85,7 @@ sessions; an adapter on USB takes the third.
 
 | # | Type | Size | Content |
 |---|---|---|---|
-| 1 | EFI system partition | 64 MiB (guess: the image is a few MiB; the builder checks it fits) | FAT32: `EFI/BOOT/BOOTX64.EFI`, `NACRE.CFG` when Secure Boot is off, and the update folder of 4.1 |
+| 1 | EFI system partition | 64 MiB (guess: the image is a few MiB; the builder checks it fits; with 512-byte sectors, and a 4096-byte stick needs it sized again *(memory)*) | FAT32: `EFI/BOOT/BOOTX64.EFI`, and `NACRE.CFG` when Secure Boot is off |
 | 2 | Nacre pool (`48b6bc8e-…abca`), named `PEARL` | up to 16 GiB by default | A formatted pool with its first checkpoint, and the files of 4.1 |
 
 Both start on a 1 MiB boundary; the backup table is at the end as the strict reader needs (`docs/gpt.md`). Space after
@@ -95,11 +99,12 @@ internal drive is *(read: `DiskDevice`)*.
   small step from that.
 - **The zero rule.** A Pearl partition with no label may be formatted only if all of it is zero (`docs/design-files-on-disk.md`
   11). On a stick that is the partition's size in USB reads: 16 GiB at an assumed 30 MB/s is about 9 minutes, 64 GiB
-  about 36 *(guess; no USB speed measured)*. A builder that writes both labels and the first checkpoint avoids it: a
-  pool that has checkpointed is opened and never formatted.
+  about 38 *(guess; no USB speed measured)*. A builder that writes both labels and the first checkpoint avoids it: a
+  pool that has checkpointed is opened and never formatted. **A used stick is not zero**, so for it the rule would
+  refuse; section 7 says what the make step does instead.
 - **Nacre does not hold its own `BOOTX64.EFI` as a file**, and a Nacre that wrote an EFI partition would be a running
   kernel making what the firmware starts: the danger `docs/design-stick-write.md` 1 closes with "root folder only".
-  So Nacre never writes an EFI partition (decision 16).
+  So Nacre never writes an EFI partition (decision E).
 
 **Secure Boot and `full`** stay as they are *(read: `docs/design-signed-boot.md`)*. The firmware reads partition 1 and
 checks `BOOTX64.EFI`. It never reads the Pearl partition, so that partition is not an input to the signature, and
@@ -116,52 +121,52 @@ unverified)*. The name `PEARL` and a note from the builder are the only help; re
 
 ### 4.1 What the stick brings along, and how it is updated
 
-**The fact.** The shell refuses an EFI-only stick and that stays. So on this stick **everything the running system
-reads from the stick lies in the Pearl partition**: the runner and the translator of the WebAssembly design
-(`docs/design-wasm-direct.md` 7, way C, known by hash in the image; *not in this worktree's `master`, taken from the
-coordinator's message*), and whatever else it brings.
+**The decision already taken** (`docs/design-wasm-direct.md` 7, way C, accepted, on `master`): the signed image holds only
+the SHA-256 of the runner and the translator; the files are `run-<hash>` and `tr-<hash>` in `.nacre/wasm/` of the pool,
+copied there by the shell itself at the first `run x.wasm`, or by `wasm install`, from **a stick volume it can read**,
+checked against the image's hash, two versions kept, `NO_HISTORY`. That note expects them "beside `EFI`" on the boot
+stick's FAT volume. **The shell refuses an EFI-only stick and that stays**, so on this stick **the stick volume they
+are copied from is the Pearl partition**. This note adds no scheme of its own and no `install`: it makes sure a Pearl
+stick is a volume that `wasm install` can read from, and that the builder puts the files in it.
 
-**Trust does not come from where the files lie.** The image, which is signed, names each file by its hash. A file
-with another hash is not started, whoever wrote it. So the *place* a file comes from may be any place a person can
-write, and the partition that holds it only has to be readable by Nacre. Files are kept under their hash
-(`/sys/<hash>`), so the files of two versions live side by side and an older `BOOTX64.EFI` still finds its own.
+**The first stick, whole.** The builder writes the Pearl partition with `nacre-fs`. Today `nacre-fs` makes a pool in a
+**new image file** and `put`s one host file, one commit each time *(read)*; it has no partition offset, no raw device,
+no tree in one commit. PS1 adds (about 250 + 350 lines *(guess)*): an offset and length for every command; `put-tree
+<image> <path> <directory>` in **one transaction**, so the stick does not start with hundreds of commits (the files
+carry `NO_HISTORY` as way C asks); and a refusal to touch a device file without `--device` and a blank disk. The builder
+makes one **image file**, written to a blank stick once.
 
-**Who writes them when the stick is made.** The builder, with `nacre-fs`. Today `nacre-fs` can make a pool in a **new
-image file** and `put` one host file into it, one commit each time (*read*). It cannot work at a partition's offset,
-cannot open a raw device, and cannot add a tree in one commit. So stage PS1 adds, to the host tool (about 250 + 350
-lines *(guess)*): a partition offset and length for every command (so an image or a device file is one disk with a
-table); `put-tree <image> <path> <host directory>` in **one transaction**, so a stick does not start with hundreds of
-commits of history; and `mkfs` that refuses a device file unless the whole command is typed with `--device`. The
-builder makes the disk as an **image file** and the person writes that one image to a blank stick, or it makes the
-tables and pool straight on a stick given by path, refusing one that holds anything (the same blank rule as section 7).
-
-**How a new Nacre reaches the stick, from a Mac, Windows or Linux.** Every one of them can write a FAT32 volume and none
-can write Pearl. So the update is a **folder copied onto partition 1**, which the builder makes (the same folder as
-today, with one more inside):
+**Every later version.** The new `BOOTX64.EFI` must replace the old one on partition 1. The new runner and translator
+must reach a volume `wasm install` reads. No other computer can write Pearl, and **no tool that writes a whole image may
+be used for an update**: that is how the Pearl partition is lost. So the builder makes an **update folder**:
 
 ```
-EFI/BOOT/BOOTX64.EFI        the new image (replace)
-NACRE/<hash>                the runner and translator the new image names (add)
+EFI/BOOT/BOOTX64.EFI        replaces the file on the boot stick's FAT partition (the Pearl partition is not touched)
+NACRE/run-<hash>, tr-<hash> onto any ordinary FAT32 stick: the "update stick", read by `wasm install`
 ```
 
-Partition 2 is not touched by the copy, and **no tool that writes a whole image to a stick may be used for an update**:
-that is how a Pearl partition is lost. The builder prints "copy this folder; do not write an image" and makes a
-stick image only for a new stick. Then the first start of the new image finds that the files it names are not in the
-pool. Recommended: **`install`**, a shell command (and later on its own at start) run by a small program that reads
-`NACRE/` on partition 1 **read-only**, hashes each file, and adds those the image names into `/sys/<hash>` of the
-Pearl pool. A file whose hash the image does not name is skipped and reported. It needs a reader of the EFI partition
-that is *not* a volume for the shell: the `fat` crate already reads, and the write side does not exist in it. About
-400 + 500 lines, stage PS7 *(guess)*. Until PS7, the update from another computer is `nacre-fs put-tree` run by hand
-against the partition of the stick, on a computer the person has built the tool on (it is plain `std`; on Windows a
-raw disk needs rights and a path form I did not check *(unverified)*). The new image says plainly "the runner is not
-in the pool; copy `NACRE/` and run `install`" and does not start what it cannot verify.
+The new image says once "put the update stick in and run `wasm install`" (as way C says it). **Where the files land:**
+on a machine with an internal pool, in that pool (the stick's Pearl need not hold them); on a stick-only machine, in
+the Pearl stick, which needs `full-pearl` writing (PS4). Copying from a FAT update stick to the Pearl stick cannot be
+done with both in: the FAT stick cannot be read while the Pearl stick is (summary 4), so the path is the internal pool,
+or `eject` the Pearl stick, `wasm install` into the internal pool, and put it back. This costs no stage of this note.
 
-**From Nacre itself.** Nacre can add files to the Pearl partition (`full-pearl`), and can read a fetched file from the
-network; it **cannot replace `BOOTX64.EFI` on its boot stick** (decision 16). A stick updated from Nacre would need an
-ESP writer in a running kernel, with all of section 4's objection, and under Secure Boot a signature that is made
-elsewhere anyway. So "update from Nacre" is: Nacre fetches the new files into the Pearl pool (`fetch`, then the
-shell's `copy`), says which file the person must put on partition 1 from another computer, and goes on to run the old
-image until then. That is a fair half, not the whole; decision 16 says whether it should ever be more.
+**Putting `BOOTX64.EFI` on partition 1 from another computer: not as simple as it sounds.** Windows gives a partition of
+the EFI type no letter, and macOS does not mount it by itself *(memory, unverified)*; a person then needs an administrator's
+command on both, and Linux may need one too. So "copy a folder from any computer" is **not established**. **Real run 0
+(10.3), before PS1 is merged:** put a file on an EFI-type partition 1 from the computers the owner uses. If it is hard,
+the alternative is partition 1 as an ordinary FAT32 partition (basic data type) holding `EFI/BOOT/BOOTX64.EFI`: every
+system mounts it, but then whether each firmware starts from a partition that is not of the EFI type is another thing
+to try *(memory: many do, the specification says the ESP)*, and the rule "a FAT volume plus a Pearl partition is
+refused" must learn that a FAT volume with `EFI/BOOT` at its top is a boot partition, not a data one. The note
+recommends the EFI type until run 0 says otherwise.
+
+**From Nacre itself.** Nacre can `wasm install` and add files to the Pearl pool; it **cannot replace `BOOTX64.EFI` on
+its boot stick**, and nothing of this note reads the EFI partition (decision E). A running kernel that made what the
+firmware starts is the danger `docs/design-stick-write.md` 1 closes, and under Secure Boot the signature is made elsewhere
+anyway. So "update from Nacre" is: the files land in the pool, Nacre says which file the person must put on the boot
+stick from another computer, and the old image runs until then. **Reading the EFI partition, for a new `install` or any
+other reason, would be a change of the rule that stays**, so it would be a question of its own to the owner; I do not ask it.
 
 ## 5. Question 2: a Pearl stick beside the internal pool
 
@@ -171,7 +176,6 @@ first is one domain and four threads that do not exist. And a Pearl stick is unt
 | Option | What it costs | Faults of the stick and the internal pool |
 |---|---|---|
 | **A. One service for two pools** | A `Service` holds one `Fs` (`files/src/service.rs`, `Service::new(fs, …)`) *(read)*. A pool table, sessions and handles tagged by pool, restart per pool, a shared budget: a refactor of the most tested program, 1,500 lines and more *(guess)* | **Shared.** A panic, a loop or an exhausted heap in the stick's tree ends the service that also holds the internal pool; its sessions die and the pool reopens as after a crash (`docs/filesystem.md` 17.4) |
-| **B. A second service in a free place** | None exists in `full`. One could be made by giving the shell a program fewer (its limit is 2 today) | Separate |
 | **C. A second `files` in `usbread`'s place** | Small. `usbread` and `files` have the same share, 1 domain and 4 threads (`SHARES`) *(read)*. A FAT stick runs `usbread`; a Pearl stick runs `files` there. `usbroot` already swaps programs on a stick without restarting USB (`usbput` takes `usbread`'s place, `docs/design-stick-write.md` 1) | **Separate**: its own domain and budget, a range narrowed to the partition by `DERIVE` |
 | **D. Larger kernel tables** | An ABI change, the owner's decision (`docs/limits.md`: arrays sized for 16 and 64, `u64` masks for threads). It also allows two sticks, and then B | Separate |
 
@@ -190,15 +194,27 @@ stick's port, and nothing else notices. With A the same fault is a restart of th
 not `xhci`'s (`docs/design-usb.md` 6.5), so that a stick crashing its service five times turns off its own port and
 not the keyboard's controller; that is a line in PS2 to check, not to assume.
 
-**Memory of an open pool.** `files` has 6,144 pages (24 MiB), a heap of 12 MiB, a node cache of 512 nodes of 16 KiB (8
-MiB), the free-space runs held whole, 8 sessions (`root.rs`, `files.rs`, `docs/design-files-on-disk.md` 7) *(read)*;
-`usbread`'s share is 1,024. **A stick's instance: 2,048 pages** (heap 4 MiB, node cache 128, fewer sessions) *(guess;
-`HEAP_BYTES` is a constant and must become a parameter of the role)*. Boots have 256 MiB and the sums of
-`docs/design-one-kernel.md` 4.3 (81 MiB) take it; if PS2 shows the full 6,144 is needed, that is 20 MiB more.
+**`files` is not a drop-in for `usbread`; PS2 must settle four things** (each *read* in review, none built):
+(1) **who narrows the session to the partition**: `usbroot` keeps no session and there is no storage manager there, so
+`usbread`'s classifying step derives the narrowed session and hands it over before it ends; (2) the **sign of life** that
+the supervisor wants within 150 s (`Saver::silent`), which `files` does not send today; (3) for writing, **`usbdisk` is
+restarted** with the writer badge, since its badges are made before it starts ("without restarting USB" is true of
+`xhci`, not of `usbdisk`); (4) **memory**, below. And a **program can hold one file service only**: the C library keeps
+one grant for all `PATH` handles (`posix/libc/src/fd.rs`), so a program handed folders of the internal pool and of a Pearl
+stick would ask one service for both. Until that is built, `run` refuses the mix, and PS2 says so.
 
-**Size.** The promise is pools to 256 MiB (`docs/design-files-on-disk.md` 7); the largest measured is 20 GiB on NVMe
-(`docs/storage-bench-laptop.md`, *measured*), where free table and checker are linear in what a pool holds. Nothing on
-USB was measured. Hence the builder's 16 GiB default (decision 2).
+**Memory of an open pool.** `files` has 6,144 pages (24 MiB), a heap of 12 MiB, the free-space runs held whole, 8
+sessions (`root.rs`, `files.rs`) *(read)*; the node cache is 512 nodes (8 MiB) in `docs/design-files-on-disk.md` 7 and
+`CACHE_BYTES` 2 MiB in `fs/src/store.rs` now *(check which one `files` uses)*. `usbread`'s share is 1,024 and `usbroot`'s
+budget is 6,144 with 256 spare. **A stick's instance of 2,048 pages** (heap 4 MiB) needs 768 more in `usbroot` *(guess;
+`HEAP_BYTES` is a constant and must become a parameter of the role)*; the full 6,144 is 5,120 more, 20 MiB. Boots have
+256 MiB and the sums of `docs/design-one-kernel.md` 4.3 (81 MiB) take it.
+
+**Size.** The promise is pools to 256 MiB **with a 12 MiB heap** (`docs/design-files-on-disk.md` 7); the largest measured
+is 20 GiB on NVMe (`docs/storage-bench-laptop.md`, *measured*), where free table and checker are linear in what a pool
+holds. Nothing on USB was measured, and a 4 MiB heap with free runs held whole may not open a fragmented or hostile
+pool. So **the largest size is a result of PS2, not a default chosen now**; the builder's 16 GiB is a first value, and
+the stick's service may refuse a larger pool in words rather than fail.
 
 **The shell** sees the same protocol and a name from the pool identifier; rights "read and write" only in `full-pearl`. **Two sticks at once:** not with C (one `usbread` place, three `xhci` sessions); needs D. A returning or other stick is a new attachment with its own name (`docs/design-volumes.md` 4.4, 5.4).
 
@@ -219,13 +235,11 @@ asked). A returning stick is a new attachment: same name, grants for the earlier
 
 **Changed on another machine.** The service reads the root from the medium, so it sees what the other machine wrote.
 Each root holds the writer's boot identifier and wall time (`docs/filesystem-format.md` 2.2) *(read)*, so `volumes` can
-say "last written by another start, 12 commits newer". **Decision 14:** the alias file on the internal pool remembers the
+say "last written by another start, 12 commits newer". **Settled:** the alias file on the internal pool remembers the
 newest root sequence seen per pool identifier, and a stick whose newest root is *older* is called "rolled back"
 before anything is written to it. It stops a mistake (a clone restored over the stick), not a forger
 (`docs/design-volumes.md` 5.3).
 
-**Identity.** A pool Nacre makes gets its identifier from the clocks today (`docs/design-volumes.md` 2) *(read)*; names
-rest on it, so decision 13: the entropy source (`docs/entropy-and-time.md`). The builder uses the host's.
 
 **`off` and `eject`.** `off` is a request only root makes: no new file command, the file service finishes, the driver
 flushes, "safe to power off" (`docs/design-laptop-write.md` 3) *(read)*. It must first end every Pearl stick's service the
@@ -239,19 +253,27 @@ cut above and costs the last 5 s.
 |---|---|---|
 | `DURABLE` only after the checkpoint's second flush | `fs.rs` orders and waits *(read)* | — |
 | `FLUSH` is `OK` only after `SYNCHRONIZE CACHE` passed | `usbdisk` *(read)* | The stick says OK and did not flush. **Cheap sticks and USB-to-SATA bridges are reported to** *(memory, unverified)*; the protocol cannot ask |
-| No `SYNCHRONIZE CACHE`: `UNSUPPORTED` | A volatile cache with no flush opens read-only (`docs/design-files-on-disk.md` 4) | The real flags must reach the service on the range path; `DiskDevice` once said "flush, no volatile cache" whatever the device said. PS3 reads the code first |
+| No `SYNCHRONIZE CACHE`: `UNSUPPORTED` | **The flags do not tell**: `usbdisk` says "volatile cache, flush" for every writable stick, "which may have none" (`docs/design-usb.md` 7.6, `usbdisk.rs`) *(read, by review)* | So, as `usbfat` does: **one `FLUSH` before the pool is opened for writing, and read-only if it fails**. The first instance of `files` does none today (`docs/design-files-on-disk.md` 4). PS4 |
 | A write-protected stick says so in `INFO` | The pool opens read-only | — |
 
 If a stick lies, the order limits the damage, and **this is a guess**: the hash tree finds a root whose nodes were not
-written, the open steps back to an older root whose nodes the three-checkpoint delay kept, and the cost is the newest
-few checkpoints. Software cannot show that a stick is honest; the power-pull series of 10.3 can, for the sticks tried.
+written and the open steps back to an older root whose nodes the three-checkpoint delay kept. But **a writable open
+refuses an older root** when the newest root's trees do not read (`OlderRoot`, `docs/filesystem-format.md` 12, item 14): the
+stick then stays read-only until a person runs `nacre-fs rollback --allow-rollback` on another computer. Software cannot
+show that a stick is honest; the power-pull series of 10.3 can, for the sticks tried.
 
 ## 7. Question 4: partitioning and formatting on Nacre
 
 | Operation | Touches | Needed for |
 |---|---|---|
-| **Format** a partition of type `NACRE_POOL` | That partition only: labels, rings, first checkpoint | A blank Pearl partition made elsewhere and unfilled |
-| **Make a stick**: write a GPT with one Pearl partition, then format it | The whole stick | A blank stick, with Nacre alone |
+| **Format** a partition of type `NACRE_POOL` (`may_format`, unchanged) | That partition only: labels, rings, first checkpoint | A blank Pearl partition made elsewhere and unfilled |
+| **Make a stick**: write a GPT with one Pearl partition, **zero its two label blocks and both rings, and write the pool itself** | The whole table, and about 1 MiB at each end of the new partition | A stick with Nacre alone |
+
+**Why make does not call `may_format`.** That rule wants the whole partition zero when there is no label, and a used stick
+is not zero; after a new table it would refuse. The typed ERASE is the consent, so make zeroes the labels and rings itself
+(old rings of an earlier Pearl pool must go, or the new pool would be opened as the old) and writes the pool. Data blocks
+left behind belong to no root and are free space. The alternative, zeroing the whole partition first, costs the time of
+section 4 and is not needed.
 
 **A GPT writer** joins `nacre-gpt`, no system calls, host-tested: both headers, entries, CRCs, protective MBR, 1 MiB
 alignment, 512 and 4096, a disk GUID from the entropy source. Its output must pass the strict reader **and a reader
@@ -263,9 +285,13 @@ and a reader by one author agree about their mistakes.
 - The operation is one program, started by `usbroot`, with a session on `usbdisk` and nothing else. The internal
   drives are served by `block` and `nvme`, which it does not hold; the NVMe driver has no command that formats or
   erases and a gate of one window fixed at build time (`docs/design-laptop-write.md` 1, `docs/design-nvme.md` 5.2)
-  *(read)*. "Never the internal drive" is the absence of a capability.
-- A stick that has an **EFI partition is refused by default**: whether it is the boot stick cannot be known (section 4).
-  Nacre makes Pearl-only sticks; the builder makes bootable ones.
+  *(read)*. "Never the internal drive" is the absence of a capability, **for a drive that is not on USB**: an internal
+  disk or a person's backup disk that hangs on USB is a USB disk to `usbroot`, and only the rules below stand between it
+  and the command.
+- **Refused, with no override:** a stick with an EFI partition; **and the boot sticks people have today**, which are an
+  ordinary FAT volume with `EFI/BOOT` or `NACRE.CFG` at its top (or no table at all), since `laptop-stick.py` asks for
+  the `EFI` folder "on the top of a FAT32 stick". A person who means to wipe one uses another computer. Whether it is the
+  boot stick of *this* start cannot be known (section 4). Nacre makes Pearl-only sticks; the builder makes bootable ones.
 - Only after the question below is answered at the console by a person. The command is the shell's; a program it
   runs cannot ask (only badge 0 may, as in `docs/design-stick-write.md` 1).
 
@@ -282,11 +308,11 @@ Type its size, 59.6 GiB, then ERASE:
 ```
 
 A wrong size or word ends the command with nothing written. For a stick with nothing on it the same line is shorter.
-Blank means the first and last MiB are zero *(recommended rule)*.
+"Nothing on it" means the first and last MiB are zero; that shortens the question, it never permits a format.
 
 **What a mistake costs.** On the wrong *stick*, its table and first and last MiB; the old files may still be there to
-a recovery tool (no `UNMAP` or secure erase is sent) and nobody should rely on either. On the internal drive: nothing,
-it cannot be named. That is why the size is typed and the contents shown.
+a recovery tool (no `UNMAP` or secure erase is sent) and nobody should rely on either. On a drive that is not on USB:
+nothing, it cannot be named. That is why the size is typed and the contents shown.
 
 **"Nothing but a build with that right writes a stick."** Today only `full-save` and the report builds hold code that
 writes a stick (`docs/design-stick-write.md`, `docs/design-usb.md` 7.6), and `scripts/laptop-stick.py` refuses a `--full`
@@ -320,6 +346,13 @@ always two copies, **no parity RAID**.
    durability is that of all of them and the slowest sets the speed.
 3. The segment table in table 7, its flag in `incompat`, and a rule that a root counts when every present member has it.
 4. Two metadata copies, on two members when there are two.
+5. **Bootstrap segments in the root record.** The segment table lies in the pool tree, whose nodes have virtual
+   addresses that need the table to be found: the root must carry the first segments (`docs/filesystem.md` D6).
+6. **A lasting record of who was missing.** A mirror whose halves are each opened alone and written gives two histories
+   with equal sequence numbers; "a root counts when every present member has it" allows that. A degraded writable open
+   needs a record, in the root, of which member was absent and at which sequence.
+7. **Making an existing pool a member is not cheap**: both labels, "written once" today, are rewritten, and its data
+   area is not cut in 64 MiB segments.
 
 A one-device pool stays **byte for byte version 1**, as a pool without marked files did when `FILE_FLAGS` came
 (`docs/filesystem-format.md` 12) *(read)*. An older build refuses a joined pool and never misreads it. The format note
@@ -331,9 +364,8 @@ is written and accepted before any code; I have not drafted it.
 |---|---|---|
 | Capacity | The sum | The smaller |
 | Loss of one part | With one metadata copy **the whole pool may go**: tree nodes are spread over both. With two copies on two members the names stay readable, files whose data lay on the lost part say so, the pool opens read-only | Nothing lost; degraded |
-| Speed | As the members, in turn | Each durable write waits for the slower |
+| Speed | A durable write waits for the slowest member (roots on all) | The same, for both copies |
 | Starting with a part missing | Refuse with one copy; read-only degraded with two | Writable degraded is possible, but the absent copy is stale: each segment needs a copy generation, and a returning part is **resynced whole** (a 16 GiB stick about 9 minutes at the assumed 30 MB/s) *(guess)* |
-| Adding a part | A member label, free segments; cheap | Copy every segment |
 | Removing a part | **Move** its segments to the others first (D6), needs that much free space; pulling it is a loss | Drop it |
 
 The danger you named, one part lost and everything with it, is real for a concatenation with one metadata copy and is
@@ -358,9 +390,9 @@ partitions of one drive are no use: one failure takes both.
 **Recommendation: yes to the direction, not now.** The kernel has no place for the second driver; the two metadata
 copies do not exist; nobody's machine needs it; and a format change is forever, so a wrong guess costs every pool
 written in it. Sections 5 to 7 serve the stick you asked for. Start joining when four things hold: (a) larger tables
-chosen (decision 4), (b) F2's metadata copies built, (c) a machine with two internal drives, (d) the format note
+chosen (decision C), (b) F2's metadata copies built, (c) a machine with two internal drives, (d) the format note
 accepted. The first form: **two or more fixed drives, concatenated, metadata on two, read-only degraded open**;
-mirrors per segment after. Removable parts never (decision 10).
+mirrors per segment after. Removable parts never (decision A).
 
 ## 9. Question 6: copying between pools, and history
 
@@ -368,7 +400,7 @@ mirrors per segment after. Removable parts never (decision 10).
 on each (`docs/design-volumes.md` 7, 8) *(read)*. The destination's commit is its own: **one new version** stamped by the
 destination's clock; the source's versions stay in the source.
 
-**Recommended (decision 11).** Keep it: `copy` takes the newest version and says "history stays behind". The file's two
+**Settled.** Keep it: `copy` takes the newest version and says "history stays behind". The file's two
 marks, `NO_HISTORY` and `NEVER_PURGE`, are carried at creation, since `NO_HISTORY` cannot be set later
 (`docs/filesystem-format.md` 12, item 16) and they are a statement about the file; the answer names them. It refuses
 before starting when the destination's free space (`INFO`, free plus waiting) is less than the source needs: a small
@@ -378,12 +410,22 @@ stick's pool keeps history too.
 its own time, and a history writable with any time is no history. The honest form is the one ZFS uses *(memory)*:
 **send commits**. The source's `diff` of commits *a* and *b* (F1 has it *(read)*) is a stream; the destination volume is a
 replica that accepts only that stream, in order, keeping the source's commit identifiers and times, marked "replica of
-pool X volume n, up to commit c". That is the answer to "mirroring" for sticks: a second stick as a replica, updated
-when it is in. New work, about 2,000 lines *(guess)*, not in the early stages; a decision at PS6.
+pool X volume n, up to commit c".
 
-**History on a stick** (decision 12). History is on by default (`docs/filesystem.md` 26.1) and there is no encryption
+**What it is worth on a laptop with one drive, in one sentence:** a backup stick that holds every version up to the last
+time it was plugged in, updated by sending only what is new, and a restore path if the drive dies, which mirroring
+cannot give a machine with one drive (it needs two at once, and a stick in a mirror makes every write wait for the
+stick). **I take that to be the real profit of "joining" for you.** Honest size: about 2,000 lines of code and 2,000 of
+tests *(guess)*, because the receiving side is new (a receive request in the file service, a replica mark in the volume
+record, whose flags are "none defined" today (`docs/filesystem-format.md` 5.1): a small format addition, `compat`, to be
+written as a note first) and a commit's identity must be kept in a field, since its pointers cannot be the same on
+another pool. Until then a plain `copy` of a folder gives a backup **without** history (whether the shell's `copy` takes a
+folder was not checked). **Recommended: build it before Nacre makes sticks** (decision B): the builder already makes
+sticks, and backup is the use that a second stick has.
+
+**History on a stick** (decision F). History is on by default (`docs/filesystem.md` 26.1) and there is no encryption
 yet (F2). A removed file **stays readable in older versions** for whoever holds the stick until retention drops it, and
-the default tiers keep a commit a year. A stick is the thing that gets lost. So: history stays as decided, the builder
+the default tiers keep one a week for a year. A stick is the thing that gets lost. So: history stays as decided, the builder
 has `--no-history` (four retention tiers zero), and `volumes` says for a Pearl stick "history: on, older versions are on
 this stick". `purge` comes with F2.
 
@@ -396,21 +438,19 @@ Each is one pull request. Lines are *(guess)*, code then tests.
 | Stage | Change | Lines | Needs |
 |---|---|---|---|
 | PS0 | This note accepted or changed | — | The owner |
-| PS1 | GPT writer in `nacre-gpt`; `nacre-fs`: partition offset, `put-tree` in one transaction, a stick image; `laptop-stick.py --pearl` (ESP, Pearl with the files of 4.1, `--pearl-size`, `--no-history`; refuses an image that does not fit the ESP; prints "copy the folder, do not write an image") | 600 + 900 (Rust), 150 (Python) | PS0 |
-| PS2 | `usbread` classifies (FAT, EFI only, Pearl, mixed); `usbroot` starts `files` in its place, **read-only**; heap and budget as role parameters; `volumes` shows the kind; the count goes to the stick's port | 550 + 700 | PS1 |
-| PS3 | `full-pearl`: the writer badge for this service only; real device flags on the range path; a checkpoint on `eject`; the `off` change; "rolled back" and "last written elsewhere" (decision 14) | 500 + 700 | PS2 |
-| PS4 | `full-pearl-make`: the make program, the question, the format; `--full-pearl-make` and its refusals | 650 + 900 | PS3 and the owner's go for the build |
-| PS6 | Send commits to a replica | 2,000 + 2,000 | The owner |
-| PS7 | `install`: reads `NACRE/` on the EFI partition read-only and adds files the image names by hash to the pool | 400 + 500 | PS3 and the wasm runner's stage |
+| PS1 | **The first stick**, after run 0. GPT writer in `nacre-gpt`; `nacre-fs`: partition offset, `put-tree` in one transaction, a stick image; `laptop-stick.py --pearl` (ESP, Pearl with the wasm files under their `.nacre/wasm/` names, `--pearl-size`, `--no-history`; refuses an image that does not fit the ESP; makes the update folder; prints "copy the folder, do not write an image") | 600 + 900 (Rust), 150 (Python) | PS0, run 0 |
+| PS2 | **A Pearl stick, read-only**, with the four things of section 5: the narrowed session, the sign of life, memory (`usbroot` +768 pages), and `run` refusing a mix of two file services. `usbread` classifies (FAT, EFI only, Pearl, mixed); `usbroot` starts `files` in its place; heap and budget as role parameters; `volumes` shows the kind; the count goes to the stick's port. **Here the largest pool size is measured** | 700 + 800 | PS1 |
+| PS3 | *(no stage)* Updating the runner and translator is `wasm install` of the wasm note's T3, from a Pearl or FAT volume. Nothing is added here; PS2 only has to make the Pearl stick a volume it can read | — | wasm T3 |
+| PS4 | **Writing and `eject`.** `full-pearl`: `usbdisk` restarted with the writer badge; **one `FLUSH` before the pool opens for writing**; a checkpoint on `eject`; the `off` change; "rolled back" and "last written elsewhere" | 500 + 700 | PS2 |
+| PS5 | **Backup by sending commits** (section 9), with its format note first | 2,000 + 2,000 | PS4 and the owner's go |
+| PS6 | **Nacre makes sticks.** `full-pearl-make`: the make program, the question, the format; `--full-pearl-make` and its refusals | 650 + 900 | PS5 (decision B) and the owner's go for the build |
 
 ### 10.2 Tests
 
 **Host** (pull requests, seconds): the writer against the strict reader at 512 and 4096, every field mutated; the
-classification of layouts (ESP plus Pearl; Pearl only; Pearl plus a FAT data volume; two Pearl; Pearl type but blank;
-a table that lies about sizes; overlapping; names with control characters); `may_format` unchanged; the question of
-section 7 as a table (each wrong answer writes nothing); the builder's refusals; `put-tree` makes one commit and
-`check` passes; `install` takes a file whose hash the image names and skips one it does not; the fuzz target for GPT
-entries extended to the writer's output.
+classification of layouts (ESP plus Pearl; Pearl only; Pearl plus FAT; two Pearl; blank Pearl type; lying or overlapping
+tables); the question of section 7 as a table; make refuses the boot sticks of section 7 and zeroes old rings; `put-tree`
+makes one commit and `check` passes; the GPT fuzz target extended to the writer's output.
 
 **QEMU**, boot lines in the daily matrix, a stick as `-device usb-storage` on an image from PS1:
 
@@ -418,34 +458,37 @@ entries extended to the writer's output.
 |---|---|
 | `x86-full-pearl-boot` | The image boots through UEFI from the stick's ESP, Secure Boot off and on (the signed-boot test keys); the boot stick pulled at the prompt: the system goes on |
 | `x86-full-pearl-read` | A file reads; **the image is byte for byte unchanged**; pulled in the middle of a read and put back; a clone with the same label gets a second name; the service killed by seed: counted against the port, `xhci` not restarted |
-| `x86-full-pearl-disks` | Three USB disks (a Pearl, a FAT, a Pearl clone) and the virtio disk: one served at a time, the others wait, each in turn, each keeps its name when back |
 | `x86-full-pearl-write` | Commits, `DURABLE`, `eject`; the host runs `nacre-fs check` and shows that **nothing outside partition 2 changed** |
 | `x86-full-pearl-pull` | Removed through the monitor during a 2 MiB throttled write, as `x86-usb-write-pull`: old or new, never broken; put back it opens; clients got `GONE` |
 | `x86-full-pearl-crash` | The crash harness of `docs/design-files-on-disk.md` 6.1 on a stick, three kills a run, seed printed. **QEMU's kill is not a power cut**: the host keeps what the guest did not flush (`docs/design-usb.md` 7.5), so loss of unflushed writes rests on the engine's host power-cut harness |
-| `x86-full-pearl-update` | A stick with an old image's files; the folder of a new image copied onto partition 1 by the host; the new image says the runner is missing; `install`; it is there; the old image still finds its own |
-| `x86-full-pearl-make` | A blank disk, `make-stick`: the GPT passes the strict reader and `sfdisk --verify`; a disk with an EFI partition refused and unchanged; the internal virtio disk is not offered; a wrong answer changes nothing |
+| `x86-full-pearl-update` | With the wasm note's T3: the new image's folder applied by the host (EFI file replaced, `NACRE/` on a FAT stick); the image says the runner is missing; `eject`, the FAT stick in, `wasm install`; the old files are kept (two versions) |
+| `x86-full-pearl-make` (PS6) | A blank disk, `make-stick`: the GPT passes the strict reader and `sfdisk --verify`; a disk with an EFI partition refused and unchanged; the internal virtio disk is not offered; a wrong answer changes nothing |
 | `x86-full-pearl-isolate` | A stick built to make its service panic: the internal pool's files read before and after, its generation unchanged |
 
 
 ### 10.3 Real-stick runs the owner would do
 
-Each needs the owner's word first, as the laptop runs did (`docs/design-laptop-write.md`). None is needed before PS1 merges.
+Each needs the owner's word first, as the laptop runs did (`docs/design-laptop-write.md`). Run 0 comes before PS1.
 
+0. **Can a person put a file on partition 1?** On each computer the owner would use (Mac, Windows, Linux), with a stick
+   whose partition 1 has the EFI type and one with an ordinary basic-data FAT32 partition: can `EFI/BOOT/BOOTX64.EFI` be
+   replaced with a file manager, or does it need an administrator's command; and does the firmware start from each.
 1. **Boot the new layout** on the PC, Secure Boot on and off: does the firmware start partition 1 with a second partition
    behind it. Then look at the stick on the other systems the owner uses.
 2. **Read a Pearl stick** (PS2): the volume appears, a file reads, the stick is unchanged (a hash of the partition taken
    before and after on another computer).
-3. **Update by copying the folder** from a Mac, Windows and Linux machine the owner uses: `BOOTX64.EFI` replaced, the
-   Pearl partition still there afterwards (`nacre-fs check`).
-4. **Write, eject, pull** (PS3) with at least two makes of stick, one cheap: pulls at random during writes, then
+3. **Update by copying the folder** (after run 0's answer): `BOOTX64.EFI` replaced, the Pearl partition still there
+   afterwards (`nacre-fs check`), `wasm install` from the update stick.
+4. **Write, eject, pull** (PS4) with at least two makes of stick, one cheap: pulls at random during writes, then
    `nacre-fs check` on another computer each time. This is the only test of whether a flush is honest; a stick that fails
    is named and not used.
-5. **Make a stick** (PS4), on a sacrificial stick only.
+5. **Make a stick** (PS6), on a sacrificial stick only.
 
 ## 11. What is not verified
 
-- Any USB speed, and every time in minutes above (from an assumed 30 MB/s); all lines.
-- That nothing reads the boot stick after start; what other systems offer for an unknown partition type; that every
-  firmware starts an ESP with a second partition behind it; that `sfdisk` is on the runner; `nacre-fs` on a raw disk on Windows.
-- The stick instance's budget, pools beyond 20 GiB, any pool on USB, which sticks flush honestly, and that the range path
-  passes a stick's real cache and flush flags (`docs/design-files-on-disk.md` 9: P4 was to).
+- Any USB speed, and every time in minutes above (assumed 30 MB/s); all line counts; whether the shell's `copy` takes a folder.
+- Whether a person can put a file on an EFI-type partition from a Mac or Windows PC (run 0); that nothing reads the boot
+  stick after start; what other systems offer for an unknown partition type; that every firmware starts an ESP with a
+  second partition behind it; `sfdisk` on the runner; `nacre-fs` on a raw disk on Windows.
+- The stick instance's budget, pools beyond 20 GiB, any pool on USB, which sticks flush honestly, and which node cache
+  `files` uses.
