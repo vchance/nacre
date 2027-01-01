@@ -2615,6 +2615,11 @@ impl System for Jobs {
     }
 
     fn off(&mut self) -> Result<(), Refusal> {
+        // A Pearl stick that is served is put away first, so that its line comes before the pool's and "safe to power off" is the last.
+        if let Some(endpoint) = self.sources().stick {
+            let interrupt = self.interrupt;
+            volumes::eject_served(endpoint, interrupt, self).map_err(|_| Refusal::Said("interrupted while the stick was put away: the files were NOT finished; type off again"))?;
+        }
         if self.argument & WITH_OFF == 0 {
             writeln!(self, "there are no files to finish")?;
             if self.argument & DISK_IN_DOUBT != 0 {
@@ -3185,6 +3190,12 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         let done = self.with_names(|shell, names| volumes::run(sources, names, default.as_ref(), interrupt, shell));
         self.default = default;
         done
+    }
+
+    fn eject(&mut self, name: &str) -> Result<(), Refusal> {
+        let sources = self.sources();
+        let interrupt = self.interrupt;
+        self.with_names(|shell, names| volumes::eject(sources, names, name, interrupt, shell))
     }
 
     fn has_clock(&self) -> bool {

@@ -375,6 +375,11 @@ pub mod op {
     /// since the last checkpoint is not said: `SYNC` first. Needs `HISTORY`
     /// and `LIST`.
     pub const GONE: u32 = 39;
+    /// [generation, 0, 0, 0] -> (0 durable, 1 untouched, 2 takes no writes): **only on [`super::REWIRE_BADGE`]**, the root task's. The stick that
+    /// this service serves is to be taken out: the calls parked for a group checkpoint are answered, and what the pool holds is made durable
+    /// ([`crate::service::Service::quiesce`]). `LOST`: the generation is not the service's (0 is "as it is now"), or the checkpoint failed.
+    /// `FAILED`: the service waits for its driver. Any other badge: `UNSUPPORTED`.
+    pub const QUIESCE: u32 = 40;
     /// (folder, commit a, commit b or 0 for now, [`crate::changes::lengths`])
     /// -> (entries, bytes, more, generation). With
     /// [`crate::changes::IN_TXN`] in the last word the third is a
@@ -383,7 +388,6 @@ pub mod op {
     /// [`crate::changes::answer`]. The names of one folder that differ, and
     /// every folder, [`crate::changes::NAMES`] looked at most
     /// (`docs/design-run-undo.md` 2). Needs `HISTORY`, `LIST` and `LOOKUP`.
-    /// (40 is kept for another change.)
     pub const COMPARE: u32 = 41;
 }
 

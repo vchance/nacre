@@ -109,6 +109,7 @@ files NAME:[folder]  a path that begins with a volume's name and : is on that vo
 alias [name volume]  give a volume a name of your own, or list those given
 unalias <name>|all   drop one, or all
 default [name]       the volume of a path with no name, until the next start
+eject NAME           make a stick safe to remove: what it holds is made durable and it is not served any more
 ";
 
 /// And where there is a clock to read and set.
@@ -196,6 +197,8 @@ pub enum Command<'a> {
     CopyAll(Sources<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
+    /// `eject NAME`: the stick of that name is made safe to remove.
+    Eject(&'a str),
     Alias(AliasCommand<'a>),
     Library(LibraryCommand<'a>),
     /// `translation list` and `translation remove`: the translated WebAssembly files kept (`docs/design-wasm-direct.md`, section 8).
@@ -1081,6 +1084,10 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             Command::Stick
         }
         "volumes" => Command::Volumes,
+        "eject" => {
+            let name = words.needed()?;
+            Command::Eject(name.strip_suffix(':').unwrap_or(name))
+        }
         "default" => Command::Default(words.next().map(|name| name.strip_suffix(':').unwrap_or(name))),
         "alias" => Command::Alias(match words.next() {
             None => AliasCommand::List,
@@ -1508,6 +1515,10 @@ pub trait System: Write {
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
     }
+    /// `eject NAME`: makes the stick of that name safe to remove, and says when it is (or why not).
+    fn eject(&mut self, _name: &str) -> Result<(), Failure> {
+        Err(Failure::Said("there are no sticks to eject"))
+    }
     /// Whether there is a clock to read and set with `date`.
     fn has_clock(&self) -> bool {
         false
@@ -1602,6 +1613,10 @@ pub fn execute(
         }
         Ok(Command::Volumes) => {
             let done = system.volumes();
+            outcome(system, done)
+        }
+        Ok(Command::Eject(name)) => {
+            let done = system.eject(name);
             outcome(system, done)
         }
         Ok(Command::Copy(from, to)) => {

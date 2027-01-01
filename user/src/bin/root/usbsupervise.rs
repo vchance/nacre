@@ -668,6 +668,8 @@ impl Held<'_> {
                 }
                 _ => 0,
             };
+            // The stick's file service has been made safe at the shell's asking: it is ended below, outside the borrow of the reports.
+            let mut ejecting = false;
             if let Some(reports) = &mut self.reports {
                 let (driver, fat) = match disk {
                     Disk::None => (None, None),
@@ -696,12 +698,26 @@ impl Held<'_> {
                         (None, None) => reports.refuse(),
                     }
                 }
+                if let Disk::Running(running) = disk
+                    && running.pearl.is_some()
+                {
+                    ejecting = reports.eject(running);
+                }
                 #[cfg(feature = "stick-save")]
                 if !puts {
                     deadline = deadline.min(reports.refuse_saves());
                 }
                 reports.tick(instance.domain, driver, fat);
                 deadline = deadline.min(reports.wake(reads));
+            }
+            if ejecting && let Disk::Running(running) = core::mem::replace(disk, Disk::None) {
+                // A planned end, counted against nobody: the disk is ended first, and only then is the port turned off, or the list would show the
+                // stick gone and the pass would count a failure (`docs/design-pearl-sticks.md` 7.1, (b) 3).
+                disk::end(xhci, running)?;
+                self.port_off(self.place, Some(xhci))?;
+                println!("root: usb: port {}: ejected; wait a few seconds before plugging it in again", At(self.place));
+                (bind_at, again, unreadable) = (0, AGAIN_NS, false);
+                continue;
             }
             match disk {
                 Disk::None if stick.is_some() && !self.keyboard_starting() => {

@@ -2638,3 +2638,55 @@ fn a_change_whose_checkpoint_failed_is_not_untouched() {
     rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
     assert!(!rig.service.untouched(), "a lost change looked untouched");
 }
+
+fn held_rig() -> Rig<FaultDevice> {
+    let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    let fs = Fs::format(FaultDevice::new(1024), options).unwrap();
+    let service = Service::new(fs, Config::F3).hold_until_change();
+    Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown }
+}
+
+/// `docs/design-pearl-sticks.md` 7.1, (b) 1: what the supervisor is told before a stick is taken out.
+#[test]
+fn a_stick_that_was_not_changed_is_untouched_when_it_is_quiesced_and_nothing_is_written() {
+    use nacre_files::service::Quiesced;
+    let mut rig = held_rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let written = rig.service.fs().unwrap().device().counts.writes;
+    let generation = rig.service.generation();
+    assert_eq!(rig.service.quiesce(generation), Quiesced::Untouched);
+    assert_eq!(rig.service.quiesce(0), Quiesced::Untouched);
+    assert_eq!(rig.service.fs().unwrap().device().counts.writes, written, "a quiesce of an untouched pool wrote");
+    // A change: the next one makes it durable, and a repeat is safe.
+    rig.ok(s, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine");
+    assert_eq!(rig.service.quiesce(generation), Quiesced::Durable);
+    assert_eq!(rig.service.quiesce(generation), Quiesced::Durable);
+    // Not the service's generation: nothing is done.
+    assert_eq!(rig.service.quiesce(generation + 1), Quiesced::Lost);
+}
+
+#[test]
+fn a_quiesce_whose_checkpoint_fails_says_lost_and_never_durable() {
+    use nacre_files::service::Quiesced;
+    let mut rig = held_rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    rig.ok(s, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine");
+    let generation = rig.service.generation();
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(rig.service.quiesce(generation), Quiesced::Lost);
+    rig.service.fs().map(|fs| fs.device_mut().fail_flushes_after = None);
+    // The generation has gone up: the first generation is never back, and 0 asks again for what the pool holds now.
+    assert_eq!(rig.service.quiesce(generation), Quiesced::Lost);
+    assert_ne!(rig.service.quiesce(0), Quiesced::Untouched, "a pool that lost a change looked untouched");
+}
+
+#[test]
+fn a_read_only_pool_takes_no_writes_when_it_is_quiesced() {
+    use nacre_files::service::Quiesced;
+    let mut rig = rig_with_history(5);
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let fs = Fs::open(MemDevice::from_image(image), nacre_fs::OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    rig.service = Service::new(fs, Config::F3).hold_until_change();
+    let generation = rig.service.generation();
+    assert_eq!(rig.service.quiesce(generation), Quiesced::TakesNoWrites);
+}
