@@ -9102,7 +9102,8 @@ def rings_under_attack(output, wait, serial):
                 at += len(want)
             # The prompt that ends the answer stands at the start of a line: a line of the answer itself (`help` has
             # `run </path> [args]`) has a "> " inside it, and was taken for it.
-            return "\n> " in said[at:] and said
+            # (From the last character of what was waited for, which may be the newline the prompt begins after.)
+            return "\n> " in said[max(at - 1, 0):] and said
 
         return wait(there, f"{wanted!r} and a prompt")
 
