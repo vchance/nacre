@@ -49,7 +49,7 @@ pub const SPOTS: &[Spot] = &[STACK];
 
 /// The build's date, before which no network time is taken.
 fn build() -> u64 {
-    nacre_timerule::published(include_str!("../../../../third_party/ROOTS_DATE")).unwrap_or(EARLIEST * NS)
+    nacre_timerule::published(include_str!("../../../../third_party/ROOTS_DATE")).unwrap_or(EARLIEST)
 }
 
 /// What the owner said, as `.nacre/time-network` keeps it, and what is left of it in memory.
@@ -561,7 +561,7 @@ fn serve(round: &Round, endpoint: u64, answer: u64, generation: u64, names: &[St
             }
             job::REPORT => {
                 let Some(now) = time::now(CLOCK.load(SeqCst)).ok() else { return refuse() };
-                let Some(report) = Report::unpack(u64::from(job::REPORT), message.words, now.monotonic, EARLIEST * NS, 1 << 63) else { return refuse() };
+                let Some(report) = Report::unpack(u64::from(job::REPORT), message.words, now.monotonic, EARLIEST, 1 << 63) else { return refuse() };
                 apply(report);
                 ok([0; 4])
             }

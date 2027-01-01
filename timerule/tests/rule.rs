@@ -176,7 +176,7 @@ fn a_report_has_every_word_checked() {
     assert_eq!(read(REPORT + 1, sent.pack()), None);
     let [kind, offset, bound, spare] = sent.pack();
     for words in [
-        [kind + 1, offset, bound, spare],
+        [kind + 2, offset, bound, spare],
         [kind, u64::MAX, bound, spare],
         [kind, offset - 6, bound, spare],
         [kind, offset + DAY, bound, spare],
@@ -209,7 +209,7 @@ mod wire {
             spare[3] = 1;
             assert_eq!(Status::unpack(spare), None);
         }
-        assert_eq!(Status::unpack([8, 0, 0, 0]), None);
+        assert_eq!(Status::unpack([9, 0, 0, 0]), None);
         assert_eq!(Status::unpack([3, 2, 0, 0]), None, "there are two operators");
         assert_eq!(Status::unpack([6, 0, 6, 0]), None);
         assert_eq!(Status::unpack([0, 1, 0, 0]), None);

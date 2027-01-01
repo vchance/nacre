@@ -666,6 +666,39 @@ impl Jobs {
         writeln!(self, "{said}").map_err(|_| Refusal::Print)
     }
 
+    /// `date set` where the network is asked too: root of the rule is `nettime`, which sets the clock and starts the rule again. A time before
+    /// the newest the system saved says so, and is set after a yes, which lowers what is saved.
+    fn set_with_network(&mut self, typed: u64) -> Result<(), Refusal> {
+        let seconds = date::typed_seconds(&self.time, typed)?;
+        let floor = nettime::floor_and_agreed(u64::MAX).map_or(0, |(floor, _)| floor);
+        let mut lower = false;
+        if seconds < floor {
+            let interrupts = self.interrupts()?;
+            let question = alloc::format!(
+                "{} is before {}, the newest time this system has saved from the network. Setting it goes back past that: certificates that have expired since then are accepted again, and what is saved is lowered to it. Type yes to set it: ",
+                console::date::Stamp(seconds),
+                console::date::Stamp(floor)
+            );
+            if !self.ask(&question, b"yes\n", interrupts)? {
+                return writeln!(self, "not set").map_err(|_| Refusal::Print);
+            }
+            lower = true;
+        }
+        let https = self.argument & WITH_TLS != 0;
+        let mut setter = |wall: u64, zone: Option<i16>| match nettime::person_set(wall / 1_000_000_000, zone, lower) {
+            Ok(()) => Ok(()),
+            Err(Some(_)) => Err(Refusal::Said("that time is before the newest the system saved; try again")),
+            Err(None) => Err(Refusal::Said("the clock could not be set")),
+        };
+        let time = self.time;
+        date::set(&time, CLOCK, typed, https, self, &mut setter)?;
+        if lower {
+            self.net_time.last = self.net_time.last.min(seconds);
+            self.save_network_time()?;
+        }
+        Ok(())
+    }
+
     /// The newest time two operators agreed on becomes the floor of the next start: saved, without a word, when there is one newer than what
     /// is saved. Called when something is typed.
     fn keep_last(&mut self) {
@@ -2879,39 +2912,6 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         }
         if save {
             self.save_time()?;
-        }
-        Ok(())
-    }
-
-    /// `date set` where the network is asked too: root of the rule is `nettime`, which sets the clock and starts the rule again. A time before
-    /// the newest the system saved says so, and is set after a yes, which lowers what is saved.
-    fn set_with_network(&mut self, typed: u64) -> Result<(), Refusal> {
-        let seconds = date::typed_seconds(&self.time, typed)?;
-        let floor = nettime::floor_and_agreed(u64::MAX).map_or(0, |(floor, _)| floor);
-        let mut lower = false;
-        if seconds < floor {
-            let interrupts = self.interrupts()?;
-            let question = alloc::format!(
-                "{} is before {}, the newest time this system has saved from the network. Setting it goes back past that: certificates that have expired since then are accepted again, and what is saved is lowered to it. Type yes to set it: ",
-                console::date::Stamp(seconds),
-                console::date::Stamp(floor)
-            );
-            if !self.ask(&question, b"yes\n", interrupts)? {
-                return writeln!(self, "not set").map_err(|_| Refusal::Print);
-            }
-            lower = true;
-        }
-        let https = self.argument & WITH_TLS != 0;
-        let mut setter = |wall: u64, zone: Option<i16>| match nettime::person_set(wall / 1_000_000_000, zone, lower) {
-            Ok(()) => Ok(()),
-            Err(Some(_)) => Err(Refusal::Said("that time is before the newest the system saved; try again")),
-            Err(None) => Err(Refusal::Said("the clock could not be set")),
-        };
-        let time = self.time;
-        date::set(&time, CLOCK, typed, https, self, &mut setter)?;
-        if lower {
-            self.net_time.last = self.net_time.last.min(seconds);
-            self.save_network_time()?;
         }
         Ok(())
     }
