@@ -75,6 +75,15 @@ class Find(unittest.TestCase):
         self.assertEqual(find("17 check exited with code 7\n", said(7, "check", 7)), -1)
         self.assertEqual(find("\n7 check exited with code 7\n", said(7, "check", 7)), 27)
 
+    def test_a_colour_before_a_whole_line_is_no_part_of_it(self):
+        said = matrix.posix_said
+        for colour in ("\x1b[0m", "\x1b[91m", "\x1b[1;32m"):
+            text = f"{colour}1 full8 exited with code 7\n"
+            self.assertEqual(find(text, said(1, "full8", 7)), len(text) - 1, repr(colour))
+            self.assertEqual(find(f"{colour}11 full8 exited with code 7\n", said(1, "full8", 7)), -1)
+        # Only a colour code: an `m` of a word is a letter like another.
+        self.assertEqual(find("m1 full8 exited with code 7\n", said(1, "full8", 7)), -1)
+
     def test_it_begins_from_start(self):
         text = "wanted line here\n" + "wanted line here\n"
         self.assertEqual(find(text, "wanted line here", 17), 33)
