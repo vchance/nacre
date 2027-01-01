@@ -138,6 +138,8 @@ pub fn prefix(session: &mut Session) -> String {
         let asked = ask(session, false).ok();
         let ours = match (&asked, remembered()) {
             (Some(pool), Some(known)) => pool.named.identity == known.identity,
+            // The pool was never named: what is asked now may be the stick's, and is not taken for the pool.
+            (Some(_), None) => false,
             _ => true,
         };
         if !ours {

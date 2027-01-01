@@ -1440,7 +1440,8 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     };
     #[cfg(not(feature = "stick-save"))]
     let save = None;
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 13];
+    // info, function, bar, stick, save, keys, network link, and the seven images (xhci, usbkbd, usbdisk, usbread, usbput, files, options).
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 14];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);

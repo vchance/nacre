@@ -180,6 +180,7 @@ impl Jobs {
         };
         let mut now = None;
         if let Some(place) = place
+            && !matches!(place, Place::Pearl { .. })
             && let Ok(file) = self.read_in(place, path, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
         {
             now = Some(list::hash(read_bytes(0, &file)));

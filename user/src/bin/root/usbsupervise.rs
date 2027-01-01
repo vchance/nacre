@@ -679,16 +679,21 @@ impl Held<'_> {
                     Disk::Running(running) => running.pearl,
                     _ => None,
                 };
+                let refused = match disk {
+                    Disk::Running(running) => running.refused,
+                    _ => None,
+                };
                 // A `usbput` answers on the save endpoint alone.
                 #[cfg(feature = "stick-save")]
                 let puts = fat.is_some() && matches!(disk, Disk::Running(running) if running.writes);
                 #[cfg(not(feature = "stick-save"))]
                 let puts = false;
-                let reads = fat.is_some() && !puts && pearl.is_none();
+                let reads = fat.is_some() && !puts && pearl.is_none() && refused.is_none();
                 if !reads {
-                    match pearl {
-                        Some(grants) => reports.answer_pearl(grants),
-                        None => reports.refuse(),
+                    match (pearl, refused) {
+                        (Some(grants), _) => reports.answer_pearl(grants),
+                        (None, Some(why)) => reports.answer_refused(why),
+                        (None, None) => reports.refuse(),
                     }
                 }
                 #[cfg(feature = "stick-save")]

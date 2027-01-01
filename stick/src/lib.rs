@@ -416,6 +416,10 @@ statuses! {
     Pearl = 39, "this stick holds a Pearl volume, which is read through its own file service";
     /// A Pearl partition beside a FAT volume, or a second one: not served.
     Mixed = 40, "this stick has a Pearl partition beside another volume, which is not served";
+    /// A Pearl partition whose place is refused (too small, not aligned, lying about the disk) or that the driver would not give a range of.
+    PearlBad = 41, "this stick has a Pearl partition whose place is not one that can be served (under 1 MiB, not aligned, or not inside the disk)";
+    /// A Pearl partition whose file service could not be started.
+    PearlNoService = 42, "this stick has a Pearl partition, and its file service could not be started";
 }
 
 /// The most minutes [`Status::TooOften`] speaks of.

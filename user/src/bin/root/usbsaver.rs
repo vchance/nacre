@@ -191,6 +191,8 @@ impl Reports {
 
     pub(super) fn answer_pearl(&mut self, _: u64) {}
 
+    pub(super) fn answer_refused(&mut self, _: nacre_stick::Status) {}
+
     /// Answers the senders that are waiting, while no `usbfat` runs.
     pub(super) fn refuse(&mut self) {
         for _ in 0..LOOKS {

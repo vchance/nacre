@@ -139,6 +139,12 @@ fn watched(running: &mut Running, reader: Saver, note: u64, bit: u64) -> Result<
     Ok(true)
 }
 
+/// Notes why a Pearl partition is not served, for the shell to be told: `false`.
+fn refused(running: &mut Running, why: Status) -> bool {
+    running.refused = Some(why);
+    false
+}
+
 /// The page `usbread` writes a Pearl partition's place in, read once: the words, and the page is given up.
 fn take_page(page: u64) -> Option<[u64; nacre_stick::pearl::WORDS]> {
     if page == u64::from(NO_SLOT) {
@@ -253,41 +259,53 @@ impl Reports {
     /// partition; and a file service is started in `usbread`'s place, on nothing but that range. `false`: it
     /// is not served, and the stick makes way for another.
     pub(super) fn pearl(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
+        let served = self.pearl_served(boot, running, alive, note, bit)?;
+        if !served {
+            // `usbread` is ended too, so that the shell is answered, and told why, and not left to wait for it.
+            if let Some(reader) = running.saver.take() {
+                reader.stop()?;
+            }
+            running.refused.get_or_insert(Status::PearlNoService);
+        }
+        Ok(served)
+    }
+
+    fn pearl_served(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
         use nacre_stick::pearl::Report;
         let none = u64::from(NO_SLOT);
         let Some(words) = take_page(running.place_page) else {
             println!("root: usb: a Pearl partition was said, and its page could not be read");
             running.place_page = none;
-            return Ok(false);
+            return Ok(refused(running, Status::PearlBad));
         };
         running.place_page = none;
         let checked = Report::from_words(&words).and_then(|report| report.check().map(|()| report));
         let Ok(report) = checked else {
             println!("root: usb: port {}: the Pearl partition's place is refused: {:?}", running.place, checked.err());
-            return Ok(false);
+            return Ok(refused(running, Status::PearlBad));
         };
         // The disk's own size, as the driver said it, is what the partition has to lie in.
         if report.total != running.blocks || report.logical != running.block_size {
             println!("root: usb: port {}: the Pearl partition's report does not fit the disk", running.place);
-            return Ok(false);
+            return Ok(refused(running, Status::PearlBad));
         }
         if running.handover == none || running.saver.as_ref().is_none_or(|s| s.name() != "usbread") {
             println!("root: usb: port {}: nothing to serve a Pearl partition with", running.place);
-            return Ok(false);
+            return Ok(refused(running, Status::PearlNoService));
         }
         let ranger = running.take_ranger();
         if ranger == none {
             println!("root: usb: port {}: no way to ask the driver for a range", running.place);
-            return Ok(false);
+            return Ok(refused(running, Status::PearlNoService));
         }
-        // The range first, while `usbread` still is: what fails here leaves the stick as it was.
+        // The range first, while `usbread` still is; a refusal ends it, and the shell is told why.
         let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, 0, 0]);
         let range = match call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
             Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT => u64::from(a.slots[0]),
             _ => {
                 println!("root: usb: port {}: the driver gave no range for the Pearl partition", running.place);
                 delete(ranger).map_err(|_| "could not delete")?;
-                return Ok(false);
+                return Ok(refused(running, Status::PearlBad));
             }
         };
         delete(ranger).map_err(|_| "could not delete")?;
@@ -298,13 +316,13 @@ impl Reports {
         let started = self.start_service(boot, running, range, alive);
         delete(range).map_err(|_| "could not delete")?;
         let Some((domain, budget, grants)) = started else {
-            return Ok(false);
+            return Ok(refused(running, Status::PearlNoService));
         };
         let service = Saver { name: "files", domain, budget, heard: clock(), until: NEVER };
         if !watched(running, service, note, bit)? {
             let _ = user::revoke(grants);
             delete(grants).map_err(|_| "could not delete")?;
-            return Ok(false);
+            return Ok(refused(running, Status::PearlNoService));
         }
         running.pearl = Some(grants);
         println!("root: usb: port {}: a Pearl partition, blocks {} to {}, read only, has a file service", running.place, report.start, report.start + report.blocks);
@@ -348,6 +366,24 @@ impl Reports {
         }
     }
 
+    /// Answers the calls that are waiting, while a Pearl partition is not served: each is told why (`why`), and
+    /// every one that is not an `OPEN` is of a session that is not there.
+    pub(super) fn answer_refused(&mut self, why: Status) {
+        for _ in 0..LOOKS {
+            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
+                break;
+            };
+            if got.message.slots[0] != NO_SLOT {
+                let _ = delete(u64::from(got.message.slots[0]));
+            }
+            if !got.message.called() {
+                continue;
+            }
+            let status = if got.badge == 0 && got.message.label == nacre_stick::op::OPEN { why } else { Status::NoSession };
+            let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
+        }
+    }
+
     /// Answers the calls that are waiting, while a Pearl volume is served: the shell's `OPEN` is given a
     /// grant on the file service (badged for the shell, derived from `grants`, which is revoked with the
     /// stick), every other call is of a session that is not there.
@@ -364,12 +400,11 @@ impl Reports {
             }
             let opens = got.badge == 0 && got.message.label == nacre_stick::op::OPEN;
             let grant = if opens { derive(grants, SEND | GRANT, super::super::SHELL_GRANT).ok() } else { None };
-            let (status, mut message) = match grant {
-                Some(_) => (Status::Pearl, Message::new(Status::Pearl as u32, [0; 4])),
-                None if opens => (Status::NoStick, Message::new(Status::NoStick as u32, [0; 4])),
-                None => (Status::NoSession, Message::new(Status::NoSession as u32, [0; 4])),
+            let mut message = match grant {
+                Some(_) => Message::new(Status::Pearl as u32, [0; 4]),
+                None if opens => Message::new(Status::NoStick as u32, [0; 4]),
+                None => Message::new(Status::NoSession as u32, [0; 4]),
             };
-            let _ = status;
             if let Some(slot) = grant {
                 message = message.with_capabilities(&[slot as u16], true);
             }
