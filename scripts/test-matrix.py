@@ -10559,7 +10559,7 @@ def wasm_testsuite_rust_machine():
 TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
 
 
-SWEEP = (13, 14, 15, 16)
+SWEEP = (14, 15)  # measured (run 53176948669, 13M..16M): 14M fails in the engine's heap, 15M runs
 
 
 def sweep_said(text):
@@ -10629,8 +10629,10 @@ def run_wasm_tools(machine, name, log, timeout):
         commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
                     f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP]
         expected = [["nacre shell; type help", "> "], ["42", "jaq.cwasm exited with code 0", "> "], ['{"d":[2,4,6]}', "jaq.cwasm exited with code 0", "> "],
-                    ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "]] + [["> "]] * len(SWEEP)
-        script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["> "], None)]
+                    ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "],
+                    # 14M: the engine's heap is out (measured; 15M is the least that runs), said by the program's allocator.
+                    ["memory allocation of", "failed", "> "]]
+        script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["3", "jaq.cwasm exited with code 0", "> "], None)]
     else:
         # On the shell of 16 MiB jaq is refused before anything starts, and the words say that this computer has too little memory.
         jaq = "run --read /in /bin/tools/jaq.cwasm"
