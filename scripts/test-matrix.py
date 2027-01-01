@@ -16039,6 +16039,48 @@ def run_full_nvme(machine, name, log, timeout):
                 boot(case, kind, [nvme], script, more_files=on_stick)
                 if image(disk) != before:
                     problems.append("THE DRIVE CHANGED")
+        elif case == "tools":
+            # The owner's flow on the laptop with the files of `scripts/stick-programs.py` (the very function, from the very build) on the stick: `wasm setup`,
+            # `copy` of the programs and of what they read to the pool, and each run by --read, with no --mem, on a shell of 64 MiB.
+            import importlib.util as importlib_util
+            spec = importlib_util.spec_from_file_location("stick_programs", os.path.join(ROOT, "scripts", "stick-programs.py"))
+            stick_programs = importlib_util.module_from_spec(spec)
+            spec.loader.exec_module(stick_programs)
+            runner, translator = wasm_tool_files()
+            programs, texts_on_stick, left_out = stick_programs.known_tools(TOOLS_INPUT, stick_programs.limit("PROGRAM_MOST"))
+            on_stick = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, **programs, **texts_on_stick}
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+            sample, orders = TOOLS_INPUT["in/sample.bin"], TOOLS_INPUT["in/data.json"]
+
+            def script(b):
+                b.until(r"files: opened a pool .* sessions at most.*$")
+                shell_said(b, "files: on the NVMe drive; files on it can be written")
+                for line in left_out:
+                    texts.append("(said by the script of the stick: " + line + ")")
+                b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+                for stick_name, pool_name, data in (("HEXYL.CWM", "hexyl.cwm", programs["HEXYL.CWM"]), ("JAQ.CWM", "jaq.cwm", programs["JAQ.CWM"]),
+                                                    ("SAMPLE.BIN", "in/sample.bin", sample), ("ORDERS.JSN", "in/orders.json", orders),
+                                                    *((("HEXYL.WSM", "hexyl.wsm", programs["HEXYL.WSM"]),) if "HEXYL.WSM" in programs else ())):
+                    if pool_name.startswith("in/") and pool_name == "in/sample.bin":
+                        b.ended(b.start("folder in"))
+                    b.answered(f"copy VOLUME-0000:{stick_name} {pool_name}", f"copied {len(data)} bytes")
+                if "HEXYL.WSM" in programs:
+                    # The plain .wasm: translated at its first start and kept.
+                    said = b.ended(b.start("run --read /in /hexyl.wsm --plain /in/sample.bin"))
+                    for want in ("first start of this file", "and kept", "48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "exited with code 0"):
+                        if not said_in(want, said):
+                            raise OSError(f"the plain hexyl.wsm did not say {want!r}: {said[-800:]!r}")
+                b.answered("run --read /in /hexyl.cwm /in/sample.bin", "00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwm exited with code 0")
+                b.answered('run --read /in /jaq.cwm ".a + 1" /in/orders.json', "42", "jaq.cwm exited with code 0")
+                b.answered('run --read /in /jaq.cwm -M -c ".b | map(. * 2)" /in/orders.json', "[2,4,6]", "jaq.cwm exited with code 0")
+                full_nvme_works(b)
+
+            boot(case, kind, [nvme], script, more_files=on_stick)
+            problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+            problems += host_parts(disk) + host_check(disk)
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -17258,10 +17300,11 @@ def full_nvme_machines():
 
 def full_nvme_wasm_machines():
     """`wasm setup` and a `.wasm` on a pool that lies on an NVMe drive: where the driver writes (laptop `--full-write --wasm`), and where it does not (`--full-wasm`)."""
-    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True)
+    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True, tools=(case == "tools"))
             for suffix, kind, case, note in (
                 ("", "fullnvmewasm", "wasm", "a pool on an NVMe drive the driver may write: the runner and translator are copied into it, a .wasm is translated, kept and run"),
-                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"))]
+                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"),
+                ("-tools", "fullnvmewasm", "tools", "the laptop flow with the files of scripts/stick-programs.py on the stick: `wasm setup`, `copy` of hexyl (plain .wasm and compiled), jaq (compiled) and what they read, each run by --read with no --mem on a shell of 64 MiB"))]
 
 
 def host_tree(disk):
