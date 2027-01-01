@@ -1017,7 +1017,7 @@ fn translation_commands() {
     assert_eq!(parse(b"translation remove"), Err(ParseError::Missing));
     assert_eq!(parse(b"translation remove all all"), Err(ParseError::Extra));
     // Fewer than 8 digits, capitals, other letters, too many, and a path are no name of an entry.
-    for bad in ["0123abc", "0123ABCD", "0123abcg", "/bin/x.wasm", "stale", "*"] {
+    for bad in ["0123abc", "0123ABCD", "0123abcg", "/bin/x.wasm", "stal", "*"] {
         assert_eq!(parse(format!("translation remove {bad}").as_bytes()), Err(ParseError::Translation), "{bad}");
     }
     assert_eq!(parse(format!("translation remove {}", "a".repeat(65)).as_bytes()), Err(ParseError::Translation));
