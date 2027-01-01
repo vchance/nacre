@@ -578,3 +578,81 @@ Read: `design-wasm-programs.md` (all), `plan-rust-std.md` (1 to 9 as needed), `r
 (section 9); `kernel/src/kmain.rs` (`mod programs`), `kernel/build.rs` (program checks), `scripts/make-image.py` (section 7).
 **Not read:** `shell/remembered.rs` in full; whether the shell reads the stick the machine booted from; the size of today's `BOOTX64.EFI` and of the boot
 partition; `wasi-01`, which is not on the remote yet. Each is named where it matters.
+
+## 13. What it takes for jaq to run (the 8 MiB and the 4 MiB), on paper
+
+**The case.** jaq 3.3.0, built for `wasm32-wasip1` and compiled, is 8,662,400 bytes (8.26 MiB) as its authors ship it and 6,790,344 (6.48 MiB) built for size
+(`opt-level=s`); hexyl is 1.6 MB (runs 53149017596, 53154418521; `docs/third-party.md`). **[M]** = measured, **[R]** = read in the code, **[I]** = inferred, not measured.
+
+**Where the two numbers come from.**
+- **8 MiB** is `storage::PROGRAM_MOST` (`user/src/bin/shell/storage.rs:811`), the most of a program file the shell reads. The file is read *once*
+  into one memory object, `held_with` (`storage.rs:872`), allocated from the shell's own budget (`user::allocate`) and mapped into a fixed address range
+  of `PROGRAM_MOST + 4096` (`shell.rs:104` `IMAGE`, `:107` `RUNNER`, `:109` `TOOL`, `:137` `PART` for each of four libraries). Those ranges are
+  address space, not pages; the pages are the object's.
+- **4 MiB** is `COMPONENT_MOST` (`shell.rs:119`, checked at `:2764`), which is the runner's own range `AT` = 4 MiB + 4096 (`wasm/runner/src/run.rs:21`,
+  mapped at `:33`, length cut at `:39`). The runner *maps the shell's object* (no second read); the range is a constant of the runner, and the
+  shell's check repeats it, so that a longer file is refused with a sentence before the runner starts.
+- A third, **4 MiB again**, is `INPUT_MOST`/`OUTPUT_MOST` (`shell.rs:123`, `start/src/lib.rs:47`): the translator's input and output objects. They
+  do not matter for a `.cwasm` (no translation); for jaq's own 3.6 MB `.wasm` they do: the translator failed at 1.8 MiB **[M]** (section 5), so jaq could only ever be
+  compiled elsewhere, as here.
+
+**Is the compiled program held twice?** Yes **[I]**: once as the shell's object (mapped in the runner at `AT`, shared, no copy), and once by the engine.
+`Component::deserialize`/`Module::deserialize` (`wasm/engine/src/host.rs:134`, `wasi1_link.rs:215`) take a slice; the engine has no virtual memory
+(`config.rs`: `memory_reservation(0)`, no `wasmtime_mmap_*` hooks in `lib.rs`, only the thread-local ones), so wasmtime's code memory is a heap
+allocation that the bytes are copied into, and that heap is the run's `--mem`. That fits `COMPONENT_LEAST` (`shell.rs:117`): 8 MiB ran and 7 MiB did not, for a 0.75 MiB
+component: the runner 1.4 MiB, a fiber stack 0.5 MiB and about 4.4 MiB of heap; "a larger program needs more". So a run costs about
+**2 × F + 6.4 MiB + what the program itself grows to** (F = the file), of which F is the shell's and F + 6.4 + the growth is `--mem`.
+The runner's own file (1.4 MiB) is also read out of the shell's budget during the start, and the shell uses some itself; both come on top.
+**In place:** wasmtime's `deserialize_raw` takes the bytes without a copy, so F is paid once: section 13.1 (read in wasmtime 48.0.12). The 6.4 MiB are a floor measured with a 0.75 MiB
+component; part of the heap grows with the program (metadata, function table, types), so for jaq every figure below is **[I]**.
+
+**What 16 MiB for both costs.** The shell's budget is `PAGES` = 16 MiB, or `PAGES_MORE` = 64 MiB when at least 512 MiB are free at the start
+(`user/src/link.rs:253`, `root.rs` `choose_pages`: `free / 8 >= PAGES_MORE`).
+- **256 MiB machine [R]:** the shell has 16 MiB. One 16 MiB object is the whole budget: nothing is left for the runner's 1.4 MiB read, so it is refused
+  ("no room to read it") before it runs. Even 4 MiB is at the ceiling: 2 × 4 + 6.4 + 1.4 = 15.8 leaves about 0.2 MiB, less the shell's own use. Raising a constant **gains nothing here** and makes the
+  refusal come from a different place. jaq (6.48 MiB) cannot run on such a machine as things are (2 × 6.5 + 6.4 + 1.4 = 20.8 > 16). In place it would be at the edge (6.5 + 6.4 + 1.4 = 14.3, or 15.9 with today's 8M floor, before the shell's own use and the program's growth): probably not usable, unmeasured.
+- **The laptop [R/I]** (and any machine with 512 MiB or more free; the laptop has far more, exact RAM not read here): the shell has 64 MiB, `--mem` up to 56M. A 16 MiB
+  program: object 16 + `--mem` of at least 16 + 6.4 + growth. Of the 48 MiB left for `--mem`, about **25 MiB is what the program itself may grow to**, and nothing is left for a second
+  `--mem` program or for a translation (48M) while it runs. At 8 MiB: growth of about 40 MiB is left. **Address space is not free either:** `PROGRAM_MOST` sizes seven ranges (`IMAGE`, `RUNNER`, `TOOL` and `LIBRARY_1` to `LIBRARY_4`, `shell.rs:104-137`), so 16 MiB is 56 MiB more of address
+  space, and the ranges would **overlap**: each would be 16 MiB + 4096 while the libraries are 16 MiB apart (0x4800_0000, 0x4900_0000, ...), so `LIBRARY_4` (0x4b00_0000) would run into `RUNNER` (0x4c00_0000),
+  and `RUNNER` into `INPUT_AT` (0x4d00_0000). 16 MiB means the shell's address map is moved, too.
+- **What a program from a stick may then use at most:** its own file F, as much as the shell's 64 MiB less the runner and the others; in any case **never more than the shell's
+  budget, and not more than 56M of `--mem`**. The limit on one program's memory is set by the shell's budget and `--mem`, not by the file limit, and neither is changed by this page.
+
+**Recommendation.** Do not go to 16 MiB. (1) Make the two numbers **one**: `COMPONENT_MOST` = `PROGRAM_MOST` = **8 MiB**, the runner's `AT` (`run.rs:21`, `:33`, `:39`: the number is written three times), the shell's check (`shell.rs:119`) and its message (which says "(4 MiB)" in words); host-tested; no kernel,
+ABI or budget change. `INPUT_MOST` and `OUTPUT_MOST` stay at 4 MiB (their comments tie them to `COMPONENT_MOST`, `shell.rs:122`, `start/src/lib.rs:45`: the comments are corrected, the values are not). That admits jaq built for size (6.48 MiB) on a machine with a 64 MiB shell with `--mem` of about 24M **[I]**, and hexyl and the like at any level. (2) In-place `deserialize_raw` (13.1): if it holds, it takes F out of `--mem`, which is worth more than a higher limit; it does not by itself make a 16 MiB shell enough for jaq. (3) jaq as its authors ship it (8.66 MB) needs either the 16 MiB (8.26 MiB as the object and again in `--mem`: 16.5 MiB against 13 for the size build, and the shell's address map moved) or the size build; I would take the size build, since nothing of the tool is kept and the build flag is an environment variable, not a patch.
+
+**What the owner decides.** (a) Whether the WebAssembly runner's limit may rise from 4 MiB to 8 MiB (recommended; a stated limit, not a right). (b) Whether a tool built
+for size (`opt-level=s`) counts as "as its authors ship it" for a known tool, or whether only the crate's own profile does (then 16 MiB, and the shell's address map moves). (c) Whether machines with a 16 MiB shell are
+allowed to say "not here" for such tools (recommended) or the shell's budget is to grow for them (a larger decision, not proposed).
+
+### 13.1 Running the compiled bytes in place (`deserialize_raw`): what wasmtime 48.0.12 asks, on paper
+
+Read in the source of wasmtime `v48.0.12` (paths under `crates/wasmtime/src/` unless said; `crates/cranelift/src/obj.rs`, `crates/environ/src/obj.rs`). Nothing was built or run.
+- **The entry points exist.** `Module::deserialize_raw(engine, NonNull<[u8]>)` (`runtime/module.rs:427`) and `Component::deserialize_raw` (`runtime/component/component.rs:246`)
+  "will not create a copy of the provided memory but will use it directly". They call `Engine::load_code_raw` (`engine.rs:916`), which wraps the slice in `MmapVec::from_raw`
+  (`runtime/vm/mmap_vec.rs:128`, variant `ExternallyOwned`); `load_code` then runs the same `check_compatible` and `CodeMemory::new` + `publish` (`engine.rs:940-951`). The copy that
+  we pay today is `load_code_bytes` (`engine.rs:887-899`) = `MmapVec::from_slice_with_alignment` (`mmap_vec.rs:142-150`), a heap allocation and `copy_from_slice`: what `deserialize` does (`module.rs:409`).
+- **Alignment: none, on one condition.** `required_code_alignment` is 1 unless the engine has a custom code memory (`engine.rs:876-880`), and Nacre's has none (`custom_code_memory` is not set anywhere under `wasm/`).
+  For Pulley the text section is aligned to 1 (`cranelift/src/obj.rs:30-37`: "text pages will not be made executable with pulley"). `CodeMemory::new` checks that each section's offset is a multiple of its own
+  alignment *relative to the start of the slice* (`code_memory.rs:168-176`), so the 8-byte length header in front of the file today is harmless **[I]**: the slice given starts after it, 8-aligned. The ELF headers and tables are read through the `object` crate, whose integer types need alignment unless
+  its feature `unaligned` is on; wasmtime turns it on (`crates/wasmtime/Cargo.toml:50`): that is the condition, and it holds for the wasmtime we build.
+- **Who makes it executable: nobody.** A Pulley `.text` carries `SH_WASMTIME_NOT_EXECUTED` (`cranelift/src/obj.rs:88-97`, `environ/src/obj.rs:32`), read at `code_memory.rs:205-207` as `needs_executable = false`, and `publish` (`code_memory.rs:415`)
+  skips the protection change; without virtual memory it does not make the image read-only either (it says this is only "defense in depth"). **So the rule "no memory is writable and executable at once" is not in play at all**: the
+  bytes are data for the interpreter. No relocations: `CodeMemory::new` refuses any section with relocations (`code_memory.rs:181-193`, except `.debug_*`), so the image is never patched; `MmapVec::as_mut_slice` on externally owned memory **panics**
+  (`mmap_vec.rs:285-287`); wasmtime writes nothing into it.
+- **Lifetime:** the memory must outlive the `Module` and never change (`module.rs:417-423`). The runner maps the object at `AT` for its whole life and already holds it as a `&'static [u8]` (`run.rs:31-41`): it is never unmapped. It would be `NonNull::from(bytes)`. `load_with` and `load_module` take `&[u8]` today: they must take `&'static [u8]`, or their `# Safety` text must demand it.
+- **A plain `.wasm`** is handed to the runner as the translation (`translation_of`: a kept file, or the translator's own output object), not as the hashed file. In place, the translator must have ended and no writable capability or mapping of its
+  output object may be left, and the bytes checked (the kept file's hash) are the bytes run: the same condition as below.
+- **Could the runner satisfy the rule, with the seal on exactly the bytes that run?** The shell hashes the bytes it reads in its own mapping (`shell.rs`, `shell.hashed(image)`, before the classification at about `:2742`), and
+  hands over *that same object*; the runner's mapping is read-only (the capability has no write right, `run.rs:35`). So the bytes that run are the bytes that were hashed, with one window to close: the shell itself holds the object
+  *writable* at `IMAGE` until it deletes the capability (`held_with`, `storage.rs:878-880`), which is *after* the runner was started; the window exists today too, until the engine has copied. In place it lasts the whole run. So the **condition** is:
+  **no writable capability or mapping of the object is left once the runner starts** (the shell unmaps its writable mapping and deletes the capability, or maps the object read-only, before it hands it over). Hashing again in the runner (7 MiB is about 0.1 s under TCG **[I]**) is then only a belt.
+- **What it saves:** the second copy, for every WebAssembly program: F goes out of `--mem`, so the cost of a run falls from about 2F + 6.4 MiB to F + 6.4 (+ growth), and `COMPONENT_LEAST` (8 MiB for a small program) could be lowered after a measurement. On a 16 MiB shell jaq (6.5 MiB built for size) would then be at the edge: 6.5 (object) + 6.4 (`--mem`: runner, stacks, heap) + 1.4 (the runner's file, read out of the shell's budget) = 14.3, or 15.9 with today's 8M floor, before the shell's own use and the program's growth: probably not usable, and unmeasured **[I]**. On a 64 MiB shell it runs with `--mem` of about 12 to 16M **[I]**.
+
+**What stays unproved** (each is one measurement or one read, before any code):
+1. That nothing after `from_parts` copies or writes. Read by the reviewer: `Module::from_parts`, `from_parts_raw`, `Component::from_parts`, `CompiledModule::from_artifacts`, `StoreCode::new` (it makes a private copy only with the feature `debug` and guest debugging on, and for external memory that fails; we build without `debug`). **Unread: instance creation and the data segments.** Test: a host test that runs hexyl with `deserialize_raw` and reads the runner's heap use against `deserialize`.
+2. That a `.cwasm` of this compiler passes `CodeMemory::new` at an 8-byte (not 16 or 4096) offset from the mapping's start. By the rules above it does (alignment is relative to the slice); the boot `x86-full-wasm` family would prove it.
+3. Instruction-cache and W^X do not apply to Pulley; a change to a native backend (W5, section 11) would need a custom code memory (`engine.rs:876`, alignment and `publish_executable`) and the answer above would not hold: this is Pulley-only.
+4. Whether any crate of the run path needs the copy's 'static lifetime or its alignment: none found; not all were read.
+**The change, if the owner wants it** (not built): `run.rs` / `command.rs` / `wasi1_link.rs` / `host.rs` call `deserialize_raw` on the mapped slice, the shell maps its object read-only before the hand-over, and the runner's `--mem` floor is measured again. No kernel, ABI, or limit change; it makes a higher limit cheaper but does not remove the 4 MiB (`AT`).
