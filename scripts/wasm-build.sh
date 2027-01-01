@@ -23,7 +23,7 @@ g1=$root/wasm-guests/target/wasm32-wasip1/release
   && ./target/release/nacre-wasm-compile "$g1/w2-guest-wasi1.wasm" "$out/wasi1.cwasm" >&2 \
   && ./target/release/nacre-wasm-compile "$g1/w2-guest-wasi1-bad.wasm" "$out/wasi1-bad.cwasm" >&2)
 # The official WASI test suite (scripts/wasi-testsuite.py: a pinned commit, every file checked by its SHA-256), when WASI_SUITE=1 (the part
-# that runs x86-full-wasm-testsuite): each module compiled like the others, into $out/suite/{assemblyscript,c}/NAME.cwasm beside its NAME.json and
+# that runs x86-full-wasm-testsuite): each module compiled like the others, into $out/suite/{assemblyscript,c,rust}/NAME.cwasm beside its NAME.json and
 # the folder the tests are given. A module the compiler does not take leaves NAME.refused with what it said, and the boot says so.
 if [ "${WASI_SUITE:-}" = 1 ]; then
   fetched=$(mktemp -d)
@@ -33,7 +33,7 @@ if [ "${WASI_SUITE:-}" = 1 ]; then
     echo "::error::the official WASI test suite could not be fetched and checked; its boot will say so" >&2
     fetched=
   fi
-  for lang in $([ -n "$fetched" ] && echo assemblyscript c); do
+  for lang in $([ -n "$fetched" ] && echo assemblyscript c rust); do
     from=$fetched/$lang/testsuite/wasm32-wasip1
     mkdir -p "$out/suite/$lang"
     for module in "$from"/*.wasm; do
@@ -48,6 +48,7 @@ if [ "${WASI_SUITE:-}" = 1 ]; then
   done
   if [ -n "$fetched" ]; then
     cp -r "$fetched/c/testsuite/wasm32-wasip1/fs-tests.dir" "$out/suite/fs-tests.dir"
+    cp -r "$fetched/rust/testsuite/wasm32-wasip1/fs-tests.dir" "$out/suite/rust-fs-tests.dir"
     rm -rf "$fetched"
   fi
 fi
