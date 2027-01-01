@@ -8,7 +8,7 @@ use nacre_fs::{Durability, Fs, MemDevice, Stamp};
 
 fn save(fs: &mut Fs<MemDevice>, name: &str) {
     let root = fs.root();
-    common::with(fs, Durability::Durable, |fs, txn| fs.create(txn, &root, name, nacre_fs::Kind::File)).unwrap();
+    common::with(fs, Durability::Durable, |fs, txn| fs.create_file(txn, &root, name)).unwrap();
 }
 
 /// (note, kind) of the head commit.
