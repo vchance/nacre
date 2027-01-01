@@ -7183,7 +7183,15 @@ def run_made_stick(machine, name, log, timeout):
     partition = (first * 512, (last + 1 - first) * 512)
     problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
     problems += [f"before the boot: {p}" for p in made_stick_others(made, (1024 * 1024, 64 * 1024 * 1024))]
-    before = hashlib.sha256(open(made, "rb").read()).hexdigest()
+    def hashes():
+        with open(made, "rb") as image:
+            data = image.read()
+        # The whole image, the Pearl partition alone, and the boot partition (the first mebibyte to the 65th).
+        return (hashlib.sha256(data).hexdigest(),
+                hashlib.sha256(data[partition[0]:partition[0] + partition[1]]).hexdigest(),
+                hashlib.sha256(data[1024 * 1024:65 * 1024 * 1024]).hexdigest())
+
+    before = hashes()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -7191,6 +7199,12 @@ def run_made_stick(machine, name, log, timeout):
     # Not a snapshot: what QEMU wrote to the stick would be in the file, and the hash below would say so.
     command = [a.replace(stick, made).replace(f"snapshot=on,file={made}", f"file={made}") for a in on_disk(machine, disk)]
     assert command != on_disk(machine, disk) and any(f"format=raw,file={made}" in a for a in command)
+    # The firmware keeps its variables in a flash of its own, and not in a file on the stick.
+    variables = os.path.join(OUT, f"{name}-vars.fd")
+    with open(variables, "wb") as f:
+        f.write(laptop_stick_test().empty_variables())
+    at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+    command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
@@ -7204,8 +7218,13 @@ def run_made_stick(machine, name, log, timeout):
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
-    if hashlib.sha256(open(made, "rb").read()).hexdigest() != before:
-        problems.append("the booted stick was written")
+    after = hashes()
+    if after[1] != before[1]:
+        problems.append("the booted stick's Pearl partition was written")
+    if after[2] != before[2]:
+        problems.append("the booted stick's boot partition was written")
+    if after[0] != before[0] and after[1] == before[1] and after[2] == before[2]:
+        problems.append("the booted stick was written outside its two partitions")
     os.remove(disk)
     return said + text, problems
 
