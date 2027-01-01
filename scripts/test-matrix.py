@@ -10626,7 +10626,7 @@ def run_wasm_tools(machine, name, log, timeout):
         # On the shell of 64 MiB jaq runs. What --mem it needs is measured here: the same small program with each of these, and the log says which ran.
         jaq = "run --read /in /bin/tools/jaq.cwasm"
         at = lambda megabytes: jaq.replace("run ", f"run --mem {megabytes}M ")
-        commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {d: .}" /in/data.json', f'{at(24)} -n "1 + 2"',
+        commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
                     f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP]
         expected = [["nacre shell; type help", "> "], ["42", "jaq.cwasm exited with code 0", "> "], ['{"d":[2,4,6]}', "jaq.cwasm exited with code 0", "> "],
                     ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "]] + [["> "]] * len(SWEEP)
@@ -10653,7 +10653,7 @@ def run_wasm_tools(machine, name, log, timeout):
     text = log_text(log)
     problems = [problem] if problem else []
     if large:
-        problems.append("measured: " + "; ".join(sweep_said(text)))
+        print(f"{name}: measured: " + "; ".join(sweep_said(text)), flush=True)
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
