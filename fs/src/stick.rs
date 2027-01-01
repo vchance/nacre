@@ -1214,7 +1214,8 @@ fn build_esp(o: &Options, plan: &Plan) -> Result<Vec<u8>, String> {
     let mut esp = vec![0u8; esp_blocks as usize * block];
     let mut files: Vec<(&str, &[u8])> = vec![("EFI/BOOT/BOOTX64.EFI", &o.boot[..])];
     if let Some(config) = &o.config {
-        files.push(("NACRE.CFG", &config[..]));
+        // Where the kernel reads it: `\EFI\BOOT\NACRE.CFG` (kernel/src/arch/x86_64/options.rs), beside the boot file.
+        files.push(("EFI/BOOT/NACRE.CFG", &config[..]));
     }
     let params = Params {
         sector: block,
@@ -1356,7 +1357,7 @@ nacre-fs mkstick <target> --boot-file BOOTX64.EFI [flags]
     --device a removable disk, which is named, sized and listed, and erased
     only after a line is typed. A disk with an EFI system partition, an EFI
     folder or NACRE.CFG is refused, as is one that is not removable or is in use.
-    --config-file FILE  put FILE on the boot partition as NACRE.CFG
+    --config-file FILE  put FILE on the boot partition as EFI/BOOT/NACRE.CFG (where the kernel reads it)
     --esp-mib N         size of the boot partition (default 64)
     --pearl-mib N       size of the Pearl partition (default what is left, up to 16 GiB)
     --name NAME         the volume's name (default pearl)
