@@ -97,11 +97,11 @@ fn a_volume_that_cannot_hold_the_files_or_the_folder_is_refused() {
     let huge = vec![0u8; (big as usize + 10) * 512];
     let files: [(&str, &[u8]); 1] = [("BIG.BIN", &huge[..])];
     assert_eq!(make(512, big, 0, &files).err(), Some(Error::Full));
-    // A folder of one 512-byte cluster holds 16 names, and the root 16.
-    let names: Vec<String> = (0..17).map(|n| format!("F{n}.TXT")).collect();
+    // A root of one 512-byte cluster holds the label and 15 names.
+    let names: Vec<String> = (0..16).map(|n| format!("F{n}.TXT")).collect();
     let many: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
     assert_eq!(make(512, big, 0, &many).err(), Some(Error::Full));
-    assert!(make(512, big, 0, &many[..16]).is_ok());
+    assert!(make(512, big, 0, &many[..15]).is_ok());
 }
 
 #[test]

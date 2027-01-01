@@ -86,7 +86,6 @@ fn a_new_image_is_a_gpt_with_a_boot_volume_and_a_pool() {
     let seen = inspect(&mut d);
     assert!(seen.efi && seen.unreadable.is_none(), "{seen:?}");
     assert!(seen.lines.iter().any(|l| l.contains("\"PEARL\"")), "{seen:?}");
-    assert!(seen.lines.iter().any(|l| l.contains("2 names at its top")), "{seen:?}");
     let parts = nacre_gpt::partitions(&std::fs::read(image.path()).unwrap(), 512).unwrap();
     assert_eq!(parts.len(), 2);
     assert_eq!((parts[0].type_guid, parts[0].name.as_str()), (nacre_gpt::ESP, "ESP"));

@@ -157,7 +157,8 @@ fn put(
 /// Makes the volume and writes it. `files` are `("EFI/BOOT/BOOTX64.EFI", bytes)`:
 /// folders are made as the paths need them, in the order the paths name them,
 /// and no two files have one path. A folder has one cluster, so one holds at
-/// most `sector / 32 - 2` names.
+/// most `sector / 32 - 2` names, and the root `sector / 32 - 1` (its first
+/// entry is the volume label).
 ///
 /// Every sector that is not data is written, the FATs whole, so that it does
 /// not matter what the device held before. Data sectors after the end of a
@@ -189,7 +190,7 @@ pub fn format32(
 
     // The tree: folders get a cluster in the order they are first named, then
     // the files after them as they come.
-    let mut folders = alloc::vec![Folder { path: String::new(), cluster: 2, parent: 0, entries: Vec::new() }];
+    let mut folders = alloc::vec![Folder { path: String::new(), cluster: 2, parent: 0, entries: alloc::vec![entry(p.label, 0x08, 0, 0)] }];
     let mut placed: Vec<Placed<'_>> = Vec::new();
     let mut next: u32 = 3;
     let mut fat: Vec<u32> = alloc::vec![0; (fat_sectors as usize) * (sector / 4)];
