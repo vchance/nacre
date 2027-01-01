@@ -12,8 +12,12 @@ pub mod kind {
     /// A file handed over to be read: a memory object holding its length, as
     /// eight little-endian bytes, and then its bytes.
     pub const FILE: u32 = 3;
+    /// The one output of a program (`run --output FILE`): a memory object to write, whose first eight bytes are at
+    /// first its size and take, last, the length of what was written after them (`start::kind::OUTPUT`).
+    pub const OUTPUT: u32 = 8;
 }
 const _: () = assert!(kind::FILE == start::kind::FILE);
+const _: () = assert!(kind::OUTPUT == start::kind::OUTPUT);
 
 /// Where a handle is in the program's capability table, and what may be done
 /// with it (`abi::rights`).
@@ -24,7 +28,7 @@ pub struct Handle {
 }
 
 /// The handle the parent gave of this kind under this name, if it did. Both are
-/// asked: a name is of a path for some kinds, and a path may spell any name.
+/// asked (`start::Start::handle_of`).
 pub fn handle(kind: u32, name: &str) -> Option<Handle> {
-    started()?.handles().find(|h| h.kind == kind && h.name == name).map(|h| Handle { slot: h.slot, rights: h.rights })
+    started()?.handle_of(name, kind).map(|h| Handle { slot: h.slot, rights: h.rights })
 }
