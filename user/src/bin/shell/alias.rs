@@ -30,7 +30,7 @@ pub struct Held {
     /// The name a person typed to `eject` when Ctrl-C ended the wait: root goes on with it, so a later `eject` of it may find the stick gone.
     pub interrupted_eject: Option<alloc::string::String>,
     #[cfg(feature = "pearl-writes")]
-    /// The newest sequence of the newest root this start has seen of each Pearl stick's pool, by its identifier (`docs/design-pearl-sticks.md` 7.1).
+    /// The newest sequence of the newest root this start has seen of each Pearl stick's pool, by its identifier (`docs/design-pearl-sticks.md` 7.2).
     stick_seen: Vec<([u8; 16], u64)>,
     state: State,
     /// The attachment each volume was last asked for on.

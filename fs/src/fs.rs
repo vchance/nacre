@@ -1091,7 +1091,7 @@ impl<D: BlockDevice> Fs<D> {
         self.given_up_for_room
     }
 
-    /// Who wrote the newest root this opening found, and whether this opening has written one since (`docs/design-pearl-sticks.md` 7.1, the
+    /// Who wrote the newest root this opening found, and whether this opening has written one since (`docs/design-pearl-sticks.md` 7.2, the
     /// writer of a stick). Nothing is read from the medium: the record was read by the open, and stays in doubt until the first root of this
     /// opening. "This start" is the boot identifier the stamp this pool is given now (`set_time`) carries: nonzero and equal.
     pub fn newest_writer(&self) -> Writer {

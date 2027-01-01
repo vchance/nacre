@@ -8269,6 +8269,7 @@ def run_pearl_writer(machine, name, log, timeout):
             answered(f"files {volume}", ["first.txt", "hello.txt", "made"], absent=("elsewhere.txt", "second.txt"))
             answered(f"copy pool.txt {volume}third.txt", ["NOT written to", "older than this start has seen it"], absent=("copied ",))
             answered(f"folder {volume}other", ["NOT written to"])
+            answered(f"remove {volume}hello.txt", ["NOT written to"])
             answered(f"files {volume}", ["first.txt"], absent=("third.txt", "other"))
             answered(f"eject {volume.rstrip(':')}", [], absent=("lost",))
             if sha(clone) != cloned:

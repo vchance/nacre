@@ -897,7 +897,7 @@ pub fn watch_stick(held: &mut Held, grant: u64) {
 }
 
 #[cfg(feature = "pearl-writes")]
-/// Before a change to the Pearl stick behind `grant` (`docs/design-pearl-sticks.md` 7.1, the writer of a stick): a stick older than this start has
+/// Before a change to the Pearl stick behind `grant` (`docs/design-pearl-sticks.md` 7.2, the writer of a stick): a stick older than this start has
 /// seen it is not written, in plain words; one last written by another start is said and written; the rest is written. What is seen is noted.
 pub fn before_write(held: &mut Held, grant: u64, out: &mut impl Write) -> Result<(), Failure> {
     use nacre_stick::pearl::{Writing, may_write};
@@ -916,7 +916,7 @@ pub fn before_write(held: &mut Held, grant: u64, out: &mut impl Write) -> Result
             let seen = held.seen_stick(&writer.pool).unwrap_or_default();
             writeln!(
                 out,
-                "{ERROR}{v} NOT written to: this stick is older than this start has seen it (its newest state is number {}, and number {seen} was seen). It was restored from a copy, or it is a clone of an earlier state. Nothing was written: eject it and plug in the right one{PLAIN}",
+                "{ERROR}{v} NOT written to: this stick is older than this start has seen it (its newest state is number {}, and number {seen} was seen). It was restored from a copy, or it is a clone of an earlier state, or another stick of the same pool was written on since. Nothing was written and nothing is lost; it can still be read. Eject it and plug in the right one (a restart of Nacre forgets what it has seen){PLAIN}",
                 writer.sequence
             )?;
             Err(Failure::Reported)
