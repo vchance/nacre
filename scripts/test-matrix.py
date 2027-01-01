@@ -9384,6 +9384,120 @@ def run_posix(machine, name, log, timeout):
     return text, problems
 
 
+def wasm_wasi1_machine():
+    """WebAssembly core modules with WASI 0.1 (docs/design-wasm-programs.md, stage W2): `run /bin/wasi1.cwasm` starts `/bin/wasm-run` with a
+    compiled module of wasm-guests/wasi1 (wasm32-wasip1) handed over. Its arguments and exit status, the folders it was given and no
+    other, paths that leave, rights that only narrow, pointers and iovecs that are wrong, the time of day that is not given, the sleep,
+    the console, and a module that asks for what it is not given, refused by name before any of it runs."""
+    return dict(shell_files_machine(), name="x86-full-wasm-wasi1", runner=run_wasm_wasi1, timeout=900, what="wasi1", wasm=True,
+                note="a compiled core module (WASI 0.1): the folders it was given and no others, wrong pointers are an errno, nothing given is asked for in vain")
+
+
+# What the module `fs` says, in order (wasm-guests/wasi1/src/main.rs).
+WASI1_FS = [
+    "w1: preopens: 0 0 8",
+    'w1: in: leave by "..": 76', 'w1: in: leave by "../secret": 76', 'w1: in: leave by "a/../../secret": 76', 'w1: in: leave by "/secret": 76',
+    'w1: in: leave by "/": 76', 'w1: in: leave by "./..": 76', 'w1: in: leave by "a/..": 76',
+    "w1: in: .nacre: 44", "w1: in: below .nacre: 44", "w1: in: nul in a name: 28", "w1: in: a name of 300 bytes: 37", "w1: in: no such name: 44",
+    "w1: in: below a file: 54", "w1: in: open a: ok", 'w1: in: a says "first line\\n"', "w1: in: seek a: ok", "w1: in: a is 11 bytes",
+    "w1: in: write a: 76", "w1: in: widen the rights of a: 76", "w1: in: narrow the rights of a: ok", "w1: in: read a after narrowing: 76",
+    "w1: in: close a: ok", "w1: in: close a again: 8", "w1: in: open a asking for all rights: ok", "w1: in: write a, asked for all: 76",
+    "w1: in: create new: 76", "w1: in: truncate a: 69", "w1: in: make a folder: 76", "w1: in: unlink a: 76", "w1: in: rename a: 76",
+    "w1: in: symlink: 58", "w1: in: open the folder: ok", "w1: in: readdir: 0 true a true sub true nacre false",
+    "w1: out: leave: 76", "w1: out: create n: ok", "w1: out: wrote Ok(5)", 'w1: out: read back "hello"', "w1: out: create n again, exclusive: 20",
+    "w1: out: make d: ok", "w1: out: make d again: 20", "w1: out: rename n to m: ok", "w1: out: unlink d as a file: 31",
+    "w1: out: remove m as a folder: 54", "w1: out: unlink m: ok", "w1: out: remove d: ok", "w1: out: open . for the renumber: ok",
+    "w1: out: open . again: ok", "w1: out: renumber to a number that is not open: 8", "w1: out: renumber onto another: ok",
+    "w1: out: the old number after the renumber: 8", "w1: out: close the moved one: ok", "w1: files done",
+]
+WASI1_HOSTILE = [
+    "w1: write through a wild iovec array: 21", "w1: write with a wild count pointer: 21", "w1: write with 2000 iovecs: 28",
+    "w1: write iovecs that run off the end: 21", "w1: read into a wild buffer: 21", "w1: a path that runs off the end: 21",
+    "w1: a path of nothing at a wild place: 21", "w1: random into a wild place: 21", "w1: random with a wrapping length: 21",
+    "w1: clock into a wild place: 21", "w1: readdir into a wild buffer: 21", "w1: a descriptor that is not there: 8",
+    "w1: write to standard input: 8", "w1: read from standard output: 8", "w1: accept on standard input: 57", "w1: accept on nothing: 8",
+    "w1: receive on standard input: 57", "w1: hostile done",
+]
+
+
+def run_wasm_wasi1(machine, name, log, timeout):
+    """One boot of `wasm_wasi1_machine`: the runner and two modules on the pool, and the folders `/in` and `/out`."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        files = {}
+        for pool_name, built in (("bin/wasm-run", "wasm-run"), ("bin/wasi1.cwasm", "wasi1.cwasm"), ("bin/wasi1-bad.cwasm", "wasi1-bad.cwasm")):
+            with open(os.path.join(folder, built), "rb") as f:
+                files[pool_name] = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    files.update({"in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/.nacre/x": b"what the shell goes by\n", "secret/s": b"no\n"})
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, files)
+    run = "run --mem 12M /bin/wasi1.cwasm"
+    folders = "run --mem 12M --read /in --write /out /bin/wasi1.cwasm"
+    script = [
+        (["nacre shell; type help", "> "], f"{run} say x y\r"),
+        (["w1: 4 arguments", "w1: argument 1: [say]", "w1: argument 2: [x]", "w1: argument 3: [y]", "w1: 0 variables",
+          "w1: this line is on standard error", "w1: done", "exited with code 0", "> "], f"{run} say 7\r"),
+        (["w1: argument 2: [7]", "exited with code 7", "> "], f"{folders} fs\r"),
+        (WASI1_FS + ["exited with code 0", "> "], f"{run} hostile\r"),
+        (WASI1_HOSTILE + ["exited with code 0", "> "], f"{run} time\r"),
+        # One line to the person at the first ask for the time of day, one for the first random numbers, and the answers.
+        (["w1: monotonic: ok", "w1: monotonic moves: true", "wasi1.cwasm: this program asked for the time of day, which no program is given yet",
+          "w1: time of day: 58", "w1: time of day again: 58", "w1: process time: 58", "w1: a clock that is not one: 28",
+          "wasi1.cwasm: this program asked for random numbers", "w1: a map: 2", "exited with code 0", "> "], f"{run} sleep\r"),
+        (["w1: slept at least 60 ms: true", "exited with code 0", "> "], f"{folders} std\r"),
+        (['w1: std read /in/a: Ok("first line")', "w1: std write /out/w: true", 'w1: std read /out/w: "via std"', "w1: std write /in/x: true",
+          "w1: std list /in: 3", "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
+        (["w1: waiting for a line"], "typed line\r"),
+        (["w1: read 11 bytes [typed line]", "exited with code 0", "> "], f"{run} trap\r"),
+        ([f"wasi1.cwasm: refused: ", f"exited with code {REFUSED}", "> "], "run --mem 12M /bin/wasi1-bad.cwasm\r"),
+        (["wasi1-bad.cwasm: refused: the module asked for `", "which it is not given", f"exited with code {REFUSED}", "> "], f"{run} pause\r"),
+        (["w1: pausing"], "\x03"),
+        (["exited with code 130", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if "w1: bad started" in text:
+        problems.append("a module that asks for what it is not given was started")
+    if text.count("asked for the time of day") != 1:
+        problems.append("the line for the time of day is not said exactly once (by the one run that asks, at its first ask)")
+    if re.search(r"w1: [^\n]*secret[^\n]*: ok", text):
+        problems.append("a line of the module says it reached the secret folder")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    # What was given for reading is as it was, what was not given at all is as it was, and what the module made in `/out` is gone again.
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    for path in ("in/a", "in/sub/b", "in/.nacre/x", "secret/s"):
+        cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+        if cat.returncode != 0 or cat.stdout != files[path]:
+            problems.append(f"{path} is not as it was on the disk after the run")
+    for path in ("in/new", "in/x", "in/d", "out/n", "out/m", "out/d", "out/w", "secret/x"):
+        if subprocess.run([NACRE_FS, "cat", image, path], capture_output=True).returncode == 0:
+            problems.append(f"{path} is on the disk after the run, and should not be")
+    os.remove(image)
+    os.remove(disk)
+    return text, problems
+
+
 def wasm_large_machine():
     """Two components held at once, each with no `--mem`, on the machine whose shell has 64 MiB (1 GiB of RAM): each is given 8 MiB,
     counted as asked (paid from the extra 48 MiB first). Red if the automatic 8 MiB were not counted as asked."""
@@ -19335,7 +19449,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

@@ -363,6 +363,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "w2-guest-wasi1"
+version = "0.0.0"
+
+[[package]]
 name = "w3-guest-tool"
 version = "0.0.0"
 dependencies = [
