@@ -9401,7 +9401,7 @@ WASI1_FS = [
     "w1: in: .nacre: 44", "w1: in: below .nacre: 44", "w1: in: nul in a name: 28", "w1: in: a name of 300 bytes: 37", "w1: in: no such name: 44",
     "w1: in: below a file: 54", "w1: in: open a: ok", 'w1: in: a says "first line\\n"', "w1: in: seek a: ok", "w1: in: a is 11 bytes",
     "w1: in: write a: 76", "w1: in: widen the rights of a: 76", "w1: in: narrow the rights of a: ok", "w1: in: read a after narrowing: 76",
-    "w1: in: close a: ok", "w1: in: close a again: 8", "w1: in: open a asking for all rights: ok", "w1: in: write a, asked for all: 76",
+    "w1: in: close a: ok", "w1: in: close a again: 8", "w1: in: open a asking for all rights: 69",
     "w1: in: create new: 76", "w1: in: truncate a: 69", "w1: in: make a folder: 76", "w1: in: unlink a: 76", "w1: in: rename a: 76",
     "w1: in: symlink: 58", "w1: in: open the folder: ok", "w1: in: readdir: 0 true a true sub true nacre false",
     "w1: out: leave: 76", "w1: out: create n: ok", "w1: out: wrote Ok(5)", 'w1: out: read back "hello"', "w1: out: create n again, exclusive: 20",

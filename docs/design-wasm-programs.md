@@ -455,7 +455,7 @@ is not is named, all of it at once, in one line (`the module asked for `env::x`,
 runner. A path goes down from its folder: `..` and a leading `/` are `notcapable`, `.nacre` is not there. A folder given for reading is
 read-only for every descriptor below it. **Rights only narrow**: a descriptor has what its folder and its open allow, `fd_fdstat_set_rights`
 can take bits away and never add, a renumbered descriptor keeps the rights it had and is counted once; what a module asks for in `path_open`
-widens nothing (the folder decides). The times in a `filestat` are 0: *not known*. The listing has no `.` and `..`. A module's memories and
+widens nothing (the folder decides; asking to write in a folder given for reading is `rofs`, as in 0.3, and truncating needs the right to set the size). The times in a `filestat` are 0: *not known*. The listing has no `.` and `..`, and its inode numbers are 0 (a `filestat` gives one for a name below a folder: one file reached by two paths has two). A module's memories and
 tables are limited (`wasi1_link.rs`: 128 MiB of linear memory in all, 8 memories, 8 tables, a million elements each), so that too much is a
 `memory.grow` of -1 or a refusal to start, not the runner running out.
 
