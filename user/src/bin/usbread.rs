@@ -248,6 +248,16 @@ fn pearl(place: nacre_fat::Place, disk: &RefCell<Disk<Driver>>) -> Result<(), &'
     }
 }
 
+/// Says that this is not a Pearl stick: the page's first word, and the signal.
+fn not_pearl() {
+    if map(wiring::REPORT, REPORT_AT.at(4096)).is_ok() {
+        // SAFETY: the page is 4,096 bytes mapped at `REPORT_AT`.
+        unsafe { (REPORT_AT.here() as *mut u64).write_volatile(nacre_stick::pearl::NOT_PEARL) };
+        fence(Ordering::Release);
+        let _ = signal(wiring::PEARL);
+    }
+}
+
 fn run(port: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
@@ -266,8 +276,10 @@ fn run(port: u64) -> Result<(), &'static str> {
     }
     // A Pearl partition is not read here: it is said where it is, and the root task has a file service serve
     // it in this program's place. A mix of a Pearl partition and another volume is refused by the server.
-    if let Ok(nacre_fat::Class::Pearl(place)) = server.classify() {
-        return pearl(place, &disk);
+    match server.classify() {
+        Ok(nacre_fat::Class::Pearl(place)) => return pearl(place, &disk),
+        // Anything else is read here as before: the root task is told, so that it gives up what only a Pearl partition needs.
+        _ => not_pearl(),
     }
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");

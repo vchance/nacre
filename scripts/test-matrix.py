@@ -12214,7 +12214,12 @@ class UsbnetBoot:
 
     def fetch(self, what, name=None):
         name = name or what
-        self.answered(f"fetch {self.at}/{what} {name}", ["fetched"])
+        # Not the first prompt: the shell prints one after its own notice of the time, which can
+        # fall just after the command is entered, long before the fetch has ended.
+        before = self.count(r"fetched .*")
+        self.start(f"fetch {self.at}/{what} {name}")
+        self.until(r"fetched .*", before + 1)
+        self.ends(f"fetch {self.at}/{what} {name}", ["fetched"])
         # Lines of other programs can fall inside the shell's, so the length is
         # looked at on the host alone.
 

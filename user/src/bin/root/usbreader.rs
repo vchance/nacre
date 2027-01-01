@@ -278,6 +278,16 @@ impl Reports {
             return Ok(refused(running, Status::PearlBad));
         };
         running.place_page = none;
+        if words[0] == nacre_stick::pearl::NOT_PEARL {
+            // A FAT stick (or one that is refused by `usbread` itself): what only a Pearl partition needs is given up, so that
+            // an ordinary stick holds no more places than before.
+            for held in [core::mem::replace(&mut running.handover, none), running.take_ranger()] {
+                if held != none {
+                    delete(held).map_err(|_| "could not delete")?;
+                }
+            }
+            return Ok(true);
+        }
         let checked = Report::from_words(&words).and_then(|report| report.check().map(|()| report));
         let Ok(report) = checked else {
             println!("root: usb: port {}: the Pearl partition's place is refused: {:?}", running.place, checked.err());

@@ -10,6 +10,9 @@
 pub const WORDS: usize = 5;
 /// Tells a page that `usbread` wrote from one that it did not.
 pub const MAGIC: u64 = 0x5045_4152_4c53_5449;
+/// The first word of the page when the stick is not a Pearl stick: the root task then gives up what only a Pearl
+/// partition needs. Not [`MAGIC`]: a page that is not whole is not taken for either.
+pub const NOT_PEARL: u64 = 0x4e4f_5420_5045_4152;
 /// The least a Pearl partition is: 1 MiB.
 pub const LEAST_BYTES: u64 = 1 << 20;
 /// A Pearl partition's block.
