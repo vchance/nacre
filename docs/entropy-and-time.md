@@ -453,15 +453,16 @@ the caller's table (that table's lock), lets it go, and then:
   instructions) runs with no lock held. After the locks are let go, the stack
   the call used is overwritten (section 3).
 - `ENTROPY_ADD`: the shared entropy lock, for one hash update.
-- `TIME_READ`: none, unless a `TIME_SET` is in its way four times running.
-  The clock's two words (the time at boot, and the source with the count of
-  steps) are read as a pair by a sequence count: the count is odd while a
-  setter replaces them, and a reader that finds it odd, or changed when it
-  has loaded the words, loads them again. After four tries it takes the
-  setters' lock once, so a read is bounded whatever setters do. No reading
-  pairs the time of one step with the count of another (review E7).
-- `TIME_SET`: the clock's own lock, which only setters (and a reader as
-  above) take: four stores.
+- `TIME_READ`: none, unless a setter is in its way four times running.
+  The clock's five words (the time at boot, the source with the count of
+  steps, the bound, when it was given, and the zone with the standing) are
+  read as one by a sequence count: the count is odd while a setter replaces
+  them, and a reader that finds it odd, or changed when it has loaded the
+  words, loads them again. After four tries it takes the setters' lock once,
+  so a read is bounded whatever setters do. No reading pairs the time of one
+  step with the count of another (review E7).
+- `TIME_SET` and `TIME_SET_FROM`: the clock's own lock, which only setters
+  (and a reader as above) take, over a few loads and stores.
 
 The generator's atomic words are ordered where a reader relies on it (the
 generation is stored before `SEEDED` is set, with `Release`; a reader loads
@@ -477,8 +478,8 @@ Model-checked with loom (`core/src/loom_services.rs`): two cores taking their
 first keys at once never share output; a reseed racing a reader; exactly one
 of two cores does a reseed that is due; a read racing the `ENTROPY_ADD` that
 seeds is never answered as seeded from a key made before (the review's model
-for E1, which fails with the old order); a `TIME_READ` racing two `TIME_SET`s
-always has the time and count of one step, and the count never goes back;
+for E1, which fails with the old order); a `TIME_READ` racing two sets
+always has the time, count, bound and zone of one step, and the count never goes back;
 two `TIME_SET`s at once are both counted.
 
 ## 9. Metrics

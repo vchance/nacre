@@ -776,7 +776,7 @@ pub mod call {
     /// `zone` is not; the time, its source and the count of steps stay.
     /// `NOT_READY` if there is no time to keep. The zone of a time with source
     /// `ZONE` was used to work it out and is not changed this way: set the
-    /// time again with the new zone.
+    /// time again with the new zone, in one call (source `ZONE` with both).
     ///
     /// `INVALID` for anything else, a time `TIME_SET` does not take, or a
     /// nonzero word past the fifth.

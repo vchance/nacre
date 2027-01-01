@@ -133,11 +133,19 @@ fn loom_a_time_reading_pairs_the_time_with_its_step_count() {
         let clock = Arc::new(WallClock::new());
         assert!(clock.start(source::PL031, EARLIEST, 0, 0));
         let hour = 3_600_000_000_000;
+        let growth = abi::time::BOUND_GROWTH;
+        let zone = |step: u64| abi::time::zone_word(step as i16);
+        let late = 1 << 40;
         let setter = {
             let clock = clock.clone();
             thread::spawn(move || {
-                assert!(clock.set(EARLIEST + hour, 0));
-                assert!(clock.set(EARLIEST + 2 * hour, 0));
+                // Step `n`: every word says `n`, and it was given at `n`
+                // times the growth's divisor.
+                for step in 1..=2 {
+                    let at = step * growth;
+                    let wall = EARLIEST + step * hour + at;
+                    assert!(clock.set_from(wall, at, source::SET, step * 1000, zone(step)));
+                }
             })
         };
         let moment = |reading: crate::wallclock::Reading| {
@@ -147,13 +155,17 @@ fn loom_a_time_reading_pairs_the_time_with_its_step_count() {
             assert_eq!(reading.boot, EARLIEST + steps * hour, "the time of one step with the count of another");
             let from = if steps == 0 { source::PL031 } else { source::SET };
             assert_eq!(reading.info & crate::wallclock::SOURCE_MASK, from);
+            if steps != 0 {
+                assert_eq!(reading.bound, steps * 1000 + late / growth - steps, "the bound of another step");
+                assert_eq!(reading.zone, zone(steps), "the zone of another step");
+            }
             steps
         };
-        let first = moment(clock.read(0).expect("started"));
-        let second = moment(clock.read(0).expect("started"));
+        let first = moment(clock.read(late).expect("started"));
+        let second = moment(clock.read(late).expect("started"));
         assert!(second >= first, "the count went back");
         setter.join().expect("setter");
-        assert_eq!(moment(clock.read(0).expect("started")), 2);
+        assert_eq!(moment(clock.read(late).expect("started")), 2);
         assert_eq!(clock.steps(), 2);
     });
 }

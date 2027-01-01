@@ -27,8 +27,9 @@ What was not checked is marked **(unverified)**.
   so Nacre is wrong by the zone.
 - `TIME_SET` has one source, `SET`, and counts the steps. Nothing before
   2024-01-01 is taken. Nothing is written back to the hardware clock.
-- Only a shell that has the network and `tls` gets the clock
-  (`user/src/bin/root.rs`), so there is no `date` on the owner's laptop.
+- Only a shell that had the network and `tls` got the clock
+  (`user/src/bin/root.rs`), so there was no `date` on the owner's laptop. Since
+  #261 every kernel with a shell gives it, and `date` works there.
 - The file service of a disk gets no clock, so every version says "time not
   known" (`docs/design-tls.md`, "T3 as built").
 - `Clock::from_wall` (`files/src/service.rs`) never confirms a time, so nothing
