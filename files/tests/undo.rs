@@ -569,10 +569,13 @@ fn an_old_folder_with_any_first_letter_is_made_again() {
     world.handed = "Übung";
     world.mkdir(shell, "Übung");
     world.mkdir(shell, "Übung/sub");
-    world.put(shell, "Übung/sub/x", "ex");
+    world.mkdir(shell, "Übung/sub/deep");
+    world.put(shell, "Übung/sub/deep/x", "ex");
     let before = world.tree();
+    // A folder is moved back before the removed ones are made, so its old
+    // parent is made for it.
     let run = world.run(|world, program| {
-        world.mv(program, "sub/x", "x");
+        world.mv(program, "sub/deep", "deep");
         world.rm(program, "sub");
     });
     all_done(&world.undo(&run));

@@ -375,7 +375,7 @@ impl<L: Link> Engine<'_, L> {
             let mut left: Vec<(u64, String)> = Vec::new();
             // The bytes of what the two hold.
             let mut held = 0;
-            let mut hold = |held: &mut usize, paths: [Option<&String>; 2], room: usize| {
+            let hold = |held: &mut usize, paths: [Option<&String>; 2], room: usize| {
                 *held += paths.iter().flatten().map(|path| path.len()).sum::<usize>() + HELD_EACH;
                 if *held > room { Err(Failed::TooManyFolders) } else { Ok(()) }
             };
@@ -1029,13 +1029,19 @@ impl<L: Link> Engine<'_, L> {
                 let last = ring[ring.len() - 1];
                 match self.occupant(arrivals, last)? {
                     Some(there) if there == first => break true,
-                    Some(there) if waiting.contains(&there) && !ring.contains(&there) => ring.push(there),
+                    Some(there) if waiting.contains(&there) => match ring.iter().position(|&seen| seen == there) {
+                        // A ring further on: what leads into it stays, and the
+                        // ring has its turn.
+                        Some(at) => {
+                            ring.truncate(at);
+                            break false;
+                        }
+                        None => ring.push(there),
+                    },
+                    // Everything up to here waits for what stays.
                     _ => break false,
                 }
             };
-            if !closed {
-                ring.truncate(1);
-            }
             let outcome = match closed && !folders {
                 true if dry => Outcome::Done,
                 true => self.exchange(arrivals, &ring)?,
