@@ -7491,6 +7491,60 @@ def translate_run_case(_elf):
 
 
 
+# A core module that only exports a memory: a library, there is no `_start` in it (`nacre_start::wasm::module_exports_start`).
+MODULE_LIBRARY = b"\0asm\x01\0\0\0" + b"\x05\x03\x01\x00\x01" + b"\x07\x0a\x01\x06memory\x02\x00"
+# The magic and the version of a module, and then bytes that are no section: the translator says it cannot compile it.
+MODULE_JUNK = b"\0asm\x01\0\0\0" + b"not a module, only its first eight bytes are"
+
+
+def translate_module_inputs():
+    """(the module of wasm-guests/wasi1 that `x86-full-wasm-wasi1` runs as `/bin/wasi1.cwasm`, what Linux made of it, and the one that imports
+    what it is not given): the raw `.wasm` files wasm-build.sh builds for wasm32-wasip1."""
+    folder = os.environ.get("W1_DIR")
+    if not folder:
+        raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+    guests = os.path.join(ROOT, "wasm-guests", "target", "wasm32-wasip1", "release")
+    found = []
+    for raw, compiled in (("w2-guest-wasi1.wasm", "wasi1.cwasm"), ("w2-guest-wasi1-bad.wasm", "wasi1-bad.cwasm")):
+        with open(os.path.join(guests, raw), "rb") as f, open(os.path.join(folder, compiled), "rb") as g:
+            found.append((f.read(), g.read()))
+    return found
+
+
+def translate_module_case(_elf):
+    """`run x.wasm` of a core module (WASI 0.1): translated at its first start and the result kept, the second start takes the kept copy; a
+    module that imports what it is not given is refused by name at its start; a library (no `_start`) is said before anything is translated;
+    a module the compiler cannot read is refused and nothing is kept (run_posix compares the kept copy with what Linux made of it)."""
+    runner, translator = wasm_tool_files()
+    (module, _), (bad, _) = translate_module_inputs()
+    files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator, "in/W1.WSM": module, "in/W1BAD.WSM": bad,
+             "in/LIB.WSM": MODULE_LIBRARY, "in/JUNK.WSM": MODULE_JUNK, "etc/m.toml": WASM_POLICY, "in/sub/b": b"deeper\n"}
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("run --mem 12M /in/W1.WSM say x y", ["W1.WSM: first start of this file: translating it", "translated in", "and kept", "w1: 4 arguments",
+                                             "w1: argument 1: [say]", "w1: argument 3: [y]", "W1.WSM exited with code 0"])
+    run("run --mem 12M /in/W1.WSM say 7", ["w1: argument 2: [7]", "W1.WSM exited with code 7"])
+    run("translation list", ["W1.WSM", "the copy is whole", "1 of 64 kept"])
+    # A module that asks for what the runner does not give: named, all of it, before it starts (the translation of it is kept like any other).
+    run("run --mem 12M /in/W1BAD.WSM", ["W1BAD.WSM: first start of this file", "and kept", "refused: the module asked for `", "which it is not given"])
+    run("run --mem 12M /in/LIB.WSM", ["exports no `_start`", "it is a library, not a program", "nothing was translated"])
+    run("run --mem 12M /in/JUNK.WSM", ["JUNK.WSM: first start of this file", "JUNK.WSM: cannot be translated"])
+    run("translation list", ["W1.WSM", "W1BAD.WSM", "2 of 64 kept"])
+    # A module is allowed a policy as a component is (T4: the runner line names the runner and translator of this Nacre), and starts by it.
+    steps.append(("policy allow --var dir=/in/sub /etc/m.toml /in/W1.WSM\r", ["/in/W1.WSM may", "allow it, with any arguments? y/n "]))
+    steps.append(("y\r", ["/in/W1.WSM is allowed its policy", "> "]))
+    run("run /in/W1.WSM say 5", ["W1.WSM runs with its policy: read /in, read /in/sub", "w1: argument 2: [5]", "W1.WSM exited with code 5"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
 TORN_KEPT = ".nacre/keep"
 
 
@@ -9198,7 +9252,7 @@ def posix_output_more_case(elf):
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
-               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
+               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case, "translate-module": translate_module_case}
 
 
 
@@ -9360,6 +9414,12 @@ def translate_run_machine():
     return dict(machine, name="x86-full-translate-run", command=command, kernel="fullwasm", what="translate-run",
                 note="a .wasm is translated at its first start and the result kept, the second start takes the kept one; a broken file, too little memory and Ctrl-C leave nothing kept")
 
+def translate_module_machine():
+    """`run x.wasm` of core modules (WASI 0.1), on the machine of `translate_run_machine`."""
+    return dict(translate_run_machine(), name="x86-full-translate-module", what="translate-module", timeout=900,
+                note="a core module is translated at its first start and kept, the second start takes the kept copy; an import it is not given is named, a library is said, a module that cannot be read is not kept")
+
+
 WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
 
 
@@ -9499,7 +9559,7 @@ def run_posix(machine, name, log, timeout):
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup", "translate-torn"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -9611,7 +9671,16 @@ def run_posix(machine, name, log, timeout):
             problems.append("a broken file was kept")
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
-    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn"):
+    if what == "translate-module":
+        # What is kept for the module is what Linux makes of it, byte for byte; nothing is kept for the library or the file that cannot be read.
+        (module, compiled), _ = translate_module_inputs()
+        problems += host_file_is(disk, translate_run_kept(module), compiled)
+        for unkept in (MODULE_LIBRARY, MODULE_JUNK):
+            if not host_reads_nothing(disk, translate_run_kept(unkept)):
+                problems.append("a library or a module that cannot be read was kept")
+        problems += [f"{what}: the first start of {name} was said {count} times, not 1"
+                     for name in ("W1.WSM", "W1BAD.WSM", "JUNK.WSM") if (count := text.count(f"{name}: first start of this file")) != 1]
+    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
@@ -19727,6 +19796,7 @@ def main():
         std_files_drv_machine(),
         translate_machine(),
         translate_run_machine(),
+        translate_module_machine(),
         translate_setup_machine(),
         translate_torn_machine(),
         translate_policy_machine(),
