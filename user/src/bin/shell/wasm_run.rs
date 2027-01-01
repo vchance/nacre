@@ -188,7 +188,7 @@ impl Jobs {
             )));
         }
         if launch.libs[0].is_some() {
-            return Err(self.cannot(format_args!("a WebAssembly component has no shared libraries: leave out --lib")));
+            return Err(self.cannot(format_args!("a WebAssembly program has no shared libraries: leave out --lib")));
         }
         // A build without the hashes does not translate, as before: the words of old, which say what to do instead.
         if hashes().is_none() {
@@ -210,7 +210,7 @@ impl Jobs {
         if *pages < COMPONENT_LEAST / 4096 {
             let how = if self.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
             return Err(self.cannot(format_args!(
-                "a WebAssembly component needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger component needs more)",
+                "a WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
                 *pages * 4
             )));
         }

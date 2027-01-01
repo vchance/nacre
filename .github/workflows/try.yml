@@ -7,6 +7,7 @@ name: Try
 #   gh workflow run try.yml --ref <branch> -f args='build -p kernel --target x86_64-unknown-uefi --features full'
 #   ... -f miri=true -f args='test -p nacre-core --lib program_limits'
 #   ... -f loom=true -f args='test -p nacre-core --lib loom --release'
+#   ... -f fuzz=true -f args='fuzz run wasi1 -- -max_total_time=300'     (cargo +nightly fuzz ...; as the nightly runs it)
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +24,10 @@ on:
         default: false
       loom:
         description: "With --cfg loom"
+        type: boolean
+        default: false
+      fuzz:
+        description: "cargo +nightly fuzz ... (cargo-fuzz installed as the nightly does); a crash input is kept as an artifact"
         type: boolean
         default: false
 
@@ -44,12 +49,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          key: try${{ inputs.miri && '-miri' || '' }}${{ inputs.loom && '-loom' || '' }}
+          workspaces: ${{ inputs.fuzz && 'fuzz -> target' || '. -> target' }}
+          key: try${{ inputs.miri && '-miri' || '' }}${{ inputs.loom && '-loom' || '' }}${{ inputs.fuzz && '-fuzz' || '' }}
       - name: Nightly toolchain with Miri
         if: inputs.miri
         run: |
           rustup toolchain install nightly --profile minimal -c miri,rust-src
           cargo +nightly miri setup
+      - name: Nightly toolchain
+        if: inputs.fuzz
+        run: rustup toolchain install nightly --profile minimal
+      # The same directory and key as the nightly's.
+      - name: cargo-fuzz
+        if: inputs.fuzz
+        id: tool
+        uses: actions/cache@v4
+        with:
+          path: ~/fuzz-tool
+          key: cargo-fuzz-${{ runner.os }}-0.12
+      - name: Install cargo-fuzz
+        if: inputs.fuzz && steps.tool.outputs.cache-hit != 'true'
+        run: cargo +nightly install cargo-fuzz --locked --root ~/fuzz-tool
       # The input reaches the shell as a variable, never as part of the script.
       - name: Run it
         env:
@@ -57,13 +77,29 @@ jobs:
           # Not `MIRI` or `LOOM`: cargo-miri takes MIRI as the path of its program.
           WITH_MIRI: ${{ inputs.miri }}
           WITH_LOOM: ${{ inputs.loom }}
+          WITH_FUZZ: ${{ inputs.fuzz }}
           NACRE_SHORT: ${{ inputs.short && '1' || '' }}
         run: |
           read -r -a words <<< "$ARGS"
           if [ "$WITH_LOOM" = true ]; then export RUSTFLAGS="--cfg loom"; fi
-          if [ "$WITH_MIRI" = true ]; then
+          if [ "$WITH_FUZZ" = true ]; then
+            set -o pipefail
+            # The corpus folder of the target that `run` names must be there.
+            for i in "${!words[@]}"; do
+              if [ "${words[$i]}" = run ] && [ -n "${words[$((i+1))]:-}" ]; then mkdir -p "fuzz/corpus/${words[$((i+1))]}"; fi
+            done
+            PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly "${words[@]}" 2>&1 | tee fuzz.log
+          elif [ "$WITH_MIRI" = true ]; then
             export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" PROPTEST_CASES=2
             cargo +nightly miri "${words[@]}"
           else
             cargo "${words[@]}"
           fi
+      # What a crash left (the input that made it), as the nightly keeps it.
+      - name: A crash
+        if: ${{ failure() && inputs.fuzz }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash
+          path: fuzz/artifacts
+          if-no-files-found: ignore

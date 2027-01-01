@@ -14,151 +14,17 @@ mod volume;
 #[path = "../../wasm/engine/src/wasi1.rs"]
 mod wasi1;
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use volume::{Entry, Errno, Root, Stat, Volume};
+#[path = "wasm_fake/mod.rs"]
+mod fake;
+
+use fake::{Fake, Node};
+use volume::{Errno, Root};
 use wasi1::{Host, Io, Mem, Polled, e, rights};
 
 // ---- A service in memory ------------------------------------------------------------------------------------------------------
-
-struct Node {
-    parent: u64,
-    name: String,
-    folder: bool,
-    data: Vec<u8>,
-}
-
-#[derive(Default)]
-struct State {
-    nodes: BTreeMap<u64, Node>,
-    next: u64,
-}
-
-#[derive(Clone)]
-struct Fake(Arc<Mutex<State>>);
-
-impl Fake {
-    fn new() -> Fake {
-        let mut s = State { next: 2, ..State::default() };
-        s.nodes.insert(1, Node { parent: 0, name: String::new(), folder: true, data: Vec::new() });
-        Fake(Arc::new(Mutex::new(s)))
-    }
-
-    fn add(&self, path: &str, data: &[u8]) {
-        let mut v = self.clone();
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let parent = if dir.is_empty() { 1 } else { v.lookup(1, dir).unwrap() };
-        let h = v.create(parent, name, data.is_empty() && path.ends_with('/')).unwrap();
-        v.write(h, 0, data).unwrap();
-    }
-
-    fn child(s: &State, dir: u64, name: &str) -> Option<u64> {
-        s.nodes.iter().find(|(_, n)| n.parent == dir && n.name == name).map(|(id, _)| *id)
-    }
-
-    fn bytes(&self, path: &str) -> Option<Vec<u8>> {
-        let mut v = self.clone();
-        let h = v.lookup(1, path).ok()?;
-        self.0.lock().unwrap().nodes.get(&h).map(|n| n.data.clone())
-    }
-}
-
-impl Volume for Fake {
-    fn lookup(&mut self, dir: u64, path: &str) -> Result<u64, Errno> {
-        let s = self.0.lock().unwrap();
-        let mut at = dir;
-        for name in path.split('/') {
-            if !s.nodes.get(&at).ok_or(Errno::BadDescriptor)?.folder {
-                return Err(Errno::NotDirectory);
-            }
-            at = Fake::child(&s, at, name).ok_or(Errno::NoEntry)?;
-        }
-        Ok(at)
-    }
-    fn stat(&mut self, h: u64) -> Result<Stat, Errno> {
-        let s = self.0.lock().unwrap();
-        let n = s.nodes.get(&h).ok_or(Errno::BadDescriptor)?;
-        Ok(Stat { folder: n.folder, size: n.data.len() as u64, links: 1, created: 1 })
-    }
-    fn create(&mut self, dir: u64, name: &str, folder: bool) -> Result<u64, Errno> {
-        let mut s = self.0.lock().unwrap();
-        if Fake::child(&s, dir, name).is_some() {
-            return Err(Errno::Exist);
-        }
-        let id = s.next;
-        s.next += 1;
-        s.nodes.insert(id, Node { parent: dir, name: name.to_string(), folder, data: Vec::new() });
-        Ok(id)
-    }
-    fn read(&mut self, f: u64, offset: u64, into: &mut [u8]) -> Result<usize, Errno> {
-        let s = self.0.lock().unwrap();
-        let d = &s.nodes.get(&f).ok_or(Errno::BadDescriptor)?.data;
-        let from = (offset as usize).min(d.len());
-        let n = into.len().min(d.len() - from);
-        into[..n].copy_from_slice(&d[from..from + n]);
-        Ok(n)
-    }
-    fn write(&mut self, f: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        let d = &mut s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data;
-        let end = offset as usize + data.len();
-        if d.len() < end {
-            d.resize(end, 0);
-        }
-        d[offset as usize..end].copy_from_slice(data);
-        Ok(())
-    }
-    fn append(&mut self, f: u64, data: &[u8]) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.extend_from_slice(data);
-        Ok(())
-    }
-    fn truncate(&mut self, f: u64, size: u64) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        s.nodes.get_mut(&f).ok_or(Errno::BadDescriptor)?.data.resize(size as usize, 0);
-        Ok(())
-    }
-    fn remove(&mut self, dir: u64, name: &str) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        let id = Fake::child(&s, dir, name).ok_or(Errno::NoEntry)?;
-        if s.nodes.values().any(|n| n.parent == id) {
-            return Err(Errno::NotEmpty);
-        }
-        s.nodes.remove(&id);
-        Ok(())
-    }
-    fn rename(&mut self, from: u64, name: &str, to: u64, new: &str) -> Result<(), Errno> {
-        let mut s = self.0.lock().unwrap();
-        let id = Fake::child(&s, from, name).ok_or(Errno::NoEntry)?;
-        let n = s.nodes.get_mut(&id).unwrap();
-        n.parent = to;
-        n.name = new.to_string();
-        Ok(())
-    }
-    fn rename_over(&mut self, from: u64, name: &str, to: u64, new: &str) -> Result<(), Errno> {
-        let old = Fake::child(&self.0.lock().unwrap(), to, new);
-        if let Some(old) = old {
-            self.0.lock().unwrap().nodes.remove(&old);
-        }
-        self.rename(from, name, to, new)
-    }
-    fn list(&mut self, dir: u64, after: &[u8], most: usize) -> Result<(Vec<Entry>, Option<Vec<u8>>), Errno> {
-        let s = self.0.lock().unwrap();
-        let mut all: Vec<(&String, bool)> = s.nodes.values().filter(|n| n.parent == dir).map(|n| (&n.name, n.folder)).collect();
-        all.sort();
-        let rest: Vec<_> = all.into_iter().filter(|(n, _)| n.as_bytes() > after).collect();
-        let more = rest.len() > most;
-        let shown: Vec<Entry> = rest.into_iter().take(most).map(|(n, folder)| Entry { name: n.clone(), folder }).collect();
-        let next = if more { shown.last().map(|e| e.name.clone().into_bytes()) } else { None };
-        Ok((shown, next))
-    }
-    fn sync(&mut self) -> Result<(), Errno> {
-        Ok(())
-    }
-    fn release(&mut self, _: u64) {}
-}
 
 // ---- The program's side -------------------------------------------------------------------------------------------------------
 
@@ -848,4 +714,78 @@ fn truncating_is_a_right_of_the_folder_given_for_writing_and_once_given_up_it_is
         assert_eq!(truncate_through(&mut h, &mut v, again), Err(e::NOTCAPABLE), "{name}");
         assert_eq!(h.fd_close(again), Ok(()));
     }
+}
+
+#[test]
+fn every_handle_of_the_service_is_given_back_when_a_descriptor_is_closed_or_a_call_fails() {
+    let _alone = alone();
+    let fake = Fake::new();
+    let mut h = host(&fake, &[("/in", true)]);
+    fake.add("a", b"hello");
+    let mut v = vec![0u8; SIZE];
+    let text_of = |v: &mut Vec<u8>, s: &str| text(v, 4000, s);
+    let before = fake.open_handles();
+    // A file: opened, read, closed. A folder: opened, listed, closed. What is not there: refused.
+    let fd = open(&mut h, &mut v, "a", 0, rights::FD_READ).unwrap();
+    v[0..4].copy_from_slice(&200u32.to_le_bytes());
+    v[4..8].copy_from_slice(&10u32.to_le_bytes());
+    assert_eq!(h.fd_read(&mut Mem(&mut v), fd, 0, 1, 300, None), Ok(()));
+    assert_eq!(h.fd_close(fd), Ok(()));
+    let dir = open(&mut h, &mut v, ".", 2, rights::FD_READDIR).unwrap();
+    assert_eq!(h.fd_readdir(&mut Mem(&mut v), dir, 1000, 200, 0, 4), Ok(()));
+    assert_eq!(h.fd_close(dir), Ok(()));
+    assert_eq!(open(&mut h, &mut v, "missing", 0, rights::FD_READ), Err(e::NOENT));
+    // Changes: made, renamed, asked after, removed.
+    let p = text_of(&mut v, "made");
+    assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, p), Ok(()));
+    let (old, new) = (text(&mut v, 4000, "made"), text(&mut v, 4100, "moved"));
+    assert_eq!(h.path_rename(&mut Mem(&mut v), 3, old, 3, new), Ok(()));
+    let p = text_of(&mut v, "moved");
+    assert_eq!(h.path_filestat_get(&mut Mem(&mut v), 3, 0, p, 400), Ok(()));
+    assert_eq!(h.path_remove_directory(&mut Mem(&mut v), 3, p), Ok(()));
+    let p = text_of(&mut v, "a");
+    assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, p), Ok(()));
+    assert_eq!(fake.open_handles(), before, "handles of the service that were not given back");
+    // Failures after the lookup: an exclusive create of what is there, a folder asked for writing, a file named as a folder, a rename to a parent that
+    // is not there. Whatever each says, what it opened is closed and the count stays.
+    let sub = text(&mut v, 4000, "sub");
+    assert_eq!(h.path_create_directory(&mut Mem(&mut v), 3, sub), Ok(()));
+    fake.add("sub/a", b"x");
+    fake.add("a", b"x");
+    let before = fake.open_handles();
+    for (name, oflags, base) in [("a", 1 | 4, rights::FD_WRITE), (".", 2, rights::FD_WRITE), ("a/", 0, rights::FD_READ), ("a/b", 0, rights::FD_READ), ("sub", 2 | 8, rights::FD_WRITE)] {
+        let p = text(&mut v, 4000, name);
+        if h.path_open(&mut Mem(&mut v), 3, p, (oflags, 0), base, 100).is_ok() {
+            let opened = u32_at(&v, 100);
+            assert_eq!(h.fd_close(opened), Ok(()), "{name}");
+        }
+    }
+    let (old, new) = (text(&mut v, 4000, "sub/a"), text(&mut v, 4100, "nothing/x"));
+    assert_ne!(h.path_rename(&mut Mem(&mut v), 3, old, 3, new), Ok(()));
+    let (old, new) = (text(&mut v, 4000, "sub"), text(&mut v, 4100, "sub/x"));
+    assert_ne!(h.path_rename(&mut Mem(&mut v), 3, old, 3, new), Ok(()));
+    assert_eq!(fake.open_handles(), before, "handles of the service that were not given back after a failure");
+}
+
+#[test]
+fn the_service_of_the_tests_refuses_what_the_real_one_does() {
+    use volume::Volume;
+    let mut fake = Fake::new();
+    let file = fake.create(1, "f", false).unwrap();
+    let folder = fake.create(1, "sub", true).unwrap();
+    // A file is not given a size beyond what it may hold: a write, an append and a truncation at a size that is not there to be had.
+    assert_eq!(fake.write(file, u64::MAX, b"x"), Err(Errno::FileTooLarge));
+    assert_eq!(fake.write(file, (fake::FILE_MOST as u64) + 1, b"x"), Err(Errno::FileTooLarge));
+    assert_eq!(fake.truncate(file, u64::MAX), Err(Errno::FileTooLarge));
+    assert_eq!(fake.append(file, &vec![0u8; fake::FILE_MOST + 1]), Err(Errno::FileTooLarge));
+    // A folder is not moved into itself or below itself.
+    let inner = fake.create(folder, "in", true).unwrap();
+    assert_eq!(fake.rename(1, "sub", folder, "x"), Err(Errno::Invalid));
+    assert_eq!(fake.rename(1, "sub", inner, "x"), Err(Errno::Invalid));
+    // Nothing is made in what is gone or in a file.
+    fake.remove(inner, "nothing").unwrap_err();
+    fake.remove(folder, "in").unwrap();
+    assert_eq!(fake.create(inner, "x", true), Err(Errno::NoEntry));
+    assert_eq!(fake.create(file, "x", true), Err(Errno::NotDirectory));
+    assert_eq!(fake.rename(1, "f", inner, "x"), Err(Errno::NoEntry));
 }

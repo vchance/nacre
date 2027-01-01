@@ -10951,7 +10951,7 @@ def run_wasm4(machine, name, log, timeout):
         # Two at once with no --mem: the shell of 16 MiB has room for one 8 MiB, and the sentence names what the person did not type.
         (["cli: pausing"], "\x1d"),
         (["console taken back", "is still running", "> "], "run /bin/cli.cwasm pause\r"),
-        (["a WebAssembly component is given 8 MiB when nothing says its memory", "domains and threads", "> "], "end 8\r"),
+        (["a WebAssembly program is given 8 MiB when nothing says its memory", "domains and threads", "> "], "end 8\r"),
         (["ended 8", "> "], "remove /bin/wasm-run\r"),
         (["> "], "rename /bin/other /bin/wasm-run\r"),
         # Another runner than the one started before in this boot is said, once, and then it starts.
