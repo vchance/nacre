@@ -5238,12 +5238,29 @@ TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
+# The USB supervisor's floors below count what 2a of the Pearl sticks (docs/design-pearl-sticks.md) holds for the whole of a stick's start,
+# a fixed cost and not a leak: an image of the file service for a Pearl stick (1, as soon as a controller is served, stick or
+# none), and while a stick is started and read the badge for the range (`supervisor`), the badge `pinned` for the file
+# service, and the page `usbread` reports on (3 more), given up only when `usbread` has classified the stick. So
+# 37 with no stick read (was 38), 29 with one read (was 33), 29 in the build that saves (was 32). The number has to stay
+# FLAT from stick to stick: `flat_places`.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
 FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
-USBROOT_PLACES = 38
+USBROOT_PLACES = 37
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
-USBREAD_PLACES = 33
+USBREAD_PLACES = 29
+
+
+def flat_places(lows):
+    """The USB supervisor's fewest free places, as it says them (`at the least so far`), in order: the cost of a stick is
+    paid once, in the first half, and the second half is one number. A number that keeps falling is a leak of a place per
+    stick, which a floor catches only when it has fallen to it."""
+    lows = [int(n) for n in lows]
+    rest = lows[len(lows) // 2:]
+    if len(set(rest)) > 1:
+        return [f"the USB supervisor's fewest free places keep falling: {lows}"]
+    return []
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5536,6 +5553,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            problems += flat_places([low for _, low in places])
             if kind == "full":
                 problems += [f"a test option had an effect: {m.group(0)}" for m in
                              re.finditer(r"^(root: (WRONG|ended the |usb: test:|files rewired|driver)|.*as the test asks).*$",
@@ -5738,6 +5756,7 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", whole())
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            problems += flat_places([low for _, low in places])
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -7255,6 +7274,159 @@ def run_made_stick(machine, name, log, timeout):
     os.remove(disk)
     os.remove(variables)
     return said + text, problems
+
+
+# PS2a (docs/design-pearl-sticks.md 5): a stick that `nacre-fs mkstick` made, with a file put in its Pearl partition on the host, is
+# plugged into the running `full` kernel as a data stick, which is an image file on the runner. The shell lists it as a Pearl volume,
+# lists its folder and shows a file; what would write to it, copy from it or run from it is refused; pulled, it is gone. The image is
+# the same byte for byte after the boot, and its partition passes `nacre-fs check` before and after.
+PEARL_READ_TEXT = b"read from a Pearl stick\n"
+
+
+def pearl_read_machine():
+    machine = full_stick_machine("x86-full-pearl-read", "full", "")
+    return dict(machine, runner=run_pearl_read,
+                note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
+                     "writing, copying from it and running from it are refused; pulled, it is gone; the image is not changed")
+
+
+def run_pearl_read(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    made = os.path.join(OUT, name + "-pearl.img")
+    if os.path.exists(made):
+        os.remove(made)
+    done = subprocess.run([NACRE_FS, "mkstick", made, "--size-mib", "256", "--boot-file", kernel], capture_output=True, text=True)
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        return done.stdout + done.stderr, [f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}"]
+    with open(made, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    if [entries[:16], entries[128:144]] != [ESP_TYPE_GUID, PEARL_TYPE_GUID]:
+        return "", ["the table of the stick is not the one that was asked for"]
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    # A file is put in the partition, cut out and put back, on the host.
+    cut, text = made + ".pearl", made + ".text"
+    with open(made, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        out.write(source.read(partition[1]))
+    with open(text, "wb") as f:
+        f.write(PEARL_READ_TEXT)
+    put = subprocess.run([NACRE_FS, "put", cut, "hello.txt", text], capture_output=True, text=True)
+    if put.returncode != 0:
+        return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    with open(cut, "rb") as source, open(made, "r+b") as out:
+        out.seek(partition[0])
+        out.write(source.read())
+    os.remove(cut)
+    os.remove(text)
+    problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    with open(made, "rb") as f:
+        before = hashlib.sha256(f.read()).hexdigest()
+    deadline = time.monotonic() + timeout
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(kernel, boot, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    capture = os.path.join(OUT, f"stick-pearl-{name}.pcap")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(capture)
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        # Not a snapshot: what QEMU wrote to it would be in the file, and the hash below would say so.
+        "-drive", f"if=none,id=pearl,format=raw,file={made}",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$",
+                                                               whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                return said
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            said = monitor.command(f"device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on,pcap={capture}")
+            if "Error" in said:
+                raise OSError(f"the stick was not plugged: {said!r}")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$")
+            until(r"files: a block outside the stick's partition was refused$")
+            time.sleep(3.5)
+            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+            if not volume:
+                raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+            volume = volume.rstrip(":") + ":"
+            answered(f"files {volume}", ["hello.txt"])
+            answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered(f"copy {volume}hello.txt copied.txt", ["Pearl stick"])
+            answered(f"run {volume}hello.txt", ["Pearl stick"])
+            gone = len(lines_found(USB_GONE, whole()))
+            monitor.command("device_del pearl")
+            until(USB_GONE, gone + 1)
+            time.sleep(3.5)
+            answered(f"files {volume}", ["no volume"])
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    with open(made, "rb") as f:
+        after = hashlib.sha256(f.read()).hexdigest()
+    if after != before:
+        problems.append("the stick's image was written")
+    problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    for path in (disk, boot):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return said, problems
 
 
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
@@ -11497,6 +11669,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+                problems += flat_places([low for _, low in places])
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -12175,6 +12348,7 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+            problems += flat_places([low for _, low in places])
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -12382,7 +12556,14 @@ class UsbnetBoot:
 
     def fetch(self, what, name=None):
         name = name or what
-        self.answered(f"fetch {self.at}/{what} {name}", ["fetched"])
+        # Not the first prompt: the shell prints one after its own notice of the time, which can
+        # fall just after the command is entered, long before the fetch has ended.
+        before = self.count(r"fetched .*")
+        self.start(f"fetch {self.at}/{what} {name}")
+        # An error of the fetch ("fetch: ...") ends the wait at once, by name.
+        self.wait(lambda: self.count(r"fetched .*") > before or bool(re.search(r"^fetch: (?!note:|status ).*$", self.output()[self.mark:], re.MULTILINE)),
+                  f"the end of fetch {what}")
+        self.ends(f"fetch {self.at}/{what} {name}", ["fetched"])
         # Lines of other programs can fall inside the shell's, so the length is
         # looked at on the host alone.
 
@@ -16303,8 +16484,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 26
-SAVE_USBROOT_PLACES = 32
+SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
+SAVE_USBROOT_PLACES = 29
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
@@ -16512,6 +16693,7 @@ def run_full_save(machine, name, log, timeout):
         low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
+        problems += flat_places(low)
 
     try:
         with open(disk, "wb") as f:
@@ -19778,7 +19960,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

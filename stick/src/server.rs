@@ -154,6 +154,8 @@ pub struct Server<'a, D: Stepped, B> {
     closed: u64,
     /// `SAVE` was answered `Ok`: this `usbread` makes way.
     leaving: bool,
+    /// The stick holds a Pearl partition beside another volume: nothing is opened.
+    mixed: bool,
 }
 
 fn status_of(error: Error, limit: &Limit) -> Status {
@@ -191,7 +193,19 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
         let number = number.max(1);
         let bytes = vec![0; BUFFER];
-        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes, marker: None, closed: 0, leaving: false }
+        Server { disk, limit, number, port: 0, session: None, grants: Vec::new(), granted: 0, volume: None, file: None, turn: 0, bytes, marker: None, closed: 0, leaving: false, mixed: false }
+    }
+
+    /// Sorts the stick by its partition table: `Ok(Class::Pearl)` is for the root task to
+    /// serve (this server then opens nothing), a mix is refused here for good, and anything
+    /// else is the FAT reader's (`Class::Other`). The table is the only thing read, and the
+    /// boot sectors of partitions that are neither Pearl nor an EFI system partition.
+    pub fn classify(&mut self) -> Result<nacre_fat::Class, Status> {
+        self.limit.start(false);
+        let class = nacre_fat::classify(&mut Timed { disk: self.disk, limit: self.limit }, usize::MAX)
+            .map_err(|error| status_of(error, self.limit))?;
+        self.mixed = class == nacre_fat::Class::Mixed;
+        Ok(class)
     }
 
     /// The USB port the stick is on, which `OPEN` says.
@@ -240,6 +254,9 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     /// (`docs/design-one-kernel.md` 3.6): what an `OPEN` now would say. No
     /// session is made or touched.
     pub fn probe(&self) -> Status {
+        if self.mixed {
+            return Status::Mixed;
+        }
         self.limit.start(false);
         match self.volume().and_then(|mut volume| volume.dirty()) {
             Ok(_) => Status::Ok,
@@ -289,6 +306,9 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     fn open(&mut self, words: [u64; 4], brought: Option<B>) -> Result<[u64; 4], Status> {
         if words[0] != VERSION {
             return Err(Status::Invalid);
+        }
+        if self.mixed {
+            return Err(Status::Mixed);
         }
         let mut buffer = brought.ok_or(Status::BadBuffer)?;
         // The one before is gone whatever becomes of this one.

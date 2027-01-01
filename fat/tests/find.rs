@@ -286,3 +286,33 @@ fn what_tells_a_volume_from_others() {
     let partition = volume.partition().unwrap().unwrap();
     assert_eq!((partition.name.as_str(), partition.unique_guid), ("My Stick \u{e9}", [8; 16]));
 }
+
+#[test]
+fn a_disk_is_sorted_by_its_partitions() {
+    use nacre_fat::{classify, Class, PEARL};
+    let v = small();
+    let n = v.len() / 512;
+    let at = |disk: Vec<u8>| classify(&mut Mem::new(disk, 512), usize::MAX);
+    let (fat, other) = ([7u8; 16], [9u8; 16]);
+    // No Pearl partition: the FAT reader's.
+    assert_eq!(at(gpt_parts(200 + 2 * n, &[(fat, 64, n, &v)])), Ok(Class::Other));
+    assert_eq!(at(v.clone()), Ok(Class::Other));
+    assert_eq!(at(mbr(64 + n, &[(0x0C, 64, n, &v)])), Ok(Class::Other));
+    // A Pearl partition and a boot stick's EFI system partition beside it: Pearl, and the boot one not opened.
+    let mut device = Mem::new(gpt_parts(200 + 2 * n, &[(nacre_gpt::ESP, 64, n, &v), (PEARL, 64 + n, 40, b"")]), 512);
+    let class = classify(&mut device, usize::MAX).unwrap();
+    assert_eq!(class, Class::Pearl(Place { start: 64 + n as u64, blocks: 40, read_only: false, kind: Kind::Gpt(PEARL) }));
+    assert!(device.log.is_empty());
+    // Pearl alone; and beside a partition that is no FAT volume.
+    let alone = gpt_parts(200 + 2 * n, &[(PEARL, 64, 40, b"")]);
+    assert!(matches!(at(alone), Ok(Class::Pearl(place)) if place.start == 64));
+    let beside = gpt_parts(200 + 2 * n, &[(other, 64, n, &vec![0xAA; n * 512]), (PEARL, 64 + n, 40, b"")]);
+    assert!(matches!(at(beside), Ok(Class::Pearl(_))));
+    // Beside a FAT data volume, or with a second Pearl partition: not served.
+    assert_eq!(at(gpt_parts(200 + 2 * n, &[(fat, 64, n, &v), (PEARL, 64 + n, 40, b"")])), Ok(Class::Mixed));
+    assert_eq!(at(gpt_parts(200 + 2 * n, &[(PEARL, 64, 40, b""), (PEARL, 64 + n, 40, b"")])), Ok(Class::Mixed));
+    // A table that is refused is refused.
+    let mut bad = gpt_parts(200 + 2 * n, &[(PEARL, 64, 40, b"")]);
+    bad[2 * 512 + 40] ^= 1;
+    assert_eq!(at(bad), Err(Error::Table));
+}
