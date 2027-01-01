@@ -589,10 +589,11 @@ def check_full_image(image, matrix, nvme_off=False):
 def never_in_full(matrix):
     """What no `full` that is used holds, whether or not it writes the drive:
     code that writes a USB stick, a test's hooks and stops, and programs at
-    fixed addresses (`fixed-layout`)."""
+    fixed addresses (`fixed-layout`), and the hashes of a WebAssembly runner and translator, which no stick holds files of (a stray
+    NACRE_WASM_*_SHA256 in the environment of the build is what puts them there)."""
     return (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
             matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
-            matrix.INFO_MUTE_MARK, b"NACRE TEST: the machine is stopped here")
+            matrix.INFO_MUTE_MARK, b"NACRE TEST: the machine is stopped here", matrix.WASM_MARK_HASHED)
 
 
 def refuse_marks(image, marks):

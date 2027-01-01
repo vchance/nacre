@@ -92,6 +92,15 @@ pub fn read_whole(grant: u64, path: &str, most: usize) -> Result<Option<Vec<u8>>
 /// Puts `bytes` in the file `name` of the folder `parent` of the top one,
 /// which is made if it is not there: whole, or what was there stays.
 pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    replace_marked(grant, parent, name, bytes, 0)
+}
+
+/// [`replace`] for a file that is to keep no versions (`mark::NO_HISTORY`): one that is made again when it is lost.
+pub fn replace_without_history(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    replace_marked(grant, parent, name, bytes, mark::NO_HISTORY)
+}
+
+fn replace_marked(grant: u64, parent: &str, name: &str, bytes: &[u8], marks: u64) -> Result<(), Failure> {
     let mut session = open(grant)?;
     let made = match session.create(ROOT_HANDLE, 0, parent, kind::DIR, 0, true) {
         Ok(_) => Ok(()),
@@ -103,7 +112,7 @@ pub fn replace(grant: u64, parent: &str, name: &str, bytes: &[u8]) -> Result<(),
     };
     let _ = session.close();
     made?;
-    let mut incoming = Incoming::start_in(parent, name, grant)?;
+    let mut incoming = Incoming::start_marked(parent, name, grant, marks)?;
     for piece in bytes.chunks(COPY_PIECE) {
         if let Err(failure) = incoming.write(piece) {
             incoming.abandon();
@@ -1050,6 +1059,9 @@ pub(super) const SHIPPED_LIBRARY: Words = Words {
     empty: "the file is empty",
     large: "larger than the room for libraries: 4 MiB at most, all together",
 };
+
+/// The three things said of a file that cannot be a program (`PROGRAM`), for those who tell a bad file from a failing disk.
+pub(super) const PROGRAM_WORDS: [&str; 3] = [PROGRAM.not_a_file, PROGRAM.empty, PROGRAM.large];
 
 pub(super) const LIBRARY: Words = Words {
     not_a_file: "--lib takes a file",

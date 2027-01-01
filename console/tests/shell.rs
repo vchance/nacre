@@ -1002,3 +1002,40 @@ fn a_program_s_space_fits_twice_over() {
     assert_eq!(space_for(Some(4096), blocks(1 << 20)), Space::Give(4096));
     assert_eq!(space_for(Some(1), 0), Space::Refused(0));
 }
+
+#[test]
+fn translation_commands() {
+    use console::shell::TranslationCommand;
+    let list = Ok(Command::Translation(TranslationCommand::List));
+    assert_eq!(parse(b"translation"), list);
+    assert_eq!(parse(b"translation list"), list);
+    assert_eq!(parse(b"translation list x"), Err(ParseError::Extra));
+    let remove = |which| Ok(Command::Translation(TranslationCommand::Remove(which)));
+    assert_eq!(parse(b"translation remove all"), remove("all"));
+    assert_eq!(parse(b"translation remove 0123abcd"), remove("0123abcd"));
+    assert_eq!(parse(b"translation remove 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), remove("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    assert_eq!(parse(b"translation remove"), Err(ParseError::Missing));
+    assert_eq!(parse(b"translation remove all all"), Err(ParseError::Extra));
+    // Fewer than 8 digits, capitals, other letters, too many, and a path are no name of an entry.
+    for bad in ["0123abc", "0123ABCD", "0123abcg", "/bin/x.wasm", "stal", "*"] {
+        assert_eq!(parse(format!("translation remove {bad}").as_bytes()), Err(ParseError::Translation), "{bad}");
+    }
+    assert_eq!(parse(format!("translation remove {}", "a".repeat(65)).as_bytes()), Err(ParseError::Translation));
+    assert_eq!(parse(b"translation frob"), Err(ParseError::Translation));
+    assert_eq!(parse(b"translation remove stale"), remove("stale"));
+    let setup = Ok(Command::Translation(TranslationCommand::Setup));
+    assert_eq!(parse(b"wasm setup"), setup);
+    assert_eq!(parse(b"wasm setup now"), Err(ParseError::Extra));
+    assert_eq!(parse(b"wasm"), Err(ParseError::Missing));
+    assert_eq!(parse(b"wasm frob"), Err(ParseError::Wasm));
+}
+
+#[test]
+fn the_generator_is_for_programs_a_person_runs_and_not_the_translator() {
+    use console::shell::is_given_the_generator as given;
+    assert!(given(true, true, true));
+    // The shell has none, or the program has no block to name the slot, or it is a helper without the console (the translator).
+    assert!(!given(false, true, true));
+    assert!(!given(true, false, true));
+    assert!(!given(true, true, false));
+}

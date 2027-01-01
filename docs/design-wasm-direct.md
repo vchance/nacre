@@ -107,7 +107,7 @@ no command but `translation`, no `--write`, no component filesystem, no `restore
 "what is read must be what `write` makes"):
 
 ```
-tr  WASM-SHA256  TRANSLATOR-SHA256  COPY-SHA256  SIZE  NAME-HINT
+tr  WASM-SHA256  TRANSLATOR-SHA256  COPY-SHA256  SIZE  SECS  NAME-HINT
 ```
 
 - **The key is the wasm's hash and the translator's hash.** The translator's hash carries everything that changes the output:
@@ -345,14 +345,21 @@ beside `EFI`; the model is `put_program` (line 806), which already puts a progra
 files from a stick volume (`run STICK:/bin/x`, `copy` from a stick to the pool) **[R]**; that it reads *this* stick, the one the machine
 booted from, when it boots from USB is **[G], to be shown by a boot in T3**, and a machine that boots from its own drive's boot
 partition has no such stick at all. So: **the shell copies them by itself, as part of T3.** On the first `run x.wasm`, if the
-files of the image's hashes are not in the pool and a stick that holds them is in, the shell copies both into **`.nacre/wasm/`**
+files of the image's hashes are not in the pool and a stick that holds them is in, the shell copies both into **`.nacre/wasm-*`**
 (after checking each against the image's hash; the hash is the trust, so no question is asked) and says one line. A command
-**`wasm install`** does the same by hand. Where no stick has them, `run x.wasm` says once: `a WebAssembly file needs the runner and
+**`wasm setup`** does the same by hand. Where no stick has them, `run x.wasm` says once: `a WebAssembly file needs the runner and
 translator of this Nacre (1a2b...): put the stick it was made with in, and run it again`. **So C needs the stick once on a fresh machine and
 once after every update that changes the runner or translator; that is the one thing it asks of the person, and where A asks nothing.**
-The files are named by their hash (`.nacre/wasm/run-<hash>`, `tr-<hash>`), **two versions are kept** (so going back to an older stick
-needs no copy) and older ones are removed at the next copy; each is written with `NO_HISTORY`, so an update does not leave 6.3 MiB
+The files are named by their hash, flat in `.nacre` (`.nacre/wasm-run-<hash>`, `.nacre/wasm-tr-<hash>`: a name of its own, as the kept translations' sweep takes `tr-`; the file service makes one folder at a time), **one version is kept**: a file of another hash is of no use, so the others are removed at the next copy, and going back to an older stick copies again. Each is written with `NO_HISTORY`, so an update does not leave 6.3 MiB
 of old versions in the pool. They live in `.nacre`, so no `--write` can even delete them; a swapped file is refused by hash in any case.
+**Which sticks hold the files (owner, 2026-12-31; found by reading the code).** The shell never opens an EFI system partition:
+`fat::Volume::open` refuses a lone one (`SystemPartition`, shown as "a boot stick, which is not read"), and an ESP beside a data
+FAT32 gives `Several` **[R]** `fat/src/volume.rs` 58 to 69, `stick/src/server.rs` 176. That rule stays. So the two files go on an ordinary FAT32 stick
+with the copied `EFI` folder (MBR, or a GPT basic-data partition): `laptop-stick.py` puts them beside `EFI` for the folder copy, and
+the `.img` (GPT with an ESP) **does not get them**; the install sentence says so. That the shell reads the stick the machine booted from is
+**to be shown by a boot of its own before T3 is built on it.** **Open point:** for a stick with a boot partition and a Pearl partition
+the files would lie on the Pearl partition; that is designed on branch `pearl-sticks` and is taken up when it lands.
+
 **A kernel built without the hashes** (feature `wasm` off) refuses a `.wasm` in words and **never falls back to a `/bin` file**.
 The boots that put a runner in `/bin` (`scripts/test-matrix.py` near lines 6981, 8426, 8788 to 8844) are changed in T3 to the new place, or
 stay with their own kernel that has the runner path (named in T3).
@@ -363,6 +370,18 @@ files (made by `scripts/wasm-build.sh` and `rust-std.py` on a GitHub runner); **
 two builds. It declares `rerun-if-env-changed` for both (they change the image), and a release build fails in words if the
 feature is on and a path is not set. **[G]** about 80 lines. No Wasmtime source is compiled by the kernel's build.
 
+**As built in T3 (the owner's condition: no person and no second build supplies a value).** The image holds the **hashes**, not paths, as it holds
+those of the shipped libraries: `NACRE_WASM_RUNNER_SHA256` and `NACRE_WASM_TRANSLATE_SHA256`, both or neither, 64 lower-case digits each (a value of
+another form, or one without the other, fails the build: `const` checks in `shell/wasm_run.rs`). There is no feature `wasm`: a build without them
+says so in the image (`nacre-wasm: none;`) and refuses a `.wasm` with the words it always had (`nacre_start::wasm::PLAIN`); one with them says
+`nacre-wasm: runner=<digits>; translate=<digits>;`. Each hash is made **from the very file** that goes beside the image, in the same run: the
+matrix reads the runner and the translator once (`wasm_tool_files`), puts those bytes on the pool of `x86-full-translate-run` and hashes them for the
+kernel of that boot alone (`fullwasm`); `make_stick` refuses the hashes in any other kernel, and `laptop-stick.py` (whose builder keeps no
+`NACRE_*` variable, and whose check refuses the mark) never makes a stick that holds them, which `scripts/test-build-env.py` shows with a stray
+value in a dirty environment. A compiled component (`.cwasm`) is not touched: it runs from `/bin/wasm-run` in every build, as before.
+The command for copying the two files from a stick is **`wasm setup`** (the word `install` is the ESP's alone, `kernel/build.rs`).
+**Not yet built:** the release assembly that puts the two files beside a hashed image on an ordinary FAT32 stick.
+
 **How A would be built (for the record, if chosen).** The runner needs the pinned toolchain of `wasm/` (Rust 1.101, Wasmtime 48),
 the translator the patched `std` (`scripts/rust-std.py`, nightly, `-Z build-std`): neither should run inside `kernel/build.rs`, which
 builds the small programs itself. So a **feature `wasm` of the kernel, off by default**, and two paths taken from the environment
@@ -371,14 +390,14 @@ same checks on them as on any program (position independent, `loader::parse`) an
 path is not set. The release image is built with it; every other boot is unchanged. **[G]** about 150 lines in `kmain.rs`, `build.rs`
 and the matrix; no source of Wasmtime is compiled by the kernel's build.
 
-**What changes in the shell for C** (about 250 lines, in T3): `RUNNER_PATH` becomes a place in `.nacre/wasm/` read through the shell's
+**What changes in the shell for C** (about 250 lines, in T3): `RUNNER_PATH` becomes a place in `.nacre/wasm-*` read through the shell's
 own grant; the runner is read and hashed at each start as today, but **against the image's constant**, so the policy's `runner` line
 holds that value and an update changes it (D2); the translator's identity in the store's key is the same constant, so a hit needs no
-hash of it; `wasm install`; the sentences. The "`--output`/policy may not replace the runner" refusals are not needed for the
-files in `.nacre`, and stay for any `/bin/wasm-run` a person has (it is never started).
+hash of it; `wasm setup`; the sentences. The "`--output`/policy may not replace the runner" refusals are not needed for the
+files in `.nacre`, and stay for any `/bin/wasm-run` a person has (it is never started for a `.wasm`; a compiled `.cwasm` still runs from it).
 
 **What an update does, end to end (C).** A new `BOOTX64.EFI` brings new constants. On the next boot a `.wasm` start finds the files
-of `.nacre/wasm/` refused by hash, and says so with the install sentence; after `wasm install` from the new stick the store's entries
+of `.nacre/wasm-*` refused by hash, and says so with the install sentence; after `wasm setup` from the new stick the store's entries
 are stale (another translator constant), so each `.wasm` is translated once more on its first start, and a remembered policy for
 a `.wasm` needs its yes again (section 9). Nothing is migrated, and nothing old runs.
 
@@ -457,8 +476,8 @@ Lines are **[G]**, counted from the size of the comparable pieces (`linker/src/l
 | Stage | What | Lines | Tests | Boots | Decision |
 |---|---|---|---|---|---|
 | **T1 list** (needs #274 merged: `seal_whole`, `unhex` and the list code `policies.rs` also uses) | `nacre_linker::translations`: the sealed list, its entries, bounds, insert with FIFO and stale sweep, remove | 450 | Host tests: round trip, damage at every byte, bit and cut, bounds, the seal (as `linker/tests/policies.rs`); a fuzz target `translations` (nightly, as `policies`) | none | none |
-| **T2 store in the shell** | `shell/translation.rs`: read, write (copy first, list after), `translation list`, `translation remove`; `.nacre/tr-*` refused as `.nacre` is; copies marked `NO_HISTORY`; `wasm install` and the hashes of way C (about 60 lines in `build.rs`); `translate` gets exit 3 for memory in both places and puts its error text in the output object (about 40) | 650 + 40 | Host tests of the shell-side logic that has none of the kernel (as `posix-logic`); text of the sentences | `x86-full-translation-store`: list, remove, a torn copy, a damaged list, a full pool, a read-only pool, a restart | none |
-| **T3 translate in `run`** | The arm `File::Plain { component: true }` in `launch`: the checks of section 5 first, the translator in the job's place with the **same** object, Ctrl-C, the 10-minute limit, the first-start lines, the keep, then the component path as today. `Output` without a path. Sentences of section 4. With way C (section 7): both files read from `.nacre/wasm/` and started only against the image's hashes, the translator with no console and a larger stack like `tls` (about 250 of the 900) | 900 | Host tests of the choice of `--mem`, the sentences; `nacre_start::wasm` tests for the new `Plain` use | `x86-full-translate-run`: first start translates and keeps, the second is fast and prints its time; a broken file; Ctrl-C typed; `--mem` too large is refused **before** translating; a pool too full to keep (the run goes on); a restart keeps the entry; a `.wasm` from a stick; the translator replaced within the boot (said). **An extra line prints the time of each fast start**, to settle 3.2 | none |
+| **T2 store in the shell** | `shell/translation.rs`: read, write (copy first, list after), `translation list`, `translation remove`; `.nacre/tr-*` refused as `.nacre` is; copies marked `NO_HISTORY`; `wasm setup` and the hashes of way C (about 60 lines in `build.rs`); `translate` gets exit 3 for memory in both places and puts its error text in the output object (about 40) | 650 + 40 | Host tests of the shell-side logic that has none of the kernel (as `posix-logic`); text of the sentences | `x86-full-translation-store`: list, remove, a torn copy, a damaged list, a full pool, a read-only pool, a restart | none |
+| **T3 translate in `run`** | The arm `File::Plain { component: true }` in `launch`: the checks of section 5 first, the translator in the job's place with the **same** object, Ctrl-C, the 10-minute limit, the first-start lines, the keep, then the component path as today. `Output` without a path. Sentences of section 4. With way C (section 7): both files read from `.nacre/wasm-*` and started only against the image's hashes, the translator with no console and a larger stack like `tls` (about 250 of the 900) | 900 | Host tests of the choice of `--mem`, the sentences; `nacre_start::wasm` tests for the new `Plain` use | `x86-full-translate-run`: first start translates and keeps, the second is fast and prints its time; a broken file; Ctrl-C typed; `--mem` too large is refused **before** translating; a pool too full to keep (the run goes on); a restart keeps the entry; a `.wasm` from a stick; the translator replaced within the boot (said). **An extra line prints the time of each fast start**, to settle 3.2 | none |
 | **T4 policies** | `policy allow` and a remembered start for a plain component, the `runner` line; the same refusals after an update (a boot that changes the runner) | 150 | the existing `policies` tests, extended | `x86-full-wasm-policy` extended | D2 |
 | **T5 core modules** | `precompile_module` in `translate` by the header, the shell's `Plain { component: false }`, the runner's module path from `wasi-01` | 250 in this stage (the runner's part is `wasi-01`'s) | as `x86-full-translate` with a module | `x86-full-translate-run` with a wasip1 `.wasm` | D6 |
 

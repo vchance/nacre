@@ -69,7 +69,7 @@ pub struct Showing {
     /// It is shown, and nothing is started.
     look: bool,
     /// `policy allow`: a yes is kept.
-    allow: Option<Allowing>,
+    pub(super) allow: Option<Allowing>,
     /// A start by what was allowed: nothing is asked.
     pub remembered: Option<Entry>,
     /// The SHA-256 of the program's file, once it is read.
