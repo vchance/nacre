@@ -248,6 +248,14 @@ pub const fn needs_pin(badge: u64) -> bool {
     badge & 0xffff_ffff == CLIENT_BADGE && instance >= 1 && instance < WHOLE_FIRST as u64
 }
 
+/// Whether a driver built with `pearl-writes` lets a client with `badge` write at all: the stick's own file service's ([`PINNED_BADGE`]),
+/// and only inside what its pin allows and only where its pin's `write` word is set. The whole-disk writer ([`WRITER_BADGE`]) and every
+/// other badge stay refused in that build (`docs/design-pearl-sticks.md` 7.1, (a) 1). It cannot be `false` for all: the answer to `INFO`
+/// and the session's write flag at `OPEN` follow it, before the pin's `write` narrows.
+pub const fn pearl_may_write(badge: u64) -> bool {
+    badge == PINNED_BADGE
+}
+
 /// One entry of [`Pins`]: the blocks a badge's session is bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pin {
@@ -1017,6 +1025,30 @@ mod badge_tests {
         assert_eq!(pins.pin(&sessions, PINNED_BADGE, 5, 5, false, 1 << 20, true), Ok(()));
         assert_eq!(pins.pin(&sessions, PINNED_BADGE, 7, 5, false, 1 << 20, true), Ok(()));
         assert_eq!(pins.get(PINNED_BADGE).map(|p| p.start), Some(7));
+    }
+
+    #[test]
+    fn a_pearl_writes_driver_lets_only_the_stick_files_badge_write_and_the_pin_narrows_it() {
+        assert!(pearl_may_write(PINNED_BADGE));
+        assert!(!pearl_may_write(WRITER_BADGE));
+        for other in [CLIENT_BADGE, FIRST_FILES_BADGE, RANGE_BADGE, SHUTDOWN_BADGE, whole_badge(0), client_badge(7)] {
+            assert!(!pearl_may_write(other));
+        }
+        // A pin with write 0: every write answers ReadOnly; with write 1, inside it only.
+        let none = Sessions::new();
+        let mut pins = Pins::new();
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, false, 1 << 20, true), Ok(()));
+        let read_only = pinned_limits(pins.get(PINNED_BADGE).unwrap());
+        assert_eq!(admit(&read_only, op::WRITE, [0, 1, 0, 0]), Err(Status::ReadOnly));
+        assert_eq!(admit(&read_only, op::FLUSH, [0, 0, 0, 0]), Err(Status::ReadOnly));
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, true, 1 << 20, true), Ok(()));
+        let writes = pinned_limits(pins.get(PINNED_BADGE).unwrap());
+        assert!(admit(&writes, op::WRITE, [0, 1, 0, 0]).is_ok());
+        assert!(admit(&writes, op::WRITE, [49, 1, 0, 0]).is_ok());
+        assert_eq!(admit(&writes, op::WRITE, [50, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&writes, op::WRITE, [u64::MAX, 1, 0, 0]), Err(Status::Invalid));
+        // A disk that takes no writes refuses a write pin.
+        assert_eq!(pins.pin(&none, PINNED_BADGE, 100, 50, true, 1 << 20, false), Err(answer::READ_ONLY));
     }
 
     #[test]
