@@ -391,6 +391,12 @@ pub struct Service<D: BlockDevice + Clone> {
     /// a rewire must find again, at that checkpoint or past it. Kept apart
     /// from `fs`, which is dropped when a reopen on the lost device fails.
     lost_at: Option<([u8; 16], u64)>,
+    /// A stick's pool: nothing is written by the service itself until a change was made in this service's time ([`Service::hold_until_change`]).
+    hold: bool,
+    /// A change was made since this service started (held pools only).
+    changed: bool,
+    /// The pool's checkpoints when this service started, to tell a change that was already made durable.
+    checkpoints_at_start: u64,
 }
 
 /// A request that was running when the driver went (`docs/restart-w2.md`).
@@ -639,8 +645,25 @@ impl<D: BlockDevice + Clone> Service<D> {
             stamp: Stamp::default(),
             time_said: TimeSaid::default(),
             lost_at: None,
+            hold: false,
+            changed: false,
+            checkpoints_at_start: 0,
         }
     }
+
+    /// A stick's pool (`docs/design-pearl-sticks.md` 7.1, (a) 5): until a change is made in this service's time, the service writes nothing by itself: no
+    /// retention pass, no checkpoint, and a `SYNC` answers `OK` without one. "Untouched" is since this service started, not since the pool was opened
+    /// (a pool opened again after a failed checkpoint was not flushed before its open). Before any session is opened.
+    #[must_use]
+    pub fn hold_until_change(mut self) -> Self {
+        self.hold = true;
+        self.checkpoints_at_start = self.fs.as_ref().map_or(0, |fs| fs.checkpointed());
+        self
+    }
+
+    /// Whether a held pool has had no change since this service started.
+    pub fn untouched(&self) -> bool {
+        self.hold && !self.changed && self.fs.as_ref().is_some_and(|fs| !fs.unsaved() && fs.checkpointed() == self.checkpoints_at_start)
 
     /// This service as instance `instance` (`docs/design-restart.md` 6.2): no
     /// badge or generation it makes equals one of another instance's. `None`
@@ -883,13 +906,17 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
         fs.set_time_kind(clock.time);
+        if self.hold && !self.changed && (fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start) {
+            self.changed = true;
+        }
+        let held = self.hold && !self.changed;
         let before = fs.checkpointed();
         // What parked requests wait for is made and answered by `flush`, no later:
         // made here, they would wait for another gap.
         if self.parked.is_empty() && fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= within {
             let _ = fs.checkpoint();
         }
-        if now.saturating_sub(self.last_retention) >= self.config.retention_every {
+        if !held && now.saturating_sub(self.last_retention) >= self.config.retention_every {
             self.last_retention = now;
             // What a pass drops is durable at the next checkpoint.
             let _ = fs.apply_retention(clock.wall, self.config.retention_share);
@@ -2076,6 +2103,14 @@ impl<D: BlockDevice + Clone> Service<D> {
                         Err(Error::NotFound) => return refuse(status::LOST),
                         Err(error) => return Err(error.into()),
                     }
+                }
+                if self.hold && !self.changed && (fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start) {
+                    self.changed = true;
+                }
+                if self.hold && !self.changed {
+                    // Nothing was changed in this service's time: nothing to make durable, and a new root is not written (the flush before the open
+                    // passed, `files::serve_stick`).
+                    return Ok(([0, 0, fs.head(), generation], 0));
                 }
                 // A pool that takes no writes has no group to join: the
                 // checkpoint below says so at once.

@@ -2546,3 +2546,54 @@ fn comparing_one_pair_ends_after_enough_reads() {
     assert_ne!(words[2] & proto::GONE_CUT, 0);
     assert_eq!(gone(&mut rig, shell, dir), Vec::<String>::new());
 }
+
+/// A stick's pool (`docs/design-pearl-sticks.md` 7.1, (a) 5): a service that holds until a change is made writes nothing by itself. The
+/// history is old, the clock confirmed and years ahead, and the passes go on for half an hour: nothing is dropped and the device is not written,
+/// `SYNC` writes no root; after one change the same passes thin the history (the control, so that this test can fail).
+#[test]
+fn a_held_pool_writes_nothing_until_a_change_is_made() {
+    const YEARS_40: i64 = 40 * 365 * 86400;
+    let held_rig = |hold: bool| {
+        let mut rig = rig_with_history(100);
+        let image = rig.service.fs().unwrap().device().image().to_vec();
+        let fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
+        let mut service = Service::new(fs, Config::F3);
+        if hold {
+            service = service.hold_until_change();
+        }
+        Rig { service, buffer: vec![0; BUFFER], now: SECOND + YEARS_40 as u64 * SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown }
+    };
+    let commits = |rig: &mut Rig<MemDevice>, s| rig.ok(s, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0[0];
+    let passes = |rig: &mut Rig<MemDevice>| {
+        for _ in 0..30 {
+            rig.now += 61 * SECOND;
+            let clock = rig.clock();
+            rig.service.tick(&clock);
+        }
+    };
+    let mut rig = held_rig(true);
+    assert!(rig.service.untouched());
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let s = rig.open(Rights::ALL).unwrap();
+    let before = commits(&mut rig, s);
+    assert!(before >= 100);
+    passes(&mut rig);
+    assert_eq!(commits(&mut rig, s), before, "a held pool dropped history");
+    // A SYNC from any client is answered and writes nothing.
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    passes(&mut rig);
+    assert!(rig.service.untouched());
+    assert_eq!(rig.service.fs().unwrap().device().image(), &image[..], "the device was written by a service that holds until a change");
+    // One change, and the same passes thin the history.
+    let file = rig.lookup(s, ROOT_HANDLE, "ledger").unwrap();
+    rig.write(s, file, 0, b"a change");
+    assert!(!rig.service.untouched());
+    passes(&mut rig);
+    assert!(commits(&mut rig, s) < before / 2, "after a change the control must lose history or the test shows nothing");
+    // The control: the same pool, not held, loses history without any change.
+    let mut loose = held_rig(false);
+    let s = loose.open(Rights::ALL).unwrap();
+    let before = commits(&mut loose, s);
+    passes(&mut loose);
+    assert!(commits(&mut loose, s) < before / 2, "the unheld control must lose history");
+}
