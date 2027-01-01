@@ -104,6 +104,9 @@ EDITS = [
     ("src/sys/args/mod.rs", '    target_os = "xous",\n))]\nmod common;', f'    target_os = "xous",\n    {NACRE},\n))]\nmod common;'),
     # libtest starts a thread for each test unless the platform has none: Nacre has none (S3), so the tests of
     # rust-std/std-tests run one after another on the main thread.
+    # `-Zunstable-options` (`--force-run-in-process`, which keeps the tests in the program: there are no processes) is taken
+    # on a nightly, or with `RUSTC_BOOTSTRAP` in the environment, which Nacre's programs have none of.
+    ("../test/src/cli.rs", "cfg!(enable_unstable_features);", 'cfg!(enable_unstable_features) || cfg!(target_os = "nacre");'),
     ("../test/src/lib.rs", '&& !cfg!(target_os = "uefi");', '&& !cfg!(target_os = "uefi")\n                && !cfg!(target_os = "nacre");'),
     ("src/sys/exit.rs", '        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n',
      f'        target_os = "xous" => crate::os::xous::ffi::exit(code as u32),\n        {NACRE} => crate::sys::pal::sys::exit(code),\n'),
@@ -762,6 +765,8 @@ def main():
         elif what == "deny":
             deny()
         else:
+            if sys.argv[2:] not in ([], ["--tests"]):
+                raise SystemExit(__doc__)
             verify(tests=sys.argv[2:] == ["--tests"])
 
 

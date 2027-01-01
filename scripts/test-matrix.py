@@ -7232,7 +7232,11 @@ STD_FILES_SAID = [
 # std's own tests (rust-std/std-tests), one program for each test file. The tests that are left out, each with the reason:
 # the list only shrinks. A test that fails ends the run (panic=abort), and the boot names it.
 STD_TESTS_SKIPPED = {
-    "path": {},
+    "path": {
+        "test_extension_path_sep": "`#[should_panic]`: a panic ends the program (panic=abort)",
+        "test_push": "chooses its expected results by `cfg!(unix)`, else Windows': Nacre is not `unix` and its separator is `/`",
+        "test_set_file_name": "as `test_push`: `cfg!(unix)` or Windows' results",
+    },
 }
 STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
 
@@ -7253,7 +7257,7 @@ def std_tests_elf(name):
 def std_tests_case(name):
     def case(elf):
         skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
-        script = [(["nacre shell; type help", "> "], f"run --mem 16M /bin/{name} {STD_TESTS_ARGS}{skipped}\r"),
+        script = [(["nacre shell; type help", "> "], f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
                   (["test result: ok. ", posix_said(1, name, 0), "> "], None)]
         return {f"bin/{name}": elf}, script
     return case
@@ -7261,7 +7265,7 @@ def std_tests_case(name):
 
 def std_tests_failed(text):
     """What a red run of std's tests says: the test it ended in, which is the last one begun."""
-    begun = re.findall(r"(?m)^test (\S+) \.\.\. ", text)
+    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", text)
     return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in text else []
 
 
@@ -8457,7 +8461,7 @@ def run_posix(machine, name, log, timeout):
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script, ends=what == "translate")
+            problem = type_script(process, log, timeout, script=script, ends=what == "translate" or what.startswith("std-"))
             if what == "needed" and not problem:
                 problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
