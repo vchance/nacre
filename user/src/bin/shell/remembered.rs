@@ -153,8 +153,13 @@ impl Jobs {
         let mut text = String::new();
         say_volumes(&mut text, &volumes, true).map_err(|_| Refusal::Print)?;
         let at = printable(&allowing.key);
-        let _ = writeln!(text, "  {:<17}run {at} with any arguments, as long as the program, this policy, its libraries by path{} are these files", "if allowed", if allowing.runner.is_some() { " and the runner" } else { "" });
+        let tools = if showing.pin.is_some() { " and the WebAssembly runner and translator of this Nacre" } else if allowing.runner.is_some() { " and the runner" } else { "" };
+        let _ = writeln!(text, "  {:<17}run {at} with any arguments, as long as the program, this policy, its libraries by path{tools} are these files", "if allowed");
         let _ = writeln!(text, "  {:<17}that holds until the file, the policy, a library or the runner changes, or policy remove {at}", "");
+        if showing.pin.is_some() {
+            // Said before the question: a `.wasm` is translated by this Nacre's own translator and run by its own runner.
+            let _ = writeln!(text, "  {:<17}a new version of Nacre ends this permission for .wasm programs: it has another runner and translator, so the start is refused until you `policy allow` it again", "");
+        }
         let _ = writeln!(text, "  {:<17}it starts without asking; policy list shows it, policy remove {at} takes it back, run --bare starts it with the console alone", "");
         Ok(text)
     }
@@ -253,6 +258,10 @@ impl Jobs {
             };
             let state = match (&volumes, &file) {
                 (Volumes::Not(why), _) => why.clone(),
+                // It names a runner (a component, or a `.wasm` with its translator): another version of Nacre has another, and the start is refused then.
+                (_, File::Same) if entry.runner.is_some() => {
+                    String::from("the file is the one that was allowed (if this version of Nacre runs it with another runner, the start is refused and says so)")
+                }
                 (_, File::Same) => String::from("the file is the one that was allowed"),
                 (_, File::Changed) => String::from("the file is not the one that was allowed: it runs with the console alone until `policy allow` again"),
                 (_, File::Unread(why)) => alloc::format!("the file cannot be read: {why}"),
@@ -421,6 +430,10 @@ impl Jobs {
             Some(Difference::Reach) => {
                 let now: Vec<String> = showing.paths_now().into_iter().map(|(path, at)| alloc::format!("{} on {at}", printable(&path))).collect();
                 alloc::format!("what its paths mean is not what they meant: now {}", now.join(", "))
+            }
+            // Of a `.wasm` the runner and the translator are pinned together: a new version of Nacre has other ones.
+            Some(Difference::Runner) if showing.pin.is_some() => {
+                String::from("this version of Nacre runs WebAssembly with other programs than those it was allowed with: another build has another")
             }
             Some(Difference::Runner) => alloc::format!("{} is not the runner that was allowed: another build has another", super::RUNNER_PATH),
             Some(Difference::Stick(identity)) => alloc::format!("a stick that is handed over ({identity}) is not one that was allowed"),

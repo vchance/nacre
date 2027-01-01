@@ -195,3 +195,27 @@ fn a_start_is_told_from_what_was_allowed() {
     assert_eq!(e.differs(&libs, Some(h(52)), &reach, &two), Some(Difference::Stick("fat 9 2 3 -".into())));
     assert_eq!(e.differs(&libs, Some(h(52)), &reach, &[]), Some(Difference::Missing("fat 1 2 3 -".into())));
 }
+
+#[test]
+fn what_a_wasm_pins_changes_with_either_tool_and_is_never_a_compiled_components() {
+    let pin = wasm_pin(&h(1), &h(2));
+    assert_eq!(pin, wasm_pin(&h(1), &h(2)));
+    // Either tool, and the order.
+    assert_ne!(pin, wasm_pin(&h(3), &h(2)));
+    assert_ne!(pin, wasm_pin(&h(1), &h(3)));
+    assert_ne!(pin, wasm_pin(&h(2), &h(1)));
+    // Not the hash of either file, nor of the two put together without the head: a compiled component's entry holds the hash of a runner
+    // file, and neither can be this value.
+    for plain in [h(1), h(2), hash(&[h(1), h(2)].concat())] {
+        assert_ne!(pin, plain);
+    }
+    // And an entry of one kind is refused at a start of the other.
+    let mut e = entry(1, "/in/tool.wasm");
+    e.runner = Some(pin);
+    assert_eq!(e.differs(&[], Some(pin), &h(51), &[]), None);
+    assert_eq!(e.differs(&[], Some(h(1)), &h(51), &[]), Some(Difference::Runner));
+    assert_eq!(e.differs(&[], Some(wasm_pin(&h(1), &h(3))), &h(51), &[]), Some(Difference::Runner));
+    let mut component = entry(1, "/in/tool.wasm");
+    component.runner = Some(h(1));
+    assert_eq!(component.differs(&[], Some(pin), &h(51), &[]), Some(Difference::Runner));
+}

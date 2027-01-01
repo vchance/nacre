@@ -234,7 +234,7 @@ BENCH_REV = "matrix"
 # or `nacre-wasm: runner=<64 digits>; translate=<64 digits>;`.
 WASM_MARK_HASHED = b"nacre-wasm: runner="
 # The kernels that hold the hashes of a runner and translator (`wasm_tool_hashes`), and no other does.
-WASM_KERNELS = ("fullwasm", "fullnvmewasm")
+WASM_KERNELS = ("fullwasm", "fullnvmewasm", "fullwasmother")
 NVME_KERNELS = {
     # Not an NVMe kernel: the `block` kernel whose root task tests the block
     # session of a driver with no DMA space on a RAM disk (`x86-ramdisk`).
@@ -265,6 +265,9 @@ NVME_KERNELS = {
     # `full` that holds the hashes of the WebAssembly runner and translator it is given beside it (`x86-full-translate-run`, docs/design-wasm-direct.md
     # section 7): in no other kernel, and `make_stick` keeps it from any other boot. The hashes are made in `build_block`, from the files the boot puts on its pool.
     "fullwasm": ("full", {}),
+    # `fullwasm` of another "version": it holds the hashes of another pair of files (`wasm_tool_files(True)`), so a policy allowed by `fullwasm`
+    # is refused by it (`x86-full-translate-policy`, second boot).
+    "fullwasmother": ("full", {}),
     # The same hashes in the `full-nvme-write` that writes a drive inside the gate (`x86-full-translate-nvme`; the laptop's `--full-write --wasm`).
     "fullnvmewasm": ("full-nvme-write", NVME_GATE),
     # `full` whose NVMe driver writes inside the gate, and the same whose
@@ -672,7 +675,7 @@ def build_block(kernels=None):
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
-                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind in WASM_KERNELS else {})))
+                       env=dict(os.environ, **gate, **(wasm_tool_hashes(kind == "fullwasmother") if kind in WASM_KERNELS else {})))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
@@ -7405,25 +7408,27 @@ def translate_case(elf):
     return files, script
 
 
-def wasm_tool_files():
+def wasm_tool_files(other=False):
     """The runner and the translator of this run, as they go onto the pool of `x86-full-translate-run` and as their hashes are made: the very
-    files, read here and nowhere else (docs/design-wasm-direct.md section 7)."""
+    files, read here and nowhere else (docs/design-wasm-direct.md section 7). `other`: a pair that is not those, of other hashes (one byte
+    more each), which a kernel of another "version" (`fullwasmother`) is built to hold: it is never started, only read and hashed."""
     folder = os.environ.get("W1_DIR")
     if not folder:
         raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
     with open(os.path.join(folder, "wasm-run"), "rb") as f:
-        return f.read(), translate_elf()
+        runner, translator = f.read(), translate_elf()
+    return (runner + b"\0", translator + b"\0") if other else (runner, translator)
 
 
-def wasm_tool_hashes():
+def wasm_tool_hashes(other=False):
     """What the shell of the `fullwasm` kernel is built to hold: the SHA-256 of each of `wasm_tool_files`."""
-    runner, translator = wasm_tool_files()
+    runner, translator = wasm_tool_files(other)
     return {"NACRE_WASM_RUNNER_SHA256": hashlib.sha256(runner).hexdigest(),
             "NACRE_WASM_TRANSLATE_SHA256": hashlib.sha256(translator).hexdigest()}
 
 
-def wasm_tool_path(kind):
-    hashes = wasm_tool_hashes()
+def wasm_tool_path(kind, other=False):
+    hashes = wasm_tool_hashes(other)
     return f".nacre/wasm-{kind}-" + hashes["NACRE_WASM_RUNNER_SHA256" if kind == "run" else "NACRE_WASM_TRANSLATE_SHA256"]
 
 
@@ -9283,6 +9288,115 @@ def translate_module_machine():
     """`run x.wasm` of core modules (WASI 0.1), on the machine of `translate_run_machine`."""
     return dict(translate_run_machine(), name="x86-full-translate-module", what="translate-module", timeout=900,
                 note="a core module is translated at its first start and kept, the second start takes the kept copy; an import it is not given is named, a library is said, a module that cannot be read is not kept")
+
+
+WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
+
+
+WASM_POLICY_BIG_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
+
+
+def translate_policy_machine():
+    """`policy allow` of a `.wasm`, and what is pinned by it (docs/design-wasm-direct.md T4), on two kernels that hold hashes of different runners and translators."""
+    machine = translate_run_machine()
+    return dict(machine, name="x86-full-translate-policy", runner=run_policy_plain, timeout=900, also=("fullwasmother",),
+                note="a .wasm is allowed a policy and starts by it; a changed .wasm is refused; a kept translation whose bytes are not its entry's is made again; another version of Nacre is refused")
+
+
+def run_policy_plain(machine, name, log, timeout):
+    """Two boots on one disk. The first (`fullwasm`): `policy allow` of a `.wasm` (it translates nothing), a start by the policy (the kept copy is not the entry's
+    bytes, so it is translated again, and kept), a second start that takes the kept copy, a changed `.wasm` refused, and the first one put back. The second
+    (`fullwasmother`, which holds the hashes of another runner and translator): the same start is refused, in words, and nothing is translated or run."""
+    try:
+        runner, translator = wasm_tool_files()
+        other_runner, other_translator = wasm_tool_files(True)
+        inputs = translate_inputs()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    wasm, compiled = inputs["CLI.WSM"]
+    different = inputs["PROBE.WSM"][0]
+    kept = hashlib.sha256(wasm).hexdigest()
+    # The list as the shell writes it: the entry is of this translator and this `.wasm`, and names the bytes of what Linux made of it; the file
+    # of the copy is there, of the right size and not those bytes.
+    entry = f"tr {kept} {hashlib.sha256(translator).hexdigest()} {hashlib.sha256(compiled).hexdigest()} {len(compiled)} 3 CLI.WSM\n"
+    body = ("nacre translations 1\n" + entry).encode()
+    base = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator,
+            wasm_tool_path("run", True): other_runner, wasm_tool_path("tr", True): other_translator,
+            # No memory in the policy: a component has its 8 MiB counted as asked for. With one, a start by a policy on a machine where the shell has
+            # 64 MiB waits for 48 MiB more to be free (the rest is kept for programs that were asked for), which is this shell's rule for every program.
+            "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY_NO_MEMORY, "etc/big.toml": WASM_POLICY_BIG_MEMORY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+            ".nacre/translations": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode(),
+            translate_run_kept(wasm): b"\xa5" * len(compiled)}
+    start = ["nacre shell; type help", "> "]
+    rights = "CLI.WSM runs with its policy: read /in, read /in/sub"
+    allow = "policy allow --var dir=/in/sub /etc/c.toml /in/CLI.WSM\r"
+    first = [
+        (start, allow),
+        # Each piece lies in one row of the screen, which goes on with a line break and blanks at 79 columns (`GOES_ON`).
+        (["/in/CLI.WSM may", "translator of this Nacre", "a new version of Nacre ends this permission for .wasm",
+          "allow it, with any arguments? y/n "], "y\r"),
+        (["/in/CLI.WSM is allowed its policy", "> "], "translation list\r"),
+        # `policy allow` translated nothing: the entry is there, and its copy is not whole.
+        (["CLI.WSM", "the copy is missing or damaged", "1 of 64 kept", "> "], "run /in/CLI.WSM hello\r"),
+        ([rights, "its kept translation is not whole: translating it again", "translated in", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "],
+         "run /in/CLI.WSM hello\r"),
+        ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "remove /in/CLI.WSM\r"),
+        (["> "], "copy /in/OTHER.WSM /in/CLI.WSM\r"),
+        (["copied", "> "], "run /in/CLI.WSM hello\r"),
+        (["is not the file that was allowed its policy: it has changed since", "> "], "remove /in/CLI.WSM\r"),
+        (["> "], "copy /in/KEEP.WSM /in/CLI.WSM\r"),
+        (["copied", "> "], "run /in/CLI.WSM hello\r"),
+        ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "policy allow --var dir=/in/sub /etc/big.toml /in/KEEP.WSM\r"),
+        # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): the shell keeps 48 of its 64 MiB for programs asked for with --mem,
+        # so 48 + 16 = 64 MiB, more than the shell ever has free (it holds some itself), whatever else is free.
+        # The refusal says what to do (the policy's memory does not count as asked for).
+        (["/in/KEEP.WSM may", "allow it, with any arguments? y/n "], "y\r"),
+        (["/in/KEEP.WSM is allowed its policy", "> "], "run /in/KEEP.WSM hello\r"),
+        (["no room to start it", "leave its memory line out", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    second = [
+        (start, "run /in/CLI.WSM hello\r"),
+        (["this version of Nacre runs WebAssembly with other programs than those it was allowed with", "`policy allow` it again, or `run --bare`", "> "], "policy list\r"),
+        (["/in/CLI.WSM", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    posix_pool(disk, base)
+    texts, problems = [], []
+    for number, (kernel, script) in enumerate([("fullwasm", first), ("fullwasmother", second)], 1):
+        command = [a.replace(nvme_file(STICK, "fullwasm"), nvme_file(STICK, kernel)) for a in on_disk(machine, disk)]
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0]) + check_memory(text, machine["ram"]) + host_check(disk)
+        if not problem and number == 1:
+            # Started three times with the policy, refused once for the other file; translated once, in the second start of the first kind.
+            if text.count("cli: argument 1: [hello]") != 3 or text.count("and kept") != 1:
+                found.append("the start by the policy ran other than three times, or translated other than once")
+        if not problem and number == 2 and ("and kept" in text or "cli: argument 1" in text or "first start of this file" in text):
+            found.append("a start refused for another version of Nacre translated or ran something")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    # What the first boot kept is what Linux makes of the file, byte for byte.
+    if not problems:
+        problems += host_file_is(disk, translate_run_kept(wasm), compiled)
+    os.remove(disk)
+    return "".join(texts), problems
 
 
 def translate_setup_machine():
@@ -19542,6 +19656,7 @@ def main():
         translate_module_machine(),
         translate_setup_machine(),
         translate_torn_machine(),
+        translate_policy_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),
