@@ -57,5 +57,8 @@ fn a_virtual_disk_is_refused_as_it_is_and_made_when_the_system_is_told_it_is_a_s
     drop(disk);
     // And it is not made again.
     let again = make(&o, &mut |_| panic!("no question: there is something it boots from"));
-    assert!(matches!(again, Err(MakeError::Refused(Refusal::HasEfi(_)))), "{again:?}");
+    // On macOS the system may have mounted the new boot volume by now (the disk is then busy, which is a refusal
+    // too, and is said so): either way nothing is written.
+    let busy = matches!(&again, Err(MakeError::Failed(why)) if why.contains("busy"));
+    assert!(busy || matches!(again, Err(MakeError::Refused(Refusal::HasEfi(_)))), "{again:?}");
 }
