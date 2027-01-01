@@ -563,6 +563,23 @@ pub struct FileDevice {
     offset: u64,
     blocks: u64,
     read_only: bool,
+    /// A raw character device (a raw disk of macOS), which does not take a flush of the file.
+    raw: bool,
+}
+
+/// Whether `file` is a character device.
+#[cfg(feature = "std")]
+fn is_raw(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        file.metadata().is_ok_and(|m| m.file_type().is_char_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 #[cfg(feature = "std")]
@@ -571,7 +588,8 @@ impl FileDevice {
     pub fn open(path: &std::path::Path, read_only: bool) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(!read_only).open(path)?;
         let blocks = file.metadata()?.len() / BLOCK as u64;
-        Ok(Self { file, offset: 0, blocks, read_only })
+        let raw = is_raw(&file);
+        Ok(Self { file, offset: 0, blocks, read_only, raw })
     }
 
     /// Makes (or cuts to nothing and remakes) an image file of `blocks` zeroed
@@ -585,6 +603,7 @@ impl FileDevice {
             .open(path)?;
         file.set_len(blocks * BLOCK as u64)?;
         Ok(Self {
+            raw: is_raw(&file),
             file,
             offset: 0,
             blocks,
@@ -596,7 +615,8 @@ impl FileDevice {
     /// a disk, or a pool inside an image. The window is where blocks 0 to
     /// `blocks - 1` are; nothing outside it is read or written.
     pub fn window(file: std::fs::File, offset: u64, blocks: u64, read_only: bool) -> Self {
-        Self { file, offset, blocks, read_only }
+        let raw = is_raw(&file);
+        Self { file, offset, blocks, read_only, raw }
     }
 }
 
@@ -635,6 +655,11 @@ impl BlockDevice for FileDevice {
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
-        self.file.sync_data().map_err(|_| DeviceError::Gone)
+        match self.file.sync_data() {
+            Ok(()) => Ok(()),
+            // A raw disk does not take the call; what is read from it is from the disk.
+            Err(_) if self.raw => Ok(()),
+            Err(_) => Err(DeviceError::Gone),
+        }
     }
 }

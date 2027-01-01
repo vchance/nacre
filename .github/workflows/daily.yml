@@ -282,7 +282,7 @@ jobs:
           dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/disk.img" | awk 'NR==1{print $1}')
           echo "NACRE_TEST_DEVICE=$dev" >> "$GITHUB_ENV"
       - name: The program, as root, on it
-        run: sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p nacre-fs --test stick_device -- --ignored --nocapture
+        run: sudo env "PATH=$PATH" "HOME=$HOME" "NACRE_TEST_DEVICE=$NACRE_TEST_DEVICE" cargo test --locked -p nacre-fs --test stick_device -- --ignored --nocapture
       - name: The disk, read by other programs
         if: runner.os == 'Linux'
         run: |

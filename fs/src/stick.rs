@@ -176,6 +176,8 @@ pub struct Disk {
     blocks: u64,
     writes: usize,
     stop_after: Option<usize>,
+    /// A raw character device (macOS): `F_FULLFSYNC` is not taken by one.
+    raw: bool,
 }
 
 impl Disk {
@@ -187,7 +189,8 @@ impl Disk {
         if len == 0 {
             len = said.unwrap_or(0);
         }
-        Ok(Disk { file, block, blocks: len / block as u64, writes: 0, stop_after: None })
+        let raw = kind_of(&file.metadata()?) == Kind::Char;
+        Ok(Disk { file, block, blocks: len / block as u64, writes: 0, stop_after: None, raw })
     }
 
     /// Blocks on the disk.
@@ -240,7 +243,14 @@ impl Device for Disk {
         self.file.write_all(from).map_err(|_| Fault)
     }
     fn flush(&mut self) -> Result<(), Fault> {
-        self.file.sync_all().map_err(|_| Fault)
+        match self.file.sync_all() {
+            Ok(()) => Ok(()),
+            // A raw disk has no cache of the system to flush; what the device itself
+            // holds is not asked for by a call it does not take, and what is read back
+            // after is from the raw disk.
+            Err(_) if self.raw => self.file.sync_data().or(Ok(())),
+            Err(_) => Err(Fault),
+        }
     }
 }
 
