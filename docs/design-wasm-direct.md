@@ -626,3 +626,30 @@ constants and 9 MiB more of the shell's budget per run) or the size build; I wou
 **What the owner decides.** (a) Whether the WebAssembly runner's limit may rise from 4 MiB to 8 MiB (recommended; a stated limit, not a right). (b) Whether a tool built
 for size (`opt-level=s`) counts as "as its authors ship it" for a known tool, or whether only the crate's own profile does (then 16 MiB). (c) Whether machines with a 16 MiB shell are
 allowed to say "not here" for such tools (recommended) or the shell's budget is to grow for them (a larger decision, not proposed).
+
+### 13.1 Running the compiled bytes in place (`deserialize_raw`): what wasmtime 48.0.12 asks, on paper
+
+Read in the source of wasmtime `v48.0.12` (paths under `crates/wasmtime/src/` unless said; `crates/cranelift/src/obj.rs`, `crates/environ/src/obj.rs`). Nothing was built or run.
+- **The entry points exist.** `Module::deserialize_raw(engine, NonNull<[u8]>)` (`runtime/module.rs:427`) and `Component::deserialize_raw` (`runtime/component/component.rs:246`)
+  "will not create a copy of the provided memory but will use it directly". They call `Engine::load_code_raw` (`engine.rs:916`), which wraps the slice in `MmapVec::from_raw`
+  (`runtime/vm/mmap_vec.rs:128`, variant `ExternallyOwned`); `load_code` then runs the same `check_compatible` and `CodeMemory::new` + `publish` (`engine.rs:940-951`). The copy that
+  we pay today is `load_code_bytes` (`engine.rs:887-899`) = `MmapVec::from_slice_with_alignment` (`mmap_vec.rs:142-150`), a heap allocation and `copy_from_slice`: what `deserialize` does (`module.rs:409`).
+- **Alignment: none.** `required_code_alignment` is 1 unless the engine has a custom code memory (`engine.rs:876-880`), and Nacre's has none (`custom_code_memory` is not set anywhere under `wasm/`).
+  For Pulley the text section is aligned to 1 (`cranelift/src/obj.rs:30-37`: "text pages will not be made executable with pulley"). `CodeMemory::new` checks that each section's offset is a multiple of its own
+  alignment *relative to the start of the slice* (`code_memory.rs:168-176`), so the 8-byte length header in front of the file today is harmless **[I]**: the slice given starts after it.
+- **Who makes it executable: nobody.** A Pulley `.text` carries `SH_WASMTIME_NOT_EXECUTED` (`cranelift/src/obj.rs:88-97`, `environ/src/obj.rs:32`), read at `code_memory.rs:205-207` as `needs_executable = false`, and `publish` (`code_memory.rs:415`)
+  skips the protection change; without virtual memory it does not make the image read-only either (it says this is only "defense in depth"). **So the rule "no memory is writable and executable at once" is not in play at all**: the
+  bytes are data for the interpreter. No relocations: `CodeMemory::new` refuses any section with relocations (`code_memory.rs:181-193`, except `.debug_*`), so the image is never patched; `MmapVec::as_mut_slice` on externally owned memory **panics**
+  (`mmap_vec.rs:285-287`); wasmtime writes nothing into it.
+- **Lifetime:** the memory must outlive the `Module` and never change (`module.rs:417-423`). The runner maps the object at `AT` for its whole life and already holds it as a `&'static [u8]` (`run.rs:31-41`): it is never unmapped. It would be `NonNull::from(bytes)`.
+- **Could the runner satisfy the rule, with the seal on exactly the bytes that run?** The shell hashes the bytes it reads in its own mapping (`shell.rs`, `shell.hashed(image)`, before the classification at about `:2742`), and
+  hands over *that same object*; the runner's mapping is read-only (the capability has no write right, `run.rs:35`). So the bytes that run are the bytes that were hashed, with one window to close: the shell itself holds the object
+  *writable* at `IMAGE` until it deletes the capability (`held_with`, `storage.rs:878-880`). It does not write (`"nothing writes it until it has started"`), but "the bytes that run are the bytes sealed" is stronger with a proof: **the shell maps the object read-only (or unmaps it) before it hands it over, and the runner does not re-copy.** Hashing again in the runner (7 MiB is about 0.1 s under TCG **[I]**) is the belt.
+- **What it saves:** the second copy, for every WebAssembly program: F goes out of `--mem`, so the cost of a run falls from about 2F + 6.4 MiB to F + 6.4 (+ growth), and `COMPONENT_LEAST` (8 MiB for a small program) could be lowered after a measurement. On a 16 MiB shell jaq (6.8 MiB built for size) would then need 6.8 + 1.4 (runner) + 6.4 − 0 ≈ 14.6 MiB **[I]**: it just fits, with no room for the program's own growth, so it still does not run there; on a 64 MiB shell it runs with `--mem 16M` (runner 1.4, stacks, heap, no copy).
+
+**What stays unproved** (each is one measurement or one read, before any code):
+1. That nothing after `from_parts` copies or writes (e.g. `Module::from_parts` building `CompiledModule`: I read `load_code`, `CodeMemory::new`, `publish`; not `module.rs` `from_parts`, `vm/instance` data-segment handling, or the component `from_parts`). Test: a host test that runs hexyl with `deserialize_raw` and reads the runner's heap use against `deserialize`.
+2. That a `.cwasm` of this compiler passes `CodeMemory::new` at an 8-byte (not 16 or 4096) offset from the mapping's start. By the rules above it does (alignment is relative to the slice); the boot `x86-full-wasm` family would prove it.
+3. Instruction-cache and W^X do not apply to Pulley; a change to a native backend (W5, section 11) would need a custom code memory (`engine.rs:876`, alignment and `publish_executable`) and the answer above would not hold: this is Pulley-only.
+4. Whether any crate of the run path needs the copy's 'static lifetime or its alignment: none found; not all were read.
+**The change, if the owner wants it** (not built): `run.rs` / `wasi1_link.rs` / `host.rs` call `deserialize_raw` on the mapped slice, the shell maps its object read-only before the hand-over, and the runner's `--mem` floor is measured again. No kernel, ABI, or limit change; it makes a higher limit cheaper but does not remove the 4 MiB (`AT`).
