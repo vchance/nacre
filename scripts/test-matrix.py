@@ -2660,12 +2660,18 @@ def tls_machine(variant):
 
 def history_commits(disk):
     """How many commits the pool on `disk` holds, as `nacre-fs info` lists them on the host; None if it cannot be read."""
+    listed = history_listed(disk)
+    return None if listed is None else len(re.findall(r"^commit ", listed, re.M))
+
+
+def history_listed(disk):
+    """What `nacre-fs info` says on the host of the pool on `disk`; None if it cannot be read."""
     image = disk + ".pool"
     with open(image, "wb") as f:
         f.write(pool_partition(disk))
     info = subprocess.run([NACRE_FS, "info", image], capture_output=True, text=True)
     os.remove(image)
-    return len(re.findall(r"^commit ", info.stdout, re.M)) if info.returncode == 0 else None
+    return info.stdout if info.returncode == 0 else None
 
 
 def run_tls_history(machine, name, log, timeout):
@@ -2748,6 +2754,12 @@ def run_tls_history(machine, name, log, timeout):
         problems.append(f"the restart changed the history: {shifted} commits, then {again}")
     for n in names:
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, n, tls_pattern(1000))]
+    # The commits carry a time and what its clock rested on: without this the boot could not tell whether a wrong date was kept from
+    # dropping anything, since a commit with no time is never dropped by age.
+    listed = history_listed(disk) or ""
+    for kind in ("hw", "hand"):
+        if not re.search(rf"^commit +\d+  time +\d+  time={kind}", listed, re.M):
+            problems.append(f"no commit says time={kind}")
     text = "\n".join(texts)
     if "NACRE-TLS-TEST-IMAGE" not in text:
         problems.append("the test image does not say that it is one")
@@ -13486,7 +13498,7 @@ def run_full_versions(machine, name, log, timeout):
         said = b.answered("files docs", "a  7 bytes")
         if "a  7 bytes *" in said:
             raise OSError(f"a file that was not changed is marked: {said!r}")
-        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "not confirmed")
+        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "(?) by a clock that was not confirmed")
         kept.update(numbers(said))
         if not {4, 7} <= set(kept):
             raise OSError(f"no numbers of the versions: {said!r}")

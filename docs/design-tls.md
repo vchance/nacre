@@ -716,11 +716,12 @@ and the boots. Where it differs from the text above:
   Tests: `a_clock_set_by_hand_years_ahead_drops_nothing` (history written under the right date, then 30 + 30 service passes with a clock 40 years
   ahead and then back; with the mapping edited to confirmed it fails, shown by running it so; the control, a confirmed clock, loses more than half) and the boot
   `x86-full-shell-tls-history` (three boots of one disk: 24 files; `date set` 2067 and 150 s, the date put back, 70 s and one more fetch so that a drop would be
-  checkpointed; a restart and 130 s; the commits counted on the host with `nacre-fs info`). **The boot has no teeth against the mapping**: with the mapping edited to confirmed it
-  passes too, for the reason above. It shows end to end that `date set` loses no history on a disk; the host test is the one that guards the mapping.
+  checkpointed; a restart and 130 s; the commits counted on the host with `nacre-fs info`). Until 2026-12-31 the boot had no teeth against
+  the mapping, the disk's service having no clock. It has one now (`docs/design-time.md` stage 3): the commits carry their times, and the boot
+  also checks that they say `time=hw` before the date is typed and `time=hand` after.
   The other readers of the clock, its source and its steps: `tls` (the dates of certificates: meant), `random` (a check at boot that the steps count is 0, which
   `date set` cannot reach: it runs before the shell), the boot's `entropy_and_time` (sets the clock itself), the boot identifier of a RAM pool (made from the wall time).
-  **Stamps.** A commit carries the wall time as read, right or wrong, where the service has a clock (today: the RAM test service): commits written during a wrong date have a wrong stamp for good, and the
+  **Stamps.** A commit carries the wall time as read, right or wrong, where the service has a clock (the disk's and the RAM test service), and its note says what the clock rested on (`docs/filesystem-format.md` 5.3): commits written during a wrong date have a wrong stamp for good, and the
   newest stamp is what a *confirmed* clock must not be behind before age may drop anything (`clock_refused`). With no confirmation that
   rule is dormant; the day a time service confirms a clock, a commit stamped 2067 would hold age-thinning off until 2067. Left as it is (a stamp is what was read,
   and an honest one is worth keeping on a machine with no other clock); whoever builds confirmation must meet it.

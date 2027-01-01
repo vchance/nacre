@@ -268,6 +268,37 @@ A commit's **id** is the BLAKE3 hash of its record. The parent is the commit
 that was the head when this one was made; retention may since have dropped it,
 and the id then names a record that is gone (as in a shallow git clone).
 
+### 5.3 What a note says of the time
+
+The wall-clock seconds of a commit are what its writer's clock read, right or
+wrong. Where the writer knows what that clock rested on, and the commit has
+no note of its own, the note says it:
+
+| Note | The clock |
+|---|---|
+| `time=hw` | the machine's own, its zone not known |
+| `time=hw-zone` | the machine's own, read with a zone that was given |
+| `time=hand` | typed by a person |
+| `time=net-unproven` | from the network, with no proof of who sent it |
+| `time=net` | from the network, authenticated |
+
+After the word may stand `,±Ns`, a bound on the error: `N` is 1 to 10 decimal
+digits, in seconds (`time=net,±1s`; `±` is U+00B1). Nothing else may.
+
+- The note is a claim by whoever wrote the commit, not proof. No decision that
+  drops or keeps data rests on it.
+- A reader takes exactly these forms. Any other note, the empty one included,
+  means that nothing is known of the clock; it is never an error. Notes that
+  people or other writers set are such notes, and stay as they are.
+- A commit with no wall-clock time (`i64::MIN`) gets none of them.
+- The record's layout is as before, and no feature flag goes with this: a
+  build that does not know the forms opens the pool and shows the times bare.
+
+The **boot identifier** of the record is 16 bytes, the same for every commit
+of one boot of the machine and, where there is a generator, random. Builds
+before this convention wrote the times of the service's start there; nothing
+reads it.
+
 ## 6. A volume tree
 
 Its root is named by a commit record. Keys are an object id (8, BE), a kind
