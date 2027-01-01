@@ -47,10 +47,10 @@ fn draw(len: u64) -> Result<Vec<u8>> {
 /// numbers when it gives them, otherwise the monotonic clock and a constant: **no secret**, they only slow down an attacker's chosen
 /// collisions, as `rust-std/sys/random.rs` does for Nacre's own `std`. No address of the runner is in it.
 fn seed() -> (u64, u64) {
-    if let Ok(bytes) = draw(16) {
-        if let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(&bytes[..8]), <[u8; 8]>::try_from(&bytes[8..])) {
-            return (u64::from_le_bytes(a), u64::from_le_bytes(b));
-        }
+    if let Ok(bytes) = draw(16)
+        && let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(&bytes[..8]), <[u8; 8]>::try_from(&bytes[8..]))
+    {
+        return (u64::from_le_bytes(a), u64::from_le_bytes(b));
     }
     (now(), 0x9E37_79B9_7F4A_7C15)
 }
