@@ -1003,7 +1003,10 @@ impl Host {
                     let id = m.u32_at(at + 16)?;
                     let timeout = m.u64_at(at + 24)?;
                     let flags = u16::from_le_bytes(m.get(at + 40, 2)?.try_into().map_err(|_| e::FAULT)?);
-                    if id != MONOTONIC {
+                    // A length of time on the realtime clock is no time of day: it is counted by the monotonic clock. Only an absolute time of
+                    // day is not given.
+                    let relative_realtime = id == 0 && flags & ABSTIME == 0;
+                    if id != MONOTONIC && !relative_realtime {
                         let error = if id > 3 { e::INVAL } else { e::NOTSUP };
                         if id == 0 {
                             self.no_time();

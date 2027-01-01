@@ -604,9 +604,17 @@ fn polling_is_bounded() {
     sub(&mut v, 0, 1, 99, 0, 0);
     assert_eq!(h.poll_oneoff(&mut Mem(&mut v), 0, 10_000, 1, 20_000), Ok(Polled::Done(1)));
     assert_eq!(u16::from_le_bytes(v[10_008..10_010].try_into().unwrap()), e::BADF);
-    sub(&mut v, 0, 0, 0, 10, 0);
+    // An absolute time on the realtime clock is a time of day: notsup. A length of time on it is no time of day: it is counted by the
+    // monotonic clock (wasi-libc's `sleep` and `nanosleep` ask this way).
+    sub(&mut v, 0, 0, 0, 10, 1);
     assert_eq!(h.poll_oneoff(&mut Mem(&mut v), 0, 10_000, 1, 20_000), Ok(Polled::Done(1)));
     assert_eq!(u16::from_le_bytes(v[10_008..10_010].try_into().unwrap()), e::NOTSUP);
+    NOW.store(3000, SeqCst);
+    sub(&mut v, 0, 0, 0, 10, 0);
+    assert_eq!(h.poll_oneoff(&mut Mem(&mut v), 0, 10_000, 1, 20_000), Ok(Polled::Sleep(3010)));
+    NOW.store(3010, SeqCst);
+    assert_eq!(h.poll_resume(&mut Mem(&mut v)), Ok(Polled::Done(1)));
+    assert_eq!(u16::from_le_bytes(v[10_008..10_010].try_into().unwrap()), 0);
 }
 
 #[test]
