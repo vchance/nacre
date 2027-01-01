@@ -7518,7 +7518,7 @@ def translate_module_case(_elf):
     runner, translator = wasm_tool_files()
     (module, _), (bad, _) = translate_module_inputs()
     files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator, "in/W1.WSM": module, "in/W1BAD.WSM": bad,
-             "in/LIB.WSM": MODULE_LIBRARY, "in/JUNK.WSM": MODULE_JUNK}
+             "in/LIB.WSM": MODULE_LIBRARY, "in/JUNK.WSM": MODULE_JUNK, "etc/m.toml": WASM_POLICY, "in/sub/b": b"deeper\n"}
     steps = []
 
     def run(typed, said):
@@ -7533,6 +7533,10 @@ def translate_module_case(_elf):
     run("run --mem 12M /in/LIB.WSM", ["exports no `_start`", "it is a library, not a program", "nothing was translated"])
     run("run --mem 12M /in/JUNK.WSM", ["JUNK.WSM: first start of this file", "JUNK.WSM: cannot be translated"])
     run("translation list", ["W1.WSM", "W1BAD.WSM", "2 of 64 kept"])
+    # A module is allowed a policy as a component is (T4: the runner line names the runner and translator of this Nacre), and starts by it.
+    steps.append(("policy allow --var dir=/in/sub /etc/m.toml /in/W1.WSM\r", ["/in/W1.WSM may", "allow it, with any arguments? y/n "]))
+    steps.append(("y\r", ["/in/W1.WSM is allowed its policy", "> "]))
+    run("run /in/W1.WSM say 5", ["W1.WSM runs with its policy: read /in, read /in/sub", "w1: argument 2: [5]", "W1.WSM exited with code 5"])
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
         script.append((expected, typed))

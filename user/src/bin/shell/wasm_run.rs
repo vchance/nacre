@@ -182,13 +182,9 @@ impl Jobs {
     /// The refusals of a plain component that need no work: what `--input`, `--output`, `--lib`, the build, the size and the memory say.
     /// `pages` is what the run has, which is made the least that runs a component where `--mem` said nothing.
     pub(super) fn plain_first(&mut self, launch: &Launch<'_>, image: &[u8], memory: u64, pages: &mut usize, component: bool) -> Result<Plain, Refusal> {
-        // A core module that is a library has no program in it: said before anything is translated or kept.
-        if !component && nacre_start::wasm::module_exports_start(image) == Some(false) {
-            return Err(self.cannot(format_args!("{}", nacre_start::wasm::MODULE_WITHOUT_START)));
-        }
         if launch.input.is_some() || launch.output.is_some() {
             return Err(self.cannot(format_args!(
-                "--input and --output are for programs that are native code: a WebAssembly component is given its files with --read and --write"
+                "--input and --output are for programs that are native code: a WebAssembly program is given its files with --read and --write"
             )));
         }
         if launch.libs[0].is_some() {
@@ -196,7 +192,11 @@ impl Jobs {
         }
         // A build without the hashes does not translate, as before: the words of old, which say what to do instead.
         if hashes().is_none() {
-            return Err(self.cannot(format_args!("{}", nacre_start::wasm::PLAIN)));
+            return Err(self.cannot(format_args!("{}", if component { nacre_start::wasm::PLAIN } else { nacre_start::wasm::PLAIN_MODULE })));
+        }
+        // A core module that is a library has no program in it: said before anything is translated or kept.
+        if !component && nacre_start::wasm::module_exports_start(image) == Some(false) {
+            return Err(self.cannot(format_args!("{}", nacre_start::wasm::MODULE_WITHOUT_START)));
         }
         if image.len() > INPUT_MOST {
             return Err(self.cannot(format_args!(

@@ -13,6 +13,9 @@ fuzz_target!(|data: &[u8]| {
     if let nacre_start::wasm::File::Compiled(made) = nacre_start::wasm::classify(data) {
         let _ = made.fits().map_err(|why| why.to_string());
     }
+    // A stranger's core module is read for its `_start` and a kept copy is asked its kind: neither may panic.
+    let _ = nacre_start::wasm::module_exports_start(data);
+    let _ = nacre_start::wasm::copy_is_of_kind(data, data.first().is_some_and(|byte| byte & 1 == 1));
     let mut block = data.to_vec();
     // Most random bytes fail the first checks: the first byte says whether to
     // get past them.
