@@ -16240,7 +16240,12 @@ def scroll_back(monitor, log):
 
 
 def find(text, want, start=0):
-    """Where `want` ends in `text` from `start`, or -1.
+    """Where `want` ends in `text` from `start`, or -1 (see `find_how`)."""
+    return find_how(text, want, start)[0]
+
+
+def find_how(text, want, start=0):
+    """Where `want` ends in `text` from `start`, or -1, and whether it was found only with pieces of the log inside it.
 
     The kernel writes to the serial port the console driver writes to
     (docs/terminal.md), so on several cores either's line can have the other's
@@ -16252,12 +16257,12 @@ def find(text, want, start=0):
     """
     at = text.find(want, start)
     if at >= 0:
-        return at + len(want)
+        return at + len(want), False
     if len(want) < 12:
-        return -1
+        return -1, False
     pieces = [m.start() for m in LOG_PIECE.finditer(text, start)]
     if not pieces:
-        return -1
+        return -1, False
     ends = {}
 
     def piece_end(begin):
@@ -16300,8 +16305,28 @@ def find(text, want, start=0):
             if length <= begin - start and text.startswith(want[:length], begin - length):
                 found = after(end, length, 3)
                 if found >= 0:
-                    return found
+                    return found, True
+    return -1, False
+
+
+def loose_find(text, want, start=0):
+    """What the matcher was before: where `want` ends with up to 160 other characters of any kind inside it, or -1. Used to say what is
+    near when `find` does not find a line."""
+    first = text.find(want[0], start)
+    while first >= 0:
+        end = first + 1
+        for character in want[1:]:
+            end = text.find(character, end, first + len(want) + 160) + 1
+            if end == 0:
+                break
+        else:
+            return end
+        first = text.find(want[0], first + 1)
     return -1
+
+
+# The lines that were found only with pieces of the log between their letters, said once each.
+PIECED = set()
 
 
 def next_prompt(text, line, start=0):
@@ -16338,7 +16363,12 @@ def type_script(process, log, timeout, type_text=None, script=None):
                 time.sleep(2)
         except Exception:  # whatever it is, the problem to report is the first
             pass
-        return f"no '{want}' after typing"
+        # Not there, or there but cut by something that is no whole piece of the log: the old, loose match says which.
+        near = loose_find(log_text(log), want) if len(want) >= 12 else -1
+        if near >= 0:
+            cut = log_text(log)[max(0, near - len(want) - 160):near].replace("\n", "\\n")
+            return f"no '{want}' after typing; only a loose match, with text between its letters that is no whole log line: ...{cut[-240:]!r}"
+        return f"no '{want}' after typing (not in the log, not even loosely)"
 
     for expected, typed in script or SCRIPT:
         for want in expected:
@@ -16354,7 +16384,10 @@ def type_script(process, log, timeout, type_text=None, script=None):
                     at = text.find(want, seen)
                     end = at + len(want) if at >= 0 else -1
                 else:
-                    end = find(text, want, seen)
+                    end, pieced = find_how(text, want, seen)
+                    if pieced and want not in PIECED:
+                        PIECED.add(want)
+                        print(f"matcher: found with pieces of the log between its letters: {want!r}", flush=True)
                 # A prompt with nothing after it, where the log has spoken,
                 # may be one still being written again: as `prompt_after`.
                 if (end >= 0 and want == "> " and not unmarked(text[end:]) and time.monotonic() - since < 0.3

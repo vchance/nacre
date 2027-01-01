@@ -45,6 +45,16 @@ class Find(unittest.TestCase):
     def test_a_piece_that_has_no_end_yet_is_not_whole(self):
         self.assertEqual(find("the line cut [kernel] still being wri", "the line cut here and more"), -1)
 
+    def test_it_says_whether_pieces_were_inside(self):
+        self.assertEqual(matrix.find_how("a fetch here\n", "fetch here"), (10, False))
+        text = "fetch: refu[kernel] tick 5\nsed\n"
+        self.assertEqual(matrix.find_how(text, "fetch: refused")[1], True)
+
+    def test_the_loose_match_names_what_the_rule_refuses(self):
+        text = "demo exited with code 1 and then 0\n"
+        self.assertEqual(find(text, "demo exited with code 0"), -1)
+        self.assertGreater(matrix.loose_find(text, "demo exited with code 0"), 0)
+
     def test_it_begins_from_start(self):
         text = "wanted line here\n" + "wanted line here\n"
         self.assertEqual(find(text, "wanted line here", 17), 33)
