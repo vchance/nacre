@@ -14452,6 +14452,100 @@ def run_full_volumes_alias(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def policy_stick_machine():
+    return dict(full_nvme_machine("x86-full-policy-stick", "full", "volumes",
+                                  "a policy that names a stick: starts with that stick, is refused without it, and with another stick of the same label"),
+                runner=run_policy_stick, c=True)
+
+
+def run_policy_stick(machine, name, log, timeout):
+    """One boot of `full` on a pool that holds Lua and a policy naming the alias `photos`, and two sticks of one label."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    one = usb_volume({"B.TXT": b"from the stick\n"}, label=b"My Stick", serial=0x1234ABCD)
+    other = usb_volume({"B.TXT": b"from the other\n"}, label=b"My Stick", serial=0x5678CDEF)
+    called, called_other = volume_name("MY-STICK", one), volume_name("MY-STICK", other)
+    sticks = {"one": stick_disk(one), "other": stick_disk(other)}
+    images = {what: os.path.join(OUT, f"stick-{what}-{name}.img") for what in sticks}
+    for what, data in sticks.items():
+        with open(images[what], "wb") as f:
+            f.write(data)
+        machine = dict(machine, command=machine["command"] + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
+    policy = ("[permissions]\nfs.read = [\"/tool.lua\", \"photos:B.TXT\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
+    files = {"bin/lua": lua_elf(), "tool.lua": b"print('hello')\nos.exit(7)\n", "etc/stick.toml": policy, "out/first": b""}
+    problems = []
+
+    def script(b):
+        served = [1]
+
+        def unplug(ident):
+            gone = len(b.lines(USB_GONE))
+            b.monitor.command(f"device_del {ident}")
+            b.until(USB_GONE, gone + 1)
+            time.sleep(1)
+            b.idle()
+
+        def plug(ident, what):
+            b.monitor.command(f"device_add usb-storage,id={ident},drive={what},bus=usb.0,port=1,removable=on")
+            served[0] += 1
+            b.until(FULL_NVME_SERVED, served[0])
+            time.sleep(3.5)
+            b.idle()
+
+        def once(line, *expected):
+            text = b.ended(b.start(line))
+            if missing := [e for e in expected if e not in text]:
+                raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+
+        b.unnamed = False
+        b.answered("volumes", "Nacre pool, virtio disk")
+        unplug("main")
+        plug("s1", "one")
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        b.answered("policy allow /etc/stick.toml /bin/lua", "photos = ", "plugged in now",
+                   "a full copy of it cannot be told apart from it", "allow it from now on, without asking? y/n ")
+        b.answered("y", "/bin/lua is allowed its policy")
+        once("run /bin/lua /tool.lua", "lua runs with its policy: read /tool.lua, read photos:B.TXT", "hello", "exited with code 7")
+        b.answered("policy list", "photos = ", "plugged in now")
+        # Without the stick: in words, and nothing started.
+        unplug("s1")
+        b.answered("run /bin/lua /tool.lua", "photos is not plugged in")
+        b.answered("policy list", "photos is not plugged in", "not plugged in")
+        # Another stick, with the same label, which `photos` is then made to mean.
+        plug("s2", "other")
+        b.answered("run /bin/lua /tool.lua", "photos is not plugged in")
+        b.answered("unalias photos", "photos dropped")
+        b.answered(f"alias photos {called_other}", f"photos is {called_other}")
+        b.answered("run /bin/lua /tool.lua", "photos is another stick than the one that was allowed")
+        b.answered("policy list", "photos is another stick than the one that was allowed")
+        once("run --bare --read /tool.lua /bin/lua /tool.lua", "hello", "exited with code 7")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        posix_pool(disk, files)
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+        except OSError as error:
+            problems.append(str(error))
+            said = log_text(log)
+        if PANIC.search(said):
+            problems.append(f"saw '{PANIC.search(said).group(0)}'")
+        problems += host_check(disk)
+        for what, data in sticks.items():
+            with open(images[what], "rb") as f:
+                if f.read() != data:
+                    problems.append(f"the stick {what} was written")
+    finally:
+        for image in images.values():
+            os.remove(image)
+    os.remove(disk)
+    return said, problems
+
+
 def full_volumes_copy_machine():
     return dict(full_nvme_machine("x86-full-volumes-copy", "full", "volumes",
                                   "`copy` within the pool, never onto itself; `default` and what it refuses; a copy "
@@ -15284,6 +15378,7 @@ def full_machines():
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
+        policy_stick_machine(),
         full_volumes_copy_machine(),
         full_volumes_run_machine(),
     ]

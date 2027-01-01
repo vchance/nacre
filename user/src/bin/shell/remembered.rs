@@ -172,6 +172,9 @@ impl Jobs {
         if let Some(before) = before.filter(|before| !list.names(before)) {
             let _ = storage::discard(FILES, SHELLS, &copy_of(&before));
         }
+        // The list was read whole: a copy that it does not name is a power cut's, or an allow that did not end.
+        let named: Vec<String> = list.entries.iter().map(|entry| copy_of(&entry.copy)).collect();
+        let _ = storage::discard_where(FILES, SHELLS, &|name| is_copy(name) && !named.iter().any(|kept| kept == name));
         let at = printable(&allowing.key);
         self.say_line(format_args!("{at} is allowed its policy: run {at} uses it, and says so. policy list shows it, policy remove {at} takes it back"))
     }

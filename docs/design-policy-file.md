@@ -290,7 +290,7 @@ starting.
 - **Failures.** A list that cannot be read: each start says it and goes on with the console alone; `policy allow` and
   `policy remove` refuse until `policy remove all` sets it aside as `policies.damaged`. The copy is written before the
   list, and the list is replaced whole or not at all, so a power cut leaves at most a copy that nothing names, which
-  `policy remove all` sweeps. A full or read-only pool refuses the allow, and writes nothing that matters.
+  the next `policy allow` (which has read the list whole) or `policy remove all` sweeps. A full or read-only pool refuses the allow, and writes nothing that matters.
 - **Tests.** The list: a round trip, damage at every byte, bit and cut, the rules of the lines, the limits, and a fixed
   library list that `seal` and `unseal` still write and read byte for byte. The boot `x86-full-policy-allow` allows,
   restarts, starts plain, is refused with a changed program, and removes; with a damaged list. **Not tried in a boot:** a remembered policy
