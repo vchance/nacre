@@ -535,7 +535,20 @@ width, height, pixels per line and bytes, both times in microseconds, and the
 copy's rate. The source of the copy is one row held in memory, as the console has
 no room for a picture of the screen's size: the figure is how fast the screen
 takes pixels, not how fast a large picture is read. The two add one screen's
-write to the start.
+write to the start. It is **one measurement** per start, taken while other
+programs are starting: if it looks odd, start twice and compare.
+
+**With a desktop** (`full-desk`, `docs/design-ui.md` stage 1). The top two
+lines of text of the console's part are the console's own: the face shown
+(`text` or `space`) and who gets the keys, `keys: Nacre` or `keys: program
+"name"`; the text is below, two lines fewer. **Ctrl-\\** always ends at the
+text, and no program reads it there; for the terminal it does what Ctrl-] does.
+**Ctrl-]** typed on the screen's keyboard while the shell waits at its prompt
+goes to the screen program's picture; otherwise it is as everywhere. In the
+picture no key typed on the screen's keyboard but Ctrl-\\ does anything. The
+serial port shows the text throughout. The shell of that kernel gives up on a
+call to the file service after 150 s, and then says of a change that it may or
+may not be on the disk.
 
 **Scrollback** (screen only; a serial terminal has its own, and the kernel's
 strip has none). A line that scrolls off the top of the console's part is kept

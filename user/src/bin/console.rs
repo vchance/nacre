@@ -284,8 +284,8 @@ struct Screen {
     times: [u64; 2],
 }
 
-/// One line's worth of pixels in memory, the source of the copy that is timed:
-/// all black, so that nothing is seen of it.
+/// The source of the copy that is timed: 1024 pixels in memory, repeated
+/// across a line, all black, so that nothing is seen of it.
 static SOURCE: [u32; 1024] = [0; 1024];
 
 /// The most of a screen that is mapped: a larger one is left alone.
