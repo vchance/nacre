@@ -541,7 +541,7 @@ struct Jobs {
     log: Option<nacre_klog::Reader>,
     /// What a policy gives the program that `launch` is to start: with it, that
     /// is shown and asked about first.
-    if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some() || showing.remembered.is_some()): Option<policy::Showing>,
+    showing: Option<policy::Showing>,
     /// The list of allowed policies as a plain start of a program found it, when the program's path was not on it: for the one that says
     /// where the same file is allowed (`remembered.rs`).
     policy_seen: Option<(nacre_linker::policies::Policies, alloc::string::String)>,
@@ -2472,7 +2472,7 @@ impl System for Jobs {
                     }
                     nacre_start::wasm::File::Plain { component: true } => {
                         // Until the policy names the runner that is started (T4), a permission is not remembered for a .wasm: it is asked each time.
-                        if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some()) {
+                        if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some() || showing.remembered.is_some()) {
                             return Err(shell.cannot(format_args!(
                                 "a permission is not remembered for a .wasm yet: its policy does not name the runner that is started, so it is asked each time: use run --policy FILE instead of policy allow"
                             )));

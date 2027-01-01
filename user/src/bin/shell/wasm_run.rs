@@ -1,6 +1,4 @@
-            // Only the files of this Nacre are kept: those of another are of no use (their hash is not the image's).
-            let keep = [runner_path(&runner), translator_path(&translator)];
-            let _ = storage::discard_where(FILES, DIR, &|name| name.starts_with(PREFIX) && !keep.iter().any(|path| path.ends_with(name)));//! `run tool.wasm`: a raw WebAssembly file, translated on its first start and the result kept (`docs/design-wasm-direct.md`).
+//! `run tool.wasm`: a raw WebAssembly file, translated on its first start and the result kept (`docs/design-wasm-direct.md`).
 //!
 //! The order is the design's (section 2): every refusal that needs no work first; then the person's yes (the policy question, if there
 //! is one, which `launch` asks before it calls [`Jobs::translation_of`]); then the store; then, on a miss, the translator, in the place the
@@ -293,9 +291,9 @@ impl Jobs {
             }
         }
         if put > 0 {
-            // Those of another Nacre are of no use.
+            // Only the files of this Nacre are kept: those of another are of no use (their hash is not the image's).
             let keep = [runner_path(&runner), translator_path(&translator)];
-            let _ = storage::discard_where(FILES, DIR, &|name| (name.starts_with("run-") || name.starts_with("tr-")) && !keep.iter().any(|path| path.ends_with(name)));
+            let _ = storage::discard_where(FILES, DIR, &|name| name.starts_with(PREFIX) && !keep.iter().any(|path| path.ends_with(name)));
         }
         Ok(put)
     }
