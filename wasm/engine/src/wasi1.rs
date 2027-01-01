@@ -12,7 +12,7 @@
 //! - Rights bits only narrow: a descriptor has what its folder and its open allow, and `fd_fdstat_set_rights` can take bits away and
 //!   never add any. What a guest asks for in `path_open` widens nothing (the folder decides), except that asking to write in a folder
 //!   given for reading is `rofs`, and truncating needs the right to set the size.
-//! - Not given, and said plainly: the time of day and random numbers (`notsup`, and one line to the person at the first ask), the CPU clocks, sockets,
+//! - Not given, and said plainly: the time of day (`notsup`, and one line to the person at the first ask), the CPU clocks, sockets,
 //!   links, and the setting of times. Times in a `filestat` are 0: not known.
 //! - Nothing is pretended: standard input is taken as always ready by `poll_oneoff` (its read then waits), and the directory listing
 //!   has no `.` and `..`.
@@ -125,8 +125,9 @@ pub struct Io {
     pub input: fn(&mut [u8]) -> Option<usize>,
     /// The monotonic clock, in nanoseconds.
     pub now: fn() -> u64,
-    /// Fills the buffer with good random numbers (used only if [`RANDOM_GIVEN`]).
-    pub random: fn(&mut [u8]),
+    /// Fills the whole buffer from Nacre's real generator and says `true`, or says `false` (the buffer may then hold anything and is not
+    /// used): there is no weaker source to fall back on, and it must never give numbers that can be guessed.
+    pub random: fn(&mut [u8]) -> bool,
     /// One line for the person, on its own line (the console's line is cleaned first).
     pub notice: fn(&str),
 }
@@ -318,8 +319,8 @@ pub struct Host {
     told_random: bool,
 }
 
-/// Whether `random_get` gives numbers (see [`Host::random_get`]).
-pub const RANDOM_GIVEN: bool = false;
+/// Whether `random_get` gives numbers (see [`Host::random_get`]): the owner's decision of 2027-01-01 is that every program gets real ones.
+pub const RANDOM_GIVEN: bool = true;
 const MONOTONIC: u32 = 1;
 const ABSTIME: u16 = 1;
 const APPEND: u32 = 1;
@@ -447,21 +448,22 @@ impl Host {
     }
 
     /// WASI 0.1 promises good random numbers here, and a module cannot tell a predictable answer from a good one: a key made with one would
-    /// be guessable. No program may be given the real generator yet (stage 2 of the permission file is not approved), so the answer is
-    /// `notsup`, and one line to the person at the first ask. If the owner decides that programs may have it, this is the place to change:
-    /// set [`RANDOM_GIVEN`] and give [`Io::random`] the generator.
+    /// be guessable. The owner decided (2027-01-01) that every program is given the real generator, and only that: the pointer is checked
+    /// first, the request is served whole or not at all (`io`), and if there is no generator or it fails the answer is an error and one
+    /// line to the person at the first time, never weaker numbers.
     pub fn random_get(&mut self, m: &mut Mem, buf: u32, len: u32) -> R {
         let bytes = m.get_mut(buf, len)?;
-        if !RANDOM_GIVEN {
-            if !self.told_random {
-                self.told_random = true;
-                let line = alloc::format!("{}: this program asked for random numbers, which no program is given yet", self.io.name);
-                (self.io.notice)(&line);
-            }
-            return Err(e::NOTSUP);
+        if RANDOM_GIVEN && (self.io.random)(bytes) {
+            return Ok(());
         }
-        (self.io.random)(bytes);
-        Ok(())
+        // Not a byte of what was written may be kept: a module that ignores the error must not read what is there as random.
+        bytes.fill(0);
+        if !self.told_random {
+            self.told_random = true;
+            let line = alloc::format!("{}: this program asked for random numbers, and Nacre has no generator ready to give them", self.io.name);
+            (self.io.notice)(&line);
+        }
+        Err(e::IO)
     }
 
     pub fn sched_yield(&mut self) -> R {

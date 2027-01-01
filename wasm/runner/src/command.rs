@@ -63,9 +63,14 @@ pub fn arguments(start: Option<&nacre_start::Start<'_>>, name: &str) -> Result<V
     }
 }
 
-/// `random_get` is not given (`nacre_wasm_engine::Wasi1` answers `notsup`), so this is never called: there is no generator that a
-/// program may be given yet. It fills nothing, so that a change of that answer cannot hand out predictable numbers by mistake.
-fn no_generator(_: &mut [u8]) {}
+/// Nacre's generator, the only source of `random_get` (the owner's decision of 2027-01-01): the whole buffer, or `false`. The capability is
+/// the read-only capability in the slot `abi::boot::ENTROPY_SLOT` (2; the runner does not depend on `abi`, and the shell gives it that slot
+/// when it starts the runner). With none, or a generator that is not seeded, this fails and nothing weaker is given.
+const ENTROPY_SLOT: u64 = 2;
+
+fn generator(out: &mut [u8]) -> bool {
+    nacre_rt::entropy::fill(ENTROPY_SLOT, out).is_ok()
+}
 
 /// One line for the person, on a line of its own (what the module wrote is cleaned away first), and escaped.
 fn notice(line: &str) {
@@ -89,7 +94,7 @@ pub unsafe fn module_command(engine: &Engine, name: &str, module: &[u8], args: V
         err: console::sink,
         input: console::read,
         now: nacre_rt::clock,
-        random: no_generator,
+        random: generator,
         notice,
     };
     let host = match Wasi1::new(parts.0, parts.1, io) {

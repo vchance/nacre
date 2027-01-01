@@ -15,7 +15,7 @@ mod volume;
 mod wasi1;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use volume::{Entry, Errno, Root, Stat, Volume};
@@ -184,8 +184,16 @@ fn input(b: &mut [u8]) -> Option<usize> {
 fn now() -> u64 {
     NOW.load(SeqCst)
 }
-fn random(b: &mut [u8]) {
+/// The fake generator: what it fills is 7, and it fails while `NO_GENERATOR` is set. It counts what it was asked for.
+static NO_GENERATOR: AtomicBool = AtomicBool::new(false);
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+fn random(b: &mut [u8]) -> bool {
+    if NO_GENERATOR.load(SeqCst) {
+        return false;
+    }
+    DRAWN.fetch_add(b.len() as u64, SeqCst);
     b.fill(7);
+    true
 }
 fn notice(line: &str) {
     NOTICES.lock().unwrap().push(line.to_string());
@@ -548,13 +556,6 @@ fn the_time_of_day_and_what_is_not_given_are_said_plainly() {
     assert_eq!(h.proc_raise(99), Err(e::INVAL));
     assert_eq!(h.fd_fdstat_set_flags(1, 4), Err(e::NOTSUP));
     assert_eq!(h.fd_filestat_set_times(1), Err(e::NOTSUP));
-    // Random numbers are not given (no predictable ones in place of good ones): notsup, and one line at the first ask.
-    assert!(!wasi1::RANDOM_GIVEN);
-    assert_eq!(h.random_get(&mut Mem(&mut v), 0, 4), Err(e::NOTSUP));
-    assert_eq!(h.random_get(&mut Mem(&mut v), 0, 4), Err(e::NOTSUP));
-    assert_eq!(&v[..4], &[0; 4]);
-    assert_eq!(NOTICES.lock().unwrap().len(), 2);
-    assert!(NOTICES.lock().unwrap()[1].contains("random numbers"));
 }
 
 #[test]
@@ -615,6 +616,41 @@ fn polling_is_bounded() {
     NOW.store(3010, SeqCst);
     assert_eq!(h.poll_resume(&mut Mem(&mut v)), Ok(Polled::Done(1)));
     assert_eq!(u16::from_le_bytes(v[10_008..10_010].try_into().unwrap()), 0);
+}
+
+#[test]
+fn random_numbers_are_the_real_generator_whole_or_an_error() {
+    let _alone = alone();
+    let fake = Fake::new();
+    let mut h = host(&fake, &[]);
+    let mut v = vec![0u8; SIZE];
+    NOTICES.lock().unwrap().clear();
+    NO_GENERATOR.store(false, SeqCst);
+    DRAWN.store(0, SeqCst);
+    assert!(wasi1::RANDOM_GIVEN);
+    // Given whole, a large request too (more than a page, and all of a buffer that reaches the end of the memory).
+    assert_eq!(h.random_get(&mut Mem(&mut v), 100, 4), Ok(()));
+    assert_eq!(&v[100..104], &[7; 4]);
+    assert_eq!(h.random_get(&mut Mem(&mut v), 0, 60_000), Ok(()));
+    assert!(v[..60_000].iter().all(|b| *b == 7));
+    assert_eq!(h.random_get(&mut Mem(&mut v), (SIZE - 16) as u32, 16), Ok(()));
+    assert_eq!(h.random_get(&mut Mem(&mut v), 5, 0), Ok(()));
+    // The pointer is checked before a byte is drawn.
+    let before = DRAWN.load(SeqCst);
+    assert_eq!(h.random_get(&mut Mem(&mut v), (SIZE - 8) as u32, 16), Err(e::FAULT));
+    assert_eq!(h.random_get(&mut Mem(&mut v), 16, u32::MAX), Err(e::FAULT));
+    assert_eq!(DRAWN.load(SeqCst), before);
+    assert!(NOTICES.lock().unwrap().is_empty());
+    // No generator, or one that fails: an error (never weaker numbers), the buffer holds nothing, and one line to the person, once.
+    NO_GENERATOR.store(true, SeqCst);
+    v[200..216].fill(9);
+    assert_eq!(h.random_get(&mut Mem(&mut v), 200, 16), Err(e::IO));
+    assert_eq!(&v[200..216], &[0; 16]);
+    assert_eq!(h.random_get(&mut Mem(&mut v), 200, 16), Err(e::IO));
+    assert_eq!(NOTICES.lock().unwrap().len(), 1);
+    assert!(NOTICES.lock().unwrap()[0].contains("random numbers"));
+    NO_GENERATOR.store(false, SeqCst);
+    assert_eq!(h.random_get(&mut Mem(&mut v), 200, 16), Ok(()));
 }
 
 #[test]
