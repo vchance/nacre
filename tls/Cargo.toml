@@ -46,6 +46,7 @@ nacre-tls = { path = "nacre-tls" }
 nacre-rt = { path = "../rt" }
 nacre-tlswire = { path = "../tlswire" }
 nacre-net = { path = "../net" }
+nacre-nts = { path = "nacre-nts" }
 nacre-tls-provider = { path = "nacre-tls-provider" }
 
 # The repository's release profile (Cargo.toml in the root), because programs are built

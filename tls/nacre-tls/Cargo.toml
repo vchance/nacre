@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 nacre-tls-provider.workspace = true
-nacre-nts = { path = "../nacre-nts" }
+nacre-nts.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true
