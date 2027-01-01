@@ -372,6 +372,66 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
     Ok(at)
 }
 
+/// `eject NAME`: the Pearl stick of that name is made safe to remove (`docs/design-pearl-sticks.md` 7.1, (b) 2). Asked round by round: the root task
+/// answers "working" until the stick's file service has made it safe, and the interrupt key ends the waiting alone (what was asked goes on).
+pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    use nacre_stick::client::Ejecting;
+    held.load(sources, out)?;
+    stopped(interrupt)?;
+    let there = ask_all(sources, interrupt)?;
+    let at = which(sources, held, &there, typed, "", out)?;
+    if there.pearl != Some(at) {
+        if at == 0 && there.pool {
+            writeln!(out, "{typed}: is the pool, which is put away by off")?;
+        } else {
+            writeln!(out, "{typed}: is not a Pearl stick: this kind of stick is read, and is safe to remove as it is")?;
+        }
+        return Err(Failure::Reported);
+    }
+    let Some(endpoint) = sources.stick else {
+        writeln!(out, "{typed}: there is no stick to ask")?;
+        return Err(Failure::Reported);
+    };
+    let until = user::clock().saturating_add(EJECT_WAIT_NS);
+    loop {
+        match user::stick::eject(endpoint) {
+            Ok(Ejecting::Working) => {}
+            Ok(Ejecting::Safe { lost: false }) => {
+                writeln!(out, "safe to remove {typed}; wait a few seconds before plugging it in again")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Safe { lost: true }) => {
+                writeln!(out, "{typed} can be removed; the last changes to it were lost")?;
+                return Ok(());
+            }
+            Ok(Ejecting::Lost) => {
+                writeln!(out, "{typed}: changes to it were lost, and it is NOT safe to remove; type eject {typed} again to remove it all the same")?;
+                return Err(Failure::Reported);
+            }
+            Ok(Ejecting::Not) => {
+                writeln!(out, "{typed}: NOT safe to remove: it could not be made safe, and is still served")?;
+                return Err(Failure::Reported);
+            }
+            Err(error) => {
+                writeln!(out, "{typed}: NOT ejected: {}", error.say())?;
+                return Err(Failure::Reported);
+            }
+        }
+        stopped(interrupt)?;
+        if user::clock() >= until {
+            writeln!(out, "{typed}: NOT safe to remove yet: it takes too long; type eject {typed} to ask again")?;
+            return Err(Failure::Reported);
+        }
+        if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
+    }
+}
+
+/// How long the shell asks for an eject, and how long it waits between two asks.
+const EJECT_WAIT_NS: u64 = 60_000_000_000;
+const EJECT_ROUND_NS: u64 = 200_000_000;
+
 /// Every volume that is there now, the pool first: to tell by identity which of them a remembered policy names.
 pub fn plugged(sources: Sources, interrupt: u64) -> Result<alloc::vec::Vec<Named>, Failure> {
     Ok(ask_all(sources, interrupt)?.known)

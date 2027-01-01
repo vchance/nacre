@@ -3120,6 +3120,12 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         done
     }
 
+    fn eject(&mut self, name: &str) -> Result<(), Refusal> {
+        let sources = self.sources();
+        let interrupt = self.interrupt;
+        self.with_names(|shell, names| volumes::eject(sources, names, name, interrupt, shell))
+    }
+
     fn has_clock(&self) -> bool {
         self.argument & WITH_CLOCK != 0
     }
