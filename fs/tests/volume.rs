@@ -996,3 +996,29 @@ fn a_full_list_of_changed_names_says_that_there_are_more() {
     assert_eq!(names(&mut fs, 3), (vec!["a".into(), "b".into(), "c".into()], Listed::All));
     assert_eq!(names(&mut fs, 4), (vec!["a".into(), "b".into(), "c".into()], Listed::All));
 }
+
+/// What the open transaction of a copy that did not finish leaves (`Incoming` aborts it, and then removes the temporary, whose earlier
+/// pieces it committed every 512 KiB: that part is the boot's, where the pieces are real): the file that was there is whole, nothing of the
+/// new one is, and the free blocks are what they were.
+#[test]
+fn an_aborted_copy_leaves_the_older_file_whole_and_the_free_blocks_as_they_were() {
+    let mut fs = fresh(2048);
+    let root = fs.root();
+    let old = pattern(7, 300_000);
+    with(&mut fs, Durability::Durable, |fs, t| {
+        let file = fs.create_file_with(t, &root, "big", 12)?;
+        fs.write(t, &file, 0, &old)
+    })
+    .unwrap();
+    let before = fs.info().free_blocks;
+    // Half of a larger file is written under a temporary name, then the transaction is given up.
+    let mut t = fs.begin();
+    let temporary = fs.create_file_with(&mut t, &root, ".incoming-big", 12).unwrap();
+    fs.write(&mut t, &temporary, 0, &pattern(9, 800_000)).unwrap();
+    fs.abort(t);
+    sound(&mut fs).unwrap();
+    assert_eq!(fs.info().free_blocks, before, "the aborted copy kept blocks");
+    assert!(fs.lookup(None, &root, ".incoming-big").is_err(), "a part of it stays");
+    let file = fs.lookup(None, &root, "big").unwrap();
+    assert_eq!(fs.read(None, &file, 0, old.len()).unwrap(), old);
+}

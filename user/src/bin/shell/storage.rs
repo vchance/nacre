@@ -862,11 +862,19 @@ pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static
     Ok((memory, into))
 }
 
-/// Copies the file at `from` to `to`, both of the pool behind `grant`, as a
-/// copy from a stick does: whole, or what was there stays.
-pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
-    let mut source = open(grant)?;
-    let v = super::volumes::prefix(&mut source, grant);
+/// Copies the file at `from` of the file service behind `source` to `to` on the one behind `grant`, whole, or what was there stays. They
+/// are one service for a copy within the pool, and two for a copy from a Pearl stick (`source` is its grant, `grant` the pool's): the
+/// rules that keep a file from being its own copy are for one service alone.
+pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    let one_service = source == grant;
+    // The pool's name is asked for before the source is opened: a failure of it leaves nothing open.
+    let pool = if one_service { None } else { Some(prefix(grant)?) };
+    let mut source_session = open(source)?;
+    let v_from = super::volumes::prefix(&mut source_session, source);
+    let mut source = source_session;
+    let v = pool.unwrap_or_else(|| v_from.clone());
+    // Who a failure is said for: the source until the first thing is asked of the destination.
+    let mut on_source = true;
     let done = (|| {
         let file = source.lookup(ROOT_HANDLE, 0, from).map_err(said)?;
         let stat = source.stat(file, 0).map_err(said)?;
@@ -875,11 +883,11 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
         }
         let (folder, name) = to.place(from);
         let (parent, own) = split(from);
-        if (folder, name) == (parent, own) {
+        if one_service && (folder, name) == (parent, own) {
             return Err(Failure::Said("that is the file itself"));
         }
         // It would be taken away to make room for what is copied.
-        if folder == parent && own.strip_prefix(PREFIX) == Some(name) {
+        if one_service && folder == parent && own.strip_prefix(PREFIX) == Some(name) {
             return Err(RESERVED);
         }
         // Asking what the pool is and looking the file up took calls: nothing
@@ -887,6 +895,7 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted"));
         }
+        on_source = false;
         let mut incoming = match Incoming::start_marked(folder, name, grant, stat.marks & mark::NO_HISTORY) {
             Err(Failure::Kept) => return Err(say_kept(out, &v, folder, name)),
             started => started?,
@@ -899,9 +908,10 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
             let failed = if wait_until(interrupt, 0, 0).is_ok() {
                 Failure::Said("interrupted")
             } else {
+                on_source = true;
                 match source.read(file, 0, offset, &mut piece) {
                     Ok(0) => Failure::Said("the file is shorter than it said"),
-                    Ok(got) => match incoming.write(&piece[..got]) {
+                    Ok(got) => match { on_source = false; incoming.write(&piece[..got]) } {
                         Ok(()) => {
                             offset += got as u64;
                             if offset < stat.size && user::clock().saturating_sub(said_at) >= PROGRESS_NS {
@@ -922,7 +932,7 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
             return Err(failed);
         }
         incoming.finish()?;
-        write!(out, "copied {offset} bytes from {v}")?;
+        write!(out, "copied {offset} bytes from {v_from}")?;
         print_bytes(out, from.as_bytes(), false)?;
         write!(out, " to {v}")?;
         if !folder.is_empty() {
@@ -934,7 +944,7 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
         Ok(())
     })();
     let _ = source.close();
-    done.map_err(|failure| super::stick::said_on(out, &v, failure))
+    done.map_err(|failure| super::stick::said_on(out, if on_source { &v_from } else { &v }, failure))
 }
 
 /// The pool, whose files are saved to a stick, read a piece at a time.

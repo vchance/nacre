@@ -2151,7 +2151,6 @@ const ACROSS: &str = "rename is within one volume: copy it, look at the copy, th
 /// nothing is written to it.
 const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: programs cannot be started from a Pearl stick or be given its folders; read its files with files and show";
 const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
-const PEARL_COPY: &str = "not yet: files cannot be copied from a Pearl stick; read them with show";
 
 impl Jobs {
     fn sources(&self) -> volumes::Sources {
@@ -2403,8 +2402,12 @@ impl Jobs {
         self.unstopped()?;
         let interrupt = self.interrupt;
         match place {
-            Place::Pearl { .. } => Err(Refusal::Said(PEARL_COPY)),
-            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, interrupt, shell)),
+            // Read through the stick's own file service, written through the pool's: two grants, and nothing is written to the stick.
+            Place::Pearl { .. } => match user::stick::grant() {
+                Some(stick) => self.attended(|shell| storage::copy(from.path, to, stick, FILES, interrupt, shell)),
+                None => Err(Refusal::Said("that stick is not served now: see volumes")),
+            },
+            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, FILES, interrupt, shell)),
             Place::Stick { called, session } => {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }

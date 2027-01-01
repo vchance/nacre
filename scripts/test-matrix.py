@@ -7299,7 +7299,7 @@ def run_made_stick(machine, name, log, timeout):
 
 # PS2a (docs/design-pearl-sticks.md 5): a stick that `nacre-fs mkstick` made, with a file put in its Pearl partition on the host, is
 # plugged into the running `full` kernel as a data stick, which is an image file on the runner. The shell lists it as a Pearl volume,
-# lists its folder and shows a file; what would write to it, copy from it or run from it is refused; pulled, it is gone. The image is
+# lists its folder and shows a file; what would write to it is refused, and a copy from it goes to the pool (a copy cut off by pulling the stick leaves the older file whole); pulled, it is gone. The image is
 # the same byte for byte after the boot, and its partition passes `nacre-fs check` before and after.
 PEARL_READ_TEXT = b"read from a Pearl stick\n"
 
@@ -7308,7 +7308,7 @@ def pearl_read_machine():
     machine = full_stick_machine("x86-full-pearl-read", "full", "")
     return dict(machine, runner=run_pearl_read,
                 note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
-                     "writing, copying from it and running from it are refused; pulled, it is gone; the image is not changed")
+                     "writing is refused, copying from it goes to the pool and one cut off by pulling the stick leaves nothing; pulled, it is gone; the image is not changed")
 
 
 def run_pearl_read(machine, name, log, timeout):
@@ -7338,6 +7338,12 @@ def run_pearl_read(machine, name, log, timeout):
     put = subprocess.run([NACRE_FS, "put", cut, "hello.txt", text], capture_output=True, text=True)
     if put.returncode != 0:
         return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    # A file of 6 MiB, which a copy takes several seconds to read when the stick is slow: a stick pulled in the middle of it.
+    with open(text, "wb") as f:
+        f.write(random.Random(5).randbytes(6 << 20))
+    put = subprocess.run([NACRE_FS, "put", cut, "big.bin", text], capture_output=True, text=True)
+    if put.returncode != 0:
+        return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
     with open(cut, "rb") as source, open(made, "r+b") as out:
         out.seek(partition[0])
         out.write(source.read())
@@ -7358,8 +7364,11 @@ def run_pearl_read(machine, name, log, timeout):
     command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
-        # Not a snapshot: what QEMU wrote to it would be in the file, and the hash below would say so.
-        "-drive", f"if=none,id=pearl,format=raw,file={made}",
+        # Not a snapshot: what QEMU wrote to it would be in the file, and the hash below would say so. Read at 1 MiB a second, and a
+        # `-blockdev` (which stays when the device is pulled).
+        "-object", "throttle-group,id=slowpearl,x-bps-read=1048576",
+        "-blockdev", f"driver=file,node-name=pearlfile,filename={made}",
+        "-blockdev", "driver=throttle,node-name=pearl,throttle-group=slowpearl,file=pearlfile",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
     ]
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
@@ -7397,7 +7406,7 @@ def run_pearl_read(machine, name, log, timeout):
 
             monitor = Monitor(path, process)
 
-            def answered(line, expected):
+            def answered(line, expected, absent=()):
                 mark = len(output())
                 serial(line + "\r")
                 prompt_after(output, wait, serial, mark, line)
@@ -7405,6 +7414,9 @@ def run_pearl_read(machine, name, log, timeout):
                 missing = [e for e in expected if e not in said]
                 if missing:
                     raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
                 return said
 
             until(r"files: opened a pool .* sessions at most.*$")
@@ -7424,13 +7436,34 @@ def run_pearl_read(machine, name, log, timeout):
             volume = volume.rstrip(":") + ":"
             answered(f"files {volume}", ["hello.txt"])
             answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
-            answered(f"copy {volume}hello.txt copied.txt", ["Pearl stick"])
+            # A copy from the stick goes to the pool: read through the stick's service, written through the pool's.
+            answered(f"copy {volume}hello.txt copied.txt", ["copied ", "bytes from"], absent=("Pearl stick cannot",))
+            answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered(f"copy {volume}missing.txt other.txt", [volume.rstrip(":"), "no such file or folder"], absent=("copied ",))
+            answered("files", ["copied.txt"], absent=("other.txt",))
+            answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
             answered(f"run {volume}hello.txt", ["Pearl stick"])
+            # A copy of 6 MiB, with an older file of the name in the pool, cut off by pulling the stick after its first progress line
+            # (the stick is read at 1 MiB a second, and a line comes every 2 s): the older file stays whole, and no part of the new one does.
+            line = f"copy {volume}big.bin copied.txt"
+            mark = len(output())
             gone = len(lines_found(USB_GONE, whole()))
+            serial(line + "\r")
+            until(r"\d+ of 6144 KiB$")
             monitor.command("device_del pearl")
             until(USB_GONE, gone + 1)
+            prompt_after(output, wait, serial, mark, line)
+            cut = output()[mark:]
+            after = cut.split(" KiB", 1)[1] if " KiB" in cut else ""
+            if "copied " in cut.replace(line, "") or volume.rstrip(":") not in after:
+                raise OSError(f"the cut copy was not said as an error of the stick: {cut[-500:]!r}")
             time.sleep(3.5)
+            answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered("files", ["copied.txt"], absent=(".incoming-", "big.bin"))
             answered(f"files {volume}", ["no volume"])
+            answered(f"copy {volume}hello.txt again.txt", ["no volume"], absent=("copied ",))
+            answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered("files", [], absent=("again.txt",))
         except OSError as error:
             problems.append(str(error))
         finally:
