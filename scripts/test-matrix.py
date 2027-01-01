@@ -10566,7 +10566,7 @@ def sweep_said(text):
     """What each `run --mem NM` of the sweep of jaq said: `ok` with the answer, or the first words."""
     said = []
     for m in SWEEP:
-        part = text.split(f"run --mem {m}M --read /in /bin/tools/jaq.cwasm -n \"1 + 2\"", 1)
+        part = text.split(f"run --mem {m}M --read /in /bin/tools/jaq.cwasm -M -n \"1 + 2\"", 1)
         if len(part) < 2:
             said.append(f"--mem {m}M: not run")
             continue
@@ -10624,7 +10624,7 @@ def run_wasm_tools(machine, name, log, timeout):
     large = machine.get("large_shell")
     if large:
         # On the shell of 64 MiB jaq runs. What --mem it needs is measured here: the same small program with each of these, and the log says which ran.
-        jaq = "run --read /in /bin/tools/jaq.cwasm"
+        jaq = "run --read /in /bin/tools/jaq.cwasm -M"  # -M: no colour codes between the bytes of an answer
         at = lambda megabytes: jaq.replace("run ", f"run --mem {megabytes}M ")
         commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
                     f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP]
