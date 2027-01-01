@@ -7533,7 +7533,7 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
             # A rename is within one volume, whatever the two names are: each refused one leaves both files under their old names. The built-in drive's own
             # name for the second name of a file of the pool is the same volume, and goes through.
-            drive = next((l.split()[0].rstrip(":") for l in unmarked(listed).splitlines() if l.split() and "Pearl" not in l and "volume" not in l.lower()), None)
+            drive = next((l.split()[0].rstrip(":") for l in unmarked(listed).splitlines() if "Nacre pool" in l), None)
             if not drive:
                 raise OSError(f"no drive name in the listing: {listed[-400:]!r}")
             for line in (f"rename copied.txt {volume}r.txt", f"rename {volume}hello.txt h2.txt", f"rename {volume}hello.txt {volume}h3.txt"):
