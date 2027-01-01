@@ -65,6 +65,8 @@ mod translation;
 mod wasm_run;
 #[path = "shell/waiting.rs"]
 mod waiting;
+#[path = "shell/undo.rs"]
+mod undo;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -513,6 +515,8 @@ struct Jobs {
     stale_on_stick: alloc::vec::Vec<u64>,
     /// The grants of ended programs on a Pearl stick's file service.
     stale_on_pearl: alloc::vec::Vec<u64>,
+    /// What runs that may write are remembered by (`shell/undo.rs`).
+    runs: undo::Runs,
     /// How many of `jobs` are used.
     running_most: usize,
     /// The last number given.
@@ -987,14 +991,21 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
-                if job.pearl {
-                    self.stale_on_pearl.extend(job.folders);
-                } else {
-                    self.stale.extend(job.folders);
-                }
+                let before = self.runs.ended(job.number);
                 self.stale_on_stick.extend(job.on_stick);
+                // Gone from the jobs before its run is looked at, which takes
+                // a while.
                 self.jobs[place] = None;
                 self.ended += 1;
+                if job.pearl {
+                    self.stale_on_pearl.extend(job.folders);
+                } else if let Some(grant) = job.folders {
+                    // Its grant is taken away by what asks it who else wrote.
+                    let gone = before.filter(|_| !self.off.files_off()).is_some_and(|before| self.run_ended(job.number, before, grant));
+                    if !gone {
+                        self.stale.push(grant);
+                    }
+                }
             }
         }
         self.ungrant();
@@ -1405,6 +1416,7 @@ impl Jobs {
         nettime::make_room();
         // Taken whether or not it starts: what was read for one run is not shown of another.
         let (input, output) = core::mem::take(&mut self.next_io);
+        let before = self.runs.next.take();
         let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
         let (domain, budget, status) = self.start(start, notes).inspect_err(|_| {
             self.failed += 1;
@@ -1414,6 +1426,11 @@ impl Jobs {
         })?;
         self.number += 1;
         self.started += 1;
+        if start.folders.is_some_and(|folders| !folders.pearl)
+            && let Some(before) = before
+        {
+            self.runs.going.push((self.number, before));
+        }
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
@@ -1478,6 +1495,7 @@ impl Jobs {
     ) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
         let mut left = storage::HANDED_MOST;
+        self.runs.next = None;
         // Said before anything is looked at.
         if launch.writes != 0
             && let Some(why) = console::shell::write_refusal(cfg!(feature = "never-format"), WRITE_IN_THE_WRITING_BUILD)
@@ -1599,6 +1617,13 @@ impl Jobs {
                 showing.store = (launch.writes != 0).then_some(space);
             }
             let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
+            // After the grant, which notes others from now, and before the start.
+            if launch.writes != 0 {
+                self.runs.next = self.attended(|_| undo::before(&there));
+                if self.runs.next.is_none() {
+                    println!("shell: what this run changes will not be remembered");
+                }
+            }
             *folders = Some(Folders { capability, number, paths: opened_as, pearl: false });
         }
         if let Some((_, _, called, volume, path)) = pearl_folders.first() {
@@ -3014,6 +3039,16 @@ impl System for Jobs {
         self.attended(|shell| shell.file_watched(command))
     }
 
+    fn changes(&mut self, run: Option<u32>) -> Result<(), Refusal> {
+        self.files_there()?;
+        self.changes_of(run)
+    }
+
+    fn undo(&mut self, run: Option<u32>) -> Result<(), Refusal> {
+        self.files_there()?;
+        self.undo_of(run)
+    }
+
     fn access(&mut self) -> Result<(), Refusal> {
         // One that ended by itself is not running.
         self.reap();
@@ -3305,6 +3340,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         stale: alloc::vec::Vec::new(),
         stale_on_stick: alloc::vec::Vec::new(),
         stale_on_pearl: alloc::vec::Vec::new(),
+        runs: Default::default(),
         running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
         faults,

@@ -40,6 +40,10 @@ keep <file>          it cannot be removed or replaced, and no version of it
                      may write above its folder can still rename the folder
                      and put another file at the old path; the kept one stays
                      whole under the new
+changes [run]        what a run changed in what it was given to write
+undo [run]           put that back, after asking. It is undo and not a trial:
+                     what a program sent over the network or copied elsewhere
+                     stays. The last 8 runs are remembered until the next start
 access               what running programs were given, and how
                      in `files`, * is a file changed since it was made; one
                      that `copy`, `fetch` or `restore` replaced has none
@@ -178,6 +182,11 @@ pub enum Command<'a> {
     File(FileCommand<'a>),
     /// What running programs were handed of the files.
     Access,
+    /// What a run changed in what it was handed to write; without a number,
+    /// the last that changed something.
+    Changes(Option<u32>),
+    /// Put that back.
+    Undo(Option<u32>),
     Net(NetCommand<'a>),
     Date(DateCommand<'a>),
     /// `stick`, which is gone.
@@ -984,6 +993,17 @@ impl FileCommand<'_> {
     }
 }
 
+/// The number of a run, if the line has another word.
+fn run_number(words: &mut Words<'_>) -> Result<Option<u32>, ParseError> {
+    let Some(word) = words.next() else {
+        return Ok(None);
+    };
+    match word.parse() {
+        Ok(number) if word.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(number)),
+        _ => Err(ParseError::Number),
+    }
+}
+
 /// The number of a version, if the line has another word.
 fn version(words: &mut Words<'_>) -> Result<Option<u64>, ParseError> {
     let Some(word) = words.next() else {
@@ -1046,6 +1066,8 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         }
         "info" => Command::File(FileCommand::Info(ours(file(words.needed()?)?)?)),
         "access" => Command::Access,
+        "changes" => Command::Changes(run_number(&mut words)?),
+        "undo" => Command::Undo(run_number(&mut words)?),
         "keep" => {
             // `keep off` by itself keeps a file called off.
             let first = words.there()?;
@@ -1443,6 +1465,14 @@ pub trait System: Write {
     fn access(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Lists what a run changed.
+    fn changes(&mut self, _run: Option<u32>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
+    /// Puts back what a run changed.
+    fn undo(&mut self, _run: Option<u32>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Whether there is USB to ask for a stick.
     fn has_stick(&self) -> bool {
         false
@@ -1550,6 +1580,14 @@ pub fn execute(
         }
         Ok(Command::Access) => {
             let done = system.access();
+            outcome(system, done)
+        }
+        Ok(Command::Changes(run)) => {
+            let done = system.changes(run);
+            outcome(system, done)
+        }
+        Ok(Command::Undo(run)) => {
+            let done = system.undo(run);
             outcome(system, done)
         }
         Ok(Command::File(command)) => {

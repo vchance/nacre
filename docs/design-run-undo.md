@@ -105,7 +105,7 @@ Only a folder with no partner is walked as made or removed.
   removed: **replaced** (a save by writing anew and renaming over).
 
 Telling "removed" from "renamed" needs the arrivals first, so the walk takes two
-passes. Memory: only renames, moves and objects moved in are held (4,096; with
+passes. Memory: only renames, moves and objects moved in are held (1,024, to fit the shell's heap; with
 more, `undo` refuses and says why). Everything else is handled as the walk passes
 it, so `undo` does all changes however many, and `changes` prints the first 200
 and counts the rest.
@@ -132,14 +132,17 @@ does:
 1. **Removed folders** are made again, parents first.
 2. **Renames and moves** are renamed back, no copy, in whatever order frees the
    old names (so `a`→`b`→`c` works). A made file that holds a needed name is
-   removed here, and only such a one. A folder is moved back only if nothing in
-   it was changed since `e` **by anyone but this undo**; what is already back
-   does not count. Two files that exchanged names are each written with their
-   old content instead; such folders are left.
+   removed here, and only such a one, and only where `e` had it: one renamed
+   there since stays. A folder is moved back only if nothing in it was changed
+   since `e` **by anyone but this undo**; what is already back does not count.
+   Files that exchanged names (a ring of any length) are renamed in **one
+   transaction**, through hidden names, so a stop leaves all or none; a file
+   waiting for anything that does not itself wait is left, and so are folders in
+   a ring.
 3. **Changed** files (also after their move back), **replaced** and **removed**
-   files get the content of `b`.
-4. **Made files** are removed, last, and **none if anything of step 3 could not
-   be brought back** (no room, `b` given up, stopped).
+   files get the content of `b`. A file that keeps no versions is not replaced.
+4. **Made files** are removed, last, and **none if any rename back or content
+   of steps 1 to 3 was left**, whatever the reason.
 5. **Made folders** are removed, deepest first, only if empty by then.
 
 - **Each step looks and acts in one transaction** (`COMPARE` with `ONLY` in it,
