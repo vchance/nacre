@@ -398,7 +398,7 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
         match user::stick::eject(endpoint, repeat) {
             Ok(Ejecting::Working) => {}
             // The root task may be busy making the stick safe: the time this waits is its own.
-            Err(Error::Call(Failed::TimedOut)) if repeat => {}
+            Err(Error::Call(Failed::TimedOut)) => {}
             Ok(Ejecting::Safe { lost: false }) => {
                 writeln!(out, "safe to remove {typed}; wait a few seconds before plugging it in again")?;
                 return Ok(());
@@ -442,7 +442,7 @@ pub fn eject_served(endpoint: u64, interrupt: u64, out: &mut impl Write) -> Resu
     loop {
         match user::stick::eject(endpoint, asked) {
             Ok(Ejecting::Working) => asked = true,
-            Err(Error::Call(Failed::TimedOut)) if asked => {}
+            Err(Error::Call(Failed::TimedOut)) => asked = true,
             Ok(Ejecting::Safe { lost }) => {
                 let loss = if lost { "; the last changes to it were lost" } else { "" };
                 writeln!(out, "the stick is safe to remove{loss}")?;

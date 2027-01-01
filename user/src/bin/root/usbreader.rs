@@ -82,16 +82,19 @@ const OFTEN: [nacre_supervise::usbstick::Often; 2] = [
 #[cfg(feature = "stick-save")]
 const HEAR_NS: u64 = 120_000_000_000;
 
-/// How long root waits for a file service to make its stick safe. The call is made between two rounds of the shell's asking, so this holds
-/// the USB supervisor for no longer than that; a stick that nothing has written to answers at once.
+/// How long root gives a file service to make its stick safe, in all. Each pass of the supervisor waits for the answer for [`QUIESCE_ROUND_NS`] at
+/// most and then goes on supervising (`xhci`, the keyboard, the network adapter); the next pass asks again, which the service answers once its
+/// checkpoint is done (a repeated quiesce is safe: it makes durable what the pool holds).
 const QUIESCE_NS: u64 = 20_000_000_000;
+const QUIESCE_ROUND_NS: u64 = 300_000_000;
 
 /// Where an eject of the served stick stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Eject {
     Idle,
-    /// Asked: the supervisor makes it, at its next pass.
-    Asked,
+    /// Asked: the supervisor makes it, a pass after a pass. `started`: when the first pass began (0: not yet); `again`: this is the release of a
+    /// stick that lost changes.
+    Asked { started: u64, again: bool },
     /// Made: the answer the shell is given at its next ask.
     Done(Status, u64),
 }
@@ -493,9 +496,9 @@ impl Reports {
                 self.eject = Eject::Idle;
                 Some((status, words))
             }
-            Eject::Asked if serving => Some((Status::Working, 0)),
+            Eject::Asked { .. } if serving => Some((Status::Working, 0)),
             Eject::Idle if serving => {
-                self.eject = Eject::Asked;
+                self.eject = Eject::Asked { started: 0, again: false };
                 Some((Status::Working, 0))
             }
             _ => {
@@ -519,18 +522,30 @@ impl Reports {
     /// ended (the driver first, then the port turned off), and the shell is told at its next ask that it can be removed.
     #[inline(never)]
     pub(super) fn eject(&mut self, running: &mut Running) -> bool {
-        if self.eject != Eject::Asked {
+        let Eject::Asked { mut started, mut again } = self.eject else {
             return false;
-        }
+        };
         let place = running.place;
         let Some(grants) = running.pearl else {
             self.eject = Eject::Idle;
             return false;
         };
-        let again = core::mem::take(&mut self.eject_lost);
+        if started == 0 {
+            started = clock();
+            again = core::mem::take(&mut self.eject_lost);
+        }
         let generation = if again { 0 } else { nacre_files::attach::first_generation(running.pearl_instance) };
-        let found = quiesce(grants, generation);
+        let mut found = quiesce(grants, generation);
+        if matches!(found, Quiesce::Busy) {
+            if clock().saturating_sub(started) < QUIESCE_NS {
+                // The service is in a checkpoint: the supervisor goes on with the rest and asks again at its next pass.
+                self.eject = Eject::Asked { started, again };
+                return false;
+            }
+            found = Quiesce::Failed;
+        }
         let (status, lost, end) = match found {
+            Quiesce::Busy => unreachable!(),
             Quiesce::Safe(how) => {
                 println!("root: usb: port {place}: the stick's file service is made safe: {how}");
                 (Status::Ejected, u64::from(again), true)
@@ -702,6 +717,8 @@ enum Quiesce {
     Lost,
     /// Nothing was made: the service did not answer or refused.
     Failed,
+    /// The service did not answer within one round: it is making a checkpoint.
+    Busy,
 }
 
 /// Asks the stick's file service, on the badge only root may derive, to make its pool durable (`nacre_files::proto::op::QUIESCE`).
@@ -709,7 +726,7 @@ fn quiesce(grants: u64, generation: u64) -> Quiesce {
     use nacre_files::proto;
     let Ok(cap) = derive(grants, SEND, proto::REWIRE_BADGE) else { return Quiesce::Failed };
     let asked = Message::new(proto::op::QUIESCE, [generation, 0, 0, 0]);
-    let answer = call(cap, &asked, 0, clock().saturating_add(QUIESCE_NS));
+    let answer = call(cap, &asked, 0, clock().saturating_add(QUIESCE_ROUND_NS));
     let _ = delete(cap);
     match answer {
         Ok(a) if a.label == proto::status::OK => match a.words[0] {
@@ -719,6 +736,7 @@ fn quiesce(grants: u64, generation: u64) -> Quiesce {
             _ => Quiesce::Failed,
         },
         Ok(a) if a.label == proto::status::LOST => Quiesce::Lost,
+        Err(user::Error::TimedOut) => Quiesce::Busy,
         _ => Quiesce::Failed,
     }
 }
