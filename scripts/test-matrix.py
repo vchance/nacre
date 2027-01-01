@@ -8976,7 +8976,7 @@ def limits_case(elf, large):
     # A program that takes plugins, past the 4 MiB of a library, under two paths.
     lua = lua_elf()
     lua += bytes((9 << 19) - len(lua))
-    # A policy's memory is not asked for: on the large machine it is not paid from what is kept.
+    # A policy's memory counts as asked for once the person said yes to it: on the large machine it is paid from what is kept, as `--mem` is.
     policy = ("[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
 
     def script_of(said):
@@ -9003,14 +9003,15 @@ def limits_case(elf, large):
                 # What was asked for is not paid from the 16 MiB of the others.
                 ([posix_said(3, "full8", 5), "> "], "run --policy /etc/large.toml /bin/check\r"),
                 (["start it? y/n "], "y\r"),
-                (["with --mem it may have more", "> "], "run --mem 57M /bin/check\r"),
+                # The owner's decision of 2027-01-01: the memory of a file the person has said yes to counts as asked for, as `--mem` does, so it starts.
+                ([posix_said(4, "check", 0), "> "], "run --mem 57M /bin/check\r"),
                 (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
-                ([posix_said(4, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
-                (["40000 KiB: got", posix_said(5, "check", 0), "> "], "run --mem 56M /bin/check\r"),
-                ([posix_said(6, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
+                ([posix_said(5, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+                (["40000 KiB: got", posix_said(6, "check", 0), "> "], "run --mem 56M /bin/check\r"),
+                ([posix_said(7, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
                 # A program's file of 8 MiB, held while it starts, and 56 more are not in 64.
                 (["no room to start it", "MiB of the shell's memory is free now", "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(7, "check", 1), "> "], None),
+                (["4096 KiB: no memory", posix_said(8, "check", 1), "> "], None),
             ]
         else:
             script += [
@@ -9349,10 +9350,12 @@ def run_policy_plain(machine, name, log, timeout):
         ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "policy allow --var dir=/in/sub /etc/big.toml /in/KEEP.WSM\r"),
         # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): the shell keeps 48 of its 64 MiB for programs asked for with --mem,
         # so 48 + 16 = 64 MiB, more than the shell ever has free (it holds some itself), whatever else is free.
-        # The refusal says what to do (the policy's memory does not count as asked for).
-        (["/in/KEEP.WSM may", "allow it, with any arguments? y/n "], "y\r"),
+        # Since the owner's decision of 2027-01-01 that memory counts as asked for once the person has confirmed the file, the start is not refused: the
+        # 16 MiB are paid as `--mem 16M` is, because `policy allow` was answered yes. (A file that is only found or changed never gets as far: it is
+        # refused before it starts, as the changed `.wasm` above is; the decision itself is tested on the host, `counts_as_asked`.)
+        (["/in/KEEP.WSM may", "memory", "16 MiB", "allow it, with any arguments? y/n "], "y\r"),
         (["/in/KEEP.WSM is allowed its policy", "> "], "run /in/KEEP.WSM hello\r"),
-        (["no room to start it", "leave its memory line out", "> "], "off\r"),
+        (["KEEP.WSM runs with its policy: read /in, read /in/sub", "cli: argument 1: [hello]", "KEEP.WSM exited with code 0", "> "], "off\r"),
         ([OFF_SAFE, "> "], None),
     ]
     second = [
@@ -9384,9 +9387,9 @@ def run_policy_plain(machine, name, log, timeout):
             found.append("saw 'WRONG'")
         found += check_places(text, machine["places"][1][0]) + check_memory(text, machine["ram"]) + host_check(disk)
         if not problem and number == 1:
-            # Started three times with the policy, refused once for the other file; translated once, in the second start of the first kind.
-            if text.count("cli: argument 1: [hello]") != 3 or text.count("and kept") != 1:
-                found.append("the start by the policy ran other than three times, or translated other than once")
+            # Started four times with a policy (the last with 16 MiB), refused once for the other file; translated once, in the first start.
+            if text.count("cli: argument 1: [hello]") != 4 or text.count("and kept") != 1:
+                found.append("the start by the policy ran other than four times, or translated other than once")
         if not problem and number == 2 and ("and kept" in text or "cli: argument 1" in text or "first start of this file" in text):
             found.append("a start refused for another version of Nacre translated or ran something")
         problems.extend(f"boot {number}: {p}" for p in found)

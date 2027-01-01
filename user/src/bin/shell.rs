@@ -371,7 +371,7 @@ const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem co
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
 const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly component is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
-const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory does not count: leave its memory line out and `policy allow` it again, or start it with --mem and without the policy)";
+const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
 
 /// The most pages the shell could give at once, found by taking and giving back: no call says what is free.
 fn free_pages() -> usize {
@@ -2081,12 +2081,18 @@ impl Jobs {
         if theirs >= pages as u64 {
             return Err(self.cannot(format_args!("too little memory for this program and its libraries (--mem)")));
         }
-        // Its memory is a policy file's word, not the person's.
-        let by_policy = self.policy_done.take().unwrap_or_else(|| self.showing.is_some());
+        // Its memory is a policy file's word: it counts as asked for only once the person has confirmed the file (`confirmed`, below).
+        // A `.wasm` asked its policy question before it translated: then `policy_done` says a policy was there, and it passed `wanted`.
+        let asked_before = self.policy_done.take();
+        let by_policy = asked_before.unwrap_or_else(|| self.showing.is_some());
+        let mut confirmed = asked_before == Some(true);
         // Everything is read and checked, and what is handed over is there.
         if let Some(showing) = self.showing.take() {
             self.from_remembered = showing.remembered.is_some();
+            // `wanted` ends without an error only for a yes to the screen that showed this memory, or for an entry of `policy allow` whose
+            // pins all still match: that is the confirmation.
             self.wanted(showing, read, pages)?;
+            confirmed = true;
         }
         let start = Start {
             name: Name::new(name),
@@ -2103,8 +2109,9 @@ impl Jobs {
             folders,
             on_stick,
             // A component that was given no memory has its 8 MiB counted as if it had been asked for, under a policy too: the person
-            // says yes to the question that shows the number. What a policy itself names does not count.
-            asked: if (component && launch.mem.is_none()) || (launch.mem.is_some() && !by_policy) { pages } else { 0 },
+            // says yes to the question that shows the number. The memory a permission file names counts the same, once the person has
+            // confirmed that file in this start (`counts_as_asked`); `pages` is the amount that was shown.
+            asked: if console::shell::counts_as_asked(component, launch.mem.is_some(), by_policy, confirmed) { pages } else { 0 },
             component,
             output,
             console: true,
