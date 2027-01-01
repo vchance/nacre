@@ -792,6 +792,7 @@ impl Rig {
     fn clock(&self) -> Clock {
         let wall = 1_800_000_000 + (self.now / SECOND) as i64;
         Clock {
+            time: Default::default(),
             monotonic: self.now,
             wall: if self.confirmed { WallClock::Confirmed(wall) } else { WallClock::Unconfirmed },
             stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(wall) },
