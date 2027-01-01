@@ -542,6 +542,9 @@ const NETWORK_FILE: &str = "time-network";
 /// The operators asked where the owner has named none: the two of `console::date::SERVERS`, or what this build says
 /// (`NACRE_TIME_SERVERS`: two names, or `none`). The tests' builds say `none`, so that nothing of theirs asks a public server.
 fn build_servers() -> Option<[&'static str; 2]> {
+    // Kept in the image, so that what the build said is there to be read (`scripts/test-build-env.py`): a plain `full` has the first, a test's build the second.
+    static SAID: &str = if matches!(option_env!("NACRE_TIME_SERVERS"), None | Some("")) { "NACRE-TIME-SERVERS-DEFAULT" } else { "NACRE-TIME-SERVERS-SET" };
+    core::hint::black_box(SAID);
     match option_env!("NACRE_TIME_SERVERS") {
         None | Some("") => Some(SERVERS),
         Some(text) => {
@@ -563,6 +566,8 @@ struct NetTime {
     last: u64,
     /// The file is there and was not understood: nothing is asked until it is written again.
     damaged: bool,
+    /// When the file may be written again after a failed write (the clock's nanoseconds); 0: now.
+    retry: u64,
 }
 
 impl Default for NetTime {
@@ -619,6 +624,8 @@ impl Jobs {
             return writeln!(self, "time: the network's time is not asked: the program could not be started");
         }
         self.time.network = true;
+        // Only a file that is not there means the defaults: one that cannot be read is treated as a damaged one (off, said, and not written over).
+        let mut unreadable = false;
         if self.files_there().is_ok() {
             let path = alloc::format!("{SHELLS}/{NETWORK_FILE}");
             let read = storage::read_whole(FILES, &path, 2048);
@@ -626,7 +633,7 @@ impl Jobs {
                 Ok(Some(text)) => match Network::read(text) {
                     Some(network) => {
                         let servers = (network.servers != SERVERS).then(|| network.servers.map(alloc::string::String::from));
-                        self.net_time = NetTime { on: network.on, servers, last: network.last, damaged: false };
+                        self.net_time = NetTime { on: network.on, servers, last: network.last, damaged: false, retry: 0 };
                     }
                     None => {
                         self.net_time = NetTime { on: false, damaged: true, ..NetTime::default() };
@@ -634,8 +641,12 @@ impl Jobs {
                     }
                 },
                 Ok(None) => {}
-                Err(_) => {}
+                Err(_) => unreadable = true,
             }
+        }
+        if unreadable {
+            self.net_time = NetTime { on: false, damaged: true, ..NetTime::default() };
+            writeln!(self, "time: the settings of network time cannot be read: the network's time is not asked; date network on, and they are written again")?;
         }
         self.give_network_time();
         Ok(())
@@ -675,7 +686,7 @@ impl Jobs {
         if seconds < floor {
             let interrupts = self.interrupts()?;
             let question = alloc::format!(
-                "{} is before {}, the newest time this system has saved from the network. Setting it goes back past that: certificates that have expired since then are accepted again, and what is saved is lowered to it. Type yes to set it: ",
+                "{} is before {}, the newest time this system knows (the date of this build, or the last time two network servers agreed on). Setting it goes back past that: certificates that have expired since then are accepted again, and what is saved is lowered to it. Type yes to set it: ",
                 console::date::Stamp(seconds),
                 console::date::Stamp(floor)
             );
@@ -705,11 +716,16 @@ impl Jobs {
         if !self.time.network || self.net_time.damaged {
             return;
         }
+        if nettime::monotonic() < self.net_time.retry {
+            return;
+        }
         if let Some((_, Some(agreed))) = nettime::floor_and_agreed(self.net_time.last) {
             let before = self.net_time.last;
             self.net_time.last = agreed;
             if !self.write_network_time() {
                 self.net_time.last = before;
+                // A pool that is full or cannot be written is not tried at every key: in a minute.
+                self.net_time.retry = nettime::monotonic().saturating_add(60_000_000_000);
             }
         }
     }
@@ -1232,6 +1248,7 @@ impl Jobs {
         };
         // Set by `link`, which cannot write while `ready` holds the console.
         let no_place = core::cell::Cell::new(false);
+        let only = nettime::starting();
         let started = match needing {
             None => spawn_prepared(&program, budget, stack, &mut ready),
             Some(needing) => {
@@ -1247,6 +1264,7 @@ impl Jobs {
                 spawn_linked(&program, budget, stack, &mut link, &mut ready)
             }
         };
+        drop(only);
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
@@ -1296,6 +1314,8 @@ impl Jobs {
 
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
+        // A round of network time holds a place and memory that this may need: a program a person starts goes first.
+        nettime::make_room();
         // Taken whether or not it starts: what was read for one run is not shown of another.
         let (input, output) = core::mem::take(&mut self.next_io);
         let notes = self.notes(start).inspect_err(|_| self.failed += 1)?;
@@ -2858,6 +2878,9 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         match command {
             DateCommand::Auto | DateCommand::Network(_) | DateCommand::Server(_) if !nettime::there() => {
                 return Err(Refusal::Said("this system has no network time: it has no network, or no program to ask it with"));
+            }
+            DateCommand::Auto if !nettime::snapshot().is_some_and(|s| s.given && s.on && s.names.iter().all(|n| !n.is_empty())) => {
+                return Err(Refusal::Said("nobody is asked: network time is off or no time servers are named (date network on, date server A B)"));
             }
             DateCommand::Auto => {
                 nettime::auto();

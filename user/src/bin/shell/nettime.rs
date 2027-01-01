@@ -171,6 +171,9 @@ pub fn give(named: Named) {
         shared.on = named.on && named.names.iter().all(|name| !name.is_empty());
         shared.names = named.names;
         shared.generation += 1;
+        // What was said of another pair of servers, or before, is not said of these.
+        shared.status = None;
+        shared.verdict = None;
         shared.stopped = 0;
         shared.rate = [1, 1];
         shared.fails = 0;
@@ -191,7 +194,12 @@ pub fn person_set(seconds: u64, zone: Option<i16>, lower: bool) -> Result<(), Op
         }
         time::set_from(clock_slot, wall, source::SET, Some(TYPED_NS), zone).map_err(|_| None)?;
         shared.guard.person_set(wall, clock());
+        shared.verdict = None;
         shared.agreed_set = false;
+        if lower {
+            // What was agreed before is no floor any more: `keep_last` must not write it back over the lowered one.
+            shared.agreed = shared.agreed.min(seconds);
+        }
         Ok(())
     })
     .unwrap_or(Err(None))
@@ -202,6 +210,7 @@ pub fn auto() -> bool {
     let now = clock();
     let done = with(|shared| {
         shared.guard.auto();
+        shared.verdict = None;
         shared.next = now;
         shared.fails = 0;
         shared.stopped = 0;
@@ -245,6 +254,11 @@ pub fn snapshot() -> Option<Snapshot> {
 
 /// `fetch https://` wants the place: a round that is on is ended and done later. Waits for it to let go (it looks every 200 ms), for a
 /// second at most.
+/// The clock's nanoseconds, for the shell's own waits.
+pub fn monotonic() -> u64 {
+    clock()
+}
+
 pub fn make_room() {
     if !RUNNING.load(SeqCst) {
         return;
@@ -295,6 +309,14 @@ pub fn describe(snapshot: &Snapshot, zone: Option<i16>, out: &mut dyn Write) -> 
             }
         }
         Some(Status::Asking) => writeln!(out, "network time: asking {a} and {b}"),
+        Some(Status::Agreed { bound, seconds }) if snapshot.verdict == Some(Verdict::TooFar.code()) || snapshot.verdict == Some(Verdict::Walked.code()) => {
+            writeln!(out, "network time: {a} and {b} agree: {}, within {} ms", Local(seconds, zone), bound.div_ceil(1_000_000))?;
+            if snapshot.verdict == Some(Verdict::TooFar.code()) {
+                writeln!(out, "the network's time is too far from what this system can believe, and was not used")
+            } else {
+                writeln!(out, "the clock was moved part of the way: the rule lets it go only so far at once, and the rest follows in the next rounds")
+            }
+        }
         Some(Status::Agreed { bound, seconds }) => {
             writeln!(out, "network time: {a} and {b} agree: {}, within {} ms", Local(seconds, zone), bound.div_ceil(1_000_000))?;
             if snapshot.verdict == Some(Verdict::TypedStays.code()) {
@@ -410,6 +432,26 @@ enum Ended {
     Failed,
 }
 
+/// One start at a time in the shell (`user/src/spawn.rs`: two threads of a program must not spawn at once: one window, one base and one
+/// slide for the child started last). Held by the thread that spawns, from before the call to after it; the one of network time and the
+/// shell's own (`run`, the helper of `tls`) take it by turns.
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+pub struct Starting;
+
+pub fn starting() -> Starting {
+    while STARTING.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
+        core::hint::spin_loop();
+    }
+    Starting
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.store(false, SeqCst);
+    }
+}
+
 fn round() {
     RUNNING.store(true, SeqCst);
     let ended = run_round();
@@ -417,6 +459,10 @@ fn round() {
     let now = clock();
     with(|shared| {
         shared.rounds += 1;
+        // A round that ended with nothing said is not still asking.
+        if matches!(shared.status, Some(Status::Asking)) {
+            shared.status = None;
+        }
         let good = matches!(shared.status, Some(Status::Agreed { .. }));
         match (ended, good) {
             (Ended::PutOff | Ended::Aborted, _) => shared.next = now.saturating_add(PUT_OFF_NS),
@@ -427,6 +473,12 @@ fn round() {
                 // Up to a tenth either way, from the low bits of the clock.
                 let jitter = (now % (every / 5 + 1)).saturating_sub(every / 10);
                 shared.next = now.saturating_add(every).saturating_add(jitter);
+            }
+            _ if matches!(shared.status, Some(Status::Rate(_))) => {
+                // Asked to come less often: not sooner than the hourly pace, times what the operator said.
+                shared.fails = 0;
+                let slower = shared.rate[0].max(shared.rate[1]);
+                shared.next = now.saturating_add(EVERY_NS.saturating_mul(slower));
             }
             _ => {
                 shared.fails = shared.fails.saturating_add(1);
@@ -488,11 +540,13 @@ fn run_round() -> Ended {
         Give { from: round.children[1].grant.endpoint, to: slot::TIME_GRANT, rights: SEND | GRANT, badge: 0 },
     ];
     let program = Program { name: "time", image, argument: 1, capabilities: &capabilities, starts_programs: false };
+    let only = starting();
     let started = spawn_with(&program, budget, nacre_tlswire::STACK_PAGES, &mut |child| {
         if let Err(error) = fault_handler(child, faults, badge) {
             println!("shell: WRONG, could not handle the faults of time: {error:?}");
         }
     });
+    drop(only);
     match started {
         Ok(spawned) => {
             let _ = delete(spawned.thread);

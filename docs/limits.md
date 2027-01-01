@@ -54,7 +54,7 @@ sums fit. Without USB: root 1 domain and 3 threads, the shell 9 and 36 (itself a
 the console 1 and 3, the file service 1 and 4, the network's supervisor 3 and 10, a disk driver 1 and 3, and 4 threads kept for one restart of
 the largest of them: all 16 domains and 63 threads of 64. With USB the shell has 4 and 16 (itself, two programs and the `tls` helper: 15 threads by the
 count, and the sixteenth is the thread of network time) and the USB supervisor 5 and 20: all 16 domains and 63 threads of 64. So **all the
-domains are given out in both cases, and one thread is left with USB, none but the restart's reserve without**. Anything new that needs a
+domains are given out in both cases, and one thread of 64 is left in both**. Anything new that needs a
 domain must take a place of the shell's (the `time` program does: it runs in the place `tls` has, one of the two at a time) or wait for the
 tables of section 6.
 

@@ -3158,7 +3158,7 @@ def run_time_prepared(machine, name, log, timeout):
         serve(("normal", "normal")),
         ([], f"date server {a} {b}\r"), ([f"time servers: {a}, {b}", "> "], None),
         ([f"time: set from the network, within"], "date\r"),
-        ([f"network time: {a} and {b} agree:", "ms", "from the network, authenticated", "> "], None),
+        (["from the network, authenticated", f"network time: {a} and {b} agree:", "ms", "> "], None),
         # A typed time that differs from the network's by half an hour stays, and is said with both; `date auto` takes the network's.
         serve(("normal", "normal")),
         ([], "date set 2027-03-01 12:30:00\r"), (["it is now 2027-03-01 12:30:00 UTC", "> "], "date network on\r"),
