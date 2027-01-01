@@ -1255,7 +1255,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         argument |= user::link::shell::WITH_USB;
     }
     if let Some(wall) = terminal.clock {
-        capabilities[count] = give(wall, user::link::shell::TLS_CLOCK, READ | WRITE, 0);
+        capabilities[count] = give(wall, user::link::shell::CLOCK, READ | WRITE, 0);
         argument |= user::link::shell::WITH_CLOCK;
         count += 1;
     }

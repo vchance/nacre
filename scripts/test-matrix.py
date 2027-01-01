@@ -6712,8 +6712,21 @@ FILE_SCRIPTS = [
         (["set 0 time(s) since the system started", "not confirmed: ", "> "], "date set 2027-03-01 12:00:00\r"),
         (["it is now 2027-03-01 12:00:00 UTC", "> "], "date\r"),
         (["2027-03-01 12:0", "from set by hand; set 1 time(s)", "not confirmed: ", "> "], "help\r"),
-        (["date set <day> <time>", "> "], None),
+        (["date set <day> <time>", "> "], "date zone +01:00\r"),
+        # The settings are saved on the pool (docs/design-time.md 6).
+        (["it is 2027-03-01 13:0", " +01:00", "saved on the pool", "> "], "date hardware local\r"),
+        (["saved on the pool"], None),
     ],
+    [
+        # The next start reads the machine's clock by them and has nothing doubtful to say.
+        (["nacre shell; type help", "> "], "date\r"),
+        ([" +01:00", "from the machine's clock, read by your settings; set 1 time(s)", "> "], None),
+    ],
+]
+# A machine whose clock reads a year before the system's floor has none.
+NO_CLOCK_SCRIPT = [
+    (["time: no clock; date set", "> "], "date\r"),
+    (["no clock: this machine has none", "> "], None),
 ]
 # On a disk whose partition is somebody else's.
 NO_FILES_SCRIPT = [
@@ -6748,9 +6761,9 @@ def run_shell_files(machine, name, log, timeout):
     command = on_disk(machine, disk)
     texts, problems = [], []
 
-    def boot(step, script, wrong=0, free=SHELL_FREE):
+    def boot(step, script, wrong=0, free=SHELL_FREE, extra=()):
         with open(log, "wb") as out:
-            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command + list(extra), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
                 problem = type_script(process, log, timeout, script=script)
             finally:
@@ -6773,9 +6786,13 @@ def run_shell_files(machine, name, log, timeout):
         boot(f"boot {n}", script)
         problems.extend(f"boot {n}: {p}" for p in host_check(disk))
     problems += [f"on the host: {p}" for p in host_reads(disk, "last", b"before the power went\n")]
+    # No network, so nothing is said of certificates when a time is typed.
+    if "certificates' dates" in "".join(texts):
+        problems.append("a kernel with no network spoke of certificates")
     write_pool_partition(disk, fat_esp(b"not ours"))
     before = pool_partition(disk)
     boot("a partition that is not ours", NO_FILES_SCRIPT, free=None)
+    boot("no clock", NO_CLOCK_SCRIPT, free=None, extra=("-rtc", "base=2001-01-01"))
     if pool_partition(disk) != before:
         problems.append("a partition that is not ours was written")
     # No table at all: the storage manager ends, and the shell does not wait

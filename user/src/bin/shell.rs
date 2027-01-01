@@ -18,13 +18,14 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::protocol::Then;
 use console::policy::Asked;
+use console::date::Settings;
 #[cfg(feature = "stick-save")]
 use console::shell::Sources;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, Shell, System, print_bytes, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
-    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_CLOCK, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, CLOCK, TLS_ENTROPY, WITH_CLOCK, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
 use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
@@ -461,6 +462,8 @@ struct Jobs {
     default: Option<volumes::Chosen>,
     /// What `library remove` was told and has not been told again.
     library_pending: Option<nacre_linker::list::Hash>,
+    /// What the owner said of time (`shell/date.rs`).
+    time: date::State,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
     /// What a policy gives the program that `launch` is to start: with it, that
@@ -499,7 +502,40 @@ fn reclaim(job: Job) -> Result<(), Error> {
     delete(job.domain)
 }
 
+/// The file in [`SHELLS`] that keeps what the owner said of time.
+const TIME_FILE: &str = "time";
+
 impl Jobs {
+    /// Reads what was saved of time, applies it and says what is doubtful.
+    fn start_time(&mut self, argument: u64) -> core::fmt::Result {
+        if argument & WITH_CLOCK == 0 {
+            return Ok(());
+        }
+        if self.files_there().is_ok() {
+            let path = alloc::format!("{SHELLS}/{TIME_FILE}");
+            match storage::read_whole(FILES, &path, 256) {
+                Ok(None) => {}
+                Ok(Some(text)) => match Settings::read(&text) {
+                    Some(settings) => self.time.settings = settings,
+                    None => writeln!(self, "time: {path} cannot be read, so the zone and hardware settings are not in use")?,
+                },
+                Err(_) => writeln!(self, "time: {path} could not be read")?,
+            }
+        }
+        let mut time = self.time;
+        let said = date::start(&mut time, CLOCK, self);
+        self.time = time;
+        said
+    }
+
+    /// Keeps the settings on the pool, or says that they are not kept.
+    fn save_time(&mut self) -> Result<(), Refusal> {
+        let text = alloc::format!("{}", self.time.settings);
+        let saved = self.files_there().is_ok() && storage::replace(FILES, SHELLS, TIME_FILE, text.as_bytes()).is_ok();
+        let said = if saved { "saved on the pool" } else { "not saved (no file system that can be written): it holds until the next start" };
+        writeln!(self, "{said}").map_err(|_| Refusal::Print)
+    }
+
     /// Says how a program that has a status page ended, and drops the page.
     /// One that faulted or was ended has been spoken of already, and has no
     /// code to believe.
@@ -2323,7 +2359,13 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             return Err(Refusal::Said("there is no clock to set"));
         }
         let https = self.argument & WITH_TLS != 0;
-        date::run(command, TLS_CLOCK, https, self)
+        let mut time = self.time;
+        let save = date::run(command, &mut time, CLOCK, https, self);
+        self.time = time;
+        if save? {
+            self.save_time()?;
+        }
+        Ok(())
     }
 
     fn has_network(&self) -> bool {
@@ -2391,7 +2433,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_CLOCK, TLS_CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_CLOCK, CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -2439,6 +2481,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         runner_read: None,
         showing: None,
         library_pending: None,
+        time: date::State::default(),
     })
 }
 
@@ -2489,6 +2532,7 @@ fn main(argument: usize) {
     let mut said = writeln!(jobs, "nacre shell; type help")
         .and_then(|()| if BUILD.is_empty() { Ok(()) } else { writeln!(jobs, "{}", core::hint::black_box(BUILD)) })
         .and_then(|()| say_files(&mut jobs, argument as u64))
+        .and_then(|()| jobs.start_time(argument as u64))
         .and_then(|()| shell.start(&mut jobs));
     loop {
         if said.is_err() {
