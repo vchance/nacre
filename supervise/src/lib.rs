@@ -42,7 +42,8 @@ pub const BACKOFF_MAX_NS: u64 = 10_000 * MS;
 pub const HEALTHY_NS: u64 = 60_000 * MS;
 /// Length of the sliding window of the restart limit.
 pub const WINDOW_NS: u64 = 600_000 * MS;
-/// Own restarts allowed within one window; the next death gives up.
+/// Own restarts allowed within one window; the next death (the sixth, in a window) gives up: `x86-full-pearl-crash` ends `xhci` four times, and a run
+/// of six rounds was given up at the sixth end.
 pub const MAX_RESTARTS: usize = 5;
 
 /// Starts of one driver, one after the other, that never serve (a start that
