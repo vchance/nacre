@@ -116,6 +116,8 @@ fn main() {
             show("stick back", fs::read_to_string(format!("{BASE}/IN/../OUT.TXT")));
             println!("stick written: {}", kind(File::create(format!("{BASE}/IN/A.TXT"))));
             println!("stick removed: {}", kind(fs::remove_file(format!("{BASE}/IN/A.TXT"))));
+            return;
+        }
         // The file service answers a write and then ends (the test build `full-crash`, a write that begins `END.ANS!`). Root
         // revokes the ended instance's grants, and with them the mapping of the session's buffer in this program; after
         // root's line, which the boot orders before `late: waited`, the next write starts with a copy into memory that is
@@ -129,7 +131,6 @@ fn main() {
             println!("late: waited");
             println!("late: second write {}", kind(target.write_all(b"more")));
             println!("late: still here");
-
             return;
         }
         Some("after") => {
