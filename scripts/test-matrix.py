@@ -3207,8 +3207,11 @@ def run_time_prepared(machine, name, log, timeout):
     problems = [problem] if problem else []
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
-    if len(quiet) != 2 or quiet[0] != quiet[1]:
-        problems.append(f"the servers heard from the guest after `date network off` (events {quiet})")
+    # The two counts of the servers' lines, before and after ten quiet seconds with the network off: only where the script got so far.
+    if len(quiet) == 2 and quiet[0] != quiet[1]:
+        problems.append(f"the servers heard from the guest after `date network off`: {quiet[0]} lines before ten seconds, {quiet[1]} after")
+    elif len(quiet) != 2 and not problem:
+        problems.append("the check that `date network off` sends nothing did not run")
     for once in (f"time: asking {a}, {b}", "time: set from the network, within"):
         if text.count(once) != 1:
             problems.append(f"the boot log says '{once}' {text.count(once)} times, not once")
@@ -5213,7 +5216,7 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 27  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
+FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
 USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
@@ -6958,9 +6961,10 @@ NO_FILES_SCRIPT = [
 # Two of them since 2026-12-31: the copy of the clock and the boot identifier's page that root keeps for the disk's file service.
 SHELL_FREE = 39
 # The fewest free up to then, and those, with a network card and without:
-# `full` carries 17 images, and its fewest are at its console's start
+# `full` carries 18 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((27, SHELL_FREE), (29, SHELL_FREE))
+# 27 and 29 before `time`: its image is one more capability of root's at the shell's start (it gives it to the shell, and gives its own up after).
+FULL_PLACES = ((26, SHELL_FREE), (28, SHELL_FREE))
 
 
 def shell_files_machine():
