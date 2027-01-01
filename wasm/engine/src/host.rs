@@ -1,5 +1,5 @@
-//! Loading a compiled component and giving it what a policy gives. Part 2a: the monotonic clock, and the random numbers that are
-//! and the random numbers of Nacre's generator. What is not given is a plain refusal when called: every import the component has that is not defined here
+//! Loading a compiled component and giving it what a policy gives. Part 2a: the monotonic clock, and the random numbers of
+//! Nacre's generator. What is not given is a plain refusal when called: every import the component has that is not defined here
 //! (or by the caller) becomes a trap that names it (`define_unknown_imports_as_traps`), and the runner goes on.
 
 use alloc::boxed::Box;
@@ -31,13 +31,12 @@ const MOST: u64 = 64 << 10;
 
 const NO_GENERATOR: &str = "this program asked for random numbers, and Nacre has no generator ready to give them";
 
-/// `len` bytes from the generator, whole or an error.
+/// Up to `len` bytes from the generator, whole or an error: WASI 0.3's `max-len` allows fewer than asked for (a short read), so more than
+/// `MOST` is cut to it, and 0 is an empty list that never asks the generator (the WIT says it must not trap).
 fn draw(len: u64) -> Result<Vec<u8>> {
-    if len > MOST {
-        return Err(Error::msg("more random bytes asked for at once than the runner gives"));
-    }
-    let mut out = alloc::vec![0u8; len as usize];
-    if !(hooks().random)(&mut out) {
+    let len = len.min(MOST) as usize;
+    let mut out = alloc::vec![0u8; len];
+    if len != 0 && !(hooks().random)(&mut out) {
         return Err(Error::msg(NO_GENERATOR));
     }
     Ok(out)
@@ -45,17 +44,15 @@ fn draw(len: u64) -> Result<Vec<u8>> {
 
 /// The seed for a hash map (`get-insecure-seed`): the WIT says it "may even be entirely deterministic", and Rust's `std` for WASI 0.3 takes
 /// its `HashMap` keys from it, so a trap here would end every component with a map on a machine with no generator. So: the generator's
-/// numbers when it gives them, otherwise what `std` does for a system with no source (the addresses of a stack and a heap value), which
-/// only slows down an attacker's chosen collisions and is **no secret**, as `rust-std/sys/random.rs` does for Nacre's own `std`.
+/// numbers when it gives them, otherwise the monotonic clock and a constant: **no secret**, they only slow down an attacker's chosen
+/// collisions, as `rust-std/sys/random.rs` does for Nacre's own `std`. No address of the runner is in it.
 fn seed() -> (u64, u64) {
     if let Ok(bytes) = draw(16) {
         if let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(&bytes[..8]), <[u8; 8]>::try_from(&bytes[8..])) {
             return (u64::from_le_bytes(a), u64::from_le_bytes(b));
         }
     }
-    let stack = 0u8;
-    let heap = alloc::boxed::Box::new(0u8);
-    (core::ptr::from_ref(&stack).addr() as u64, core::ptr::from_ref(&*heap).addr() as u64)
+    (now(), 0x9E37_79B9_7F4A_7C15)
 }
 
 fn draw_u64() -> Result<u64> {
@@ -63,8 +60,8 @@ fn draw_u64() -> Result<u64> {
     Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| Error::msg(NO_GENERATOR))?))
 }
 
-/// The monotonic clock of `wasi:clocks` and the random numbers of `wasi:random` (the secret generator, the insecure one and its seed, all from
-/// Nacre's generator), under the names in `imports` (those of the component about to be linked). Nothing else: not the date and time.
+/// The monotonic clock of `wasi:clocks` and the random numbers of `wasi:random` (the secret generator and the insecure one from Nacre's
+/// generator, the seed too when there is one: see `seed`), under the names in `imports` (those of the component about to be linked). Nothing else: not the date and time.
 pub fn add_clocks_and_random(linker: &mut Linker<()>, imports: &[String]) -> Result<()> {
     for name in imports {
         if name.starts_with(MONOTONIC) {

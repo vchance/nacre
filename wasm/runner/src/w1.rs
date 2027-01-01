@@ -61,16 +61,17 @@ fn random(loaded: &mut Loaded) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return wrong("random", alloc::format!("{e:#}")),
     };
-    if a.len() != 5 || b.len() != 5 || a[4] != 16 || b[4] != 16 {
-        return wrong("random", alloc::format!("{a:?} {b:?}: not 4 numbers and the length 16"));
+    let lengths = |v: &[u64]| v.len() == 9 && v[4] == 16 && v[6] == 16 && v[7] == 0 && v[8] == 64 << 10;
+    if !lengths(&a) || !lengths(&b) {
+        return wrong("random", alloc::format!("{a:?} {b:?}: not 9 numbers with the lengths 16, 16, 0 and 65536 (a short read)"));
     }
-    let mut all: Vec<u64> = a[..4].iter().chain(&b[..4]).copied().collect();
+    let mut all: Vec<u64> = [0, 1, 2, 3, 5].iter().flat_map(|&i| [a[i], b[i]]).collect();
     all.sort_unstable();
     all.dedup();
-    if all.len() < 8 {
-        return wrong("random", alloc::format!("{} different of 8", all.len()));
+    if all.len() < 10 {
+        return wrong("random", alloc::format!("{} different of 10", all.len()));
     }
-    println!("w1 random ok: eight numbers, all different, and 16 bytes asked and given");
+    println!("w1 random ok: ten numbers, all different, and the lengths asked and given (16, 0, and 100 KiB cut to 64 KiB)");
 }
 
 fn dive(loaded: &mut Loaded) {
