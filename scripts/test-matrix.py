@@ -7134,6 +7134,29 @@ def made_stick_check(made, partition):
     return []
 
 
+def made_stick_others(made, esp):
+    """What programs that share no code with ours say of the table (`sfdisk --verify`) and of the boot partition
+    (`fsck.fat -n`, on a copy of it); a program that is not there is a problem, not a pass."""
+    problems = []
+    for tool, command in (("sfdisk", ["sfdisk", "--verify", made]), ("fsck.fat", None)):
+        if shutil.which(tool) is None:
+            problems.append(f"{tool} is not installed")
+    if shutil.which("sfdisk"):
+        checked = subprocess.run(["sfdisk", "--verify", made], capture_output=True, text=True)
+        if checked.returncode != 0:
+            problems.append("sfdisk --verify: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    if shutil.which("fsck.fat"):
+        cut = made + ".esp"
+        with open(made, "rb") as source, open(cut, "wb") as out:
+            source.seek(esp[0])
+            out.write(source.read(esp[1]))
+        checked = subprocess.run(["fsck.fat", "-n", cut], capture_output=True, text=True)
+        os.remove(cut)
+        if checked.returncode != 0:
+            problems.append("fsck.fat -n: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    return problems
+
+
 def run_made_stick(machine, name, log, timeout):
     problems = []
     kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
@@ -7159,13 +7182,15 @@ def run_made_stick(machine, name, log, timeout):
     first, last = struct.unpack_from("<QQ", entries, 128 + 32)
     partition = (first * 512, (last + 1 - first) * 512)
     problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    problems += [f"before the boot: {p}" for p in made_stick_others(made, (1024 * 1024, 64 * 1024 * 1024))]
     before = hashlib.sha256(open(made, "rb").read()).hexdigest()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     stick = nvme_file(STICK, machine["kernel"])
-    command = [a.replace(stick, made) for a in on_disk(machine, disk)]
-    assert command != on_disk(machine, disk)
+    # Not a snapshot: what QEMU wrote to the stick would be in the file, and the hash below would say so.
+    command = [a.replace(stick, made).replace(f"snapshot=on,file={made}", f"file={made}") for a in on_disk(machine, disk)]
+    assert command != on_disk(machine, disk) and any(f"format=raw,file={made}" in a for a in command)
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:

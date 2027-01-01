@@ -48,7 +48,7 @@ fn small(path: PathBuf, size_mib: u64) -> Options {
 }
 
 fn disk(path: &Path, block: usize) -> Disk {
-    Disk::new(File::options().read(true).write(true).open(path).unwrap(), block).unwrap()
+    Disk::new(File::options().read(true).write(true).open(path).unwrap(), block, None).unwrap()
 }
 
 /// The pool in the Pearl partition reads and passes `check`.
@@ -320,7 +320,7 @@ fn a_regular_file_is_not_a_device() {
     std::fs::write(tmp.path(), vec![0u8; 50 * MIB as usize]).unwrap();
     let mut o = small(tmp.path(), 0);
     o.device = true;
-    o.probe = Probe { removable: Some(true), mounted: Some(false), block: Some(512) };
+    o.probe = Probe { removable: Some(true), usb: Some(true), mounted: Some(false), block: Some(512), bytes: None };
     let result = make(&o, &mut |_| panic!("no question"));
     assert!(matches!(result, Err(MakeError::Refused(Refusal::NotADevice))), "{result:?}");
     assert!(std::fs::read(tmp.path()).unwrap().iter().all(|&b| b == 0));
@@ -333,6 +333,7 @@ fn facts(device: bool) -> Facts {
         exists: true,
         bytes: 64_000_000_000,
         removable: Some(true),
+        usb: Some(true),
         mounted: Some(false),
         contents: Contents { lines: vec!["GPT partition 1: \"x\", 1.0 GiB".into()], efi: false, unreadable: None },
     }
@@ -344,6 +345,11 @@ fn a_device_is_refused_unless_it_is_known_removable_and_not_in_use() {
     for removable in [None, Some(false)] {
         let f = Facts { removable, ..facts(true) };
         assert_eq!(refuse(&f, true), Err(Refusal::NotRemovable), "{removable:?}");
+    }
+    // Removable is not enough: it has to be attached by USB.
+    for usb in [None, Some(false)] {
+        let f = Facts { usb, ..facts(true) };
+        assert_eq!(refuse(&f, true), Err(Refusal::NotRemovable), "{usb:?}");
     }
     for mounted in [None, Some(true)] {
         let f = Facts { mounted, ..facts(true) };
@@ -399,9 +405,11 @@ fn the_layout_is_aligned_inside_the_usable_range_and_bounded() {
     assert_eq!(plan(total, 512, Some(10), None), Err(Refusal::EspTooSmall(34)));
     assert_eq!(plan(total, 512, None, Some(0)), Err(Refusal::PearlTooSmall));
     assert_eq!(plan(total, 512, None, Some(2000)), Err(Refusal::PearlTooSmall));
-    assert_eq!(plan(total, 512, Some(1020), None).unwrap().pearl.1, 2 * 2048);
-    assert_eq!(plan(total, 512, Some(1022), None), Err(Refusal::PearlTooSmall));
-    assert_eq!(plan(total, 512, Some(1024), None), Err(Refusal::TooSmall));
+    assert_eq!(plan(total, 512, Some(513), None), Err(Refusal::EspTooLarge(512)));
+    let total = (400u64 << 20) / 512;
+    assert_eq!(plan(total, 512, Some(397), None).unwrap().pearl.1, 2048);
+    assert_eq!(plan(total, 512, Some(398), None), Err(Refusal::PearlTooSmall));
+    assert_eq!(plan(total, 512, Some(399), None), Err(Refusal::TooSmall));
     assert_eq!(plan(10, 512, None, None), Err(Refusal::TooSmall));
     assert_eq!(plan(total, 1024, None, None), Err(Refusal::Block));
 }
@@ -475,25 +483,107 @@ fn a_window_of_a_file_is_a_device_of_its_own() {
 #[test]
 fn the_system_is_asked_the_right_question() {
     let mounts = "/dev/sda2 / ext4 rw 0 0\n/dev/sdb1 /media/u vfat rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n";
-    let p = linux_probe("sdb", Some("1\n"), Some("512\n"), mounts);
-    assert_eq!(p, Probe { removable: Some(true), mounted: Some(true), block: Some(512) });
-    let p = linux_probe("sdc", Some("1\n"), Some("4096\n"), mounts);
-    assert_eq!(p, Probe { removable: Some(true), mounted: Some(false), block: Some(4096) });
-    assert_eq!(linux_probe("sda", Some("0\n"), None, mounts).removable, Some(false));
-    assert_eq!(linux_probe("sda", Some("0\n"), None, mounts).mounted, Some(true));
-    assert_eq!(linux_probe("sdb1", None, None, mounts).removable, None, "a partition has no removable file");
-    assert_eq!(linux_probe("nvme0n1", Some("0"), None, mounts).mounted, Some(true));
-    assert_eq!(linux_probe("nvme0n2", Some("1"), None, mounts).mounted, Some(false));
-    assert_eq!(linux_probe("sdba", Some("1"), None, mounts).mounted, Some(false), "sdb1 is not sdba's");
+    let usb = "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0";
+    let sata = "/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0";
+    let p = linux_probe("sdb", Some("1\n"), Some("512\n"), Some(mounts), Some(usb));
+    assert_eq!(p, Probe { removable: Some(true), usb: Some(true), mounted: Some(true), block: Some(512), bytes: None });
+    let p = linux_probe("sdc", Some("1\n"), Some("4096\n"), Some(mounts), Some(usb));
+    assert_eq!((p.mounted, p.block, p.usb), (Some(false), Some(4096), Some(true)));
+    // An internal disk that the kernel calls removable is not on USB.
+    assert_eq!(linux_probe("sdc", Some("1"), None, Some(mounts), Some(sata)).usb, Some(false));
+    assert_eq!(linux_probe("sda", Some("0\n"), None, Some(mounts), Some(usb)).removable, Some(false));
+    assert_eq!(linux_probe("sda", Some("0\n"), None, Some(mounts), Some(usb)).mounted, Some(true));
+    // What could not be read is not said.
+    let none = linux_probe("sdb", None, None, None, None);
+    assert_eq!((none.removable, none.usb, none.mounted), (None, None, None));
+    assert_eq!(linux_probe("nvme0n1", Some("0"), None, Some(mounts), None).mounted, Some(true));
+    assert_eq!(linux_probe("nvme0n2", Some("1"), None, Some(mounts), None).mounted, Some(false));
+    assert_eq!(linux_probe("sdba", Some("1"), None, Some(mounts), None).mounted, Some(false), "sdb1 is not sdba's");
 
-    let usb = "   Device Identifier:         disk4\n   Whole:                     Yes\n   Device Location:           External\n   Removable Media:           Removable\n   Protocol:                  USB\n   Device Block Size:         512 Bytes\n";
+    let info = "   Device Identifier:         disk4\n   Whole:                     Yes\n   Device Location:           External\n   Removable Media:           Removable\n   Protocol:                  USB\n   Device Block Size:         512 Bytes\n   Disk Size:                 32.0 GB (32015679488 Bytes) (exactly 62530624 512-Byte-Units)\n";
+    let list = "/dev/disk4 (external, physical):\n   #:  TYPE NAME SIZE IDENTIFIER\n   0:  FDisk_partition_scheme  *32.0 GB disk4\n   1:  DOS_FAT_32 STICK  32.0 GB disk4s1\n";
     let mount = "/dev/disk3s1s1 on / (apfs, local)\n/dev/disk4s1 on /Volumes/STICK (msdos, local)\n";
-    assert_eq!(macos_probe("disk4", usb, mount), Probe { removable: Some(true), mounted: Some(true), block: Some(512) });
-    assert_eq!(macos_probe("disk5", usb, mount).mounted, Some(false));
-    assert_eq!(macos_probe("disk40", usb, mount).mounted, Some(false), "disk4s1 is not disk40's");
+    let p = macos_probe("disk4", Some(info), Some(list), Some(mount));
+    assert_eq!(p, Probe { removable: Some(true), usb: Some(true), mounted: Some(true), block: Some(512), bytes: Some(32_015_679_488) });
+    assert_eq!(macos_probe("disk5", Some(info), Some(list), Some(mount)).mounted, Some(false));
+    assert_eq!(macos_probe("disk40", Some(info), Some(list), Some(mount)).mounted, Some(false), "disk4s1 is not disk40's");
+    // A disk with an APFS container is not said to be unmounted: its volumes are mounted from a disk of their own.
+    let apfs = "/dev/disk4 (external, physical):\n   0: GUID_partition_scheme  *32.0 GB disk4\n   2: Apple_APFS Container disk5  31.8 GB disk4s2\n";
+    assert_eq!(macos_probe("disk4", Some(info), Some(apfs), Some("")).mounted, None);
+    // Programs that did not run say nothing.
+    let silent = macos_probe("disk4", None, None, None);
+    assert_eq!((silent.removable, silent.usb, silent.mounted), (None, None, None));
+    assert_eq!(macos_probe("disk4", Some(info), Some(list), None).mounted, None);
     let internal = "   Whole:                     Yes\n   Device Location:           Internal\n   Removable Media:           Fixed\n   Protocol:                  Apple Fabric\n";
-    assert_eq!(macos_probe("disk0", internal, mount).removable, Some(false));
+    assert_eq!(macos_probe("disk0", Some(internal), Some(list), Some(mount)).usb, Some(false));
+    assert_eq!(macos_probe("disk0", Some(internal), Some(list), Some(mount)).removable, Some(false));
+    let external_ssd = "   Whole:                     Yes\n   Device Location:           External\n   Removable Media:           Fixed\n   Protocol:                  USB\n";
+    assert_eq!(macos_probe("disk6", Some(external_ssd), Some(list), Some(mount)).removable, Some(false), "not removable");
     let partition = "   Whole:                     No\n   Device Location:           External\n   Removable Media:           Removable\n   Protocol:                  USB\n";
-    assert_eq!(macos_probe("disk4s1", partition, mount).removable, Some(false), "not a whole disk");
-    assert_eq!(macos_probe("disk4", "", mount).removable, Some(false), "no answer is no");
+    assert_eq!(macos_probe("disk4s1", Some(partition), Some(list), Some(mount)).usb, Some(false), "not a whole disk");
+    assert_eq!(macos_probe("disk4", Some(""), Some(list), Some(mount)).removable, None, "no answer is no");
+}
+
+#[test]
+fn what_a_path_is_decides_and_never_the_option() {
+    let device = if cfg!(target_os = "macos") { Kind::Char } else { Kind::Block };
+    let other = if cfg!(target_os = "macos") { Kind::Block } else { Kind::Char };
+    assert_eq!(kind_allowed(Kind::File, false), Ok(()));
+    assert_eq!(kind_allowed(Kind::Block, false), Err(Refusal::IsADevice));
+    assert_eq!(kind_allowed(Kind::Char, false), Err(Refusal::IsADevice));
+    assert_eq!(kind_allowed(Kind::Other, false), Err(Refusal::NotAFile));
+    assert_eq!(kind_allowed(Kind::File, true), Err(Refusal::NotADevice));
+    assert_eq!(kind_allowed(Kind::Other, true), Err(Refusal::NotADevice));
+    assert_eq!(kind_allowed(other, true), Err(Refusal::NotADevice));
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(kind_allowed(device, true), Ok(()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_without_the_option_is_refused_before_anything_else() {
+    // /dev/null is a character device that always exists; --overwrite lifts nothing for it.
+    let mut o = small(PathBuf::from("/dev/null"), 100);
+    o.overwrite = true;
+    let result = make(&o, &mut |_| panic!("no question"));
+    assert_eq!(result, Err(MakeError::Refused(Refusal::IsADevice)));
+    // And a link to a device is the device.
+    let link = Tmp::new("link-to-null");
+    std::os::unix::fs::symlink("/dev/null", link.path()).unwrap();
+    let mut o = small(link.path(), 100);
+    o.overwrite = true;
+    assert_eq!(make(&o, &mut |_| panic!("no question")), Err(MakeError::Refused(Refusal::IsADevice)));
+    // A folder is not a file.
+    let mut o = small(std::env::temp_dir(), 100);
+    o.overwrite = true;
+    assert_eq!(make(&o, &mut |_| panic!("no question")), Err(MakeError::Refused(Refusal::NotAFile)));
+}
+
+#[test]
+fn a_device_is_not_made_unless_the_line_is_typed_at_a_terminal() {
+    let tmp = Tmp::new("piped");
+    std::fs::write(tmp.path(), vec![0u8; 50 * MIB as usize]).unwrap();
+    let mut o = small(tmp.path(), 0);
+    o.device = true;
+    o.terminal = false;
+    let result = make(&o, &mut |_| panic!("no question"));
+    let expected = if cfg!(any(target_os = "linux", target_os = "macos")) { Refusal::NotATerminal } else { Refusal::NoDevices };
+    assert_eq!(result, Err(MakeError::Refused(expected)));
+    assert!(std::fs::read(tmp.path()).unwrap().iter().all(|&b| b == 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_put_in_is_found_before_anything_is_written() {
+    let image = Tmp::new("badtree-img");
+    let tree = Tmp::new("badtree");
+    std::fs::create_dir_all(tree.path()).unwrap();
+    std::os::unix::fs::symlink("/etc", tree.path().join("link")).unwrap();
+    let mut o = small(image.path(), 100);
+    o.tree = Some(tree.path());
+    let result = make(&o, &mut no_question);
+    assert!(matches!(result, Err(MakeError::Refused(Refusal::Tree(_)))), "{result:?}");
+    assert!(!image.path().exists());
+    let _ = std::fs::remove_dir_all(tree.path());
 }

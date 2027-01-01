@@ -1,4 +1,17 @@
-//! The program that makes a stick (`docs/design-pearl-sticks.md` 7): a GPT
+//! The program that makes a stick (`docs/design-pear            let label = match volume.label() {
+                Ok(label) => label.map(|l| plain(&blank(&l))).unwrap_or_default(),
+                Err(e) => {
+                    out.unreadable.get_or_insert_with(|| format!("the label of the volume at block {start} does not read ({e})"));
+                    return;
+                }
+            };
+            let names = match volume.root_names() {
+                Ok(names) => names,
+                Err(e) => {
+                    out.unreadable.get_or_insert_with(|| format!("the top of the volume at block {start} does not read ({e})"));
+                    return;
+                }
+            };-sticks.md` 7): a GPT
 //! with a FAT32 boot partition and a Pearl partition holding a formatted pool.
 //!
 //! It runs on another computer, never on Nacre. It erases what is on its
@@ -36,11 +49,25 @@ const CLEAR: u64 = MIB;
 /// Why nothing was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The target is not a block device, and `--device` was given.
+    /// The target is not a block device (on macOS a raw disk), and `--device`
+    /// was given.
     NotADevice,
-    /// The target is not known to be a removable disk. Nothing in the tool
-    /// overrides this.
+    /// A device, and `--device` was not given.
+    IsADevice,
+    /// Neither a device nor an ordinary file, or a link to one.
+    NotAFile,
+    /// The target is not known to be a removable disk attached by USB. Nothing
+    /// in the tool overrides this.
     NotRemovable,
+    /// The boot partition asked for has more clusters than FAT32 of this tool
+    /// makes; this many MiB is the most.
+    EspTooLarge(u64),
+    /// The folder for the pool cannot be put in.
+    Tree(String),
+    /// This is not run from a terminal, and a device is asked for.
+    NotATerminal,
+    /// A device cannot be made on this system.
+    NoDevices,
     /// Something on the target is mounted or in use, or it is not known not
     /// to be.
     Mounted,
@@ -68,17 +95,24 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::NotADevice => f.write_str("it is not a block device"),
+            Refusal::NotADevice => f.write_str("it is not a disk device"),
+            Refusal::IsADevice => f.write_str("it is a device: say --device, which checks what a disk needs"),
+            Refusal::NotAFile => f.write_str("it is neither a device nor an ordinary file (links to such are not followed)"),
             Refusal::NotRemovable => f.write_str(
-                "it is not known to be a removable disk (a system or internal disk is never written)",
+                "it is not known to be a removable disk attached by USB (a system or internal disk is never written; \
+                 what the system does not say clearly counts as no)",
             ),
+            Refusal::EspTooLarge(most) => write!(f, "a boot partition of this tool is at most {most} MiB"),
+            Refusal::Tree(why) => write!(f, "the folder for the pool cannot be put in: {why}"),
+            Refusal::NotATerminal => f.write_str("a device is made only with the line typed at a terminal, not piped"),
+            Refusal::NoDevices => f.write_str("devices are made on Linux and macOS only (an image file anywhere)"),
             Refusal::Mounted => f.write_str("something on it is mounted or in use, or that could not be told"),
             Refusal::Exists => f.write_str("the image file exists; say --overwrite to make it again"),
             Refusal::HasEfi(lines) => write!(
                 f,
                 "it holds something a computer boots from ({}). This tool does not erase that, with no override. \
                  To use the stick, erase it first with the system's own disk tool (on Linux `wipefs -a` or \
-                 GParted, on macOS Disk Utility, on Windows Disk Management or `diskpart clean`), then run this again",
+                 GParted, on macOS `diskutil eraseDisk MS-DOS X MBR diskN`, on Windows Disk Management or `diskpart clean`), then run this again",
                 lines.join("; ")
             ),
             Refusal::Unreadable(why) => write!(f, "what it holds could not be looked at: {why}"),
@@ -143,9 +177,14 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// A disk of `block`-byte blocks in `file`: as many as it holds.
-    pub fn new(mut file: File, block: usize) -> std::io::Result<Disk> {
-        let len = file.seek(SeekFrom::End(0))?;
+    /// A disk of `block`-byte blocks in `file`: as many as it holds. `said` is
+    /// what the system said its size is, for a device whose end cannot be
+    /// found by seeking (a raw disk of macOS).
+    pub fn new(mut file: File, block: usize, said: Option<u64>) -> std::io::Result<Disk> {
+        let mut len = file.seek(SeekFrom::End(0))?;
+        if len == 0 {
+            len = said.unwrap_or(0);
+        }
         Ok(Disk { file, block, blocks: len / block as u64, writes: 0, stop_after: None })
     }
 
@@ -273,7 +312,13 @@ fn is_fat_boot(sector: &[u8]) -> bool {
 
 /// Looks into the volume at `start`, if it is a FAT one: its label, and
 /// whether its top holds an `EFI` folder or `NACRE.CFG`.
-fn look_fat(disk: &mut Disk, start: u64, blocks: u64, out: &mut Contents) {
+/// Text from a stick with what would rewrite a line of the terminal taken out.
+fn plain(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// `must`: it is a partition of a FAT type, so it has to look like one.
+fn look_fat(disk: &mut Disk, start: u64, blocks: u64, must: bool, out: &mut Contents) {
     let mut first = vec![0; disk.block];
     if start >= disk.blocks || disk.read(start, &mut first).is_err() {
         out.unreadable.get_or_insert_with(|| format!("block {start} does not read"));
@@ -284,6 +329,9 @@ fn look_fat(disk: &mut Disk, start: u64, blocks: u64, out: &mut Contents) {
         return;
     }
     if !is_fat_boot(&first) {
+        if must {
+            out.unreadable.get_or_insert_with(|| format!("the FAT partition at block {start} has no FAT boot sector"));
+        }
         return;
     }
     match Volume::open(Part { disk, start, blocks }) {
@@ -334,7 +382,7 @@ pub fn inspect(disk: &mut Disk) -> Contents {
                     out.lines.push(format!(
                         "GPT partition {}: \"{}\", {}",
                         n + 1,
-                        p.name,
+                        plain(&p.name),
                         size_text(count * block as u64)
                     ));
                     if p.type_guid == ESP {
@@ -343,7 +391,7 @@ pub fn inspect(disk: &mut Disk) -> Contents {
                     } else if p.type_guid == PEARL_TYPE {
                         out.lines.push("    a Pearl partition".into());
                     } else {
-                        look_fat(disk, p.start, count, &mut out);
+                        look_fat(disk, p.start, count, false, &mut out);
                     }
                 }
             }
@@ -352,7 +400,7 @@ pub fn inspect(disk: &mut Disk) -> Contents {
         if is_fat_boot(&b0) {
             out.lines.push("a FAT volume over the whole disk".into());
             let blocks = disk.blocks;
-            look_fat(disk, 0, blocks, &mut out);
+            look_fat(disk, 0, blocks, true, &mut out);
         } else {
             for n in 0..4 {
                 let entry = &b0[446 + 16 * n..446 + 16 * n + 16];
@@ -377,7 +425,7 @@ pub fn inspect(disk: &mut Disk) -> Contents {
                     0x05 | 0x0F | 0x85 => {
                         out.unreadable = Some("an extended partition, whose contents are not looked at".into())
                     }
-                    0x01 | 0x04 | 0x06 | 0x0B | 0x0C | 0x0E => look_fat(disk, first, blocks, &mut out),
+                    0x01 | 0x04 | 0x06 | 0x0B | 0x0C | 0x0E => look_fat(disk, first, blocks, true, &mut out),
                     _ => {}
                 }
             }
@@ -403,6 +451,8 @@ pub struct Facts {
     pub bytes: u64,
     /// Known removable, or known not, or not known.
     pub removable: Option<bool>,
+    /// Known attached by USB, or known not, or not known.
+    pub usb: Option<bool>,
     /// Known to have nothing mounted, or to have, or not known.
     pub mounted: Option<bool>,
     /// What it holds.
@@ -413,7 +463,7 @@ pub struct Facts {
 /// `overwrite`, which is only for an image file of our own making.
 pub fn refuse(facts: &Facts, overwrite: bool) -> Result<(), Refusal> {
     if facts.device {
-        if facts.removable != Some(true) {
+        if facts.removable != Some(true) || facts.usb != Some(true) {
             return Err(Refusal::NotRemovable);
         }
         if facts.mounted != Some(false) {
@@ -495,6 +545,9 @@ pub fn plan(total: u64, block: usize, esp_mib: Option<u64>, pearl_mib: Option<u6
         Some(n) => n,
         None => ESP_DEFAULT_MIB.max(least),
     };
+    if esp_mib * per > 1 << 20 {
+        return Err(Refusal::EspTooLarge((1 << 20) / per));
+    }
     let esp_start = first.div_ceil(per) * per;
     let esp_blocks = esp_mib * per;
     let pearl_start = esp_start + esp_blocks;
@@ -529,15 +582,69 @@ pub fn order(total: u64, mut writes: Vec<(u64, Vec<u8>)>) -> Vec<(u64, Vec<u8>)>
 
 // ---- probes of the system --------------------------------------------------
 
-/// What the operating system says of a disk.
+/// What the operating system says of a disk. What it did not say clearly is
+/// `None`, and every decision takes `None` as no.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
-    /// Removable and external.
+    /// A removable disk.
     pub removable: Option<bool>,
-    /// Anything of it mounted.
+    /// Attached by USB (and, on macOS, external).
+    pub usb: Option<bool>,
+    /// Anything of it mounted or in use.
     pub mounted: Option<bool>,
     /// The disk's logical block size.
     pub block: Option<usize>,
+    /// Its size, where seeking to its end does not tell it (macOS).
+    pub bytes: Option<u64>,
+}
+
+/// What a path is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An ordinary file.
+    File,
+    /// A block device.
+    Block,
+    /// A character device (a raw disk of macOS).
+    Char,
+    /// Anything else.
+    Other,
+}
+
+/// Whether a target of this kind may be made, given whether `--device` was
+/// said. What a path is decides, never the option: a device without the
+/// option is refused, and so is anything that is neither a device nor an
+/// ordinary file. A disk is a block device on Linux and a character device
+/// (`/dev/rdiskN`) on macOS.
+pub fn kind_allowed(kind: Kind, device_option: bool) -> Result<(), Refusal> {
+    match (device_option, kind) {
+        (false, Kind::File) => Ok(()),
+        (false, Kind::Block | Kind::Char) => Err(Refusal::IsADevice),
+        (false, Kind::Other) => Err(Refusal::NotAFile),
+        (true, Kind::Block) if cfg!(target_os = "linux") => Ok(()),
+        (true, Kind::Char) if cfg!(target_os = "macos") => Ok(()),
+        (true, _) => Err(Refusal::NotADevice),
+    }
+}
+
+#[cfg(unix)]
+fn kind_of(meta: &std::fs::Metadata) -> Kind {
+    use std::os::unix::fs::FileTypeExt;
+    let t = meta.file_type();
+    if t.is_file() {
+        Kind::File
+    } else if t.is_block_device() {
+        Kind::Block
+    } else if t.is_char_device() {
+        Kind::Char
+    } else {
+        Kind::Other
+    }
+}
+
+#[cfg(not(unix))]
+fn kind_of(meta: &std::fs::Metadata) -> Kind {
+    if meta.is_file() { Kind::File } else { Kind::Other }
 }
 
 fn is_part_of(name: &str, device: &str) -> bool {
@@ -547,82 +654,127 @@ fn is_part_of(name: &str, device: &str) -> bool {
     }
     // A name that ends in a digit (`nvme0n1`, `disk4`) has its partitions after a
     // `p` or `s`; `sdb` has them as digits.
-    let digits = if name.ends_with(|c: char| c.is_ascii_digit()) { rest.strip_prefix('p').or_else(|| rest.strip_prefix('s')) } else { Some(rest) };
+    let digits = if name.ends_with(|c: char| c.is_ascii_digit()) {
+        rest.strip_prefix('p').or_else(|| rest.strip_prefix('s'))
+    } else {
+        Some(rest)
+    };
     digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Linux: `name` is `sdb`; `removable` is `/sys/block/sdb/removable` if there
-/// is one; `mounts` is `/proc/mounts`; `block` is
-/// `/sys/block/sdb/queue/logical_block_size`.
-pub fn linux_probe(name: &str, removable: Option<&str>, block: Option<&str>, mounts: &str) -> Probe {
+fn mounted_in(device: &str, table: &str) -> bool {
+    table.lines().filter_map(|line| line.split_whitespace().next()).any(|source| is_part_of(device, source))
+}
+
+/// Linux: `name` is `sdb`; `removable` is `/sys/block/sdb/removable`,
+/// `block` is `/sys/block/sdb/queue/logical_block_size`, `mounts` is
+/// `/proc/mounts`, and `device_path` is where `/sys/block/sdb/device` leads:
+/// a disk on USB has a `usbN` folder on the way. Each is `None` if it could
+/// not be read.
+pub fn linux_probe(
+    name: &str,
+    removable: Option<&str>,
+    block: Option<&str>,
+    mounts: Option<&str>,
+    device_path: Option<&str>,
+) -> Probe {
     let dev = format!("/dev/{name}");
-    let mounted = mounts
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .any(|source| is_part_of(&dev, source));
     Probe {
         removable: removable.map(|text| text.trim() == "1"),
-        mounted: Some(mounted),
+        usb: device_path.map(|path| {
+            path.split('/').any(|part| part.strip_prefix("usb").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        }),
+        mounted: mounts.map(|table| mounted_in(&dev, table)),
         block: block.and_then(|text| text.trim().parse().ok()),
+        bytes: None,
     }
+}
+
+/// The byte count in `(32015679488 Bytes)`.
+fn parse_bytes(text: &str) -> Option<u64> {
+    text.split('(').find_map(|part| part.trim_end().strip_suffix(" Bytes)").and_then(|n| n.trim().parse().ok()))
 }
 
 /// macOS: `name` is `disk4` (for `/dev/rdisk4` too); `info` is the text of
-/// `diskutil info /dev/disk4`; `mount` is the output of `mount`.
-pub fn macos_probe(name: &str, info: &str, mount: &str) -> Probe {
+/// `diskutil info /dev/disk4`, `list` of `diskutil list /dev/disk4`, `mount`
+/// the output of `mount`; each is `None` if the program did not run and
+/// succeed. A disk with an APFS container is not told apart from one in use:
+/// the volumes of a container are mounted from a disk of their own.
+pub fn macos_probe(name: &str, info: Option<&str>, list: Option<&str>, mount: Option<&str>) -> Probe {
     let value = |key: &str| {
-        info.lines().find_map(|line| line.trim().strip_prefix(key)).map(|rest| rest.trim().to_string())
+        info.and_then(|text| text.lines().find_map(|line| line.trim().strip_prefix(key)).map(|rest| rest.trim().to_string()))
     };
-    let whole = value("Whole:").is_some_and(|v| v == "Yes");
-    let external = value("Device Location:").is_some_and(|v| v == "External");
-    let usb = value("Protocol:").is_some_and(|v| v == "USB");
-    let removable = value("Removable Media:").is_some_and(|v| v == "Removable");
+    let flag = |key: &str, yes: &str| value(key).map(|v| v == yes);
+    let all = |parts: [Option<bool>; 3]| {
+        if parts.contains(&Some(false)) {
+            Some(false)
+        } else if parts.contains(&None) {
+            None
+        } else {
+            Some(true)
+        }
+    };
+    let whole = flag("Whole:", "Yes");
+    let external = flag("Device Location:", "External");
+    let usb = flag("Protocol:", "USB");
+    let removable = flag("Removable Media:", "Removable");
     let dev = format!("/dev/{name}");
-    let mounted = mount
-        .lines()
-        .filter_map(|line| line.split(" on ").next())
-        .any(|source| is_part_of(&dev, source));
+    let apfs = list.map(|text| text.contains("APFS"));
+    let mounted = match (apfs, mount) {
+        (Some(false), Some(table)) => Some(mounted_in(&dev, table)),
+        _ => None,
+    };
     Probe {
-        removable: Some(whole && external && (usb || removable)),
-        mounted: Some(mounted),
+        removable: all([whole, external, removable]),
+        usb: all([whole, external, usb]),
+        mounted,
         block: value("Device Block Size:").and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok())),
+        bytes: value("Disk Size:").or_else(|| value("Total Size:")).and_then(|v| parse_bytes(&v)),
     }
 }
 
+/// What a program printed, if it ran and succeeded.
+#[cfg(target_os = "macos")]
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// Asks the system about the device at `path` (already made canonical).
+#[allow(unused_variables)]
 fn probe_system(path: &Path) -> Probe {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     #[cfg(target_os = "linux")]
     {
         let sys = |file: &str| std::fs::read_to_string(format!("/sys/block/{name}/{file}")).ok();
-        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        // A partition has no `removable` file of its own here: not a disk.
-        return linux_probe(&name, sys("removable").as_deref(), sys("queue/logical_block_size").as_deref(), &mounts);
+        let mounts = std::fs::read_to_string("/proc/mounts").ok();
+        let device = std::fs::canonicalize(format!("/sys/block/{name}/device")).ok().map(|p| p.to_string_lossy().to_string());
+        return linux_probe(&name, sys("removable").as_deref(), sys("queue/logical_block_size").as_deref(), mounts.as_deref(), device.as_deref());
     }
     #[cfg(target_os = "macos")]
     {
         let name = name.strip_prefix('r').unwrap_or(&name).to_string();
-        let run = |program: &str, args: &[&str]| {
-            std::process::Command::new(program)
-                .args(args)
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default()
-        };
-        let info = run("diskutil", &["info", &format!("/dev/{name}")]);
-        let mount = run("mount", &[]);
-        return macos_probe(&name, &info, &mount);
+        let dev = format!("/dev/{name}");
+        return macos_probe(
+            &name,
+            output("diskutil", &["info", &dev]).as_deref(),
+            output("diskutil", &["list", &dev]).as_deref(),
+            output("mount", &[]).as_deref(),
+        );
     }
     #[allow(unreachable_code)]
-    {
-        let _ = name;
-        Probe::default()
-    }
+    Probe::default()
+}
+
+/// What the system says of the disk at `path` (a canonical path: `/dev/sdb`,
+/// `/dev/disk4` or `/dev/rdisk4`).
+pub fn probe_device(path: &Path) -> Probe {
+    probe_system(path)
 }
 
 /// Opens the device, once and exclusively: on Linux `O_EXCL`, which a block
 /// device refuses when anything of it is mounted or in use; on macOS
-/// `O_EXLOCK`. Elsewhere devices are not made.
+/// `O_EXLOCK`, on the raw device. Elsewhere devices are not made.
 fn open_device(path: &Path) -> std::io::Result<File> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -640,15 +792,22 @@ fn open_device(path: &Path) -> std::io::Result<File> {
     }
 }
 
-#[cfg(unix)]
-fn is_device(file: &File) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    file.metadata().is_ok_and(|m| m.file_type().is_block_device() || m.file_type().is_char_device())
-}
-
-#[cfg(not(unix))]
-fn is_device(_: &File) -> bool {
-    false
+/// Makes what the handle will read come from the disk and not from the
+/// system's cache: on Linux the device's cached pages are dropped
+/// (`blockdev --flushbufs`); a raw disk of macOS has no cache.
+fn drop_cache(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        return match std::process::Command::new("blockdev").arg("--flushbufs").arg(path).status() {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err("`blockdev --flushbufs` did not run and succeed".to_string()),
+        };
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 // ---- making ---------------------------------------------------------------
@@ -684,6 +843,10 @@ pub struct Options {
     /// For tests: after this many writes to the disk every write fails, as a
     /// stick pulled out does.
     pub stop_after: Option<usize>,
+    /// Asks the system about the device again, after the line is typed.
+    pub reprobe: Option<fn(&Path) -> Probe>,
+    /// The line is typed at a terminal. A device is refused when it is not.
+    pub terminal: bool,
 }
 
 impl Options {
@@ -704,6 +867,8 @@ impl Options {
             history: true,
             tree: None,
             stop_after: None,
+            reprobe: None,
+            terminal: true,
         }
     }
 }
@@ -776,32 +941,39 @@ fn same(disk: &mut Disk, first: u64, bytes: &[u8]) -> Result<bool, Fault> {
     Ok(true)
 }
 
+/// The folders and files of a folder of the host, parents first, as paths
+/// with `/`; an error for anything that is neither, or not UTF-8.
+pub fn tree_entries(folder: &Path) -> Result<Vec<(String, bool, PathBuf)>, String> {
+fn walk(base: &Path, relative: &str, out: &mut Vec<(String, bool, PathBuf)>) -> Result<(), String> {
+    let mut entries: Vec<_> = std::fs::read_dir(base)
+        .map_err(|e| format!("{}: {e}", base.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{}: {e}", base.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().into_string().map_err(|n| format!("{n:?}: not a name in UTF-8"))?;
+        let path = if relative.is_empty() { name.clone() } else { format!("{relative}/{name}") };
+        let kind = entry.file_type().map_err(|e| format!("{path}: {e}"))?;
+        if kind.is_dir() {
+            out.push((path.clone(), true, entry.path()));
+            walk(&entry.path(), &path, out)?;
+        } else if kind.is_file() {
+            out.push((path, false, entry.path()));
+        } else {
+            return Err(format!("{path}: neither a folder nor a plain file"));
+        }
+    }
+    Ok(())
+}
+    let mut entries = Vec::new();
+    walk(folder, "", &mut entries)?;
+    Ok(entries)
+}
+
 /// Copies a folder of the host into the pool in one transaction; how many
 /// files. Nothing but folders and plain files is taken.
 pub fn put_tree(fs: &mut Fs<FileDevice>, folder: &Path) -> Result<usize, String> {
-    fn walk(base: &Path, relative: &str, out: &mut Vec<(String, bool, PathBuf)>) -> Result<(), String> {
-        let mut entries: Vec<_> = std::fs::read_dir(base)
-            .map_err(|e| format!("{}: {e}", base.display()))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("{}: {e}", base.display()))?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().into_string().map_err(|n| format!("{n:?}: not a name in UTF-8"))?;
-            let path = if relative.is_empty() { name.clone() } else { format!("{relative}/{name}") };
-            let kind = entry.file_type().map_err(|e| format!("{path}: {e}"))?;
-            if kind.is_dir() {
-                out.push((path.clone(), true, entry.path()));
-                walk(&entry.path(), &path, out)?;
-            } else if kind.is_file() {
-                out.push((path, false, entry.path()));
-            } else {
-                return Err(format!("{path}: neither a folder nor a plain file"));
-            }
-        }
-        Ok(())
-    }
-    let mut entries = Vec::new();
-    walk(folder, "", &mut entries)?;
+    let entries = tree_entries(folder)?;
     let mut txn = fs.begin();
     let mut files = 0;
     for (path, is_dir, host) in &entries {
@@ -828,41 +1000,58 @@ pub fn put_tree(fs: &mut Fs<FileDevice>, folder: &Path) -> Result<usize, String>
 /// Makes the stick. `ask` is given the question and gives back the line typed;
 /// it is not called when nothing on the target would be lost.
 pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, MakeError> {
-    // Open once. Everything after is through this handle.
-    let existed = o.device || o.target.exists();
-    let file = if o.device {
-        let canonical = io(std::fs::canonicalize(&o.target))?;
-        let file = io(open_device(&canonical))?;
-        if !is_device(&file) {
-            return Err(Refusal::NotADevice.into());
+    if o.device {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Refusal::NoDevices.into());
         }
-        file
+        if !o.terminal {
+            return Err(Refusal::NotATerminal.into());
+        }
+    } else if o.block != 512 && o.block != 4096 {
+        return Err(Refusal::Block.into());
+    }
+    // What the path is decides, and never the option: looked at before it is
+    // opened (which would block on a pipe), and again on what was opened.
+    let existed = match std::fs::metadata(&o.target) {
+        Ok(meta) => {
+            kind_allowed(kind_of(&meta), o.device)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !o.device => false,
+        Err(e) => return Err(MakeError::Failed(format!("{}: {e}", o.target.display()))),
+    };
+    // Open once. Everything after is through this handle.
+    let file = if o.device {
+        io(open_device(&o.target))?
     } else {
         if existed && !o.overwrite {
             return Err(Refusal::Exists.into());
         }
+        let Some(size) = o.size_mib.or(existed.then_some(0)) else {
+            return Err(Refusal::NeedsSize.into());
+        };
         let file = io(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&o.target))?;
         if !existed {
-            let Some(mib) = o.size_mib else {
-                let _ = std::fs::remove_file(&o.target);
-                return Err(Refusal::NeedsSize.into());
-            };
-            io(file.set_len(mib * MIB))?;
+            io(file.set_len(size * MIB))?;
         }
         file
     };
-    let block = if o.device { o.probe.block.unwrap_or(512) } else { o.block };
+    kind_allowed(kind_of(&io(file.metadata())?), o.device)?;
+    let block = if o.device { o.probe.block.unwrap_or(0) } else { o.block };
     if block != 512 && block != 4096 {
-        return Err(Refusal::Block.into());
+        let why = if o.device { Refusal::Unreadable("the block size of the disk is not known".into()) } else { Refusal::Block };
+        return Err(why.into());
     }
-    let mut disk = io(Disk::new(file, block))?;
+    let said = if o.device { o.probe.bytes } else { None };
+    let mut disk = io(Disk::new(file, block, said))?;
     let name = o.target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let facts = Facts {
-        name: name.strip_prefix('r').filter(|_| o.device && cfg!(target_os = "macos")).unwrap_or(&name).to_string(),
+        name: plain(name.strip_prefix('r').filter(|_| o.device && cfg!(target_os = "macos")).unwrap_or(&name)),
         device: o.device,
         exists: existed,
         bytes: disk.bytes(),
         removable: if o.device { o.probe.removable } else { None },
+        usb: if o.device { o.probe.usb } else { None },
         mounted: if o.device { o.probe.mounted } else { None },
         contents: inspect(&mut disk),
     };
@@ -875,13 +1064,30 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
     };
     refuse(&facts, o.overwrite).map_err(|r| cleanup(r.into()))?;
     let plan = plan(disk.blocks, block, o.esp_mib, o.pearl_mib).map_err(|r| cleanup(r.into()))?;
+    // What is wrong with the folder is found before anything is erased.
+    if let Some(folder) = &o.tree {
+        tree_entries(folder).map_err(|e| cleanup(Refusal::Tree(e).into()))?;
+    }
     if must_confirm(&facts) {
         let line = ask(&question(&facts, &plan));
         if line.trim_end_matches(['\r', '\n']) != typed_line(&facts) {
             return Err(MakeError::NotConfirmed);
         }
-        // Once more, through the same handle: what was shown is what is there.
-        let again = Facts { bytes: io(disk.file.seek(SeekFrom::End(0)))?, contents: inspect(&mut disk), ..facts.clone() };
+        // Once more, through the same handle, and asking the system again:
+        // what was shown is what is there.
+        let now = if o.device { o.reprobe.map_or(o.probe, |probe| probe(&o.target)) } else { Probe::default() };
+        let mut bytes = io(disk.file.seek(SeekFrom::End(0)))?;
+        if bytes == 0 && o.device {
+            bytes = said.unwrap_or(0);
+        }
+        let again = Facts {
+            bytes: bytes / block as u64 * block as u64,
+            removable: if o.device { now.removable } else { None },
+            usb: if o.device { now.usb } else { None },
+            mounted: if o.device { now.mounted } else { None },
+            contents: inspect(&mut disk),
+            ..facts.clone()
+        };
         if again != facts {
             return Err(MakeError::Changed);
         }
@@ -890,12 +1096,19 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
     write_stick(o, &mut disk, plan)
 }
 
+fn read_ok<T>(what: &str, result: Result<T, Fault>) -> Result<T, MakeError> {
+    result.map_err(|_| MakeError::NotVerified(format!("{what} could not be read back")))
+}
+
 fn write_stick(o: &Options, disk: &mut Disk, plan: Plan) -> Result<Done, MakeError> {
     let block = plan.block;
     let total = plan.total;
     let (esp_start, esp_blocks) = plan.esp;
     let (pearl_start, pearl_blocks) = plan.pearl;
     let salt = o.target.to_string_lossy().to_string();
+    let bad = |what: &str| MakeError::NotVerified(format!("{what} does not read back as written"));
+    // What is read back comes from the disk, not from the system's cache.
+    let uncached = || if o.device { drop_cache(&o.target).map_err(MakeError::NotVerified) } else { Ok(()) };
 
     // The boot volume is built in memory, and written as a whole.
     let mut esp = vec![0u8; esp_blocks as usize * block];
@@ -946,7 +1159,9 @@ fn write_stick(o: &Options, disk: &mut Disk, plan: Plan) -> Result<Done, MakeErr
     drop(fs);
     failed("flush", disk.flush())?;
 
-    // 3. The table, with the protective MBR last.
+    // 3. The arrays and headers of the table, but not the protective MBR,
+    // which is what makes a computer take the disk for a GPT one. Then all of
+    // it is read back, past the cache.
     let parts = [
         NewPartition {
             type_guid: ESP,
@@ -966,38 +1181,19 @@ fn write_stick(o: &Options, disk: &mut Disk, plan: Plan) -> Result<Done, MakeErr
         },
     ];
     let writes = nacre_gpt::table(total, block, guid(), &parts).map_err(|e| MakeError::Failed(format!("the table: {e:?}")))?;
-    let writes = order(total, writes);
-    for (at, bytes) in &writes {
+    let (mbr, rest): (Vec<_>, Vec<_>) = order(total, writes).into_iter().partition(|(at, _)| *at == 0);
+    for (at, bytes) in &rest {
         failed("the table", disk.write(*at, bytes))?;
     }
     failed("flush", disk.flush())?;
-
-    // 4. Read back, and compare with what was written.
-    let bad = |what: &str| MakeError::NotVerified(format!("{what} does not read back as written"));
-    for (at, bytes) in &writes {
-        if !failed("reading back", same(disk, *at, bytes))? {
+    uncached()?;
+    for (at, bytes) in &rest {
+        if !read_ok("the table", same(disk, *at, bytes))? {
             return Err(bad("the partition table"));
         }
     }
-    if !failed("reading back", same(disk, esp_start, &esp))? {
+    if !read_ok("the boot partition", same(disk, esp_start, &esp))? {
         return Err(bad("the boot partition"));
-    }
-    let blocks = disk.blocks;
-    let read = nacre_gpt::partitions_from(blocks, block, &mut |at, into| disk.read(at, into).map_err(|_| nacre_gpt::Error::Read))
-        .map_err(|e| MakeError::NotVerified(format!("the table: {e:?}")))?;
-    let placed: Vec<(u64, u64)> = read.iter().map(|p| (p.start, p.end)).collect();
-    if placed != [(esp_start, esp_start + esp_blocks - 1), (pearl_start, pearl_start + pearl_blocks - 1)] {
-        return Err(bad("the partition table"));
-    }
-    {
-        let mut volume = Volume::open(Part { disk: &mut *disk, start: esp_start, blocks: esp_blocks })
-            .map_err(|e| MakeError::NotVerified(format!("the boot partition: {e}")))?;
-        let boot = volume
-            .read(&["EFI", "BOOT", "BOOTX64.EFI"], o.boot.len().max(1))
-            .map_err(|e| MakeError::NotVerified(format!("the boot file: {e}")))?;
-        if boot != o.boot {
-            return Err(bad("the boot file"));
-        }
     }
     let window = io(disk.file.try_clone())?;
     let device = FileDevice::window(window, pearl_start * block as u64, pearl_blocks * block as u64 / BLOCK as u64, true);
@@ -1007,6 +1203,35 @@ fn write_stick(o: &Options, disk: &mut Disk, plan: Plan) -> Result<Done, MakeErr
     if !report.errors.is_empty() || fs.info().pool != pool {
         return Err(bad("the pool"));
     }
+    drop(fs);
+
+    // 4. The protective MBR, last, and the disk read once more.
+    for (at, bytes) in &mbr {
+        failed("the protective MBR", disk.write(*at, bytes))?;
+    }
+    failed("flush", disk.flush())?;
+    uncached()?;
+    for (at, bytes) in &mbr {
+        if !read_ok("the protective MBR", same(disk, *at, bytes))? {
+            return Err(bad("the protective MBR"));
+        }
+    }
+    let blocks = disk.blocks;
+    let read = nacre_gpt::partitions_from(blocks, block, &mut |at, into| disk.read(at, into).map_err(|_| nacre_gpt::Error::Read))
+        .map_err(|e| MakeError::NotVerified(format!("the table: {e:?}")))?;
+    let placed: Vec<(u64, u64)> = read.iter().map(|p| (p.start, p.end)).collect();
+    if placed != [(esp_start, esp_start + esp_blocks - 1), (pearl_start, pearl_start + pearl_blocks - 1)] {
+        return Err(bad("the partition table"));
+    }
+    let mut volume = Volume::open(Part { disk: &mut *disk, start: esp_start, blocks: esp_blocks })
+        .map_err(|e| MakeError::NotVerified(format!("the boot partition: {e}")))?;
+    let boot = volume
+        .read(&["EFI", "BOOT", "BOOTX64.EFI"], o.boot.len().max(1))
+        .map_err(|e| MakeError::NotVerified(format!("the boot file: {e}")))?;
+    if boot != o.boot {
+        return Err(bad("the boot file"));
+    }
+    drop(volume);
     Ok(Done { plan, writes: disk.writes, files: put, pool })
 }
 
@@ -1029,6 +1254,15 @@ nacre-fs mkstick <target> --boot-file BOOTX64.EFI [flags]
     --size-mib N        the size of a new image file
     --block 512|4096    the block size of an image file
     --overwrite         an image file that exists may be made again";
+
+/// The raw disk of a disk on macOS; the path itself elsewhere.
+pub fn raw_path(path: PathBuf) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if cfg!(target_os = "macos") && name.starts_with("disk") {
+        return path.with_file_name(format!("r{name}"));
+    }
+    path
+}
 
 /// Runs `mkstick` with the arguments after the target, asking on the terminal.
 pub fn command(target: &str, flags: &[String]) -> Result<bool, String> {
@@ -1062,7 +1296,12 @@ pub fn command(target: &str, flags: &[String]) -> Result<bool, String> {
     }
     if o.device {
         let canonical = std::fs::canonicalize(&o.target).map_err(|e| format!("{target}: {e}"))?;
+        // Resolved once: what is probed, shown and opened is this one path. On
+        // macOS the raw disk is opened (no cache, whole sectors), `/dev/rdiskN`.
+        o.target = raw_path(canonical.clone());
         o.probe = probe_system(&canonical);
+        o.reprobe = Some(probe_system);
+        o.terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     }
     let mut ask = |text: &str| {
         print!("{text}");

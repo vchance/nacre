@@ -125,10 +125,6 @@ dependencies = [
 [[package]]
 name = "nacre-fs"
 version = "0.1.0"
-dependencies = [
- "nacre-fat",
- "nacre-gpt",
-]
 
 [[package]]
 name = "nacre-gpt"
