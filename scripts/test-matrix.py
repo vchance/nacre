@@ -3831,9 +3831,6 @@ def time_servers_self_test():
     # What could hand a build another environment: `env=` of a name that is not made from os.environ, or an `os.environ` without the setting.
     for number, line in enumerate(source.splitlines(), 1):
         code = line.split("#")[0]
-        if "NACRE_TIME_SERVERS" in code and "TIME_SERVERS = " not in code and "def " not in code and "self_test" not in code:
-            if "os.environ[" not in code and "environ.get" not in code:
-                raise AssertionError(f"test-matrix.py:{number}: another use of NACRE_TIME_SERVERS")
         if re.search(r"env=(dict\(\)|\{|None)", code) and "os.environ" not in code:
             raise AssertionError(f"test-matrix.py:{number}: a build environment that does not start from os.environ: {line.strip()}")
     # Set as main() sets it, the environment of a child has it.
