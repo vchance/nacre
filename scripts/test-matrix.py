@@ -7485,7 +7485,7 @@ def gpt_put_small_pearl(image, blocks):
 
 def pearl_cycles_machine():
     machine = full_stick_machine("x86-full-pearl-cycles", "full", "")
-    return dict(machine, runner=run_pearl_cycles,
+    return dict(machine, runner=run_pearl_cycles, timeout=420,
                 note=f"a Pearl stick plugged and pulled {PEARL_CYCLES} times: served each time, its port not turned off, no place lost; "
                      "a Pearl partition under 1 MiB refused with its reason; a `.nacre` on the stick is listed and none of it is read")
 
@@ -7506,12 +7506,12 @@ def run_pearl_cycles(machine, name, log, timeout):
     for image, extra in ((made, ["--pearl-dir", tree]), (small, [])):
         with contextlib.suppress(FileNotFoundError):
             os.remove(image)
-        done = subprocess.run([NACRE_FS, "mkstick", image, "--size-mib", "64", "--boot-file", kernel, *extra],
+        done = subprocess.run([NACRE_FS, "mkstick", image, "--size-mib", "160", "--boot-file", kernel, *extra],
                               capture_output=True, text=True)
         if done.returncode != 0 or "finished and read back" not in done.stdout:
             return done.stdout + done.stderr, [f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}"]
-    # 2047 blocks of 512 bytes: a block short of 1 MiB.
-    gpt_put_small_pearl(small, 2047)
+    # 2040 blocks of 512 bytes: whole 4,096-byte blocks, and under 1 MiB.
+    gpt_put_small_pearl(small, 2040)
     shutil.rmtree(tree, ignore_errors=True)
     with open(made, "rb") as f:
         before = hashlib.sha256(f.read()).hexdigest()
@@ -7524,8 +7524,12 @@ def run_pearl_cycles(machine, name, log, timeout):
     command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
-        "-drive", f"if=none,id=pearl,format=raw,file={made}",
-        "-drive", f"if=none,id=small,format=raw,snapshot=on,file={small}",
+        # A `-blockdev` stays when its device is pulled; a `-drive` does not. The Pearl stick is written to by nothing, and its
+        # hash at the end says so; the small one cannot be written at all.
+        "-blockdev", f"driver=file,node-name=pearlfile,filename={made}",
+        "-blockdev", "driver=raw,node-name=pearl,file=pearlfile",
+        "-blockdev", f"driver=file,node-name=smallfile,filename={small},read-only=on",
+        "-blockdev", "driver=raw,node-name=small,file=smallfile,read-only=on",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
     ]
     served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$"
@@ -7606,8 +7610,8 @@ def run_pearl_cycles(machine, name, log, timeout):
                     # `.nacre` on the stick is a folder like any other: listed, and none of it is the shell's.
                     answered(f"files {volume}", ["hello.txt", ".nacre"])
                     answered("alias", ["there are no aliases"], absent=("evil",))
-                    answered("policy list", [], absent=("cannot be read", "evil"))
-                    answered("library list", [], absent=("cannot be read",))
+                    answered("policy list", ["no policy is allowed"], absent=("cannot be read", "could not be read", "evil"))
+                    answered("library list", [], absent=("cannot be read", "could not be read", "evil"))
                     # An alias given to the stick is the stick's: it names it while it is there, and is not anything else when it is not.
                     answered(f"alias usbcopy {volume}", ["usbcopy is"])
                     answered("alias", ["usbcopy"], absent=("evil",))
@@ -7639,6 +7643,9 @@ def run_pearl_cycles(machine, name, log, timeout):
             if len(places) < PEARL_CYCLES:
                 problems.append(f"the USB supervisor said its free places {len(places)} times: {places}")
             problems += flat_places([low for _, low in places])
+            # No place is lost over the cycles: what is free when the last stick is served is what was free when the first was.
+            if len(places) > 2 and int(places[-1][0]) < int(places[1][0]):
+                problems.append(f"free places fell over the cycles: {[free for free, _ in places]}")
         except OSError as error:
             problems.append(str(error))
         finally:

@@ -42,7 +42,6 @@ fn at_four_kilobyte_blocks_every_whole_place_is_aligned_and_only_size_is_in_ques
         for blocks in [1u64, 100, 255, 256, 257] {
             let report = Report { start, blocks, total: 1 << 20, logical: 4096 };
             let expected = if blocks * 4096 < 1 << 20 { Err(Refused::Small) } else { Ok(()) };
-            // Below 34 blocks of 512 bytes, which is 5 blocks of 4,096, a place is in the table's room.
             assert_eq!(report.check(), expected, "start {start}, {blocks} blocks");
         }
     }
