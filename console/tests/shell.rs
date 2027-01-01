@@ -624,7 +624,7 @@ fn a_folders_ending_slash_is_not_a_files() {
 
 #[test]
 fn run_of_a_file_takes_arguments_and_memory() {
-    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], writes: 0, space: None, libs: [None; 4] }));
+    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output: None, input: None }));
     assert_eq!(parse(b"run /bin/x"), launch("/bin/x", "", None));
     assert_eq!(parse(b"run /bin/x a \"b c\"  d"), launch("/bin/x", "a \"b c\"  d", None));
     assert_eq!(parse(b"run --mem 8M /x"), launch("/x", "", Some(8 << 20)));
@@ -645,7 +645,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run --wrote /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run --write /x"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --read /x"), Err(ParseError::Missing));
-    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, writes: 0, space: None, libs: [None; 4] }));
+    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, writes: 0, space: None, libs: [None; 4], output: None, input: None }));
     assert_eq!(parse(b"run --read \"a b\" /x"), read("/x", [Some("a b"), None, None, None]));
     assert_eq!(parse(b"run --read /1 --read 2 demo"), read("demo", [Some("/1"), Some("2"), None, None]));
     assert_eq!(parse(b"run --read /words/ /x"), Err(ParseError::Read));
@@ -656,7 +656,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
     // `--lib`, as often as `--read` and as strict.
     let lib = |program, libs| {
-        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs }))
+        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs, output: None, input: None }))
     };
     assert_eq!(parse(b"run --lib /lib/v.so /x"), lib("/x", [Some("/lib/v.so"), None, None, None]));
     assert_eq!(parse(b"run --lib 1 --lib 2 demo"), lib("demo", [Some("1"), Some("2"), None, None]));
@@ -669,10 +669,43 @@ fn run_of_a_file_takes_arguments_and_memory() {
 }
 
 #[test]
+fn run_output_names_a_file_of_the_pool() {
+    let launch = |program, output| {
+        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output, input: None }))
+    };
+    assert_eq!(parse(b"run --output /out.bin /x"), launch("/x", Some("/out.bin")));
+    assert_eq!(parse(b"run --output out.bin /x"), launch("/x", Some("out.bin")));
+    // Once, with a path, for a program that is a file, into the pool, to a name that may be made.
+    assert_eq!(parse(b"run --output /a --output /b /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --output /x"), Err(ParseError::Missing));
+    assert_eq!(parse(b"run --output --mem /x"), Err(ParseError::Dashes));
+    assert_eq!(parse(b"run --output /a/ /x"), Err(ParseError::Slash));
+    assert_eq!(parse(b"run --output stick:a /x"), Err(ParseError::Output));
+    assert_eq!(parse(b"run --output /a demo"), Err(ParseError::Output));
+    assert_eq!(parse(b"run --policy /p.toml --output /a /x"), Err(ParseError::Policy));
+    assert_eq!(parse(b"run --policy /p.toml --input /a /x"), Err(ParseError::Policy));
+    let both = Ok(Command::Launch(Launch {
+        program: "/x",
+        arguments: "",
+        mem: None,
+        reads: [None; 4],
+        writes: 0,
+        space: None,
+        libs: [None; 4],
+        output: Some("/b"),
+        input: Some("/a"),
+    }));
+    assert_eq!(parse(b"run --input /a --output /b /x"), both);
+    assert_eq!(parse(b"run --input /a --input /b /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --input stick:a /x"), Err(ParseError::Output));
+    assert_eq!(parse(b"run --input /a demo"), Err(ParseError::Output));
+}
+
+#[test]
 fn run_hands_over_what_may_be_written() {
     use console::shell::write_refusal;
     let launch = |reads, writes, space| {
-        Ok(Command::Launch(Launch { program: "/x", arguments: "", mem: None, reads, writes, space, libs: [None; 4] }))
+        Ok(Command::Launch(Launch { program: "/x", arguments: "", mem: None, reads, writes, space, libs: [None; 4], output: None, input: None }))
     };
     let all = [Some("/a"), Some("/b"), Some("c"), Some("d")];
     assert_eq!(parse(b"run --read /a --write /b --read c --write d /x"), launch(all, 0b1010, None));

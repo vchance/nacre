@@ -69,6 +69,11 @@ impl Spot {
         Spot { offset, size: SIZE }
     }
 
+    /// The bytes set aside: for a reader that must not be given more than fits.
+    pub const fn size(self) -> usize {
+        self.size
+    }
+
     /// From the base: for what is checked when the program is built.
     pub const fn offset(self) -> usize {
         self.offset

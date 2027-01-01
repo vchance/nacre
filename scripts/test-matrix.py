@@ -6707,7 +6707,12 @@ FILE_SCRIPTS = [
     [
         (["nacre shell; type help", "> "], "files\r"),
         (["  last  22 bytes", "> "], "show letter\r"),
-        (["no such file or folder", "> "], None),
+        # `date` where there is no network (docs/design-tls.md 7): the clock is the shell's in every kernel.
+        (["no such file or folder", "> "], "date\r"),
+        (["set 0 time(s) since the system started", "not confirmed: ", "> "], "date set 2027-03-01 12:00:00\r"),
+        (["it is now 2027-03-01 12:00:00 UTC", "> "], "date\r"),
+        (["2027-03-01 12:0", "from set by hand; set 1 time(s)", "not confirmed: ", "> "], "help\r"),
+        (["date set <day> <time>", "> "], None),
     ],
 ]
 # On a disk whose partition is somebody else's.
@@ -7969,7 +7974,107 @@ def limits_case(elf, large):
     return files, script_of
 
 
-POSIX_CASES = {"limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
+def posix_output_case(elf):
+    """`run --input` and `run --output` (docs/design-posix.md, the start block's version 3): the file is made whole, or not at all."""
+    cap = 4 << 20
+    files = {"bin/check": elf, "bin/wasm-run": b"not a runner, only a name", "in/words": b"hello input\n", "in/huge": bytes(cap + 1),
+             "out/keep": b"kept\n", "out/old": b"old contents\n"}
+    script = [
+        (["nacre shell; type help", "> "], "run --output /out/made /bin/check output ok\r"),
+        ([f"output object {cap + 8} bytes, room {cap}", "check exited with code 0", "check: wrote 13 bytes to /out/made (made)", "> "], "show /out/made\r"),
+        (["hello output", "> "], "run --output /out/made /bin/check output ok\r"),
+        (["check: wrote 13 bytes to /out/made (replaced)", "> "], "run --output /out/x /bin/check output exit\r"),
+        # Any other end writes nothing, and says so.
+        (["check exited with code 1", "check: nothing was written to /out/x: it did not end with exit code 0", "> "], "show /out/x\r"),
+        (["no such file", "> "], "run --output /out/crash /bin/check output crash\r"),
+        (["check crashed", "check: nothing was written to /out/crash", "> "], "run --output /out/over /bin/check output over\r"),
+        (["check exited with code 0", f"it gave a length of {cap + 1} bytes, and the most is {cap}", "> "], "show /out/over\r"),
+        (["no such file", "> "], "run --output /out/none /bin/check output none\r"),
+        # No length put: not a file of zeros.
+        (["check exited with code 0", "check: the program put nothing into its output; nothing was written to /out/none", "> "], "show /out/none\r"),
+        (["no such file", "> "], "run --output /nofolder/x /bin/check output ok\r"),
+        # The target is looked at before the start: nothing started, nothing said of an exit.
+        (["--output /nofolder/x: ", "> "], "run --output /bin/check /bin/check output ok\r"),
+        (["--output /bin/check would replace the program itself: refused", "> "], "run --output /bin/../bin/wasm-run /bin/check output ok\r"),
+        (["would replace the WebAssembly runner: refused", "> "], "run --output /out/keep/ /bin/check output ok\r"),
+        (["a file is wanted", "> "], "run --output /out /bin/check output ok\r"),
+        (["--output /out: ", "> "], "run --input /in/words --output /out/up /bin/check output copy\r"),
+        (["input 12 bytes", "check: wrote 12 bytes to /out/up (made)", "> "], "show /out/up\r"),
+        (["HELLO INPUT", "> "], "run --input /in/words --output /in/words /bin/check output copy\r"),
+        # The same file in and out: read whole before, written at the end, and the file written then is what stays.
+        (["check: wrote 12 bytes to /in/words (replaced)", "> "], "show /in/words\r"),
+        (["HELLO INPUT", "> "], "run --input /in/huge /bin/check output copy\r"),
+        (["--input /in/huge: too large an input: 4 MiB at most", "> "], "run --input /in/words /bin/check output copy\r"),
+        # An input with no output is a start with one more file and the block of version 1.
+        (["no handle named output", "check exited with code 3", "> "], "run --policy /etc/none.toml --output /out/p /bin/check\r"),
+        (["--policy says all a program gets", "> "], None),
+    ]
+    return files, script
+
+
+def posix_output_more_case(elf):
+    """More of `--output` and `--input`: what the shell refuses before a start, and the programs that stay while others go on."""
+    cap = 4 << 20
+    files = {"bin/check": elf, "bin/wasm-run": b"not a runner, only a name", "in/words": b"hello input\n", "in/empty": b"",
+             "in/five": bytes(5 << 20), "out/kept": b"kept\n", "output": b"a file named output", "input": b"a file named input"}
+    held = "console taken back"
+    # The host waits for the whole line, not `type_script`, which finds a line also with other text between its letters: Ctrl-] typed
+    # too early takes the console from the program in the middle of a write, and the write then fails.
+    def stays(text, n):
+        return ([], ("wait", lambda: text().count("startcheck: holding") >= n))
+
+    def later(seconds):
+        """The host waits this long (the program that stays ends by itself, with the console taken back: it can say nothing)."""
+        mark = []
+        def ready():
+            mark.append(time.monotonic()) if not mark else None
+            return time.monotonic() - mark[0] >= seconds
+        return ("wait", ready)
+
+    steps = lambda text: [
+        (["nacre shell; type help", "> "], "keep /out/kept\r"),
+        ([], "run --output /out/kept /bin/check output ok\r"),
+        (["--output /out/kept: that file is kept", "> "], "run --output /.nacre/x /bin/check output ok\r"),
+        (["--output /.nacre/x: what is in .nacre is the shell's", "> "], "run --output /x/../.nacre/x /bin/check output ok\r"),
+        (["--output /x/../.nacre/x: what is in .nacre is the shell's", "> "], "run --input /in/five --output /out/a /bin/check output copy\r"),
+        # A size between 4 MiB and 8 MiB is refused before anything is mapped, as one of 4 MiB + 1 is.
+        (["--input /in/five: too large an input: 4 MiB at most", "> "], "run --input /in/empty --output /out/e /bin/check output copy\r"),
+        (["input 0 bytes", "check: wrote 0 bytes to /out/e (made)", "> "], "run --read output --output /out/n /bin/check output ok\r"),
+        (["--output hands over a handle named output", "> "], "run --read input --input /in/words /bin/check output copy\r"),
+        # A start that is refused leaves nothing for the next program: /in/words is no program, and `access` of the next shows none of it.
+        (["--input hands over a handle named input", "> "], "run --output /out/stale /in/words\r"),
+        (["not a program", "> "], "run --mem 8M --read /in/words /bin/check wait\r"),
+        ([], ("wait", lambda: text().count("startcheck: waiting") >= 1)),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["2 check", "read  /in/words", "> "], "end 2\r"),
+        (["ended 2", "> "], "run --mem 8M --output /out/h /bin/check output hold\r"),
+        # A program that stays: the console is taken back, `access` shows where its output goes, and `end` writes nothing.
+        stays(text, 1),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["3 check", "output (written when it ends with code 0)  /out/h", "> "], "end 3\r"),
+        (["check: nothing was written to /out/h: it did not end with exit code 0", "> "], "run --mem 8M --input /in/words --output /out/w /bin/check output brief\r"),
+        stays(text, 2),
+        ([], "\x1d"),
+        ([held, "> "], "access\r"),
+        (["4 check", "input (read)  /in/words", "output (written when it ends with code 0)  /out/w", "> ",
+          # It ends by itself with the console elsewhere: the file is made by the next command that looks at the files.
+          ], later(9)),
+        ([], "show /out/w\r"),
+        (["check: wrote 13 bytes to /out/w (made)", "hello output", "> "], "run --mem 8M --output /out/p /bin/check output brief\r"),
+        stays(text, 3),
+        ([], "\x1d"),
+        # `off` names what would be lost; a program that ends after it has its output lost, with the reason.
+        ([held, "> "], "off\r"),
+        (["5 check is still running, with an output waiting for a file", "`end 5` loses it too", OFF_SAFE, "> "], later(9)),
+        ([], "access\r"),
+        (["check: its output is lost: files are off until the next start", "> "], None),
+    ]
+    return files, steps
+
+
+POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "translate": translate_case}
 
 
@@ -8142,6 +8247,8 @@ def run_posix(machine, name, log, timeout):
         problems.append("the code of a program that then faulted was believed")
     if what == "translate":
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
+    if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
+        problems.append("`access` showed the output of a start that was refused")
     if what.startswith("limits") or what == "translate":
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
@@ -8152,6 +8259,69 @@ def run_posix(machine, name, log, timeout):
     os.remove(disk)
     if stick:
         os.remove(stick)
+    return text, problems
+
+
+def wasm_large_machine():
+    """Two components held at once, each with no `--mem`, on the machine whose shell has 64 MiB (1 GiB of RAM): each is given 8 MiB,
+    counted as asked (paid from the extra 48 MiB first). Red if the automatic 8 MiB were not counted as asked."""
+    return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-wasm-large", runner=run_wasm_large, timeout=900, what="cli", wasm=True,
+                note="two components held at once with no --mem, on the shell of 64 MiB: each has 8 MiB, counted as --mem is")
+
+
+def run_wasm_large(machine, name, log, timeout):
+    """One boot of `wasm_large_machine`: the runner and the component on the pool, and two that pause."""
+    folder = os.environ.get("W1_DIR")
+    try:
+        if not folder:
+            raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+        with open(os.path.join(folder, "wasm-run"), "rb") as f:
+            runner = f.read()
+        with open(os.path.join(folder, "cli.cwasm"), "rb") as f:
+            component = f.read()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    posix_pool(disk, {"bin/wasm-run": runner, "bin/cli.cwasm": component})
+
+    def pausing(n):
+        # The host waits for the whole line: Ctrl-] typed while the program is writing takes the console from it, and its write fails.
+        return ([], ("wait", lambda: log_text(log).count("cli: pausing") >= n))
+
+    script = [
+        (["nacre shell; type help", "> "], "run /bin/cli.cwasm pause\r"),
+        pausing(1),
+        ([], "\x1d"),
+        (["console taken back", "is still running", "> "], "run /bin/cli.cwasm pause\r"),
+        pausing(2),
+        ([], "\x1d"),
+        (["console taken back", "2 is still running", "> "], "list\r"),
+        (["running:", "> "], "end 1\r"),
+        (["ended 1", "> "], "end 2\r"),
+        (["ended 2", "> "], "stats\r"),
+        (["programs: 2 started, 2 ended, 0 refused", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if "the memory this shell has for programs not asked for" in text or "no room to start it" in text:
+        problems.append("a component with no --mem was refused for room: its 8 MiB was not counted as asked")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
     return text, problems
 
 
@@ -8481,6 +8651,8 @@ def run_wasm4(machine, name, log, timeout):
              "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
              "bin/fake.cwasm": b"this is text, whatever its name says\n",
              "comp/cli.cwasm": component,
+             # A policy that names no memory: a component has 8 MiB, and the policy's question says so.
+             "etc/nomem.toml": ("[permissions]\nfs.read = [\"/in\"]\n" + POLICY_REST).encode(),
              # A policy that lets the component write over /bin, where the runner is: refused, as for its own file and libraries.
              "etc/own.toml": ("[permissions]\nfs.write = [\"/bin/../bin\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode(),
              # A compiled component of 4 MiB and a little: more than the runner maps, less than a program may be (8 MiB).
@@ -8508,9 +8680,10 @@ def run_wasm4(machine, name, log, timeout):
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
         (["bytes; the runner takes at most", "(4 MiB)", "though a program may be", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
         (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
-        # No --mem: 2 MiB cannot hold the runner, its stacks and the heap (8M was the least that ran in the sweep of 2026-12-31).
-        (["needs more memory than this run has (2048 KiB)", "--mem 8M or more", "> "], "run --mem 8M /bin/cli.cwasm hello\r"),
-        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        # No --mem: the component has 8 MiB, the least that ran in the sweep of 2026-12-31 (a program has 2 MiB), and a run.
+        (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "run --mem 4M /bin/cli.cwasm hello\r"),
+        # Said, and less than that: refused.
+        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
         (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),
@@ -8519,7 +8692,14 @@ def run_wasm4(machine, name, log, timeout):
         (["wasm runner: /bin/wasm-run, ", " bytes, SHA-256 ", "> "], "end 6\r"),
         (["ended 6", "> "], f"{run} /bin/cli.cwasm pause\r"),
         (["cli: pausing"], "\x03"),
-        (["cli.cwasm exited with code 130", "> "], "remove /bin/wasm-run\r"),
+        # A policy that names no memory: the 8 MiB is shown.
+        (["cli.cwasm exited with code 130", "> "], "inspect --policy /etc/nomem.toml /comp/cli.cwasm\r"),
+        (["8 MiB, as the policy names none", "> "], "run /bin/cli.cwasm pause\r"),
+        # Two at once with no --mem: the shell of 16 MiB has room for one 8 MiB, and the sentence names what the person did not type.
+        (["cli: pausing"], "\x1d"),
+        (["console taken back", "is still running", "> "], "run /bin/cli.cwasm pause\r"),
+        (["a WebAssembly component is given 8 MiB when nothing says its memory", "domains and threads", "> "], "end 8\r"),
+        (["ended 8", "> "], "remove /bin/wasm-run\r"),
         (["> "], "rename /bin/other /bin/wasm-run\r"),
         # Another runner than the one started before in this boot is said, once, and then it starts.
         (["> "], f"{run} /bin/cli.cwasm exit 4\r"),
@@ -17580,8 +17760,10 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
+        posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
         dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
