@@ -268,6 +268,45 @@ A commit's **id** is the BLAKE3 hash of its record. The parent is the commit
 that was the head when this one was made; retention may since have dropped it,
 and the id then names a record that is gone (as in a shallow git clone).
 
+### 5.3 What a note says of the time
+
+The wall-clock seconds of a commit are what its writer's clock read, right or
+wrong. Where the writer knows what that clock rested on, and the commit has
+no note of its own, the note may say it (the first commit of a new pool, and
+the host tool's, do not):
+
+| Note | The clock |
+|---|---|
+| `time=hw` | the machine's own, its zone not known |
+| `time=hw-zone` | the machine's own, read with a zone that was given |
+| `time=hand` | typed by a person |
+| `time=net-unproven` | from the network, with no proof of who sent it |
+| `time=net` | from the network, authenticated |
+
+After the word may stand `,±Ns`, a bound on the error: `N` is 1 to 10 decimal
+digits, in seconds (`time=net,±1s`; `±` is U+00B1). Nothing else may. The disk's
+file service writes it where the clock's reading has a bound (rounded up to a
+second, and no more than 9999999999); a reader checks its form and today does
+not use it. A source of time that the writer does not know gets no note.
+
+- The note is a claim by whoever wrote the commit, not proof. No decision that
+  drops or keeps data rests on it.
+- A reader takes exactly these forms. Any other note, the empty one included,
+  means that nothing is known of the clock; it is never an error. Notes that
+  people or other writers set stay as they are and are such notes, unless one
+  has exactly one of these forms: it is then read as the claim it makes.
+- A commit with no wall-clock time (`i64::MIN`) gets none of them.
+- The record's layout is as before, and no feature flag goes with this: a
+  build that does not know the forms opens the pool and shows the times bare.
+
+The **boot identifier** of the record is 16 bytes. Commits with the same
+identifier, not zero, are meant to be of one boot of the machine and to share
+its monotonic clock. Zero says nothing: it is what the host tool writes, and a
+file service that was given no identifier. The disk's file service of Nacre is
+given one that the root task draws once a boot, random where the generator was
+seeded. Builds before this convention wrote the times of the service's start.
+Nothing reads it today.
+
 ## 6. A volume tree
 
 Its root is named by a commit record. Keys are an object id (8, BE), a kind
@@ -892,6 +931,10 @@ Each is also recorded in the note at the place it changes.
 19. **`rename` across two directory handles needs the source handle's
     rights to include the target's**, as `link` does (item 9; F3 review
     F-9).
+20. **The boot identifier and the wall time** (note D17): the identifier is
+    drawn once a boot and not at each start of the service, and a commit holds
+    its wall-clock seconds itself, with what they rest on in its note, not in a
+    table by boot (section 5.3).
 
 ## 13. What a reader must refuse
 

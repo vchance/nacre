@@ -2660,12 +2660,18 @@ def tls_machine(variant):
 
 def history_commits(disk):
     """How many commits the pool on `disk` holds, as `nacre-fs info` lists them on the host; None if it cannot be read."""
+    listed = history_listed(disk)
+    return None if listed is None else len(re.findall(r"^commit ", listed, re.M))
+
+
+def history_listed(disk):
+    """What `nacre-fs info` says on the host of the pool on `disk`; None if it cannot be read."""
     image = disk + ".pool"
     with open(image, "wb") as f:
         f.write(pool_partition(disk))
     info = subprocess.run([NACRE_FS, "info", image], capture_output=True, text=True)
     os.remove(image)
-    return len(re.findall(r"^commit ", info.stdout, re.M)) if info.returncode == 0 else None
+    return info.stdout if info.returncode == 0 else None
 
 
 def run_tls_history(machine, name, log, timeout):
@@ -2748,6 +2754,12 @@ def run_tls_history(machine, name, log, timeout):
         problems.append(f"the restart changed the history: {shifted} commits, then {again}")
     for n in names:
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, n, tls_pattern(1000))]
+    # The commits carry a time and what its clock rested on: without this the boot could not tell whether a wrong date was kept from
+    # dropping anything, since a commit with no time is never dropped by age.
+    listed = history_listed(disk) or ""
+    for kind in ("hw", "hand"):
+        if not re.search(rf"^commit +\d+  time +\d+  time={kind}", listed, re.M):
+            problems.append(f"no commit says time={kind}")
     text = "\n".join(texts)
     if "NACRE-TLS-TEST-IMAGE" not in text:
         problems.append("the test image does not say that it is one")
@@ -4984,7 +4996,7 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 29  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
+FULL_USB_PLACES = 27  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
 USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
@@ -6726,11 +6738,12 @@ NO_FILES_SCRIPT = [
 
 # Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 41
+# Two of them since 2026-12-31: the copy of the clock and the boot identifier's page that root keeps for the disk's file service.
+SHELL_FREE = 39
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((29, SHELL_FREE), (29, SHELL_FREE))
+FULL_PLACES = ((27, SHELL_FREE), (29, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -10634,6 +10647,27 @@ def host_parts(disk):
     return [f"left on the disk: {line}" for line in listed.stdout.splitlines() if ".incoming" in line]
 
 
+def host_boot_notes(disk):
+    """What is wrong with the boot identifiers and notes of the commits of a pool one boot wrote, ends of the file service
+    among it: every commit carries the same identifier, not zero, and every one but the first of the pool says time=hw
+    (docs/filesystem-format.md 5.3)."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    listed = subprocess.run([NACRE_FS, "boots", image], capture_output=True, text=True)
+    os.remove(image)
+    if listed.returncode != 0:
+        return [f"nacre-fs boots: {listed.stderr.strip()}"]
+    commits = re.findall(r"^commit (\d+) boot ([0-9a-f]{32}) note (.*)$", listed.stdout, re.M)
+    problems = []
+    if len({boot for _, boot, _ in commits}) != 1 or commits[0][1] == "0" * 32:
+        problems.append(f"the boot identifiers of one boot's commits: {sorted({boot for _, boot, _ in commits})}")
+    bare = [number for number, _, note in commits if number != "1" and not re.fullmatch(r"time=hw(-zone)?", note)]
+    if bare:
+        problems.append(f"commits that do not say time=hw: {bare[:10]}")
+    return problems
+
+
 # The adapter of `full_usbnet_machine`: full speed, on the controller's third
 # connector, which the root task numbers 7.
 USBNET_PORT, USBNET_PATH = 3, 7
@@ -11693,6 +11727,8 @@ def run_full_faults(machine, name, log, timeout):
         problems += check_places(text, FULL_USB_PLACES)
     problems += check_files_starts(text, machine["ram"])
     problems += check_memory(text, machine["ram"]) + host_parts(disk) + host_check(disk)
+    # Commits from before and after each end of the file service: the one started again says of its times what the first did.
+    problems += host_boot_notes(disk)
     for file, body in wanted.items():
         problems += [f"on the host, {file}: {p[:200]}" for p in host_reads(disk, file, body)]
     for file in absent + list(either):
@@ -13806,7 +13842,7 @@ def run_full_versions(machine, name, log, timeout):
         said = b.answered("files docs", "a  7 bytes")
         if "a  7 bytes *" in said:
             raise OSError(f"a file that was not changed is marked: {said!r}")
-        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "not confirmed")
+        said = b.answered("versions note", "now     10 bytes", "7 bytes", "4 bytes", "(?) by a clock that was not confirmed")
         kept.update(numbers(said))
         if not {4, 7} <= set(kept):
             raise OSError(f"no numbers of the versions: {said!r}")
@@ -14489,8 +14525,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
-# The fewest free places of root's, one under `full`'s on this machine (29), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 28
+# The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
+SAVE_PLACES = 26
 SAVE_USBROOT_PLACES = 32
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
