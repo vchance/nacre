@@ -387,6 +387,22 @@ fn free_pages() -> usize {
     least
 }
 
+/// How many places of this program's table of capabilities hold nothing: found by deriving the budget into every one that will take it, and
+/// deleting those again.
+fn free_places() -> usize {
+    let mut made = [0u64; abi::SLOTS];
+    let mut count = 0;
+    while count < made.len() {
+        let Ok(slot) = derive(BUDGET, abi::rights::ALL, 0) else { break };
+        made[count] = slot;
+        count += 1;
+    }
+    for &slot in &made[..count] {
+        let _ = delete(slot);
+    }
+    count
+}
+
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
 /// of a program: both are taken and given back at once.
 fn room_for(heap: usize, pages: usize) -> bool {
@@ -525,7 +541,7 @@ struct Jobs {
     log: Option<nacre_klog::Reader>,
     /// What a policy gives the program that `launch` is to start: with it, that
     /// is shown and asked about first.
-    showing: Option<policy::Showing>,
+    if shell.showing.as_ref().is_some_and(|showing| showing.allow.is_some() || showing.remembered.is_some()): Option<policy::Showing>,
     /// The list of allowed policies as a plain start of a program found it, when the program's path was not on it: for the one that says
     /// where the same file is allowed (`remembered.rs`).
     policy_seen: Option<(nacre_linker::policies::Policies, alloc::string::String)>,
@@ -1015,8 +1031,11 @@ impl Jobs {
         };
         // Typed before the program had the console: not for it to act on. The
         // reset forgets an interrupt key the console kept for the next read.
-        let _ = wait_until(self.interrupt, 0, 0);
-        let _ = self.console.reset();
+        // A helper with no console leaves the watch as it is: a Ctrl-C typed during its work is for the person's wait.
+        if start.console {
+            let _ = wait_until(self.interrupt, 0, 0);
+            let _ = self.console.reset();
+        }
         let (mut console, number, faults) = (self.console, self.number + 1, self.faults);
         // `tls` does big-number arithmetic, whose frames are deeper than 16 KiB (the stack of a fetch is the same: network.rs).
         // A file's program is a stranger: it gets room for what deep code asks.
@@ -1129,7 +1148,13 @@ impl Jobs {
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
-                self.lent = Some(lent);
+                if start.console {
+                    self.lent = Some(lent);
+                } else {
+                    // Nobody was lent it: a slot of the shell's own table is not kept for each helper.
+                    let _ = revoke(lent);
+                    let _ = delete(lent);
+                }
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
@@ -2365,6 +2390,7 @@ impl System for Jobs {
         let mut runner: Option<storage::ProgramFile> = None;
         // A plain WebAssembly component, which is translated after the person's yes (`wasm_run.rs`).
         let mut plain: Option<wasm_run::Plain> = None;
+        let mut plain_run = false;
         // `--input`, read, and `--output`, made: the shell's capability of it and the file's path.
         let mut input: Option<storage::ProgramFile> = None;
         let mut output: Option<Output> = None;
@@ -2452,6 +2478,7 @@ impl System for Jobs {
                             )));
                         }
                         // Every refusal that needs no work, and the runner, before anything is translated or kept.
+                        plain_run = true;
                         plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages)?);
                         runner = Some(shell.read_wasm_tool(RUNNER, true)?);
                         if let Some(showing) = &mut shell.showing {
@@ -2520,11 +2547,14 @@ impl System for Jobs {
             // checked is what the runner is given.
             if let (Some(plain), Some(runner)) = (&plain, &runner) {
                 let by_policy = self.showing.is_some();
+                let mut remembered = false;
                 if let Some(showing) = self.showing.take() {
-                    self.from_remembered = showing.remembered.is_some();
+                    remembered = showing.remembered.is_some();
                     self.wanted(showing, &[], pages)?;
                 }
-                let (translated, _fresh) = self.translation_of(plain, place)?;
+                // Watched as a command is: Ctrl-C stops the translation (the watch of the reading ended with it).
+                let (translated, _fresh) = self.attended(|shell| shell.translation_of(plain, place))?;
+                self.from_remembered = remembered;
                 // SAFETY: as for the program's file, at `RUNNER`.
                 let image = unsafe { core::slice::from_raw_parts((RUNNER.here() + storage::HEADER) as *const u8, runner.bytes) };
                 let mut with = alloc::vec![(COMPONENT, translated)];
@@ -2566,7 +2596,8 @@ impl System for Jobs {
         }
         if let Some(file) = runner {
             let _ = delete(file.memory);
-            if started.is_ok() {
+            // The runner of a .wasm is the image's own, not /bin/wasm-run: what is said of that one is not changed by it.
+            if started.is_ok() && !plain_run {
                 self.runner = self.runner_read;
             }
         }
@@ -2816,6 +2847,8 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
         writeln!(self, "console take-backs: {taken_back}")?;
+        // What is left of this program's own table of capabilities: what each helper the shell starts must give back (`translate`, `wasm_run.rs`).
+        writeln!(self, "capability places free: {}", free_places())?;
         if let Some((bytes, hash, nanoseconds)) = self.runner {
             writeln!(
                 self,
@@ -2989,7 +3022,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE, RUNNER, INPUT_AT, OUTPUT_AT, NOTED],
+    &[STACK, STATUSES, IMAGE, RUNNER, TOOL, INPUT_AT, OUTPUT_AT, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,

@@ -97,7 +97,6 @@ library needs <file> what a program or library needs
 const TRANSLATION_HELP: &str = "translation          the WebAssembly files translated and kept, with what each cost
 translation remove <digits>|all|stale  forget one (digits as listed), all, or those made by another translator than this Nacre's
 wasm setup         copy the WebAssembly runner and translator of this Nacre from a stick that holds them
-|all  forget one (digits as listed), or all
 ";
 
 /// And where there are volumes to name (`docs/design-volumes.md`).

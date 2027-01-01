@@ -1,4 +1,6 @@
-//! `run tool.wasm`: a raw WebAssembly file, translated on its first start and the result kept (`docs/design-wasm-direct.md`).
+            // Only the files of this Nacre are kept: those of another are of no use (their hash is not the image's).
+            let keep = [runner_path(&runner), translator_path(&translator)];
+            let _ = storage::discard_where(FILES, DIR, &|name| name.starts_with(PREFIX) && !keep.iter().any(|path| path.ends_with(name)));//! `run tool.wasm`: a raw WebAssembly file, translated on its first start and the result kept (`docs/design-wasm-direct.md`).
 //!
 //! The order is the design's (section 2): every refusal that needs no work first; then the person's yes (the policy question, if there
 //! is one, which `launch` asks before it calls [`Jobs::translation_of`]); then the store; then, on a miss, the translator, in the place the
@@ -14,7 +16,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use core::fmt::Write;
 
-use console::shell::{At, Failure as Refusal, Launch};
+use console::shell::{At, Failure as Refusal, FreeNow, Launch};
 use console::volume::name as volume_name;
 use nacre_linker::list::{Hash, hash, hex, printable, unhex};
 use nacre_linker::translations::{COPY_MOST, hint};
@@ -99,8 +101,9 @@ pub(super) fn hashes() -> Option<(Hash, Hash)> {
     Some((unhex(RUNNER_SHA256?)?, unhex(TRANSLATE_SHA256?)?))
 }
 
-/// The folder of `.nacre` that holds them.
-const DIR: &str = ".nacre/wasm";
+/// The folder that holds them: `.nacre` itself, in names of their own (`wasm-run-<hash>`, `wasm-tr-<hash>`: not `tr-`, which the kept translations sweep).
+const DIR: &str = ".nacre";
+const PREFIX: &str = "wasm-";
 /// What they are called on a stick, beside `EFI`.
 const RUNNER_ON_STICK: &str = "WASMRUN.BIN";
 const TRANSLATE_ON_STICK: &str = "TRANSLAT.BIN";
@@ -112,11 +115,11 @@ const SAID_MOST: usize = 500;
 const WITHOUT: &str = "this Nacre was made without the WebAssembly runner and translator, so it cannot translate a .wasm: compile it on another machine with nacre-wasm-compile and run the .cwasm it makes (a compiled component runs from /bin/wasm-run, as before)";
 
 fn runner_path(hash: &Hash) -> String {
-    format!("{DIR}/run-{}", hex(hash))
+    format!("{DIR}/{PREFIX}run-{}", hex(hash))
 }
 
 fn translator_path(hash: &Hash) -> String {
-    format!("{DIR}/tr-{}", hex(hash))
+    format!("{DIR}/{PREFIX}tr-{}", hex(hash))
 }
 
 /// A plain WebAssembly component that `run` is to translate: what the reading of it found.
@@ -142,7 +145,7 @@ fn cleaned(bytes: &[u8]) -> String {
 
 /// Whether `bytes` is a compiled component that this runner takes.
 fn fitted(bytes: &[u8]) -> bool {
-    matches!(nacre_start::wasm::classify(bytes), nacre_start::wasm::File::Compiled(made) if made.fits().is_ok())
+    matches!(nacre_start::wasm::classify(bytes), nacre_start::wasm::File::Compiled(made) if made.component && made.fits().is_ok())
 }
 
 /// How the wait for the translator ended.
@@ -189,6 +192,10 @@ impl Jobs {
                 *pages * 4
             )));
         }
+        // A memory the shell cannot give is said before the file is translated, not after: the run would end in this.
+        if !super::room_for(0, *pages) {
+            return Err(self.cannot(format_args!("no room to start it with that memory{}", FreeNow(super::free_pages() / 256))));
+        }
         let name = hint(At::typed(launch.program).path.rsplit('/').next().unwrap_or("?"));
         Ok(Plain { wasm: hash(image), name, bytes: image.len(), memory })
     }
@@ -207,12 +214,9 @@ impl Jobs {
                 Ok(file) => {
                     // SAFETY: `read_program` left `bytes` bytes mapped at `at` after the length, which nothing writes until the capability is deleted.
                     let bytes = unsafe { core::slice::from_raw_parts((at.here() + storage::HEADER) as *const u8, file.bytes) };
-                    let before = clock();
                     let found = hash(bytes);
+                    // Not `runner_read`: that is `/bin/wasm-run`'s, and what is said of it is not changed by this one.
                     if found == want {
-                        if runner {
-                            self.runner_read = Some((bytes.len(), found, clock().saturating_sub(before)));
-                        }
                         return Ok(file);
                     }
                     let _ = delete(file.memory);
@@ -456,13 +460,11 @@ impl Jobs {
         let checked = if user::map(through, OUTPUT_AT.at(object)).is_ok() {
             // SAFETY: the object is mapped at `OUTPUT_AT`, at least 8 bytes of it, and this is the one read of the length.
             let length = u64::from_le(unsafe { core::ptr::read_volatile(OUTPUT_AT.here() as *const u64) });
-            if length > nacre_start::OUTPUT_MOST as u64 {
-                Err(self.cannot(format_args!("{name}: the translator put no result in its output: nothing was kept")))
-            } else {
-                // SAFETY: the object is mapped there, `length` bytes after its length word, and the translator's domain has ended.
-                let bytes = unsafe { core::slice::from_raw_parts((OUTPUT_AT.here() + nacre_start::OUTPUT_HEADER) as *const u8, length as usize) };
-                self.checked_translation(plain, translator, code, bytes, secs, keep, &name)
-            }
+            // A length that is not one (the word as the shell left it, or more than an output holds) is no words and no result.
+            let length = if length > nacre_start::OUTPUT_MOST as u64 { 0 } else { length as usize };
+            // SAFETY: the object is mapped there, `length` bytes after its length word, and the translator's domain has ended.
+            let bytes = unsafe { core::slice::from_raw_parts((OUTPUT_AT.here() + nacre_start::OUTPUT_HEADER) as *const u8, length) };
+            self.checked_translation(plain, translator, code, bytes, secs, keep, &name)
         } else {
             Err(self.cannot(format_args!("{name}: its output could not be read (no room to map it)")))
         };
@@ -489,9 +491,12 @@ impl Jobs {
                 None => self.cannot(format_args!("{name}: the translator ended without an answer (it faulted, or was ended): nothing was kept")),
             });
         }
+        if bytes.is_empty() {
+            return Err(self.cannot(format_args!("{name}: the translator said it was done and put no result in its output: nothing was kept")));
+        }
         // What it made is checked as the runner's own file is: a compiled component, for this Wasmtime and this processor.
         match nacre_start::wasm::classify(bytes) {
-            nacre_start::wasm::File::Compiled(made) => {
+            nacre_start::wasm::File::Compiled(made) if made.component => {
                 if let Err(why) = made.fits() {
                     return Err(self.cannot(format_args!("{name}: the translation does not fit this runner: {}", cleaned(format!("{why}").as_bytes()))));
                 }
