@@ -481,9 +481,12 @@ at Ctrl-D on an empty line, `EINTR` at the interrupt key and `EIO` if the consol
   descriptors); its place is the descriptor's. A `--read` of a file named `input` beside `--input` is refused by the shell; without
   `--input` such a `--read` would be taken for the input (the same name, and both are `FILE`s).
 - With none, it reads the console as C does, one call for at most 24 bytes of the line being typed (the console keeps the rest),
-  so a `read_line` comes back when a line is whole. Ctrl-D is the end, the interrupt key is `ErrorKind::Interrupted`, a console that was
-  taken back or a program with none is `EIO`: never an end of file that is not the end.
-- A read of 0 bytes is 0 and does not wait. The buffer of `Stdin` is std's usual 8 KiB (it was 0, which made `read_line` see an end).
+  so a `read_line` comes back when a line is whole. Ctrl-D is the end, a console that was
+  taken back, a program with none, or a reply of 0 bytes that is not the end is `EIO`: never an end of file that is not the end. The
+  interrupt key (Ctrl-C) while the program waits for a line ends it with **130**, as the WebAssembly runner does (`Interrupted` would be
+  retried by `read_line`, `lines` and `read_to_end`, so Ctrl-C would do nothing).
+- A read of 0 bytes is 0 and does not wait for a line when it is `Stdin::read`; through `std`'s buffer (`read` on a `StdinLock`), a 0-byte
+  read with nothing buffered fills the buffer first, and on the console that waits for a line. The buffer of `Stdin` is std's usual 8 KiB (it was 0, which made `read_line` see an end).
 - The input is a memory object the shell made before the program began: nothing in it can end in the middle, and a file of a stick or of
   the file service is not the input. A file that ends in the middle of a UTF-8 character gives `InvalidData` from `read_line`/`lines()`
   (std's own check), and `read_to_end` gives the bytes.

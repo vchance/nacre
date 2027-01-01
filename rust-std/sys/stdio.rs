@@ -38,7 +38,9 @@ fn os(code: i32) -> io::Error {
 
 /// The file `run --input FILE` handed over (a `FILE` handle named `input`, beside which the shell takes no `--read` of that name),
 /// opened once through the file layer, as C's `open("input")`: its place in the file is the descriptor's. `None`: none was handed over.
-/// An open that fails is said, and tried again by the next read.
+/// An open that fails is said, and tried again by the next read. A `--read` that is handed over under the name `input` too (a file typed
+/// `--read /input`, say) is refused by the shell beside `--input`, but without `--input` it is taken for the input: the handle says no more
+/// than its name and kind.
 fn input() -> io::Result<Option<usize>> {
     match INPUT.load(Relaxed) {
         NO_INPUT => return Ok(None),
@@ -59,7 +61,7 @@ fn input() -> io::Result<Option<usize>> {
 const READ: u64 = 0x434f << 16 | 2;
 
 /// One read of the console: at most `into.len()` bytes (and 24) of the line being typed, waiting for one to be typed. As C's `read(0)`:
-/// 0 is the user's end of input (Ctrl-D on an empty line), the interrupt key is `Interrupted`, and a console that was taken back or
+/// 0 is the user's end of input (Ctrl-D on an empty line), the interrupt key ends the program with 130, and a console that was taken back or
 /// answers what it should not is `EIO`. A program with no console has none to read: `EIO` too.
 fn read_console(into: &mut [u8]) -> io::Result<usize> {
     let Some(endpoint) = console() else { return Err(os(EIO)) };
@@ -73,8 +75,8 @@ fn read_console(into: &mut [u8]) -> io::Result<usize> {
     }
     let (length, flags) = ((flags & 0xffff_ffff) as usize, flags >> 32);
     match flags {
-        // Bytes, at most as many as were asked for.
-        0 if length <= max => {
+        // Bytes, at least one and at most as many as were asked for: a reply of none that is not the end is not one to believe.
+        0 if (1..=max).contains(&length) => {
             let mut bytes = [0u8; DATA];
             for (to, word) in bytes.chunks_exact_mut(8).zip([a, b, c]) {
                 to.copy_from_slice(&word.to_le_bytes());
@@ -84,7 +86,9 @@ fn read_console(into: &mut [u8]) -> io::Result<usize> {
         }
         // The user's end of input.
         1 if length == 0 => Ok(0),
-        2 if length == 0 => Err(io::ErrorKind::Interrupted.into()),
+        // The interrupt key (Ctrl-C) while the program waits for a line ends it with 130, as the WebAssembly runner does: std's `read_line`,
+        // `lines` and `read_to_end` all retry an `Interrupted`, so an error would do nothing.
+        2 if length == 0 => crate::process::exit(130),
         _ => Err(os(EIO)),
     }
 }

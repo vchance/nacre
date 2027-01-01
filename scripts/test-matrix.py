@@ -7925,7 +7925,10 @@ def std_files_case(elf):
               (['stdin: line Ok(6) "hello\\n"'], "\x04"),
               # This machine has no random source, so the generator is never seeded: a `HashMap` still works (its keys fall back to
               # addresses), and `fill_bytes` ends the program with its sentence, never with weak numbers.
-              (['stdin: line Ok(0) ""', posix_said(8, "files", 0), "> "], "run /bin/files random\r"),
+              (['stdin: line Ok(0) ""', posix_said(8, "files", 0), "> "], "run /bin/files stdin\r"),
+              # Ctrl-C while the program waits for a line ends it with 130 (`read_line` would retry an `Interrupted`).
+              (["stdin: waiting"], "\x03"),
+              ([posix_said(9, "files", 130), "> "], "run /bin/files random\r"),
               (["no random numbers: the generator is not seeded, and weak numbers are not given", "files crashed", "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
              "secret/s": b"no\n", "out/keep": b"kept\n", "data/mib": bytes(i % 251 for i in range(1 << 20)),
