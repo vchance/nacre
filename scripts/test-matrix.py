@@ -16746,7 +16746,7 @@ def run_undo_stop(machine, name, log, timeout):
         number = run_number(lua_run(b, "new", r"\(run \d+;"))
         if (counts := undo_look(b, files)) != after:
             raise OSError(f"after the run: {counts}")
-        partly = 0
+        partly, done = 0, False
         # Longer each time, until twice it was stopped with some files back and some not.
         for delay in (4, 6, 9, 13, 19, 28):
             undo_asked(b, number)
@@ -16759,20 +16759,22 @@ def run_undo_stop(machine, name, log, timeout):
             counts = undo_look(b, files)
             print(f"stopped after {delay} s: (old, new, neither, made) = {counts}", flush=True)
             if "stopped: interrupted" not in said:
+                done = True
                 break
             partly += 0 < counts[0] < files
             if partly == 2:
                 break
         if not partly:
             raise OSError("Ctrl-C never came in the middle of the undo")
-        undo_asked(b, number)
-        started = time.monotonic()
-        said = long_line(b, "yes", r"put back \d+")
-        print(f"the last undo took {time.monotonic() - started:.0f} s", flush=True)
-        if "left alone" in said or "stopped" in said:
-            raise OSError(f"the last undo did not put everything back: {said[-900:]!r}")
-        if (counts := undo_look(b, files)) != before:
-            raise OSError(f"after the last undo: {counts}")
+        # One that finished has put everything back, and there is no question of another.
+        if not done:
+            undo_asked(b, number)
+            started = time.monotonic()
+            said = long_line(b, "yes", r"put back \d+")
+            print(f"the last undo took {time.monotonic() - started:.0f} s", flush=True)
+            counts = undo_look(b, files)
+        if "left alone" in said or "stopped" in said or counts != before:
+            raise OSError(f"the last undo did not put everything back: {counts}, {said[-900:]!r}")
 
     return undo_boots(machine, name, log, timeout, [("run and stopped", boot)],
                       {"LUA": lua_elf(), **scripts}, sectors=UNDO_POOL)
@@ -16891,8 +16893,10 @@ def run_undo_cases(machine, name, log, timeout):
         says(said, "the line of the first program", "something else may have written there too")
         number = run_number(said)
         says(b.answered(f"changes {number}", "in/sub/c"), "`changes`", "(something else may have written it)")
-        undo(b, number, "put back 2; 1 left alone", "left alone  in/sub/c")
-        as_before(b)
+        # What the run made stays too, since not everything could be put back.
+        undo(b, number, "put back 1; 2 left alone", "left alone  in/sub/c", "left alone  in/made")
+        b.answered("show in/a", "\nalpha")
+        b.answered("show in/made", "half made")
         b.answered("show in/sub/c", "\nother")
 
     return undo_boots(machine, name, log, timeout, [("cases", boot)],

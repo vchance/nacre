@@ -63,6 +63,8 @@ pub enum Failed {
     NoRoom,
     /// Who else wrote is not known.
     Unknown,
+    /// A file has the name of the shell's folder, [`SHELF`].
+    NoShelf,
     /// The person asked to stop.
     Stopped,
     /// The service answered this.
@@ -660,8 +662,9 @@ impl<L: Link> Engine<'_, L> {
         }
     }
 
-    /// Removes what a stopped undo left there.
-    fn sweep(&mut self) -> Result<(), Failed> {
+    /// Removes what a stopped undo left there, unless `dry`: then only sees
+    /// that the folder can be one.
+    fn sweep(&mut self, dry: bool) -> Result<(), Failed> {
         let shelf = match self.lookup(ROOT_HANDLE, SHELF) {
             Err(status::NOT_FOUND) => return Ok(()),
             found => found.map_err(Failed::Status)?,
@@ -669,7 +672,9 @@ impl<L: Link> Engine<'_, L> {
         let mut after = Vec::new();
         let mut names = Vec::new();
         loop {
-            let words = self.call(op::LIST, [shelf, 0, after.len() as u64, 0], &after, Some(1)).map_err(Failed::Status)?;
+            let words = self.call(op::LIST, [shelf, 0, after.len() as u64, 0], &after, Some(1)).map_err(|status| {
+                if status == status::NOT_DIR { Failed::NoShelf } else { Failed::Status(status) }
+            })?;
             let mut rest = &self.out[..];
             while let [_, length, more @ ..] = rest {
                 let Some((name, next)) = more.split_at_checked(usize::from(*length)) else { break };
@@ -685,7 +690,7 @@ impl<L: Link> Engine<'_, L> {
                 break;
             }
         }
-        for name in names {
+        for name in names.into_iter().filter(|_| !dry) {
             let _ = self.remove(shelf, 0, &name);
         }
         self.release(shelf);
@@ -1170,9 +1175,7 @@ pub fn undo<L: Link>(link: &mut L, run: &Run, dry: bool, report: &mut dyn FnMut(
         engine.release(top);
     }
     // Before the room is counted.
-    if !dry {
-        engine.sweep()?;
-    }
+    engine.sweep(dry)?;
     let mut arrivals = engine.arrivals()?;
     let blocks = |side: Side| side.size.div_ceil(4096) + 1;
     let (mut bytes, mut held) = (0, 0);

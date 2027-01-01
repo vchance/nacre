@@ -550,6 +550,17 @@ fn nothing_half_written_is_ever_in_a_folder_of_the_persons() {
 }
 
 #[test]
+fn a_file_with_the_name_of_the_shelf_is_said_before_anything_is_changed() {
+    let (mut world, _) = world();
+    let run = world.run(|world, program| world.edit(program, "a", "by the program"));
+    let shell = world.shell;
+    world.put(shell, ".nacre", "a person's own");
+    for dry in [true, false] {
+        assert_eq!(undo::undo(&mut world, &run, dry, &mut |_| {}), Err(Failed::NoShelf));
+    }
+}
+
+#[test]
 fn what_a_stopped_undo_left_on_the_shelf_goes_with_the_next() {
     let (mut world, _) = world();
     let run = world.run(|world, program| world.edit(program, "a", "by the program"));
