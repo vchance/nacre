@@ -9031,7 +9031,7 @@ def run_policy_wasm(machine, name, log, timeout):
     rights = "cli.cwasm runs with its policy: read /in, read /in/sub"
     first = [
         (start, "policy allow --var dir=/in/sub /etc/c.toml /bin/cli.cwasm\r"),
-        (["/bin/cli.cwasm may", "in all           2 read, 0 may be changed", "and the runner",
+        (["/bin/cli.cwasm may", "and the runner", "in all           2 read, 0 may be changed",
           "allow it, with any arguments? y/n "], "y\r"),
         (["/bin/cli.cwasm is allowed its policy", "> "], "run /bin/cli.cwasm hello\r"),
         ([rights, "cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "remove /bin/wasm-run\r"),
