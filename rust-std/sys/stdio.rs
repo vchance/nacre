@@ -1,10 +1,16 @@
 //! Output to the console the program was handed (the console protocol's
-//! write, `console/src/protocol.rs`). There is no input, and a program that was
-//! handed no console says nothing, as one whose standard output is closed.
+//! write, `console/src/protocol.rs`), and input as a C program reads it: the file
+//! `run --input FILE` handed over, and if there is none, the console's lines
+//! (docs/plan-rust-std.md, section 10.3). A program that was handed no console
+//! says nothing, as one whose standard output is closed.
 
 use crate::io::{self, BorrowedCursor};
+use crate::sync::atomic::AtomicUsize;
+use crate::sync::atomic::Ordering::Relaxed;
+use crate::sys::pal::posix::errno::EIO;
+use crate::sys::pal::session::{note_errno, with};
 use crate::sys::pal::sys::{started, syscall};
-use crate::sys::pal::{abi, start, unsupported};
+use crate::sys::pal::{abi, start};
 
 pub struct Stdin;
 pub struct Stdout;
@@ -16,13 +22,87 @@ impl Stdin {
     }
 }
 
+/// The descriptor of the file layer that the input file was opened as: none yet, or `NO_INPUT`: none was handed over.
+static INPUT: AtomicUsize = AtomicUsize::new(NOT_LOOKED);
+const NOT_LOOKED: usize = usize::MAX;
+const NO_INPUT: usize = usize::MAX - 1;
+
+/// `O_RDONLY`, which the file layer has no name for: no bits.
+const O_RDONLY: i32 = 0;
+
+/// An `io::Error` for C's `errno`, remembered for `last_os_error`.
+fn os(code: i32) -> io::Error {
+    note_errno(code);
+    io::Error::from_raw_os_error(code)
+}
+
+/// The file `run --input FILE` handed over (a `FILE` handle named `input`, beside which the shell takes no `--read` of that name),
+/// opened once through the file layer, as C's `open("input")`: its place in the file is the descriptor's. `None`: none was handed over.
+/// An open that fails is said, and tried again by the next read.
+fn input() -> io::Result<Option<usize>> {
+    match INPUT.load(Relaxed) {
+        NO_INPUT => return Ok(None),
+        NOT_LOOKED => {}
+        fd => return Ok(Some(fd)),
+    }
+    let handed = started().is_some_and(|block| block.handles().any(|h| h.kind == start::kind::FILE && h.name == "input"));
+    if !handed {
+        INPUT.store(NO_INPUT, Relaxed);
+        return Ok(None);
+    }
+    let fd = with(|files| files.open(b"input", O_RDONLY)).map_err(os)?;
+    INPUT.store(fd, Relaxed);
+    Ok(Some(fd))
+}
+
+/// "CO" in the top half of the label; operation 2 is read.
+const READ: u64 = 0x434f << 16 | 2;
+
+/// One read of the console: at most `into.len()` bytes (and 24) of the line being typed, waiting for one to be typed. As C's `read(0)`:
+/// 0 is the user's end of input (Ctrl-D on an empty line), the interrupt key is `Interrupted`, and a console that was taken back or
+/// answers what it should not is `EIO`. A program with no console has none to read: `EIO` too.
+fn read_console(into: &mut [u8]) -> io::Result<usize> {
+    let Some(endpoint) = console() else { return Err(os(EIO)) };
+    let max = into.len().clamp(1, DATA);
+    // No capability is sent and none accepted; the reply's words are in the result registers from the fifth.
+    let args = [endpoint, READ, abi::NO_SLOTS, abi::NEVER, max as u64, 0, 0, 0];
+    // SAFETY: a call that carries words only.
+    let [status, info, _, _, flags, a, b, c] = unsafe { syscall(abi::call::CALL, args) };
+    if status != abi::status::OK || info & 0xffff_ffff != READ | REPLY {
+        return Err(os(EIO));
+    }
+    let (length, flags) = ((flags & 0xffff_ffff) as usize, flags >> 32);
+    match flags {
+        // Bytes, at most as many as were asked for.
+        0 if length <= max => {
+            let mut bytes = [0u8; DATA];
+            for (to, word) in bytes.chunks_exact_mut(8).zip([a, b, c]) {
+                to.copy_from_slice(&word.to_le_bytes());
+            }
+            into[..length].copy_from_slice(&bytes[..length]);
+            Ok(length)
+        }
+        // The user's end of input.
+        1 if length == 0 => Ok(0),
+        2 if length == 0 => Err(io::ErrorKind::Interrupted.into()),
+        _ => Err(os(EIO)),
+    }
+}
+
 impl io::Read for Stdin {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        unsupported()
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A read of no bytes is 0, and does not wait for a line.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match input()? {
+            Some(fd) => with(|files| files.read(fd, buf)).map_err(os),
+            None => read_console(buf),
+        }
     }
 
-    fn read_buf(&mut self, _cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
-        unsupported()
+    fn read_buf(&mut self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
+        crate::io::default_read_buf(|b| self.read(b), cursor)
     }
 }
 
@@ -79,7 +159,7 @@ impl io::Write for Stdout {
     }
 }
 
-pub const STDIN_BUF_SIZE: usize = 0;
+pub const STDIN_BUF_SIZE: usize = crate::sys::io::DEFAULT_BUF_SIZE;
 
 /// What `std` drops in silence: there is no console to write to.
 pub fn is_ebadf(err: &io::Error) -> bool {

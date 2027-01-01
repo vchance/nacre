@@ -159,6 +159,53 @@ fn main() {
             println!("random: the last 4 bytes are filled: {}", a[96..].iter().any(|&x| x != 0) || b[96..].iter().any(|&x| x != 0));
             return;
         }
+        // Standard input: the file `run --input FILE` gave (`mib`, `text`, `cut`), or the console's lines (`console`), as a C
+        // program reads them (docs/plan-rust-std.md, section 10.3).
+        Some("stdin") => {
+            use std::io::BufRead;
+            let stdin = io::stdin();
+            match std::env::args().nth(2).as_deref() {
+                // 1 MiB of `i % 251`: a read of no bytes, one of one byte, the rest whole, and the end staying the end.
+                Some("mib") => {
+                    let mut input = stdin.lock();
+                    let empty = input.read(&mut []);
+                    let mut first = [0u8; 1];
+                    let one = input.read(&mut first);
+                    let mut rest = Vec::new();
+                    let more = input.read_to_end(&mut rest);
+                    let mut all = first.to_vec();
+                    all.extend_from_slice(&rest);
+                    println!("stdin: empty read {empty:?} one byte {one:?} rest {more:?}");
+                    println!("stdin: {} bytes, as sent: {}", all.len(), all.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+                    println!("stdin: at the end: {:?} {:?}", input.read(&mut [0u8; 8]), input.read(&mut [0u8; 8]));
+                }
+                // `alpha\nbeta\r\n\ngamma` (no newline at the end): `read_line`, then `lines`.
+                Some("text") => {
+                    let mut first = String::new();
+                    println!("stdin: read_line {:?} {first:?}", stdin.read_line(&mut first).map_err(|e| e.kind()));
+                    let rest: Vec<_> = stdin.lock().lines().map(|l| l.map_err(|e| e.kind())).collect();
+                    println!("stdin: lines {rest:?}");
+                    let mut none = String::new();
+                    println!("stdin: read_line at the end {:?} {none:?}", stdin.read_line(&mut none).map_err(|e| e.kind()));
+                }
+                // `ok\n` and then the first byte of a two byte character: the end is in the middle of it, which is an error and
+                // not the end of the text.
+                Some("cut") => {
+                    let mut lines = stdin.lock().lines();
+                    println!("stdin: first {:?}", lines.next().map(|l| l.map_err(|e| e.kind())));
+                    println!("stdin: second {:?}", lines.next().map(|l| l.map_err(|e| e.kind())));
+                }
+                // No input was handed over: what is typed, a line at a time; Ctrl-D on an empty line is the end.
+                _ => {
+                    println!("stdin: waiting");
+                    let mut line = String::new();
+                    println!("stdin: line {:?} {line:?}", stdin.read_line(&mut line).map_err(|e| e.kind()));
+                    let mut next = String::new();
+                    println!("stdin: line {:?} {next:?}", stdin.read_line(&mut next).map_err(|e| e.kind()));
+                }
+            }
+            return;
+        }
         Some("after") => {
             println!("after: {:?}", list("/out"));
             return;

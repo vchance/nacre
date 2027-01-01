@@ -7911,12 +7911,25 @@ def std_files_case(elf):
               # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
               (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
               (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], "run /bin/files map\r"),
+              (["map: 1000 Some(1998)", posix_said(4, "files", 0), "> "], "run --mem 8M --input /data/mib /bin/files stdin mib\r"),
+              # Standard input is the file `--input` hands over, as a C program reads it: 1 MiB, in a read of no bytes, of one, and the rest.
+              (["stdin: empty read Ok(0) one byte Ok(1) rest Ok(1048575)", "stdin: 1048576 bytes, as sent: true", "stdin: at the end: Ok(0) Ok(0)",
+                posix_said(5, "files", 0), "> "], "run --input /data/text /bin/files stdin text\r"),
+              (['stdin: read_line Ok(6) "alpha\\n"', 'stdin: lines [Ok("beta"), Ok(""), Ok("gamma")]', 'stdin: read_line at the end Ok(0) ""',
+                posix_said(6, "files", 0), "> "], "run --input /data/cut /bin/files stdin cut\r"),
+              # The input ends in the middle of a character: an error, and not the end of the text.
+              (['stdin: first Some(Ok("ok"))', "stdin: second Some(Err(InvalidData))", posix_said(7, "files", 0), "> "],
+               "run /bin/files stdin\r"),
+              # No input: the console's lines, as `read(0)` of a C program; a line typed, and then Ctrl-D on an empty one.
+              (["stdin: waiting"], "hello\r"),
+              (['stdin: line Ok(6) "hello\\n"'], "\x04"),
               # This machine has no random source, so the generator is never seeded: a `HashMap` still works (its keys fall back to
               # addresses), and `fill_bytes` ends the program with its sentence, never with weak numbers.
-              (["map: 1000 Some(1998)", posix_said(4, "files", 0), "> "], "run /bin/files random\r"),
+              (['stdin: line Ok(0) ""', posix_said(8, "files", 0), "> "], "run /bin/files random\r"),
               (["no random numbers: the generator is not seeded, and weak numbers are not given", "files crashed", "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
-             "secret/s": b"no\n", "out/keep": b"kept\n"}
+             "secret/s": b"no\n", "out/keep": b"kept\n", "data/mib": bytes(i % 251 for i in range(1 << 20)),
+             "data/text": b"alpha\nbeta\r\n\ngamma", "data/cut": b"ok\n\xc3"}
     return files, script
 
 
@@ -7983,9 +7996,14 @@ def std_jsonxf_case(elf):
             ("tab", ["-t", "ab", "-i", "/in/small.json", "-o", "/out/tab.json"], "tab.json"),
             ("console", ["-i", "/in/small.json"], None),
             ("string", ["-s", "[1,2,[3]]"], None),
+            # No `-i` and no `-s`: standard input, which is the file `run --input` hands over (a 19 KB file, and a small one).
+            ("stdin", ["-o", "/out/stdin.json"], "stdin.json"),
+            ("piped", [], None),
             ("missing", ["-i", "/in/none.json"], None),
             # What the third run wrote, read by another program while the shell is still up.
             ("readback", ["-m", "-i", "/out/tab.json"], None)]
+    # The file that is each run's standard input; the others have none.
+    feeds = {"stdin": "doc.json", "piped": "small.json"}
     STD_JSONXF.clear()
     with tempfile.TemporaryDirectory() as folder:
         os.makedirs(os.path.join(folder, "in"))
@@ -7998,7 +8016,8 @@ def std_jsonxf_case(elf):
                     .replace("/out/", f"{folder}/"))
 
         for name, args, written in runs:
-            done = subprocess.run([reference, *map(here, args)], capture_output=True, cwd=folder, env=std_jsonxf_environment())
+            with open(os.path.join(folder, "in", feeds[name]), "rb") if name in feeds else open(os.devnull, "rb") as fed:
+                done = subprocess.run([reference, *map(here, args)], stdin=fed, capture_output=True, cwd=folder, env=std_jsonxf_environment())
             # A broken reference would be matched by an equally broken program.
             assert done.returncode == (1 if name == "missing" else 0), f"jsonxf {name} on this machine ended with {done.returncode}"
             assert (done.stdout + done.stderr) or written, f"jsonxf {name} on this machine said nothing"
@@ -8009,9 +8028,10 @@ def std_jsonxf_case(elf):
             STD_JSONXF[name] = (args, written, done.returncode, done.stdout + done.stderr, data)
     lines = []
     for number, (name, args, written) in enumerate(runs, 1):
-        prefix = {"missing": "run --mem 8M /bin/jsonxf ", "readback": "run --mem 8M --read /out /bin/jsonxf "}.get(
-            name, "run --mem 8M --read /in --write /out /bin/jsonxf ")
-        lines.append((prefix + " ".join(args), posix_said(number, "jsonxf", STD_JSONXF[name][2])))
+        prefix = {"missing": "run --mem 8M /bin/jsonxf ", "readback": "run --mem 8M --read /out /bin/jsonxf ",
+                  "stdin": "run --mem 8M --input /in/doc.json --write /out /bin/jsonxf ",
+                  "piped": "run --mem 8M --input /in/small.json /bin/jsonxf "}.get(name, "run --mem 8M --read /in --write /out /bin/jsonxf ")
+        lines.append(((prefix + " ".join(args)).rstrip(), posix_said(number, "jsonxf", STD_JSONXF[name][2])))
     assert all(len(typed) < 250 for typed, _ in lines), "a typed line is at most 256 bytes"
     # Each run is typed once the one before it has ended and the prompt is back.
     script = [(["nacre shell; type help", "> "], lines[0][0] + "\r")]
@@ -8020,7 +8040,7 @@ def std_jsonxf_case(elf):
     # What the shell sees of the three files, before the machine is ended, and then the files finished (`off`): the host reads
     # the pool only after that.
     tab = STD_JSONXF["tab"][4].decode().splitlines()
-    script += [(["min.json  9084 bytes", "pretty.json  19245 bytes", "tab.json  71 bytes", "> "], "show /out/tab.json\r"),
+    script += [(["min.json  9084 bytes", "pretty.json  19245 bytes", f"stdin.json  {len(STD_JSONXF['stdin'][4])} bytes", "tab.json  71 bytes", "> "], "show /out/tab.json\r"),
                (tab + ["> "], "off\r"),
                ([OFF_SAFE, "> "], None)]
     return {"bin/jsonxf": elf, "in/doc.json": doc, "in/small.json": STD_JSONXF_SMALL, "out/keep": b"kept\n"}, script
