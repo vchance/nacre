@@ -713,7 +713,7 @@ both directions are host noise; the second run's code path did not change
 except for the session table. The request counts are the same (521 / 137 / 41
 writes, 512 / 128 / 32 reads).
 
-**What a file service that is captured reaches, today (read from the code, 2027-01-01).** A session whose client
+**What a file service that is captured reaches, today (read from the code, 2027-01-01; what it is now is said after the table).** Before the pins: a session whose client
 presents no range has the whole disk to read (`user/src/blockserve.rs`, "A client that presents no range"); the range
 on a transfer is a guard against a fault in the client, not a boundary against a captured one. Where writes stop is
 the driver's:
@@ -728,9 +728,21 @@ There is no AHCI driver. **PIN** (`nacre_blk::op::PIN`, `PINNED_BADGE`) is the w
 and nothing else: the supervisor binds the badge to `start..start + blocks` (and to reading, or to writing where the
 driver and the build allow it: it only narrows) before the client opens, an `OPEN` by that badge with no pin is
 refused, and neither a re-`OPEN`, a `DERIVE`, a presented range nor an info call gets past it. The pin is refused
-while the badge holds a session, ends with the session's `RELEASE`, and with the driver. The driver holds one pin
-(`PINS_MAX`). It is used for the stick's file service of a Pearl partition; the internal pool's file service does not
-use it yet.
+while the badge holds a session, ends with the session's `RELEASE`, and with the driver. The driver holds two pins
+(`PINS_MAX`: an instance whose release is retried and its successor); a full table refuses a new pin and drops none.
+
+**Since the internal pool's PIN.** Every driver that serves with `blockserve` refuses, by default, the `OPEN` of the
+badges that are a file service's and have no pin: `PINNED_BADGE` (a stick's Pearl partition), `FIRST_FILES_BADGE` (the
+internal pool's first start) and every `client_badge(n)` of an instance from 1 up (`nacre_blk::needs_pin`). Root binds
+them: the first start's before the service starts (from what `store` says of the data partition), each supervised
+instance's before it starts, and the running instance's again on a new driver before the file service is put on it. It
+is a badge's default, not an argument: nothing root leaves out opens the whole disk. The write word of a pin is the
+partition's flag and what the driver and the boot allow, whichever is less. What stays on the whole disk, on purpose:
+`store` (`CLIENT_BADGE`: it reads the partition table to find the partition), the range client `bound` and
+`unsupervised_files` (test kernels with no shell: `block`, `storage-bench`, `ramdisk-test`; none of `full`, `full-save`,
+`full-nvme-write`, which have `shell`), the `WRITER_BADGE` and the [`whole_badge`] sessions of `usbdisk` and the
+RAM-disk test. The file service checks at each start, and again on a new driver, that the block before its partition,
+the one after it and block 0 are refused.
 
 ## 9. S3 as built
 

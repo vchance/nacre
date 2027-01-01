@@ -129,6 +129,7 @@ impl Saver {
 
 /// Keeps `reader` beside `running` and has `note` told when it ends. One whose
 /// end would not be told does not run on: `false`.
+#[inline(never)]
 fn watched(running: &mut Running, reader: Saver, note: u64, bit: u64) -> Result<bool, &'static str> {
     if domain_notify(reader.domain, note, bit).is_err() {
         println!("root: usb: could not ask to be told of {}'s end", reader.name);
@@ -140,12 +141,14 @@ fn watched(running: &mut Running, reader: Saver, note: u64, bit: u64) -> Result<
 }
 
 /// Notes why a Pearl partition is not served, for the shell to be told: `false`.
+#[inline(never)]
 fn refused(running: &mut Running, why: Status) -> bool {
     running.refused = Some(why);
     false
 }
 
 /// The page `usbread` writes a Pearl partition's place in, read once: the words, and the page is given up.
+#[inline(never)]
 fn take_page(page: u64) -> Option<[u64; nacre_stick::pearl::WORDS]> {
     if page == u64::from(NO_SLOT) {
         return None;
@@ -203,6 +206,7 @@ impl Reports {
 
     /// Starts a `usbread` on `running`'s disk and tells `note` when it ends,
     /// and if it cannot read the volume. `false`: it did not start.
+    #[inline(never)]
     pub(super) fn join(
         &mut self,
         boot: &Boot,
@@ -267,6 +271,7 @@ impl Reports {
     /// planned end and counts against nobody; the driver is asked for a read-only range of exactly that
     /// partition; and a file service is started in `usbread`'s place, on nothing but that range. `false`: it
     /// is not served, and the stick makes way for another. `true` is also the answer of "not Pearl": `usbread` goes on.
+    #[inline(never)]
     pub(super) fn pearl(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
         let served = self.pearl_served(boot, running, alive, note, bit)?;
         if !served {
@@ -279,6 +284,7 @@ impl Reports {
         Ok(served)
     }
 
+    #[inline(never)]
     fn pearl_served(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
         use nacre_stick::pearl::Report;
         let none = u64::from(NO_SLOT);
@@ -360,6 +366,7 @@ impl Reports {
 
     /// The file service of a stick's Pearl partition, with the driver's pinned capability and the range, and
     /// nothing else of the stick. The capability the shell's grants come from is made with it.
+    #[inline(never)]
     fn start_service(&mut self, boot: &Boot, running: &mut Running, range: u64, alive: u64) -> Option<(u64, u64, u64)> {
         use user::files::wiring;
         let endpoint = create_endpoint(BUDGET).ok()?;
@@ -397,6 +404,7 @@ impl Reports {
 
     /// Answers the calls that are waiting, while a Pearl partition is not served: each is told why (`why`), and
     /// every one that is not an `OPEN` is of a session that is not there.
+    #[inline(never)]
     pub(super) fn answer_refused(&mut self, why: Status) {
         for _ in 0..LOOKS {
             let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
@@ -416,6 +424,7 @@ impl Reports {
     /// Answers the calls that are waiting, while a Pearl volume is served: the shell's `OPEN` is given a
     /// grant on the file service (badged for the shell, derived from `grants`, which is revoked with the
     /// stick), every other call is of a session that is not there.
+    #[inline(never)]
     pub(super) fn answer_pearl(&mut self, grants: u64) {
         for _ in 0..LOOKS {
             let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
@@ -447,6 +456,7 @@ impl Reports {
 
     /// Starts the `usbput` of the save there is, on a disk that may be written.
     #[cfg(feature = "stick-save")]
+    #[inline(never)]
     fn join_writer(
         &mut self,
         boot: &Boot,
