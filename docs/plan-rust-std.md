@@ -365,9 +365,10 @@ asked from here yet.
 ### 10.1 std's own tests (`rust-std/std-tests`)
 
 The test files of the pinned library are built as they are, with its libtest, and run in one program on Nacre, one after
-another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). The one edit to libtest is that
-`target_os = "nacre"` is a platform without threads, as wasm and UEFI are: it runs a test on the main thread, where it
-would start a thread for each. First `library/std/tests/path.rs` (the `#[test]`s of the file that are built for Nacre; the `io` tests are `alloctests/tests/io` and
+another (`-Zpanic-abort-tests`; the boot passes `--force-run-in-process --test-threads=1`). There are two edits to libtest:
+`target_os = "nacre"` is a platform without threads, as wasm and UEFI are (it runs a test on the main thread, where it
+would start a thread for each), and it takes `-Zunstable-options` on a stable release, as it has no environment to say
+`RUSTC_BOOTSTRAP` in (`--force-run-in-process` is one of those options). First `library/std/tests/path.rs` (the `#[test]`s of the file that are built for Nacre; the `io` tests are `alloctests/tests/io` and
 `coretests/tests/io`, which need their own crates). Daily only (`x86-full-std-path`, and `verify --tests`): a pull request
 builds none of it. A test that fails ends the run, as all are `panic=abort`; the boot names the last test begun. The tests
 left out are `STD_TESTS_SKIPPED` in `scripts/test-matrix.py`, each with its reason, and the list only shrinks. `should_panic`
