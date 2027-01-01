@@ -8584,7 +8584,9 @@ def translate_run_machine():
 def translate_setup_machine():
     """`wasm setup`, and the copy `run x.wasm` makes by itself, on a fresh pool with a stick that holds the two files."""
     base = with_memory(usb_keyboard_machine("x86-full-translate-setup", "fullwasm", "x"), "1G")
+    # With a USB controller root's fewest free places are `FULL_USB_PLACES`, not those of `FULL_PLACES`.
     return dict(base, name="x86-full-translate-setup", runner=run_posix, what="translate-setup", wasm=True, timeout=600,
+                places=((FULL_USB_PLACES, SHELL_FREE), (FULL_USB_PLACES, SHELL_FREE)),
                 note="a fresh pool: the runner and translator are copied from an ordinary stick by the first run of a .wasm and by `wasm setup`, only if they are the image's")
 
 def run_posix(machine, name, log, timeout):
