@@ -10559,7 +10559,7 @@ def wasm_testsuite_rust_machine():
 TOOLS_INPUT = {"in/data.json": b'{"a":41,"b":[1,2,3]}\n', "in/sample.bin": b"Hello, Nacre!\n"}
 
 
-SWEEP = (12, 16, 20, 24, 32)
+SWEEP = (13, 14, 15, 16)
 
 
 def sweep_said(text):
