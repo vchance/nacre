@@ -1022,3 +1022,54 @@ fn an_aborted_copy_leaves_the_older_file_whole_and_the_free_blocks_as_they_were(
     let file = fs.lookup(None, &root, "big").unwrap();
     assert_eq!(fs.read(None, &file, 0, old.len()).unwrap(), old);
 }
+
+/// A copy that the stick's pulling cuts off after several committed pieces (`Incoming` commits every 512 KiB): `abandon` aborts the open
+/// transaction and then removes the temporary. What the free blocks do afterwards: the removal frees nothing at once, because the
+/// commits that made the pieces still hold their blocks (history keeps every older version of the tree and of the file, for as long as
+/// the commits are kept), and what a dropped commit frees waits for reuse until later checkpoints. So the blocks come back when those
+/// commits are dropped and a few more checkpoints have passed, and the test counts free plus waiting, as `info` does for the pool (a dropped commit's blocks are in waiting at once; the reuse delay, 3 checkpoints, is what later moves them to free).
+#[test]
+fn a_copy_cut_off_after_committed_pieces_gives_its_blocks_back_when_history_lets_go() {
+    const PIECE: usize = 512 * 1024;
+    let mut fs = fresh(4096);
+    let root = fs.root();
+    let old = pattern(7, 300_000);
+    with(&mut fs, Durability::Durable, |fs, t| {
+        let file = fs.create_file_with(t, &root, "big", 12)?;
+        fs.write(t, &file, 0, &old)
+    })
+    .unwrap();
+    let account = |fs: &Fs<MemDevice>| fs.info().free_blocks + fs.info().waiting_blocks;
+    let before = account(&fs);
+    let temporary = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_with(t, &root, ".incoming-big", 12)).unwrap();
+    for n in 0..4 {
+        // Each piece its own commit, as `Incoming` makes them.
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &temporary, (n * PIECE) as u64, &pattern(9 + n as u64, PIECE))).unwrap();
+    }
+    let held = account(&fs);
+    assert!(held + 512 <= before, "four pieces of 512 KiB took {} blocks", before - held);
+    // The open transaction at the cut, given up; then the temporary removed.
+    let mut t = fs.begin();
+    fs.write(&mut t, &temporary, (4 * PIECE) as u64, &pattern(20, 100_000)).unwrap();
+    fs.abort(t);
+    with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, ".incoming-big")).unwrap();
+    // The removal alone frees nothing: the older commits hold the pieces. History is what keeps them.
+    let history = fs.usage().unwrap().history_blocks;
+    assert!(history >= 512, "history holds {history} blocks");
+    assert!(fs.lookup(None, &root, ".incoming-big").is_err(), "a part of it stays");
+    // Let the older commits go, and make a few checkpoints.
+    for commit in fs.commits().unwrap() {
+        if commit.sequence != fs.head() {
+            let _ = fs.drop_commit(commit.sequence);
+        }
+    }
+    for n in 0..6 {
+        with(&mut fs, Durability::Durable, |fs, t| fs.create_file(t, &root, &format!("t{n}")).map(drop)).unwrap();
+    }
+    sound(&mut fs).unwrap();
+    // What is left short is the few files made to pass the time and the tree nodes and roots the checkpoints wrote.
+    let after = account(&fs);
+    assert!(after + 64 >= before, "{} blocks of the cut copy did not come back (before {before}, after {after})", before - after);
+    let file = fs.lookup(None, &root, "big").unwrap();
+    assert_eq!(fs.read(None, &file, 0, old.len()).unwrap(), old);
+}

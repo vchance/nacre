@@ -315,7 +315,7 @@ impl Jobs {
                     stick::read_program(session, at.path, interrupt, IMAGE, self).map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))
                 }
                 Ok(Place::Pool) => self.files_there().and_then(|()| storage::read_program(at.path, FILES, interrupt, IMAGE)),
-                Ok(Place::Pearl { .. }) => Err(Refusal::Said("not yet: programs cannot be started from a Pearl stick")),
+                Ok(Place::Pearl { .. }) => Err(Refusal::Said("not yet: a program on a Pearl stick has no policy")),
                 Err(_) => return Ok(File::Unread(String::from("the volume does not answer"))),
             },
         };

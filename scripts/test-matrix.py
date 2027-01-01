@@ -7344,6 +7344,13 @@ def run_pearl_read(machine, name, log, timeout):
     put = subprocess.run([NACRE_FS, "put", cut, "big.bin", text], capture_output=True, text=True)
     if put.returncode != 0:
         return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    # A program to run from the stick, as a stick of FAT holds one (`run_full_volumes_run`), and one in a folder called `.nacre`.
+    with open(text, "wb") as f:
+        f.write(startcheck_elf())
+    for where in ("STARTCHK", ".nacre/STARTCHK"):
+        put = subprocess.run([NACRE_FS, "put", cut, where, text], capture_output=True, text=True)
+        if put.returncode != 0:
+            return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
     with open(cut, "rb") as source, open(made, "r+b") as out:
         out.seek(partition[0])
         out.write(source.read())
@@ -7442,7 +7449,11 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"copy {volume}missing.txt other.txt", [volume.rstrip(":"), "no such file or folder"], absent=("copied ",))
             answered("files", ["copied.txt"], absent=("other.txt",))
             answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
-            answered(f"run {volume}hello.txt", ["Pearl stick"])
+            # A program of the stick is read once, whole, and started from what was read; not from its `.nacre`, and not a file that is none.
+            said = volume.rstrip(":")
+            answered(f"run {volume}STARTCHK exit 6", [f"started STARTCHK from {said}", "exited with code 6"])
+            answered(f"run {volume}.nacre/STARTCHK exit 6", ["not started from a stick's .nacre"], absent=("started STARTCHK",))
+            answered(f"run {volume}hello.txt", [], absent=("started hello",))
             # A copy of 6 MiB, with an older file of the name in the pool, cut off by pulling the stick after its first progress line
             # (the stick is read at 1 MiB a second, and a line comes every 2 s): the older file stays whole, and no part of the new one does.
             line = f"copy {volume}big.bin copied.txt"
@@ -7455,8 +7466,9 @@ def run_pearl_read(machine, name, log, timeout):
             prompt_after(output, wait, serial, mark, line)
             cut = output()[mark:]
             after = cut.split(" KiB", 1)[1] if " KiB" in cut else ""
-            if "copied " in cut.replace(line, "") or volume.rstrip(":") not in after:
-                raise OSError(f"the cut copy was not said as an error of the stick: {cut[-500:]!r}")
+            # Said as the stick's: it is gone and nothing was copied; the words of the pool's service are not the stick's.
+            if "copied " in cut.replace(line, "") or "the stick was pulled out or failed: nothing was copied" not in after or "the pool failed" in cut:
+                raise OSError(f"the cut copy was not said as the stick's: {cut[-500:]!r}")
             time.sleep(3.5)
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
             answered("files", ["copied.txt"], absent=(".incoming-", "big.bin"))
@@ -7470,6 +7482,8 @@ def run_pearl_read(machine, name, log, timeout):
             process.kill()
             process.wait()
     said = log_text(log)
+    if "the pool failed" in said:
+        problems.append("a file service said the pool failed (the stick's must not, and the built-in drive did not fail)")
     if PANIC.search(said):
         problems.append(f"saw '{PANIC.search(said).group(0)}'")
     with open(made, "rb") as f:

@@ -169,8 +169,12 @@ pub enum Place {
     /// The stick, with the session that was asked what it is: **what follows is
     /// done on it**, which no other stick answers.
     Stick { called: String, session: user::stick::Session },
-    /// A stick's Pearl partition, read through its own file service, `user::stick::grant()`: read only.
-    Pearl { called: String },
+    /// A stick's Pearl partition, read through its own file service: read only. The grant is the one `user::stick::grant()` had when the
+    /// place was made. There is one such grant: the next `OPEN` (by any `place`, `ask_all` or `volumes`) that brings a new one deletes the
+    /// older slot, and its number can then stand for another capability. So it is good only while no other `place` is made before it is
+    /// used (true of `files`, `copy` and a program's own read). Whoever holds several places at once (PS2c part 3) must derive a capability
+    /// of its own for each, or look again before using.
+    Pearl { called: String, grant: u64 },
 }
 
 /// What a stick is, as an alias keeps it: the same that `alias` is made from.
@@ -457,7 +461,11 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
         return Ok(Place::Pool);
     }
     if there.pearl == Some(at) {
-        return Ok(Place::Pearl { called });
+        // The grant is taken here, once, for the read that follows (see [`Place::Pearl`]).
+        let Some(grant) = user::stick::grant() else {
+            return Err(Failure::Said("the Pearl stick was taken out: try again"));
+        };
+        return Ok(Place::Pearl { called, grant });
     }
     let Some(session) = there.stick else {
         return Err(Failure::Said("there is no such volume"));

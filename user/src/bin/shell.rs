@@ -2149,7 +2149,7 @@ fn why(error: Error) -> RunError {
 const ACROSS: &str = "rename is within one volume: copy it, look at the copy, then remove the old one";
 /// What is refused of a stick's Pearl partition for now: programs are not started from it nor handed folders of it, and
 /// nothing is written to it.
-const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: programs cannot be started from a Pearl stick or be given its folders; read its files with files and show";
+const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: a Pearl stick's folders and libraries are not handed to programs; read its files with files and show, or copy them to the pool with copy";
 const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
 
 impl Jobs {
@@ -2342,10 +2342,7 @@ impl Jobs {
         let interrupt = self.interrupt;
         match place {
             Place::Pearl { .. } if changes || to.is_some() => return Err(Refusal::Said(PEARL_READ_ONLY)),
-            Place::Pearl { .. } => {
-                let Some(grant) = user::stick::grant() else {
-                    return Err(Refusal::Said("the Pearl stick was taken out: try again"));
-                };
+            Place::Pearl { grant, .. } => {
                 self.read_names()?;
                 storage::run(command, grant, interrupt, self)
             }
@@ -2403,10 +2400,7 @@ impl Jobs {
         let interrupt = self.interrupt;
         match place {
             // Read through the stick's own file service, written through the pool's: two grants, and nothing is written to the stick.
-            Place::Pearl { .. } => match user::stick::grant() {
-                Some(stick) => self.attended(|shell| storage::copy(from.path, to, stick, FILES, interrupt, shell)),
-                None => Err(Refusal::Said("that stick is not served now: see volumes")),
-            },
+            Place::Pearl { grant, .. } => self.attended(|shell| storage::copy(from.path, to, grant, FILES, interrupt, shell)),
             Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, FILES, interrupt, shell)),
             Place::Stick { called, session } => {
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
@@ -2610,6 +2604,8 @@ impl System for Jobs {
         }
         // Said where the program is not from the usual volume.
         let mut elsewhere = None;
+        // Whether the program is a file of a Pearl stick: a plain component is not started from one yet (its translation would be kept).
+        let mut from_pearl = false;
         // The program's file, once it is read.
         let mut program = None;
         // The WebAssembly runner, read as a program is, if the file is a compiled component.
@@ -2637,7 +2633,21 @@ impl System for Jobs {
                     }
                     let interrupt = shell.interrupt;
                     let file = match from {
-                        Place::Pearl { .. } => return Err(Refusal::Said(PEARL_NOT_FOR_PROGRAMS)),
+                        // Read once, whole, through the stick's own file service; what is started is what was read. Nothing of the stick is
+                        // written, and nothing of a stick's `.nacre` is a program (it is an ordinary folder there, and the shell's name).
+                        Place::Pearl { called, grant } => {
+                            if shell.showing.is_some() {
+                                return Err(Refusal::Said("not yet: a program on a Pearl stick has no policy"));
+                            }
+                            if console::shell::in_shells(at.path.trim_matches('/'), "") {
+                                return Err(Refusal::Said("a program is not started from a stick's .nacre: copy it to the pool"));
+                            }
+                            let file = storage::read_program(at.path, grant, interrupt, IMAGE);
+                            let file = file.map_err(|failure| stick::said_on(shell, &alloc::format!("{called}:"), failure))?;
+                            from_pearl = true;
+                            elsewhere = Some((called, at.path));
+                            file
+                        }
                         Place::Stick { called, session } => {
                             let file = stick::read_program(session, at.path, interrupt, IMAGE, shell);
                             let file = file.map_err(|failure| stick::said_on(shell, &alloc::format!("{called}:"), failure))?;
@@ -2699,6 +2709,9 @@ impl System for Jobs {
                     }
                     // A component (WASI 0.3) or a core module (WASI 0.1): both are translated, kept and started by the runner, told by their bytes.
                     nacre_start::wasm::File::Plain { component } => {
+                        if from_pearl {
+                            return Err(Refusal::Said("not yet: a WebAssembly program is not started from a Pearl stick: copy it to the pool"));
+                        }
                         // Every refusal that needs no work, and the runner, before anything is translated or kept.
                         plain_run = true;
                         plain = Some(shell.plain_first(&launch, image, file.memory, &mut pages, component)?);
