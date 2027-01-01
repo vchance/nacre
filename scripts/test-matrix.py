@@ -8009,7 +8009,36 @@ def run_pearl_write(machine, name, log, timeout):
             answered(f"files {volume}", ["made", "late", "hello.txt"], absent=("gone.txt", "back.txt"))
             answered(f"files {volume}made", ["back.txt"])
             answered(f"show {volume}made/back.txt", [PEARL_READ_TEXT.decode().strip()])
-            answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("NOT", "lost"))
+            # Ctrl-C while a slow stick is made durable, then `eject` again: one clear answer, and "safe" only after the checkpoint was flushed.
+            said = volume.rstrip(":")
+            answered(f"folder {volume}slow", [])
+            mark = len(output())
+            serial(f"eject {said}\r")
+            time.sleep(1.0)
+            serial("\x03")
+            time.sleep(2.5)
+            answered(f"eject {said}", ["safe to remove"], absent=("lost",))
+            shown = output()[mark:]
+            made, safe = shown.find("made safe: durable"), shown.find("safe to remove")
+            if made < 0 or not made < safe:
+                raise OSError(f"the shell said safe before the stick was made durable: {shown[-700:]!r}")
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            # The same with `off`: interrupted while the stick is put away, typed again: the pool is put away after the stick, "safe to power off" last.
+            plug(3)
+            volume = volume_of()
+            answered(f"folder {volume}slow3", [])
+            mark = len(output())
+            serial("off\r")
+            time.sleep(1.0)
+            serial("\x03")
+            time.sleep(2.5)
+            serial("off\r")
+            until(r"safe to power off$")
+            shown = output()[mark:]
+            made, safe, power = shown.find("made safe: durable"), shown.find("the stick is safe to remove"), shown.rfind("safe to power off")
+            if made < 0 or not made < safe < power:
+                raise OSError(f"off said the stick safe before it was made durable, or did not end with safe to power off: {shown[-800:]!r}")
         except OSError as error:
             problems.append(str(error))
         finally:
