@@ -7,6 +7,7 @@
 //! keep is counted and bounded by [`crate::proto`]'s limits, and lives in the
 //! service's own memory (F3 review, F-4).
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -16,6 +17,7 @@ use abi::time::{source, standing};
 use nacre_fs::format::{TimeKind, TimeSaid};
 
 use crate::attach::{self, Resolution};
+use crate::changes::{FILTER_BYTES, Filter};
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
     DERIVED_BADGE, DERIVED_CAP_MOST, DERIVED_MADE, DERIVED_SESSIONS, GENERATION_SHIFT, GIVEN, GRANTS, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
@@ -188,8 +190,11 @@ struct Open {
     id: u64,
     txn: Txn,
     born: u64,
+    /// The keys of what it changed, for the watches, when it is committed.
+    noted: Option<Box<Filter>>,
 }
 
+mod compare;
 mod demand;
 
 /// Bytes of chunks and dirty bits a session's mappings hold at most.
@@ -218,6 +223,12 @@ struct Derived {
     /// The badge of the grant whose session made it.
     by: u64,
     roots: Vec<Handle>,
+    /// Whose changes are not another's: this grant's badge, or, of a watch,
+    /// the badge of the session that asked for it.
+    mine: u64,
+    /// The keys of what others changed since it was made
+    /// (`docs/design-run-undo.md` 2); none for a grant that only reads.
+    others: Option<Box<Filter>>,
 }
 
 /// Why a request stops.
@@ -416,6 +427,19 @@ pub struct Interrupted {
     /// pool was found lost by the periodic work, in front of it) is run, not
     /// resolved, whatever it is.
     pub ran: bool,
+}
+
+/// What [`Service::quiesce`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quiesced {
+    /// What the pool holds is durable: a checkpoint was made, flushed.
+    Durable,
+    /// Nothing was changed since this service started (a held pool): no checkpoint was written.
+    Untouched,
+    /// The pool takes no writes.
+    TakesNoWrites,
+    /// The generation is not the service's, or the checkpoint failed: what was acknowledged is gone, and the pool is not to be called safe.
+    Lost,
 }
 
 /// Why a pool could not be put on a new device.
@@ -1357,6 +1381,24 @@ impl<D: BlockDevice + Clone> Service<D> {
         !self.settle(before, self.last_checkpoint) && made.is_ok()
     }
 
+    /// The supervisor ends this service for a stick that is to be taken out (`docs/design-pearl-sticks.md` 7.1, (b) 1): what the pool holds is made
+    /// durable, or said not to need it. `generation` as `SYNC` takes it: the service's own, or 0 for "as it is now". The calls parked for a group
+    /// checkpoint are answered by the caller first ([`Service::flush`]).
+    pub fn quiesce(&mut self, generation: u64) -> Quiesced {
+        if generation != 0 && generation != self.generation {
+            return Quiesced::Lost;
+        }
+        self.latch();
+        let Some(fs) = self.fs.as_ref() else { return Quiesced::Lost };
+        if fs.info().read_only {
+            return Quiesced::TakesNoWrites;
+        }
+        if self.untouched() {
+            return Quiesced::Untouched;
+        }
+        if self.make_durable() { Quiesced::Durable } else { Quiesced::Lost }
+    }
+
     /// A parked request of an opening of the pool that is gone: what it did is
     /// not in the pool. `SYNC` says `LOST` of what was acknowledged and is not
     /// durable; the others `FAILED`.
@@ -1442,7 +1484,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             return fail(status::OK);
         }
         if label == op::UNDERIVE {
-            return fail(self.underive(slot, words[0], clock.monotonic));
+            return Submitted::Done(self.underive(slot, words[0], clock.monotonic, buffer));
         }
         if self.detached {
             // The periodic work, just now, found the driver gone: this request
@@ -1511,17 +1553,25 @@ impl<D: BlockDevice + Clone> Service<D> {
 
     /// `UNDERIVE`: nothing of the pool is touched, so it is done also while
     /// the pool cannot be reached.
-    fn underive(&mut self, slot: usize, grant: u64, now: u64) -> u32 {
+    fn underive(&mut self, slot: usize, grant: u64, now: u64, buffer: &mut [u8]) -> Reply {
+        let fail = |status| Reply { status, words: [0; 4], out: 0 };
         let Some(session) = self.sessions.get_mut(slot).and_then(Option::as_mut) else {
-            return status::NO_SESSION;
+            return fail(status::NO_SESSION);
         };
         session.used = now;
         let by = session.grant;
         let Some(at) = self.derived.iter().position(|d| d.badge == grant && d.by == by) else {
-            return status::NOT_FOUND;
+            return fail(status::NOT_FOUND);
+        };
+        let out = match &self.derived[at].others {
+            Some(others) => {
+                buffer[..FILTER_BYTES].copy_from_slice(&others.0);
+                FILTER_BYTES
+            }
+            None => 0,
         };
         self.end_derived(at);
-        status::OK
+        Reply { status: status::OK, words: [out as u64, 0, 0, self.generation], out }
     }
 
     /// `result`, unless the transaction the request was in now holds more
@@ -1529,8 +1579,11 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// after every request in one, since a read and a refusal are noted in it
     /// too. A request holds little more than its own answer before this.
     fn bounded(&mut self, slot: usize, label: u32, words: [u64; 4], result: Result<([u64; 4], usize), Stop>) -> Result<([u64; 4], usize), Stop> {
-        let id = words[1];
-        let in_txn = matches!(label & OP_MASK, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
+        // `COMPARE` names its transaction in the third word, and says so in
+        // the last.
+        let compares = label & OP_MASK == op::COMPARE && words[3] & crate::changes::IN_TXN != 0;
+        let id = if compares { words[2] } else { words[1] };
+        let in_txn = compares || matches!(label & OP_MASK, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
         if !in_txn || id == 0 {
             return result;
         }
@@ -1642,6 +1695,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             }};
         }
         let done = |first: u64, sequence: u64| Ok(([first, 0, sequence, generation], 0));
+        compare::note(fs, session, derived, label, words, buffer, input);
         match label & OP_MASK {
             op::MAP..=op::UNMAP => {
                 let (result, output) = session.demand(fs, ledger, label, words, buffer)?;
@@ -1695,6 +1749,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                         _ => refuse(status::INVALID),
                     }
                 });
+                compare::made(session, derived, b, made.id());
                 done(session.keep(made)?, sequence)
             }
             op::REMOVE => {
@@ -1918,7 +1973,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
                 let id = session.next_txn;
                 session.next_txn += 1;
-                session.txns.push(Open { id, txn: fs.begin(), born: clock.monotonic });
+                session.txns.push(Open { id, txn: fs.begin(), born: clock.monotonic, noted: None });
                 Ok(([id, 0, 0, generation], 0))
             }
             op::COMMIT => {
@@ -1972,7 +2027,8 @@ impl<D: BlockDevice + Clone> Service<D> {
             op::DERIVE if label == op::DERIVE => {
                 let asked = &buffer[..input];
                 let count = input / ROOT_BYTES;
-                if input % ROOT_BYTES != 0 || count == 0 || count > ROOTS || d > DERIVED_CAP_MOST {
+                // `a` = 1: a watch, of every change but this session's.
+                if input % ROOT_BYTES != 0 || count == 0 || count > ROOTS || d > DERIVED_CAP_MOST || a > 1 {
                     return refuse(status::INVALID);
                 }
                 // A derived grant has no `GRANT`, and one of a capped grant
@@ -2013,9 +2069,14 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
                 let badge = proto::derived(instance, *derived_made, d);
                 *derived_made += 1;
-                derived.push(Derived { badge, by: session.grant, roots });
+                let changes = |root: &Handle| [Rights::WRITE, Rights::APPEND, Rights::CREATE, Rights::REMOVE].into_iter().any(|right| root.rights().has(right));
+                let others = (a == 1 || roots.iter().any(changes)).then(Box::default);
+                let mine = if a == 1 { session.badge } else { badge };
+                derived.push(Derived { badge, by: session.grant, roots, mine, others });
                 Ok(([badge, 0, 0, generation], 0))
             }
+            op::COMPARE => compare::compare(fs, session, words, input, self.config.list_reads, buffer)
+                .map(|(count, out, more)| ([count, out as u64, more, generation], out)),
             op::OPEN_AT => {
                 // Not asked whether the object is still there: a file that
                 // was removed keeps its history, and this is how its holder

@@ -1533,6 +1533,24 @@ fn run_service<D: Rewirable>(
         }
         let plain = |status: u32, words: [u64; 4]| Message::new(status, words);
         if supervisor {
+            if label == op::QUIESCE {
+                let done = if attachment.detached() {
+                    plain(status::FAILED, [0; 4])
+                } else {
+                    // The calls that wait for a group checkpoint are answered first.
+                    flush_and_watch(&mut server, &mut attachment);
+                    let found = server.service.quiesce(words[0]);
+                    match found {
+                        _ if server.service.detached() => plain(status::FAILED, [0; 4]),
+                        nacre_files::service::Quiesced::Durable => plain(status::OK, [0; 4]),
+                        nacre_files::service::Quiesced::Untouched => plain(status::OK, [1, 0, 0, 0]),
+                        nacre_files::service::Quiesced::TakesNoWrites => plain(status::OK, [2, 0, 0, 0]),
+                        nacre_files::service::Quiesced::Lost => plain(status::LOST, [0; 4]),
+                    }
+                };
+                let _ = reply(answer, &done);
+                continue;
+            }
             match attachment.call(Caller::Supervisor, rewiring) {
                 Verdict::Rewire => {
                     let Some(range) = came else {

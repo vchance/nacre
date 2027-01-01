@@ -16,6 +16,13 @@ pub(super) struct Maps {
     chunks: Vec<Chunk>,
 }
 
+impl Maps {
+    /// The object of the file mapped as `id`.
+    pub(super) fn object_of(&self, id: u64) -> Option<u64> {
+        self.active.iter().find(|map| map.id == id).map(|map| map.file.id())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Map {
     id: u64,

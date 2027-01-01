@@ -284,6 +284,9 @@ pub mod op {
     pub const COMMIT: u32 = 12;
     /// Gives the save up.
     pub const QUIT: u32 = 13;
+    /// The shell asks for the Pearl stick to be made safe to remove, and asks again until it is answered otherwise than `Working`
+    /// (`docs/design-pearl-sticks.md` 7.1, (b) 2). No buffer.
+    pub const EJECT: u32 = 14;
 }
 
 /// Bits of `OPEN`'s second word.
@@ -420,6 +423,14 @@ statuses! {
     PearlBad = 41, "this stick has a Pearl partition whose place is not one that can be served (under 1 MiB, not aligned, or not inside the disk)";
     /// A Pearl partition whose file service could not be started.
     PearlNoService = 42, "this stick has a Pearl partition, and its file service could not be started";
+    /// `EJECT`: asked, and not finished.
+    Working = 43, "the stick is being made safe to remove";
+    /// `EJECT`: the stick may be taken out. The first word is 1 if changes to it were lost.
+    Ejected = 44, "the stick can be removed";
+    /// `EJECT`: changes to the stick were lost, and it is still served; the next `EJECT` of it ends it all the same.
+    EjectLost = 45, "changes to the stick were lost; eject it again to remove it all the same";
+    /// `EJECT`: the stick could not be made safe to remove, and is still served.
+    NotEjected = 46, "the stick could not be made safe to remove, and is still served";
 }
 
 /// The most minutes [`Status::TooOften`] speaks of.

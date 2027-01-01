@@ -303,6 +303,7 @@ pub fn restore(
     number: Option<u64>,
     v: &str,
     grant: u64,
+    stick: bool,
     stop: &mut dyn FnMut() -> bool,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -313,7 +314,7 @@ pub fn restore(
     let file = then(session, number, path)?;
     let size = session.stat(file, 0).map_err(said)?.size;
     let (parent, name) = split(path);
-    let mut incoming = Incoming::start_in(parent, name, grant)?;
+    let mut incoming = Incoming::start_on(parent, name, grant, 0, stick)?;
     // Not on the stack, which is small.
     let mut piece = vec![0; super::COPY_PIECE];
     let mut offset = 0;
