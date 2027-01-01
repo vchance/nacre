@@ -2597,3 +2597,44 @@ fn a_held_pool_writes_nothing_until_a_change_is_made() {
     passes(&mut loose);
     assert!(commits(&mut loose, s) < before / 2, "the unheld control must lose history");
 }
+
+/// A held pool lets its retention minute go by without the pass, and its next deadline moves on: the program must not wake every 10 ms.
+#[test]
+fn a_held_pool_does_not_make_the_program_wake_every_ten_milliseconds() {
+    let mut rig = rig_with_history(5);
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
+    rig.service = Service::new(fs, Config::F3).hold_until_change();
+    rig.now += 70 * SECOND;
+    let clock = rig.clock();
+    rig.service.tick(&clock);
+    assert!(rig.service.untouched());
+    assert!(rig.service.next_deadline(rig.now) > rig.now + SECOND, "a held pool's deadline is past");
+}
+
+/// A held pool that is read only answers a `SYNC` as it did: `READ_ONLY`, not `OK`.
+#[test]
+fn a_held_read_only_pool_still_refuses_a_sync() {
+    let mut rig = rig_with_history(5);
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let fs = Fs::open(MemDevice::from_image(image), nacre_fs::OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    rig.service = Service::new(fs, Config::F3).hold_until_change();
+    let s = rig.open(Rights::ALL).unwrap();
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::READ_ONLY);
+}
+
+/// A change whose checkpoint then fails is not forgotten: the pool opened again has nothing unsaved and no checkpoints, and must not look untouched.
+#[test]
+fn a_change_whose_checkpoint_failed_is_not_untouched() {
+    let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    let fs = Fs::format(FaultDevice::new(1024), options).unwrap();
+    let service = Service::new(fs, Config::F3).hold_until_change();
+    let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
+    let s = rig.open(Rights::ALL).unwrap();
+    assert!(rig.service.untouched());
+    rig.ok(s, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine");
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert!(!rig.service.untouched(), "a lost change looked untouched");
+}

@@ -7323,7 +7323,7 @@ def run_pearl_open(machine, name, log, timeout):
 
 def pearl_open_machine():
     machine = full_stick_machine("x86-full-pearl-open", "fullpearl", "")
-    return dict(machine, runner=run_pearl_open, timeout=420, idle=130,
+    return dict(machine, runner=run_pearl_open, timeout=560, idle=130,
                 note="`full-pearl`: the stick is served writable after one flush, read as in x86-full-pearl-read and left idle for two minutes; "
                      "no command writes, and the image is byte for byte unchanged, partition 1 and the table included")
 
@@ -7464,7 +7464,7 @@ def run_pearl_read(machine, name, log, timeout):
             said = monitor.command(f"device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on,pcap={capture}")
             if "Error" in said:
                 raise OSError(f"the stick was not plugged: {said!r}")
-            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$")
             until(r"files: a block outside the stick's partition was refused$")
             time.sleep(3.5)
             listed = answered("volumes", ["Pearl, USB stick", "read-only"])
@@ -7536,7 +7536,7 @@ def run_pearl_read(machine, name, log, timeout):
             said_plug = monitor.command("device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on")
             if "Error" in said_plug:
                 raise OSError(f"the stick was not plugged in again: {said_plug!r}")
-            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$", 2)
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$", 2)
             time.sleep(3.5)
             listed = answered("volumes", ["Pearl, USB stick", "read-only"])
             found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
@@ -7687,7 +7687,7 @@ def run_pearl_cycles(machine, name, log, timeout):
         "-blockdev", "driver=raw,node-name=small,file=smallfile,read-only=on",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
     ]
-    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$"
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],

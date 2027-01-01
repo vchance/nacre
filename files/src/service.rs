@@ -661,6 +661,18 @@ impl<D: BlockDevice + Clone> Service<D> {
         self
     }
 
+    /// Remembers a change before anything can drop the pool for a reopen: a reopened pool has nothing unsaved and no checkpoints, and would look
+    /// as if none was made. Called where a request has run and before its checkpoint is settled, and before a group's.
+    fn latch(&mut self) {
+        if self.hold && !self.changed {
+            if let Some(fs) = self.fs.as_ref() {
+                if fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start {
+                    self.changed = true;
+                }
+            }
+        }
+    }
+
     /// Whether a held pool has had no change since this service started.
     pub fn untouched(&self) -> bool {
         self.hold && !self.changed && self.fs.as_ref().is_some_and(|fs| !fs.unsaved() && fs.checkpointed() == self.checkpoints_at_start)
@@ -917,10 +929,13 @@ impl<D: BlockDevice + Clone> Service<D> {
         if self.parked.is_empty() && fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= within {
             let _ = fs.checkpoint();
         }
-        if !held && now.saturating_sub(self.last_retention) >= self.config.retention_every {
+        if now.saturating_sub(self.last_retention) >= self.config.retention_every {
+            // Also when the pass is held: the deadline of the next one moves on, or the program would wake every 10 ms.
             self.last_retention = now;
-            // What a pass drops is durable at the next checkpoint.
-            let _ = fs.apply_retention(clock.wall, self.config.retention_share);
+            if !held {
+                // What a pass drops is durable at the next checkpoint.
+                let _ = fs.apply_retention(clock.wall, self.config.retention_share);
+            }
         }
         self.settle(before, now);
     }
@@ -1250,6 +1265,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         if parked.is_empty() {
             return answered;
         }
+        self.latch();
         let outcome = match self.fs.as_mut() {
             None => Err(status::FAILED),
             Some(fs) => {
@@ -1332,6 +1348,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// durable ([`Fs::durable_pending`]), with no request behind it. Says
     /// whether they now are.
     fn make_durable(&mut self) -> bool {
+        self.latch();
         let Some(fs) = self.fs.as_mut() else { return false };
         fs.set_time(self.stamp);
         fs.set_time_kind(self.time_said);
@@ -1444,7 +1461,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         let (before, checkpointed) = (fs.info().sequence, fs.checkpointed());
         self.owed = None;
         let result = self.run(slot, label, words, input, buffer, clock, ticket.is_some());
+        self.latch();
         let result = self.bounded(slot, label, words, result);
+        self.latch();
         let owed = self.owed.take();
         // Before the pool is looked at again: it may be dropped for a reopen.
         let target = self.fs.as_ref().and_then(|fs| fs.commit_target());
@@ -2108,7 +2127,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                 if self.hold && !self.changed && (fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start) {
                     self.changed = true;
                 }
-                if self.hold && !self.changed {
+                // A pool that takes no writes answers as it did (`READ_ONLY`, through the checkpoint below): this short way is for one that does.
+                if self.hold && !self.changed && !fs.info().read_only {
                     // Nothing was changed in this service's time: nothing to make durable, and a new root is not written (the flush before the open
                     // passed, `files::serve_stick`).
                     return Ok(([0, 0, fs.head(), generation], 0));

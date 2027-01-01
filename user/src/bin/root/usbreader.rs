@@ -344,6 +344,7 @@ impl Reports {
             let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, u64::from(write), 0]);
             call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS))
         };
+        #[allow(unused_mut)]
         let mut answer = ask_range(writes);
         #[cfg(feature = "pearl-writes")]
         if writes && !matches!(&answer, Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT) {
@@ -386,7 +387,7 @@ impl Reports {
             return Ok(refused(running, Status::PearlNoService));
         }
         running.pearl = Some(grants);
-        println!("root: usb: port {}: a Pearl partition, blocks {} to {}, read only, has a file service", running.place, report.start, report.start + report.blocks);
+        println!("root: usb: port {}: a Pearl partition, blocks {} to {}, {}, has a file service", running.place, report.start, report.start + report.blocks, if writes { "writable" } else { "read only" });
         Ok(true)
     }
 

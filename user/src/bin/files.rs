@@ -962,20 +962,6 @@ fn serve_stick(instance: u32) -> Error {
         println!("files: WRONG, the range of a stick's partition is not read only");
         return Error::Invalid;
     }
-    // One `FLUSH` before the pool is opened for writing, and read only if the stick has none or it fails (7.1, (a) 6): the flag is tested first
-    // and is not taken for a flush, and the driver's own answer is read.
-    #[cfg(feature = "pearl-writes")]
-    if !device.read_only {
-        if !device.flush {
-            println!("files: the stick has no flush: read only");
-            device.read_only = true;
-        } else if disk_raw(&Message::new(nacre_blk::op::FLUSH, [0; 4]), Some(RANGE)).is_err() {
-            println!("files: the stick did not flush: read only");
-            device.read_only = true;
-        } else {
-            println!("files: the stick flushed: the pool is opened for writing");
-        }
-    }
     // The driver binds this session to the partition (`nacre_blk::op::PIN`): a read of block 0, which no partition of a GPT
     // disk holds, with no range presented, must be refused. If it is not, nothing is served.
     match disk_call(&Message::new(nacre_blk::op::READ, [0, 1, 0, 0]), None) {
@@ -983,6 +969,29 @@ fn serve_stick(instance: u32) -> Error {
         _ => {
             println!("files: WRONG, a block outside the stick's partition was served");
             return Error::Invalid;
+        }
+    }
+    // One `FLUSH` before the pool is opened for writing, and read only if the stick has none or it fails (7.1, (a) 6): the flag is tested first
+    // and is not taken for a flush, and the driver's own answer is read.
+    #[cfg(feature = "pearl-writes")]
+    if !device.read_only {
+        if !device.flush {
+            println!("files: the stick has no flush: read only");
+            device.read_only = true;
+        } else {
+            match disk_raw(&Message::new(nacre_blk::op::FLUSH, [0; 4]), Some(RANGE)) {
+                Ok(_) => println!("files: the stick flushed: the pool is opened for writing"),
+                // A driver that is gone is not "read only": nothing is served.
+                Err(nacre_blk::Ended::Gone) => return Error::Gone,
+                Err(nacre_blk::Ended::Answered(nacre_blk::answer::UNSUPPORTED)) => {
+                    println!("files: the stick has no flush: read only");
+                    device.read_only = true;
+                }
+                Err(_) => {
+                    println!("files: the stick did not flush: read only");
+                    device.read_only = true;
+                }
+            }
         }
     }
     let blocks = device.fs_blocks;
@@ -1399,7 +1408,7 @@ fn run_service<D: Rewirable>(
         return Err(Error::Invalid);
     };
     // A stick's pool writes nothing by itself until a change is made in this service's time (`docs/design-pearl-sticks.md` 7.1, (a) 5).
-    let service = if BEATING.load(Ordering::Relaxed) { service.hold_until_change() } else { service };
+    let service = if cfg!(feature = "pearl-writes") && BEATING.load(Ordering::Relaxed) { service.hold_until_change() } else { service };
     let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0, maker: None };
     // The device as the pool has it now: the old one is what a rewire is
     // checked against.
