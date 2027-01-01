@@ -119,7 +119,7 @@ const COMPONENT_LEAST: usize = 8 << 20;
 /// may be (`storage::PROGRAM_MOST`).
 const COMPONENT_MOST: usize = nacre_start::COMPONENT_MOST;
 const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
-/// What a run of a compiled component holds besides its file: the runner's own image, a fiber stack and the engine's heap (0.75 MiB of component
+/// A lower bound of what a run of a compiled component holds besides its file (7 MiB failed with 0.75 MiB of component, so at least 6.25 MiB; jaq needs 7.5 to 8.5 MiB over its file):  the runner's own image, a fiber stack and the engine's heap (0.75 MiB of component
 /// ran in 8 MiB and not in 7, `COMPONENT_LEAST`); the engine copies the file into its heap, so a run holds the file twice (the shell's object, and
 /// the runner's copy) and this much more. The shell refuses a program that cannot be held by the shell it has at all.
 const COMPONENT_FIXED: usize = 6_400 << 10;
@@ -2756,17 +2756,24 @@ impl System for Jobs {
                         shell.component_fits(&launch, &made)?;
                         // Nothing said of the memory (no `--mem`, and no `memory` in a policy): a component has the least that runs one,
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
+                        // The least `--mem` for this file: the engine copies the file into its heap, and the fixed part (`COMPONENT_FIXED`) is a lower bound.
+                        let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
                         if launch.mem.is_none() {
-                            pages = COMPONENT_LEAST / 4096;
+                            pages = least / 4096;
                         }
-                        if pages < COMPONENT_LEAST / 4096 {
+                        if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
-                            let how = if shell.showing.is_some() { "put memory = \"8MiB\" or more under [limits] in the policy" } else { "give it --mem 8M or more" };
+                            let how = if shell.showing.is_some() {
+                                format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
+                            } else {
+                                format!("give it --mem {}M or more", least >> 20)
+                            };
                             return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
+                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks, its heap and a copy of the file do not fit in less; a larger program needs more)",
                                 pages * 4
                             )));
                         }
+                        // A guard: the read of the file refuses first, at the same number (`storage::PROGRAM_MOST`).
                         if file.bytes > COMPONENT_MOST {
                             return Err(shell.cannot(format_args!(
                                 "this compiled WebAssembly program is {} bytes; the runner takes at most {COMPONENT_MOST} ({} MiB)",
@@ -2780,8 +2787,8 @@ impl System for Jobs {
                         let holds = 2 * file.bytes + COMPONENT_FIXED;
                         if holds > total {
                             return Err(shell.cannot(format_args!(
-                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held twice (by the shell and by the runner), with about {} KiB more for the runner, \
-                                 {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
+                                "this computer has too little memory to run this WebAssembly program: its {} bytes are held twice (by the shell and by the runner), with at least {} KiB more for the runner and its heap (and the runner's own file while it starts), \
+                                 at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
                                 file.bytes,
                                 COMPONENT_FIXED >> 10,
                                 holds >> 10,

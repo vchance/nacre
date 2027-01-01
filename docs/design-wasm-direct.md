@@ -665,9 +665,9 @@ Read in the source of wasmtime `v48.0.12` (paths under `crates/wasmtime/src/` un
   its 3.6 MB input is under `INPUT_MOST`, but the translator failed at 1.8 MiB in memory, section 5) and is refused: the shell's words for an input or a translation over 4 MiB now say that the
   runner takes a compiled program up to 8 MiB and that it is to be compiled elsewhere.
 - **Measured (run 53176948669, a shell of 64 MiB, `x86-full-wasm-tools-large`):** jaq 3.3.0 built for size runs with `--mem 15M` and fails with `--mem 14M` (`memory allocation of 12288 bytes failed`,
-  the engine's heap; 13M the same, 12M the same), that is at 1 MiB steps. The shell of a 16 MiB machine refuses it before anything starts, with the words "this computer has too little memory".
+  the engine's heap; 13M the same, 12M the same), that is at 1 MiB steps. A shell of 16 MiB (a machine with less than 512 MiB free at start) refuses it before anything starts, with the words "this computer has too little memory".
 - **What raising the translator's output to 8 MiB would cost [I, not measured]:** the output object comes out of the shell's budget (`shell.rs`, "4 MiB and its length word"): **+4 MiB** held
   for the time of a translation (64 MiB shell: 48 MiB for the translator's `--mem`, the object 8 MiB, the input up to 4 MiB, and then the run of the result has to fit in what is left after the
-  translator ended: 2 × 6.5 + 6.4 is 19.4 MiB, in place 12.9 MiB). On a 16 MiB shell nothing fits either way. The larger cost is the translator's own `--mem`: a 1.8 MiB input failed at 54M
+  translator ended: 2 × 6.5 + 6.25 is 19.4 MiB, in place 12.9 MiB). On a 16 MiB shell nothing fits either way. The larger cost is the translator's own `--mem`: a 1.8 MiB input failed at 54M
   (section 5), and a 3.6 MB input needs more than that, beyond the 56M a shell of 64 MiB allows, so the output limit alone would not let `jaq.wasm` be translated here; the input limit and the translator's memory
   would have to rise together, and that is the measurement to take first. Not raised; it waits for the owner.
