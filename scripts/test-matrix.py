@@ -20534,7 +20534,7 @@ def stack_checked(result):
             result["problems"].append(f"the root task's stack line says 0 of {size} bytes: nothing was measured")
         elif int(used) * 4 > int(size) * 3:
             result["problems"].append(f"the root task's stack went deeper than three quarters: {used} of {size} bytes")
-    if result["machine"]["name"] in STACK_MEASURED and not re.search(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
+    if result["machine"]["name"] in STACK_MEASURED and not lines_found(r"root: stack: \d+ of \d+ bytes used at the deepest so far", text):
         result["problems"].append("the root task said nothing about how deep its stack went")
     return result
 
