@@ -1,7 +1,7 @@
 name: Stick programs
 
 # The programs a full-write laptop stick needs, built on a hosted runner from one revision as the boots build them (never on a person's
-# machine): the WebAssembly runner and the translator (WASMRUN.BIN, TRANSLAT.BIN), Lua (LUA) and its plugin (VECTOR.SO), and the licence
+# machine): the WebAssembly runner and the translator (WASMRUN.BIN, TRANSLAT.BIN), hexyl (HEXYL.WSM plain, HEXYL.CWM compiled) and jaq (JAQ.CWM) with a small file each to read (SAMPLE.BIN, ORDERS.JSN), Lua (LUA) and its plugin (VECTOR.SO), and the licence
 # texts that go with them. By hand only:
 #   gh workflow run stick-programs.yml --ref <branch> [-f revision=<commit>]
 # The artifact is kept three days: SHA256SUMS (as `sha256sum -c` reads it), SIZES.txt and REVISION. The files of ONE artifact belong together: use
@@ -47,7 +47,7 @@ jobs:
       - name: The wasm runner's programs
         run: |
           set -euo pipefail
-          scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
+          WASM_TOOLS=1 scripts/wasm-build.sh "$RUNNER_TEMP/w1" > "$RUNNER_TEMP/w1-build.log"
           echo "W1_DIR=$(tail -1 "$RUNNER_TEMP/w1-build.log")" >> "$GITHUB_ENV"
       - name: Build, check the sizes, and hash
         run: python3 scripts/stick-programs.py "$RUNNER_TEMP/stick-programs"
