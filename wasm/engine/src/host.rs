@@ -25,7 +25,7 @@ const RANDOM: &str = "wasi:random/random@0.3.";
 /// The most bytes a component may ask for at once.
 const MOST: u64 = 64 << 10;
 
-// Every number a component gets from `wasi:random` (the secret generator, the "insecure" one and its seed) comes from Nacre's generator
+// Every number a component gets from `wasi:random` (the secret generator and the "insecure" one; its seed too, but see `seed`) comes from Nacre's generator
 // (`Hooks::random`, which fills the whole buffer or says it could not) and from nothing else, the owner's decision of 2027-01-01: no number
 // that can be guessed, so if there is no generator or it fails the call is an error, a trap that names what happened.
 
@@ -41,6 +41,21 @@ fn draw(len: u64) -> Result<Vec<u8>> {
         return Err(Error::msg(NO_GENERATOR));
     }
     Ok(out)
+}
+
+/// The seed for a hash map (`get-insecure-seed`): the WIT says it "may even be entirely deterministic", and Rust's `std` for WASI 0.3 takes
+/// its `HashMap` keys from it, so a trap here would end every component with a map on a machine with no generator. So: the generator's
+/// numbers when it gives them, otherwise what `std` does for a system with no source (the addresses of a stack and a heap value), which
+/// only slows down an attacker's chosen collisions and is **no secret**, as `rust-std/sys/random.rs` does for Nacre's own `std`.
+fn seed() -> (u64, u64) {
+    if let Ok(bytes) = draw(16) {
+        if let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(&bytes[..8]), <[u8; 8]>::try_from(&bytes[8..])) {
+            return (u64::from_le_bytes(a), u64::from_le_bytes(b));
+        }
+    }
+    let stack = 0u8;
+    let heap = alloc::boxed::Box::new(0u8);
+    (core::ptr::from_ref(&stack).addr() as u64, core::ptr::from_ref(&*heap).addr() as u64)
 }
 
 fn draw_u64() -> Result<u64> {
@@ -69,7 +84,7 @@ pub fn add_clocks_and_random(linker: &mut Linker<()>, imports: &[String]) -> Res
                 })
             })?;
         } else if name.starts_with(INSECURE_SEED) {
-            linker.instance(name)?.func_wrap("get-insecure-seed", |_, (): ()| Ok(((draw_u64()?, draw_u64()?),)))?;
+            linker.instance(name)?.func_wrap("get-insecure-seed", |_, (): ()| Ok((seed(),)))?;
         } else if name.starts_with(INSECURE) {
             let mut insecure = linker.instance(name)?;
             insecure.func_wrap("get-insecure-random-bytes", |_, (len,): (u64,)| Ok((draw(len)?,)))?;
