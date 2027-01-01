@@ -7770,7 +7770,7 @@ print("src: " .. try("/src/a", "r"))
 print("out: " .. try("/out/made", "w"))
 os.exit(7)
 """
-ALLOW_POLICY = ("[permissions]\nfs.read = [\"/src\", \"/tool.lua\"]\nfs.write = [\"/out\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
+ALLOW_POLICY = ("[permissions]\nfs.read = [\"/src\", \"/tool.lua\"]\nfs.write = [\"/out\"]\n[limits]\nmemory = \"8MiB\"\n[nacre]\nlibs = [\"/lib/vector.so\"]\n" + POLICY_REST).encode()
 ALLOW_USED = "lua runs with its policy: read /src, read /tool.lua, change /out"
 ALLOW_REASON = "the list of allowed policies cannot be read"
 
@@ -7782,12 +7782,14 @@ def policy_allow_boots(elf):
     `policy remove` takes it back. The third: a list that cannot be read is said at each start, refuses `policy allow`, and
     `policy remove all` sets it aside."""
     files = {"bin/lua": elf, "bin/other": b"another file\n", "tool.lua": ALLOW_SCRIPT, "src/a": b"from src\n", "out/first": b"",
-             "etc/tool.toml": ALLOW_POLICY}
+             "etc/tool.toml": ALLOW_POLICY, "lib/vector.so": plugin_so("vector"), "lib/keep.so": plugin_so("vector"),
+             "lib/dir.so": plugin_so("dir")}
     start = ["nacre shell; type help", "> "]
     allow, plain = "policy allow /etc/tool.toml /bin/lua\r", "run /bin/lua /tool.lua\r"
     bare = ["src: not there", "out: not there"]
     question = ["/bin/lua may", "read             /src\n", "read             /tool.lua\n", "read and change  /out\n",
-                "if allowed, run /bin/lua starts with exactly this", "allow it from now on, without asking? y/n "]
+                "library          /lib/vector.so\n", "in all           2 read, 1 may be changed: /out",
+                "run /bin/lua with any arguments", "allow it, with any arguments, until the file changes or policy remove? y/n "]
     first = [
         (start, allow),
         (question, "n\r"),
@@ -7808,7 +7810,11 @@ def policy_allow_boots(elf):
     second = [
         (start, "policy list\r"),
         (["/bin/lua\n", "the file is the one that was allowed", "> "], plain),
-        ([ALLOW_USED, "src: from src", posix_said(1, "lua", 7), "> "], "copy /bin/lua /bin/keep\r"),
+        # A library the policy names by path is pinned too: another file there is not started, and nothing of it runs.
+        ([ALLOW_USED, "src: from src", posix_said(1, "lua", 7), "> "], "copy /lib/dir.so /lib/vector.so\r"),
+        (["copied", "> "], plain),
+        (["/bin/lua: /lib/vector.so is not the file that was allowed with it: it has changed since", "> "], "copy /lib/keep.so /lib/vector.so\r"),
+        (["copied", "> "], "copy /bin/lua /bin/keep\r"),
         (["copied", "> "], "copy /bin/other /bin/lua\r"),
         (["copied", "> "], "policy list\r"),
         (["the file is not the one that was allowed", "> "], plain),
@@ -14527,7 +14533,7 @@ def run_policy_stick(machine, name, log, timeout):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
-    one = usb_volume({"B.TXT": b"from the stick\n"}, label=b"My Stick", serial=0x1234ABCD)
+    one = usb_volume({"B.TXT": b"from the stick\n", "LUA": lua_elf()}, label=b"My Stick", serial=0x1234ABCD)
     other = usb_volume({"B.TXT": b"from the other\n"}, label=b"My Stick", serial=0x5678CDEF)
     called, called_other = volume_name("MY-STICK", one), volume_name("MY-STICK", other)
     sticks = {"one": stick_disk(one), "other": stick_disk(other)}
@@ -14537,7 +14543,10 @@ def run_policy_stick(machine, name, log, timeout):
             f.write(data)
         machine = dict(machine, command=machine["command"] + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
     policy = ("[permissions]\nfs.read = [\"/tool.lua\", \"photos:B.TXT\"]\n[limits]\nmemory = \"8MiB\"\n" + POLICY_REST).encode()
-    files = {"bin/lua": lua_elf(), "tool.lua": b"print('hello')\nos.exit(7)\n", "etc/stick.toml": policy, "out/first": b""}
+    made = policy.replace(b"photos:", called.encode() + b":")
+    elf = lua_elf()
+    files = {"bin/lua": elf, "bin/lua2": elf, "tool.lua": b"print('hello')\nos.exit(7)\n", "etc/stick.toml": policy, "etc/made.toml": made,
+             "out/first": b""}
     problems = []
 
     def script(b):
@@ -14562,28 +14571,54 @@ def run_policy_stick(machine, name, log, timeout):
             if missing := [e for e in expected if e not in text]:
                 raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
 
+        def refused(line, why):
+            """Said in words, and nothing of the program ran."""
+            said = b.answered(line, why)
+            ran = [w for w in ("hello", "runs with its policy", "exited with code", "started") if w in said]
+            if ran:
+                raise OSError(f"'{line}' was refused and still said {ran}: {said[-700:]!r}")
+
+        rights = "lua runs with its policy: read /tool.lua, read photos:B.TXT"
+        run = "run /bin/lua /tool.lua"
         b.unnamed = False
         b.answered("volumes", "Nacre pool, virtio disk")
         unplug("main")
         plug("s1", "one")
         b.answered(f"alias photos {called}", f"photos is {called}")
         b.answered("policy allow /etc/stick.toml /bin/lua", "photos = ", "plugged in now",
-                   "a full copy of it cannot be told apart from it", "allow it from now on, without asking? y/n ")
+                   "a full copy of it cannot be told apart from it", "in all           2 read, 0 may be changed",
+                   "allow it, with any arguments, until the file changes or policy remove? y/n ")
         b.answered("y", "/bin/lua is allowed its policy")
-        once("run /bin/lua /tool.lua", "lua runs with its policy: read /tool.lua, read photos:B.TXT", "hello", "exited with code 7")
+        once(run, rights, "hello", "exited with code 7")
         b.answered("policy list", "photos = ", "plugged in now")
         # Without the stick: in words, and nothing started.
         unplug("s1")
-        b.answered("run /bin/lua /tool.lua", "photos is not plugged in")
-        b.answered("policy list", "photos is not plugged in", "not plugged in")
-        # Another stick, with the same label, which `photos` is then made to mean.
+        refused(run, "was allowed with the stick")
+        b.answered("policy list", "not plugged in")
+        # Another stick with the same label: not the one, whatever `photos` is made to mean.
         plug("s2", "other")
-        b.answered("run /bin/lua /tool.lua", "photos is not plugged in")
+        refused(run, "was allowed with the stick")
         b.answered("unalias photos", "photos dropped")
         b.answered(f"alias photos {called_other}", f"photos is {called_other}")
-        b.answered("run /bin/lua /tool.lua", "photos is another stick than the one that was allowed")
-        b.answered("policy list", "photos is another stick than the one that was allowed")
-        once("run --bare --read /tool.lua /bin/lua /tool.lua", "hello", "exited with code 7")
+        refused(run, "is not one that was allowed")
+        # The first stick again, its alias dropped and made again: the same stick, and it starts.
+        unplug("s2")
+        plug("s1", "one")
+        b.answered("unalias photos", "photos dropped")
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        once(run, rights, "hello", "exited with code 7")
+        # Named by its made name, with no alias.
+        b.answered("unalias photos", "photos dropped")
+        b.answered("policy allow /etc/made.toml /bin/lua2", f"{called} = ", "plugged in now")
+        b.answered("y", "/bin/lua2 is allowed its policy")
+        once("run /bin/lua2 /tool.lua", f"lua2 runs with its policy: read /tool.lua, read {called}:B.TXT", "hello", "exited with code 7")
+        # A program that is on the stick.
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        b.answered("policy allow /etc/stick.toml photos:LUA", "photos = ", "plugged in now")
+        b.answered("y", "photos:LUA is allowed its policy")
+        once("run photos:LUA /tool.lua", "LUA runs with its policy: read /tool.lua, read photos:B.TXT", "hello", "exited with code 7")
+        unplug("s1")
+        refused("run photos:LUA /tool.lua", "was allowed with the stick")
 
     try:
         with open(disk, "wb") as f:
