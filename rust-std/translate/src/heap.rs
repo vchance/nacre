@@ -89,12 +89,12 @@ fn counted(bytes: usize) {
     PEAK.fetch_max(now, Relaxed);
 }
 
-/// Memory that runs out in the middle of the work: said in a sentence and ended with 2, where `std` would end the program
+/// Memory that runs out in the middle of the work: said in a sentence and ended with [`crate::NO_MEMORY`], where `std` would end the program
 /// by a fault. Nothing here asks the heap for anything, and the lock is not held.
 fn out_of_memory() -> ! {
     let said = b"translate: the memory ran out before the work was done: give it more (--mem), if the shell has it\n";
     let _ = std::io::stderr().write_all(said);
-    std::process::exit(2)
+    std::process::exit(crate::NO_MEMORY)
 }
 
 impl Heap {

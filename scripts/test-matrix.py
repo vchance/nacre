@@ -7005,10 +7005,10 @@ def translate_case(elf):
               ["translate: nothing was written to /out/BROKEN.WSM"])
     run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
     run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
-    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"])
+    translate("MEBI.WSM", "16M", 3, ["translate: too little memory for an input of"])
     # Memory that runs out in the middle is said, and nothing is written.
     for name in ("DEEPB.WSM", "DEEPV.WSM"):
-        translate(name, "48M", 2, ["translate: the memory ran out before the work was done"],
+        translate(name, "48M", 3, ["translate: the memory ran out before the work was done"],
                   [f"translate: nothing was written to /out/{name}"])
     # Last: onto a file that is there and good, which stays as it was (run_posix reads it).
     translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
