@@ -8806,8 +8806,10 @@ def run_pearl_nvme(machine, name, log, timeout):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     problems = []
+    began = time.monotonic()
     laptop_disk(disk)
     make_old_pool(disk, dict(LAPTOP_OLD_FILES))
+    print(f"{name}: the drive and its pool were made in {time.monotonic() - began:.0f} s", flush=True)
     def whole_disk():
         digest = hashlib.sha256()
         with open(disk, "rb") as f:
@@ -8836,11 +8838,13 @@ def run_pearl_nvme(machine, name, log, timeout):
         b.answered("show gone0", "the old file gone0")
 
     nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
+    began = time.monotonic()
     try:
         said = full_nvme_boot(machine, name, log, timeout, "fullpearl", [nvme], started, commands=trace)
     except OSError as error:
         problems.append(str(error))
         said = log_text(log)
+    print(f"{name}: the boot took {time.monotonic() - began:.0f} s", flush=True)
     wrong, seen = nvme_trace(log_text(trace) if os.path.exists(trace) else "", LAPTOP_WRITE_WINDOW)
     problems += wrong[:8]
     if not (seen["admin"] and seen["read"]):
