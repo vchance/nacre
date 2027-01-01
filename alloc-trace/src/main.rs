@@ -156,22 +156,16 @@ impl Model for InPlace {
     }
 }
 
-struct Talc(talc::Talc<talc::ErrOnOom>);
+struct Talc(talc::base::Talc<talc::source::Manual, talc::DefaultBinning>);
 impl Model for Talc {
     fn alloc(&mut self, l: Layout) -> *mut u8 {
-        unsafe { self.0.malloc(l).map_or(std::ptr::null_mut(), |p| p.as_ptr()) }
+        unsafe { self.0.allocate(l).map_or(std::ptr::null_mut(), |p| p.as_ptr()) }
     }
     fn free(&mut self, p: *mut u8, l: Layout) {
-        unsafe { self.0.free(std::ptr::NonNull::new(p).unwrap(), l) }
+        unsafe { self.0.deallocate(p, l) }
     }
     fn resize(&mut self, p: *mut u8, old: Layout, new: Layout) -> bool {
-        let p = std::ptr::NonNull::new(p).unwrap();
-        if new.size() >= old.size() {
-            unsafe { self.0.grow_in_place(p, old, new.size()).is_ok() }
-        } else {
-            unsafe { self.0.shrink(p, old, new.size()) };
-            true
-        }
+        unsafe { self.0.try_realloc_in_place(p, old, new.size()) }
     }
 }
 
@@ -343,8 +337,8 @@ fn report(events: &[Event]) {
     say(
         "talc (boundary tags), one region",
         least(|p| {
-            let mut talc = talc::Talc::new(talc::ErrOnOom);
-            if unsafe { talc.claim(talc::Span::from_base_size(region(), p * PAGE)) }.is_err() {
+            let mut talc = talc::base::Talc::new(talc::source::Manual);
+            if unsafe { talc.claim(region(), p * PAGE) }.is_none() {
                 return false;
             }
             replay(events, &mut Talc(talc), |_, _, _, _| {})
