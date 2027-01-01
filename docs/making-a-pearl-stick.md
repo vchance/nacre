@@ -179,6 +179,10 @@ anything but a terminal (a piped line). **Then it shows**, and asks for one type
     Everything on it will be erased. It will become: a boot partition of 64 MiB and a Pearl partition of 29.7 GiB.
     To go on, type exactly:  disk4 29.8 GiB ERASE
 
+**A dry run first** (nothing is written): put the spare stick in and leave it mounted, and run the same command; it must refuse, saying that something of the
+disk is mounted or busy, and write nothing. That shows on the real Mac that the mounted test works (`mount` must name the stick as `/dev/diskN...`); if it asks the
+question instead, type nothing and tell the maintainers. Then unmount it (`diskutil unmountDisk /dev/diskN`) and run it for real.
+
 **Compare** the name, the size and the model with the stick in the hand (and with `diskutil list`), and with what was unplugged: if any of them is not
 the spare stick, type nothing. The line has to be typed whole; anything else writes nothing. If the stick already holds a Pearl partition the program says so
 (it may be somebody's files). At its end the program reads the stick back and says "written and read back", and then ejects exactly this disk. **Do not pull the stick out before it says
