@@ -30,8 +30,8 @@ fn main() {
         }
         None => {}
     }
-    // The heap, freed and used again, and a map, whose keys are not secret
-    // here: there is no random source yet.
+    // The heap, freed and used again, and a map, whose keys come from the generator
+    // the shell gave this program (`std` draws them with `random_get`).
     let mut words = HashMap::new();
     for word in "one two two three three three".split(' ') {
         *words.entry(word.to_string()).or_insert(0) += 1;

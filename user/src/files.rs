@@ -77,6 +77,13 @@ pub mod wiring {
     /// Stores all it may through a grant with a cap of `GREEDY_MIB`, and looks
     /// from another client's side what that did.
     pub const ROLE_GREEDY: usize = 13;
+    /// The service on a stick's Pearl partition, read only: slot 2 is the stick's driver, slot 3 the
+    /// partition's range (read only, made by the root task), slot [`ALIVE`] a notification it signals
+    /// between requests and while it opens the pool, so that the root task sees that it is not stuck.
+    pub const ROLE_DISK_STICK: usize = 14;
+    /// In [`ROLE_DISK_STICK`]: the sign of life, bit 2 of the notification (`usbreader`).
+    pub const ALIVE: u64 = 7;
+    pub const ALIVE_BIT: u64 = 2;
     /// In that program: a grant without a cap.
     pub const OTHER: u64 = 2;
     /// Its cap.

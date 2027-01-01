@@ -11,8 +11,8 @@ use core::arch::asm;
 const INPUT_AT: usize = 0x4000_0000_0000 + (500 << 30);
 const OUTPUT_AT: usize = 0x4000_0000_0000 + (502 << 30);
 
-/// A page's offset below 512 MiB, as random as where `address` is. A start block gives a program built with `std` no
-/// random bytes of its own. `which` gives each use other bits of it.
+/// A page's offset below 512 MiB, as random as where `address` is. The translator is started without the generator
+/// (`console::shell::is_given_the_generator`), and what it needs here is a spread, not a secret. `which` gives each use other bits of it.
 pub fn shift_by(address: *const u8, which: u32) -> usize {
     let page = address as u64 >> 12;
     let mixed = (page ^ u64::from(which)).wrapping_mul(0x9E37_79B9_7F4A_7C15);

@@ -24,12 +24,12 @@
 use nacre_stick::Status;
 #[cfg(feature = "stick-save")]
 use user::link::usb::SUPERVISOR_SAVE;
-use user::link::usb::{SUPERVISOR_STICK, BIT_UNREADABLE};
-use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
+use user::link::usb::{SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE};
+use user::rights::{ALL, GRANT, READ, RECEIVE, SEND, SIGNAL, WRITE};
 use user::spawn::{Give, DEEP_STACK_PAGES};
 use user::{
-    clock, create_reply, delete, destroy, domain_end, domain_info, domain_notify, println, receive, reply, Message,
-    BUDGET, NEVER, NO_SLOT,
+    allocate, call, clock, create_endpoint, create_reply, delete, derive, destroy, domain_end, domain_info,
+    domain_notify, println, receive, reply, Message, BUDGET, NEVER, NO_SLOT,
 };
 
 use super::disk::{Clients, Running};
@@ -50,6 +50,9 @@ const SILENT_NS: u64 = 150_000_000_000;
 const BIT_ALIVE: u64 = 2;
 /// `usbread`'s budget: its image, stack, buffers and the FAT code's lists.
 const PAGES: usize = 1024;
+/// The file service of a stick's Pearl partition, in `usbread`'s place: a heap of 4 MiB (`STICK_HEAP_BYTES` in
+/// `files.rs`), its sessions' buffers, its disk session's, its image and its stack.
+const STICK_PAGES: usize = 2048;
 /// `usbput`'s: beside its image, stack and buffers, 1,024 pages for the file.
 #[cfg(feature = "stick-save")]
 const PUT_PAGES: usize = 2048;
@@ -136,6 +139,31 @@ fn watched(running: &mut Running, reader: Saver, note: u64, bit: u64) -> Result<
     Ok(true)
 }
 
+/// Notes why a Pearl partition is not served, for the shell to be told: `false`.
+fn refused(running: &mut Running, why: Status) -> bool {
+    running.refused = Some(why);
+    false
+}
+
+/// The page `usbread` writes a Pearl partition's place in, read once: the words, and the page is given up.
+fn take_page(page: u64) -> Option<[u64; nacre_stick::pearl::WORDS]> {
+    if page == u64::from(NO_SLOT) {
+        return None;
+    }
+    let at = super::super::spots::PEARL_REPORT_AT.at(4096);
+    let mapped = user::map(page, at).is_ok();
+    let mut words = [0u64; nacre_stick::pearl::WORDS];
+    if mapped {
+        for (n, word) in words.iter_mut().enumerate() {
+            // SAFETY: the page is 4,096 bytes, just mapped at `at`; `n` is below `WORDS`.
+            *word = unsafe { (at.get() as *const u64).add(n).read_volatile() };
+        }
+    }
+    // The mapping goes with the capability.
+    let _ = delete(page);
+    mapped.then_some(words)
+}
+
 /// The stick endpoint, for the whole boot.
 pub(super) struct Reports {
     answer: u64,
@@ -188,11 +216,18 @@ impl Reports {
             return self.join_writer(boot, running, alive, note, bit);
         }
         let disk = running.take_writer();
+        // A Pearl partition has a file service take this reader's place: it opens the next session on the
+        // driver under a badge of its own (pinned to the partition's range), and is given the range that the root task makes. Kept beside the page
+        // that says where the partition is.
+        let page = allocate(1).map_err(|_| "no page for the report of a Pearl partition")?;
+        running.place_page = page;
         let gives: &[Give] = &[
             give(disk, 0, SEND | GRANT, 0),
             give(SUPERVISOR_STICK, 1, RECEIVE, 0),
             give(alive, 2, SIGNAL, BIT_ALIVE),
             give(note, 3, SIGNAL, BIT_UNREADABLE),
+            give(note, user::stick::wiring::PEARL, SIGNAL, BIT_PEARL),
+            give(page, user::stick::wiring::REPORT, READ | WRITE, 0),
             #[cfg(feature = "stick-save")]
             give(note, user::stick::wiring::SWITCH, SIGNAL, user::link::usb::BIT_SWITCH),
             #[cfg(feature = "usb-crash-test")]
@@ -215,6 +250,189 @@ impl Reports {
             return Ok(false);
         };
         watched(running, Saver { name: "usbread", domain, budget, heard: clock(), until: NEVER }, note, bit)
+    }
+
+    /// `usbread` said that the stick holds one Pearl partition, and where (`nacre_stick::pearl`). The page is
+    /// copied once and the copy is checked against what is known of the disk; `usbread` is ended, which is a
+    /// planned end and counts against nobody; the driver is asked for a read-only range of exactly that
+    /// partition; and a file service is started in `usbread`'s place, on nothing but that range. `false`: it
+    /// is not served, and the stick makes way for another. `true` is also the answer of "not Pearl": `usbread` goes on.
+    pub(super) fn pearl(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
+        let served = self.pearl_served(boot, running, alive, note, bit)?;
+        if !served {
+            // `usbread` is ended too, so that the shell is answered, and told why, and not left to wait for it.
+            if let Some(reader) = running.saver.take() {
+                reader.stop()?;
+            }
+            running.refused.get_or_insert(Status::PearlNoService);
+        }
+        Ok(served)
+    }
+
+    fn pearl_served(&mut self, boot: &Boot, running: &mut Running, alive: u64, note: u64, bit: u64) -> Result<bool, &'static str> {
+        use nacre_stick::pearl::Report;
+        let none = u64::from(NO_SLOT);
+        let Some(words) = take_page(running.place_page) else {
+            println!("root: usb: a Pearl partition was said, and its page could not be read");
+            running.place_page = none;
+            return Ok(refused(running, Status::PearlBad));
+        };
+        running.place_page = none;
+        if words[0] == nacre_stick::pearl::NOT_PEARL {
+            // A FAT stick (or one that is refused by `usbread` itself): what only a Pearl partition needs is given up, so that
+            // an ordinary stick holds no more places than before once it is classified. While `usbread` starts and reads the peak is as
+            // before this step (they are made with the driver: its clients endpoint is deleted when it has started, and only it derives badges).
+            for held in [core::mem::replace(&mut running.handover, none), running.take_ranger()] {
+                if held != none {
+                    delete(held).map_err(|_| "could not delete")?;
+                }
+            }
+            return Ok(true);
+        }
+        let checked = Report::from_words(&words).and_then(|report| report.check().map(|()| report));
+        let Ok(report) = checked else {
+            println!("root: usb: port {}: the Pearl partition's place is refused: {:?}", running.place, checked.err());
+            return Ok(refused(running, Status::PearlBad));
+        };
+        // The disk's own size, as the driver said it, is what the partition has to lie in.
+        if report.total != running.blocks || report.logical != running.block_size {
+            println!("root: usb: port {}: the Pearl partition's report does not fit the disk", running.place);
+            return Ok(refused(running, Status::PearlBad));
+        }
+        if running.handover == none || running.saver.as_ref().is_none_or(|s| s.name() != "usbread") {
+            println!("root: usb: port {}: nothing to serve a Pearl partition with", running.place);
+            return Ok(refused(running, Status::PearlNoService));
+        }
+        let ranger = running.take_ranger();
+        if ranger == none {
+            println!("root: usb: port {}: no way to ask the driver for a range", running.place);
+            return Ok(refused(running, Status::PearlNoService));
+        }
+        // The range first, while `usbread` still is; a refusal ends it, and the shell is told why.
+        let ask = Message::new(nacre_blk::op::RANGE, [report.start, report.blocks, 0, 0]);
+        let range = match call(ranger, &ask, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
+            Ok(a) if a.label == nacre_blk::answer::OK && a.slots[0] != NO_SLOT => u64::from(a.slots[0]),
+            _ => {
+                println!("root: usb: port {}: the driver gave no range for the Pearl partition", running.place);
+                delete(ranger).map_err(|_| "could not delete")?;
+                return Ok(refused(running, Status::PearlBad));
+            }
+        };
+        // The driver binds the badge of the file service's session to this range alone before it opens: a session
+        // of that badge with no pin is refused, and none gets past the pin (`nacre_blk::op::PIN`).
+        let pin = Message::new(nacre_blk::op::PIN, [nacre_blk::PINNED_BADGE, report.start, report.blocks, 0]);
+        let pinned = matches!(call(ranger, &pin, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)), Ok(a) if a.label == nacre_blk::answer::OK);
+        delete(ranger).map_err(|_| "could not delete")?;
+        if !pinned {
+            println!("root: usb: port {}: the driver would not bind the Pearl partition's session to its range", running.place);
+            let _ = delete(range);
+            return Ok(refused(running, Status::PearlNoService));
+        }
+        // The planned end of `usbread`.
+        if let Some(reader) = running.saver.take() {
+            reader.stop()?;
+        }
+        let started = self.start_service(boot, running, range, alive);
+        delete(range).map_err(|_| "could not delete")?;
+        let Some((domain, budget, grants)) = started else {
+            return Ok(refused(running, Status::PearlNoService));
+        };
+        let service = Saver { name: "files", domain, budget, heard: clock(), until: NEVER };
+        if !watched(running, service, note, bit)? {
+            let _ = user::revoke(grants);
+            delete(grants).map_err(|_| "could not delete")?;
+            return Ok(refused(running, Status::PearlNoService));
+        }
+        running.pearl = Some(grants);
+        println!("root: usb: port {}: a Pearl partition, blocks {} to {}, read only, has a file service", running.place, report.start, report.start + report.blocks);
+        Ok(true)
+    }
+
+    /// The file service of a stick's Pearl partition, with the driver's pinned capability and the range, and
+    /// nothing else of the stick. The capability the shell's grants come from is made with it.
+    fn start_service(&mut self, boot: &Boot, running: &mut Running, range: u64, alive: u64) -> Option<(u64, u64, u64)> {
+        use user::files::wiring;
+        let endpoint = create_endpoint(BUDGET).ok()?;
+        let node = derive(endpoint, ALL, 0).ok();
+        let grants = derive(endpoint, SEND | GRANT, 0).ok();
+        let (Some(node), Some(grants)) = (node, grants) else {
+            println!("root: usb: no capability for the stick's file service");
+            for held in [Some(endpoint), node, grants].into_iter().flatten() {
+                let _ = delete(held);
+            }
+            return None;
+        };
+        let gives = [
+            give(node, wiring::SERVICE, ALL, 0),
+            give(running.handover, 2, SEND | GRANT, 0),
+            give(range, 3, READ, 0),
+            give(alive, wiring::ALIVE, SIGNAL, BIT_ALIVE),
+        ];
+        let argument = wiring::argument(wiring::ROLE_DISK_STICK, 1);
+        let started = start_on_kept(boot, "files", argument, &gives, STICK_PAGES, DEEP_STACK_PAGES, &mut |_| {});
+        // Nothing but the service keeps a capability that receives on its endpoint.
+        for held in [endpoint, node, running.handover] {
+            let _ = delete(held);
+        }
+        running.handover = u64::from(NO_SLOT);
+        match started {
+            Some((domain, budget)) => Some((domain, budget, grants)),
+            None => {
+                println!("root: usb: the stick's file service did not start");
+                let _ = delete(grants);
+                None
+            }
+        }
+    }
+
+    /// Answers the calls that are waiting, while a Pearl partition is not served: each is told why (`why`), and
+    /// every one that is not an `OPEN` is of a session that is not there.
+    pub(super) fn answer_refused(&mut self, why: Status) {
+        for _ in 0..LOOKS {
+            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
+                break;
+            };
+            if got.message.slots[0] != NO_SLOT {
+                let _ = delete(u64::from(got.message.slots[0]));
+            }
+            if !got.message.called() {
+                continue;
+            }
+            let status = if got.badge == 0 && got.message.label == nacre_stick::op::OPEN { why } else { Status::NoSession };
+            let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
+        }
+    }
+
+    /// Answers the calls that are waiting, while a Pearl volume is served: the shell's `OPEN` is given a
+    /// grant on the file service (badged for the shell, derived from `grants`, which is revoked with the
+    /// stick), every other call is of a session that is not there.
+    pub(super) fn answer_pearl(&mut self, grants: u64) {
+        for _ in 0..LOOKS {
+            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
+                break;
+            };
+            if got.message.slots[0] != NO_SLOT {
+                let _ = delete(u64::from(got.message.slots[0]));
+            }
+            if !got.message.called() {
+                continue;
+            }
+            let opens = got.badge == 0 && got.message.label == nacre_stick::op::OPEN;
+            let grant = if opens { derive(grants, SEND | GRANT, super::super::SHELL_GRANT).ok() } else { None };
+            let mut message = match grant {
+                Some(_) => Message::new(Status::Pearl as u32, [0; 4]),
+                None if opens => Message::new(Status::NoStick as u32, [0; 4]),
+                None => Message::new(Status::NoSession as u32, [0; 4]),
+            };
+            if let Some(slot) = grant {
+                message = message.with_capabilities(&[slot as u16], true);
+            }
+            if reply(self.answer, &message).is_err() {
+                if let Some(slot) = grant {
+                    let _ = delete(slot);
+                }
+            }
+        }
     }
 
     /// Starts the `usbput` of the save there is, on a disk that may be written.

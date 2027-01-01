@@ -49,7 +49,7 @@ fn thread() -> usize {
     1
 }
 
-static HOOKS: Hooks = Hooks { now, idle, thread };
+static HOOKS: Hooks = Hooks { now, idle, thread, random: command::generator };
 
 /// The `$early` of the program: before anything is said, the text goes to the console the shell lent.
 pub fn early(_argument: usize) {

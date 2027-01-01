@@ -171,3 +171,76 @@ fn a_component_is_told_from_a_module_by_the_eight_bytes() {
         assert!(!kind::is_component(not), "{not:?}");
     }
 }
+
+#[test]
+fn a_kept_copy_is_taken_only_as_the_kind_of_its_source() {
+    use nacre_start::wasm::copy_is_of_kind;
+    // The shell has already found that the copy's size and SHA-256 are the list's (so a list whose hash and size match a copy of the other kind
+    // gets here): what is asked then is the kind, and a module is never started as a component, nor a component as a module.
+    let component = elf(200, COMPONENT | PULLEY64, RISCV, WASMTIME);
+    let module = elf(200, MODULE | PULLEY64, RISCV, WASMTIME);
+    assert!(copy_is_of_kind(&component, true));
+    assert!(copy_is_of_kind(&module, false));
+    assert!(!copy_is_of_kind(&module, true));
+    assert!(!copy_is_of_kind(&component, false));
+    // Another Wasmtime, another processor, not a compiled file at all, and nothing.
+    assert!(!copy_is_of_kind(&elf(200, MODULE | PULLEY64, RISCV, "1.0.0"), false));
+    assert!(!copy_is_of_kind(&elf(200, MODULE | PULLEY32, RISCV, WASMTIME), false));
+    assert!(!copy_is_of_kind(b"\0asm\x01\0\0\0", false));
+    assert!(!copy_is_of_kind(b"", true));
+}
+
+/// A core module with the sections given: `(id, body)`.
+fn module(sections: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    for (id, body) in sections {
+        out.push(*id);
+        out.push(body.len() as u8);
+        out.extend(body);
+    }
+    out
+}
+
+/// The export section that lists `(name, kind)`.
+fn exports(list: &[(&str, u8)]) -> (u8, Vec<u8>) {
+    let mut body = vec![list.len() as u8];
+    for (name, kind) in list {
+        body.push(name.len() as u8);
+        body.extend(name.as_bytes());
+        body.push(*kind);
+        body.push(0);
+    }
+    (7, body)
+}
+
+#[test]
+fn a_module_without_start_is_a_library() {
+    use nacre_start::wasm::module_exports_start as start;
+    assert_eq!(start(&module(&[exports(&[("memory", 2), ("_start", 0)])])), Some(true));
+    assert_eq!(start(&module(&[(1, vec![0]), exports(&[("_start", 0)]), (10, vec![0])])), Some(true));
+    assert_eq!(start(&module(&[exports(&[("memory", 2), ("add", 0)])])), Some(false));
+    // `_start` that is not a function (a memory, a global) is not an entry.
+    assert_eq!(start(&module(&[exports(&[("_start", 2)])])), Some(false));
+    assert_eq!(start(&module(&[])), Some(false));
+    // A custom section first is skipped.
+    assert_eq!(start(&module(&[(0, vec![1, b'x']), exports(&[("_start", 0)])])), Some(true));
+}
+
+#[test]
+fn cut_and_false_modules_are_not_read_and_never_panic() {
+    use nacre_start::wasm::module_exports_start as start;
+    let whole = module(&[exports(&[("memory", 2), ("_start", 0)])]);
+    // Every cut is a module that cannot be read (None), or one that says what it says; none panics.
+    for cut in 0..whole.len() {
+        let _ = start(&whole[..cut]);
+    }
+    assert_eq!(start(b""), None);
+    assert_eq!(start(b"\0asm"), None);
+    // A component, and a file that is not WebAssembly.
+    assert_eq!(start(b"\0asm\x0d\0\x01\0"), None);
+    assert_eq!(start(b"\x7fELF\x01\0\0\0"), None);
+    // A section that says more than the file has; a name longer than its section; a count of 4 billion.
+    assert_eq!(start(b"\0asm\x01\0\0\0\x07\x40\x01"), None);
+    assert_eq!(start(&module(&[(7, vec![1, 200, b'a'])])), None);
+    assert_eq!(start(&module(&[(7, vec![0xff, 0xff, 0xff, 0xff, 0x0f])])), None);
+}

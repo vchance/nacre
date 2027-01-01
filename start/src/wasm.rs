@@ -213,5 +213,64 @@ impl fmt::Display for Misfit<'_> {
 /// What is said of a WebAssembly file that has not been compiled: what to do with it today.
 pub const PLAIN: &str = "this is a WebAssembly file that is not compiled, and Nacre does not compile it yet: compile it on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance), and run the .cwasm file it makes";
 
+/// Whether `bytes`, a compiled file, is of the kind the source was (`component`: a component, else a core module) and fits this runner. A kept
+/// translation is taken only if this holds, whatever its hash and size say: a module is never started as a component, or the other way round.
+pub fn copy_is_of_kind(bytes: &[u8], component: bool) -> bool {
+    matches!(classify(bytes), File::Compiled(made) if made.component == component && made.fits().is_ok())
+}
+
+/// Reads an unsigned LEB128 of at most 32 bits at `*at`, moving it on.
+fn leb(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value: u64 = 0;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return u32::try_from(value).ok();
+        }
+    }
+    None
+}
+
+/// Whether a core module (not compiled) exports a function `_start`, the entry of a program (`wasm32-wasip1` commands have it); a library has
+/// none. `None` when the export section cannot be read: the translator then says what is wrong with the file. Every length is checked.
+pub fn module_exports_start(bytes: &[u8]) -> Option<bool> {
+    // A core module's layer word is 0 (a component's is 1).
+    if !bytes.starts_with(b"\0asm") || le16(bytes, 6) != Some(0) {
+        return None;
+    }
+    let mut at = 8usize;
+    while at < bytes.len() {
+        let id = bytes[at];
+        at += 1;
+        let size = usize::try_from(leb(bytes, &mut at)?).ok()?;
+        let end = at.checked_add(size)?;
+        let section = bytes.get(at..end)?;
+        if id == 7 {
+            let mut inner = 0usize;
+            let count = leb(section, &mut inner)?;
+            for _ in 0..count {
+                let length = usize::try_from(leb(section, &mut inner)?).ok()?;
+                let name = section.get(inner..inner.checked_add(length)?)?;
+                inner += length;
+                let kind = *section.get(inner)?;
+                inner += 1;
+                leb(section, &mut inner)?;
+                if name == b"_start" && kind == 0 {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        at = end;
+    }
+    // No export section at all: nothing is exported.
+    Some(false)
+}
+
+/// What is said of a core module with no `_start`: it is a library, and there is no program in it to start.
+pub const MODULE_WITHOUT_START: &str = "this WebAssembly module exports no `_start`: it is a library, not a program (a program is built as a command, as `wasm32-wasip1` does); nothing was translated";
+
 /// A plain WebAssembly core module needs the same: it is compiled on another machine, and then runs if it imports only `wasi_snapshot_preview1`.
 pub const PLAIN_MODULE: &str = "this is a WebAssembly core module that is not compiled; compiled core modules that import only `wasi_snapshot_preview1` (WASI 0.1) and components (WASI 0.3) run, both compiled on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance)";

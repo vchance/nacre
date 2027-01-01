@@ -655,3 +655,38 @@ pub fn parts(units: &[u16], short: &[u8; 11]) -> Vec<[u8; 32]> {
         })
         .collect()
 }
+
+/// A GPT disk of `blocks` blocks with these partitions: type GUID, first block, blocks, contents (copied to the start).
+pub fn gpt_parts(blocks: usize, parts: &[([u8; 16], usize, usize, &[u8])]) -> Vec<u8> {
+    let put32 = |v: &mut [u8], at: usize, value: u32| v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let put64 = |v: &mut [u8], at: usize, value: u64| v[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    let mut disk = mbr(blocks, &[(0xEE, 1, blocks - 1, &[])]);
+    let mut table = vec![0u8; 128 * 128];
+    for (n, (kind, start, count, contents)) in parts.iter().enumerate() {
+        disk[start * 512..start * 512 + contents.len()].copy_from_slice(contents);
+        let entry = &mut table[n * 128..(n + 1) * 128];
+        entry[..16].copy_from_slice(kind);
+        entry[16..32].fill(n as u8 + 1);
+        entry[32..40].copy_from_slice(&(*start as u64).to_le_bytes());
+        entry[40..48].copy_from_slice(&((start + count - 1) as u64).to_le_bytes());
+    }
+    for (mine, other, entries) in [(1, blocks - 1, 2), (blocks - 1, 1, blocks - 33)] {
+        let mut header = vec![0u8; 512];
+        header[..8].copy_from_slice(b"EFI PART");
+        put32(&mut header, 8, 0x0001_0000);
+        put32(&mut header, 12, 92);
+        put64(&mut header, 24, mine as u64);
+        put64(&mut header, 32, other as u64);
+        put64(&mut header, 40, 34);
+        put64(&mut header, 48, blocks as u64 - 34);
+        put64(&mut header, 72, entries as u64);
+        put32(&mut header, 80, 128);
+        put32(&mut header, 84, 128);
+        put32(&mut header, 88, nacre_gpt::crc32(&table));
+        let crc = nacre_gpt::crc32(&header[..92]);
+        put32(&mut header, 16, crc);
+        disk[mine * 512..(mine + 1) * 512].copy_from_slice(&header);
+        disk[entries * 512..entries * 512 + table.len()].copy_from_slice(&table);
+    }
+    disk
+}

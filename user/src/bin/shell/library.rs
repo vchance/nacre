@@ -149,7 +149,7 @@ impl Jobs {
         };
         let kept = match &place {
             Place::Pool => kept(None, path),
-            Place::Stick { called, .. } => kept(Some(called), path),
+            Place::Stick { called, .. } | Place::Pearl { called } => kept(Some(called), path),
         };
         Ok((place, kept))
     }
@@ -175,11 +175,12 @@ impl Jobs {
         self.unstopped()?;
         let as_kept = match &place {
             Some(Place::Pool) => kept(None, path),
-            Some(Place::Stick { called, .. }) => kept(Some(called), path),
+            Some(Place::Stick { called, .. } | Place::Pearl { called }) => kept(Some(called), path),
             None => kept(volume.as_deref(), path),
         };
         let mut now = None;
         if let Some(place) = place
+            && !matches!(place, Place::Pearl { .. })
             && let Ok(file) = self.read_in(place, path, 0, storage::PROGRAM_MOST, &storage::PROGRAM)?
         {
             now = Some(list::hash(read_bytes(0, &file)));

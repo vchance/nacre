@@ -5238,12 +5238,29 @@ TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
+# The USB supervisor's floors below count what 2a of the Pearl sticks (docs/design-pearl-sticks.md) holds for the whole of a stick's start,
+# a fixed cost and not a leak: an image of the file service for a Pearl stick (1, as soon as a controller is served, stick or
+# none), and while a stick is started and read the badge for the range (`supervisor`), the badge `pinned` for the file
+# service, and the page `usbread` reports on (3 more), given up only when `usbread` has classified the stick. So
+# 37 with no stick read (was 38), 29 with one read (was 33), 29 in the build that saves (was 32). The number has to stay
+# FLAT from stick to stick: `flat_places`.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
 FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
-USBROOT_PLACES = 38
+USBROOT_PLACES = 37
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
-USBREAD_PLACES = 33
+USBREAD_PLACES = 29
+
+
+def flat_places(lows):
+    """The USB supervisor's fewest free places, as it says them (`at the least so far`), in order: the cost of a stick is
+    paid once, in the first half, and the second half is one number. A number that keeps falling is a leak of a place per
+    stick, which a floor catches only when it has fallen to it."""
+    lows = [int(n) for n in lows]
+    rest = lows[len(lows) // 2:]
+    if len(set(rest)) > 1:
+        return [f"the USB supervisor's fewest free places keep falling: {lows}"]
+    return []
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5536,6 +5553,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            problems += flat_places([low for _, low in places])
             if kind == "full":
                 problems += [f"a test option had an effect: {m.group(0)}" for m in
                              re.finditer(r"^(root: (WRONG|ended the |usb: test:|files rewired|driver)|.*as the test asks).*$",
@@ -5738,6 +5756,7 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", whole())
             if not places or any(int(low) < USBROOT_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            problems += flat_places([low for _, low in places])
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -7257,6 +7276,159 @@ def run_made_stick(machine, name, log, timeout):
     return said + text, problems
 
 
+# PS2a (docs/design-pearl-sticks.md 5): a stick that `nacre-fs mkstick` made, with a file put in its Pearl partition on the host, is
+# plugged into the running `full` kernel as a data stick, which is an image file on the runner. The shell lists it as a Pearl volume,
+# lists its folder and shows a file; what would write to it, copy from it or run from it is refused; pulled, it is gone. The image is
+# the same byte for byte after the boot, and its partition passes `nacre-fs check` before and after.
+PEARL_READ_TEXT = b"read from a Pearl stick\n"
+
+
+def pearl_read_machine():
+    machine = full_stick_machine("x86-full-pearl-read", "full", "")
+    return dict(machine, runner=run_pearl_read,
+                note="a Pearl stick made on the host is plugged in: listed as a Pearl volume, a folder listed, a file shown; "
+                     "writing, copying from it and running from it are refused; pulled, it is gone; the image is not changed")
+
+
+def run_pearl_read(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    made = os.path.join(OUT, name + "-pearl.img")
+    if os.path.exists(made):
+        os.remove(made)
+    done = subprocess.run([NACRE_FS, "mkstick", made, "--size-mib", "256", "--boot-file", kernel], capture_output=True, text=True)
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        return done.stdout + done.stderr, [f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}"]
+    with open(made, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    if [entries[:16], entries[128:144]] != [ESP_TYPE_GUID, PEARL_TYPE_GUID]:
+        return "", ["the table of the stick is not the one that was asked for"]
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    # A file is put in the partition, cut out and put back, on the host.
+    cut, text = made + ".pearl", made + ".text"
+    with open(made, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        out.write(source.read(partition[1]))
+    with open(text, "wb") as f:
+        f.write(PEARL_READ_TEXT)
+    put = subprocess.run([NACRE_FS, "put", cut, "hello.txt", text], capture_output=True, text=True)
+    if put.returncode != 0:
+        return put.stdout + put.stderr, [f"nacre-fs put: {(put.stdout + put.stderr).strip()!r}"]
+    with open(cut, "rb") as source, open(made, "r+b") as out:
+        out.seek(partition[0])
+        out.write(source.read())
+    os.remove(cut)
+    os.remove(text)
+    problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    with open(made, "rb") as f:
+        before = hashlib.sha256(f.read()).hexdigest()
+    deadline = time.monotonic() + timeout
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(kernel, boot, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    capture = os.path.join(OUT, f"stick-pearl-{name}.pcap")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(capture)
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        # Not a snapshot: what QEMU wrote to it would be in the file, and the hash below would say so.
+        "-drive", f"if=none,id=pearl,format=raw,file={made}",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$",
+                                                               whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                return said
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            said = monitor.command(f"device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on,pcap={capture}")
+            if "Error" in said:
+                raise OSError(f"the stick was not plugged: {said!r}")
+            until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, read only, has a file service$")
+            until(r"files: a block outside the stick's partition was refused$")
+            time.sleep(3.5)
+            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+            if not volume:
+                raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+            volume = volume.rstrip(":") + ":"
+            answered(f"files {volume}", ["hello.txt"])
+            answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
+            answered(f"copy {volume}hello.txt copied.txt", ["Pearl stick"])
+            answered(f"run {volume}hello.txt", ["Pearl stick"])
+            gone = len(lines_found(USB_GONE, whole()))
+            monitor.command("device_del pearl")
+            until(USB_GONE, gone + 1)
+            time.sleep(3.5)
+            answered(f"files {volume}", ["no volume"])
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    with open(made, "rb") as f:
+        after = hashlib.sha256(f.read()).hexdigest()
+    if after != before:
+        problems.append("the stick's image was written")
+    problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    for path in (disk, boot):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return said, problems
+
+
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
 # `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
 # How the kernel's build links a program (kernel/build.rs `PIE`).
@@ -7489,6 +7661,60 @@ def translate_run_case(_elf):
     script.append((expected, None))
     return files, script
 
+
+
+# A core module that only exports a memory: a library, there is no `_start` in it (`nacre_start::wasm::module_exports_start`).
+MODULE_LIBRARY = b"\0asm\x01\0\0\0" + b"\x05\x03\x01\x00\x01" + b"\x07\x0a\x01\x06memory\x02\x00"
+# The magic and the version of a module, and then bytes that are no section: the translator says it cannot compile it.
+MODULE_JUNK = b"\0asm\x01\0\0\0" + b"not a module, only its first eight bytes are"
+
+
+def translate_module_inputs():
+    """(the module of wasm-guests/wasi1 that `x86-full-wasm-wasi1` runs as `/bin/wasi1.cwasm`, what Linux made of it, and the one that imports
+    what it is not given): the raw `.wasm` files wasm-build.sh builds for wasm32-wasip1."""
+    folder = os.environ.get("W1_DIR")
+    if not folder:
+        raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+    guests = os.path.join(ROOT, "wasm-guests", "target", "wasm32-wasip1", "release")
+    found = []
+    for raw, compiled in (("w2-guest-wasi1.wasm", "wasi1.cwasm"), ("w2-guest-wasi1-bad.wasm", "wasi1-bad.cwasm")):
+        with open(os.path.join(guests, raw), "rb") as f, open(os.path.join(folder, compiled), "rb") as g:
+            found.append((f.read(), g.read()))
+    return found
+
+
+def translate_module_case(_elf):
+    """`run x.wasm` of a core module (WASI 0.1): translated at its first start and the result kept, the second start takes the kept copy; a
+    module that imports what it is not given is refused by name at its start; a library (no `_start`) is said before anything is translated;
+    a module the compiler cannot read is refused and nothing is kept (run_posix compares the kept copy with what Linux made of it)."""
+    runner, translator = wasm_tool_files()
+    (module, _), (bad, _) = translate_module_inputs()
+    files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator, "in/W1.WSM": module, "in/W1BAD.WSM": bad,
+             "in/LIB.WSM": MODULE_LIBRARY, "in/JUNK.WSM": MODULE_JUNK, "etc/m.toml": WASM_POLICY, "in/sub/b": b"deeper\n"}
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("run --mem 12M /in/W1.WSM say x y", ["W1.WSM: first start of this file: translating it", "translated in", "and kept", "w1: 4 arguments",
+                                             "w1: argument 1: [say]", "w1: argument 3: [y]", "W1.WSM exited with code 0"])
+    run("run --mem 12M /in/W1.WSM say 7", ["w1: argument 2: [7]", "W1.WSM exited with code 7"])
+    run("translation list", ["W1.WSM", "the copy is whole", "1 of 64 kept"])
+    # A module that asks for what the runner does not give: named, all of it, before it starts (the translation of it is kept like any other).
+    run("run --mem 12M /in/W1BAD.WSM", ["W1BAD.WSM: first start of this file", "and kept", "refused: the module asked for `", "which it is not given"])
+    run("run --mem 12M /in/LIB.WSM", ["exports no `_start`", "it is a library, not a program", "nothing was translated"])
+    run("run --mem 12M /in/JUNK.WSM", ["JUNK.WSM: first start of this file", "JUNK.WSM: cannot be translated"])
+    run("translation list", ["W1.WSM", "W1BAD.WSM", "2 of 64 kept"])
+    # A module is allowed a policy as a component is (T4: the runner line names the runner and translator of this Nacre), and starts by it.
+    steps.append(("policy allow --var dir=/in/sub /etc/m.toml /in/W1.WSM\r", ["/in/W1.WSM may", "allow it, with any arguments? y/n "]))
+    steps.append(("y\r", ["/in/W1.WSM is allowed its policy", "> "]))
+    run("run /in/W1.WSM say 5", ["W1.WSM runs with its policy: read /in, read /in/sub", "w1: argument 2: [5]", "W1.WSM exited with code 5"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
 
 
 TORN_KEPT = ".nacre/keep"
@@ -9198,7 +9424,7 @@ def posix_output_more_case(elf):
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
-               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
+               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case, "translate-module": translate_module_case}
 
 
 
@@ -9360,6 +9586,12 @@ def translate_run_machine():
     return dict(machine, name="x86-full-translate-run", command=command, kernel="fullwasm", what="translate-run",
                 note="a .wasm is translated at its first start and the result kept, the second start takes the kept one; a broken file, too little memory and Ctrl-C leave nothing kept")
 
+def translate_module_machine():
+    """`run x.wasm` of core modules (WASI 0.1), on the machine of `translate_run_machine`."""
+    return dict(translate_run_machine(), name="x86-full-translate-module", what="translate-module", timeout=900,
+                note="a core module is translated at its first start and kept, the second start takes the kept copy; an import it is not given is named, a library is said, a module that cannot be read is not kept")
+
+
 WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
 
 
@@ -9499,7 +9731,7 @@ def run_posix(machine, name, log, timeout):
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup", "translate-torn"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -9611,7 +9843,16 @@ def run_posix(machine, name, log, timeout):
             problems.append("a broken file was kept")
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
-    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn"):
+    if what == "translate-module":
+        # What is kept for the module is what Linux makes of it, byte for byte; nothing is kept for the library or the file that cannot be read.
+        (module, compiled), _ = translate_module_inputs()
+        problems += host_file_is(disk, translate_run_kept(module), compiled)
+        for unkept in (MODULE_LIBRARY, MODULE_JUNK):
+            if not host_reads_nothing(disk, translate_run_kept(unkept)):
+                problems.append("a library or a module that cannot be read was kept")
+        problems += [f"{what}: the first start of {name} was said {count} times, not 1"
+                     for name in ("W1.WSM", "W1BAD.WSM", "JUNK.WSM") if (count := text.count(f"{name}: first start of this file")) != 1]
+    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
@@ -9998,10 +10239,16 @@ def wasm1_machine(smash=False):
     """The WebAssembly runner, part 2a (docs/design-wasm-programs.md): `w1` is read from the pool and run once, and says what the
     clocks and random numbers gave a component and how deep the host's frames went on a fiber stack; `w1-smash` overflows a
     host frame on purpose and the domain must end with the shell at its prompt again. Built by scripts/wasm-build.sh (W1_DIR)."""
-    return dict(shell_files_machine(), name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
+    machine = shell_files_machine()
+    if not smash:
+        # The component's random numbers are Nacre's generator's: a CPU with RDSEED seeds it (the default, qemu64, has no source and the numbers
+        # are then an error, never weaker ones).
+        machine["command"] = machine["command"] + ["-cpu", "max"]
+        machine["entropy"] = ("seed", "generator")
+    return dict(machine, name="x86-full-wasm1-smash" if smash else "x86-full-wasm1", runner=run_wasm1, timeout=900,
                 what="smash" if smash else "w1", wasm=True,
                 note="the runner: a host frame that overflows its fiber stack ends the domain, not the heap beside it" if smash
-                else "the runner: a component is given the monotonic clock and insecure random numbers, and refused the date; the depth of host frames")
+                else "the runner: a component is given the monotonic clock and the random numbers of Nacre's generator, and refused the date; the depth of host frames")
 
 
 def run_wasm1(machine, name, log, timeout):
@@ -11601,6 +11848,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+                problems += flat_places([low for _, low in places])
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -12279,6 +12527,7 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+            problems += flat_places([low for _, low in places])
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -12486,7 +12735,14 @@ class UsbnetBoot:
 
     def fetch(self, what, name=None):
         name = name or what
-        self.answered(f"fetch {self.at}/{what} {name}", ["fetched"])
+        # Not the first prompt: the shell prints one after its own notice of the time, which can
+        # fall just after the command is entered, long before the fetch has ended.
+        before = self.count(r"fetched .*")
+        self.start(f"fetch {self.at}/{what} {name}")
+        # An error of the fetch ("fetch: ...") ends the wait at once, by name.
+        self.wait(lambda: self.count(r"fetched .*") > before or bool(re.search(r"^fetch: (?!note:|status ).*$", self.output()[self.mark:], re.MULTILINE)),
+                  f"the end of fetch {what}")
+        self.ends(f"fetch {self.at}/{what} {name}", ["fetched"])
         # Lines of other programs can fall inside the shell's, so the length is
         # looked at on the host alone.
 
@@ -16407,8 +16663,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 26
-SAVE_USBROOT_PLACES = 32
+SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
+SAVE_USBROOT_PLACES = 29
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
@@ -16616,6 +16872,7 @@ def run_full_save(machine, name, log, timeout):
         low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
+        problems += flat_places(low)
 
     try:
         with open(disk, "wb") as f:
@@ -19882,7 +20139,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -19900,6 +20157,7 @@ def main():
         std_files_drv_machine(),
         translate_machine(),
         translate_run_machine(),
+        translate_module_machine(),
         translate_setup_machine(),
         translate_torn_machine(),
         translate_policy_machine(),
