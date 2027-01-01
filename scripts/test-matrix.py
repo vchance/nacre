@@ -2907,7 +2907,7 @@ def run_tls(machine, name, log, timeout):
                 (to(serve("name") + "/x") + "/x", "refused: the certificate is for another name"),
                 (to(serve("good", "truncate", 30000) + "/LongSecret") + "/x", "the connection ended with no close_notify: the answer may be cut"),
                 (to(serve("good", "nostatus") + "/x") + "/x", "the server's answer makes no sense"),
-                (to("https://10.0.2.2:1/LongSecret") + "/x", "fetch: https://10.0.2.2:1 refused: the server refused the connection"),
+                (to("https://10.0.2.2:1/LongSecret") + "/x", "fetch: https://10.0.2.2:1/ refused: the server refused the connection"),
                 (to(serve("good", "expect", location="/other") + "/x") + "/x", "the server answered with status 404"),
                 (to("https://10.0.2.2/" + "a" * 2100) + "/x", "fetch: status 302: the address it points to is over 2048 bytes"),
                 (to("https://10.0.2.2:1/\x1b[2J") + "/x", "fetch: status 302: the address it points to has bytes that an address cannot have"),
@@ -8928,6 +8928,8 @@ def plain_serial(log):
 
 # What starts a line of the kernel's log or of a part's, on a serial line.
 LOG_STARTS = r"\[kernel\] |root: |xhci: |usbread: |usbdisk: |files: |vnet: |(?<![a-z])net: |block: |kernel panic: |fault: "
+# Where a piece of the log begins, in the middle of a line of the shell's or at a line's start.
+LOG_PIECE = re.compile(LOG_STARTS)
 
 
 def whole_lines(text):
@@ -15195,7 +15197,7 @@ def run_shell_net(machine, name, log, timeout):
         (["fetched 0 bytes", "> "], f"fetch {at}/escape escape\r"),
         (["fetched 19 bytes", "> "], "show escape\r"),
         (["\\x1b[2J\\x1b]0;mine\\x07 seen", "> "], "fetch https://10.0.2.2:1/ target\r"),
-        (["fetch: https://10.0.2.2:1 refused: the server refused the connection", "> "], "fetch http://10.0.2.2:1/ target\r"),
+        (["fetch: https://10.0.2.2:1/ refused: the server refused the connection", "> "], "fetch http://10.0.2.2:1/ target\r"),
         (["the server refused the connection", "> "], None),
     ]
     for path, said in refusals:
@@ -16243,23 +16245,62 @@ def find(text, want, start=0):
     The kernel writes to the serial port the console driver writes to
     (docs/terminal.md), so on several cores either's line can have the other's
     bytes in the middle of it. A long enough string is therefore also found
-    with up to 160 other characters inside it.
+    with WHOLE pieces of the log inside it: a piece begins at one of
+    `LOG_STARTS` and runs to the end of its line, and nothing else may stand
+    between the letters of what is looked for ("code 0" is not found in
+    "code 1 ... 0", nor "input 0 bytes" in "input 10 bytes").
     """
     at = text.find(want, start)
     if at >= 0:
         return at + len(want)
     if len(want) < 12:
         return -1
-    first = text.find(want[0], start)
-    while first >= 0:
-        end = first + 1
-        for character in want[1:]:
-            end = text.find(character, end, first + len(want) + 160) + 1
-            if end == 0:
-                break
-        else:
-            return end
-        first = text.find(want[0], first + 1)
+    pieces = [m.start() for m in LOG_PIECE.finditer(text, start)]
+    if not pieces:
+        return -1
+    ends = {}
+
+    def piece_end(begin):
+        if begin not in ends:
+            stop = text.find("\n", begin)
+            ends[begin] = stop + 1 if stop >= 0 else -1
+        return ends[begin]
+
+    def after(position, done, depth):
+        """The end of `want[done:]` that begins at `position`, or -1."""
+        rest = want[done:]
+        if text.startswith(rest, position):
+            return position + len(rest)
+        if depth == 0:
+            return -1
+        same = 0
+        while same < len(rest) and position + same < len(text) and text[position + same] == rest[same]:
+            same += 1
+        for begin in pieces:
+            if begin < position or begin > position + same:
+                continue
+            end = piece_end(begin)
+            if end < 0:
+                continue
+            found = after(end, done + (begin - position), depth - 1)
+            if found >= 0:
+                return found
+        return -1
+
+    # Where a part of `want` that was cut can end, by the character it ends with.
+    lengths = {}
+    for length in range(1, len(want)):
+        lengths.setdefault(want[length - 1], []).append(length)
+    for begin in pieces:
+        end = piece_end(begin)
+        if end < 0:
+            continue
+        # What stands before the piece is the first part of `want`: at least one character of it.
+        for length in reversed(lengths.get(text[begin - 1:begin], ())):
+            if length <= begin - start and text.startswith(want[:length], begin - length):
+                found = after(end, length, 3)
+                if found >= 0:
+                    return found
     return -1
 
 
@@ -16305,7 +16346,15 @@ def type_script(process, log, timeout, type_text=None, script=None):
                 text = log_text(log)
                 if len(text) != said:
                     said, since = len(text), time.monotonic()
-                end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
+                if want == "> ":
+                    end = next_prompt(text, line, seen)
+                elif typed in ("\x1d", "\x03"):
+                    # Before Ctrl-] and Ctrl-C the line is there whole: a key typed while the program is still writing takes the console
+                    # from it (or ends it) in the middle of a line.
+                    at = text.find(want, seen)
+                    end = at + len(want) if at >= 0 else -1
+                else:
+                    end = find(text, want, seen)
                 # A prompt with nothing after it, where the log has spoken,
                 # may be one still being written again: as `prompt_after`.
                 if (end >= 0 and want == "> " and not unmarked(text[end:]) and time.monotonic() - since < 0.3
