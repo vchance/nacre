@@ -649,6 +649,20 @@ def check_full_image(image, matrix, nvme_off=False, wasm=None):
     refuse_marks(image, (b"nacre-gate: serial=", WRITE_MARK, ZERO_MARK, *never_in_full(matrix, wasm is not None)))
 
 
+def check_pearl_image(image, matrix):
+    """Raises `Refused` unless the kernel image is `full-pearl` (docs/design-pearl-sticks.md 7.1): the mark of the Pearl write build exactly once
+    with the code that writes a stick, and no FAT stick writer, no make program, no table writer, no NVMe write or zeroing build's line, no
+    test's hooks or stop; what `check_full_image` holds of the NVMe driver's read-only line and the gate holds too."""
+    problems = matrix.pearl_problems(image, True)
+    if problems:
+        raise Refused("; ".join(problems))
+    for mark in (READ_ONLY_MARK, b"nacre-gate: none;", b"nacre-gate: "):
+        if image.count(mark) != 1:
+            raise Refused(f"{mark.decode()!r} is not in the image exactly once")
+    held_never = tuple(mark for mark in never_in_full(matrix) if mark != matrix.USB_STOR_WRITE_MARK and mark != matrix.PEARL_WRITE_MARK)
+    refuse_marks(image, (b"nacre-gate: serial=", WRITE_MARK, ZERO_MARK, *held_never))
+
+
 def never_in_full(matrix, wasm=False):
     """What no `full` that is used holds, whether or not it writes the drive:
     code that writes a USB stick, a test's hooks and stops, and programs at
@@ -656,7 +670,7 @@ def never_in_full(matrix, wasm=False):
     `--full-write --wasm` holds, with the files beside it (`wasm`); in any other a stray NACRE_WASM_*_SHA256 in the environment of the
     build is what put them there."""
     # Only `--full-wasm`, which puts the two files beside the image, has the hashes (`wasm`).
-    return (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
+    return (matrix.PEARL_WRITE_MARK, matrix.MAKE_MARK, matrix.GPT_WRITER_MARK, *matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
             matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
             matrix.INFO_MUTE_MARK, b"NACRE TEST: the machine is stopped here", *(() if wasm else (matrix.WASM_MARK_HASHED,)))
 

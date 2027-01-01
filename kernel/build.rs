@@ -170,6 +170,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if usb_write {
         features.extend(["--features", "usb-write"]);
     }
+    // `full` whose stick file service may write inside an existing Pearl pool: in no other build (docs/design-pearl-sticks.md 7.1).
+    if cfg!(feature = "full-pearl") {
+        features.extend(["--features", "pearl-writes"]);
+    }
     // `full` that saves files to a stick, with `usbput`: in no other build
     // (docs/design-stick-write.md).
     let stick_save = cfg!(feature = "full-save");

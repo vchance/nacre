@@ -259,6 +259,8 @@ NVME_KERNELS = {
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
     "fullsave": ("full-save", {}),
     "fullsavecrash": ("full-save-crash", {}),
+    # `full` whose stick file service may write inside an existing Pearl pool and nothing else (docs/design-pearl-sticks.md 7.1).
+    "fullpearl": ("full-pearl", {}),
     # `full` whose `tls` program trusts the test authority and nothing else, and faults when asked
     # (docs/design-tls.md 10; `x86-full-shell-tls*`, `x86-full-tls-crash`). `kernel/build.rs` and `make_stick` keep it from any other boot.
     "fulltls": ("full-tls-test", {}),
@@ -773,13 +775,16 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     saves = tuple(in_nvme_target(X86_KERNEL, k) for k in ("fullsave", "fullsavecrash"))
+    pearl = in_nvme_target(X86_KERNEL, "fullpearl")
+    for problem in pearl_problems(data, kernel == pearl):
+        raise SystemExit(f"{kernel}: {problem}")
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and not may_write and kernel not in (*saves, USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (*saves, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (*saves, pearl, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel in (*saves, USBWRITE_KERNEL):
@@ -18123,6 +18128,43 @@ USBFAT_STICK = os.path.join(OUT, "usbfat-stick.img")
 # What only the write build holds: the program's name, and the file that
 # allows a write. `make_stick` refuses any other kernel that holds either.
 USB_WRITE_MARKS = (b"usbfat", b"NACRE.RPT")
+# What only `full-pearl` holds, exactly once, beside the code of `usbdisk`'s `pearl-writes` (docs/design-pearl-sticks.md 7.1), and what no
+# `full-pearl` holds: the make program's text and the partition table writer's, reserved for PS6, which no code holds yet.
+PEARL_WRITE_MARK = b"nacre-pearl: writes inside an existing pool only;"
+MAKE_MARK = b"nacre-make: a blank Pearl partition is formatted;"
+GPT_WRITER_MARK = b"nacre-gpt-writer: a partition table is written;"
+
+
+def pearl_problems(data, is_pearl):
+    """What is wrong with a kernel image `data` as to the writing of a Pearl pool: only `full-pearl` (`is_pearl`) holds the mark, once, and
+    the code that writes a stick (so that the mark is not there alone); none holds the make program's or the table writer's; and `full-pearl`
+    holds no FAT stick writer."""
+    problems = []
+    if is_pearl:
+        if data.count(PEARL_WRITE_MARK) != 1:
+            problems.append("the mark of the Pearl write build is not in the image exactly once")
+        if USB_STOR_WRITE_MARK not in data:
+            problems.append("the Pearl write build lacks the mark of the code that writes: its absence elsewhere proves nothing")
+        problems += [f"the Pearl write build holds {m!r}" for m in USB_WRITE_MARKS if m in data]
+    elif PEARL_WRITE_MARK in data:
+        problems.append("an image that is not the Pearl write build holds its mark")
+    problems += [f"the image holds {m!r}" for m in (MAKE_MARK, GPT_WRITER_MARK) if m in data]
+    return problems
+
+
+def pearl_gate_selftest():
+    """The gate refuses what it must, shown on images made up for it: each refusal has an image that holds just that."""
+    good = b"x" + PEARL_WRITE_MARK + b"y" + USB_STOR_WRITE_MARK
+    assert not pearl_problems(good, True), pearl_problems(good, True)
+    assert pearl_problems(good, False)
+    assert pearl_problems(good + PEARL_WRITE_MARK, True)
+    assert pearl_problems(USB_STOR_WRITE_MARK, True)
+    assert pearl_problems(PEARL_WRITE_MARK, True)
+    for bad in (MAKE_MARK, GPT_WRITER_MARK, *USB_WRITE_MARKS):
+        assert pearl_problems(good + bad, True), bad
+    for bad in (MAKE_MARK, GPT_WRITER_MARK):
+        assert pearl_problems(USB_STOR_WRITE_MARK + bad, False), bad
+    assert not pearl_problems(b"plain", False)
 # Root's report (`user/src/bin/root/usbreport.rs`).
 USB_REPORT = b"".join(b"line %05d of the report of this boot.\r\n" % n for n in range(5000))
 USB_CLUSTERS = 66000
@@ -20519,6 +20561,7 @@ def part(machines, index, count):
 
 def main():
     parser = argparse.ArgumentParser()
+    pearl_gate_selftest()
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=150)
