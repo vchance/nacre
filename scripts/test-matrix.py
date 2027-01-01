@@ -10081,15 +10081,16 @@ def wasm_testsuite_machine():
     machine = shell_files_machine()
     machine["command"] = machine["command"] + ["-cpu", "max"]
     return dict(machine, name="x86-full-wasm-testsuite", runner=run_wasm_testsuite, timeout=900, what="testsuite", wasm=True, suite=True,
-                entropy=("seed", "generator"), langs=("assemblyscript", "c"), expected=TESTSUITE_EXPECTED_FAILURES, fs_dir="fs-tests.dir",
+                entropy=("seed", "generator"), langs=("assemblyscript", "c"), expected=TESTSUITE_EXPECTED_FAILURES, fs_dir="fs-tests.dir", slash="/",
                 note="the official WASI 0.1 tests (assemblyscript and C, a pinned commit): each passes or is on the list of what does not, which only shrinks")
 
 
 def wasm_testsuite_rust_machine():
     """The Rust tests of the same suite (`tests/rust/testsuite/wasm32-wasip1`, 44 modules: the calls of WASI 0.1 on files and folders), as
-    `wasm_testsuite_machine` runs the others, with their own list."""
+    `wasm_testsuite_machine` runs the others, with their own list. Their folder is given as typed without a slash (`--write fs-tests.dir`):
+    they look for a preopened folder whose name is exactly their argument."""
     return dict(wasm_testsuite_machine(), name="x86-full-wasm-testsuite-rust", langs=("rust",), expected=TESTSUITE_RUST_EXPECTED_FAILURES,
-                fs_dir="rust-fs-tests.dir", note="the official WASI 0.1 tests in Rust (files and folders, a pinned commit): each passes or is on the list, which only shrinks")
+                fs_dir="rust-fs-tests.dir", slash="", note="the official WASI 0.1 tests in Rust (files and folders, a pinned commit): each passes or is on the list, which only shrinks")
 
 
 def run_wasm_testsuite(machine, name, log, timeout):
@@ -10123,7 +10124,7 @@ def run_wasm_testsuite(machine, name, log, timeout):
             continue
         if testsuite_untyped(described):
             continue
-        line = "run --mem 12M " + "".join(f"--write /{d} " for d in described.get("dirs", [])) + f"{TESTSUITE}/{lang}/{case}.cwasm"
+        line = "run --mem 12M " + "".join(f"--write {machine['slash']}{d} " for d in described.get("dirs", [])) + f"{TESTSUITE}/{lang}/{case}.cwasm"
         line += "".join(" " + shell_word(a) for a in described.get("args", []))
         typed.append(line)
     for n, line in enumerate(typed):
