@@ -16,6 +16,10 @@ pub const LABEL_MOST: usize = 16;
 pub enum Identity {
     /// A Nacre pool: its identifier and the volume's number in it.
     Pool { pool: [u8; 16], number: u32 },
+    /// A Nacre pool on a USB stick (a Pearl volume): what the pool's own identifier and number say, and that it is a stick's.
+    /// Its digits are those of the same pool's `Pool` (its name is the same), but it is never equal to it: a stick that copies
+    /// the built-in pool's identifier is its own volume, and what is named for one is never the other's.
+    StickPool { pool: [u8; 16], number: u32 },
     /// A FAT32 volume.
     Fat {
         serial: u32,
@@ -28,6 +32,14 @@ pub enum Identity {
 }
 
 impl Identity {
+    /// The pool's identifier and the volume's number, of a pool either way, for telling a copy from the original.
+    pub fn pool_and_number(&self) -> Option<([u8; 16], u32)> {
+        match *self {
+            Identity::Pool { pool, number } | Identity::StickPool { pool, number } => Some((pool, number)),
+            Identity::Fat { .. } => None,
+        }
+    }
+
     /// Whether there is anything to tell the volume by. A FAT volume with a
     /// serial of zero and no GUID has nothing: its size alone is not it.
     pub fn known(&self) -> bool {
@@ -40,7 +52,7 @@ impl Identity {
         let mut hash = Sha256::new();
         hash.update(b"nacre volume\0");
         match *self {
-            Identity::Pool { pool, number } => {
+            Identity::Pool { pool, number } | Identity::StickPool { pool, number } => {
                 hash.update(b"pool\0");
                 hash.update(&pool);
                 hash.update(&number.to_le_bytes());
@@ -56,6 +68,15 @@ impl Identity {
         }
         hash.finish()
     }
+}
+
+/// Whether another of `volumes` has the pool identifier and number of `volumes[at]`, on a stick or not: a copy, or what it is
+/// a copy of. Nothing is named by such an identity alone.
+pub fn twin(volumes: &[Named], at: usize) -> bool {
+    let Some(this) = volumes.get(at).and_then(|v| v.identity.pool_and_number()) else {
+        return false;
+    };
+    volumes.iter().enumerate().any(|(i, other)| i != at && other.identity.pool_and_number() == Some(this))
 }
 
 /// A label as it may be typed: `A` to `Z`, digits and `-`.

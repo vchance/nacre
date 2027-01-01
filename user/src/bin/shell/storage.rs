@@ -200,7 +200,7 @@ pub fn put_aside(grant: u64, parent: &str, name: &str, aside: &str) -> Result<()
 /// `NAME:` of the pool behind `grant`, for what is said of it.
 pub fn prefix(grant: u64) -> Result<String, Failure> {
     let mut session = open(grant)?;
-    let prefix = super::volumes::prefix(&mut session);
+    let prefix = super::volumes::prefix(&mut session, grant);
     let _ = session.close();
     Ok(prefix)
 }
@@ -311,7 +311,7 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     let mut session = open(grant)?;
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     // Every message names the volume (`docs/design-volumes.md` 7).
-    let v = super::volumes::prefix(&mut session);
+    let v = super::volumes::prefix(&mut session, grant);
     // Asking for that took a call: nothing is changed after a Ctrl-C.
     if command.changes() && stop() {
         let _ = session.close();
@@ -533,7 +533,7 @@ impl<'a> Incoming<'a> {
     /// The same, for a file that is to have the marks `marks`.
     pub fn start_marked(parent: &'a str, name: &'a str, grant: u64, marks: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
-        let prefix = super::volumes::prefix(&mut session);
+        let prefix = super::volumes::prefix(&mut session, grant);
         match Self::begin(&mut session, parent, name, marks) {
             Ok((dir, temporary, file, txn)) => {
                 Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
@@ -866,7 +866,7 @@ pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static
 /// copy from a stick does: whole, or what was there stays.
 pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let mut source = open(grant)?;
-    let v = super::volumes::prefix(&mut source);
+    let v = super::volumes::prefix(&mut source, grant);
     let done = (|| {
         let file = source.lookup(ROOT_HANDLE, 0, from).map_err(said)?;
         let stat = source.stat(file, 0).map_err(said)?;
@@ -958,7 +958,7 @@ pub struct Found {
 impl Source {
     pub fn open(grant: u64) -> Result<Source, Failure> {
         let mut session = open(grant)?;
-        let pool = super::volumes::prefix(&mut session);
+        let pool = super::volumes::prefix(&mut session, grant);
         Ok(Source { session, pool })
     }
 

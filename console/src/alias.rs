@@ -118,6 +118,11 @@ pub fn write_identity(out: &mut impl Write, identity: Identity) -> fmt::Result {
             hex(out, &pool)?;
             write!(out, " {number}")
         }
+        Identity::StickPool { pool, number } => {
+            out.write_str("stickpool ")?;
+            hex(out, &pool)?;
+            write!(out, " {number}")
+        }
         Identity::Fat { serial, sector, sectors, guid } => {
             write!(out, "fat {serial:08x} {sector} {sectors} ")?;
             match guid {
@@ -198,6 +203,7 @@ fn parse(line: &str) -> Option<Alias> {
 fn identity_of<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Identity> {
     Some(match words.next()? {
         "pool" => Identity::Pool { pool: unhex(words.next()?)?, number: words.next()?.parse().ok()? },
+        "stickpool" => Identity::StickPool { pool: unhex(words.next()?)?, number: words.next()?.parse().ok()? },
         "fat" => {
             let serial = u32::from_be_bytes(unhex(words.next()?)?);
             let sector = words.next()?.parse().ok()?;
