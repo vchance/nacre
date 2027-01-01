@@ -9461,7 +9461,7 @@ def run_wasm_wasi1(machine, name, log, timeout):
           "w1: std list /in: 2", 'w1: std list /in: names ["a", "sub"]', "w1: std remove /out/w: true", "exited with code 0", "> "], f"{run} stdin\r"),
         (["w1: waiting for a line"], "typed line\r"),
         (["w1: read 11 bytes [typed line]", "exited with code 0", "> "], f"{run} trap\r"),
-        (["wasi1.cwasm: refused: ", "was refused or stopped by the WebAssembly runner", "> "], "run --mem 12M /bin/wasi1-bad.cwasm\r"),
+        (["wasi1.cwasm: refused: ", "unreachable", "was refused or stopped by the WebAssembly runner", "> "], "run --mem 12M /bin/wasi1-bad.cwasm\r"),
         (["wasi1-bad.cwasm: refused: the module asked for `", "which it is not given", "wasi1-bad.cwasm was refused or stopped by the WebAssembly runner", "> "], f"{run} pause\r"),
         (["w1: pausing"], "\x03"),
         (["exited with code 130", "> "], None),
