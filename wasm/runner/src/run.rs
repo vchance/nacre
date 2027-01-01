@@ -32,8 +32,9 @@ fn component(start: Option<&nacre_start::Start<'_>>) -> Result<&'static [u8], &'
     let handle = start.and_then(|s| s.handle("component")).filter(|h| h.kind == nacre_start::kind::FILE).ok_or("no component was handed over")?;
     nacre_rt::map(handle.slot, AT.at(nacre_start::COMPONENT_MOST + 4096)).map_err(|_| "the component could not be mapped")?;
     let base = AT.here() as *const u8;
-    // SAFETY: the object is mapped there and starts with its length, which the shell wrote; nothing writes it (the capability has no
-    // write right), and the length is cut to what the mapping holds.
+    // SAFETY: the object is mapped there and starts with its length, which the shell wrote; nothing writes it, and the engine runs from these
+    // bytes in place for as long as this program lives (`'static`): the capability given to this program has no right to write, and the shell
+    // gave up its own (`seal_component`) before this program started, so nobody is left who can; the length is cut to what the mapping holds.
     let bytes = unsafe {
         let length = base.cast::<u64>().read_unaligned() as usize;
         core::slice::from_raw_parts(base.add(8), length.min(nacre_start::COMPONENT_MOST))

@@ -32,8 +32,9 @@ pub fn refuse(name: &str, what: &str) -> u32 {
 /// `fs` holds the folders the run was given (none, for a run that was given none: the component then finds no preopens).
 ///
 /// # Safety
-/// `component` is trusted as a native program is (`nacre_wasm_engine::load`).
-pub unsafe fn command(engine: &Engine, name: &str, component: &[u8], args: Vec<String>, fs: &Arc<Fs>) -> u32 {
+/// `component` is trusted as a native program is (`nacre_wasm_engine::load`), and is run in place: it stays mapped, and nobody can write it, until
+/// the run ends (`'static`).
+pub unsafe fn command(engine: &Engine, name: &str, component: &'static [u8], args: Vec<String>, fs: &Arc<Fs>) -> u32 {
     let cli = Arc::new(Cli { args, env: Vec::new(), out: console::sink, err: console::sink, input: console::read });
     // SAFETY: the caller's.
     let mut loaded = match unsafe { load_with(engine, component, Some(&cli), Some(fs), &|_| Ok(())) } {
@@ -94,8 +95,8 @@ fn notice(line: &str) {
 /// of it runs.
 ///
 /// # Safety
-/// `module` is trusted as a native program is (`nacre_wasm_engine::load_module`).
-pub unsafe fn module_command(engine: &Engine, name: &str, module: &[u8], args: Vec<String>, parts: (Box<dyn Volume + Send>, Vec<Root>)) -> u32 {
+/// `module` is trusted as a native program is (`nacre_wasm_engine::load_module`), and is run in place, as `command` runs a component.
+pub unsafe fn module_command(engine: &Engine, name: &str, module: &'static [u8], args: Vec<String>, parts: (Box<dyn Volume + Send>, Vec<Root>)) -> u32 {
     let io = Wasi1Io {
         name: name.to_string(),
         args,

@@ -11086,7 +11086,9 @@ def run_wasm_tools(machine, name, log, timeout):
                     ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "],
                     # 14M: what it says is printed, not required (it failed in the engine's heap when measured; 15M is the least that ran).
                     ["> "], ["3", "jaq.cwasm exited with code 0", "> "]]  # the last: 15M ran; then with no --mem at all, the shell's default for 6.5 MiB (17M) must run it
-        script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["3", "jaq.cwasm exited with code 0", "> "], None)]
+        script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["3", "jaq.cwasm exited with code 0", "> "], "stats\r"),
+                                                                         # Seven runs started (each sealed); the last, with nothing said for --mem, is the default that runs it.
+                                                                         (["compiled programs sealed: 7, writes refused: 7", "> "], None)]
     else:
         # On the shell of 16 MiB jaq is refused before anything starts, and the words say that this computer has too little memory.
         jaq = "run --read /in /bin/tools/jaq.cwasm"
@@ -11097,7 +11099,9 @@ def run_wasm_tools(machine, name, log, timeout):
             # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
             # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
             # and the character panel).
-            (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], None),
+            (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], "stats\r"),
+            # Two runs were sealed (jaq was refused before it was read): the shell gave up its right to write each object, asked for it back and was refused.
+            (["compiled programs sealed: 2, writes refused: 2", "> "], None),
         ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
