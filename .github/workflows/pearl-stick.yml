@@ -40,7 +40,7 @@ jobs:
           export NACRE_LAPTOP_OUT="$RUNNER_TEMP/pearl"
           python3 scripts/laptop-stick.py --full-pearl HEAD | tee "$RUNNER_TEMP/pearl-build.log"
           mkdir -p "$RUNNER_TEMP/out"
-          cp "$RUNNER_TEMP"/pearl/full-pearl-*/EFI/BOOT/BOOTX64.EFI "$RUNNER_TEMP/out/BOOTX64.EFI"
+          cp "$RUNNER_TEMP"/pearl/fullpearl-*/EFI/BOOT/BOOTX64.EFI "$RUNNER_TEMP/out/BOOTX64.EFI"
           git rev-parse HEAD > "$RUNNER_TEMP/out/REVISION"
           cp "$RUNNER_TEMP/pearl-build.log" "$RUNNER_TEMP/out/BUILD.txt"
           (cd "$RUNNER_TEMP/out" && sha256sum BOOTX64.EFI REVISION > SHA256SUMS && cat SHA256SUMS)
@@ -78,8 +78,10 @@ jobs:
           before=$(shasum -a 256 "$RUNNER_TEMP/disk.img" | cut -d' ' -f1)
           printf 'x' > "$RUNNER_TEMP/boot.efi"
           set +e
-          sudo target/release/nacre-fs mkstick "$dev" --device --boot-file "$RUNNER_TEMP/boot.efi" < /dev/null 2>&1 | tee "$RUNNER_TEMP/refused.txt"
-          code=${PIPESTATUS[0]}
+          # At a terminal (`script` makes one), as the person has it: without one the program refuses before it looks at the disk.
+          script -q "$RUNNER_TEMP/refused.txt" sudo target/release/nacre-fs mkstick "$dev" --device --boot-file "$RUNNER_TEMP/boot.efi" < /dev/null
+          code=$?
+          cat "$RUNNER_TEMP/refused.txt"
           set -e
           hdiutil detach "$dev" -force || true
           after=$(shasum -a 256 "$RUNNER_TEMP/disk.img" | cut -d' ' -f1)

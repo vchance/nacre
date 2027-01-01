@@ -7749,10 +7749,15 @@ def pearl_eject_machine():
                      "holding a folder gets its error), of a write-protected one, refusals, and `off` with a stick in: the stick first, the pool after")
 
 
-def pearl_eject_image(kernel, path, extra=()):
+def pearl_eject_image(kernel, path, extra=(), config=None):
     with contextlib.suppress(FileNotFoundError):
         os.remove(path)
-    done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel], capture_output=True, text=True)
+    more = []
+    if config is not None:
+        with open(path + ".cfg", "wb") as f:
+            f.write(config)
+        more = ["--config-file", path + ".cfg"]
+    done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel, *more], capture_output=True, text=True)
     if done.returncode != 0 or "finished and read back" not in done.stdout:
         raise OSError(f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}")
     with open(path, "rb") as f:
@@ -8650,6 +8655,197 @@ def run_pearl_pulls(machine, name, log, timeout):
     for path in (disk, boot):
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
+    return said, problems
+
+
+# PS4 (e), the first real stick is also the stick Nacre is started from (docs/making-a-pearl-stick.md): the stick made by `nacre-fs mkstick` (its boot
+# partition holds the `full-pearl` kernel and the options) is the only one, on the controller Nacre drives, and the computer starts from it. The Pearl
+# partition of the stick it started from is served like any other; a file is copied to it from the pool; `eject` says it is safe to remove, and the stick
+# is pulled out, the one Nacre was started from; Nacre goes on (the shell answers, the pool is there and written); the stick is plugged in again, and
+# its file is read back whole, and the host's checker finds the image clean.
+def pearl_boot_machine():
+    machine = full_stick_machine("x86-full-pearl-boot", "fullpearl", "")
+    return dict(machine, runner=run_pearl_boot, timeout=600,
+                note="`full-pearl`: started from the Pearl stick itself; a file copied to it, `eject`, the stick pulled out, Nacre goes on, the stick plugged in again and read")
+
+
+def run_pearl_boot(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    one = os.path.join(OUT, name + "-one.img")
+    try:
+        partition = pearl_eject_image(kernel, one, (("big.bin", PULL_X),), config=KBD_OPTIONS)
+    except OSError as error:
+        return "", [str(error)]
+    problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
+    deadline = time.monotonic() + timeout
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-blockdev", f"driver=file,node-name=onefile,filename={one}",
+        "-blockdev", "driver=raw,node-name=one,file=onefile",
+        # The only stick: on the controller Nacre drives, and what the firmware starts from.
+        "-device", "usb-storage,id=pearl,bus=usb.0,port=1,drive=one,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$", whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected, absent=()):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
+                return said
+
+            def volume_of():
+                listed = answered("volumes", ["Pearl, USB stick"])
+                found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+                if not found:
+                    raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+                return found.rstrip(":") + ":"
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(served)
+            time.sleep(3.5)
+            volume = volume_of()
+            # The pool is the virtio disk's (blank: the shell starts one); the stick it started from is read, and written.
+            answered(f"copy {volume}big.bin big.bin", ["copied "])
+            answered(f"copy big.bin {volume}new.bin", ["copied "], absent=("NOT written",))
+            answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
+            gone = len(lines_found(USB_GONE, whole()))
+            monitor.command("device_del pearl")
+            until(USB_GONE, gone + 1)
+            time.sleep(4)
+            # Nacre goes on with the stick it started from pulled out: the shell answers, the pool reads and writes, the keyboard types.
+            answered("volumes", ["virtio"], absent=("Pearl, USB stick",))
+            answered("files", ["big.bin"])
+            answered("write after the pull written after", ["wrote "])
+            answered("show after", ["written after"])
+            answered(f"files {volume}", ["no volume"])
+            seen = len(lines_found(served, whole()))
+            monitor.command("device_add usb-storage,id=pearl,drive=one,bus=usb.0,port=1,removable=on")
+            until(served, seen + 1)
+            time.sleep(3.5)
+            volume = volume_of()
+            answered(f"files {volume}", ["hello.txt", "new.bin", "big.bin"])
+            answered(f"copy {volume}new.bin back.bin", ["copied "])
+            answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if "the pool failed" in said:
+        problems.append("a file service said the pool failed")
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    # What the host finds: the checker is clean, and new.bin is the file that was copied, whole.
+    found, now = pulled_look(one, partition, {"big.bin": {PULL_X}, "new.bin": {PULL_X}}, {})
+    problems += [f"after the boot: {p}" for p in found]
+    problems += [f"after the boot: {p}" for p in made_stick_check(one, partition)]
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(disk)
+    return said, problems
+
+
+# PS4 (e): what `full-pearl` does to the laptop's drive. The drive is laid out as the laptop's (`laptop_disk`), with a pool of old files in its Nacre
+# partition; the kernel is `full-pearl`, whose NVMe driver has no write command. The old files are listed and shown, every change is refused as the
+# file system taking no writes, and QEMU's trace of the drive's commands holds reads and no write and no flush, and the whole image is byte for byte as
+# it was.
+def pearl_nvme_machine():
+    machine = full_nvme_machine("x86-full-pearl-nvme", "fullpearl", "pearl-nvme", "")
+    return dict(machine, runner=run_pearl_nvme, timeout=600,
+                note="`full-pearl` on a drive laid out as the laptop's: the old files are there, every change is refused, and no write or flush reaches the drive")
+
+
+def run_pearl_nvme(machine, name, log, timeout):
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    problems = []
+    laptop_disk(disk)
+    make_old_pool(disk, dict(LAPTOP_OLD_FILES))
+    with open(disk, "rb") as f:
+        before = hashlib.sha256(f.read()).hexdigest()
+    trace = os.path.join(OUT, name + "-trace.txt")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(trace)
+
+    def started(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.until(re.escape(FULL_NVME_SAYS_READ_ONLY))
+        shell_said(b, "files: on the NVMe drive, read-only")
+        b.answered("files", "old.txt", "keep", "big.bin")
+        b.answered("show old.txt", "written before this build")
+        b.answered("show keep/notes.txt", "in a folder, from before")
+        b.answered("write old.txt changed", "takes no writes")
+        b.answered("write note hello", "takes no writes")
+        b.answered("folder late", "takes no writes")
+        b.answered("rename old.txt late", "takes no writes")
+        b.answered("remove gone0", "takes no writes")
+        b.answered("show old.txt", "written before this build")
+        b.answered("show gone0", "the old file gone0")
+
+    nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
+    try:
+        said = full_nvme_boot(machine, name, log, timeout, "fullpearl", [nvme], started, commands=trace)
+    except OSError as error:
+        problems.append(str(error))
+        said = log_text(log)
+    wrong, seen = nvme_trace(log_text(trace) if os.path.exists(trace) else "", LAPTOP_WRITE_WINDOW)
+    problems += wrong[:8]
+    if not (seen["admin"] and seen["read"]):
+        problems.append(f"QEMU's trace holds no commands: {seen}")
+    if seen["write"] or seen["flush"]:
+        problems.append(f"THE DRIVE WAS SENT WRITES OR FLUSHES: {seen}")
+    with open(disk, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() != before:
+            problems.append("THE DRIVE CHANGED")
+    print(f"{name}: the drive was sent {seen['admin']} admin commands and {seen['read']} reads, {seen['write']} writes, {seen['flush']} flushes", flush=True)
     return said, problems
 
 
@@ -22190,7 +22386,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_boot_machine(), pearl_nvme_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
