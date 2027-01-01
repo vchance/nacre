@@ -96,6 +96,8 @@ fn counted(bytes: usize) {
 fn out_of_memory() -> ! {
     let said = b"translate: the memory ran out before the work was done: give it more (--mem), if the shell has it\n";
     let _ = std::io::stderr().write_all(said);
+    // Into the output too, which the shell says: the translator has no console of its own when the shell runs it. Nothing is allocated.
+    crate::sys::say("the memory ran out before the work was done");
     std::process::exit(crate::NO_MEMORY)
 }
 

@@ -65,12 +65,14 @@ const NO_MEMORY: i32 = 3;
 
 fn end(why: core::fmt::Arguments<'_>) -> ! {
     eprintln!("translate: {why}");
+    sys::say(&printable(&why.to_string()));
     exit(2)
 }
 
 /// An object handed over could not be used: 3 where memory was why.
 fn unusable(failed: sys::Unusable) -> ! {
     eprintln!("translate: {}", failed.why);
+    sys::say(&printable(failed.why));
     exit(if failed.memory { NO_MEMORY } else { 2 })
 }
 
@@ -84,11 +86,13 @@ fn main() {
     let functions = count::functions(wasm);
     let least = least_heap(wasm.len(), functions);
     if !sys::memory_for(least) {
-        eprintln!(
-            "translate: too little memory for an input of {} KiB with {functions} functions: it needs at least --mem {}M, and may need more",
+        let why = format!(
+            "too little memory for an input of {} KiB with {functions} functions: it needs at least --mem {}M, and may need more",
             wasm.len().div_ceil(1024),
             (PROGRAM + least).div_ceil(1 << 20)
         );
+        eprintln!("translate: {why}");
+        sys::say(&why);
         exit(NO_MEMORY)
     }
     // A compiled file has mostly been about twice its component: a guess, so only said, and the work goes on.
