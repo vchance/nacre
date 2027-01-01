@@ -8420,6 +8420,8 @@ def run_wasm4(machine, name, log, timeout):
              "bin/plain.wasm": b"\0asm\x0d\0\x01\0" + bytes(64), "bin/module.wasm": b"\0asm\x01\0\0\0" + bytes(64),
              "bin/fake.cwasm": b"this is text, whatever its name says\n",
              "comp/cli.cwasm": component,
+             # A policy that names no memory: a component has 8 MiB, and the policy's question says so.
+             "etc/nomem.toml": ("[permissions]\nfs.read = [\"/in\"]\n" + POLICY_REST).encode(),
              # A policy that lets the component write over /bin, where the runner is: refused, as for its own file and libraries.
              "etc/own.toml": ("[permissions]\nfs.write = [\"/bin/../bin\"]\n[limits]\nmemory = \"12MiB\"\n" + POLICY_REST).encode(),
              # A compiled component of 4 MiB and a little: more than the runner maps, less than a program may be (8 MiB).
@@ -8459,7 +8461,14 @@ def run_wasm4(machine, name, log, timeout):
         (["wasm runner: /bin/wasm-run, ", " bytes, SHA-256 ", "> "], "end 6\r"),
         (["ended 6", "> "], f"{run} /bin/cli.cwasm pause\r"),
         (["cli: pausing"], "\x03"),
-        (["cli.cwasm exited with code 130", "> "], "remove /bin/wasm-run\r"),
+        # A policy that names no memory: the 8 MiB is shown.
+        (["cli.cwasm exited with code 130", "> "], "inspect --policy /etc/nomem.toml /comp/cli.cwasm\r"),
+        (["8 MiB, as the policy names none", "> "], "run /bin/cli.cwasm pause\r"),
+        # Two at once with no --mem: the shell of 16 MiB has room for one 8 MiB, and the sentence names what the person did not type.
+        (["cli: pausing"], "\x1d"),
+        (["console taken back", "is still running", "> "], "run /bin/cli.cwasm pause\r"),
+        (["a WebAssembly component is given 8 MiB when nothing says its memory", "domains and threads", "> "], "end 8\r"),
+        (["ended 8", "> "], "remove /bin/wasm-run\r"),
         (["> "], "rename /bin/other /bin/wasm-run\r"),
         # Another runner than the one started before in this boot is said, once, and then it starts.
         (["> "], f"{run} /bin/cli.cwasm exit 4\r"),

@@ -336,7 +336,7 @@ struct OnStick {
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
-const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly component is given 8 MiB when --mem is not typed, and this shell does not have that much left (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end)";
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly component is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
 const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 64M; a policy file's memory does not count)";
 
@@ -1553,8 +1553,9 @@ impl Jobs {
             needing: needing.as_ref(),
             folders,
             on_stick,
-            // A component that was given no memory has its 8 MiB counted as if it had been asked for.
-            asked: if (launch.mem.is_some() || component) && !by_policy { pages } else { 0 },
+            // A component that was given no memory has its 8 MiB counted as if it had been asked for, under a policy too: the person
+            // says yes to the question that shows the number. What a policy itself names does not count.
+            asked: if (component && launch.mem.is_none()) || (launch.mem.is_some() && !by_policy) { pages } else { 0 },
             component,
         };
         self.kept_back = false;
