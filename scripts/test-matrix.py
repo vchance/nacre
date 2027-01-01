@@ -8030,7 +8030,7 @@ def run_pearl_write(machine, name, log, timeout):
             answered(f"remove {volume}gone.txt", [])
             answered(f"files {volume}", ["made", "hello.txt"], absent=("gone.txt",))
             # A program is not handed a folder of the stick to write (its `undo` and `changes` are of the pool): refused before anything is granted.
-            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a program is not given a Pearl stick to write"], absent=("started STARTCHK",))
             answered(f"files {volume}made", ["back.txt"])
             # Eject at once: the service says durable (not untouched: something was written) and the stick is ended.
             answered(f"folder {volume}late", [])

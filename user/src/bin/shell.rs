@@ -1559,7 +1559,7 @@ impl Jobs {
                 // the stick is written, its top is not handed over, and its `.nacre` is not the program's (the shell's name).
                 Place::Pearl { called, .. } => {
                     if write {
-                        return Err(Refusal::Said(PEARL_READ_ONLY));
+                        return Err(Refusal::Said(PEARL_RUN_WRITE));
                     }
                     if self.showing.is_some() {
                         return Err(Refusal::Said("not yet: folders of a Pearl stick have no policy"));
@@ -2244,6 +2244,9 @@ const ACROSS: &str = "rename is within one volume: copy it, look at the copy, th
 /// What is refused of a stick's Pearl partition for now: libraries are not handed to programs, and (but in the `pearl-writes` build) nothing is written to it.
 const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: a Pearl stick's libraries are not handed to programs; copy them to the pool with copy";
 const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
+/// What a program's write folder and a download to a Pearl stick say: in the build that writes a stick through the shell, not that it cannot be written.
+const PEARL_RUN_WRITE: &str = if PEARL_WRITES { "not yet: a program is not given a Pearl stick to write: write to the pool and copy it" } else { PEARL_READ_ONLY };
+const PEARL_FETCH: &str = if PEARL_WRITES { "not yet: a download is not written to a Pearl stick: fetch to the pool and copy it" } else { PEARL_READ_ONLY };
 /// Whether this kernel writes a Pearl stick at all (`pearl-writes`).
 const PEARL_WRITES: bool = cfg!(feature = "pearl-writes");
 
@@ -2568,7 +2571,7 @@ impl Jobs {
             if let Some(name) = to.volume
                 && let Place::Pearl { .. } = self.place(name, to.path)?
             {
-                return Err(Refusal::Said(PEARL_READ_ONLY));
+                return Err(Refusal::Said(PEARL_FETCH));
             }
             if let Some(name) = to.volume
                 && let Place::Stick { called, .. } = self.place(name, to.path)?
