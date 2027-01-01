@@ -213,7 +213,7 @@ none), reads which anchors changed, and commits.
 ## What CI does with it
 
 - Every change to outside code, `tls/` or their scripts, and once a day on master
-  (`ci.yml`, job `third-party`; the files are in `scripts/ci-changed.py`): the self-test and `verify`;
+  (`ci.yml`, job `third-party`, in parts at once: a bare target of `build-check` each, and `wasm/`; the files are in `scripts/ci-changed.py`): the self-test and `verify`;
   `THIRD-PARTY-NOTICES` current; `cargo deny check bans licenses sources`; **the
   advisories too when the change touches `third_party/`, `deny.toml` or the script**;
   `build-check` (the program links for the three bare targets, three ways each,
@@ -283,7 +283,7 @@ stick.
   After the build the licence each compiled crate states is held to the lists too. A licence text is therefore read only
   once its crate's build script has run.
 - **Checked** on a change to `rust-std/`, `.cargo/`, the script, `third-party.py`, `deny.toml` or a file of the repository
-  that goes into `std`, before it is merged (`ci.yml`, job `third-party`), and once a day (`daily.yml`, job
+  that goes into `std`, before it is merged (`ci.yml`, job `std-crates`), and once a day (`daily.yml`, job
   `third-party`). First `scripts/rust-std.py deny`, which builds nothing: `cargo deny` by `rust-std/deny.toml`, which names
   no targets, so no crate is left out for the system it is for; the advisories of the library's whole lock, and for every
   program its advisories, licences, bans and sources. Those rules are `deny.toml`'s but for the targets, which the
