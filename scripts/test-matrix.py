@@ -16876,7 +16876,7 @@ def run_full_save(machine, name, log, timeout):
         low = [int(n) for n in re.findall(r"root: usb: \d+ slots are free, (\d+) at the least", text)]
         if not low or min(low) < SAVE_USBROOT_PLACES:
             problems.append(f"the USB supervisor's fewest free places: {low}, wanted {SAVE_USBROOT_PLACES} or more")
-        problems += flat_places(low)
+        problems.extend(flat_places(low))
 
     try:
         with open(disk, "wb") as f:
