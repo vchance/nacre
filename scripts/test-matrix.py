@@ -7267,25 +7267,27 @@ def translate_case(elf):
     return files, script
 
 
-def wasm_tool_files():
+def wasm_tool_files(other=False):
     """The runner and the translator of this run, as they go onto the pool of `x86-full-translate-run` and as their hashes are made: the very
-    files, read here and nowhere else (docs/design-wasm-direct.md section 7)."""
+    files, read here and nowhere else (docs/design-wasm-direct.md section 7). `other`: a pair that is not those, of other hashes (one byte
+    more each), which a kernel of another "version" (`fullwasmother`) is built to hold: it is never started, only read and hashed."""
     folder = os.environ.get("W1_DIR")
     if not folder:
         raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
     with open(os.path.join(folder, "wasm-run"), "rb") as f:
-        return f.read(), translate_elf()
+        runner, translator = f.read(), translate_elf()
+    return (runner + b"\0", translator + b"\0") if other else (runner, translator)
 
 
-def wasm_tool_hashes():
+def wasm_tool_hashes(other=False):
     """What the shell of the `fullwasm` kernel is built to hold: the SHA-256 of each of `wasm_tool_files`."""
-    runner, translator = wasm_tool_files()
+    runner, translator = wasm_tool_files(other)
     return {"NACRE_WASM_RUNNER_SHA256": hashlib.sha256(runner).hexdigest(),
             "NACRE_WASM_TRANSLATE_SHA256": hashlib.sha256(translator).hexdigest()}
 
 
-def wasm_tool_path(kind):
-    hashes = wasm_tool_hashes()
+def wasm_tool_path(kind, other=False):
+    hashes = wasm_tool_hashes(other)
     return f".nacre/wasm-{kind}-" + hashes["NACRE_WASM_RUNNER_SHA256" if kind == "run" else "NACRE_WASM_TRANSLATE_SHA256"]
 
 

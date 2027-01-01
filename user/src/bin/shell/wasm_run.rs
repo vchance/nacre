@@ -100,6 +100,29 @@ pub(super) fn hashes() -> Option<(Hash, Hash)> {
 }
 
 /// The folder that holds them: `.nacre` itself, in names of their own (`wasm-run-<hash>`, `wasm-tr-<hash>`: not `tr-`, which the kept translations sweep).
+/// What a policy pins of a `.wasm`'s start in the place of the runner's hash (`policy.rs`, `remembered.rs`): one value that is made of the
+/// hash of the runner and that of the translator of this image, with a fixed head and two fields of 32 bytes. A compiled component's entry holds
+/// the hash of the file `/bin/wasm-run`, so the two kinds of entry are never equal, whatever the files are; and the value changes with either
+/// tool. What is read from the pool was checked against those very hashes (`read_wasm_tool`).
+const PIN_HEAD: &[u8; 20] = b"nacre-wasm-direct 1\n";
+
+pub(super) fn pin() -> Option<Hash> {
+    let (runner, translator) = hashes()?;
+    let mut bytes = [0u8; 20 + 32 + 32];
+    bytes[..20].copy_from_slice(PIN_HEAD);
+    bytes[20..52].copy_from_slice(&runner);
+    bytes[52..].copy_from_slice(&translator);
+    Some(hash(&bytes))
+}
+
+/// The files a `.wasm`'s start is made of, in the pool: the runner and the translator of this Nacre. No program may change them.
+pub(super) fn tool_paths() -> alloc::vec::Vec<String> {
+    match hashes() {
+        Some((runner, translator)) => alloc::vec![runner_path(&runner), translator_path(&translator)],
+        None => alloc::vec::Vec::new(),
+    }
+}
+
 const DIR: &str = ".nacre";
 const PREFIX: &str = "wasm-";
 /// What they are called on a stick, beside `EFI`.

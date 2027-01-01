@@ -88,6 +88,10 @@ pub struct Showing {
     /// The program is a compiled component, which is run by the runner in the pool (`RUNNER_PATH`): a policy may not let it change that
     /// either, wherever the component itself lies (on a stick too).
     pub runner: bool,
+    /// Of a `.wasm` (a plain component, translated and then run): what is pinned in the place of the runner's hash (`wasm_run::pin`), and the
+    /// files of the pool that are the runner and the translator, which a policy may not let it change either.
+    pub pin: Option<Hash>,
+    pub tools: Vec<String>,
     paths: Vec<Shown>,
     /// The libraries read from where a path says, each with its place among
     /// those of the start. One that is not here is from the owner's list.
@@ -246,6 +250,8 @@ impl Jobs {
             from_key: String::new(),
             program: None,
             runner: false,
+            pin: None,
+            tools: Vec::new(),
             paths: Vec::new(),
             libraries: Vec::new(),
             interrupts,
@@ -304,9 +310,11 @@ impl Jobs {
         // gives itself more the next time. By where each is, not by how it was
         // typed.
         let libraries = showing.libraries.iter().filter(|(_, shown)| shown.pool).map(|(_, shown)| ("one of its libraries", &shown.path));
-        let runner = showing.runner.then(|| String::from(super::RUNNER_PATH));
+        // The runner of a compiled component is a fixed file; the runner and translator of a `.wasm` are those of this Nacre in the pool.
+        let runner = (showing.runner && showing.pin.is_none()).then(|| String::from(super::RUNNER_PATH));
         let own = [("the policy file itself", &showing.policy), ("the program itself", &showing.program), ("the WebAssembly runner", &runner)];
-        for (what, file) in own.into_iter().filter_map(|(what, file)| Some((what, file.as_ref()?))).chain(libraries) {
+        let tools = showing.tools.iter().map(|path| ("the WebAssembly runner or translator", path));
+        for (what, file) in own.into_iter().filter_map(|(what, file)| Some((what, file.as_ref()?))).chain(libraries).chain(tools) {
             if showing.paths.iter().any(|shown| shown.write && shown.pool && reaches(&shown.path, file)) {
                 return Err(self.cannot(format_args!("refused: with this policy the program could change {what}")));
             }
@@ -330,7 +338,8 @@ impl Jobs {
             reach_text.push('\n');
         }
         let reach = nacre_linker::list::hash(reach_text.as_bytes());
-        let runner = if showing.runner { self.runner_read.map(|(_, hash, _)| hash) } else { None };
+        // A `.wasm` pins the one value of its runner and translator; a compiled component the hash of the runner file that was read.
+        let runner = if showing.runner { showing.pin.or(self.runner_read.map(|(_, hash, _)| hash)) } else { None };
         let mut notes = String::new();
         if let Some(allowing) = showing.allow.take() {
             let allowing = Allowing { libs: libs.clone(), runner, reach, ..allowing };
