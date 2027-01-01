@@ -9,6 +9,7 @@ use libfuzzer_sys::fuzz_target;
 use nacre_nts::ke::{self, COOKIE_MOST, COOKIES_MOST, Refused};
 
 fuzz_target!(|data: &[u8]| {
+    let _ = nacre_nts::cert::validity(data);
     let got = ke::answer(data);
     if let Ok(answer) = &got {
         assert!(!answer.cookies.is_empty() && answer.cookies.len() <= COOKIES_MOST);

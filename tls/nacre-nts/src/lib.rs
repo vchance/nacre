@@ -21,6 +21,7 @@
 
 extern crate alloc;
 
+pub mod cert;
 pub mod ke;
 pub mod ntp;
 pub mod policy;
