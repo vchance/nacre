@@ -16530,9 +16530,14 @@ class Whole(str):
     what ends it is not the start of a longer one (`code 1` in `code 126`)."""
 
 
+# What may stand before a `Whole` line: no letter or digit, but for the end of a
+# colour code of the shell (ESC [ 0 m, ESC [ 91 m, ESC [ 1;32 m).
+WHOLE_BEFORE = r"(?:(?<![0-9A-Za-z])|(?<=\x1b\[[0-9]m)|(?<=\x1b\[[0-9]{2}m)|(?<=\x1b\[[0-9];[0-9]{2}m))"
+
+
 def find_whole(text, want, start=0):
     """The end of `want` (a `Whole`) in `text` from `start` where it stands alone, or -1."""
-    match = re.compile(r"(?<![0-9A-Za-z])" + re.escape(want) + r"(?![0-9A-Za-z])").search(text, start)
+    match = re.compile(WHOLE_BEFORE + re.escape(want) + r"(?![0-9A-Za-z])").search(text, start)
     return match.end() if match else -1
 
 
