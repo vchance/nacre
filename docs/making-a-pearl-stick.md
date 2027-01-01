@@ -151,15 +151,20 @@ The kernel's `BUILD.txt` says the image check passed. Both artifacts are kept th
 **Prepare two things first**, in the folder `pearl/`:
 
 - `pearl/NACRE.CFG`: the options file of the laptop's earlier boot stick. Copy it from that stick's `EFI/BOOT/NACRE.CFG` **before that stick is unplugged** and
-  before the spare one is put in (`cp /Volumes/STICKNAME/EFI/BOOT/NACRE.CFG pearl/NACRE.CFG`; the name is in `diskutil list`). It must hold the lines the
-  laptop needs to start with its keyboard (for example `usb-keyboard=N`, N the keyboard's port) and nothing else; a line the laptop does not need is left out.
-  Without the keyboard line the boot shows no typing (`x86-full-pearl-boot` shows that the option is read only from this file).
+  before the spare one is put in (`cp /Volumes/STICKNAME/EFI/BOOT/NACRE.CFG pearl/NACRE.CFG`; the name is in `diskutil list`). Copy it **unchanged**: it
+  worked on the earlier stick, which is the best reason to leave every line of it alone (do not trim it; the laptop's own keyboard needs no option, and a line the
+  drive or the ports need would be lost). The program puts it where the kernel reads it (`x86-full-pearl-boot` shows that an option is read only from there).
 - `pearl/files`: a folder whose files are put into the Pearl pool of the new stick, to be read back. Make it with `mkdir pearl/files` and
   `echo "a file of the Pearl stick" > pearl/files/hello.txt` (step 4 reads `hello.txt`), and a few small files more if wanted.
 
 **Unplug every other external disk and stick**: the boot sticks made before, and the large external drive. Plug in only the spare stick (nothing on it
 matters: it is erased). **If the Mac says "The disk you inserted was not readable by this computer" with Initialize, Ignore or Eject: choose Ignore or Eject, never
 Initialize** (Initialize erases it, and is not what this program does).
+
+**A dry run first** (nothing is written), with a spare stick that the Mac mounts when it is put in (one with a volume on it; an empty stick has nothing to
+mount, and the program then rightly asks its question). Leave it mounted and run the command below; it must refuse, saying that something of the disk is
+mounted or busy, and write nothing. That shows on the real Mac that the mounted test works (`mount` names the stick as `/dev/diskN...`). If it asks the
+question instead, type nothing and tell the maintainers. Then unmount it (`diskutil unmountDisk /dev/diskN`) and run it for real.
 
     diskutil list external physical                       # the stick, as the system names it: /dev/diskN, its size, its partitions
     diskutil unmountDisk /dev/diskN                        # if anything of it is mounted
@@ -178,10 +183,6 @@ anything but a terminal (a piped line). **Then it shows**, and asks for one type
       GPT partition 1: ...
     Everything on it will be erased. It will become: a boot partition of 64 MiB and a Pearl partition of 29.7 GiB.
     To go on, type exactly:  disk4 29.8 GiB ERASE
-
-**A dry run first** (nothing is written): put the spare stick in and leave it mounted, and run the same command; it must refuse, saying that something of the
-disk is mounted or busy, and write nothing. That shows on the real Mac that the mounted test works (`mount` must name the stick as `/dev/diskN...`); if it asks the
-question instead, type nothing and tell the maintainers. Then unmount it (`diskutil unmountDisk /dev/diskN`) and run it for real.
 
 **Compare** the name, the size and the model with the stick in the hand (and with `diskutil list`), and with what was unplugged: if any of them is not
 the spare stick, type nothing. The line has to be typed whole; anything else writes nothing. If the stick already holds a Pearl partition the program says so
@@ -234,7 +235,7 @@ Nothing of the stick is mounted or written by these commands. Unmount the boot v
     pearl/tool/nacre-fs check pearl/after.img            # the Pearl partition of a whole-disk copy is read: clean, no errors
     pearl/tool/nacre-fs ls pearl/after.img
     pearl/tool/nacre-fs cat pearl/after.img t1.bin | wc -c           # the size `files` showed for BIG on the laptop
-    cmp <(head -c 20 20 12 61 79 80 81 701 33 98 100 204 250 395 398 399 400 702(65*1024*1024)) pearl/before.img) <(head -c 20 20 12 61 79 80 81 701 33 98 100 204 250 395 398 399 400 702(65*1024*1024)) pearl/after.img)    # the table and the boot partition (1 MiB and 64 MiB)
+    cmp <(head -c 68157440 pearl/before.img) <(head -c 68157440 pearl/after.img)    # the table and the boot partition (1 MiB and 64 MiB: 65 MiB)
     cmp <(tail -c 1048576 pearl/before.img) <(tail -c 1048576 pearl/after.img)    # and the last mebibyte (the second table)
 
 If the two copies differ in the first 65 MiB, that is not yet a fault of Nacre: the Mac may have written the boot volume between the stick being put
