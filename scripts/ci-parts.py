@@ -37,7 +37,7 @@ HOST_MORE = {
     "fs": ["cargo build -p nacre-fs --lib --no-default-features"],
     "files": ["cargo build -p nacre-files --lib"],
     # docs/design-usb.md stage U5: a fake stick and a hostile one, write build.
-    "usb": ["cargo test -p nacre-usbstor --features write"],
+    "usb": ["cargo test -p nacre-usbstor --features write", "cargo test -p nacre-usbstor --features write,strict-attention in_the_strict_build"],
     "rest": [
         # docs/design-nvme.md 5.2: the command gate is tested in both builds.
         "cargo test -p nacre-nvme --features write",

@@ -2632,9 +2632,9 @@ fn a_change_whose_checkpoint_failed_is_not_untouched() {
     let mut rig = Rig { service, buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None, kind: TimeKind::Unknown };
     let s = rig.open(Rights::ALL).unwrap();
     assert!(rig.service.untouched());
-    rig.ok(s, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine");
+    // One request that changes and checkpoints: no tick sees the change between (a `SYNC` is ticked first, and would pass without the latch).
     rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
-    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    assert_eq!(rig.call(s, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine").0, status::FAILED);
     rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
     assert!(!rig.service.untouched(), "a lost change looked untouched");
 }

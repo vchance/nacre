@@ -7313,6 +7313,16 @@ def run_pearl_open(machine, name, log, timeout):
     """`run_pearl_read` on `full-pearl`, whose stick service may write, left idle past the clean-up's minute: the stick is served writable (the
     flush passed, root pinned a writable range) and the whole image is byte for byte as it was."""
     said, problems = run_pearl_read(machine, name, log, timeout)
+    # The image check of this build is made on its own kernel (it is what would be made of a stick's image): the marks of the write build, none
+    # of the FAT writer's, the make program's or the table writer's, and the gate lines exactly once.
+    try:
+        spec = importlib.util.spec_from_file_location("laptop_stick", os.path.join(ROOT, "scripts", "laptop-stick.py"))
+        stick_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stick_tool)
+        with open(in_nvme_target(X86_KERNEL, machine["kernel"]), "rb") as f:
+            stick_tool.check_pearl_image(f.read(), sys.modules[__name__])
+    except Exception as error:
+        problems.append(f"the image check of the Pearl write build refused its own kernel: {error}")
     if "files: the stick flushed: the pool is opened for writing" not in said:
         problems.append("the stick's file service did not open the pool for writing")
     for line in ("served read only", "the stick has no flush", "the stick did not flush"):
