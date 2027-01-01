@@ -449,8 +449,8 @@ libraries named by path, a `runner SHA-256` line for a component, the volumes an
 |---|---|---|
 | The `.wasm` | **Yes**, as the program (its bytes are what `policy allow` hashed) | it is what the person read and agreed to |
 | The runner (`runner SHA-256`) | **Yes**, as for any component | it holds the rights and runs the code |
-| The translator | **No** | it holds no rights; a wrong output is bounded by 3.4 and the rights are the policy's |
-| The translation's result | **No** | it is a function of (file, translator). Pinning it would force a new yes every time the store is emptied or the translator changes, and would protect nothing the runner's pin does not |
+| The translator | **Yes, T4 (the owner's decision after this text was first written)**, with the runner, as one value | the entry names and pins what is really started: a changed translator is a changed start |
+| The translation's result | **Through its key**: the kept copy that starts is the one made by exactly that translator from exactly that `.wasm` (the store's key, and the copy's size and SHA-256 as the list says; else it is made again), checked after the pin in the same start | it is a function of (file, translator), so pinning both pins it |
 
 **A new Nacre version means a new runner, hence a new yes** (today's behaviour for a component: "nothing is loosened", **[R]**
 section 12). The translation is done again **silently** (one line, the first-start line of section 4), because it carries no right.
