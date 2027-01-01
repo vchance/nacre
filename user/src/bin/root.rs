@@ -53,6 +53,15 @@ user::program!(main);
 /// 16 KiB, a supervisor it starts 64 KiB.
 static STACK: AtomicU64 = AtomicU64::new(STACK_PAGES);
 
+/// The deepest this program's first stack has been at the places that check it (`check_stack`), in bytes.
+static HIGH: AtomicU64 = AtomicU64::new(0);
+
+/// Says, once, the deepest use of the stack so far (the matrix reads it: `root: stack: N of M bytes`). Called where the
+/// shell starts, so that one line says it for a boot, not one per step.
+fn say_stack() {
+    println!("root: stack: {} of {} bytes used at the deepest so far", HIGH.load(Relaxed), STACK.load(Relaxed) * 4096);
+}
+
 /// Says, once, that an eighth or less of this program's first stack was left
 /// at the deepest, which fails a boot of the matrix before the stack is full.
 #[inline(never)]
@@ -60,13 +69,7 @@ fn check_stack() {
     static SAID: AtomicBool = AtomicBool::new(false);
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
-    // Each new kibibyte of depth above half of the stack is said once, so that a log shows the highest use of the boot by
-    // the places that call this (not a failure, and nothing for a program that stays shallow).
-    static HIGH: AtomicU64 = AtomicU64::new(0);
-    if used > pages * 4096 / 2 && used / 1024 > HIGH.load(Relaxed) {
-        HIGH.store(used / 1024, Relaxed);
-        println!("root: stack: {used} of {} bytes used at the deepest so far", pages * 4096);
-    }
+    HIGH.fetch_max(used as u64, Relaxed);
     if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {
         println!("root: WRONG: {used} of {} bytes of the stack have been used", pages * 4096);
     }
@@ -1309,6 +1312,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // `log`, `tls` and `time` are the shell's alone from here.
     forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls", "time"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
+    say_stack();
     check_stack();
     // The shell is the last of the boot.
     BOOTED.store(true, Relaxed);
@@ -1507,6 +1511,7 @@ const USBROOT_PAGES: usize = 7168;
 
 /// This program as the USB supervisor: until USB is given up.
 #[cfg(not(feature = "usb-report"))]
+#[inline(never)]
 fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
     use user::link::usb as wire;
     usb::serve(
@@ -1620,6 +1625,7 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
 /// The console and the shell; with a `full` kernel the disk, the file
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
+#[inline(never)]
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
     #[cfg(feature = "usb-crash-test")]
     supervise_storage::set_off_fault(boot.image("options"));
@@ -1957,6 +1963,7 @@ const LONGEST_PAUSE: u64 = 100_000_000;
 /// service on the data partition.
 /// `terminal` holds something when the client is to be the shell,
 /// which takes it.
+#[inline(never)]
 fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static str> {
     // The NVMe driver's endpoint, until the drive has been shut down: when
     // something fails on the way, the drive is still shut down before this
@@ -1992,6 +1999,7 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     result
 }
 
+#[inline(never)]
 fn virtio_steps(
     boot: &Boot,
     asked: &mut Option<u64>,
@@ -2380,6 +2388,7 @@ const NET_PATIENCE: u64 = 60_000_000_000;
 /// With `shell`, the endpoint `net` is to serve, all of this goes to a
 /// supervisor of its own (`docs/design-shell-net.md`), and it returns once that
 /// has taken it.
+#[inline(never)]
 fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
     if network_driver(boot) == "igb" {
         let device = claim_igb(CONTROL_SLOT as u64)?;
