@@ -567,6 +567,14 @@ pub struct FileDevice {
     raw: bool,
 }
 
+/// Whether a failed flush only says that a raw disk does not take the call
+/// (`ENOTTY`, or `ENOTSUP`): that passes. Any other error, an I/O error or a
+/// disk that is gone, does not.
+#[cfg(feature = "std")]
+pub fn flush_not_taken(raw: bool, error: &std::io::Error) -> bool {
+    raw && matches!(error.raw_os_error(), Some(25) | Some(45))
+}
+
 /// Whether `file` is a character device.
 #[cfg(feature = "std")]
 fn is_raw(file: &std::fs::File) -> bool {
@@ -658,7 +666,7 @@ impl BlockDevice for FileDevice {
         match self.file.sync_data() {
             Ok(()) => Ok(()),
             // A raw disk does not take the call; what is read from it is from the disk.
-            Err(_) if self.raw => Ok(()),
+            Err(e) if flush_not_taken(self.raw, &e) => Ok(()),
             Err(_) => Err(DeviceError::Gone),
         }
     }

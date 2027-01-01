@@ -642,3 +642,29 @@ fn what_can_be_known_beforehand_is_checked_before_anything_is_erased() {
     // Sizes that would overflow.
     assert_eq!(plan(1 << 40, 512, Some(u64::MAX), None), Err(Refusal::EspTooLarge(512)));
 }
+
+#[test]
+fn only_not_supported_passes_as_the_answer_to_a_flush_of_a_raw_disk() {
+    use nacre_fs::device::flush_not_taken;
+    let error = |n: i32| std::io::Error::from_raw_os_error(n);
+    assert!(flush_not_taken(true, &error(25)), "ENOTTY");
+    assert!(flush_not_taken(true, &error(45)), "ENOTSUP");
+    for other in [5, 6, 16, 19] {
+        assert!(!flush_not_taken(true, &error(other)), "errno {other}");
+    }
+    // A disk that is not raw is never excused.
+    assert!(!flush_not_taken(false, &error(25)));
+    assert!(!flush_not_taken(true, &std::io::Error::other("no number")));
+}
+
+#[test]
+fn a_disk_that_cannot_be_opened_is_refused_with_words_that_are_true() {
+    let mut o = Options::new(PathBuf::from("/nonexistent/disk"), vec![1]);
+    o.device = true;
+    o.terminal = true;
+    o.probe = Probe { removable: Some(true), usb: Some(true), block: Some(512), bytes: Some(1 << 30), mounted: Some(false) };
+    let refused = make(&o, &mut no_question);
+    assert!(matches!(refused, Err(MakeError::Refused(_))), "{refused:?}");
+    let text = MakeError::Refused(Refusal::Busy).to_string();
+    assert!(text.contains("Nothing was written") && text.contains("Eject"), "{text}");
+}

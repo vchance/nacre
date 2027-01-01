@@ -62,6 +62,10 @@ pub enum Refusal {
     /// Something on the target is mounted or in use, or it is not known not
     /// to be.
     Mounted,
+    /// The system says the disk is busy: the open was refused and nothing was written.
+    Busy,
+    /// The target could not be looked at or opened, before anything was written.
+    Open(String),
     /// An image file of that name exists, and `--overwrite` was not given.
     Exists,
     /// It holds an EFI system partition, an `EFI` folder or `NACRE.CFG`: a
@@ -99,6 +103,11 @@ impl std::fmt::Display for Refusal {
             Refusal::NotATerminal => f.write_str("a device is made only with the line typed at a terminal, not piped"),
             Refusal::NoDevices => f.write_str("devices are made on Linux and macOS only (an image file anywhere)"),
             Refusal::Mounted => f.write_str("something on it is mounted or in use, or that could not be told"),
+            Refusal::Busy => f.write_str(
+                "the system says the disk is busy, which it is when something of it is mounted or open (macOS mounts a stick when it is put in). \
+Nothing was written. Eject it the way Finder or Disk Utility does (not pulling it out), or unmount it, and start again",
+            ),
+            Refusal::Open(why) => write!(f, "it could not be opened: {why}. Nothing was written"),
             Refusal::Exists => f.write_str("the image file exists; say --overwrite to make it again"),
             Refusal::HasEfi(lines) => write!(
                 f,
@@ -161,6 +170,15 @@ impl From<Refusal> for MakeError {
     fn from(why: Refusal) -> Self {
         MakeError::Refused(why)
     }
+}
+
+/// An error before the first write: a refusal, in words that are true (nothing was written).
+fn not_begun(e: std::io::Error) -> MakeError {
+    if e.raw_os_error() == Some(16) { Refusal::Busy.into() } else { Refusal::Open(e.to_string()).into() }
+}
+
+fn pre<T>(result: std::io::Result<T>) -> Result<T, MakeError> {
+    result.map_err(not_begun)
 }
 
 fn io<T>(result: std::io::Result<T>) -> Result<T, MakeError> {
@@ -245,10 +263,9 @@ impl Device for Disk {
     fn flush(&mut self) -> Result<(), Fault> {
         match self.file.sync_all() {
             Ok(()) => Ok(()),
-            // A raw disk has no cache of the system to flush; what the device itself
-            // holds is not asked for by a call it does not take, and what is read back
-            // after is from the raw disk.
-            Err(_) if self.raw => self.file.sync_data().or(Ok(())),
+            // Only "this call is not taken" of a raw disk passes (`flush_not_taken`); the
+            // stick's own cache is not flushed then, which the program says.
+            Err(e) if crate::device::flush_not_taken(self.raw, &e) => Ok(()),
             Err(_) => Err(Fault),
         }
     }
@@ -1042,11 +1059,11 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !o.device => false,
-        Err(e) => return Err(MakeError::Failed(format!("{}: {e}", o.target.display()))),
+        Err(e) => return Err(not_begun(e)),
     };
     // Open once. Everything after is through this handle.
     let file = if o.device {
-        io(open_device(&o.target))?
+        pre(open_device(&o.target))?
     } else {
         if existed && !o.overwrite {
             return Err(Refusal::Exists.into());
@@ -1062,20 +1079,20 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
         if !existed {
             open.create_new(true);
         }
-        let file = io(open.open(&o.target))?;
+        let file = pre(open.open(&o.target))?;
         if !existed {
-            io(file.set_len(size))?;
+            pre(file.set_len(size))?;
         }
         file
     };
-    kind_allowed(kind_of(&io(file.metadata())?), o.device)?;
+    kind_allowed(kind_of(&pre(file.metadata())?), o.device)?;
     let block = if o.device { o.probe.block.unwrap_or(0) } else { o.block };
     if block != 512 && block != 4096 {
         let why = if o.device { Refusal::Unreadable("the block size of the disk is not known".into()) } else { Refusal::Block };
         return Err(why.into());
     }
     let said = if o.device { o.probe.bytes } else { None };
-    let mut disk = io(Disk::new(file, block, said))?;
+    let mut disk = pre(Disk::new(file, block, said))?;
     let name = o.target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let facts = Facts {
         name: plain(name.strip_prefix('r').filter(|_| o.device && cfg!(target_os = "macos")).unwrap_or(&name)),
@@ -1127,7 +1144,7 @@ pub fn make(o: &Options, ask: &mut dyn FnMut(&str) -> String) -> Result<Done, Ma
         // Once more, through the same handle, and asking the system again:
         // what was shown is what is there.
         let now = if o.device { o.reprobe.map_or(o.probe, |probe| probe(&o.target)) } else { Probe::default() };
-        let mut bytes = io(disk.file.seek(SeekFrom::End(0)))?;
+        let mut bytes = pre(disk.file.seek(SeekFrom::End(0)))?;
         if bytes == 0 && o.device {
             // What the system says now, not what it said before.
             bytes = now.bytes.unwrap_or(0);
@@ -1321,6 +1338,23 @@ pub fn raw_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// macOS: has the system eject exactly the disk that was confirmed, which empties its
+/// cache and keeps the system from mounting the new boot volume and writing to it.
+/// The disk is looked at again first: it must be what was shown.
+fn eject(disk: &Path, confirmed: Probe) -> Result<(), String> {
+    let now = probe_system(disk);
+    // What it holds and whether it is mounted have changed; what the disk is has not.
+    let same = (now.bytes, now.block, now.removable, now.usb) == (confirmed.bytes, confirmed.block, confirmed.removable, confirmed.usb);
+    if !same || confirmed.bytes.is_none() {
+        return Err("the disk is not what was confirmed any more, so nothing is ejected".to_string());
+    }
+    match std::process::Command::new("diskutil").arg("eject").arg(disk).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(e) => Err(format!("`diskutil` did not run: {e}")),
+    }
+}
+
 /// Runs `mkstick` with the arguments after the target, asking on the terminal.
 pub fn command(target: &str, flags: &[String]) -> Result<bool, String> {
     let mut o = Options::new(PathBuf::from(target), Vec::new());
@@ -1369,12 +1403,22 @@ pub fn command(target: &str, flags: &[String]) -> Result<bool, String> {
     };
     match make(&o, &mut ask) {
         Ok(done) => {
+            let what = if o.device && cfg!(target_os = "macos") { "written and read back" } else { "finished and read back" };
             println!(
-                "{target}: finished and read back. Boot partition {}, Pearl partition {} ({} files put in).",
+                "{target}: {what}. Boot partition {}, Pearl partition {} ({} files put in).",
                 size_text(done.plan.esp.1 * done.plan.block as u64),
                 size_text(done.plan.pearl.1 * done.plan.block as u64),
                 done.files
             );
+            if o.device && cfg!(target_os = "macos") {
+                // The program cannot ask the stick to empty its own cache (that call needs `unsafe`).
+                match eject(&std::fs::canonicalize(target).map_err(|e| format!("{target}: {e}"))?, o.probe) {
+                    Ok(()) => println!("Ejected: finished, you can pull it out."),
+                    Err(why) => println!(
+                        "NOT ejected ({why}). Eject it before you pull it out (`diskutil eject {target}`): until then, what the stick holds in its own cache may not be on it."
+                    ),
+                }
+            }
             Ok(true)
         }
         Err(e) => Err(format!("{target}: {e}")),

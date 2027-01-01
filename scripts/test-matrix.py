@@ -7240,6 +7240,7 @@ def run_made_stick(machine, name, log, timeout):
     if after[0] != before[0] and after[1] == before[1] and after[2] == before[2]:
         problems.append("the booted stick was written outside its two partitions")
     os.remove(disk)
+    os.remove(variables)
     return said + text, problems
 
 

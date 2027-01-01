@@ -69,6 +69,8 @@ jobs:
       matrix:
         part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/6","2/6","3/6","4/6","5/6","6/6"]' || '["1/1"]') }}
     needs: placement
+    # The device test is its own job: no matrix machine has that name.
+    if: inputs.only != '=stick-device'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 120
     steps:

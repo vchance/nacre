@@ -72,9 +72,28 @@ disk until the MBR is there, and a failed read-back leaves none.
 
 The read-back is from the disk and not the system's cache: on Linux the device's
 cached pages are dropped first (`blockdev --flushbufs`, and a failure of it is a
-failure), on macOS the raw disk has no cache. What it does not prove: that a stick
+failure), on macOS the raw disk has no cache of the system. What it does not prove: that a stick
 that lies about its size or remaps blocks keeps them; the files put in with
 `--pearl-dir` are not compared with the host's.
+
+### What is not assured on macOS
+
+On macOS the program cannot ask the stick to empty its own write cache: that call
+(`DKIOCSYNCHRONIZE`) needs `unsafe`, which this crate does not have, and the raw disk does not
+take the flush of a file (only that one answer, "not supported", passes; any other error
+fails the make). So "flushed" above holds on Linux as far as the stick obeys a flush, and **not
+on macOS**. There, when the make is done the program looks at the disk again (it must be the
+one confirmed: size, block size, removable, USB) and has the system eject exactly that disk
+(`diskutil eject /dev/diskN`), which empties the cache and keeps macOS from mounting the new
+boot volume and writing files of its own to it. It says "Ejected: finished, you can pull it
+out" only if that worked; otherwise it says "written and read back" and "NOT ejected", and the
+stick is to be ejected before it is pulled out. **A stick pulled before that word may hold the
+protective MBR and have lost earlier blocks**, even after the read-back. The same goes for a
+stick that macOS mounted before the program ended: it may have written its own files on the boot
+volume, so "read back" is true of the moment before only.
+
+A disk that the system says is busy is refused before anything is written, with words that say
+so (eject it the way Finder or Disk Utility does, or unmount it, and start again).
 
 ## What is tested, and where
 

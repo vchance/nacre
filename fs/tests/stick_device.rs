@@ -30,6 +30,11 @@ fn a_virtual_disk_is_refused_as_it_is_and_made_when_the_system_is_told_it_is_a_s
     o.esp_mib = Some(36);
     o.probe = real;
     o.terminal = true;
+    if cfg!(target_os = "macos") {
+        // Which error a flush of the raw disk gives, said once in the log.
+        let raw = std::fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
+        eprintln!("flush of the raw disk: {:?}", raw.sync_all().map_err(|e| e.raw_os_error()));
+    }
     // As the system reports it, this is no USB stick.
     let refused = make(&o, &mut |_| panic!("no question is asked of a disk that is refused"));
     assert_eq!(refused, Err(MakeError::Refused(Refusal::NotRemovable)), "{real:?}");
@@ -57,8 +62,8 @@ fn a_virtual_disk_is_refused_as_it_is_and_made_when_the_system_is_told_it_is_a_s
     drop(disk);
     // And it is not made again.
     let again = make(&o, &mut |_| panic!("no question: there is something it boots from"));
-    // On macOS the system may have mounted the new boot volume by now (the disk is then busy, which is a refusal
-    // too, and is said so): either way nothing is written.
-    let busy = matches!(&again, Err(MakeError::Failed(why)) if why.contains("busy"));
+    // On macOS the system may have mounted the new boot volume by now: the disk is then busy, which is a
+    // refusal of its own. On Linux nothing mounts the disk, so only the refusal for what it holds can come.
+    let busy = cfg!(target_os = "macos") && matches!(&again, Err(MakeError::Refused(Refusal::Busy)));
     assert!(busy || matches!(again, Err(MakeError::Refused(Refusal::HasEfi(_)))), "{again:?}");
 }
