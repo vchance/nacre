@@ -274,6 +274,38 @@ fn what_compare_notes_in_a_transaction_counts_against_its_limit() {
 }
 
 #[test]
+fn a_page_stored_before_the_grant_and_written_back_after_it_is_noted() {
+    let (mut rig, shell, inside, _) = folders();
+    let a = rig.sync(shell);
+    let file = rig.lookup(shell, inside, "kept");
+    let map = rig.ok(shell, op::MAP, [file, 1, 0, 4096], &[]).0[0];
+    rig.ok(shell, op::MAP_STORE, [map, 0, 0, 1], b"K");
+    let (number, _) = rig.derive(shell, inside, WRITING, false);
+    rig.ok(shell, op::WRITE_BACK | DURABLE, [map, 0, 0, 4096], &[]);
+    let (status, one, _, _) = rig.compare_once(shell, (a, 0), (Some("in"), Some("in")), "kept", ONLY);
+    assert_eq!((status, one.len()), (status::OK, 1));
+    assert_ne!(one[0].1.unwrap().changed, one[0].2.unwrap().changed);
+    let filter = rig.underive(shell, number).unwrap();
+    assert!(filter.may(changes::object_key(one[0].2.unwrap().object)));
+}
+
+#[test]
+fn a_compare_out_of_drive_reads_answers_one_name_and_goes_on() {
+    let options = FormatOptions { pool: *b"compare pool !!!", ..FormatOptions::default() };
+    let fs = Fs::format(MemDevice::new(16 << 10), options).unwrap();
+    let config = Config { list_reads: 0, ..Config::F3 };
+    let mut rig = Rig { service: Service::new(fs, config), buffer: vec![0; BUFFER], now: 1_000_000_000 };
+    let shell = rig.open(0x1_0000 | u64::from(Rights::ALL.0));
+    let a = rig.sync(shell);
+    for name in ["one", "two", "three"] {
+        let file = rig.create(shell, ROOT_HANDLE, 0, name, kind::FILE);
+        rig.release(shell, file);
+    }
+    let (names, requests) = rig.compare(shell, (a, 0), "");
+    assert_eq!((names.len(), requests), (3, 3));
+}
+
+#[test]
 fn every_way_of_changing_a_file_is_noted() {
     let (mut rig, shell, inside, _) = folders();
     let a = rig.sync(shell);

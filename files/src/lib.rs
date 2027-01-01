@@ -21,3 +21,4 @@ pub mod open;
 pub mod proto;
 pub mod report;
 pub mod service;
+pub mod undo;
