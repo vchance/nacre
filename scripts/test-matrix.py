@@ -7891,13 +7891,13 @@ def run_pearl_eject(machine, name, log, timeout):
 
 # PS4 (c), the first writing boot (docs/design-pearl-sticks.md 7.1): the `full-pearl` kernel writes a Pearl stick. A file goes to it from the pool, a folder
 # is made, a file is renamed and one removed; the stick is written slowly (64 KiB a second), so that `eject` has changes to make durable and the
-# quiesce takes several rounds of root's (the USB supervisor goes on meanwhile); after the eject the stick is not served until it was pulled;
+# quiesce is asked again after Ctrl-C (the rounds themselves: stick/tests/quiesce_rounds.rs); after the eject the stick is not served until it was pulled;
 # plugged in again it holds what was done, and the image passes `nacre-fs check`. Not in this boot: the check of "last written by another start",
 # a stick pulled in the middle of a write ((d)), `xhci` killed, and a FAT stick's refusal.
 def pearl_write_machine():
     machine = full_stick_machine("x86-full-pearl-write", "fullpearl", "")
     return dict(machine, runner=run_pearl_write, timeout=600,
-                note="`full-pearl`: copy to a Pearl stick, a folder made, a file renamed and one removed; eject makes it durable (slow stick: several rounds); "
+                note="`full-pearl`: copy to a Pearl stick, a folder made, a file renamed and one removed; eject makes it durable (slow stick); "
                      "plugged in again it holds the changes, and the image checks clean")
 
 
@@ -8041,8 +8041,10 @@ def run_pearl_write(machine, name, log, timeout):
             dirty(volume)
             mark = len(output())
             serial(f"eject {said}\r")
-            # Root says once that it is still waiting: the quiesce took more than one round, and the supervisor went on meanwhile.
-            until(r"root: usb: port [\d.]+: the stick's file service is still making its changes durable; the supervisor goes on meanwhile$")
+            # Whether root had to wait (a "still making its changes durable" line) is not asked: nothing a shell does leaves the pool with anything
+            # not durable (each command is durable when it answers, and a copy that is stopped has flushed what it wrote), so the quiesce here is
+            # one round. The rounds are the host test `stick/tests/quiesce_rounds.rs`; what the keys do is what this boot shows.
+            time.sleep(0.2)
             serial("\x03")
             time.sleep(2.5)
             # The first `eject` may have finished before the key was typed (then the stick is gone: "no volume") or have been stopped (then this one
@@ -8060,7 +8062,7 @@ def run_pearl_write(machine, name, log, timeout):
             dirty(volume)
             mark = len(output())
             serial("off\r")
-            until(r"root: usb: port [\d.]+: the stick's file service is still making its changes durable; the supervisor goes on meanwhile$", 2)
+            time.sleep(0.2)
             serial("\x03")
             time.sleep(2.5)
             serial("off\r")

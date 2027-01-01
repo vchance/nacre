@@ -82,11 +82,7 @@ const OFTEN: [nacre_supervise::usbstick::Often; 2] = [
 #[cfg(feature = "stick-save")]
 const HEAR_NS: u64 = 120_000_000_000;
 
-/// How long root gives a file service to make its stick safe, in all. Each pass of the supervisor waits for the answer for [`QUIESCE_ROUND_NS`] at
-/// most and then goes on supervising (`xhci`, the keyboard, the network adapter); the next pass asks again, which the service answers once its
-/// checkpoint is done (a repeated quiesce is safe: it makes durable what the pool holds).
-const QUIESCE_NS: u64 = 20_000_000_000;
-const QUIESCE_ROUND_NS: u64 = 300_000_000;
+use nacre_stick::pearl::{after_busy, AfterBusy, QUIESCE_ROUND_NS};
 
 /// Where an eject of the served stick stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -538,15 +534,17 @@ impl Reports {
         let generation = if again { 0 } else { nacre_files::attach::first_generation(running.pearl_instance) };
         let mut found = quiesce(grants, generation);
         if matches!(found, Quiesce::Busy) {
-            if first {
-                println!("root: usb: port {place}: the stick's file service is still making its changes durable; the supervisor goes on meanwhile");
+            match after_busy(started, clock(), first) {
+                AfterBusy::Again { say } => {
+                    if say {
+                        println!("root: usb: port {place}: the stick's file service is still making its changes durable; the supervisor goes on meanwhile");
+                    }
+                    // The service is in a checkpoint: the supervisor goes on with the rest and asks again at its next pass.
+                    self.eject = Eject::Asked { started, again };
+                    return false;
+                }
+                AfterBusy::GiveUp => found = Quiesce::Failed,
             }
-            if clock().saturating_sub(started) < QUIESCE_NS {
-                // The service is in a checkpoint: the supervisor goes on with the rest and asks again at its next pass.
-                self.eject = Eject::Asked { started, again };
-                return false;
-            }
-            found = Quiesce::Failed;
         }
         let (status, lost, end) = match found {
             Quiesce::Busy => unreachable!(),
