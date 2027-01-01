@@ -184,7 +184,7 @@ fn every_kind_of_difference_is_answered_and_nothing_else() {
     assert_eq!((status, one.len(), more), (status::OK, 1, false));
     assert_eq!(one[0].1, one[0].2);
     let (status, one, _, _) = rig.compare_once(shell, (a, 0), (Some("in"), Some("in")), "nothing", ONLY);
-    assert_eq!((status, one[..].first().map(|n| (n.1, n.2))), (status::OK, Some((None, None))));
+    assert_eq!((status, one.len()), (status::OK, 0), "a name that neither side has");
     // A side with no path, and one with no folder at it.
     let (status, names, _, _) = rig.compare_once(shell, (a, b), (None, Some("in/sub")), "", 0);
     assert_eq!((status, names.len()), (status::OK, 1));
