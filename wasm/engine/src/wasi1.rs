@@ -626,6 +626,9 @@ impl Host {
         m.iovecs(iovs, count)?;
         m.get(out, 4)?;
         let f = self.fd(fd)?;
+        if matches!(f.kind, Kind::Output | Kind::Error) {
+            return Err(e::BADF);
+        }
         f.need(r::FD_READ)?;
         let mut total: u32 = 0;
         match f.kind {
@@ -686,6 +689,9 @@ impl Host {
         m.iovecs(iovs, count)?;
         m.get(out, 4)?;
         let f = self.fd(fd)?;
+        if f.kind == Kind::Input {
+            return Err(e::BADF);
+        }
         f.need(r::FD_WRITE)?;
         let (append, start) = (f.append, f.pos);
         let mut total: u32 = 0;
