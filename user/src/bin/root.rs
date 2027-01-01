@@ -55,13 +55,15 @@ static STACK: AtomicU64 = AtomicU64::new(STACK_PAGES);
 
 /// Says, once, that an eighth or less of this program's first stack was left
 /// at the deepest, which fails a boot of the matrix before the stack is full.
+#[inline(never)]
 fn check_stack() {
     static SAID: AtomicBool = AtomicBool::new(false);
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
-    // Each new kibibyte of depth is said once, so that a log shows the highest use of the boot (not a failure).
+    // Each new kibibyte of depth above half of the stack is said once, so that a log shows the highest use of the boot by
+    // the places that call this (not a failure, and nothing for a program that stays shallow).
     static HIGH: AtomicU64 = AtomicU64::new(0);
-    if used / 1024 > HIGH.load(Relaxed) {
+    if used > pages * 4096 / 2 && used / 1024 > HIGH.load(Relaxed) {
         HIGH.store(used / 1024, Relaxed);
         println!("root: stack: {used} of {} bytes used at the deepest so far", pages * 4096);
     }
