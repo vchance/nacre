@@ -1555,7 +1555,7 @@ impl Jobs {
             on_stick,
             // A component that was given no memory has its 8 MiB counted as if it had been asked for, under a policy too: the person
             // says yes to the question that shows the number. What a policy itself names does not count.
-            asked: if (component && launch.mem.is_none()) || (launch.mem.is_some() && !by_policy) { pages } else { 0 },
+            asked: if launch.mem.is_some() && !by_policy { pages } else { 0 },
             component,
         };
         self.kept_back = false;
