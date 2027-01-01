@@ -11081,11 +11081,11 @@ def run_wasm_tools(machine, name, log, timeout):
         jaq = "run --read /in /bin/tools/jaq.cwasm -M"  # -M: no colour codes between the bytes of an answer
         at = lambda megabytes: jaq.replace("run ", f"run --mem {megabytes}M ")
         commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
-                    f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP]
+                    f'{at(24)} ".a" /in/missing.json'] + [f'{at(m)} -n "1 + 2"' for m in SWEEP] + [f'{jaq} -n "1 + 2"']
         expected = [["nacre shell; type help", "> "], ["42", "jaq.cwasm exited with code 0", "> "], ['{"d":[2,4,6]}', "jaq.cwasm exited with code 0", "> "],
                     ["3", "jaq.cwasm exited with code 0", "> "], ["jaq.cwasm exited with code ", "> "],
                     # 14M: what it says is printed, not required (it failed in the engine's heap when measured; 15M is the least that ran).
-                    ["> "]]
+                    ["> "], ["3", "jaq.cwasm exited with code 0", "> "]]  # the last: 15M ran; then with no --mem at all, the shell's default for 6.5 MiB (17M) must run it
         script = [(e, c + "\r") for e, c in zip(expected, commands)] + [(["3", "jaq.cwasm exited with code 0", "> "], None)]
     else:
         # On the shell of 16 MiB jaq is refused before anything starts, and the words say that this computer has too little memory.

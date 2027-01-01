@@ -381,7 +381,7 @@ struct OnStick {
 /// What is said when the shell cannot pay for a start.
 const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
-const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB (twice its file and 4 MiB for a large one) when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
 const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
 
@@ -2210,7 +2210,7 @@ impl Jobs {
             needing: needing.as_ref(),
             folders,
             on_stick,
-            // A component that was given no memory has its 8 MiB counted as if it had been asked for, under a policy too: the person
+            // A component that was given no memory has its default counted (8 MiB, more for a large file) as if it had been asked for, under a policy too: the person
             // says yes to the question that shows the number. The memory a permission file names counts the same, once the person has
             // confirmed that file in this start (`counts_as_asked`); `pages` is the amount that was shown.
             asked: if console::shell::counts_as_asked(component, launch.mem.is_some(), by_policy, confirmed) { pages } else { 0 },
@@ -2837,8 +2837,14 @@ impl System for Jobs {
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
                         // The least `--mem` for this file: the engine copies the file into its heap, and the fixed part (`COMPONENT_FIXED`) is a lower bound.
                         let least = (COMPONENT_LEAST.max(file.bytes + COMPONENT_FIXED)).div_ceil(1 << 20) << 20;
+                        let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         if launch.mem.is_none() {
-                            pages = least / 4096;
+                            // Said nothing: twice the file and 4 MiB (8 MiB for a file up to 2 MiB, so hexyl, 1.5 MiB, keeps its 8 MiB; jaq, 6.5 MiB, gets
+                            // 17 MiB, with 2 over the 15 MiB it needed when measured), but not more than the shell has left after the file
+                            // and the runner's own file (2 MiB for the runner and its start), and never less than the least.
+                            let wanted = (COMPONENT_LEAST.max(2 * file.bytes + (4 << 20))).div_ceil(1 << 20) << 20;
+                            let room = (total.saturating_sub(file.bytes + (2 << 20)) >> 20) << 20;
+                            pages = wanted.min(room).max(least) / 4096;
                         }
                         if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
@@ -2862,7 +2868,6 @@ impl System for Jobs {
                         }
                         // The shell holds the file, and the runner holds it again with its own: what the shell has in all is 16 MiB, or 64 on a
                         // machine with much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
-                        let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
                         let holds = 2 * file.bytes + COMPONENT_FIXED;
                         if holds > total {
                             return Err(shell.cannot(format_args!(

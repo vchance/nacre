@@ -671,3 +671,6 @@ Read in the source of wasmtime `v48.0.12` (paths under `crates/wasmtime/src/` un
   translator ended: 2 × 6.5 + 6.25 is 19.4 MiB, in place 12.9 MiB). On a 16 MiB shell nothing fits either way. The larger cost is the translator's own `--mem`: a 1.8 MiB input failed at 54M
   (section 5), and a 3.6 MB input needs more than that, beyond the 56M a shell of 64 MiB allows, so the output limit alone would not let `jaq.wasm` be translated here; the input limit and the translator's memory
   would have to rise together, and that is the measurement to take first. Not raised; it waits for the owner.
+- **The default `--mem` (nothing said, no policy memory):** `max(8 MiB, 2 × file + 4 MiB)` in whole MiB, not more than the shell has left after the file and 2 MiB for the runner, and never below the least
+  (`max(8 MiB, file + 6.25 MiB)`, which is also what a typed `--mem` or a policy is refused under). hexyl (1.5 MiB) keeps 8M; jaq (6.5 MiB) gets 17M, 2 MiB over the 15M it needed when measured. The
+  "no room" words say so. `x86-full-wasm-tools-large` runs jaq once with nothing said.
