@@ -186,6 +186,14 @@ fn notice(line: &str) {
 }
 
 fn host(fake: &Fake, roots: &[(&str, bool)]) -> Host {
+    // The service's folders 1, 2, ...: one for each root.
+    {
+        let mut s = fake.0.lock().unwrap();
+        for id in 2..=roots.len() as u64 {
+            s.nodes.entry(id).or_insert(Node { parent: 0, name: format!("root{id}"), folder: true, data: Vec::new() });
+            s.next = s.next.max(id + 1);
+        }
+    }
     let roots = roots.iter().enumerate().map(|(n, (name, write))| Root { name: name.to_string(), handle: n as u64 + 1, write: *write }).collect();
     let io = Io { name: "t".into(), args: vec!["t".into(), "x".into()], env: vec![("A".into(), "b".into())], out, err: out, input, now, random, notice };
     Host::new(Box::new(fake.clone()), roots, io).unwrap()
@@ -233,9 +241,9 @@ fn every_pointer_is_checked() {
         assert_eq!(h.fd_write(m, 1, bad, 1, 0, None), Err(e::FAULT));
         assert_eq!(h.fd_write(m, 1, 0, 1, bad, None), Err(e::FAULT));
         assert_eq!(h.fd_read(m, 0, bad, 1, 0, None), Err(e::FAULT));
-        assert_eq!(h.path_filestat_get(m, 3, 0, (bad, 1), 0), Err(e::FAULT));
-        assert_eq!(h.path_create_directory(m, 3, (bad, 1)), Err(e::FAULT));
-        assert_eq!(h.path_open(m, 3, (bad, 1), (0, 0), 0, 0), Err(e::FAULT));
+        assert_eq!(h.path_filestat_get(m, 3, 0, (bad, 8), 0), Err(e::FAULT));
+        assert_eq!(h.path_create_directory(m, 3, (bad, 8)), Err(e::FAULT));
+        assert_eq!(h.path_open(m, 3, (bad, 8), (0, 0), 0, 0), Err(e::FAULT));
     }
     // A length that runs off the end, or wraps.
     assert_eq!(h.random_get(m, 16, u32::MAX), Err(e::FAULT));
