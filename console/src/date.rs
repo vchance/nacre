@@ -160,6 +160,108 @@ impl fmt::Display for Settings {
     }
 }
 
+/// The operators asked where nobody has named others.
+pub const SERVERS: [&str; 2] = ["time.cloudflare.com", "nts.netnod.se"];
+/// The longest name of a server (a DNS name).
+pub const NAME_MOST: usize = 253;
+
+/// What the owner has said of network time, as `.nacre/time-network` keeps it:
+/// a file of its own, so that an older build still reads `.nacre/time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network<'a> {
+    pub on: bool,
+    /// Two operators: two different names.
+    pub servers: [&'a str; 2],
+    /// The newest time two operators have agreed on, in seconds since 1970;
+    /// 0 for none.
+    pub last: u64,
+}
+
+const NETWORK_FIRST: &str = "time-network 1";
+
+/// Whether `name` can be a server's: the characters of a host name.
+pub fn server_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= NAME_MOST && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+impl<'a> Network<'a> {
+    /// What holds where there is no file.
+    pub const DEFAULT: Network<'static> = Network { on: true, servers: SERVERS, last: 0 };
+
+    /// Reads the file. `None` for anything that is not it: then the network is
+    /// not asked, and that is said.
+    pub fn read(text: &'a [u8]) -> Option<Network<'a>> {
+        let mut lines = core::str::from_utf8(text).ok()?.lines();
+        if lines.next()? != NETWORK_FIRST {
+            return None;
+        }
+        let (mut network, mut named) = (Network::DEFAULT, 0);
+        for line in lines {
+            match line.split_once(' ')? {
+                ("network", "on") => network.on = true,
+                ("network", "off") => network.on = false,
+                ("server", name) if named < 2 && server_name(name) => {
+                    network.servers[named] = name;
+                    named += 1;
+                }
+                ("last", seconds) => network.last = seconds.parse().ok()?,
+                _ => return None,
+            }
+        }
+        // One operator cannot agree with itself.
+        let two = named != 1 && !network.servers[0].eq_ignore_ascii_case(network.servers[1]);
+        two.then_some(network)
+    }
+}
+
+impl fmt::Display for Network<'_> {
+    /// The file.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{NETWORK_FIRST}")?;
+        writeln!(f, "network {}", if self.on { "on" } else { "off" })?;
+        if self.servers != SERVERS {
+            for name in self.servers {
+                writeln!(f, "server {name}")?;
+            }
+        }
+        if self.last != 0 {
+            writeln!(f, "last {}", self.last)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    extern crate std;
+    use super::*;
+    use std::string::ToString;
+
+    #[test]
+    fn the_network_file_is_read_back() {
+        for network in [Network::DEFAULT, Network { on: false, servers: ["a.test", "b.test"], last: 1_800_000_000 }] {
+            assert_eq!(Network::read(network.to_string().as_bytes()), Some(network));
+        }
+        assert_eq!(Network::read(b"time-network 1\n"), Some(Network::DEFAULT));
+    }
+
+    #[test]
+    fn a_file_that_is_not_it_is_refused() {
+        for text in [
+            &b""[..],
+            b"time 1\n",
+            b"time-network 1\nnetwork maybe\n",
+            b"time-network 1\nserver a.test\n",
+            b"time-network 1\nserver a.test\nserver A.TEST\n",
+            b"time-network 1\nserver a.test\nserver b.test\nserver c.test\n",
+            b"time-network 1\nserver a test\nserver b.test\n",
+            b"time-network 1\nlast soon\n",
+        ] {
+            assert_eq!(Network::read(text), None, "{text:?}");
+        }
+    }
+}
+
 /// What the clock's reading is, as far as the settings are concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {

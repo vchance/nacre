@@ -57,7 +57,7 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
 /// And where there are both.
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
-run --mem 8M </path> with that much memory, not 2 MiB
+run --mem 8M </path> with that much memory, not 2 MiB; 56M at most
 run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
@@ -106,6 +106,12 @@ const DATE_HELP: &str = "date                 the time, where it came from, and 
 date set <day> <time>  set the time (in your zone, else UTC), until the next start
 date zone [+01:00|none]  the zone times are shown in; change it with daylight saving
 date hardware [local|utc|none]  what the machine's clock keeps (local: Windows)
+";
+
+/// And where the time can be had from the network.
+const TIME_HELP: &str = "date auto            take the network's time in place of one you typed
+date network [on|off]  ask the network for the time, or stop
+date server [A B|default]  the two operators of network time (NTS servers)
 ";
 
 /// And where the kernel's lines are kept.
@@ -166,7 +172,7 @@ pub enum Command<'a> {
     /// What running programs were handed of the files.
     Access,
     Net(NetCommand<'a>),
-    Date(DateCommand),
+    Date(DateCommand<'a>),
     /// `stick`, which is gone.
     Stick,
     /// The file to copy, and where it goes.
@@ -237,8 +243,11 @@ fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> 
 /// The least and the most `--mem` may ask for.
 pub const MEM_LEAST: u64 = 64 << 10;
 /// The shell's own budget, which a program's comes out of, is 16 MiB, or 64 on
-/// a machine with much memory: what a smaller one cannot give, the start says.
-pub const MEM_MOST: u64 = 64 << 20;
+/// a machine with much memory. What the shell holds comes out of it too, the
+/// program's file while it starts among it: 56 MiB leaves room for a file of a few
+/// MiB (52 with `--input` and `--output`), though a very small program could have
+/// had a little more. What cannot be given now, the start says.
+pub const MEM_MOST: u64 = 56 << 20;
 /// The most a policy file's `memory` gives: more is asked for by the person,
 /// with `--mem`.
 pub const POLICY_MEM_MOST: u64 = 16 << 20;
@@ -689,8 +698,14 @@ pub enum NetCommand<'a> {
 
 /// `date` and `date set` (`docs/design-tls.md` 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DateCommand {
+pub enum DateCommand<'a> {
     Show,
+    /// Ask the network for the time again and let it have its way: `date auto`.
+    Auto,
+    /// Show, or turn on or off, the asking of the network.
+    Network(Option<bool>),
+    /// Show the two operators, or name them; `Some(None)` is the defaults.
+    Server(Option<Option<[&'a str; 2]>>),
     /// The time to set, in seconds since 1970, as if the zone were UTC: the
     /// shell takes the zone from it.
     Set(u64),
@@ -757,6 +772,8 @@ pub enum ParseError {
     Name,
     /// Not a day and a time in the form `date set` takes.
     Date,
+    /// Not two different host names.
+    Server,
     /// Not a zone `date zone` takes.
     Zone,
     /// A `/` at the end of what is to be a file.
@@ -826,8 +843,9 @@ impl ParseError {
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
-            ParseError::Size => "not a size; --mem 8M, from 64K to 64M",
+            ParseError::Size => "not a size; --mem 8M, from 64K to 56M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (the year 1970 to 2261)",
+            ParseError::Server => "not two different server names; date server time.example nts.example, or date server default",
             ParseError::Zone => "not a zone; date zone +01:00, -05:30, utc or none",
         }
     }
@@ -1009,6 +1027,24 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
                 };
                 Command::Date(DateCommand::Set(crate::date::parse(day, time).ok_or(ParseError::Date)?))
             }
+            Some("auto") => Command::Date(DateCommand::Auto),
+            Some("network") => Command::Date(DateCommand::Network(match words.next() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(_) => return Err(ParseError::Unknown),
+            })),
+            Some("server") => Command::Date(DateCommand::Server(match words.next() {
+                None => None,
+                Some("default") => Some(None),
+                Some(first) => {
+                    let second = argument(&mut words)?;
+                    if !crate::date::server_name(first) || !crate::date::server_name(second) || first.eq_ignore_ascii_case(second) {
+                        return Err(ParseError::Server);
+                    }
+                    Some(Some([first, second]))
+                }
+            })),
             Some("zone") => Command::Date(DateCommand::Zone(match words.next() {
                 None => None,
                 Some("none") => Some(None),
@@ -1269,6 +1305,11 @@ pub trait System: Write {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str));
     /// Starts a program and returns its number.
     fn run(&mut self, name: &str) -> Result<u32, RunError>;
+    /// The memory the shell could give now, in MiB, said with a start that it had no room for; none where nobody can tell.
+    fn free_mib(&mut self) -> Option<usize> {
+        None
+    }
+
     /// Starts a program of a file, or one with arguments or memory of its
     /// own choosing, and returns its number. One that could not be started
     /// says why.
@@ -1368,8 +1409,12 @@ pub trait System: Write {
         false
     }
     /// Shows or sets the clock, and prints what it has to say.
-    fn date(&mut self, _command: DateCommand) -> Result<(), Failure> {
+    fn date(&mut self, _command: DateCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no clock to set"))
+    }
+    /// Whether the system gets the time from the network, and so has `date auto`, `date network` and `date server`.
+    fn has_network_time(&self) -> bool {
+        false
     }
     /// Whether there is a network to ask.
     fn has_network(&self) -> bool {
@@ -1408,6 +1453,9 @@ pub fn execute(
             }
             if system.has_clock() {
                 system.write_str(DATE_HELP)?;
+                if system.has_network_time() {
+                    system.write_str(TIME_HELP)?;
+                }
             }
             if system.has_log() {
                 system.write_str(LOG_HELP)?;
@@ -1470,14 +1518,14 @@ pub fn execute(
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(failed) => outcome(system, Err(failed)),
+            Err(failed) => not_started(system, failed),
         },
         Ok(Command::Policy(asked)) => match system.policy(asked) {
             Ok(number) => {
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(failed) => outcome(system, Err(failed)),
+            Err(failed) => not_started(system, failed),
         },
         Ok(Command::Remembered(command)) => {
             let done = system.remembered(command);
@@ -1532,6 +1580,26 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
         Err(Failure::Reported) => Ok(()),
     }
+}
+
+/// What follows a refusal for memory: how much there is, and what else is paid for out of it.
+pub struct FreeNow(pub usize);
+
+impl core::fmt::Display for FreeNow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, ". {} MiB of the shell's memory is free now: running programs, the program's file, --input and --output come out of the same memory", self.0)
+    }
+}
+
+/// Why `run` started nothing. Every refusal for memory says how much is free, from wherever it came.
+fn not_started(system: &mut impl System, failed: Failure) -> core::fmt::Result {
+    if let Failure::Said(why) = failed
+        && why.starts_with("no room")
+        && let Some(free) = system.free_mib()
+    {
+        return complain(system, format_args!("{why}{}", FreeNow(free)));
+    }
+    outcome(system, Err(failed))
 }
 
 /// Prints a line that says something went wrong.
