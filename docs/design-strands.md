@@ -127,7 +127,7 @@ flush, ring B, flush. That costs two more flushes for each opening that writes. 
 | A part is missing (1 above) | Deleted, or not on this drive | Nothing |
 | A part is missing, and the root one before the newest counts on the parts that are here | A joining that was cut, or only just done, and then the new partition was deleted. The two look the same | Read-only, at the root before the joining. `accept` is the way out |
 
-"Read-only" shows the newest root whose trees read, which may be newer than `h`.
+"Read-only" shows the newest root whose trees read **and that names no missing part**. It may be newer than `h`.
 
 So neither a power cut nor a failed flush leads to a refusal, as long as the drive keeps what it called flushed. That
 sentence is a test. What cannot be told from a cut: a part put back to exactly one checkpoint earlier. The volume then opens one
@@ -152,8 +152,9 @@ would change. So a **moved table** says where an address is now.
 - **The pool tree's own nodes are never in it.** That tree keeps no history, so its nodes are simply written anew
   elsewhere. Therefore the table can be found: the root names the pool tree directly.
 - An old address in the table is **held**: neither free nor waiting, and not given out, until nothing points to it.
-- When the last version that uses an address goes, its entry goes. **Both** the new place and the old address (if its part is
-  still there) then go to the waiting table, with the usual delay: roots from before the move name the old one directly.
+- When the last version that uses an address goes, its entry goes. **Both** the new place and the old address then go to the
+  waiting table, with the usual delay: roots from before the move name the old one directly. The old address does so only
+  while its part is in use or leaving. Later it is simply forgotten: it is never given out again.
   New writes never need it. So the table shrinks as files are rewritten and old versions dropped.
 - It is not kept in memory. It is read like any part of the pool tree, through the cache of nodes.
 
@@ -321,7 +322,7 @@ behind.
 Nothing is ever misread: each block is checked against its hash *(read: `read_run`, `fs/src/store.rs`)*.
 
 **The way back to writing: `accept`.** Live separation does not help here: what an old part lost is nowhere. But the
-hashes can show what is lost. Read-only, the volume is opened at the newest root whose trees read. `accept` then
+hashes can show what is lost. Read-only, the volume is opened at the newest root whose trees read and that names no missing part. `accept` then
 
 1. reads everything that root names, records and contents, and compares the hashes: a few minutes for 20 GiB *(guess)*;
 2. refuses if a record does not read, since the volume's order would not be known. It stays read-only;
