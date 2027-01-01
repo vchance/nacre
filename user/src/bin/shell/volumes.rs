@@ -141,10 +141,11 @@ pub fn pool_named(grant: u64) -> Option<Named> {
 
 /// What a message about `session`'s pool puts before a path: `NAME:`. Nothing
 /// if the service does not say what it is, and the command goes on.
-pub fn prefix(session: &mut Session, grant: u64) -> String {
+pub fn prefix(session: &mut Session, stick: bool) -> String {
     // A Pearl stick's own file service is named by what it says it is: never by the pool's alias, and never kept as the pool's name. It
-    // is the caller's `grant` that says which it is, not what the session answers (a stick may have the pool's identifier).
-    if user::stick::grant() == Some(grant) {
+    // is the caller who says which it is (a place's grant is a capability of its own, and what the session answers may be the pool's
+    // identifier: a stick may have it).
+    if stick {
         return ask(session, false).ok().map(|pool| on_stick(pool.named)).and_then(|named| name(&[named], 0)).map_or_else(String::new, |called| alloc::format!("{called}:"));
     }
     let mut alias = [0; 16];

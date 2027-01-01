@@ -2213,7 +2213,7 @@ fn why(error: Error) -> RunError {
 const ACROSS: &str = "rename is within one volume: copy it, look at the copy, then remove the old one";
 /// What is refused of a stick's Pearl partition for now: programs are not started from it nor handed folders of it, and
 /// nothing is written to it.
-const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: a Pearl stick's folders and libraries are not handed to programs; read its files with files and show, or copy them to the pool with copy";
+const PEARL_NOT_FOR_PROGRAMS: &str = "not yet: a Pearl stick's libraries are not handed to programs; copy them to the pool with copy";
 const PEARL_READ_ONLY: &str = "not yet: a Pearl stick cannot be written to";
 
 impl Jobs {
@@ -2924,7 +2924,12 @@ impl System for Jobs {
             // leaves no grant.
             let _ = delete(folders.capability);
             if started.is_err() {
-                self.stale.push(folders.number);
+                // The number is of the service that made the grant: a stick's is not the pool's, which may have a live grant of it.
+                if folders.pearl {
+                    self.stale_on_pearl.push(folders.number);
+                } else {
+                    self.stale.push(folders.number);
+                }
                 self.ungrant();
             }
         }

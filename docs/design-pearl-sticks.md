@@ -531,3 +531,6 @@ Each needs the owner's word first, as the laptop runs did (`docs/design-laptop-w
    `startcheck reading` shows it in the boot: the read after the pull fails, and the program exits with 3. The shell's own `files`, `show`, `run`
    and `copy` on a stick that was pulled say that the stick was pulled out or failed, and what to do, and never that 'the file system failed'
    (which is the pool's wording); only the pool's service says 'the pool failed'.
+   A program that ran before the pull does not get its folder back when the stick returns: the new service is another instance, and it numbers
+   its grants from its own instance (root counts the stick services it starts in a boot), so that the end of an older program cannot take
+   the folder of a newer one.

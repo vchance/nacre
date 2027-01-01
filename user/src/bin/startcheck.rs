@@ -568,35 +568,68 @@ fn notes(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Erro
     Ok(0)
 }
 
-/// Reads the file named next, in the folder handed over, again and again until a read fails, and says what the failure was: what a program
-/// sees when the stick that holds its folder is pulled out (`docs/design-pearl-sticks.md`, PS2c part 3). Asked of it, it may not hang: the
-/// read after the pull fails, and the program ends by itself with 3; 9 if no read failed in half a minute.
+/// Reads the files named next, each in the folder handed over (`name`, or `name@N` for the folder N of the grant, the first being 1; `-`
+/// for the grant's root itself, a file), again and again until a read fails, and says what the failure was: what a program sees when
+/// the stick that holds its folder is pulled out (`docs/design-pearl-sticks.md`, PS2c part 3). It may not hang: the read after the pull
+/// fails, and the program ends by itself with 3, after waiting 25 s more if it is told `linger`; 9 if no read failed in half a minute. Told `once`, it reads each once and ends with 0.
+/// Told `steady`, it reads for 20 s and ends with 0 if no read failed (5 if one did): a program that must keep its folder.
 fn reading(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
     let Some(grant) = start.handles().find(|h| h.kind == start::kind::PATH).map(|h| h.slot) else {
         writeln!(console, "startcheck: no folder was handed over")?;
         return Ok(1);
     };
-    let name = start.args().nth(2).and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("a");
+    let (mut linger, mut steady, mut once) = (false, false, false);
+    let mut wanted: Vec<(&str, u64)> = Vec::new();
+    for arg in start.args().skip(2).filter_map(|arg| core::str::from_utf8(arg).ok()) {
+        match arg {
+            "linger" => linger = true,
+            "steady" => steady = true,
+            "once" => once = true,
+            _ => {
+                let (name, root) = arg.split_once('@').map_or((arg, ROOT_HANDLE), |(name, root)| (name, root.parse().unwrap_or(ROOT_HANDLE)));
+                wanted.push((name, root));
+            }
+        }
+    }
     let Ok(mut session) = Session::open(grant) else {
         writeln!(console, "startcheck: WRONG, no session")?;
         return Ok(1);
     };
-    let Ok(file) = session.lookup(ROOT_HANDLE, 0, name) else {
-        writeln!(console, "startcheck: WRONG, {name} is not in the folder")?;
-        return Ok(1);
-    };
+    let mut files = Vec::new();
+    for &(name, root) in &wanted {
+        match if name == "-" { Ok(root) } else { session.lookup(root, 0, name) } {
+            Ok(file) => files.push((name, file)),
+            Err(_) => {
+                writeln!(console, "startcheck: WRONG, {name} is not in the folder")?;
+                return Ok(1);
+            }
+        }
+    }
     let asleep = never()?;
     let mut piece = [0u8; 64];
-    for round in 0..120 {
-        match session.read(file, 0, 0, &mut piece) {
-            Ok(_) if round == 0 => writeln!(console, "startcheck: reading {name}: ok")?,
-            Ok(_) => {}
-            Err(error) => {
-                writeln!(console, "startcheck: the read failed after {round} reads: {error:?}")?;
-                return Ok(3);
+    let rounds = if steady { 80 } else if once { 1 } else { 120 };
+    for round in 0..rounds {
+        for &(name, file) in &files {
+            match session.read(file, 0, 0, &mut piece) {
+                Ok(_) if round == 0 => writeln!(console, "startcheck: reading {name}: ok")?,
+                Ok(_) => {}
+                Err(error) => {
+                    writeln!(console, "startcheck: the read failed after {round} reads: {error:?}")?;
+                    if steady {
+                        return Ok(5);
+                    }
+                    if linger {
+                        let _ = user::wait_until(asleep, 1, user::clock() + 25_000_000_000);
+                    }
+                    return Ok(3);
+                }
             }
         }
         let _ = user::wait_until(asleep, 1, user::clock() + 250_000_000);
+    }
+    if steady || once {
+        writeln!(console, "startcheck: {}: ok", if once { "once" } else { "steady" })?;
+        return Ok(0);
     }
     writeln!(console, "startcheck: WRONG, no read failed")?;
     Ok(9)

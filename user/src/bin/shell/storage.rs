@@ -200,7 +200,7 @@ pub fn put_aside(grant: u64, parent: &str, name: &str, aside: &str) -> Result<()
 /// `NAME:` of the pool behind `grant`, for what is said of it.
 pub fn prefix(grant: u64) -> Result<String, Failure> {
     let mut session = open(grant)?;
-    let prefix = super::volumes::prefix(&mut session, grant);
+    let prefix = super::volumes::prefix(&mut session, false);
     let _ = session.close();
     Ok(prefix)
 }
@@ -321,7 +321,12 @@ pub fn run_on_stick(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &
 pub fn stick_failure(failure: Failure) -> Failure {
     match failure {
         Failure::Said(why)
-            if why == RESTARTED || why == unmade(Unmade::Failed, false) || why == unmade(Unmade::Failed, true) || why == NO_ANSWER =>
+            if why == RESTARTED
+                || why == unmade(Unmade::Failed, false)
+                || why == unmade(Unmade::Failed, true)
+                || why == NO_ANSWER
+                || why == "the file system is gone"
+                || why == "the disk's file system cannot be used" =>
         {
             Failure::Said(STICK_GONE_READING)
         }
@@ -336,7 +341,7 @@ fn run_in(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl W
     let mut session = open(grant).map_err(|failure| if stick { stick_failure(failure) } else { failure })?;
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     // Every message names the volume (`docs/design-volumes.md` 7).
-    let v = super::volumes::prefix(&mut session, grant);
+    let v = super::volumes::prefix(&mut session, stick);
     // Asking for that took a call: nothing is changed after a Ctrl-C.
     if command.changes() && stop() {
         let _ = session.close();
@@ -559,7 +564,7 @@ impl<'a> Incoming<'a> {
     /// The same, for a file that is to have the marks `marks`.
     pub fn start_marked(parent: &'a str, name: &'a str, grant: u64, marks: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
-        let prefix = super::volumes::prefix(&mut session, grant);
+        let prefix = super::volumes::prefix(&mut session, false);
         match Self::begin(&mut session, parent, name, marks) {
             Ok((dir, temporary, file, txn)) => {
                 Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
@@ -907,8 +912,8 @@ pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt:
     let one_service = source == grant;
     // The pool's name is asked for before the source is opened: a failure of it leaves nothing open.
     let pool = if one_service { None } else { Some(prefix(grant)?) };
-    let mut source_session = open(source)?;
-    let v_from = super::volumes::prefix(&mut source_session, source);
+    let mut source_session = open(source).map_err(|failure| if one_service { failure } else { stick_failure(failure) })?;
+    let v_from = super::volumes::prefix(&mut source_session, !one_service);
     let mut source = source_session;
     let v = pool.unwrap_or_else(|| v_from.clone());
     // Who a failure is said for: the source until the first thing is asked of the destination.
@@ -1006,7 +1011,7 @@ pub struct Found {
 impl Source {
     pub fn open(grant: u64) -> Result<Source, Failure> {
         let mut session = open(grant)?;
-        let pool = super::volumes::prefix(&mut session, grant);
+        let pool = super::volumes::prefix(&mut session, false);
         Ok(Source { session, pool })
     }
 
