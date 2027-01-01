@@ -39,7 +39,8 @@ required = false         # nobody has signed it
   memory           8 MiB
   console          this one, to print and to read what is typed
   clock            time since the start (every program can read it)
-  not              date and time, random numbers, network
+  random numbers   real ones, read only (every program has them)
+  not              date and time, network
 start it? y/n
 ```
 
@@ -83,7 +84,7 @@ paths are shown escaped, so that a file cannot paint over the question.
 | `env` | The named variables, nothing of the shell's. They are data and grant nothing | The start block | The C library has the variable list; the shell fills none. Stage 2 |
 | `clocks = "wall"` | The date and time, to read only | The kernel, by a capability | The shell holds it where `fetch https://` works, and lends it to the TLS helper alone. Stage 2 |
 | `clocks = "monotonic"` or absent | Time since the start | **Cannot be denied**, see below | Exists |
-| `random = true` | The system's generator | The kernel, by a capability | As for the date and time. Stage 2 |
+| (no key) | The system's generator, read only | The kernel, by a capability | **Every program has it** (the owner's decision of 2027-01-01, `design-posix.md` 4.2): a policy neither gives nor takes it, so there is no `random` key, and a file that names one is refused like any unknown key. The screen says so |
 | `logging` | Refused for a program: it has its console | | |
 
 **One difference that has to be said.** In watoots a missing `clocks` denies every clock. On Nacre each program can read
@@ -206,7 +207,7 @@ gets at most what one command line could have given it.
 | | Stage | Lines, code + tests |
 |---|---|---|
 | 1 | The reader, its test files and the comparison with `toml`. `run --policy` and `inspect` for `fs`, `memory`, `space` and `libs`, with the question at every start. All other keys refused | 700 + 700, one boot |
-| 2 | `env`; date and time; random numbers; `timeout`. The shell lends the two capabilities, to read only, where a policy says so; kernels without a network give them to the shell first. The C library gains the calls | 400 + 350, one boot |
+| 2 | `env`; date and time; `timeout`. The shell lends the clock, to read only, where a policy says so; kernels without a network give it to the shell first. The C library gains the calls | 400 + 350, one boot |
 | 3 | `policy allow`, `list`, `remove` | 350 + 300, one boot |
 
 Stage 1 is useful by itself. Stage 2 changes a rule written down in `user/src/link.rs`: the clock the shell may set is lent

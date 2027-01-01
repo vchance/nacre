@@ -155,6 +155,16 @@ says "the program put nothing into its output" and writes nothing. A block that 
 gets the same bytes as before. A program built for version 1 and 2 refuses a block of version 3 with its own version error, and the shell's
 line says that nothing was written; a program built for version 3 under an older shell finds no handle named `output` and says so.
 
+**The generator (`entropy`, built 2027-01-01).** The owner decided on 2027-01-01 that every program on Nacre gets real random numbers, without
+a question each time. A program the shell starts with a start block (a file, a name with arguments, a component's runner) has one more
+handle: `entropy`, kind `ENTROPY` (9), a **read only** copy of the kernel's generator (`ENTROPY_READ`; `READ` and never `WRITE` or
+`CONTROL`), at the slot the handle names (after the files, folders, stick, notes and output: no slot is reserved for it, so `run --read a b`
+is not in its way). It is in the version the block was (a handle is a handle), and a program that never looks for it is not changed; one
+built before the kind ignores a handle of a kind it does not know (the C library, `std`, `startcheck` and the runner pick handles by kind).
+The shell holds the generator only if root could derive it (`WITH_ENTROPY`); a kernel without it writes no handle. A generator that is not
+seeded answers `NotReady` to a read and nothing weaker is given (`docs/entropy-and-time.md` 6): the program gets an error, never a weak number.
+Programs started without a block (an image run by bare name) get none. `tls` is lent a copy as before (`docs/design-tls.md` 4).
+
 What the shell does: before the start it checks the target (a folder is there, a name that may be made and is not in the shell's `.nacre`, not a file that is kept, room by
 estimate: 4 MiB and a megabyte over) and that the output is not the program itself, one of its libraries or the WebAssembly runner;
 `--output` goes with a program that is a file, not with `--policy` (refused for now, the file has no word for it), not with a
