@@ -7855,10 +7855,19 @@ def std_files_case(elf):
               # This machine has no random source, so the generator is never seeded: a `HashMap` still works (its keys fall back to
               # addresses), and `fill_bytes` ends the program with its sentence, never with weak numbers.
               (["map: 1000 Some(1998)", posix_said(4, "files", 0), "> "], "run /bin/files random\r"),
-              (["no random numbers: the generator is not seeded, and weak numbers are not given", "> "], None)]
+              (["no random numbers: the generator is not seeded, and weak numbers are not given", "files crashed", "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
              "secret/s": b"no\n", "out/keep": b"kept\n"}
     return files, script
+
+
+def std_random_case(elf):
+    """A program built with `std` draws real bytes from the generator the shell lends it, on a CPU that has a random source."""
+    script = [(["nacre shell; type help", "> "], "run /bin/files random\r"),
+              (["random: draws differ: true", "random: a draw of 100 bytes is not all zero: true", "random: the last 4 bytes are filled: true",
+                posix_said(1, "files", 0), "> "], "run /bin/files map\r"),
+              (["map: 1000 Some(1998)", posix_said(2, "files", 0), "> "], None)]
+    return {"bin/files": elf}, script
 
 
 def std_files_lost_case(elf):
@@ -9170,15 +9179,6 @@ def std_files_machine():
     """`rust-std/files` on the machine of the other programs that are files."""
     return dict(shell_files_machine(), name="x86-full-std-files", runner=run_posix, what="std-files",
                 note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
-
-
-def std_random_case(elf):
-    """A program built with `std` draws real bytes from the generator the shell lends it, on a CPU that has a random source."""
-    script = [(["nacre shell; type help", "> "], "run /bin/files random\r"),
-              (["random: draws differ: true", "random: a draw of 100 bytes is not all zero: true", "random: the last 4 bytes are filled: true",
-                posix_said(1, "files", 0), "> "], "run /bin/files map\r"),
-              (["map: 1000 Some(1998)", posix_said(2, "files", 0), "> "], None)]
-    return {"bin/files": elf}, script
 
 
 def std_random_machine():
