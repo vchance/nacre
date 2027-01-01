@@ -202,7 +202,7 @@ impl Blocks {
                 link = &raw mut (*free).next;
             }
         }
-        end == self.next && !self.carve(extra * PAGE, PAGE, grow).is_null()
+        end == self.next && !self.carve((wants - had) * PAGE, PAGE, grow).is_null()
     }
 
     /// Takes `bytes` at `align` from the unused end of the heap.
