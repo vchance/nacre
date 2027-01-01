@@ -193,10 +193,11 @@ jobs:
           mkdir -p fuzz/corpus/${{ matrix.target }}
           PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LIMITS 2>&1 | tee fuzz.log
       # No target may do nothing unnoticed: fewer runs or less coverage than
-      # its floor (fuzz/floors.txt) fails it, and so does a target without one.
+      # its floor (fuzz/floors.txt) fails it, and so does a target without one. That
+      # every target has a floor is checked in ci.yml: here it failed all 44 jobs for
+      # three missing lines (night of 2027-01-01), and none was measured or kept.
       - name: Runs and coverage against the floor
         run: |
-          python3 scripts/fuzz-floor.py --whole
           python3 scripts/fuzz-floor.py ${{ matrix.target }} fuzz.log $FUZZ_SECONDS
       # Kept for the next night only from master and only if the target reached
       # its floors: 16 MB a target at most (the seeds in the repository stay), 3 days.
