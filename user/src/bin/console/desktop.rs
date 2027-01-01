@@ -123,7 +123,6 @@ impl Desktop {
         if self.taken_at.is_some_and(|then| now.saturating_sub(then) < PICTURE_GAP) {
             return false;
         }
-        self.taken_at = Some(now);
         let wanted = picture::bytes(self.width, self.area);
         if (width as usize, height as usize) != (self.width, self.area) || wanted != usize::try_from(bytes).ok() {
             return false;
@@ -131,6 +130,7 @@ impl Desktop {
         let Some(wanted) = wanted.filter(|&wanted| wanted < super::PICTURE_MOST) else {
             return false;
         };
+        self.taken_at = Some(now);
         // The one before goes first: they are mapped at one address.
         if let Some(old) = self.memory.take() {
             let _ = delete(old);

@@ -1047,6 +1047,10 @@ impl Jobs {
                 let done = Self::exit_code(&job, place) == Some(0);
                 self.say_exit(job, place);
                 if let Some(output) = self.outputs[place].take() {
+                    // A program's output is not thrown away unasked because
+                    // an earlier call was given up: the service is asked,
+                    // briefly if it has not answered since.
+                    user::files::new_command();
                     self.write_output(output, done, job.name.text());
                 }
                 if let Err(error) = reclaim(job) {
