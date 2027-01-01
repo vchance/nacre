@@ -11,7 +11,7 @@
 //!   The descriptors, and every rule about folders given for reading, are [`crate::tree`]'s, the same as for 0.3.
 //! - Rights bits only narrow: a descriptor has what its folder and its open allow, and `fd_fdstat_set_rights` can take bits away and
 //!   never add any. What a guest asks for in `path_open` widens nothing (it is not even compared: the folder decides).
-//! - Not given, and said plainly: the time of day and the CPU clocks (`notsup`, and one line to the person at the first ask), sockets,
+//! - Not given, and said plainly: the time of day and random numbers (`notsup`, and one line to the person at the first ask), the CPU clocks, sockets,
 //!   links, and the setting of times. Times in a `filestat` are 0: not known.
 //! - Nothing is pretended: standard input is taken as always ready by `poll_oneoff` (its read then waits), and the directory listing
 //!   has no `.` and `..`.
@@ -124,7 +124,7 @@ pub struct Io {
     pub input: fn(&mut [u8]) -> Option<usize>,
     /// The monotonic clock, in nanoseconds.
     pub now: fn() -> u64,
-    /// Fills the buffer with numbers that anyone can predict: not for secrets.
+    /// Fills the buffer with good random numbers (used only if [`RANDOM_GIVEN`]).
     pub random: fn(&mut [u8]),
     /// One line for the person, on its own line (the console's line is cleaned first).
     pub notice: fn(&str),
@@ -311,6 +311,8 @@ pub struct Host {
     told_random: bool,
 }
 
+/// Whether `random_get` gives numbers (see [`Host::random_get`]).
+pub const RANDOM_GIVEN: bool = false;
 const MONOTONIC: u32 = 1;
 const ABSTIME: u16 = 1;
 const APPEND: u32 = 1;
@@ -437,13 +439,19 @@ impl Host {
         }
     }
 
-    /// Numbers that anyone can predict (`Io::random`); said once to the person, because a program that wants secrets must not take them.
+    /// WASI 0.1 promises good random numbers here, and a module cannot tell a predictable answer from a good one: a key made with one would
+    /// be guessable. No program may be given the real generator yet (stage 2 of the permission file is not approved), so the answer is
+    /// `notsup`, and one line to the person at the first ask. If the owner decides that programs may have it, this is the place to change:
+    /// set [`RANDOM_GIVEN`] and give [`Io::random`] the generator.
     pub fn random_get(&mut self, m: &mut Mem, buf: u32, len: u32) -> R {
         let bytes = m.get_mut(buf, len)?;
-        if !self.told_random {
-            self.told_random = true;
-            let line = alloc::format!("{}: this program asked for random numbers; it is given numbers anyone can predict, not for secrets", self.io.name);
-            (self.io.notice)(&line);
+        if !RANDOM_GIVEN {
+            if !self.told_random {
+                self.told_random = true;
+                let line = alloc::format!("{}: this program asked for random numbers, which no program is given yet", self.io.name);
+                (self.io.notice)(&line);
+            }
+            return Err(e::NOTSUP);
         }
         (self.io.random)(bytes);
         Ok(())

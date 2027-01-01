@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use nacre_rt::println;
 use nacre_wasm_engine::wasmtime::Engine;
-use nacre_wasm_engine::{Cli, Exit, Fs, Root, Volume, Wasi1, Wasi1Io, escape, load_module, load_with, plain, weak_fill};
+use nacre_wasm_engine::{Cli, Exit, Fs, Root, Volume, Wasi1, Wasi1Io, escape, load_module, load_with, plain};
 
 use crate::console;
 
@@ -63,6 +63,10 @@ pub fn arguments(start: Option<&nacre_start::Start<'_>>, name: &str) -> Result<V
     }
 }
 
+/// `random_get` is not given (`nacre_wasm_engine::Wasi1` answers `notsup`), so this is never called: there is no generator that a
+/// program may be given yet. It fills nothing, so that a change of that answer cannot hand out predictable numbers by mistake.
+fn no_generator(_: &mut [u8]) {}
+
 /// One line for the person, on a line of its own (what the module wrote is cleaned away first), and escaped.
 fn notice(line: &str) {
     console::clean_line();
@@ -85,7 +89,7 @@ pub unsafe fn module_command(engine: &Engine, name: &str, module: &[u8], args: V
         err: console::sink,
         input: console::read,
         now: nacre_rt::clock,
-        random: weak_fill,
+        random: no_generator,
         notice,
     };
     let host = match Wasi1::new(parts.0, parts.1, io) {

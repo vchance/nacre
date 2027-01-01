@@ -529,9 +529,13 @@ fn the_time_of_day_and_what_is_not_given_are_said_plainly() {
     assert_eq!(h.proc_raise(99), Err(e::INVAL));
     assert_eq!(h.fd_fdstat_set_flags(1, 4), Err(e::NOTSUP));
     assert_eq!(h.fd_filestat_set_times(1), Err(e::NOTSUP));
-    assert_eq!(h.random_get(&mut Mem(&mut v), 0, 4), Ok(()));
-    assert_eq!(&v[..4], &[7; 4]);
+    // Random numbers are not given (no predictable ones in place of good ones): notsup, and one line at the first ask.
+    assert!(!wasi1::RANDOM_GIVEN);
+    assert_eq!(h.random_get(&mut Mem(&mut v), 0, 4), Err(e::NOTSUP));
+    assert_eq!(h.random_get(&mut Mem(&mut v), 0, 4), Err(e::NOTSUP));
+    assert_eq!(&v[..4], &[0; 4]);
     assert_eq!(NOTICES.lock().unwrap().len(), 2);
+    assert!(NOTICES.lock().unwrap()[1].contains("random numbers"));
 }
 
 #[test]

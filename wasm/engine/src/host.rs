@@ -43,14 +43,6 @@ fn weak() -> u64 {
     z ^ (z >> 31)
 }
 
-/// Fills `buf` from the generator of numbers that are not for secrets.
-pub fn weak_fill(buf: &mut [u8]) {
-    for chunk in buf.chunks_mut(8) {
-        let word = weak().to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
-    }
-}
-
 fn weak_bytes(len: u64) -> Result<Vec<u8>> {
     if len > MOST {
         return Err(Error::msg("more random bytes asked for at once than the runner gives"));
