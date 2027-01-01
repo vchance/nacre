@@ -1,7 +1,6 @@
 # Pearl on USB sticks, and joining pools
 
-Status: **proposal**, for the owner to read and decide. Nothing in it is built. Written against `aa37c4b8`
-(`master`, 2026-12-31). No code, test or boot was run for this note.
+Status: **decided** by the owner, 2027-01-01, with the recommended answers (the owner said yes to the whole note; steps PS1 to PS4 are built one pull request at a time). Written against `aa37c4b8` (`master`, 2026-12-31); revised after review. No code, test or boot was run for the note.
 
 **Marks.** *(read)*: read in the source or the note named. *(measured)*: a number another note measured, named.
 *(guess)*: an estimate, or a conclusion nothing checked. *(memory)*: general knowledge, not checked here. This note
