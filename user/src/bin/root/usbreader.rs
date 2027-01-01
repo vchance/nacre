@@ -219,7 +219,16 @@ impl Reports {
         // A Pearl partition has a file service take this reader's place: it opens the next session on the
         // driver under a badge of its own (pinned to the partition's range), and is given the range that the root task makes. Kept beside the page
         // that says where the partition is.
-        let page = allocate(1).map_err(|_| "no page for the report of a Pearl partition")?;
+        // Without a page this stick is not served, as if `usbread` had not started: the caller ends its driver, and the
+        // other sticks and the rest of USB go on. (An error here would end the supervisor of every stick.)
+        let Ok(page) = allocate(1) else {
+            let _ = delete(disk);
+            println!(
+                "root: usb: port {}: no memory page for the report of a Pearl partition: this stick is not served",
+                user::link::usb::At(running.place)
+            );
+            return Ok(false);
+        };
         running.place_page = page;
         let gives: &[Give] = &[
             give(disk, 0, SEND | GRANT, 0),

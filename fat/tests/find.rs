@@ -316,3 +316,62 @@ fn a_disk_is_sorted_by_its_partitions() {
     bad[2 * 512 + 40] ^= 1;
     assert_eq!(at(bad), Err(Error::Table));
 }
+
+/// Puts the CRCs of a GPT made by `gpt_parts` right again after a test changed bytes: the table's and both headers'.
+fn mend_gpt(disk: &mut [u8], blocks: usize) {
+    let put32 = |v: &mut [u8], at: usize, value: u32| v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    for (header, entries) in [(1, 2), (blocks - 1, blocks - 33)] {
+        let crc = nacre_gpt::crc32(&disk[entries * 512..entries * 512 + 128 * 128]);
+        put32(disk, header * 512 + 88, crc);
+        put32(disk, header * 512 + 16, 0);
+        let crc = nacre_gpt::crc32(&disk[header * 512..header * 512 + 92]);
+        put32(disk, header * 512 + 16, crc);
+    }
+}
+
+/// A table that lies, at every byte of what it holds (the header, and the first three entries, in both copies, each changed
+/// three ways, with the CRCs put right so that the change reaches the reader): a disk is never sorted as a Pearl volume whose
+/// place is outside the disk, inside the table's room, or overlapping another partition's.
+#[test]
+fn a_table_that_lies_at_any_byte_never_gives_a_pearl_place_that_overlaps_or_leaves_the_disk() {
+    use nacre_fat::{classify, Class, PEARL};
+    let v = small();
+    let n = v.len() / 512;
+    let blocks = 200 + 2 * n;
+    let base = gpt_parts(blocks, &[(nacre_gpt::ESP, 64, n, &v), (PEARL, 64 + n, 40, b"")]);
+    let entry = |disk: &[u8], i: usize| {
+        let e = &disk[2 * 512 + i * 128..2 * 512 + (i + 1) * 128];
+        let u64_at = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().unwrap());
+        (e[..16].iter().any(|b| *b != 0), u64_at(32), u64_at(40))
+    };
+    let mut places = 0;
+    for copy in 0..2 {
+        let (header, entries) = if copy == 0 { (1, 2) } else { (blocks - 1, blocks - 33) };
+        let offsets = (header * 512..header * 512 + 92).chain(entries * 512..entries * 512 + 3 * 128);
+        for at in offsets {
+            for change in [|b: u8| b ^ 1, |_| 0x00, |_| 0xFF] {
+                let mut disk = base.clone();
+                disk[at] = change(disk[at]);
+                mend_gpt(&mut disk, blocks);
+                let Ok(Class::Pearl(place)) = classify(&mut Mem::new(disk.clone(), 512), usize::MAX) else {
+                    continue;
+                };
+                places += 1;
+                assert!(place.blocks > 0 && place.start >= 34, "byte {at}: {place:?}");
+                assert!(place.start + place.blocks <= blocks as u64, "byte {at}: {place:?} leaves a disk of {blocks} blocks");
+                // Every other partition the primary table names, apart from the Pearl one.
+                for i in 0..3 {
+                    let (used, start, last) = entry(&disk, i);
+                    if !used || start == place.start {
+                        continue;
+                    }
+                    assert!(
+                        place.start + place.blocks <= start || last < place.start,
+                        "byte {at}: {place:?} overlaps partition {i} ({start}..={last})"
+                    );
+                }
+            }
+        }
+    }
+    assert!(places > 0, "no change left a Pearl partition: the test looks at nothing");
+}
