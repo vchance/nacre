@@ -7,9 +7,6 @@ name: Stick programs
 # The artifact is kept three days: SHA256SUMS (as `sha256sum -c` reads it), SIZES.txt and REVISION. The files of ONE artifact belong together: use
 # them as they are, and do not compare them with those of another run. Nothing of the laptop's is here: no report, serial or kernel.
 on:
-  # TEMPORARY, taken out before the merge: a workflow that is not on master cannot be started by hand, so the branch's own pushes start it.
-  push:
-    branches: [wasm-artifacts]
   workflow_dispatch:
     inputs:
       revision:
