@@ -706,11 +706,11 @@ impl DiskDevice {
 /// The time as the engine wants it. The wall clock is **never** confirmed: `TIME_SET` (source `SET`) says that somebody set it, and the
 /// shell's `date set` lets whoever types set it to anything, so a year typed wrong would thin the history by age and not give it back
 /// (`Clock::from_wall`, docs/filesystem-service.md 5). The stamp is the time as read.
-fn now(boot: [u8; 16]) -> (Clock, TimeKind) {
+fn now(boot: [u8; 16]) -> Clock {
     let read = time::now(wiring::CLOCK).ok();
     let seconds = read.as_ref().map(|read| read.seconds() as i64);
     let kind = read.map_or(TimeKind::Unknown, |read| kind_of(read.source));
-    (Clock::from_wall(clock(), boot, seconds), kind)
+    Clock::from_wall(clock(), boot, seconds, kind)
 }
 
 /// What a commit says of a time from this source (format note, 5.3).
@@ -722,29 +722,27 @@ fn kind_of(source: u64) -> TimeKind {
     }
 }
 
-/// [`now`], having told the service how far its time can be trusted.
-fn timed<D: BlockDevice + Clone>(service: &mut Service<D>, boot: [u8; 16]) -> Clock {
-    let (clock, kind) = now(boot);
-    service.time_is(kind);
-    clock
-}
-
-/// The identifier of this boot: the one the root task made, or for a start that was given none (a pool in memory, a test)
-/// the times of this start. Neither is a secret.
+/// The identifier of this boot, as the root task made it; zero, which says nothing, for a start that was given none (a pool in
+/// memory, a test, a page that could not be made).
 fn boot_identifier() -> [u8; 16] {
     let at = BOOT_ID_AT.at(PAGE);
-    if map(wiring::BOOT_ID, at).is_ok() {
-        // SAFETY: the page was just mapped, read only, and holds at least these bytes.
-        let boot = unsafe { core::ptr::read(at.get() as *const [u8; 16]) };
-        // The mapping goes with the capability.
-        let _ = delete(wiring::BOOT_ID);
-        return boot;
+    if map(wiring::BOOT_ID, at).is_err() {
+        return [0; 16];
     }
-    let (started, _) = now([0; 16]);
-    let mut boot = [0u8; 16];
-    boot[..8].copy_from_slice(&started.monotonic.to_le_bytes());
-    boot[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    // SAFETY: the page was just mapped, read only, and holds at least these bytes.
+    let boot = unsafe { core::ptr::read(at.get() as *const [u8; 16]) };
+    // The mapping goes with the capability.
+    let _ = delete(wiring::BOOT_ID);
     boot
+}
+
+/// An identifier for a pool that is made now and has no boot's to take: the times of this start. No secret, it only has to differ.
+fn start_times() -> [u8; 16] {
+    let started = now([0; 16]);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&started.monotonic.to_le_bytes());
+    out[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    out
 }
 
 /// A session's buffer as the service holds it, and the client's token.
@@ -1042,11 +1040,9 @@ impl<D: BlockDevice + Clone> Server<D> {
                 // A request that must be durable is applied and waits, bound
                 // to `answer`, for the checkpoint its group shares.
                 let submitted = if UNGROUPED.load(Ordering::Relaxed) {
-                    let clock = timed(&mut self.service, self.boot);
-                    Submitted::Done(self.service.request(slot, label, words, &mut self.private, &clock))
+                    Submitted::Done(self.service.request(slot, label, words, &mut self.private, &now(self.boot)))
                 } else {
-                    let clock = timed(&mut self.service, self.boot);
-                    self.service.request_grouped(slot, answer, label, words, &mut self.private, &clock)
+                    self.service.request_grouped(slot, answer, label, words, &mut self.private, &now(self.boot))
                 };
                 if self.service.detached() {
                     return Served::Lost;
@@ -1106,8 +1102,7 @@ impl<D: BlockDevice + Clone> Server<D> {
             return;
         }
         let began = clock();
-        let clock_now = timed(&mut self.service, self.boot);
-        let flushed = self.service.flush(&clock_now);
+        let flushed = self.service.flush(&now(self.boot));
         self.drained = 0;
         if self.disk.is_some() && !flushed.is_empty() {
             user::storetime::durable(clock().saturating_sub(began));
@@ -1252,13 +1247,15 @@ fn run_service<D: Rewirable>(
         return Err(Error::Full);
     }
     println!("files: {} slots are free for sessions and the reply objects of calls kept", slots::free());
-    // The pool's identifier, if one is made now, is the boot's: no secret either.
-    let boot = boot_identifier();
+    // A pool in memory is given none.
+    let boot = if disk.is_some() { boot_identifier() } else { [0; 16] };
+    // The pool's identifier, if one is made now, is the boot's where there is one: no secret either.
+    let pool = if boot == [0; 16] { start_times() } else { boot };
     let options = FormatOptions {
-        pool: boot,
+        pool,
         name: "ram".into(),
         retention: Retention::DEFAULT,
-        stamp: now(boot).0.stamp,
+        stamp: now(boot).stamp,
         version: 1,
     };
     let opening = clock();
@@ -1316,8 +1313,7 @@ fn run_service<D: Rewirable>(
             // keeps calling cannot postpone the age, the checkpoint or the
             // retention pass, and a client that has ended is reaped while
             // others are in the queue.
-            let clock_now = timed(&mut server.service, boot);
-            server.service.tick(&clock_now);
+            server.service.tick(&now(boot));
             let kept = server.service.fs().map_or(0, |fs| fs.take_kept_commits());
             if kept > 0 {
                 println!("files: {kept} more of the kept commits hold too many pieces of the drive to be given up here");
@@ -1732,8 +1728,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
                 let began = clock();
-                let clock_now = timed(&mut server.service, server.boot);
-                let done = server.service.resolve(interrupted, reruns, &mut server.private, &clock_now);
+                let done = server.service.resolve(interrupted, reruns, &mut server.private, &now(server.boot));
                 if server.service.take_alarm() {
                     println!("files: WRONG, the pool after the rewire is older than the request that was running began on (label {:#x}): answered FAILED", waiting.label);
                 }
@@ -2998,6 +2993,6 @@ fn victim() -> Refused {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[POOL_AT, BUFFERS_AT, DISK_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
+    &[POOL_AT, BUFFERS_AT, DISK_AT, BOOT_ID_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
     user::files::SPOTS,
 ]));

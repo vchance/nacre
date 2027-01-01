@@ -115,7 +115,7 @@ fn marked(entry: &Past) -> bool {
 }
 
 /// Under a list with a marked time.
-const DOUBT: &str = "(?) by a clock that was not confirmed: it may be hours off";
+const DOUBT: &str = "(?) by a clock that was not confirmed: it may be wrong";
 
 fn line(out: &mut (impl Write + ?Sized), version: &Version) -> core::fmt::Result {
     let entry = &version.entry;

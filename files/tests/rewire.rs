@@ -284,7 +284,7 @@ impl Rig {
     }
 
     fn clock(&self) -> Clock {
-        Clock { monotonic: self.now, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: None } }
+        Clock { time: nacre_fs::format::TimeKind::Unknown, monotonic: self.now, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: None } }
     }
 
     fn open(&mut self) -> usize {
