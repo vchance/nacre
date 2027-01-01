@@ -7214,11 +7214,11 @@ def std_hello_case(elf):
 # What `rust-std/files` says, in order, when it is run with `--read /in --write /out` (docs/plan-rust-std.md, S2): `std::fs` over the
 # C library's file logic, so the refusals are those of `x86-full-posix-files`.
 STD_FILES_SAID = [
-    'read: Ok("first line")', 'relative: Ok("deeper")', 'dots: Ok("first line")', "up: NotFound", "secret: NotFound",
-    "missing: NotFound", "not a folder: NotADirectory", 'listing: Ok("a big sub/")', "listing of a file: error NotADirectory",
+    'read: "first line"', 'relative: "deeper"', 'dots: "first line"', "up: NotFound", "secret: NotFound",
+    "missing: NotFound", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
     "stat: file 11 readonly=true | dir 0 readonly=true | dir 0 readonly=false", "big: 262144 true",
     "seek: Ok(262140) Ok(262138)", "read only: ReadOnlyFilesystem", "outside: NotFound", "remove in: ReadOnlyFilesystem",
-    "sync read only: ok", 'appended: Ok("one two")', "in place: one TWO at Ok(7)", 'cut: Ok("one") 3', "synced: ok",
+    "sync read only: ok", 'appended: "one two"', "in place: one TWO at Ok(7)", 'cut: Ok("one") 3', "synced: ok",
     "data synced: ok", "big written: true", "mkdir: ok AlreadyExists", "mkdir all: ok", 'moved: ok Ok("a")',
     "not empty: DirectoryNotEmpty", 'copied: Some(3) Some("one")', "copy of a folder: InvalidInput", "new twice: AlreadyExists",
     "no access mode: InvalidInput", "removed: ok NotFound", "removed a tree: ok Some(false)", 'listing out: Ok("big keep x/")',

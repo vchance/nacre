@@ -44,7 +44,7 @@ fn stat(path: &str) -> String {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         // A file removed while it is open, and the program ends with it open: the name it was hidden under
-        // goes with the program (`Files::close_all` at exit), not left in the folder.
+        // goes with the program, by `Files::close_all` at exit or by the shell from the notes page, not left in the folder.
         Some("hold") => {
             let mut held = OpenOptions::new().read(true).write(true).create(true).truncate(true).open("/out/held").unwrap();
             held.write_all(b"still here").unwrap();
