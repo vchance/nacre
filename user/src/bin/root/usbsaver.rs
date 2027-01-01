@@ -184,6 +184,13 @@ impl Reports {
         self.answer
     }
 
+    /// No Pearl partition is served in this kernel: `usbread` is not started here.
+    pub(super) fn pearl(&mut self, _: &Boot, _: &mut Running, _: u64, _: u64, _: u64) -> Result<bool, &'static str> {
+        Ok(false)
+    }
+
+    pub(super) fn answer_pearl(&mut self, _: u64) {}
+
     /// Answers the senders that are waiting, while no `usbfat` runs.
     pub(super) fn refuse(&mut self) {
         for _ in 0..LOOKS {

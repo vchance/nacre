@@ -41,11 +41,13 @@ const PAGES: usize = MAX_TRANSFER / 4096;
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 /// The longest wait without a word to the root task.
 const BEAT_NS: u64 = 1_000_000_000;
+/// The page where the Pearl partition is said.
+const REPORT_AT: Spot = user::spot!(0xbd00_0000, 4096);
 
 user::program!(main);
 
 fn main(argument: usize) {
-    for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE, wiring::UNREADABLE] {
+    for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE, wiring::UNREADABLE, wiring::PEARL, wiring::REPORT] {
         user::slots::reserve(slot);
     }
     #[cfg(feature = "stick-save")]
@@ -219,6 +221,33 @@ fn ask(slot: u64, what: &str) {
     }
 }
 
+/// A Pearl partition: says where it is, and waits for the root task to end this program, which it does
+/// for a planned end. Nothing is answered meanwhile: the calls that come wait on the stick endpoint,
+/// and the root task answers them after.
+fn pearl(place: nacre_fat::Place, disk: &RefCell<Disk<Driver>>) -> Result<(), &'static str> {
+    use nacre_fat::Device;
+    let (total, logical) = {
+        let disk = disk.borrow();
+        (disk.blocks(), disk.block_bytes() as u64)
+    };
+    let report = nacre_stick::pearl::Report { start: place.start, blocks: place.blocks, total, logical };
+    map(wiring::REPORT, REPORT_AT.at(4096)).map_err(|_| "could not map the report")?;
+    // The magic last: a page that has it is whole.
+    for (n, word) in report.words().iter().enumerate().rev() {
+        // SAFETY: the page is 4,096 bytes mapped at `REPORT_AT`; `n` is below `WORDS`, which is far less.
+        unsafe { (REPORT_AT.here() as *mut u64).add(n).write_volatile(*word) };
+    }
+    fence(Ordering::Release);
+    println!("usbread: a Pearl partition, blocks {} to {} of {}", place.start, place.start + place.blocks, total);
+    let _ = signal(wiring::ALIVE);
+    let _ = signal(wiring::PEARL);
+    let never = user::create_notification(BUDGET).map_err(|_| "could not make a notification")?;
+    loop {
+        let _ = signal(wiring::ALIVE);
+        let _ = user::wait_until(never, u64::MAX, clock().saturating_add(BEAT_NS));
+    }
+}
+
 fn run(port: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
@@ -234,6 +263,11 @@ fn run(port: u64) -> Result<(), &'static str> {
     {
         server.set_saves(nacre_stick::MARKER);
         server.no_saves_before((port >> 32).saturating_mul(1_000_000_000));
+    }
+    // A Pearl partition is not read here: it is said where it is, and the root task has a file service serve
+    // it in this program's place. A mix of a Pearl partition and another volume is refused by the server.
+    if let Ok(nacre_fat::Class::Pearl(place)) = server.classify() {
+        return pearl(place, &disk);
     }
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");
@@ -290,6 +324,6 @@ fn run(port: u64) -> Result<(), &'static str> {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[AT, CALLER],
+    &[AT, CALLER, REPORT_AT],
     user::stick::SPOTS,
 ]));

@@ -34,7 +34,7 @@ use nacre_supervise::usbstick::{Bound, Choice, Device, Faults, Listed, OffPlaces
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
+    BIT_PEARL, BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
 };
 #[cfg(feature = "stick-save")]
 use user::link::usb::BIT_SWITCH;
@@ -674,14 +674,22 @@ impl Held<'_> {
                     Disk::Starting(starting) => (Some(starting.running.domain), None),
                     Disk::Running(running) => (Some(running.domain), running.saver.as_ref().map(|s| s.domain())),
                 };
+                // A stick that is served as a Pearl volume: the shell is given a grant on its file service.
+                let pearl = match disk {
+                    Disk::Running(running) => running.pearl,
+                    _ => None,
+                };
                 // A `usbput` answers on the save endpoint alone.
                 #[cfg(feature = "stick-save")]
                 let puts = fat.is_some() && matches!(disk, Disk::Running(running) if running.writes);
                 #[cfg(not(feature = "stick-save"))]
                 let puts = false;
-                let reads = fat.is_some() && !puts;
+                let reads = fat.is_some() && !puts && pearl.is_none();
                 if !reads {
-                    reports.refuse();
+                    match pearl {
+                        Some(grants) => reports.answer_pearl(grants),
+                        None => reports.refuse(),
+                    }
                 }
                 #[cfg(feature = "stick-save")]
                 if !puts {
@@ -900,6 +908,14 @@ impl Held<'_> {
             // A stick that cannot be read makes way for one that waits: said by
             // its `usbread`, or an empty drive.
             unreadable |= signals.consume(BIT_UNREADABLE);
+            // `usbread` found one Pearl partition: a file service serves it, or the stick makes way.
+            if signals.consume(BIT_PEARL)
+                && let Disk::Running(running) = disk
+                && let Some(reports) = &mut self.reports
+                && !reports.pearl(self.boot, running, self.alive, note, BIT_DISK)?
+            {
+                unreadable = true;
+            }
             #[cfg(feature = "usb-crash-test")]
             if signals.consume(BIT_TEST)
                 && let Disk::Running(running) = disk

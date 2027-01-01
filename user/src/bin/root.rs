@@ -1464,7 +1464,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
-        if ["xhci", "usbkbd", "usbdisk", "usbread", "usbput", "options"].contains(&name) {
+        if ["xhci", "usbkbd", "usbdisk", "usbread", "usbput", "files", "options"].contains(&name) {
             gives[count] = give(slot, slot, READ, 0);
             count += 1;
         }
@@ -1491,10 +1491,10 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
 }
 
 /// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256),
-/// `usbdisk`'s and `usbread`'s (1,024 each) and 256 to spare.
-/// Where files are saved, `usbput`'s are 2,048 in place of `usbread`'s.
+/// `usbdisk`'s (1,024), 2,048 in `usbread`'s place (`usbput`'s where files are saved, the file service of a stick's
+/// Pearl partition where one is there) and 256 to spare.
 #[cfg(not(feature = "usb-report"))]
-const USBROOT_PAGES: usize = if cfg!(feature = "stick-save") { 7168 } else { 6144 };
+const USBROOT_PAGES: usize = 7168;
 
 /// This program as the USB supervisor: until USB is given up.
 #[cfg(not(feature = "usb-report"))]
@@ -3120,6 +3120,8 @@ mod spots {
     pub const WRITE_MAILBOX_AT: Spot = WRITE_CODE_AT.after::<4096>();
     /// Where the boot identifier's page is filled.
     pub const BOOT_ID_AT: Spot = user::spot!(0xa100_0000, 4096);
+    /// Where the page that says where a stick's Pearl partition is, is read.
+    pub const PEARL_REPORT_AT: Spot = user::spot!(0xa200_0000, 4096);
     /// Where the report's text is made.
     pub const REPORT_TEXT_AT: Spot = user::spot!(0xb000_0000, 16 << 20);
     pub const SENDER_TEXT_AT: Spot = user::spot!(0xb100_0000, 16 << 20);
@@ -3150,7 +3152,7 @@ mod spots {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[spots::SEED_AT, spots::BOOT_ID_AT, spots::WRITE_CODE_AT, spots::WRITE_MAILBOX_AT, spots::REPORT_TEXT_AT, spots::SENDER_TEXT_AT, spots::SAVE_TEXT_AT, spots::LOOK_BUFFER_AT, spots::TEST_BUFFER_AT, spots::TEST_BAR_AT, spots::CHECK_AT, spots::LOST_AT, spots::DISK_FIRST_AT, spots::DISK_OTHER_AT, spots::DISK_LARGE_AT, spots::DISK_STACK_AT, spots::DISK_RAW_AT, spots::DISK_RAW_LARGE_AT, spots::RAM_BIG_AT, spots::RAM_FIRST_AT, spots::RAM_OTHER_AT],
+    &[spots::SEED_AT, spots::BOOT_ID_AT, spots::PEARL_REPORT_AT, spots::WRITE_CODE_AT, spots::WRITE_MAILBOX_AT, spots::REPORT_TEXT_AT, spots::SENDER_TEXT_AT, spots::SAVE_TEXT_AT, spots::LOOK_BUFFER_AT, spots::TEST_BUFFER_AT, spots::TEST_BAR_AT, spots::CHECK_AT, spots::LOST_AT, spots::DISK_FIRST_AT, spots::DISK_OTHER_AT, spots::DISK_LARGE_AT, spots::DISK_STACK_AT, spots::DISK_RAW_AT, spots::DISK_RAW_LARGE_AT, spots::RAM_BIG_AT, spots::RAM_FIRST_AT, spots::RAM_OTHER_AT],
     user::boot::SPOTS,
     user::files::SPOTS,
     user::spawn::SPOTS,

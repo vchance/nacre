@@ -39,6 +39,12 @@ pub mod wiring {
     /// way, and by `usbput`, which has the other slots as `usbread` does, when
     /// it is done.
     pub const SWITCH: u64 = 7;
+    /// What `usbread` signals once if the stick holds one Pearl partition, after it wrote where
+    /// it is in [`REPORT`].
+    pub const PEARL: u64 = 8;
+    /// A page of memory, to read and write, for the Pearl partition's place
+    /// (`nacre_stick::pearl`).
+    pub const REPORT: u64 = 9;
     /// The shell's capability to call the stick endpoint: to send, and to
     /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;

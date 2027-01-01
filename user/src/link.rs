@@ -405,6 +405,9 @@ pub mod usb {
     /// `usbread` makes way for `usbput`, or `usbput` is done
     /// (`docs/design-stick-write.md`).
     pub const BIT_SWITCH: u64 = 256;
+    /// `usbread` found one Pearl partition and wrote where it is (`wiring::REPORT`): the root task
+    /// has it served by a file service in `usbread`'s place.
+    pub const BIT_PEARL: u64 = 512;
     /// Test only: `usbread` asks for its `usbdisk` to be ended.
     pub const BIT_TEST: u64 = 64;
     /// The same for `xhci`.

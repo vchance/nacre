@@ -105,6 +105,14 @@ pub(super) struct Running {
     pub writes: bool,
     /// The `usbfat` that writes this driver's stick, in a kernel that has one.
     pub saver: Option<saver::Saver>,
+    /// A copy of `client` kept for the file service of a Pearl partition, which opens the next session
+    /// on the driver: `NO_SLOT` when there is none.
+    pub handover: u64,
+    /// The page `usbread` says where a Pearl partition is in: `NO_SLOT` when there is none.
+    pub place_page: u64,
+    /// When the stick is served as a Pearl volume: the capability the shell's grants are derived from,
+    /// revoked with the stick.
+    pub pearl: Option<u64>,
 }
 
 impl Running {
@@ -119,6 +127,12 @@ impl Running {
     #[allow(dead_code)]
     pub(super) fn take_writer(&mut self) -> u64 {
         core::mem::replace(&mut self.client, u64::from(user::NO_SLOT))
+    }
+
+    /// The capability that asks the driver for a range (badge `RANGE_BADGE`), which [`Clients::One`]
+    /// has: the caller's to delete, or `NO_SLOT`.
+    pub(super) fn take_ranger(&mut self) -> u64 {
+        core::mem::replace(&mut self.other, u64::from(user::NO_SLOT))
     }
 
     /// The reader of [`Clients::Checked`]: the caller's to delete.
@@ -335,7 +349,14 @@ fn channels(made: &mut Made, xhci: &Xhci, place: usize, badge: u64, others: Clie
         doorbell,
         client: badged(true, if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?,
         // Any badge but the writer's reads only (`usbdisk`).
-        other: if checked { badged(true, CLIENT)? } else { badged(read, OTHER)? },
+        // [`Clients::One`] has the one that asks for a range: a Pearl partition's (`usbreader`).
+        other: if checked {
+            badged(true, CLIENT)?
+        } else if others == Clients::One {
+            badged(true, nacre_blk::RANGE_BADGE)?
+        } else {
+            badged(read, OTHER)?
+        },
         large: badged(read, LARGE)?,
         supervisor: badged(read, nacre_blk::SHUTDOWN_BADGE)?,
         #[cfg(feature = "usb-write-test")]
@@ -425,6 +446,9 @@ pub(super) fn begin(
         #[cfg(feature = "stick-save")]
         writes: others == Clients::Saver,
         saver: None,
+        handover: u64::from(user::NO_SLOT),
+        place_page: u64::from(user::NO_SLOT),
+        pearl: None,
     };
     Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS), empty: false }))
 }
@@ -607,8 +631,13 @@ pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     if running.writer != u64::from(user::NO_SLOT) {
         delete(running.writer).map_err(|_| "could not delete")?;
     }
-    let Running { domain, budget, client, other, large, supervisor, .. } = running;
-    let made = [domain, budget, client, other, large, supervisor];
+    if let Some(grants) = running.pearl {
+        // What the shell holds of this stick's file service goes with the stick.
+        let _ = user::revoke(grants);
+        delete(grants).map_err(|_| "could not delete")?;
+    }
+    let Running { domain, budget, client, other, large, supervisor, handover, place_page, .. } = running;
+    let made = [domain, budget, client, other, large, supervisor, handover, place_page];
     for slot in made.into_iter().filter(|&slot| slot != u64::from(user::NO_SLOT)) {
         delete(slot).map_err(|_| "could not delete")?;
     }
