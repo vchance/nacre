@@ -141,19 +141,11 @@ pub fn pool_named(grant: u64) -> Option<Named> {
 
 /// What a message about `session`'s pool puts before a path: `NAME:`. Nothing
 /// if the service does not say what it is, and the command goes on.
-pub fn prefix(session: &mut Session) -> String {
-    // While a Pearl stick is served, this session may be its, and its name is not the pool's alias.
-    if user::stick::grant().is_some() {
-        let asked = ask(session, false).ok();
-        let ours = match (&asked, remembered()) {
-            (Some(pool), Some(known)) => pool.named.identity == known.identity,
-            // The pool was never named: what is asked now may be the stick's, and is not taken for the pool.
-            (Some(_), None) => false,
-            _ => true,
-        };
-        if !ours {
-            return asked.and_then(|pool| name(&[pool.named], 0)).map_or_else(String::new, |called| alloc::format!("{called}:"));
-        }
+pub fn prefix(session: &mut Session, grant: u64) -> String {
+    // A Pearl stick's own file service is named by what it says it is: never by the pool's alias, and never kept as the pool's name. It
+    // is the caller's `grant` that says which it is, not what the session answers (a stick may have the pool's identifier).
+    if user::stick::grant() == Some(grant) {
+        return ask(session, false).ok().map(|pool| on_stick(pool.named)).and_then(|named| name(&[named], 0)).map_or_else(String::new, |called| alloc::format!("{called}:"));
     }
     let mut alias = [0; 16];
     for (word, held) in alias.chunks_mut(8).zip(&POOL_ALIAS) {
@@ -291,7 +283,7 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
             }
             (None, _) => {
                 match (there.unread, there.away) {
-                    (Some((why, port)), _) if matches!(alias.identity, Identity::Fat { .. }) => say_unread(out, typed, why, port)?,
+                    (Some((why, port)), _) if matches!(alias.identity, Identity::Fat { .. } | Identity::StickPool { .. }) => say_unread(out, typed, why, port)?,
                     (_, Some(why)) if matches!(alias.identity, Identity::Pool { .. }) => writeln!(out, "{typed}: {why}{PLAIN}")?,
                     _ => writeln!(out, "{} is not here; it is {}{PLAIN}", alias.name(), made_name(alias))?,
                 }
@@ -442,7 +434,7 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
     let volume = there.known[at];
     #[cfg(feature = "stick-save")]
     let mut doubtful = false;
-    let called = match held.of(volume.identity).filter(|_| !twin(&there.known, at)) {
+    let called = match held.of(volume.identity).filter(|alias| !(matches!(alias.identity, Identity::StickPool { .. }) && twin(&there.known, at))) {
         Some(alias) => {
             let alias_name = alias.name().to_string();
             if alias.label != volume.label {
@@ -693,7 +685,7 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                 known.push(on_stick(volume.named));
                 let at = known.len() - 1;
                 let called = name(&known, at).ok_or(Failure::Said("no name"))?;
-                let default = usual.is_some_and(|chosen| chosen.identity == volume.named.identity);
+                let default = usual.is_some_and(|chosen| chosen.identity == known[at].identity);
                 let state = "read-only: a Pearl stick is not written yet";
                 say(out, called, format_args!("Pearl, USB stick"), state, default)?;
                 say_label(out, &volume.label[..volume.length], &volume.named)?;
@@ -701,6 +693,13 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                     writeln!(out, "    its identifier is the same as another volume's: no alias is used for it")?;
                 } else {
                     say_alias(out, held, &on_stick(volume.named))?;
+                }
+                // The pool's line was printed before this volume was known.
+                if at > 0
+                    && let Some(pool) = name(&known, 0)
+                    && (pool.wide || pool.mark != 0)
+                {
+                    writeln!(out, "    the pool's name is now {pool}")?;
                 }
             }
             Some(Err(Failure::Said(why))) => writeln!(out, "USB stick, a Pearl volume: {why}")?,
