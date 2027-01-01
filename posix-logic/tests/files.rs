@@ -32,7 +32,7 @@ impl Pool {
         self.now += 1_000_000;
         self.buffer[..input.len()].copy_from_slice(input);
         let stamp = Stamp { boot: [7; 16], monotonic: self.now, wall: None };
-        let clock = Clock { monotonic: self.now, wall: WallClock::Unconfirmed, stamp };
+        let clock = Clock { monotonic: self.now, wall: WallClock::Unconfirmed, stamp, time: Default::default() };
         let reply = self.service.request(slot, label, words, &mut self.buffer, &clock);
         (reply.status, reply.words, reply.out)
     }

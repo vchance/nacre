@@ -219,6 +219,7 @@ impl Rig {
         self.buffer[..input.len()].copy_from_slice(input);
         let seconds = 1_800_000_000 + (self.now / 1_000_000_000) as i64;
         let clock = Clock {
+            time: Default::default(),
             monotonic: self.now,
             wall: if self.unconfirmed { WallClock::Unconfirmed } else { WallClock::Confirmed(seconds) },
             stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(seconds) },
