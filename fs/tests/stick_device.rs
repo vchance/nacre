@@ -102,7 +102,15 @@ fn mounted_partition_is_refused(disk: &std::path::Path, o: &mut Options) {
     assert!(std::path::Path::new(&partition).exists(), "the loop device has no partition {partition}: was it made with --partscan?");
     let at = std::env::temp_dir().join("nacre-stick-device-mounted");
     std::fs::create_dir_all(&at).unwrap();
-    run("mount", &["-t", "vfat", &partition, at.to_str().unwrap()]);
+    // Read only, and the disk is hashed before and after: the refused make, and the mount, write nothing.
+    let hash = |disk: &std::path::Path| {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        File::open(disk).unwrap().read_to_end(&mut bytes).unwrap();
+        bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+    };
+    let before = hash(disk);
+    run("mount", &["-t", "vfat", "-o", "ro", &partition, at.to_str().unwrap()]);
     let mounted = probe_device(disk);
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assert_eq!(mounted.mounted, Some(true), "the system does not say that a partition is mounted: {mounted:?}");
@@ -111,8 +119,10 @@ fn mounted_partition_is_refused(disk: &std::path::Path, o: &mut Options) {
     }));
     // Unmounted whatever happened, so that the disk can be detached.
     run("umount", &[at.to_str().unwrap()]);
+    let _ = std::fs::remove_dir(&at);
+    assert_eq!(hash(disk), before, "the disk was written");
     // The kernel refuses the exclusive open of a disk with a mounted partition (Busy) before the program's own rule (Mounted) is asked:
-    // either is a refusal, and the disk was not written.
+    // either is a refusal (the program's own rule is tried by the host test of `refuse`, with a probe that says it is mounted).
     let refused = refused.unwrap();
     assert!(matches!(refused, Err(MakeError::Refused(Refusal::Mounted | Refusal::Busy))), "{refused:?}");
 }

@@ -1338,7 +1338,8 @@ pub fn raw_path(path: PathBuf) -> PathBuf {
     path
 }
 
-/// macOS: has the system eject exactly the disk that was confirmed, which empties its
+/// macOS: has the system eject the disk that was confirmed (the same disk name, with the same size, block size, removability and bus:
+/// a like one exchanged in that moment would be ejected too, which is harmless), which empties its
 /// cache and keeps the system from mounting the new boot volume and writing to it.
 /// The disk is looked at again first: it must be what was shown.
 pub fn eject(disk: &Path, confirmed: Probe) -> Result<(), String> {
@@ -1358,6 +1359,7 @@ pub fn eject_by(disk: &Path, confirmed: Probe, look: fn(&Path) -> Probe, program
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let said = if said.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { said };
             // A program that fails without a word still says that it did.
             Err(if said.is_empty() { format!("`{program}` failed: {}", out.status) } else { said })
         }
@@ -1422,7 +1424,7 @@ pub fn command(target: &str, flags: &[String]) -> Result<bool, String> {
             );
             if o.device && cfg!(target_os = "macos") {
                 // The program cannot ask the stick to empty its own cache (that call needs `unsafe`).
-                match eject(&std::fs::canonicalize(target).map_err(|e| format!("{target}: {e}"))?, o.probe) {
+                match std::fs::canonicalize(target).map_err(|e| format!("{target}: {e}")).and_then(|disk| eject(&disk, o.probe)) {
                     Ok(()) => println!("Ejected: finished, you can pull it out."),
                     Err(why) => println!(
                         "NOT ejected ({why}). Eject it before you pull it out (`diskutil eject {target}`): until then, what the stick holds in its own cache may not be on it."
