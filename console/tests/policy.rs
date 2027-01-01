@@ -220,7 +220,8 @@ fn what_is_shown() {
          \x20 memory           8 MiB\n\
          \x20 console          this one, to print and to read what is typed\n\
          \x20 clock            time since the start (every program can read it)\n\
-         \x20 not              date and time, random numbers, network\n"
+         \x20 random numbers   real ones, read only (every program has them)\n\
+         \x20 not              date and time, network\n"
     );
     let none = Start { given: &[], store: None, memory: 244 << 12, said_memory: false, linked: true, ..start };
     assert!(shown(&none, 79).contains("  files            none\n"));

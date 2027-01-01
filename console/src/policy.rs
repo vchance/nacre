@@ -450,7 +450,8 @@ impl Start<'_> {
         writeln!(out, "  {:<17}{size} {unit}{usual}", "memory")?;
         writeln!(out, "  {:<17}this one, to print and to read what is typed", "console")?;
         writeln!(out, "  {:<17}time since the start (every program can read it)", "clock")?;
-        writeln!(out, "  {:<17}date and time, random numbers, network", "not")?;
+        writeln!(out, "  {:<17}real ones, read only (every program has them)", "random numbers")?;
+        writeln!(out, "  {:<17}date and time, network", "not")?;
         if self.linked {
             writeln!(out, "  {:<17}(net = \"linked\" reaches nobody here)", "")?;
         }

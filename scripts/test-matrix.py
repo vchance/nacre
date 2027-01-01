@@ -7741,7 +7741,7 @@ def lib_policy_case(elf):
     words = "--policy /etc/tool.toml --var script=/policy.lua /bin/../bin/lua /policy.lua\r"
     shown = ["/bin/lua may", "read             /src\n", "read             /policy.lua\n", "read and change  /out\n", "library          /lib/vector.so\n",
              "store            1 MiB at most", "memory           8 MiB\n", "console          this one", "clock            time since the start (every program can read it)",
-             "not              date and time, random numbers, network"]
+             "random numbers   real ones, read only (every program has them)", "not              date and time, network"]
     question = shown + ["start it? y/n "]
     own = lambda where, policy="/etc/self.toml": f"run --policy {policy} --var where={where} /bin/lua\r"
     pool = lambda log: re.findall(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", log)[-1]
