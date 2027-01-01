@@ -7466,8 +7466,9 @@ def run_pearl_read(machine, name, log, timeout):
             prompt_after(output, wait, serial, mark, line)
             cut = output()[mark:]
             after = cut.split(" KiB", 1)[1] if " KiB" in cut else ""
-            if "copied " in cut.replace(line, "") or volume.rstrip(":") not in after:
-                raise OSError(f"the cut copy was not said as an error of the stick: {cut[-500:]!r}")
+            # Said as the stick's: it is gone and nothing was copied; the words of the pool's service are not the stick's.
+            if "copied " in cut.replace(line, "") or "the stick was pulled out or failed: nothing was copied" not in after or "the pool failed" in cut:
+                raise OSError(f"the cut copy was not said as the stick's: {cut[-500:]!r}")
             time.sleep(3.5)
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
             answered("files", ["copied.txt"], absent=(".incoming-", "big.bin"))
@@ -7481,6 +7482,10 @@ def run_pearl_read(machine, name, log, timeout):
             process.kill()
             process.wait()
     said = log_text(log)
+    if "the pool failed" in said:
+        problems.append("the service of a stick said the pool failed")
+    if "a Pearl stick was pulled out or failed, and its file service did not open again" not in said:
+        problems.append("the service of the stick did not say that the stick was pulled out or failed")
     if PANIC.search(said):
         problems.append(f"saw '{PANIC.search(said).group(0)}'")
     with open(made, "rb") as f:

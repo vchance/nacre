@@ -1421,7 +1421,12 @@ fn run_service<D: Rewirable>(
             } else if !told && server.service.fs().is_none() {
                 // Nothing else says it: the program runs on, and refuses.
                 told = true;
-                println!("files: the pool failed and did not open again: every request is refused until the service is started again");
+                if BEATING.load(Ordering::Relaxed) {
+                    // A stick's own service: it is not the built-in drive that failed.
+                    println!("files: a Pearl stick was pulled out or failed, and its file service did not open again: every request for it is refused; plug the stick in again to read it");
+                } else {
+                    println!("files: the pool failed and did not open again: every request is refused until the service is started again");
+                }
             }
         } else if attachment.expired(clock()) {
             println!("files: the storage driver did not come back in time: ending, so that the supervisor starts the service afresh");

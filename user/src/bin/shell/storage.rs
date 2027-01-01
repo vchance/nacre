@@ -862,6 +862,17 @@ pub fn held_with(bytes: usize, at: Spot, header: usize) -> Result<(u64, &'static
     Ok((memory, into))
 }
 
+/// What a failure of the file service of a stick that is read from says when the stick is gone or failed: the service's own words ("the file
+/// system failed", "restarted") are about the pool.
+const STICK_GONE: &str = "the stick was pulled out or failed: nothing was copied; plug it in again and copy again";
+
+fn said_of_source(error: Error, stick: bool) -> Failure {
+    match said(error) {
+        Failure::Said(why) if stick && why == RESTARTED || why == unmade(Unmade::Failed, false) || why == unmade(Unmade::Failed, true) => Failure::Said(STICK_GONE),
+        other => other,
+    }
+}
+
 /// Copies the file at `from` of the file service behind `source` to `to` on the one behind `grant`, whole, or what was there stays. They
 /// are one service for a copy within the pool, and two for a copy from a Pearl stick (`source` is its grant, `grant` the pool's): the
 /// rules that keep a file from being its own copy are for one service alone.
@@ -876,8 +887,8 @@ pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt:
     // Who a failure is said for: the source until the first thing is asked of the destination.
     let mut on_source = true;
     let done = (|| {
-        let file = source.lookup(ROOT_HANDLE, 0, from).map_err(said)?;
-        let stat = source.stat(file, 0).map_err(said)?;
+        let file = source.lookup(ROOT_HANDLE, 0, from).map_err(|error| said_of_source(error, !one_service))?;
+        let stat = source.stat(file, 0).map_err(|error| said_of_source(error, !one_service))?;
         if stat.kind != kind::FILE {
             return Err(Failure::Said("that is not a file"));
         }
@@ -925,7 +936,7 @@ pub fn copy(from: &str, to: Destination<'_>, source: u64, grant: u64, interrupt:
                         }
                         Err(failure) => failure,
                     },
-                    Err(error) => said(error),
+                    Err(error) => said_of_source(error, !one_service),
                 }
             };
             incoming.abandon();
