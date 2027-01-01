@@ -7309,6 +7309,25 @@ def run_made_stick(machine, name, log, timeout):
 PEARL_READ_TEXT = b"read from a Pearl stick\n"
 
 
+def run_pearl_open(machine, name, log, timeout):
+    """`run_pearl_read` on `full-pearl`, whose stick service may write, left idle past the clean-up's minute: the stick is served writable (the
+    flush passed, root pinned a writable range) and the whole image is byte for byte as it was."""
+    said, problems = run_pearl_read(machine, name, log, timeout)
+    if "files: the stick flushed: the pool is opened for writing" not in said:
+        problems.append("the stick's file service did not open the pool for writing")
+    for line in ("served read only", "the stick has no flush", "the stick did not flush"):
+        if line in said:
+            problems.append(f"a stick that can be written was said: {line}")
+    return said, problems
+
+
+def pearl_open_machine():
+    machine = full_stick_machine("x86-full-pearl-open", "fullpearl", "")
+    return dict(machine, runner=run_pearl_open, timeout=420, idle=130,
+                note="`full-pearl`: the stick is served writable after one flush, read as in x86-full-pearl-read and left idle for two minutes; "
+                     "no command writes, and the image is byte for byte unchanged, partition 1 and the table included")
+
+
 def pearl_read_machine():
     machine = full_stick_machine("x86-full-pearl-read", "full", "")
     return dict(machine, runner=run_pearl_read, timeout=420,
@@ -7455,6 +7474,9 @@ def run_pearl_read(machine, name, log, timeout):
             volume = volume.rstrip(":") + ":"
             answered(f"files {volume}", ["hello.txt"])
             answered(f"show {volume}hello.txt", [PEARL_READ_TEXT.decode().strip()])
+            # A build that holds a writable service lets it sit: it writes nothing by itself (no clean-up of old versions, no checkpoint), and
+            # the image is compared at the end. (The clean-up needs a confirmed clock, which no boot here has: the host test shows it.)
+            time.sleep(machine.get("idle", 0))
             # A copy from the stick goes to the pool: read through the stick's service, written through the pool's.
             answered(f"copy {volume}hello.txt copied.txt", ["copied ", "bytes from"], absent=("Pearl stick cannot",))
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
@@ -20612,7 +20634,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
