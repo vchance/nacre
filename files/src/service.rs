@@ -664,6 +664,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// Whether a held pool has had no change since this service started.
     pub fn untouched(&self) -> bool {
         self.hold && !self.changed && self.fs.as_ref().is_some_and(|fs| !fs.unsaved() && fs.checkpointed() == self.checkpoints_at_start)
+    }
 
     /// This service as instance `instance` (`docs/design-restart.md` 6.2): no
     /// badge or generation it makes equals one of another instance's. `None`
