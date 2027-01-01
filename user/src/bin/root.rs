@@ -55,6 +55,9 @@ static STACK: AtomicU64 = AtomicU64::new(STACK_PAGES);
 
 /// The deepest this program's first stack has been at the places that check it (`check_stack`), in bytes.
 static HIGH: AtomicU64 = AtomicU64::new(0);
+/// Set in a kernel with no shell: each new kibibyte of depth above 8 KiB is said, as [`say_stack`] says it, and the last line
+/// is the boot's deepest.
+static SAY_MARKS: AtomicBool = AtomicBool::new(false);
 
 /// Says, once, the deepest use of the stack so far (the matrix reads it: `root: stack: N of M bytes`). Called where the
 /// shell starts, so that one line says it for a boot, not one per step.
@@ -69,7 +72,10 @@ fn check_stack() {
     static SAID: AtomicBool = AtomicBool::new(false);
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
-    HIGH.fetch_max(used as u64, Relaxed);
+    let before = HIGH.fetch_max(used as u64, Relaxed);
+    if SAY_MARKS.load(Relaxed) && used > 8192 && used as u64 / 1024 > before / 1024 {
+        println!("root: stack: {used} of {} bytes used at the deepest so far", pages * 4096);
+    }
     if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {
         println!("root: WRONG: {used} of {} bytes of the stack have been used", pages * 4096);
     }
@@ -2914,6 +2920,8 @@ fn main(argument: usize) {
             return;
         }
     };
+    // A kernel with no shell says how deep the stack goes as it gets deeper (`check_stack`): it has no start to say it at.
+    SAY_MARKS.store(boot.image("shell").is_empty(), Relaxed);
     // The kernel gives the first of these no argument.
     if argument as u64 & 0xff == user::link::net::SUPERVISOR {
         use user::link::net as wire;

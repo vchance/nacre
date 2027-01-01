@@ -20520,9 +20520,10 @@ def stack_checked(result):
     if said:
         result["problems"].append(f"saw '{said.group(0)}'")
     # Where the root task says how deep its first stack went (where the shell starts): three quarters of it at most.
-    deepest = re.search(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", log_text(result["log"]))
-    if deepest and int(deepest.group(1)) * 4 > int(deepest.group(2)) * 3:
-        result["problems"].append(f"the root task's stack went deeper than three quarters: {deepest.group(0)}")
+    # (A kernel with no shell says each new kibibyte above 8 KiB: the last line is its deepest.)
+    said_deepest = re.findall(r"root: stack: (\d+) of (\d+) bytes used at the deepest so far", log_text(result["log"]))
+    if said_deepest and int(said_deepest[-1][0]) * 4 > int(said_deepest[-1][1]) * 3:
+        result["problems"].append(f"the root task's stack went deeper than three quarters: {said_deepest[-1][0]} of {said_deepest[-1][1]} bytes")
     return result
 
 
