@@ -10619,7 +10619,11 @@ def run_wasm4(machine, name, log, timeout):
         (["> "], "rename /bin/other /bin/wasm-run\r"),
         # Another runner than the one started before in this boot is said, once, and then it starts.
         (["> "], f"{run} /bin/cli.cwasm exit 4\r"),
-        (["is not the runner that was started before in this boot", "cli: argument 1: [exit]", "cli.cwasm exited with code 4", "> "], "remove /bin/wasm-run\r"),
+        # This machine has the default CPU, which gives the generator no seed: the random numbers of the component are refused with a sentence,
+        # never weaker ones, and a `HashMap` (its keys come from `insecure-seed`, which the WIT allows to be deterministic) still works.
+        (["is not the runner that was started before in this boot", "cli: argument 1: [exit]", "cli.cwasm exited with code 4", "> "], f"{run} /bin/cli.cwasm random\r"),
+        (["refused: ", "this program asked for random numbers, and Nacre has no generator ready to give them", "> "], f"{run} /bin/cli.cwasm seed\r"),
+        (["cli: HashMap seed without a generator: 1", "cli.cwasm exited with code 0", "> "], "remove /bin/wasm-run\r"),
         (["> "], f"{run} /bin/cli.cwasm\r"),
         (["which is not on this machine", "> "], None),
     ]
