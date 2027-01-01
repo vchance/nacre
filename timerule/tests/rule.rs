@@ -255,3 +255,11 @@ fn one_operator_alone_only_makes_the_clock_surer() {
     // Nor before the network has set the clock in this start.
     assert_eq!(Guard::new(T - DAY).report(network(T, S / 5), alone(T, S / 20), 0), Verdict::Keep);
 }
+
+#[test]
+fn the_build_s_date_is_read() {
+    assert_eq!(nacre_timerule::published("x=1\npublished=2027-03-01\n"), Some(1_803_859_200 * S));
+    assert_eq!(nacre_timerule::published("published=1970-01-01"), None);
+    assert_eq!(nacre_timerule::published("published=2027-13-01"), None);
+    assert_eq!(nacre_timerule::published("nothing"), None);
+}

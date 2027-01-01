@@ -172,3 +172,47 @@ pub fn unpack_settings(words: [u64; 4]) -> Option<(u64, bool, bool, [usize; 2])>
     let good = flags < 4 && lengths >> 32 == 0 && spare == 0 && a <= NAME_MOST && b <= NAME_MOST;
     good.then_some((generation, flags & 1 != 0, flags & 2 != 0, [a, b]))
 }
+
+/// The slots of the `time` program's table, as the shell fills them (the
+/// kernel's own, the budget and the print capability, are where they always
+/// are).
+pub mod slot {
+    /// The shell's endpoint for the round (`SEND`).
+    pub const WIRE: u64 = 1;
+    /// The generator (`READ`).
+    pub const ENTROPY: u64 = 2;
+    /// The wall clock (`READ`).
+    pub const CLOCK: u64 = 3;
+    /// A grant to resolve names and connect to port 4460, with one socket.
+    pub const KEY_GRANT: u64 = 4;
+    /// A grant for UDP to port 123, with one socket.
+    pub const TIME_GRANT: u64 = 5;
+}
+
+/// What `time` asks the shell during a round (its calls on `slot::WIRE`),
+/// beside `label::STATUS` and `REPORT`.
+pub mod job {
+    /// The lengths of the two names, and which operators are not asked.
+    pub const INFO: u32 = 0x5421;
+    /// A chunk of a name: words `[which, index]`; the answer has it.
+    pub const NAME: u32 = 0x5422;
+    /// The round is over; nothing more will be said.
+    pub const DONE: u32 = 0x5423;
+    /// `label::STATUS` and this carry `Status` and the `Report`; the answer's
+    /// label is `answer::OK`.
+    pub const REPORT: u32 = super::super::REPORT as u32;
+    pub const STATUS: u32 = super::label::STATUS;
+}
+
+/// `job::INFO`'s answer: the two lengths, the operators not to be asked (bit 0
+/// and 1), and a spare word.
+pub fn pack_info(lengths: [usize; 2], stopped: u8) -> [u64; 4] {
+    [lengths[0] as u64 | (lengths[1] as u64) << 16, u64::from(stopped), 0, 0]
+}
+
+pub fn unpack_info(words: [u64; 4]) -> Option<([usize; 2], u8)> {
+    let [lengths, stopped, a, b] = words;
+    let good = lengths >> 32 == 0 && stopped < 4 && (a, b) == (0, 0);
+    let (first, second) = ((lengths & 0xffff) as usize, (lengths >> 16) as usize);
+    (good && first <= NAME_MOST && second <= NAME_MOST).then_some(([first, second], stopped as u8))
+}

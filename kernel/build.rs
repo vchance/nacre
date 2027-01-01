@@ -138,6 +138,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // The hashes of the libraries the system ships, which the shell holds.
     println!("cargo:rerun-if-env-changed=NACRE_LIBC_SHA256");
     println!("cargo:rerun-if-env-changed=NACRE_LIBM_SHA256");
+    // The operators of network time where the owner names none: two names, or `none` (the tests' builds).
+    println!("cargo:rerun-if-env-changed=NACRE_TIME_SERVERS");
+    println!("cargo:rerun-if-changed={}", root.join("third_party").join("ROOTS_DATE").display());
     if cfg!(feature = "nvme-save") {
         features.extend(["--features", "nvme-save"]);
     }
@@ -246,6 +249,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "sha256",
         "start",
         "tlswire",
+        "timerule",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }

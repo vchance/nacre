@@ -231,8 +231,8 @@ const SHARES: &[(&str, [u8; 3])] = &[
 /// (`RUNNING_WITH_USB` in shell.rs), and the TLS helper.
 const SHELL_USB: [u8; 3] = [4, 16, 0];
 /// Without USB the shell runs eight programs (`RUNNING`): its own domain and
-/// theirs, four threads each and three of its own.
-const SHELL_ALONE: [u8; 3] = [9, 35, 0];
+/// theirs, four threads each and four of its own (the last is the network time's).
+const SHELL_ALONE: [u8; 3] = [9, 36, 0];
 
 /// Whether the shell has the USB share: set before it is started.
 static SHELL_WITH_USB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -356,8 +356,8 @@ const _: () = {
         k += 1;
     }
     // The shell: itself, its programs, and with USB the TLS helper.
-    assert!(SHELL_ALONE[0] >= 1 + 8 && SHELL_ALONE[1] >= 3 + 8 * 4);
-    assert!(SHELL_USB[0] >= 1 + 2 + 1 && SHELL_USB[1] >= 3 + 3 * 4);
+    assert!(SHELL_ALONE[0] >= 1 + 8 && SHELL_ALONE[1] >= 4 + 8 * 4);
+    assert!(SHELL_USB[0] >= 1 + 2 + 1 && SHELL_USB[1] >= 4 + 3 * 4);
 };
 
 /// The share of the program `name`, if it is not the default.

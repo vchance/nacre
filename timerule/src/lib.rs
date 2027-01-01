@@ -265,6 +265,11 @@ impl Report {
         (bound <= BOUND_MOST).then_some(Report { offset, bound: if bound < BOUND_LEAST { BOUND_LEAST } else { bound }, alone })
     }
 
+    /// Whether one operator said it alone.
+    pub fn is_alone(&self) -> bool {
+        self.alone
+    }
+
     pub fn pack(self) -> [u64; 4] {
         [if self.alone { ALONE } else { AGREED }, self.offset, self.bound, 0]
     }
@@ -297,4 +302,21 @@ impl Verdict {
             Verdict::Walked => 6,
         }
     }
+}
+
+/// The build's date, in nanoseconds since 1970 at 00:00 UTC, from the
+/// `published=YYYY-MM-DD` line of `third_party/ROOTS_DATE`: the day of the
+/// list of authorities in the build, before which no honest clock is.
+pub fn published(text: &str) -> Option<u64> {
+    let day = text.lines().find_map(|line| line.strip_prefix("published="))?.trim();
+    let mut parts = day.splitn(3, '-').map(|part| part.parse::<i64>().ok());
+    let (year, month, date) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(2000..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&date) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let (era, of_era) = (y.div_euclid(400), y.rem_euclid(400));
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + date - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    u64::try_from(days).ok()?.checked_mul(86_400 * NS)
 }
