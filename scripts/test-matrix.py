@@ -3832,6 +3832,10 @@ def said_in(text, said):
     follow each other, or another number, are not taken for it."""
     if text in said:
         return True
+    # A line of the log that began in the middle ends with a bare newline of its own: after a space, a number that follows is the whole number.
+    said = re.sub(r"(?<= )\n(?=\d)", "", said)
+    if text in said:
+        return True
     # Every way of cutting keeps both ends.
     if text[:2] not in said or text[-2:] not in said:
         return False
@@ -3938,7 +3942,8 @@ def self_test():
         raise AssertionError(bad)
     for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
                        ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
-                       ("there is no stick", "there is [kernel] usbread ended\nno stick")):
+                       ("there is no stick", "there is [kernel] usbread ended\nno stick"),
+                       ("copied 0 bytes", "waiting for the stickcopied \n0 bytes from VOLUME-C379:none to GOOD-5E07:N0.BIN")):
         assert said_in(text, said), (text, said)
     # Letters that only follow each other are not a shell's line.
     for text, said in (
@@ -3946,7 +3951,8 @@ def self_test():
             ("copied 28 bytes", "root: usb: ending usbdisk, as the test asks\nfiles: 2 bytes, writes 8"),
             ("the stick is gone", "root: usb: the stick is served, 69112 blocks, gone"),
             ("there is no stick", "usbread: the stick's driver ended: there is no USB"),
-            ("copied 28 bytes", "copied 5242880 bytes\n")):
+            ("copied 28 bytes", "copied 5242880 bytes\n"),
+            ("copied 0 bytes", "copied \n10 bytes"), ("copied 0 bytes", "copied 1\n0 bytes")):
         assert not said_in(text, said), (text, said)
     def missing(*steps):
         lives, text, start = UsbLives(), "", time.monotonic() - 1000
