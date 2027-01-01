@@ -54,12 +54,14 @@ impl Jobs {
 
     /// The copy the list names for `entry`, if it is there whole: its bytes are as many as the list says and have the SHA-256 it says.
     pub(super) fn translation_copy(&mut self, entry: &Entry) -> Result<Option<Vec<u8>>, Refusal> {
-        // The file as it is read, with one byte more by which a longer one is seen.
-        if !room_for((COPY_MOST as usize).div_ceil(4096) + 2, 0) {
+        // The file as it is read, with one byte more by which a longer one is seen: as large as the list says it is, and no more, so that a
+        // small translation does not make the shell's heap grow by 4 MiB for good (what grows it takes from the memory a translator has).
+        let size = (entry.size as usize).min(COPY_MOST as usize);
+        if !room_for(size.div_ceil(4096) + 2, 0) {
             return Err(Refusal::Said(NO_ROOM_HERE));
         }
         let path = alloc::format!("{SHELLS}/{}", copy_of(&entry.wasm));
-        Ok(storage::read_whole(FILES, &path, COPY_MOST as usize)?.filter(|bytes| bytes.len() == entry.size as usize && hash(bytes) == entry.copy))
+        Ok(storage::read_whole(FILES, &path, size)?.filter(|bytes| bytes.len() == entry.size as usize && hash(bytes) == entry.copy))
     }
 
     /// Keeps `bytes`, the translation of the `.wasm` whose SHA-256 is `wasm` made by the translator `translator`: the copy first, whole or
