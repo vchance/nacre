@@ -372,6 +372,11 @@ pub mod op {
     /// since the last checkpoint is not said: `SYNC` first. Needs `HISTORY`
     /// and `LIST`.
     pub const GONE: u32 = 39;
+    /// [generation, 0, 0, 0] -> (0 durable, 1 untouched, 2 takes no writes): **only on [`super::REWIRE_BADGE`]**, the root task's. The stick that
+    /// this service serves is to be taken out: the calls parked for a group checkpoint are answered, and what the pool holds is made durable
+    /// ([`crate::service::Service::quiesce`]). `LOST`: the generation is not the service's (0 is "as it is now"), or the checkpoint failed.
+    /// `FAILED`: the service waits for its driver. Any other badge: `UNSUPPORTED`.
+    pub const QUIESCE: u32 = 40;
 }
 
 /// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:

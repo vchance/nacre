@@ -418,6 +418,19 @@ pub struct Interrupted {
     pub ran: bool,
 }
 
+/// What [`Service::quiesce`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quiesced {
+    /// What the pool holds is durable: a checkpoint was made, flushed.
+    Durable,
+    /// Nothing was changed since this service started (a held pool): no checkpoint was written.
+    Untouched,
+    /// The pool takes no writes.
+    TakesNoWrites,
+    /// The generation is not the service's, or the checkpoint failed: what was acknowledged is gone, and the pool is not to be called safe.
+    Lost,
+}
+
 /// Why a pool could not be put on a new device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewireError {
@@ -1355,6 +1368,24 @@ impl<D: BlockDevice + Clone> Service<D> {
         let before = fs.checkpointed();
         let made = fs.checkpoint();
         !self.settle(before, self.last_checkpoint) && made.is_ok()
+    }
+
+    /// The supervisor ends this service for a stick that is to be taken out (`docs/design-pearl-sticks.md` 7.1, (b) 1): what the pool holds is made
+    /// durable, or said not to need it. `generation` as `SYNC` takes it: the service's own, or 0 for "as it is now". The calls parked for a group
+    /// checkpoint are answered by the caller first ([`Service::flush`]).
+    pub fn quiesce(&mut self, generation: u64) -> Quiesced {
+        if generation != 0 && generation != self.generation {
+            return Quiesced::Lost;
+        }
+        self.latch();
+        let Some(fs) = self.fs.as_ref() else { return Quiesced::Lost };
+        if fs.info().read_only {
+            return Quiesced::TakesNoWrites;
+        }
+        if self.untouched() {
+            return Quiesced::Untouched;
+        }
+        if self.make_durable() { Quiesced::Durable } else { Quiesced::Lost }
     }
 
     /// A parked request of an opening of the pool that is gone: what it did is
