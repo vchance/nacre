@@ -24,7 +24,7 @@ use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
-    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_CLOCK, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
 use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
@@ -2315,14 +2315,15 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
     }
 
     fn has_clock(&self) -> bool {
-        self.argument & WITH_TLS != 0
+        self.argument & WITH_CLOCK != 0
     }
 
     fn date(&mut self, command: DateCommand) -> Result<(), Refusal> {
-        if self.argument & WITH_TLS == 0 {
+        if self.argument & WITH_CLOCK == 0 {
             return Err(Refusal::Said("there is no clock to set"));
         }
-        date::run(command, TLS_CLOCK, self)
+        let https = self.argument & WITH_TLS != 0;
+        date::run(command, TLS_CLOCK, https, self)
     }
 
     fn has_network(&self) -> bool {
@@ -2390,7 +2391,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_TLS, TLS_ENTROPY), (WITH_CLOCK, TLS_CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
