@@ -7102,6 +7102,89 @@ def run_shell_files(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# docs/making-a-pearl-stick.md: a stick that `nacre-fs mkstick` made is booted, as an image file on the runner; nothing is written
+# to a real disk. The firmware finds the boot file on its FAT32 partition and the kernel starts; the Pearl partition, which the host
+# cuts out, passes `nacre-fs check` before the boot and after it.
+PEARL_TYPE_GUID = bytes([0x8e, 0xbc, 0xb6, 0x48, 0xe2, 0x8e, 0x16, 0x49, 0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca])
+ESP_TYPE_GUID = bytes([0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b])
+
+
+def made_stick_machine():
+    machine = shell_files_machine()
+    return dict(machine, name="x86-full-made-stick", runner=run_made_stick,
+                note="a stick made by `nacre-fs mkstick` boots, and its Pearl partition passes `check` on the host")
+
+
+def made_stick_check(made, partition):
+    """`nacre-fs check` on the Pearl partition of `made` (first byte, bytes), cut out on the host; the problems."""
+    cut = made + ".pearl"
+    with open(made, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        left = partition[1]
+        while left:
+            chunk = source.read(min(left, 1 << 20))
+            if not chunk:
+                break
+            out.write(chunk)
+            left -= len(chunk)
+    checked = subprocess.run([NACRE_FS, "check", cut], capture_output=True, text=True)
+    os.remove(cut)
+    if checked.returncode != 0:
+        return ["nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; ")]
+    return []
+
+
+def run_made_stick(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    # The look at the kernel's bytes that every stick gets, into a file that nobody boots.
+    scratch = os.path.join(OUT, name + "-scratch.img")
+    make_stick(kernel, scratch)
+    os.remove(scratch)
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    made = os.path.join(OUT, name + "-stick.img")
+    if os.path.exists(made):
+        os.remove(made)
+    done = subprocess.run([NACRE_FS, "mkstick", made, "--size-mib", "256", "--boot-file", kernel],
+                          capture_output=True, text=True)
+    said = done.stdout + done.stderr
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        return said, [f"nacre-fs mkstick: {said.strip()!r}"]
+    with open(made, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    kinds = [entries[:16], entries[128:144]]
+    if kinds != [ESP_TYPE_GUID, PEARL_TYPE_GUID]:
+        return said, [f"the table of the stick holds {kinds!r}"]
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    before = hashlib.sha256(open(made, "rb").read()).hexdigest()
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    stick = nvme_file(STICK, machine["kernel"])
+    command = [a.replace(stick, made) for a in on_disk(machine, disk)]
+    assert command != on_disk(machine, disk)
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=[(["nacre shell; type help", "> "], None)])
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if problem:
+        problems.append(problem)
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    if hashlib.sha256(open(made, "rb").read()).hexdigest() != before:
+        problems.append("the booted stick was written")
+    os.remove(disk)
+    return said + text, problems
+
+
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
 # `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
 # How the kernel's build links a program (kernel/build.rs `PIE`).
@@ -18428,7 +18511,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
