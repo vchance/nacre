@@ -30,6 +30,11 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
                                say which older root does and, with the flag,
                                give up the newer ones so that the pool opens
                                for writing again. The image must not be in use
+  mkstick <target> --boot-file F [flags]   make a stick: a GPT, a boot partition
+                               and a Pearl partition. A disk is named and listed
+                               first and erased only after a typed line; one
+                               with an EFI partition is refused. `mkstick --help`
+                               lists the flags
 
 The format is experimental: a pool made today may not open tomorrow.";
 
@@ -265,6 +270,13 @@ fn run(arguments: &[String]) -> Result<bool, String> {
     let [command, image, rest @ ..] = arguments else {
         return fail(USAGE);
     };
+    if command == "mkstick" {
+        if image == "--help" {
+            println!("{}", nacre_fs::stick::USAGE);
+            return Ok(true);
+        }
+        return nacre_fs::stick::command(image, rest);
+    }
     let plain: Vec<&String> = rest.iter().filter(|a| !a.starts_with('@') && !a.starts_with("--")).collect();
     if let Some(flag) = rest.iter().find(|a| a.starts_with("--") && !(command == "rollback" && *a == "--allow-rollback")) {
         return fail(format!("{flag}: not a flag of {command}\n\n{USAGE}"));

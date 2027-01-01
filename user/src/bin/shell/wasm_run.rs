@@ -284,6 +284,12 @@ impl Jobs {
                     self.wr_say(format_args!("{called}: {on_stick} is not the {what} of this Nacre (its SHA-256 is not the one this image holds): not copied"))?;
                     continue;
                 }
+                // A pool that takes no writes (an NVMe drive that this build cannot write) cannot hold them: nothing starts, and that is said.
+                if let Err(Refusal::Said("the file system takes no writes")) = &done {
+                    return Err(self.cannot(format_args!(
+                        "the runner and translator cannot be copied: the file system takes no writes here (a pool on an NVMe drive needs the stick that writes it)"
+                    )));
+                }
                 done?;
                 self.wr_say(format_args!("the {what} of this Nacre ({}...) is copied from {called} to {DIR}", &hex(&want)[..8]))?;
                 put += 1;
@@ -306,7 +312,11 @@ impl Jobs {
     /// `wasm setup`.
     pub(super) fn wasm_setup(&mut self) -> Result<(), Refusal> {
         self.files_there()?;
-        if self.setup_from_sticks(true)? == 0 {
+        let put = self.setup_from_sticks(true)?;
+        if put == 1 {
+            self.wr_say(format_args!("only one of the two files was found: the other is not on a stick that is in (WASMRUN.BIN and TRANSLAT.BIN, both beside EFI), or is not the one of this Nacre"))?;
+        }
+        if put == 0 {
             return Err(self.cannot(format_args!(
                 "no stick that is in holds the runner and translator of this Nacre: put in the stick it was made with (an ordinary FAT32 stick with WASMRUN.BIN and TRANSLAT.BIN beside EFI; the boot .img does not hold them)"
             )));

@@ -8,6 +8,9 @@
 
 extern crate alloc;
 
+mod write;
+pub use write::{table, usable, NewPartition};
+
 use alloc::string::String;
 use alloc::vec::Vec;
 

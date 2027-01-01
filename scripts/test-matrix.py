@@ -233,6 +233,8 @@ BENCH_REV = "matrix"
 # What the shell's image says of the WebAssembly runner and translator it is built with (user/src/bin/shell/wasm_run.rs): `nacre-wasm: none;`,
 # or `nacre-wasm: runner=<64 digits>; translate=<64 digits>;`.
 WASM_MARK_HASHED = b"nacre-wasm: runner="
+# The kernels that hold the hashes of a runner and translator (`wasm_tool_hashes`), and no other does.
+WASM_KERNELS = ("fullwasm", "fullnvmewasm")
 NVME_KERNELS = {
     # Not an NVMe kernel: the `block` kernel whose root task tests the block
     # session of a driver with no DMA space on a RAM disk (`x86-ramdisk`).
@@ -263,6 +265,8 @@ NVME_KERNELS = {
     # `full` that holds the hashes of the WebAssembly runner and translator it is given beside it (`x86-full-translate-run`, docs/design-wasm-direct.md
     # section 7): in no other kernel, and `make_stick` keeps it from any other boot. The hashes are made in `build_block`, from the files the boot puts on its pool.
     "fullwasm": ("full", {}),
+    # The same hashes in the `full-nvme-write` that writes a drive inside the gate (`x86-full-translate-nvme`; the laptop's `--full-write --wasm`).
+    "fullnvmewasm": ("full-nvme-write", NVME_GATE),
     # `full` whose NVMe driver writes inside the gate, and the same whose
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
@@ -661,14 +665,14 @@ def build_block(kernels=None):
     read-only, and `nvme` with the matrix's write gates (`kernels`: which of
     `NVME_KERNELS`; all if not said)."""
     for kind in (kernels if kernels is not None else NVME_KERNELS):
-        if kind == "fullwasm" and not os.environ.get("W1_DIR"):
+        if kind in WASM_KERNELS and not os.environ.get("W1_DIR"):
             if kernels is None:
                 continue
-            raise SystemExit("the kernel `fullwasm` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
+            raise SystemExit(f"the kernel `{kind}` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
-                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind == "fullwasm" else {})))
+                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind in WASM_KERNELS else {})))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
@@ -697,13 +701,15 @@ def make_arm_files():
 C_PROGRAM_MARK = b"NACRE-C-PROGRAM"
 
 
-def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None):
+def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None, may_wasm=False):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
     EFI/BOOT/NACRE.CFG. Written here in Python, so that the same image
     comes out on macOS and Linux with no tool but Python. `may_write`: the
     caller has checked a kernel that can write a USB stick. `may_nvme`: the
-    caller has checked one whose NVMe driver can write. `data`: the kernel's
+    caller has checked one whose NVMe driver can write. `may_wasm`: the caller
+    has checked that the kernel holds the hashes of the two files it puts beside
+    the image (`laptop-stick.py --full-wasm`). `data`: the kernel's
     bytes as the caller checked them, in place of reading `kernel`."""
     kernel = kernel or X86_KERNEL
     stick = stick or STICK
@@ -750,7 +756,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # check of what is booted, or written to a stick).
     # Nor does any kernel but this one hold the hashes of a WebAssembly runner and translator: a value that got into a build from its environment
     # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
-    if (WASM_MARK_HASHED in data) != (kernel == in_nvme_target(X86_KERNEL, "fullwasm")):
+    if (WASM_MARK_HASHED in data) != (may_wasm or kernel in (in_nvme_target(X86_KERNEL, k) for k in WASM_KERNELS)):
         raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
@@ -7120,6 +7126,134 @@ def run_shell_files(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# docs/making-a-pearl-stick.md: a stick that `nacre-fs mkstick` made is booted, as an image file on the runner; nothing is written
+# to a real disk. The firmware finds the boot file on its FAT32 partition and the kernel starts; the Pearl partition, which the host
+# cuts out, passes `nacre-fs check` before the boot and after it.
+PEARL_TYPE_GUID = bytes([0x8e, 0xbc, 0xb6, 0x48, 0xe2, 0x8e, 0x16, 0x49, 0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca])
+ESP_TYPE_GUID = bytes([0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b])
+
+
+def made_stick_machine():
+    machine = shell_files_machine()
+    return dict(machine, name="x86-full-made-stick", runner=run_made_stick,
+                note="a stick made by `nacre-fs mkstick` boots, and its Pearl partition passes `check` on the host")
+
+
+def made_stick_check(made, partition):
+    """`nacre-fs check` on the Pearl partition of `made` (first byte, bytes), cut out on the host; the problems."""
+    cut = made + ".pearl"
+    with open(made, "rb") as source, open(cut, "wb") as out:
+        source.seek(partition[0])
+        left = partition[1]
+        while left:
+            chunk = source.read(min(left, 1 << 20))
+            if not chunk:
+                break
+            out.write(chunk)
+            left -= len(chunk)
+    checked = subprocess.run([NACRE_FS, "check", cut], capture_output=True, text=True)
+    os.remove(cut)
+    if checked.returncode != 0:
+        return ["nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; ")]
+    return []
+
+
+def made_stick_others(made, esp):
+    """What programs that share no code with ours say of the table (`sfdisk --verify`) and of the boot partition
+    (`fsck.fat -n`, on a copy of it); a program that is not there is a problem, not a pass."""
+    problems = []
+    for tool, command in (("sfdisk", ["sfdisk", "--verify", made]), ("fsck.fat", None)):
+        if shutil.which(tool) is None:
+            problems.append(f"{tool} is not installed")
+    if shutil.which("sfdisk"):
+        checked = subprocess.run(["sfdisk", "--verify", made], capture_output=True, text=True)
+        if checked.returncode != 0:
+            problems.append("sfdisk --verify: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    if shutil.which("fsck.fat"):
+        cut = made + ".esp"
+        with open(made, "rb") as source, open(cut, "wb") as out:
+            source.seek(esp[0])
+            out.write(source.read(esp[1]))
+        checked = subprocess.run(["fsck.fat", "-n", cut], capture_output=True, text=True)
+        os.remove(cut)
+        if checked.returncode != 0:
+            problems.append("fsck.fat -n: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    return problems
+
+
+def run_made_stick(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    # The look at the kernel's bytes that every stick gets, into a file that nobody boots.
+    scratch = os.path.join(OUT, name + "-scratch.img")
+    make_stick(kernel, scratch)
+    os.remove(scratch)
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    made = os.path.join(OUT, name + "-stick.img")
+    if os.path.exists(made):
+        os.remove(made)
+    done = subprocess.run([NACRE_FS, "mkstick", made, "--size-mib", "256", "--boot-file", kernel],
+                          capture_output=True, text=True)
+    said = done.stdout + done.stderr
+    if done.returncode != 0 or "finished and read back" not in done.stdout:
+        return said, [f"nacre-fs mkstick: {said.strip()!r}"]
+    with open(made, "rb") as f:
+        f.seek(512 * 2)
+        entries = f.read(128 * 2)
+    kinds = [entries[:16], entries[128:144]]
+    if kinds != [ESP_TYPE_GUID, PEARL_TYPE_GUID]:
+        return said, [f"the table of the stick holds {kinds!r}"]
+    first, last = struct.unpack_from("<QQ", entries, 128 + 32)
+    partition = (first * 512, (last + 1 - first) * 512)
+    problems += [f"before the boot: {p}" for p in made_stick_check(made, partition)]
+    problems += [f"before the boot: {p}" for p in made_stick_others(made, (1024 * 1024, 64 * 1024 * 1024))]
+    def hashes():
+        with open(made, "rb") as image:
+            data = image.read()
+        # The whole image, the Pearl partition alone, and the boot partition (the first mebibyte to the 65th).
+        return (hashlib.sha256(data).hexdigest(),
+                hashlib.sha256(data[partition[0]:partition[0] + partition[1]]).hexdigest(),
+                hashlib.sha256(data[1024 * 1024:65 * 1024 * 1024]).hexdigest())
+
+    before = hashes()
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    stick = nvme_file(STICK, machine["kernel"])
+    # Not a snapshot: what QEMU wrote to the stick would be in the file, and the hash below would say so.
+    command = [a.replace(stick, made).replace(f"snapshot=on,file={made}", f"file={made}") for a in on_disk(machine, disk)]
+    assert command != on_disk(machine, disk) and any(f"format=raw,file={made}" in a for a in command)
+    # The firmware keeps its variables in a flash of its own, and not in a file on the stick.
+    variables = os.path.join(OUT, f"{name}-vars.fd")
+    with open(variables, "wb") as f:
+        f.write(laptop_stick_test().empty_variables())
+    at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+    command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=[(["nacre shell; type help", "> "], None)])
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if problem:
+        problems.append(problem)
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"after the boot: {p}" for p in made_stick_check(made, partition)]
+    after = hashes()
+    if after[1] != before[1]:
+        problems.append("the booted stick's Pearl partition was written")
+    if after[2] != before[2]:
+        problems.append("the booted stick's boot partition was written")
+    if after[0] != before[0] and after[1] == before[1] and after[2] == before[2]:
+        problems.append("the booted stick was written outside its two partitions")
+    os.remove(disk)
+    os.remove(variables)
+    return said + text, problems
+
+
 # The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
 # `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
 # How the kernel's build links a program (kernel/build.rs `PIE`).
@@ -7352,6 +7486,47 @@ def translate_run_case(_elf):
 
 
 
+TORN_KEPT = ".nacre/keep"
+
+
+def torn_sweeps():
+    """Files only the sweep of `wasm setup` takes: a half-written copy of a translator of another hash, and a runner of another hash."""
+    return [f".nacre/.incoming-wasm-tr-{'0' * 64}", f".nacre/wasm-run-{'0' * 64}"]
+
+
+def torn_incoming():
+    """Where a translator copy that a power cut left half written is (`.incoming-` and the name, as `Incoming` makes it)."""
+    folder, name = wasm_tool_path("tr").rsplit("/", 1)
+    return f"{folder}/.incoming-{name}"
+
+
+def translate_torn_case(_elf):
+    """The pool has a runner whose file is there with the wrong bytes (half of them: a file that was changed) and a half-written copy of the
+    translator (`.incoming-`, what a power cut leaves); the stick has both files whole. `run x.wasm` refuses the runner by its hash and
+    says `wasm setup`; `wasm setup` copies both by hash and sweeps the files of other hashes that earlier versions left (a leftover of a
+    copy and a runner of another Nacre: the copy's own name is taken away by the copy itself, so these are the sweep's alone) and not
+    what is no runner's or translator's (`.nacre/keep`); the next `run` works (run_posix reads the pool on the host)."""
+    runner, translator = wasm_tool_files()
+    inputs = translate_inputs()
+    files = {wasm_tool_path("run"): runner[:len(runner) // 2], torn_incoming(): translator[:4096],
+             **{path: b"left by another version" for path in torn_sweeps()}, TORN_KEPT: b"not ours"}
+    files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("run /in/CLI.WSM hello", ["is not the runner this Nacre was made with", "type `wasm setup`"])
+    run("wasm setup", ["the runner of this Nacre (", ") is copied from ", "the translator of this Nacre ("])
+    run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
 def translate_setup_case(_elf):
     """A fresh pool (no `.nacre`) and the runner and translator on an ordinary stick: the first `run x.wasm` copies them by itself, `wasm setup` copies
     them again (a file that is not the image's is refused by hash: a boot of its own, T3b)."""
@@ -7574,7 +7749,7 @@ def std_hello_case(elf):
 # C library's file logic, so the refusals are those of `x86-full-posix-files`.
 STD_FILES_SAID = [
     'read: "first line"', 'relative: "deeper"', 'dots: "first line"', "up: NotFound", "secret: NotFound",
-    "missing: NotFound", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
+    "missing: NotFound", "last error: Some(2)", "not a folder: NotADirectory", 'listing: "a big sub/"', "listing of a file: error NotADirectory",
     "stat: file 11 readonly=true | dir 0 readonly=true | dir 0 readonly=false", "big: 262144 true",
     "seek: Ok(262140) Ok(262138)", "read only: ReadOnlyFilesystem", "outside: NotFound", "remove in: ReadOnlyFilesystem",
     "sync read only: ok", 'appended: "one two"', "in place: one TWO at Ok(7)", 'cut: Ok("one") 3', "synced: ok",
@@ -7676,10 +7851,23 @@ def std_files_case(elf):
               (STD_FILES_SAID + [posix_said(1, "files", 0), "> "], "run --write /out /bin/files hold\r"),
               # A file removed while open, and the program ends with it open: nothing of it is left in the folder.
               (["held: NotFound still here", posix_said(2, "files", 0), "> "], "run --write /out /bin/files after\r"),
-              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], None)]
+              (['after: Ok("big keep x/")', posix_said(3, "files", 0), "> "], "run /bin/files map\r"),
+              # This machine has no random source, so the generator is never seeded: a `HashMap` still works (its keys fall back to
+              # addresses), and `fill_bytes` ends the program with its sentence, never with weak numbers.
+              (["map: 1000 Some(1998)", posix_said(4, "files", 0), "> "], "run /bin/files random\r"),
+              (["no random numbers: the generator is not seeded, and weak numbers are not given", "files crashed", "> "], None)]
     files = {"bin/files": elf, "in/a": b"first line\n", "in/sub/b": b"deeper\n", "in/big": bytes(i % 251 for i in range(262144)),
              "secret/s": b"no\n", "out/keep": b"kept\n"}
     return files, script
+
+
+def std_random_case(elf):
+    """A program built with `std` draws real bytes from the generator the shell lends it, on a CPU that has a random source."""
+    script = [(["nacre shell; type help", "> "], "run /bin/files random\r"),
+              (["random: draws differ: true", "random: a draw of 100 bytes is not all zero: true", "random: the last 4 bytes are filled: true",
+                posix_said(1, "files", 0), "> "], "run /bin/files map\r"),
+              (["map: 1000 Some(1998)", posix_said(2, "files", 0), "> "], None)]
+    return {"bin/files": elf}, script
 
 
 def std_files_lost_case(elf):
@@ -8884,8 +9072,8 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
-               "translate-run": translate_run_case, "translate-setup": translate_setup_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
 
 
 
@@ -8993,6 +9181,13 @@ def std_files_machine():
                 note="a program built with Rust's `std` reads and writes the folders it was handed, and is refused the rest")
 
 
+def std_random_machine():
+    """`x86-full-std-files` on a CPU that has a random source (`-cpu max`), as `x86-full-posix-entropy`: the generator is seeded."""
+    machine = std_files_machine()
+    return dict(machine, name="x86-full-std-random", what="std-random", command=machine["command"] + ["-cpu", "max"], entropy=("seed", "generator"),
+                note="a program built with `std` draws real random bytes from the generator the shell lends it")
+
+
 def std_tests_machine(name):
     """std's own tests of the boot `name`, on the machine of the other programs that are files: one program for each test target."""
     return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
@@ -9042,6 +9237,12 @@ def translate_setup_machine():
                 places=((FULL_USB_PLACES, SHELL_FREE), (FULL_USB_PLACES, SHELL_FREE)),
                 note="a fresh pool: the runner and translator are copied from an ordinary stick by the first run of a .wasm and by `wasm setup`, only if they are the image's")
 
+def translate_torn_machine():
+    """As `translate_setup_machine`, on a pool with a runner of the right name and half the bytes, a half-written translator copy, and files of other versions."""
+    return dict(translate_setup_machine(), name="x86-full-translate-torn", what="translate-torn",
+                note="a runner with half the bytes is refused by its hash, and `wasm setup` mends both files from the stick and sweeps what other versions and a cut left, and nothing else")
+
+
 def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would.
@@ -9052,9 +9253,9 @@ def run_posix(machine, name, log, timeout):
     elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         elf = std_tests_elves(what[4:])
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
-    elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick"):
+    elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -9070,7 +9271,7 @@ def run_posix(machine, name, log, timeout):
         if callable(script):
             script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
-        if what == "translate-setup":
+        if what in ("translate-setup", "translate-torn"):
             on_stick = dict(zip(("WASMRUN.BIN", "TRANSLAT.BIN"), wasm_tool_files()))
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
@@ -9096,7 +9297,7 @@ def run_posix(machine, name, log, timeout):
             ([], "copy VOLUME-0000:FILES files\r"),
             ([f"copied {len(elf)} bytes", "> "], stick_run),
         ] + stick_script
-    elif what in ("plugin", "policy", "translate-setup"):
+    elif what in ("plugin", "policy", "translate-setup", "translate-torn"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -9146,9 +9347,13 @@ def run_posix(machine, name, log, timeout):
                 problems += host_file_is(disk, f"out/{name}", compiled)
         problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
-    if what == "translate-setup":
+    if what in ("translate-setup", "translate-torn"):
         runner, translator = wasm_tool_files()
         problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+    if what == "translate-torn":
+        # What a power cut left half written is gone, and the whole file is in its place.
+        problems += [f"{path} is still there" for path in (torn_incoming(), *torn_sweeps()) if not host_reads_nothing(disk, path)]
+        problems += host_reads(disk, TORN_KEPT, b"not ours")
     if what == "translate-run":
         free = re.findall(r"capability places free: (\d+)", text)
         if len(free) != 2 or free[0] != free[1]:
@@ -9162,15 +9367,15 @@ def run_posix(machine, name, log, timeout):
             problems.append("a broken file was kept")
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
-    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup"):
+    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
             problems.append("`library deny` did not read a program of 8 MiB")
     if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
-    # With the USB controllers of the stick the shell's start has two places fewer (`FULL_USB_PLACES`).
-    floor = FULL_USB_PLACES if what in ("plugin", "policy", "std-stick") else machine["places"][1][0]
+    # With the USB controllers of a stick the shell's start has two places fewer (`FULL_USB_PLACES`): any machine that has a stick.
+    floor = FULL_USB_PLACES if stick else machine["places"][1][0]
     problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
@@ -13371,6 +13576,43 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("write note hello", "wrote")
 
             boot(case, kind, [nvme], script, b"nmve=off\n")
+        elif case in ("wasm", "wasm-ro"):
+            # A pool on an NVMe drive (a made-up serial): the runner and translator are copied into it by `wasm setup` where the driver can write,
+            # and where it cannot (`full`) the copy is refused in words and the drive is not changed by a byte.
+            runner, translator = wasm_tool_files()
+            wasm, compiled = translate_inputs()["CLI.WSM"]
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+            on_stick = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, "CLI.WSM": wasm}
+            if case == "wasm":
+                def script(b):
+                    b.until(r"files: opened a pool .* sessions at most.*$")
+                    shell_said(b, "files: on the NVMe drive; files on it can be written")
+                    b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+                    b.answered("copy VOLUME-0000:CLI.WSM cli.wsm", f"copied {len(wasm)} bytes")
+                    # Typed once: a second start would not say "first start of this file", the translation being kept.
+                    said = b.ended(b.start("run /cli.wsm hello"))
+                    for want in ("first start of this file", "and kept", "cli: argument 1: [hello]", "exited with code 0"):
+                        if not said_in(want, said):
+                            raise OSError(f"'run /cli.wsm hello' did not say {want!r}: {said[-600:]!r}")
+                    full_nvme_works(b)
+
+                boot(case, kind, [nvme], script, more_files=on_stick)
+                problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+                problems += host_file_is(disk, translate_run_kept(wasm), compiled)
+                problems += host_parts(disk) + host_check(disk)
+            else:
+                def script(b):
+                    b.until(re.escape(FULL_NVME_SAYS_READ_ONLY))
+                    shell_said(b, "files: on the NVMe drive, read-only")
+                    b.answered("wasm setup", "takes no writes")
+                    full_nvme_works(b)
+
+                boot(case, kind, [nvme], script, more_files=on_stick)
+                if image(disk) != before:
+                    problems.append("THE DRIVE CHANGED")
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -14586,6 +14828,14 @@ def full_nvme_machines():
         dict(full_nvme_machine(f"x86-full-nvme-laptop-{case}", "fullnvmelaptop", f"laptop-{case}",
                                f"a drive laid out as the laptop's, at its size: {note}"), runner=run_laptop_write)
         for case, note in laptop.items()]
+
+
+def full_nvme_wasm_machines():
+    """`wasm setup` and a `.wasm` on a pool that lies on an NVMe drive: where the driver writes (laptop `--full-write --wasm`), and where it does not (`--full-wasm`)."""
+    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True)
+            for suffix, kind, case, note in (
+                ("", "fullnvmewasm", "wasm", "a pool on an NVMe drive the driver may write: the runner and translator are copied into it, a .wasm is translated, kept and run"),
+                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"))]
 
 
 def host_tree(disk):
@@ -16240,6 +16490,7 @@ def full_machines():
         full_faults_machine(usbnet=True),
         *full_stick_boot_machines(),
         *full_nvme_machines(),
+        *full_nvme_wasm_machines(),
         *full_off_machines(),
         *full_save_machines(),
         full_folders_machine(),
@@ -19084,7 +19335,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), made_stick_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),
@@ -19094,6 +19345,7 @@ def main():
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         std_machine(),
         std_files_machine(),
+        std_random_machine(),
         std_stick_machine(),
         *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),
@@ -19101,6 +19353,7 @@ def main():
         translate_machine(),
         translate_run_machine(),
         translate_setup_machine(),
+        translate_torn_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),
