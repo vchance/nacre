@@ -15,7 +15,8 @@ if [ "${WASM_LOCK:-}" = update ]; then locked=; fi
 g=$root/wasm-guests/target/wasm32-wasip3/release
 (cd "$root/wasm-tools" && rustup toolchain install --no-self-update && cargo build --locked --release -p nacre-wasm-compile \
   && ./target/release/nacre-wasm-compile "$g/w1_guest_probe.wasm" "$out/probe.cwasm" >&2 \
-  && ./target/release/nacre-wasm-compile "$g/w2-guest-cli.wasm" "$out/cli.cwasm" >&2)
+  && ./target/release/nacre-wasm-compile "$g/w2-guest-cli.wasm" "$out/cli.cwasm" >&2 \
+  && ./target/release/nacre-wasm-compile "$g/w3-guest-tool.wasm" "$out/tool.cwasm" >&2)
 (cd "$root/wasm" && rustup toolchain install --no-self-update)
 # `$locked` is empty or one word.
 for bin in w1 w1-smash w2 wasm-run; do

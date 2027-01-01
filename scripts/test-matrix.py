@@ -6939,12 +6939,13 @@ _translate_spec.loader.exec_module(translate_components)
 
 # The components `x86-full-translate` compiles: the name on the stick, the file scripts/wasm-build.sh leaves, and what the
 # compiler tool on Linux made of it, in W1_DIR.
-TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"))
+TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"),
+              ("TOOL.WSM", "w3-guest-tool.wasm", "tool.cwasm"))
 
 
 @functools.cache
 def translate_inputs():
-    """{name on the stick: (the component, what Linux made of it)}: two that scripts/wasm-build.sh builds, and those
+    """{name on the stick: (the component, what Linux made of it)}: three that scripts/wasm-build.sh builds, and those
     scripts/translate_inputs.py makes, compiled here by the compiler tool wasm-build.sh built."""
     folder = os.environ.get("W1_DIR")
     if not folder:
