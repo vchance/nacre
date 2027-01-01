@@ -76,10 +76,9 @@ pub use crate::proto::NO_PATH;
 /// In `COMPARE`'s last word: the name given is the only one looked at, and it
 /// is answered whether or not it differs.
 pub const ONLY: u64 = 1 << 63;
-/// Where the transaction is in `COMPARE`'s last word, below [`ONLY`].
-pub const TXN_SHIFT: u32 = 48;
-/// The largest transaction number that word holds.
-pub const TXN_MOST: u64 = (1 << 15) - 1;
+/// In `COMPARE`'s last word: the third word is not a commit but a
+/// transaction, and the second side is now, read in it. With [`ONLY`] only.
+pub const IN_TXN: u64 = 1 << 62;
 /// The most names one `COMPARE` looks at.
 pub const NAMES: usize = 128;
 /// Bytes of an answer to `COMPARE` before its last name.

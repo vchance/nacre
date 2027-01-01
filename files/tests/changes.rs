@@ -1,7 +1,7 @@
 //! `COMPARE` and what the service notes of others' changes
 //! (`docs/design-run-undo.md` 2), against a device in memory.
 
-use nacre_files::changes::{self, FILTER_BYTES, Filter, NAMES, ONLY, Side, TXN_SHIFT};
+use nacre_files::changes::{self, FILTER_BYTES, Filter, IN_TXN, NAMES, ONLY, Side};
 use nacre_files::proto::{self, BUFFER, DURABLE, ROOT_BYTES, ROOT_HANDLE, kind, op, status};
 use nacre_files::service::{Clock, Config, Service};
 use nacre_fs::format::TimeKind;
@@ -220,8 +220,77 @@ fn comparing_needs_history_and_a_program_has_none() {
     // A commit that is not there, and a transaction with a walk.
     let (status, ..) = rig.compare_once(shell, (a + 100, 0), (Some("in"), Some("in")), "", 0);
     assert_eq!(status, status::NOT_FOUND);
-    let (status, ..) = rig.compare_once(shell, (a, 0), (Some("in"), Some("in")), "", 1 << TXN_SHIFT);
+    let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
+    let (status, ..) = rig.compare_once(shell, (a, txn), (Some("in"), Some("in")), "", IN_TXN);
     assert_eq!(status, status::INVALID);
+    let (status, ..) = rig.compare_once(shell, (a, 0), (Some("in"), Some("in")), "kept", ONLY | IN_TXN);
+    assert_eq!(status, status::INVALID);
+    // The one name is a name; a path is no longer than anywhere else.
+    let (status, ..) = rig.compare_once(shell, (a, 0), (Some(""), Some("")), "in/kept", ONLY);
+    assert_eq!(status, status::BAD_NAME);
+    let long = "x".repeat(proto::PATH_MAX + 1);
+    let (status, ..) = rig.compare_once(shell, (a, 0), (Some(&long), None), "", 0);
+    assert_eq!(status, status::TOO_LARGE);
+}
+
+#[test]
+fn the_now_side_is_read_in_the_transaction_path_and_all() {
+    let (mut rig, shell, inside, outside) = folders();
+    let a = rig.sync(shell);
+    let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
+    // A folder made in the transaction is there for it.
+    let new = rig.create(shell, inside, txn, "new", kind::DIR);
+    rig.create(shell, new, txn, "inner", kind::FILE);
+    let (status, names, _, _) = rig.compare_once(shell, (a, txn), (None, Some("in/new")), "inner", ONLY | IN_TXN);
+    assert_eq!((status, names.len()), (status::OK, 1));
+
+    // A parent renamed by another after the look.
+    let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
+    let (status, ..) = rig.compare_once(shell, (a, txn), (Some("in"), Some("in")), "kept", ONLY | IN_TXN);
+    assert_eq!(status, status::OK);
+    rig.create(shell, outside, txn, "unrelated", kind::FILE);
+    let other = rig.open(0x2_0000 | u64::from(Rights::ALL.0));
+    rig.rename(other, ROOT_HANDLE, "in", ROOT_HANDLE, "elsewhere");
+    let (status, ..) = rig.call(shell, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+    assert_eq!(status, status::CONFLICT);
+}
+
+#[test]
+fn what_compare_notes_in_a_transaction_counts_against_its_limit() {
+    let options = FormatOptions { pool: *b"compare pool !!!", ..FormatOptions::default() };
+    let fs = Fs::format(MemDevice::new(16 << 10), options).unwrap();
+    let config = Config { txn_bytes: 2048, ..Config::F3 };
+    let mut rig = Rig { service: Service::new(fs, config), buffer: vec![0; BUFFER], now: 1_000_000_000 };
+    let shell = rig.open(0x1_0000 | u64::from(Rights::ALL.0));
+    let a = rig.sync(shell);
+    let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
+    let full = (0..2000).any(|n| {
+        let name = format!("{n:0200}");
+        let (status, ..) = rig.compare_once(shell, (a, txn), (None, Some("")), &name, ONLY | IN_TXN);
+        assert!(status == status::OK || status == status::FULL, "{status}");
+        status == status::FULL
+    });
+    assert!(full);
+}
+
+#[test]
+fn every_way_of_changing_a_file_is_noted() {
+    let (mut rig, shell, inside, _) = folders();
+    let a = rig.sync(shell);
+    let (number, _) = rig.derive(shell, inside, WRITING, false);
+    let append = rig.lookup(shell, inside, "edited");
+    rig.ok(shell, op::APPEND, [append, 0, 0, 1], b"x");
+    let truncate = rig.lookup(shell, inside, "gone");
+    rig.ok(shell, op::TRUNCATE, [truncate, 0, 0, 0], &[]);
+    let keep = rig.lookup(shell, inside, "kept");
+    rig.ok(shell, op::SET_NEVER_PURGE, [keep, 0, 0, 0], &[]);
+    let b = rig.sync(shell);
+    let (names, _) = rig.compare(shell, (a, b), "in");
+    let filter = rig.underive(shell, number).unwrap();
+    for name in ["edited", "gone", "kept"] {
+        let (_, _, is) = names.iter().find(|n| n.0 == name).unwrap();
+        assert!(filter.may(changes::object_key(is.unwrap().object)), "{name}");
+    }
 }
 
 #[test]
@@ -230,9 +299,10 @@ fn a_change_after_the_name_was_looked_at_fails_the_commit() {
     let a = rig.sync(shell);
     let other = rig.open(0x2_0000 | u64::from(Rights::ALL.0));
     let txn = rig.ok(shell, op::BEGIN, [0; 4], &[]).0[0];
-    let (status, ..) = rig.compare_once(shell, (a, 0), (Some("in"), Some("in")), "kept", ONLY | txn << TXN_SHIFT);
+    let (status, ..) = rig.compare_once(shell, (a, txn), (Some("in"), Some("in")), "kept", ONLY | IN_TXN);
     assert_eq!(status, status::OK);
-    rig.ok(shell, op::REMOVE, [inside, txn, 4, 0], b"kept");
+    // Another name, so that only the look is of `kept`.
+    rig.ok(shell, op::REMOVE, [inside, txn, 4, 0], b"gone");
     let folder = rig.lookup(other, ROOT_HANDLE, "in");
     let file = rig.lookup(other, folder, "kept");
     rig.write(other, file, 0, b"saved meanwhile");

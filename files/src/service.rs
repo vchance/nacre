@@ -1548,8 +1548,11 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// after every request in one, since a read and a refusal are noted in it
     /// too. A request holds little more than its own answer before this.
     fn bounded(&mut self, slot: usize, label: u32, words: [u64; 4], result: Result<([u64; 4], usize), Stop>) -> Result<([u64; 4], usize), Stop> {
-        let id = words[1];
-        let in_txn = matches!(label & OP_MASK, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
+        // `COMPARE` names its transaction in the third word, and says so in
+        // the last.
+        let compares = label & OP_MASK == op::COMPARE && words[3] & crate::changes::IN_TXN != 0;
+        let id = if compares { words[2] } else { words[1] };
+        let in_txn = compares || matches!(label & OP_MASK, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
         if !in_txn || id == 0 {
             return result;
         }
