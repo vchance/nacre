@@ -1,1 +1,32 @@
 # The crates of crates.io that hexyl 0.17.0 is built from (a fresh lock): name, version, licence as each states it.
+anstream 1.0.1 MIT OR Apache-2.0
+anstyle 1.0.15 MIT OR Apache-2.0
+anstyle-parse 1.0.1 MIT OR Apache-2.0
+anstyle-query 1.1.6 MIT OR Apache-2.0
+anyhow 1.0.106 MIT OR Apache-2.0
+clap 4.6.10 MIT OR Apache-2.0
+clap_builder 4.6.10 MIT OR Apache-2.0
+clap_complete 4.6.12 MIT OR Apache-2.0
+clap_derive 4.6.9 MIT OR Apache-2.0
+clap_lex 1.1.2 MIT OR Apache-2.0
+colorchoice 1.0.6 MIT OR Apache-2.0
+const_format 0.2.37 Zlib
+const_format_proc_macros 0.2.37 Zlib
+heck 0.5.0 MIT OR Apache-2.0
+hexyl 0.17.0 MIT/Apache-2.0
+is_ci 1.2.0 ISC
+is_terminal_polyfill 1.70.2 MIT OR Apache-2.0
+konst 0.2.20 Zlib
+konst_macro_rules 0.2.19 Zlib
+libc 0.2.192 MIT OR Apache-2.0
+owo-colors 4.4.2 MIT
+proc-macro2 1.0.113 MIT OR Apache-2.0
+quote 1.0.47 MIT OR Apache-2.0
+strsim 0.11.1 MIT
+supports-color 3.0.2 Apache-2.0
+syn 2.0.119 MIT OR Apache-2.0
+syn 3.0.15 MIT OR Apache-2.0
+terminal_size 0.4.4 MIT OR Apache-2.0
+thiserror 1.0.69 MIT OR Apache-2.0
+thiserror-impl 1.0.69 MIT OR Apache-2.0
+unicode-ident 1.0.27 (MIT OR Apache-2.0) AND Unicode-3.0
