@@ -604,12 +604,15 @@ pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interru
     }
     if there.pearl == Some(at) {
         // A capability of this place's own (see [`Place::Pearl`]).
-        let Some(held) = user::stick::grant() else {
+        let Some(held_grant) = user::stick::grant() else {
             return Err(Failure::Said("the Pearl stick was taken out: try again"));
         };
-        let Ok(own) = user::derive(held, user::rights::SEND | user::rights::GRANT, 0) else {
+        let Ok(own) = user::derive(held_grant, user::rights::SEND | user::rights::GRANT, 0) else {
             return Err(Failure::Said("no room to read the stick: try again"));
         };
+        // What this start sees of the stick is noted, for the check before a write (a stick older than this is not written).
+        #[cfg(feature = "pearl-writes")]
+        watch_stick(held, own);
         return Ok(Place::Pearl { called, grant: PearlGrant(own) });
     }
     let Some(session) = there.stick else {
@@ -873,4 +876,59 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
         writeln!(out, "there are no volumes")?;
     }
     Ok(())
+}
+
+#[cfg(feature = "pearl-writes")]
+/// What `WRITER` says of the Pearl stick behind `grant`: who wrote the newest root of its pool. Asks nothing of the medium.
+fn stick_writer(grant: u64) -> Result<user::files::PoolWriter, Failure> {
+    let mut session = storage::open(grant).map_err(storage::stick_failure)?;
+    let writer = session.writer(user::files::proto::ROOT_HANDLE).map_err(storage::said);
+    let _ = session.close();
+    writer.map_err(storage::stick_failure)
+}
+
+#[cfg(feature = "pearl-writes")]
+/// Notes what this start sees of the Pearl stick behind `grant` (its newest sequence), so that a copy older than this is known later. Best
+/// effort: a stick that cannot be asked is not noted.
+pub fn watch_stick(held: &mut Held, grant: u64) {
+    if let Ok(writer) = stick_writer(grant) {
+        held.saw_stick(writer.pool, writer.sequence);
+    }
+}
+
+#[cfg(feature = "pearl-writes")]
+/// Before a change to the Pearl stick behind `grant` (`docs/design-pearl-sticks.md` 7.2, the writer of a stick): a stick older than this start has
+/// seen it is not written, in plain words; one last written by another start is said and written; the rest is written. What is seen is noted.
+pub fn before_write(held: &mut Held, grant: u64, out: &mut impl Write) -> Result<(), Failure> {
+    use nacre_stick::pearl::{Writing, may_write};
+    use user::files::proto::writer;
+    let writer = stick_writer(grant)?;
+    let v = storage::prefix_of(grant, true).unwrap_or_default();
+    let verdict = may_write(
+        held.seen_stick(&writer.pool),
+        writer.sequence,
+        writer.this_start(),
+        writer.flags & writer::WRITTEN_HERE != 0,
+        writer.flags & writer::READ_ONLY != 0,
+    );
+    match verdict {
+        Writing::Refuse => {
+            let seen = held.seen_stick(&writer.pool).unwrap_or_default();
+            writeln!(
+                out,
+                "{ERROR}{v} NOT written to: this stick is older than this start has seen it (its newest state is number {}, and number {seen} was seen). It was restored from a copy, or it is a clone of an earlier state, or another stick of the same pool was written on since. Nothing was written and nothing is lost; it can still be read. Eject it and plug in the right one (a restart of Nacre forgets what it has seen){PLAIN}",
+                writer.sequence
+            )?;
+            Err(Failure::Reported)
+        }
+        Writing::GoSaid => {
+            writeln!(out, "{v} was last written by another start (its newest state is number {}): it is written to now", writer.sequence)?;
+            held.saw_stick(writer.pool, writer.sequence);
+            Ok(())
+        }
+        Writing::Go => {
+            held.saw_stick(writer.pool, writer.sequence);
+            Ok(())
+        }
+    }
 }
