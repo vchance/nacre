@@ -54,6 +54,7 @@ usb_control_filter 10000000 430
 usb_descriptors 3700000 610
 usbstor_answers 380000 590
 vnet_used 240000 130
-# wasi1: NOT MEASURED, a guess that a night is to replace.
-wasi1 20000 100
+# wasi1: one run of 300 seconds on GitHub (try.yml, fuzz=true, run 53143682551 on a1718ef2): 2,522,704 runs, coverage 3294; a fifth of the runs and six tenths of
+# the coverage, rounded down. A night is to replace it with the lower of two.
+wasi1 500000 1900
 xhci_events 13000 3200
