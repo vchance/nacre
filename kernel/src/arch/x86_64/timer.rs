@@ -204,6 +204,47 @@ fn diagnose() {
             }
         }
     }
+    // The ACPI power-management timer (q35: port 0x608, 3,579,545 Hz, 24 bits), another clock of the emulator, over windows of about a second,
+    // against the time stamp counter; and the interval timer's longest window (65,535 ticks, 54.9 ms) repeated 20 times in a row.
+    let pm = || -> u32 {
+        let value: u32;
+        // SAFETY: reads the power-management timer's port, which only this diagnostic reads.
+        unsafe { asm!("in eax, dx", in("dx") 0x608u16, out("eax") value, options(nomem, nostack)) };
+        value & 0xff_ffff
+    };
+    let first = pm();
+    if first != 0xff_ffff && pm() != first {
+        for round in 0..6 {
+            let (mut last, mut total) = (pm(), 0u64);
+            let start = timestamp();
+            while total < 3_579_545 {
+                let now = pm();
+                total += u64::from(now.wrapping_sub(last) & 0xff_ffff);
+                last = now;
+            }
+            let ticks = timestamp() - start;
+            let _ = writeln!(
+                super::Console,
+                "calibration: pm window {round}: {ticks} counter ticks in {total} pm ticks: {} Hz of the counter against the pm timer",
+                ticks * 3_579_545 / total
+            );
+        }
+    } else {
+        let _ = writeln!(super::Console, "calibration: no pm timer at port 0x608 ({first:#x})");
+    }
+    let start = timestamp();
+    let mut windows = 0u64;
+    for _ in 0..20 {
+        if diagnose_window(65_535).is_some() {
+            windows += 1;
+        }
+    }
+    let ticks = timestamp() - start;
+    let _ = writeln!(
+        super::Console,
+        "calibration: {windows} windows of 65,535 interval-timer ticks in a row: {ticks} counter ticks: {} Hz of the counter against the interval timer",
+        ticks * 1_193_182 / (windows * 65_535).max(1)
+    );
 }
 
 /// What the CPU says of its clocks: the time stamp counter's frequency, and the

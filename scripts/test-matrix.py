@@ -7177,20 +7177,18 @@ def run_clock_rate(machine, name, log, timeout):
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     texts, problems = [], []
-    for number in range(1, 6):
+    for number in range(1, 4):
         marks = []
-        script = [
-            (["nacre shell; type help", "> "], "date\r"),
-            (["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)),
-            ([], ("wait", lambda: time.sleep(150) or True)),
-            ([], "date\r"),
-            (["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)),
-            ([], None),
-        ]
+        # 36 readings of `date`, 5 s apart by the host's clock: the guest's seconds against the host's are fitted by a line, which
+        # has an error well under 0.1% over 180 s where two readings of whole seconds have 1 s in 150.
+        script = [(["nacre shell; type help", "> "], "date\r")]
+        for _ in range(36):
+            script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], ("wait", lambda: time.sleep(5) or True)), ([], "date\r")]
+        script += [(["UTC", "> "], ("wait", lambda: marks.append(time.monotonic()) or True)), ([], None)]
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
-                problem = type_script(process, log, 600, script=script)
+                problem = type_script(process, log, 900, script=script)
             finally:
                 process.kill()
                 process.wait()
@@ -7199,11 +7197,15 @@ def run_clock_rate(machine, name, log, timeout):
         stamps = [calendar.timegm(time.strptime(m, "%Y-%m-%d %H:%M:%S")) for m in re.findall(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC$", text, re.MULTILINE)]
         if problem:
             problems.append(f"boot {number}: {problem}")
-        if len(stamps) >= 2 and len(marks) == 2:
-            guest, host = stamps[1] - stamps[0], marks[1] - marks[0]
-            rate = (guest - host) / host * 100
-            calibrated = re.findall(r"(?:TSC|tsc)[^\n]*", text)[:1]
-            problems.append(f"boot {number}: the guest's {guest} s were the host's {host:.2f} s: {rate:+.2f}% {calibrated}")
+        count = min(len(stamps), len(marks))
+        if count >= 10:
+            xs = [m - marks[0] for m in marks[:count]]
+            ys = [s - stamps[0] for s in stamps[:count]]
+            mx, my = sum(xs) / count, sum(ys) / count
+            slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+            problems.append(f"boot {number}: {count} readings over {xs[-1]:.0f} s of the host's clock; the guest's seconds run at {slope:.5f} of them ({(slope - 1) * 100:+.3f}%)")
+        for line in re.findall(r"calibration:[^\n]*", text)[:40]:
+            problems.append(f"boot {number}: {line}")
     os.remove(disk)
     return "\n".join(texts), problems
 
