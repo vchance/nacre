@@ -12,6 +12,7 @@ To move to another commit: change COMMIT, rerun with `--print-table` on a runner
 import hashlib
 import os
 import sys
+import time
 import urllib.request
 
 COMMIT = "3db7f5d1bf71ef31024aa153807e2f243b2e6d24"
@@ -68,8 +69,20 @@ FILES = {
 
 
 def get(path):
-    with urllib.request.urlopen(URL + path, timeout=60) as answer:
-        return answer.read()
+    """The file, tried three times (a download can fail for a moment); the last failure is raised."""
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(URL + path, timeout=60) as answer:
+                return answer.read()
+        except OSError:
+            if attempt == 3:
+                raise
+            time.sleep(5 * attempt)
+
+
+def wasm_count():
+    """How many modules the table holds: a run that has fewer is not the suite."""
+    return sum(path.endswith(".wasm") for path in FILES)
 
 
 def main(argv):

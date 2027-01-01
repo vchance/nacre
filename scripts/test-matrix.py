@@ -9752,9 +9752,10 @@ def run_wasm_wasi1(machine, name, log, timeout):
     return text, problems
 
 
-# The tests of the official WASI test suite (scripts/wasi-testsuite.py: assemblyscript and C, `wasm32-wasip1`) that do not pass on Nacre yet,
-# and why. The list only shrinks: a test that fails and is not here is red, and so is a test that is here and passes (take it out).
-# A test that is here must stay a test that exists in the pinned commit.
+# The tests of the official WASI test suite (scripts/wasi-testsuite.py: assemblyscript and C, `wasm32-wasip1`) that do not pass on Nacre yet:
+# test name: (what kind of failure, why). The kinds are those `testsuite_result` gives: "not typed", "no environment", "not compiled",
+# "refused", "exit status", "standard output". A test that fails in another way than listed is red, a test that fails and is not listed is
+# red, and a listed test that passes is red (take it off): the list only shrinks.
 TESTSUITE_EXPECTED_FAILURES = {
 }
 
@@ -9780,10 +9781,18 @@ def testsuite_cases(folder):
 
 
 def shell_word(text):
-    """One argument as the shell of Nacre reads it: in double quotes, or in single quotes if it has a double one."""
-    if text and not re.search(r"[\s\"'\\]", text):
-        return text
-    return "'" + text + "'" if '"' in text else '"' + text + '"'
+    """One argument as the shell of Nacre reads it: as it is, or in double quotes if it has a blank (the shell has no escape and no single quote)."""
+    return text if text and not re.search(r"[\s\"]", text) else '"' + text + '"'
+
+
+def testsuite_untyped(described):
+    """Why a test cannot be started the way its JSON says from the shell of Nacre, or None: an argument with a double quote cannot be typed,
+    and the shell gives a program no environment variables."""
+    if any('"' in a for a in described.get("args", [])):
+        return ("not typed", "an argument has a double quote in it, and the shell has no way to type one")
+    if described.get("env"):
+        return ("no environment", "the test sets environment variables, and the shell gives a WebAssembly program none")
+    return None
 
 
 def wasm_testsuite_machine():
@@ -9826,6 +9835,8 @@ def run_wasm_testsuite(machine, name, log, timeout):
     for lang, case, described, why in cases:
         if why is not None:
             continue
+        if testsuite_untyped(described):
+            continue
         line = "run --mem 12M " + "".join(f"--write /{d} " for d in described.get("dirs", [])) + f"{TESTSUITE}/{lang}/{case}.cwasm"
         line += "".join(" " + shell_word(a) for a in described.get("args", []))
         typed.append(line)
@@ -9847,7 +9858,7 @@ def run_wasm_testsuite(machine, name, log, timeout):
     marks = []
     at = 0
     for lang, case, described, why in cases:
-        if why is not None:
+        if why is not None or testsuite_untyped(described):
             marks.append((lang, case, described, why, None))
             continue
         found = text.find(f"{TESTSUITE}/{lang}/{case}.cwasm", at)
@@ -9857,35 +9868,50 @@ def run_wasm_testsuite(machine, name, log, timeout):
     results = {}
     for n, (lang, case, described, why, found) in enumerate(marks):
         if why is not None:
-            results[case] = f"not compiled: {why.splitlines()[-1] if why else 'the compiler said nothing'}"
+            results[case] = ("not compiled", why.splitlines()[-1] if why else "the compiler said nothing")
+            continue
+        if testsuite_untyped(described):
+            results[case] = testsuite_untyped(described)
             continue
         if found < 0:
-            results[case] = "not run: its command is not in the log"
+            results[case] = ("not run", "its command is not in the log")
             continue
         ends = [m[4] for m in marks[n + 1:] if m[4] is not None and m[4] > found]
         part = text[found:(ends[0] if ends else len(text))]
         want = described.get("exit_code", 0)
         said = re.findall(r"exited with code (\d+)", part)
         if "was refused or stopped by the WebAssembly runner" in part:
-            results[case] = "refused: " + (re.findall(r"refused: ([^\n]*)", part) or ["?"])[0][:160]
+            results[case] = ("refused", (re.findall(r"refused: ([^\n]*)", part) or ["?"])[0][:160])
         elif not said or int(said[-1]) != want:
-            results[case] = f"exit status {said[-1] if said else 'none'}, not {want}"
+            results[case] = ("exit status", f"{said[-1] if said else 'none'}, not {want}")
         elif "stdout" in described and described["stdout"] not in part:
-            results[case] = f"its standard output does not say {described['stdout']!r}"
+            results[case] = ("standard output", f"does not say {described['stdout']!r}")
         else:
-            results[case] = "pass"
-    print(f"wasi-testsuite: {sum(r == 'pass' for r in results.values())} of {len(results)} pass; the others:", flush=True)
-    for case, result in results.items():
-        if result != "pass":
-            print(f"wasi-testsuite:   {case}: {result}" + ("   (on the list)" if case in TESTSUITE_EXPECTED_FAILURES else ""), flush=True)
-    for case, result in results.items():
-        if result != "pass" and case not in TESTSUITE_EXPECTED_FAILURES:
-            problems.append(f"the test {case} fails and is not on the list: {result}")
-        if result == "pass" and case in TESTSUITE_EXPECTED_FAILURES:
-            problems.append(f"the test {case} passes and is on the list of failures ({TESTSUITE_EXPECTED_FAILURES[case]}): take it off")
+            results[case] = ("pass", "")
+    passing = sum(kind == "pass" for kind, _ in results.values())
+    print(f"wasi-testsuite: {passing} of {len(results)} pass; the others:", flush=True)
+    for case, (kind, why) in results.items():
+        if kind != "pass":
+            print(f"wasi-testsuite:   {case}: {kind}: {why}" + ("   (on the list)" if case in TESTSUITE_EXPECTED_FAILURES else ""), flush=True)
+    spec = importlib.util.spec_from_file_location("wasi_testsuite", os.path.join(os.path.dirname(os.path.abspath(__file__)), "wasi-testsuite.py"))
+    table = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(table)
+    if len(results) != table.wasm_count():
+        problems.append(f"{len(results)} tests were found, and the pinned commit has {table.wasm_count()}")
+    for case, (kind, why) in results.items():
+        listed = TESTSUITE_EXPECTED_FAILURES.get(case)
+        if kind != "pass" and listed is None:
+            problems.append(f"the test {case} fails and is not on the list: {kind}: {why}")
+        elif kind == "pass" and listed is not None:
+            problems.append(f"the test {case} passes and is on the list of failures ({listed[1]}): take it off")
+        elif listed is not None and listed[0] != kind:
+            problems.append(f"the test {case} is on the list as `{listed[0]}` ({listed[1]}) and now fails as `{kind}`: {why}")
     for case in TESTSUITE_EXPECTED_FAILURES:
         if case not in results:
             problems.append(f"{case} is on the list of failures, and the pinned commit has no such test")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
     problems += host_check(disk)
     os.remove(disk)
     return text, problems

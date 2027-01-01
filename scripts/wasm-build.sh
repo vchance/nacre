@@ -27,8 +27,13 @@ g1=$root/wasm-guests/target/wasm32-wasip1/release
 # the folder the tests are given. A module the compiler does not take leaves NAME.refused with what it said, and the boot says so.
 if [ "${WASI_SUITE:-}" = 1 ]; then
   fetched=$(mktemp -d)
-  python3 "$root/scripts/wasi-testsuite.py" fetch "$fetched" >&2
-  for lang in assemblyscript c; do
+  # A download that fails, or a file that is not the one in the table, must not take the other boots of this part with it: the suite is then
+  # left out, and only its boot is red, with the reason (`testsuite_cases` finds no `suite/`).
+  if ! python3 "$root/scripts/wasi-testsuite.py" fetch "$fetched" >&2; then
+    echo "::error::the official WASI test suite could not be fetched and checked; its boot will say so" >&2
+    fetched=
+  fi
+  for lang in $([ -n "$fetched" ] && echo assemblyscript c); do
     from=$fetched/$lang/testsuite/wasm32-wasip1
     mkdir -p "$out/suite/$lang"
     for module in "$from"/*.wasm; do
@@ -41,8 +46,10 @@ if [ "${WASI_SUITE:-}" = 1 ]; then
       if [ -f "$from/$name.json" ]; then cp "$from/$name.json" "$out/suite/$lang/$name.json"; fi
     done
   done
-  cp -r "$fetched/c/testsuite/wasm32-wasip1/fs-tests.dir" "$out/suite/fs-tests.dir"
-  rm -rf "$fetched"
+  if [ -n "$fetched" ]; then
+    cp -r "$fetched/c/testsuite/wasm32-wasip1/fs-tests.dir" "$out/suite/fs-tests.dir"
+    rm -rf "$fetched"
+  fi
 fi
 (cd "$root/wasm" && rustup toolchain install --no-self-update)
 # `$locked` is empty or one word.
