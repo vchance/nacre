@@ -7762,15 +7762,24 @@ def run_pearl_eject(machine, name, log, timeout):
             answered(f"eject {pool.rstrip(':')}", ["pool"], absent=("safe to remove",))
             answered("eject nosuchstick", ["no volume"], absent=("safe to remove",))
             said = volume.rstrip(":")
+            mark = len(output())
             serial(f"run --read {volume}data {volume}STARTCHK reading a linger\r")
             until(r"startcheck: reading a: ok$")
             serial("\x1d")
             until(r"console taken back: \d+ is still running$")
+            job = re.search(r"console taken back: (\d+) is still running", output()[mark:]).group(1)
             answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
             until(r"root: usb: port [\d.]+: the stick's file service is made safe: untouched$")
             until(r"root: usb: port [\d.]+: ejected; wait a few seconds before plugging it in again$")
-            # The program holding a folder gets its error at its next read, not a hang.
-            until(r"startcheck: the read failed after")
+            # The program holding a folder gets its error at its next read, not a hang: its console is taken back, so its end is judged by the
+            # shell's line (3: its read failed, 0: it read on to its end).
+            for _ in range(80):
+                answered("files", [])
+                if f"{job} STARTCHK exited" in output()[mark:]:
+                    break
+                time.sleep(1)
+            if f"{job} STARTCHK exited with code 3" not in output()[mark:]:
+                raise OSError(f"the program holding a folder of an ejected stick did not fail its read: {output()[mark:][-500:]!r}")
             # Not served again while it stays plugged in: no second service, no Pearl volume.
             time.sleep(8)
             if len(lines_found(served, whole())) != 1:
