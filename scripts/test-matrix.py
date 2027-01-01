@@ -6933,41 +6933,91 @@ def translate_elf():
             return f.read()
 
 
+_translate_spec = importlib.util.spec_from_file_location("translate_inputs", os.path.join(ROOT, "scripts", "translate_inputs.py"))
+translate_components = importlib.util.module_from_spec(_translate_spec)
+_translate_spec.loader.exec_module(translate_components)
+
 # The components `x86-full-translate` compiles: the name on the stick, the file scripts/wasm-build.sh leaves, and what the
 # compiler tool on Linux made of it, in W1_DIR.
 TRANSLATED = (("CLI.WSM", "w2-guest-cli.wasm", "cli.cwasm"), ("PROBE.WSM", "w1_guest_probe.wasm", "probe.cwasm"))
 
 
+@functools.cache
 def translate_inputs():
-    """{name on the stick: (the component, what Linux made of it)}."""
+    """{name on the stick: (the component, what Linux made of it)}: two that scripts/wasm-build.sh builds, and those
+    scripts/translate_inputs.py makes, compiled here by the compiler tool wasm-build.sh built."""
     folder = os.environ.get("W1_DIR")
     if not folder:
         raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
     guests = os.path.join(ROOT, "wasm-guests", "target", "wasm32-wasip3", "release")
+    tool = os.path.join(ROOT, "wasm-tools", "target", "release", "nacre-wasm-compile")
     found = {}
     for name, source, compiled in TRANSLATED:
         with open(os.path.join(guests, source), "rb") as f, open(os.path.join(folder, compiled), "rb") as g:
             found[name] = (f.read(), g.read())
+    with tempfile.TemporaryDirectory() as made:
+        for name, make in translate_components.MADE.items():
+            wasm = make()
+            source, out = os.path.join(made, name), os.path.join(made, name + ".cwasm")
+            with open(source, "wb") as f:
+                f.write(wasm)
+            subprocess.run([tool, source, out], check=True, stdout=subprocess.DEVNULL)
+            with open(out, "rb") as f:
+                found[name] = (wasm, f.read())
     return found
 
 
+# The inputs of `x86-full-translate` that are not to be compiled.
+TRANSLATE_REFUSED = ("MEBI.WSM", "DEEPB.WSM", "DEEPV.WSM")
+
+
 def translate_case(elf):
-    """`translate` of a file of a stick: its bytes are those the compiler tool on Linux makes, told by their length and
-    SHA-256, since there is no object for the result yet. Without an input it says so."""
+    """`translate` of files of the pool, into files of the pool: they are byte for byte what the compiler tool on Linux
+    makes (run_posix reads them on the host), one of them is then run, and what is said of bad input, of a missing handle
+    and of too little memory."""
+    with open(os.path.join(os.environ["W1_DIR"], "wasm-run"), "rb") as f:
+        runner = f.read()
+    inputs = translate_inputs()
+    files = {"bin/translate": elf, "bin/wasm-run": runner, "in/BROKEN.WSM": translate_components.broken(), "out/keep": b"kept\n"}
+    files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
     steps = []
-    for number, (name, (wasm, compiled)) in enumerate(translate_inputs().items(), 1):
-        path = f"/vol/VOLUME-0000/{name}"
-        steps.append((f"run --mem 48M --read VOLUME-0000:{name} /bin/translate {path}\r",
-                      [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes, sha256 {hashlib.sha256(compiled).hexdigest()}",
-                       posix_said(number, "translate", 0), "> "]))
-    steps.append(("run --mem 48M /bin/translate\r", ["translate: no input called input was handed over",
-                                           posix_said(len(steps) + 1, "translate", 2), "> "]))
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    def translate(name, memory, code, said, then=(), out=None):
+        # The program's lines, then the shell's: how it ended, and what became of the output.
+        run(f"run --mem {memory} --input /in/{name} --output /out/{out or name} /bin/translate",
+            said + [f"translate exited with code {code}", *then])
+
+    def same(name):
+        wasm, compiled = inputs[name]
+        translate(name, "48M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes"],
+                  [f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
+
+    # The largest comes only to be refused, and the two deep ones need more than the shell has.
+    for name in inputs:
+        if name not in TRANSLATE_REFUSED:
+            same(name)
+    run("run /out/CLI.WSM exit 7", ["cli: argument 2: [7]", "CLI.WSM exited with code 7"])
+    translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
+              ["translate: nothing was written to /out/BROKEN.WSM"])
+    run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
+    run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
+    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"])
+    # Memory that runs out in the middle is said, and nothing is written.
+    for name in ("DEEPB.WSM", "DEEPV.WSM"):
+        translate(name, "48M", 2, ["translate: the memory ran out before the work was done"],
+                  [f"translate: nothing was written to /out/{name}"])
+    # Last: onto a file that is there and good, which stays as it was (run_posix reads it).
+    translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
+              ["translate: nothing was written to /out/CLI.WSM"], out="CLI.WSM")
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
         script.append((expected, typed))
         expected = said
     script.append((expected, None))
-    return {"bin/translate": elf}, script
+    return files, script
 
 
 def lua_elf():
@@ -8257,10 +8307,9 @@ def std_machine():
 
 
 def translate_machine():
-    """`translate` (rust-std/translate) on a machine where the shell has 64 MiB, its inputs on a stick."""
-    base = usb_keyboard_machine("x86-full-translate", "full",
-                                "Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
-    return dict(with_memory(base, "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True, timeout=900)
+    """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
+    return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
+                timeout=600, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
 
 
 def run_posix(machine, name, log, timeout):
@@ -8286,8 +8335,6 @@ def run_posix(machine, name, log, timeout):
         if callable(script):
             script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
-        if what == "translate":
-            on_stick = {name: wasm for name, (wasm, _) in translate_inputs().items()}
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
@@ -8306,7 +8353,7 @@ def run_posix(machine, name, log, timeout):
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], stick_run),
         ] + stick_script
-    elif what in ("plugin", "policy", "translate"):
+    elif what in ("plugin", "policy"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -8315,7 +8362,7 @@ def run_posix(machine, name, log, timeout):
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script)
+            problem = type_script(process, log, timeout, script=script, ends=what == "translate")
             if what == "needed" and not problem:
                 problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
@@ -8333,6 +8380,10 @@ def run_posix(machine, name, log, timeout):
     if "exited with code 9" in text:
         problems.append("the code of a program that then faulted was believed")
     if what == "translate":
+        for name, (_, compiled) in translate_inputs().items():
+            if name not in TRANSLATE_REFUSED:
+                problems += host_file_is(disk, f"out/{name}", compiled)
+        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
@@ -8885,6 +8936,17 @@ def host_reads(disk, path, wanted):
     cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
     os.remove(image)
     return [] if cat.returncode == 0 and cat.stdout == wanted else [f"{path} is {cat.stdout!r}, not {wanted!r}"]
+
+
+def host_file_is(disk, path, wanted):
+    """As `host_reads`, for a file too large to be shown: lengths and SHA-256."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    of = lambda data: f"{len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}"
+    return [] if cat.returncode == 0 and cat.stdout == wanted else [f"{path} is {of(cat.stdout)}, not {of(wanted)}"]
 
 
 def shell_net_machine():
@@ -16637,21 +16699,24 @@ def next_prompt(text, line, start=0):
     return end
 
 
-def type_script(process, log, timeout, type_text=None, script=None):
+def type_script(process, log, timeout, type_text=None, script=None, ends=False):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
-    returns the problem, or None. Says, once for the boot, which lines were found only with pieces of the log inside them."""
+    returns the problem, or None. Says, once for the boot, which lines were found only with pieces of the log inside them.
+    `ends`: what is waited for is said before the prompt that follows the line, or never: the boot ends there, and does
+    not wait out its time."""
     try:
-        return type_script_lines(process, log, timeout, type_text, script)
+        return type_script_lines(process, log, timeout, type_text, script, ends)
     finally:
         pieced = PIECED.pop(log, [])
         if pieced:
             print(f"matcher: {os.path.basename(log)}: found with pieces of the log between their letters: {pieced!r}", flush=True)
 
 
-def type_script_lines(process, log, timeout, type_text=None, script=None):
+def type_script_lines(process, log, timeout, type_text=None, script=None, ends=False):
     start = time.monotonic()
     seen, line = 0, ""
     said, since = -1, 0.0
+    typed_at = 0
 
     def send(text):
         if type_text:
@@ -16704,6 +16769,9 @@ def type_script_lines(process, log, timeout, type_text=None, script=None):
                     break
                 if PANIC.search(text):
                     return f"saw '{PANIC.search(text).group(0)}'"
+                if (ends and want != "> " and line and time.monotonic() - since > 5
+                        and prompt_behind(text[typed_at:], line) is not None):
+                    return f"no '{want}' before the prompt after `{line}`"
                 if process.poll() is not None:
                     return f"no '{want}' after typing"
                 if time.monotonic() - start > timeout:
@@ -16720,6 +16788,7 @@ def type_script_lines(process, log, timeout, type_text=None, script=None):
             if callable(typed):
                 typed = typed(text)
             line = typed.rstrip("\r\x03")
+            typed_at = seen
             send(typed)
     return None
 
