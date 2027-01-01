@@ -146,8 +146,6 @@ const IN: Spot = user::spot!(0x7_4100_0000, 1 << 20);
 const OUT: Spot = user::spot!(0x7_4200_0000, (4 << 20) + 4096);
 
 fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, core::fmt::Error> {
-    // Before the object is mapped, which the budget of the run is asked to pay for first.
-    let asleep = if matches!(what, b"hold" | b"brief") { never()? } else { 0 };
     let Some(handle) = start.handle_of("output", start::kind::OUTPUT) else {
         writeln!(console, "startcheck: no handle named output")?;
         return Ok(3);
@@ -191,12 +189,20 @@ fn output(start: &Start<'_>, console: &mut Client, what: &[u8]) -> Result<u32, c
             say(text.len());
             writeln!(console, "startcheck: holding")?;
             if what == b"hold" {
-                hold(console, asleep);
+                // Reads a line: until it is given one or ended; what is not a line of the console ends the wait the same.
+                hold(console, 0);
                 return Ok(0);
             }
-            let _ = user::wait_until(asleep, 1, user::clock() + 6_000_000_000);
+            // No object to wait on: the clock is looked at until the time has come.
+            let until = |seconds: u64| {
+                let end = user::clock() + seconds * 1_000_000_000;
+                while user::clock() < end {
+                    core::hint::spin_loop();
+                }
+            };
+            until(6);
             writeln!(console, "startcheck: released")?;
-            let _ = user::wait_until(asleep, 1, user::clock() + 1_000_000_000);
+            until(1);
             Ok(0)
         }
         b"copy" => {
