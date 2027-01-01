@@ -20,7 +20,7 @@ struct Rig<D: BlockDevice + Clone> {
 
 fn clock(now: u64) -> Clock {
     let wall = EPOCH + (now / SECOND) as i64;
-    Clock { time: nacre_fs::format::TimeKind::Unknown, monotonic: now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: now, wall: Some(wall) } }
+    Clock { time: Default::default(), monotonic: now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: now, wall: Some(wall) } }
 }
 
 impl<D: BlockDevice + Clone> Rig<D> {

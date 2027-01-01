@@ -205,7 +205,7 @@ pub fn run(full: bool) {
         rig.now += 61_000_000_000;
         // Not earlier than any commit's stamp, or nothing is dropped by age.
         let wall = NOW + (rig.now / 1_000_000_000) as i64;
-        let clock = Clock { time: nacre_fs::format::TimeKind::Unknown, monotonic: rig.now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(wall) } };
+        let clock = Clock { time: Default::default(), monotonic: rig.now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(wall) } };
         rig.service.tick(&clock);
         if gone(&mut rig) {
             break;
