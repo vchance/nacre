@@ -63,7 +63,10 @@ fn main() {
             let old = File::open("/out/keep").unwrap();
             let mut target = File::create("/out/d").unwrap();
             println!("drv: write {}", kind(target.write_all(b"END.DRV!\n")));
-            // The driver is started again and the pool opened: a busy wait, as there is no sleep yet.
+            // Root ends the driver while the write goes on; two seconds (a busy wait, as there is no sleep yet) are more
+            // than it needs, so the loss is there before the first `sync_all` asks.
+            let wait = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < wait {}
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut tries = 0;
             let text = loop {
@@ -76,8 +79,7 @@ fn main() {
             };
             println!("drv: read again: {:?}", text);
             println!("drv: tries: {}", if tries > 0 { "some" } else { "none" });
-            let first = target.sync_all();
-            println!("drv: sync said: {}", kind(first));
+            println!("drv: sync said: {}", kind(target.sync_all()));
             println!("drv: sync settled: {}", target.sync_all().is_ok());
             println!("drv: old handle: {}", kind((&old).read(&mut [0u8; 4])));
             let mut fresh = File::create("/out/e").unwrap();
