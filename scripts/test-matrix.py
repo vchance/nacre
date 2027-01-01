@@ -3119,10 +3119,15 @@ class TimeServer:
         command = [TIME_SERVER, "--chain", os.path.join(folder, "chain.bin"), "--key", os.path.join(folder, "key.der"), "--base", str(base)]
         for name, what in operators.items():
             command += ["--operator", f"{name}={what}"]
-        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        # Its own words go to a file, and into the failure if it does not start: what took the port or the name is in them.
+        self.errors = tempfile.TemporaryFile("w+")
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.errors, text=True)
         self.events = []
         if self.process.stdout.readline().strip() != "ready":
-            raise SystemExit(f"the test time server did not start ({operators})")
+            self.process.kill()
+            self.process.wait()
+            self.errors.seek(0)
+            raise SystemExit(f"the test time server did not start ({operators}): {' / '.join(self.errors.read().split(chr(10))[-12:])[:1500]}")
         threading.Thread(target=lambda: self.events.extend(line.strip() for line in self.process.stdout), daemon=True).start()
 
     def seen(self, event):
@@ -22803,6 +22808,8 @@ def result_lines(r):
 
 
 PRINTING = threading.Lock()
+# Held while a machine that uses the host's time or TLS server runs.
+HOST_TO_ITSELF = threading.Lock()
 
 
 def run_all(chosen, args):
@@ -22810,7 +22817,10 @@ def run_all(chosen, args):
 
     def booted(w):
         machine, attempt = w
-        with cores.take(machine["cores"]):
+        # A machine with a time or TLS server on the host (`tls`) shares UDP 123, TCP 4460 and /etc/hosts with every other copy of such a machine,
+        # so two of them never run at once, whatever `--jobs` and `--repeat` say.
+        alone = HOST_TO_ITSELF if machine.get("tls") else contextlib.nullcontext()
+        with alone, cores.take(machine["cores"]):
             result = stack_checked(run_caught(machine, attempt, args.timeout if machine["supported"] else 20))
         # Said as soon as it is known (a part that is cut off at its time still says what it had); all of them are said again, together, at the end.
         with PRINTING:
