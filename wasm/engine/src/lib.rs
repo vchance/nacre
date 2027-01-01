@@ -14,6 +14,7 @@ mod kind;
 mod path;
 mod stacks;
 mod text;
+mod volume;
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
@@ -28,7 +29,8 @@ pub use cli::{Cli, Exit};
 pub use config::{STACK_LIMIT, STACK_SIZE, config};
 pub use kind::is_component;
 pub use exec::{Pause, block_on};
-pub use filesystem::{Entry, Errno, Fs, MOST_OPEN, Root, STEP, Stat, Volume};
+pub use filesystem::Fs;
+pub use volume::{Entry, Errno, MOST_OPEN, Root, STEP, Stat, Volume};
 pub use host::{Loaded, add_clocks_and_random, escape, load, load_with, plain};
 pub use stacks::{GUARD, StackSource, Stacks};
 
