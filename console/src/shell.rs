@@ -95,7 +95,8 @@ library needs <file> what a program or library needs
 
 /// And the translated WebAssembly files the shell keeps (`docs/design-wasm-direct.md`, section 8).
 const TRANSLATION_HELP: &str = "translation          the WebAssembly files translated and kept, with what each cost
-translation remove <digits>|all  forget one (digits as listed), or all
+translation remove <digits>|all|stale  forget one (digits as listed), all, or those made by another translator than this Nacre's
+wasm setup         copy the WebAssembly runner and translator of this Nacre from a stick that holds them
 ";
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
@@ -217,8 +218,10 @@ pub enum AliasCommand<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslationCommand<'a> {
     List,
-    /// The digits of a file's hash as `list` shows them (at least 8), or `all`.
+    /// The digits of a file's hash as `list` shows them (at least 8), `all`, or `stale`.
     Remove(&'a str),
+    /// `wasm setup`: the runner and the translator this Nacre was made with, copied to the pool from a stick.
+    Setup,
 }
 
 /// What comes after `translation`.
@@ -234,7 +237,7 @@ fn translation<'a>(words: &mut Words<'a>) -> Result<TranslationCommand<'a>, Pars
                 return Err(ParseError::Extra);
             }
             let digits = (8..=64).contains(&which.len()) && which.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if which != "all" && !digits {
+            if which != "all" && which != "stale" && !digits {
                 return Err(ParseError::Translation);
             }
             TranslationCommand::Remove(which)
@@ -853,6 +856,8 @@ pub enum ParseError {
     Remember,
     /// `translation` with what it does not take.
     Translation,
+    /// `wasm` with what it does not take.
+    Wasm,
 }
 
 impl ParseError {
@@ -880,7 +885,8 @@ impl ParseError {
             ParseError::Output => "--output and --input, once each, go with a program that is a file, /path, and name a file of the pool, with no volume's name",
             ParseError::Bare => "--bare goes with a program that is a file, /path: it starts with the console alone, whatever policy was allowed it",
             ParseError::Remember => "policy allow [--var name=value] <file> </path>, policy list, policy remove </path>|all",
-            ParseError::Translation => "translation list, translation remove <digits that list shows, 8 or more>|all",
+            ParseError::Translation => "translation list, translation remove <digits that list shows, 8 or more>|all|stale",
+            ParseError::Wasm => "wasm setup",
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
@@ -1108,6 +1114,13 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "inspect" => inspect(&mut words)?,
         "policy" => remembered(&mut words)?,
         "translation" => Command::Translation(translation(&mut words)?),
+        "wasm" => match words.needed()? {
+            "setup" => {
+                words.next().map_or(Ok(()), |_| Err(ParseError::Extra))?;
+                Command::Translation(TranslationCommand::Setup)
+            }
+            _ => return Err(ParseError::Wasm),
+        },
         "end" => {
             let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {

@@ -230,6 +230,9 @@ ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
 LAPTOP_WRITE_WINDOW = (LAPTOP_NACRE[0], 1997682688 - LAPTOP_NACRE[0])
 # The revision the bench kernels name in the report file they write.
 BENCH_REV = "matrix"
+# What the shell's image says of the WebAssembly runner and translator it is built with (user/src/bin/shell/wasm_run.rs): `nacre-wasm: none;`,
+# or `nacre-wasm: runner=<64 digits>; translate=<64 digits>;`.
+WASM_MARK_HASHED = b"nacre-wasm: runner="
 NVME_KERNELS = {
     # Not an NVMe kernel: the `block` kernel whose root task tests the block
     # session of a driver with no DMA space on a RAM disk (`x86-ramdisk`).
@@ -257,6 +260,9 @@ NVME_KERNELS = {
     # `full` whose `tls` program trusts the test authority and nothing else, and faults when asked
     # (docs/design-tls.md 10; `x86-full-shell-tls*`, `x86-full-tls-crash`). `kernel/build.rs` and `make_stick` keep it from any other boot.
     "fulltls": ("full-tls-test", {}),
+    # `full` that holds the hashes of the WebAssembly runner and translator it is given beside it (`x86-full-translate-run`, docs/design-wasm-direct.md
+    # section 7): in no other kernel, and `make_stick` keeps it from any other boot. The hashes are made in `build_block`, from the files the boot puts on its pool.
+    "fullwasm": ("full", {}),
     # `full` whose NVMe driver writes inside the gate, and the same whose
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
@@ -655,10 +661,14 @@ def build_block(kernels=None):
     read-only, and `nvme` with the matrix's write gates (`kernels`: which of
     `NVME_KERNELS`; all if not said)."""
     for kind in (kernels if kernels is not None else NVME_KERNELS):
+        if kind == "fullwasm" and not os.environ.get("W1_DIR"):
+            if kernels is None:
+                continue
+            raise SystemExit("the kernel `fullwasm` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
-                       env=dict(os.environ, **gate))
+                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind == "fullwasm" else {})))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
@@ -738,6 +748,10 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} overflows a stack on purpose")
     # The `tls` program of every kernel but this one trusts the real authorities only (kernel/build.rs checks it too; this is the
     # check of what is booted, or written to a stick).
+    # Nor does any kernel but this one hold the hashes of a WebAssembly runner and translator: a value that got into a build from its environment
+    # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
+    if (WASM_MARK_HASHED in data) != (kernel == in_nvme_target(X86_KERNEL, "fullwasm")):
+        raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -7253,6 +7267,110 @@ def translate_case(elf):
     return files, script
 
 
+def wasm_tool_files():
+    """The runner and the translator of this run, as they go onto the pool of `x86-full-translate-run` and as their hashes are made: the very
+    files, read here and nowhere else (docs/design-wasm-direct.md section 7)."""
+    folder = os.environ.get("W1_DIR")
+    if not folder:
+        raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
+    with open(os.path.join(folder, "wasm-run"), "rb") as f:
+        return f.read(), translate_elf()
+
+
+def wasm_tool_hashes():
+    """What the shell of the `fullwasm` kernel is built to hold: the SHA-256 of each of `wasm_tool_files`."""
+    runner, translator = wasm_tool_files()
+    return {"NACRE_WASM_RUNNER_SHA256": hashlib.sha256(runner).hexdigest(),
+            "NACRE_WASM_TRANSLATE_SHA256": hashlib.sha256(translator).hexdigest()}
+
+
+def wasm_tool_path(kind):
+    hashes = wasm_tool_hashes()
+    return f".nacre/wasm-{kind}-" + hashes["NACRE_WASM_RUNNER_SHA256" if kind == "run" else "NACRE_WASM_TRANSLATE_SHA256"]
+
+
+def translate_run_kept(wasm):
+    """Where the pool keeps the translation of `wasm` (user/src/bin/shell/translation.rs)."""
+    return ".nacre/tr-" + hashlib.sha256(wasm).hexdigest()
+
+
+# A file that says it is a component and is not one.
+TRANSLATE_RUN_BAD = b"\0asm\x0d\0\x01\0" + b"not a component, whatever the header says" * 4
+
+
+def translate_run_case(_elf):
+    """`run x.wasm`: a plain component is translated on its first start and the result kept, and its second start takes the kept one. A broken
+    file is refused with the compiler's words, and nothing is kept for it; too little memory is refused before anything is translated; Ctrl-C
+    during the translation stops it and keeps nothing (run_posix reads the kept copy on the host)."""
+    runner, translator = wasm_tool_files()
+    inputs = translate_inputs()
+    files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator, "in/BAD.WSM": TRANSLATE_RUN_BAD}
+    files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("translation list", ["no translation is kept"])
+    run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file: translating it", "translated in", "and kept",
+                                  "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
+    run("run /in/CLI.WSM again", ["cli: argument 1: [again]", "CLI.WSM exited with code 0"])
+    run("translation list", ["CLI.WSM", "KiB, translated in", "this Nacre's", "the copy is whole", "1 of 64 kept"])
+    run("run /in/BAD.WSM", ["BAD.WSM: first start of this file", "BAD.WSM: cannot be translated: the input cannot be compiled"])
+    # Too little memory is said before the file is looked at.
+    run("run --mem 4M /in/PROBE.WSM", ["needs more memory than this run has (4096 KiB)", "--mem 8M or more"])
+    run("run --input /in/CLI.WSM /in/PROBE.WSM", ["--input and --output are for programs that are native code"])
+    run("translation list", ["1 of 64 kept"])
+    steps.append(("run /in/PROBE.WSM\r", ["PROBE.WSM: first start of this file: translating it"]))
+    steps.append(("\x03", ["PROBE.WSM: translation stopped; nothing was kept", "> "]))
+    run("translation list", ["1 of 64 kept"])
+    run("run /in/PROBE.WSM", ["PROBE.WSM: first start of this file", "translated in", "and kept"])
+    run("translation list", ["CLI.WSM", "PROBE.WSM", "2 of 64 kept"])
+    # The shell's heap keeps a place of its table for each object it has grown by (rt/src/heap.rs). A kept copy is read into an object of its own, not through the heap,
+    # so the count stays the same, and the 48 MiB translator after `remove all` below must still be allowed after copies were read.
+    run("stats", ["capability places free"])
+    run("translation remove all", ["no translation is kept"])
+    run("run /in/CLI.WSM hello", ["CLI.WSM: first start of this file", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
+    run("run /in/BAD.WSM", ["BAD.WSM: first start of this file", "BAD.WSM: cannot be translated"])
+    run("run /in/BAD.WSM", ["BAD.WSM: first start of this file", "BAD.WSM: cannot be translated"])
+    steps.append(("run /in/PROBE.WSM\r", ["PROBE.WSM: first start of this file: translating it"]))
+    steps.append(("\x03", ["PROBE.WSM: translation stopped; nothing was kept", "> "]))
+    run("run /in/PROBE.WSM", ["PROBE.WSM: first start of this file", "translated in", "and kept"])
+    run("translation list", ["CLI.WSM", "PROBE.WSM", "2 of 64 kept"])
+    # Five translators have been started and ended (two failed, one was stopped): the shell has as many places of its table free as before.
+    run("stats", ["capability places free"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
+
+def translate_setup_case(_elf):
+    """A fresh pool (no `.nacre`) and the runner and translator on an ordinary stick: the first `run x.wasm` copies them by itself, `wasm setup` copies
+    them again (a file that is not the image's is refused by hash: a boot of its own, T3b)."""
+    inputs = translate_inputs()
+    files = {f"in/{name}": wasm for name, (wasm, _) in inputs.items()}
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("run /in/CLI.WSM hello", ["the runner of this Nacre (", ") is copied from ", " to .nacre", "the translator of this Nacre (", "CLI.WSM: first start of this file",
+                                  "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0"])
+    run("wasm setup", ["the runner of this Nacre (", ") is copied from ", "the translator of this Nacre ("])
+    run("run /in/CLI.WSM again", ["cli: argument 1: [again]", "CLI.WSM exited with code 0"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
+
 def lua_elf():
     """Lua built from posix/: C by the pinned clang (scripts/posix-toolchain.py),
     linked with the floating-point check done on what was made."""
@@ -8747,7 +8865,8 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case}
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "translate-run": translate_run_case, "translate-setup": translate_setup_case}
 
 
 
@@ -8882,6 +9001,21 @@ def translate_machine():
                 timeout=600, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
 
 
+def translate_run_machine():
+    """`run x.wasm` on a machine where the shell has 64 MiB, with a kernel whose shell holds the hashes of the runner and translator that are on its pool."""
+    machine = translate_machine()
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fullwasm")) for a in machine["command"]]
+    return dict(machine, name="x86-full-translate-run", command=command, kernel="fullwasm", what="translate-run",
+                note="a .wasm is translated at its first start and the result kept, the second start takes the kept one; a broken file, too little memory and Ctrl-C leave nothing kept")
+
+def translate_setup_machine():
+    """`wasm setup`, and the copy `run x.wasm` makes by itself, on a fresh pool with a stick that holds the two files."""
+    base = with_memory(usb_keyboard_machine("x86-full-translate-setup", "fullwasm", "x"), "1G")
+    # With a USB controller root's fewest free places are `FULL_USB_PLACES`, not those of `FULL_PLACES`.
+    return dict(base, name="x86-full-translate-setup", runner=run_posix, what="translate-setup", wasm=True, timeout=600,
+                places=((FULL_USB_PLACES, SHELL_FREE), (FULL_USB_PLACES, SHELL_FREE)),
+                note="a fresh pool: the runner and translator are copied from an ordinary stick by the first run of a .wasm and by `wasm setup`, only if they are the image's")
+
 def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would.
@@ -8893,9 +9027,8 @@ def run_posix(machine, name, log, timeout):
         elf = std_tests_elves(what[4:])
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick"):
-
         elf = std_files_elf()
-    elif what == "translate":
+    elif what in ("translate", "translate-run", "translate-setup"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -8911,6 +9044,8 @@ def run_posix(machine, name, log, timeout):
         if callable(script):
             script = script(lambda: log_text(log))
         on_stick = {"VECTOR.SO": files["lib/vector.so"]} if what in ("plugin", "policy") else None
+        if what == "translate-setup":
+            on_stick = dict(zip(("WASMRUN.BIN", "TRANSLAT.BIN"), wasm_tool_files()))
     if on_stick:
         boot = os.path.join(OUT, f"usb-stick-{name}.img")
         make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
@@ -8935,7 +9070,7 @@ def run_posix(machine, name, log, timeout):
             ([], "copy VOLUME-0000:FILES files\r"),
             ([f"copied {len(elf)} bytes", "> "], stick_run),
         ] + stick_script
-    elif what in ("plugin", "policy"):
+    elif what in ("plugin", "policy", "translate-setup"):
         # The stick is there before anything is typed that names it.
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
@@ -8985,9 +9120,23 @@ def run_posix(machine, name, log, timeout):
                 problems += host_file_is(disk, f"out/{name}", compiled)
         problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
+    if what == "translate-setup":
+        runner, translator = wasm_tool_files()
+        problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+    if what == "translate-run":
+        free = re.findall(r"capability places free: (\d+)", text)
+        if len(free) != 2 or free[0] != free[1]:
+            problems.append(f"the shell's free places of its table were {free} before and after the translations: a helper kept one")
+        # What is kept at the end is the translation of CLI.WSM, made again after `translation remove all`: what Linux makes of it, byte for byte.
+        wasm, compiled = translate_inputs()["CLI.WSM"]
+        problems += host_file_is(disk, translate_run_kept(wasm), compiled)
+        problems += [f"{what}: the first start of {name} was said {count} times, not {want}" for name, want in (("CLI.WSM", 2), ("PROBE.WSM", 4))
+                     if (count := text.count(f"{name}: first start of this file")) != want]
+        if not host_reads_nothing(disk, translate_run_kept(TRANSLATE_RUN_BAD)):
+            problems.append("a broken file was kept")
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
-    if what.startswith("limits") or what == "translate":
+    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
@@ -18923,6 +19072,8 @@ def main():
         std_files_lost_machine(),
         std_files_drv_machine(),
         translate_machine(),
+        translate_run_machine(),
+        translate_setup_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),

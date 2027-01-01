@@ -23,6 +23,15 @@ const FILE: &str = "translations";
 /// Where `translation remove all` puts one that cannot be read.
 const DAMAGED: &str = "translations.damaged";
 /// What is said where nothing is started: the shell has not the memory for the list or a copy now.
+/// What the file system says of a file that is not as a copy should be; any other failure (busy, restarted, not allowed) is passed on.
+const COPY_NOT_WHOLE: [&str; 6] = [
+    storage::NOT_THERE,
+    "a part of the path is not a folder",
+    "that is a folder",
+    "what is on the disk is damaged",
+    "the file is shorter than it said",
+    "too large to read here",
+];
 const NO_ROOM_HERE: &str = "no room: the shell has not the memory for this now (end a program, or wait for one to end)";
 const UNREADABLE: &str = "the list of kept translations cannot be read, so none is used and none is kept\n    translation remove all";
 
@@ -53,21 +62,36 @@ impl Jobs {
     }
 
     /// The copy the list names for `entry`, if it is there whole: its bytes are as many as the list says and have the SHA-256 it says.
-    pub(super) fn translation_copy(&mut self, entry: &Entry) -> Result<Option<Vec<u8>>, Refusal> {
-        // The file as it is read, with one byte more by which a longer one is seen.
-        if !room_for((COPY_MOST as usize).div_ceil(4096) + 2, 0) {
-            return Err(Refusal::Said(NO_ROOM_HERE));
-        }
+    ///
+    /// It is read into a memory object of its own (the length, 8 bytes, and then the bytes: as a program's file is), **never through the
+    /// shell's heap**, which gives nothing back and would leave a translator less than its 48 MiB. The object is mapped at `OUTPUT_AT`, where it
+    /// is looked at, and is the caller's to delete, which takes its mapping with it; it is also the object a runner is given. `None` where
+    /// there is no copy or it is not the one the list names.
+    pub(super) fn translation_copy(&mut self, entry: &Entry) -> Result<Option<storage::ProgramFile>, Refusal> {
         let path = alloc::format!("{SHELLS}/{}", copy_of(&entry.wasm));
-        Ok(storage::read_whole(FILES, &path, COPY_MOST as usize)?.filter(|bytes| bytes.len() == entry.size as usize && hash(bytes) == entry.copy))
+        let file = match storage::read_program(&path, FILES, self.interrupt, super::OUTPUT_AT) {
+            Ok(file) => file,
+            // A Ctrl-C and a lack of room are said as they are.
+            Err(Refusal::Said("interrupted")) => return Err(Refusal::Said("interrupted")),
+            Err(Refusal::Said("no room to read it")) => return Err(Refusal::Said(NO_ROOM_HERE)),
+            // A copy that is not there, is not a file or does not read is a copy that is not whole.
+            Err(Refusal::Said(why)) if COPY_NOT_WHOLE.contains(&why) || storage::PROGRAM_WORDS.contains(&why) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        // SAFETY: `read_program` left `bytes` bytes mapped at `OUTPUT_AT` after the length, which nothing writes until the capability is deleted.
+        let bytes = unsafe { core::slice::from_raw_parts((super::OUTPUT_AT.here() + storage::HEADER) as *const u8, file.bytes) };
+        if file.bytes == entry.size as usize && file.bytes <= COPY_MOST as usize && hash(bytes) == entry.copy {
+            Ok(Some(file))
+        } else {
+            let _ = user::delete(file.memory);
+            Ok(None)
+        }
     }
 
     /// Keeps `bytes`, the translation of the `.wasm` whose SHA-256 is `wasm` made by the translator `translator`: the copy first, whole or
     /// absent and with no versions, then the list, replaced whole in one durable step; what the list throws away goes after. A power cut at
     /// any step leaves a list that is whole and a copy that is whole or absent or does not match its entry (which is then a miss), never
     /// half of either. Nothing is kept into a list that cannot be read.
-    // The first caller is `run` of a `.wasm` (stage T3 of the design).
-    #[allow(dead_code)]
     pub(super) fn keep_translation(&mut self, wasm: Hash, translator: Hash, bytes: &[u8], secs: u32, name: &str) -> Result<(), Refusal> {
         let Some(mut list) = self.load_translations()? else {
             return Err(self.tr_no(format_args!("{UNREADABLE}")));
@@ -98,6 +122,7 @@ impl Jobs {
         match command {
             TranslationCommand::List => self.translation_list(),
             TranslationCommand::Remove(which) => self.translation_remove(which),
+            TranslationCommand::Setup => self.wasm_setup(),
         }
     }
 
@@ -112,15 +137,19 @@ impl Jobs {
         for entry in list.entries() {
             self.unstopped()?;
             let state = match self.translation_copy(entry) {
-                Ok(Some(_)) => "the copy is whole",
+                Ok(Some(file)) => {
+                    let _ = user::delete(file.memory);
+                    "the copy is whole"
+                }
                 Ok(None) => "the copy is missing or damaged: the file is translated again at its next start",
                 // The rest of the list is still shown.
                 Err(Refusal::Said(NO_ROOM_HERE)) => "the copy was not looked at: no memory for it now",
                 Err(other) => return Err(other),
             };
             let (digits, translator) = (list.digits(&entry.wasm), hex(&entry.translator));
+            let current = super::wasm_run::hashes().is_some_and(|(_, now)| now == entry.translator);
             self.tr_say(format_args!("{}  {digits}", entry.name))?;
-            self.tr_say(format_args!("  {} KiB, translated in {} s by translator {}; {state}", entry.size.div_ceil(1024), entry.secs, &translator[..8]))?;
+            self.tr_say(format_args!("  {} KiB, translated in {} s by translator {} ({}); {state}", entry.size.div_ceil(1024), entry.secs, &translator[..8], if current { "this Nacre's" } else { "stale: another translator's, made again at the next start" }))?;
         }
         self.tr_say(format_args!("{} of {ENTRIES_MOST} kept, {} KiB of {} MiB", list.entries().len(), list.bytes().div_ceil(1024), translations::BYTES_MOST >> 20))
     }
@@ -139,6 +168,14 @@ impl Jobs {
         };
         let (after, gone) = if which == "all" {
             (Translations::default(), list.entries().to_vec())
+        } else if which == "stale" {
+            // Those made by another translator than this Nacre's: they are made again at the next start.
+            let Some((_, current)) = super::wasm_run::hashes() else {
+                return Err(Refusal::Said("this Nacre was made without the WebAssembly translator: nothing is stale"));
+            };
+            let mut after = list.clone();
+            let gone = after.remove_stale(&current);
+            (after, gone)
         } else {
             let found = list.find_digits(which);
             let [one] = found.as_slice() else {
@@ -162,6 +199,9 @@ impl Jobs {
         for entry in &gone {
             let _ = storage::discard(FILES, SHELLS, &copy_of(&entry.wasm));
             self.tr_say(format_args!("{} is no longer kept; its next start translates it again", entry.name))?;
+        }
+        if which == "stale" && gone.is_empty() {
+            self.tr_say(format_args!("no kept translation is stale"))?;
         }
         Ok(())
     }
