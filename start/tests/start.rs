@@ -274,3 +274,59 @@ fn a_program_built_before_version_3_refuses_it_by_its_own_error() {
     assert_eq!(old_length(&with_output(false)), Err(Error::Version));
     assert_eq!(old_length(&with_output(true)), Err(Error::Version));
 }
+
+/// The handles of the biggest `run`: six files (four `--read`, `--input` and a component), a stick's folder, notes, an output, and the
+/// generator, which is then at slot 11.
+fn with_entropy(libraries: bool, output: bool) -> Vec<u8> {
+    let mut out = vec![0xaa; MOST];
+    let mut handles = vec![
+        Handle { name: "console", kind: kind::CONSOLE, slot: 0, rights: 3 },
+        Handle { name: "budget", kind: kind::BUDGET, slot: 31, rights: 8 },
+    ];
+    for (i, name) in ["/a", "/b", "/c", "/d", "input", "component"].into_iter().enumerate() {
+        handles.push(Handle { name, kind: kind::FILE, slot: 1 + i as u64, rights: 1 });
+    }
+    handles.push(Handle { name: "notes", kind: kind::NOTES, slot: 9, rights: 3 });
+    if output {
+        handles.push(Handle { name: "output", kind: kind::OUTPUT, slot: 10, rights: 3 });
+    }
+    handles.push(Handle { name: "entropy", kind: kind::ENTROPY, slot: 11, rights: 1 });
+    let mapped = [Library { name: b"lib", exports: &[(b"f".as_slice(), 0x1000)] }];
+    let starts = [0x2000u64];
+    let libs = if libraries { Libraries { mapped: &mapped, starts: &starts } } else { Libraries::default() };
+    let n = write_with(&mut out, &[b"/bin/x"], &[], &handles, 0x7000, &libs).unwrap();
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn a_generator_is_a_handle_of_its_kind_in_every_version_and_changes_none() {
+    for (libraries, output, version) in [(false, false, VERSION), (true, false, WITH_LIBRARIES), (false, true, WITH_OUTPUT), (true, true, WITH_OUTPUT)] {
+        let bytes = with_entropy(libraries, output);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), version, "a generator does not change the version");
+        let start = parse(&bytes).unwrap();
+        let found = start.handle_of("entropy", kind::ENTROPY).unwrap();
+        assert_eq!((found.slot, found.rights), (11, 1));
+        // Found by kind, and by name and kind; never as a file, a folder or the notes: what a program that does not know the kind does with
+        // the handles of the kinds it does know is not touched by it.
+        assert!(start.handle_of("entropy", kind::FILE).is_none());
+        assert_eq!(start.handles().filter(|h| h.kind == kind::FILE).count(), 6);
+        assert_eq!(start.handles().filter(|h| h.kind == kind::NOTES).count(), 1);
+        assert_eq!(start.handles().filter(|h| h.kind == kind::PATH || h.kind == kind::PATH_WRITE || h.kind == kind::STICK_PATH).count(), 0);
+    }
+}
+
+#[test]
+fn every_cut_and_every_changed_byte_with_a_generator() {
+    let bytes = with_entropy(true, true);
+    for cut in 0..bytes.len() {
+        assert!(parse(&bytes[..cut]).is_err());
+    }
+    for at in 0..bytes.len() {
+        for flip in [1u8, 0x80, 0xff] {
+            let mut changed = bytes.clone();
+            changed[at] ^= flip;
+            let _ = parse(&changed);
+        }
+    }
+}

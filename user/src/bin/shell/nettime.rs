@@ -554,7 +554,7 @@ fn run_round() -> Ended {
     let capabilities = [
         Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 },
         Give { from: call_wire, to: slot::WIRE, rights: SEND, badge: 0 },
-        Give { from: user::link::shell::TLS_ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
+        Give { from: user::link::shell::ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
         Give { from: clock_slot, to: slot::CLOCK, rights: READ, badge: 0 },
         Give { from: round.children[0].grant.endpoint, to: slot::KEY_GRANT, rights: SEND | GRANT, badge: 0 },
         Give { from: round.children[1].grant.endpoint, to: slot::TIME_GRANT, rights: SEND | GRANT, badge: 0 },

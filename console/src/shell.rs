@@ -380,6 +380,13 @@ fn under_vol(path: &str) -> bool {
 
 /// The most files and folders `run` hands over.
 pub const READS: usize = 4;
+
+/// Whether a program the shell starts is given the generator, read only (`start::kind::ENTROPY`; the owner's decision of 2027-01-01): the
+/// shell holds it (`has`), the program has a start block to name the slot (`block`), and it is a program a person runs, lent the console
+/// (`console`). The translator is started without the console: it parses what a stranger wrote, has no use for random numbers, and gets none.
+pub const fn is_given_the_generator(has: bool, block: bool, console: bool) -> bool {
+    has && block && console
+}
 /// The most `--space` takes, in MiB.
 pub const SPACE_MOST: u64 = 4096;
 

@@ -75,7 +75,8 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             writeln!(console, "startcheck: print {:?}, write {:?}", print.err(), old.err())?;
             Ok(0)
         }
-        b"reach" => reach(console),
+        b"reach" => reach(start, console),
+        b"entropy" => entropy(start, console),
         // The output of the run (`run --output`), made as the next word says: ok, exit (with 1), crash, over (a length above the
         // capacity), copy (the input, in capitals), none (no length put), hold and brief (complete, and then they stay).
         b"output" => output(start, console, start.args().nth(2).unwrap_or(b"")),
@@ -663,10 +664,43 @@ fn hold(console: &mut Client, asleep: u64) {
     }
 }
 
+/// The generator the shell gave this program: read only. Two draws of 32 bytes are both given and differ (or both say that the generator is
+/// not seeded, and nothing is written), the right to add to it is not there, and nor is the right to control it.
+fn entropy(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let Some(slot) = start.handle_of("entropy", start::kind::ENTROPY).map(|h| h.slot) else {
+        writeln!(console, "startcheck: entropy: no generator was given")?;
+        return Ok(2);
+    };
+    let (mut one, mut two) = ([0u8; 32], [0u8; 32]);
+    let (first, second) = (user::entropy::fill(slot, &mut one), user::entropy::fill(slot, &mut two));
+    match (first, second) {
+        (Ok(_), Ok(_)) => writeln!(console, "startcheck: entropy: two draws differ: {}", one != two && two != [0u8; 32])?,
+        (Err(Error::NotReady), Err(Error::NotReady)) => {
+            writeln!(console, "startcheck: entropy: not ready, nothing drawn: {}", one == [0u8; 32] && two == [0u8; 32])?
+        }
+        other => writeln!(console, "startcheck: entropy: WRONG {other:?}")?,
+    }
+    // It is read only: the right to add bytes is not there (`NotPermitted`), and a copy with more rights cannot be made.
+    let add = user::entropy::add(slot, &[1, 2, 3], 0);
+    writeln!(console, "startcheck: entropy: add refused: {}", add == Err(Error::NotPermitted))?;
+    // A copy made asking for more keeps no more than is held: it cannot add either.
+    match derive(slot, rights::READ | rights::WRITE | rights::CONTROL, 0) {
+        Ok(copy) => {
+            let add = user::entropy::add(copy, &[1, 2, 3], 0);
+            writeln!(console, "startcheck: entropy: a copy asked to write refused: {}", add == Err(Error::NotPermitted))?;
+            let _ = delete(copy);
+        }
+        Err(_) => writeln!(console, "startcheck: entropy: a copy asked to write refused: true")?,
+    }
+    Ok(0)
+}
+
 /// Looks at every place of this program's capability table: it may hold the
 /// console, the budget, and nothing else; and nothing it holds opens a file
 /// or a network session.
-fn reach(console: &mut Client) -> Result<u32, core::fmt::Error> {
+fn reach(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    // The generator the shell gives every program, read only (`start::kind::ENTROPY`): the one place besides the console and the budget.
+    let generator = start.handle_of("entropy", start::kind::ENTROPY).map(|h| h.slot);
     write!(console, "startcheck: holds places")?;
     let mut held = [false; abi::SLOTS];
     for place in 0..abi::SLOTS as u64 {
@@ -689,7 +723,7 @@ fn reach(console: &mut Client) -> Result<u32, core::fmt::Error> {
         writeln!(console, "startcheck: {name}: {}", if opened { "WRONG, there" } else { "not there" })?;
     }
     let others = held.iter().enumerate().any(|(place, &held)| {
-        held && place as u64 != LENT_CONSOLE && place != abi::BUDGET_SLOT
+        held && place as u64 != LENT_CONSOLE && place != abi::BUDGET_SLOT && Some(place as u64) != generator
     });
     Ok(u32::from(others))
 }
