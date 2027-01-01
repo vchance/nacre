@@ -195,3 +195,50 @@ fn a_start_is_told_from_what_was_allowed() {
     assert_eq!(e.differs(&libs, Some(h(52)), &reach, &two), Some(Difference::Stick("fat 9 2 3 -".into())));
     assert_eq!(e.differs(&libs, Some(h(52)), &reach, &[]), Some(Difference::Missing("fat 1 2 3 -".into())));
 }
+
+/// A remembered entry is a confirmation (and so its memory counts as asked for, `counts_as_asked`) only while `differs` finds nothing: any change of
+/// a pin, of the library, runner, reach or stick, is a difference, and the shell then refuses the start before it gets to the memory.
+#[test]
+fn a_remembered_entry_whose_pins_no_longer_match_is_not_a_confirmation() {
+    let mut e = entry(1, "/bin/tool");
+    e.libs = vec![("pool /lib/a.so".into(), h(50))];
+    e.runner = Some(h(52));
+    let reach = e.reach;
+    let libs = vec![("pool /lib/a.so".to_string(), h(50))];
+    assert_eq!(e.differs(&libs, Some(h(52)), &reach, &[]), None, "all pins match: confirmed");
+    let mut other = reach;
+    other[0] ^= 1;
+    for changed in [
+        e.differs(&[("pool /lib/a.so".into(), h(51))], Some(h(52)), &reach, &[]),
+        e.differs(&libs, Some(h(53)), &reach, &[]),
+        e.differs(&libs, None, &reach, &[]),
+        e.differs(&libs, Some(h(52)), &other, &[]),
+        e.differs(&[], Some(h(52)), &reach, &[]),
+    ] {
+        assert!(changed.is_some(), "a pin that changed must be a difference");
+    }
+}
+
+#[test]
+fn what_a_wasm_pins_changes_with_either_tool_and_is_never_a_compiled_components() {
+    let pin = wasm_pin(&h(1), &h(2));
+    assert_eq!(pin, wasm_pin(&h(1), &h(2)));
+    // Either tool, and the order.
+    assert_ne!(pin, wasm_pin(&h(3), &h(2)));
+    assert_ne!(pin, wasm_pin(&h(1), &h(3)));
+    assert_ne!(pin, wasm_pin(&h(2), &h(1)));
+    // Not the hash of either file, nor of the two put together without the head: a compiled component's entry holds the hash of a runner
+    // file, and neither can be this value.
+    for plain in [h(1), h(2), hash(&[h(1), h(2)].concat())] {
+        assert_ne!(pin, plain);
+    }
+    // And an entry of one kind is refused at a start of the other.
+    let mut e = entry(1, "/in/tool.wasm");
+    e.runner = Some(pin);
+    assert_eq!(e.differs(&[], Some(pin), &h(51), &[]), None);
+    assert_eq!(e.differs(&[], Some(h(1)), &h(51), &[]), Some(Difference::Runner));
+    assert_eq!(e.differs(&[], Some(wasm_pin(&h(1), &h(3))), &h(51), &[]), Some(Difference::Runner));
+    let mut component = entry(1, "/in/tool.wasm");
+    component.runner = Some(h(1));
+    assert_eq!(component.differs(&[], Some(pin), &h(51), &[]), Some(Difference::Runner));
+}

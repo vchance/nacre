@@ -234,7 +234,7 @@ BENCH_REV = "matrix"
 # or `nacre-wasm: runner=<64 digits>; translate=<64 digits>;`.
 WASM_MARK_HASHED = b"nacre-wasm: runner="
 # The kernels that hold the hashes of a runner and translator (`wasm_tool_hashes`), and no other does.
-WASM_KERNELS = ("fullwasm", "fullnvmewasm")
+WASM_KERNELS = ("fullwasm", "fullnvmewasm", "fullwasmother")
 NVME_KERNELS = {
     # Not an NVMe kernel: the `block` kernel whose root task tests the block
     # session of a driver with no DMA space on a RAM disk (`x86-ramdisk`).
@@ -265,6 +265,9 @@ NVME_KERNELS = {
     # `full` that holds the hashes of the WebAssembly runner and translator it is given beside it (`x86-full-translate-run`, docs/design-wasm-direct.md
     # section 7): in no other kernel, and `make_stick` keeps it from any other boot. The hashes are made in `build_block`, from the files the boot puts on its pool.
     "fullwasm": ("full", {}),
+    # `fullwasm` of another "version": it holds the hashes of another pair of files (`wasm_tool_files(True)`), so a policy allowed by `fullwasm`
+    # is refused by it (`x86-full-translate-policy`, second boot).
+    "fullwasmother": ("full", {}),
     # The same hashes in the `full-nvme-write` that writes a drive inside the gate (`x86-full-translate-nvme`; the laptop's `--full-write --wasm`).
     "fullnvmewasm": ("full-nvme-write", NVME_GATE),
     # `full` whose NVMe driver writes inside the gate, and the same whose
@@ -672,7 +675,7 @@ def build_block(kernels=None):
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
-                       env=dict(os.environ, **gate, **(wasm_tool_hashes() if kind in WASM_KERNELS else {})))
+                       env=dict(os.environ, **gate, **(wasm_tool_hashes(kind == "fullwasmother") if kind in WASM_KERNELS else {})))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
@@ -7558,25 +7561,27 @@ def translate_case(elf):
     return files, script
 
 
-def wasm_tool_files():
+def wasm_tool_files(other=False):
     """The runner and the translator of this run, as they go onto the pool of `x86-full-translate-run` and as their hashes are made: the very
-    files, read here and nowhere else (docs/design-wasm-direct.md section 7)."""
+    files, read here and nowhere else (docs/design-wasm-direct.md section 7). `other`: a pair that is not those, of other hashes (one byte
+    more each), which a kernel of another "version" (`fullwasmother`) is built to hold: it is never started, only read and hashed."""
     folder = os.environ.get("W1_DIR")
     if not folder:
         raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh")
     with open(os.path.join(folder, "wasm-run"), "rb") as f:
-        return f.read(), translate_elf()
+        runner, translator = f.read(), translate_elf()
+    return (runner + b"\0", translator + b"\0") if other else (runner, translator)
 
 
-def wasm_tool_hashes():
+def wasm_tool_hashes(other=False):
     """What the shell of the `fullwasm` kernel is built to hold: the SHA-256 of each of `wasm_tool_files`."""
-    runner, translator = wasm_tool_files()
+    runner, translator = wasm_tool_files(other)
     return {"NACRE_WASM_RUNNER_SHA256": hashlib.sha256(runner).hexdigest(),
             "NACRE_WASM_TRANSLATE_SHA256": hashlib.sha256(translator).hexdigest()}
 
 
-def wasm_tool_path(kind):
-    hashes = wasm_tool_hashes()
+def wasm_tool_path(kind, other=False):
+    hashes = wasm_tool_hashes(other)
     return f".nacre/wasm-{kind}-" + hashes["NACRE_WASM_RUNNER_SHA256" if kind == "run" else "NACRE_WASM_TRANSLATE_SHA256"]
 
 
@@ -8021,6 +8026,125 @@ def std_random_case(elf):
                 posix_said(1, "files", 0), "> "], "run /bin/files map\r"),
               (["map: 1000 Some(1998)", posix_said(2, "files", 0), "> "], None)]
     return {"bin/files": elf}, script
+
+
+def std_jsonxf_elf():
+    """rust-std/jsonxf: jsonxf 1.1.1 from crates.io, unchanged, built with `std` for Nacre (scripts/rust-std.py)."""
+    with STD_HELLO:
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "build",
+                               os.path.join(ROOT, "rust-std", "jsonxf")],
+                              cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout.split()[-1]
+        with open(made, "rb") as f:
+            return f.read()
+
+
+def std_jsonxf_environment():
+    """The small environment of outside code: what it is built and run with here, nothing of the runner's own."""
+    env = {name: os.environ[name] for name in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR") if name in os.environ}
+    env["RUSTUP_AUTO_INSTALL"] = "0"
+    return env
+
+
+def std_jsonxf_reference():
+    """The same crate, version and lock file built for this machine: what `jsonxf` says on Linux. Its path."""
+    target = os.path.join(OUT, "jsonxf-host")
+    folder = os.path.join(ROOT, "rust-std", "jsonxf")
+    env = std_jsonxf_environment()
+    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "jsonxf@1.1.1", "--target-dir", target], cwd=folder, env=env,
+                   check=True, stdout=subprocess.DEVNULL)
+    return os.path.join(target, "release", "jsonxf")
+
+
+def std_jsonxf_doc():
+    """A JSON document of about 20 KB: nesting, escapes, unicode, numbers and a long list."""
+    return json.dumps({"name": "nacre", "ok": True, "none": None, "pi": 3.14159, "big": 12345678901234567890,
+                       "text": "line\nbreak \"quoted\" tab\t \u00e9\u4e2d\U0001f600 slash\\",
+                       "nested": {"a": [1, 2, {"b": [[], {}, [[]]]}], "empty": {}},
+                       "list": list(range(2000))}, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+# What each run of x86-full-std-jsonxf hands `jsonxf` and what the same version makes of it on this machine, for
+# `std_jsonxf_check`: (name, arguments, file it writes or None, the bytes that go to the console or None).
+STD_JSONXF = {}
+
+STD_JSONXF_SMALL = b'{"a":[1,2,{"b":null}],"c":"x"}'
+
+
+def std_jsonxf_case(elf):
+    """jsonxf 1.1.1 reads a file of a folder and writes one, minimises, indents by a string of its own, takes its input as an
+    argument, and says the file it was not given is not there; each is compared, byte for byte, with the same version
+    run on this machine (`std_jsonxf_check`)."""
+    reference = std_jsonxf_reference()
+    doc = std_jsonxf_doc()
+    # (name, arguments, the file it writes)
+    runs = [("pretty", ["-i", "/in/doc.json", "-o", "/out/pretty.json"], "pretty.json"),
+            ("minimal", ["-m", "-i", "/in/doc.json", "-o", "/out/min.json"], "min.json"),
+            ("tab", ["-t", "ab", "-i", "/in/small.json", "-o", "/out/tab.json"], "tab.json"),
+            ("console", ["-i", "/in/small.json"], None),
+            ("string", ["-s", "[1,2,[3]]"], None),
+            ("missing", ["-i", "/in/none.json"], None),
+            # What the third run wrote, read by another program while the shell is still up.
+            ("readback", ["-m", "-i", "/out/tab.json"], None)]
+    STD_JSONXF.clear()
+    with tempfile.TemporaryDirectory() as folder:
+        os.makedirs(os.path.join(folder, "in"))
+        for name, data in (("doc.json", doc), ("small.json", STD_JSONXF_SMALL)):
+            with open(os.path.join(folder, "in", name), "wb") as f:
+                f.write(data)
+
+        def here(argument):
+            return (argument.replace("/in/doc.json", f"{folder}/in/doc.json").replace("/in/small.json", f"{folder}/in/small.json")
+                    .replace("/out/", f"{folder}/"))
+
+        for name, args, written in runs:
+            done = subprocess.run([reference, *map(here, args)], capture_output=True, cwd=folder, env=std_jsonxf_environment())
+            # A broken reference would be matched by an equally broken program.
+            assert done.returncode == (1 if name == "missing" else 0), f"jsonxf {name} on this machine ended with {done.returncode}"
+            assert (done.stdout + done.stderr) or written, f"jsonxf {name} on this machine said nothing"
+            data = None
+            if written:
+                with open(os.path.join(folder, written), "rb") as f:
+                    data = f.read()
+            STD_JSONXF[name] = (args, written, done.returncode, done.stdout + done.stderr, data)
+    lines = []
+    for number, (name, args, written) in enumerate(runs, 1):
+        prefix = {"missing": "run --mem 8M /bin/jsonxf ", "readback": "run --mem 8M --read /out /bin/jsonxf "}.get(
+            name, "run --mem 8M --read /in --write /out /bin/jsonxf ")
+        lines.append((prefix + " ".join(args), posix_said(number, "jsonxf", STD_JSONXF[name][2])))
+    assert all(len(typed) < 250 for typed, _ in lines), "a typed line is at most 256 bytes"
+    # Each run is typed once the one before it has ended and the prompt is back.
+    script = [(["nacre shell; type help", "> "], lines[0][0] + "\r")]
+    for (_, said), following in zip(lines, lines[1:] + [None]):
+        script.append(([said, "> "], following[0] + "\r" if following else "files /out\r"))
+    # What the shell sees of the three files, before the machine is ended, and then the files finished (`off`): the host reads
+    # the pool only after that.
+    tab = STD_JSONXF["tab"][4].decode().splitlines()
+    script += [(["min.json  9084 bytes", "pretty.json  19245 bytes", "tab.json  71 bytes", "> "], "show /out/tab.json\r"),
+               (tab + ["> "], "off\r"),
+               ([OFF_SAFE, "> "], None)]
+    return {"bin/jsonxf": elf, "in/doc.json": doc, "in/small.json": STD_JSONXF_SMALL, "out/keep": b"kept\n"}, script
+
+
+def std_jsonxf_check(text, disk):
+    """What the boot said and wrote, against the same version on this machine: the files byte for byte, the console's lines
+    as they are (with the console's line ends), and the error of the file it was not given."""
+    problems = []
+    plain = text.replace("\r\n", "\n")
+    for name, (args, written, code, said, data) in STD_JSONXF.items():
+        if written:
+            problems += host_file_is(disk, "out/" + written, data)
+            if problems:
+                # What the pool holds, to see a file that was never written from one that is empty.
+                image = disk + ".pool"
+                with open(image, "wb") as f:
+                    f.write(pool_partition(disk))
+                for folder in ("", "out"):
+                    listed = subprocess.run([NACRE_FS, "ls", image, folder], capture_output=True, text=True)
+                    problems.append(f"the pool's {folder or 'root'}: {listed.stdout.strip()} {listed.stderr.strip()}")
+                os.remove(image)
+        elif not said or said.decode("utf-8", "replace") not in plain:
+            problems.append(f"jsonxf {' '.join(args)}: the console did not say what the same version says on this machine: {said!r}")
+    return problems
 
 
 def std_files_lost_case(elf):
@@ -9074,7 +9198,7 @@ def limits_case(elf, large):
     # A program that takes plugins, past the 4 MiB of a library, under two paths.
     lua = lua_elf()
     lua += bytes((9 << 19) - len(lua))
-    # A policy's memory is not asked for: on the large machine it is not paid from what is kept.
+    # A policy's memory counts as asked for once the person said yes to it: on the large machine it is paid from what is kept, as `--mem` is.
     policy = ("[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
 
     def script_of(said):
@@ -9101,14 +9225,15 @@ def limits_case(elf, large):
                 # What was asked for is not paid from the 16 MiB of the others.
                 ([posix_said(3, "full8", 5), "> "], "run --policy /etc/large.toml /bin/check\r"),
                 (["start it? y/n "], "y\r"),
-                (["with --mem it may have more", "> "], "run --mem 57M /bin/check\r"),
+                # The owner's decision of 2027-01-01: the memory of a file the person has said yes to counts as asked for, as `--mem` does, so it starts.
+                ([posix_said(4, "check", 0), "> "], "run --mem 57M /bin/check\r"),
                 (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
-                ([posix_said(4, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
-                (["40000 KiB: got", posix_said(5, "check", 0), "> "], "run --mem 56M /bin/check\r"),
-                ([posix_said(6, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
+                ([posix_said(5, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+                (["40000 KiB: got", posix_said(6, "check", 0), "> "], "run --mem 56M /bin/check\r"),
+                ([posix_said(7, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
                 # A program's file of 8 MiB, held while it starts, and 56 more are not in 64.
                 (["no room to start it", "MiB of the shell's memory is free now", "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(7, "check", 1), "> "], None),
+                (["4096 KiB: no memory", posix_said(8, "check", 1), "> "], None),
             ]
         else:
             script += [
@@ -9225,7 +9350,7 @@ def posix_output_more_case(elf):
 
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
-               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case}
 
 
@@ -9341,6 +9466,12 @@ def std_random_machine():
                 note="a program built with `std` draws real random bytes from the generator the shell lends it")
 
 
+def std_jsonxf_machine():
+    """jsonxf 1.1.1 (rust-std/jsonxf) from crates.io, unchanged, on the machine of the other programs that are files."""
+    return dict(shell_files_machine(), name="x86-full-std-jsonxf", runner=run_posix, what="std-jsonxf",
+                note="a tool from crates.io, built unchanged with `std`, says what the same version says on Linux, byte for byte")
+
+
 def std_tests_machine(name):
     """std's own tests of the boot `name`, on the machine of the other programs that are files: one program for each test target."""
     return dict(shell_files_machine(), name=f"x86-full-std-{name}", runner=run_posix, what=f"std-{name}",
@@ -9382,6 +9513,117 @@ def translate_run_machine():
     return dict(machine, name="x86-full-translate-run", command=command, kernel="fullwasm", what="translate-run",
                 note="a .wasm is translated at its first start and the result kept, the second start takes the kept one; a broken file, too little memory and Ctrl-C leave nothing kept")
 
+WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
+
+
+WASM_POLICY_BIG_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
+
+
+def translate_policy_machine():
+    """`policy allow` of a `.wasm`, and what is pinned by it (docs/design-wasm-direct.md T4), on two kernels that hold hashes of different runners and translators."""
+    machine = translate_run_machine()
+    return dict(machine, name="x86-full-translate-policy", runner=run_policy_plain, timeout=900, also=("fullwasmother",),
+                note="a .wasm is allowed a policy and starts by it; a changed .wasm is refused; a kept translation whose bytes are not its entry's is made again; another version of Nacre is refused")
+
+
+def run_policy_plain(machine, name, log, timeout):
+    """Two boots on one disk. The first (`fullwasm`): `policy allow` of a `.wasm` (it translates nothing), a start by the policy (the kept copy is not the entry's
+    bytes, so it is translated again, and kept), a second start that takes the kept copy, a changed `.wasm` refused, and the first one put back. The second
+    (`fullwasmother`, which holds the hashes of another runner and translator): the same start is refused, in words, and nothing is translated or run."""
+    try:
+        runner, translator = wasm_tool_files()
+        other_runner, other_translator = wasm_tool_files(True)
+        inputs = translate_inputs()
+    except OSError as why:
+        return "", [f"the test programs are not there: {why}"]
+    wasm, compiled = inputs["CLI.WSM"]
+    different = inputs["PROBE.WSM"][0]
+    kept = hashlib.sha256(wasm).hexdigest()
+    # The list as the shell writes it: the entry is of this translator and this `.wasm`, and names the bytes of what Linux made of it; the file
+    # of the copy is there, of the right size and not those bytes.
+    entry = f"tr {kept} {hashlib.sha256(translator).hexdigest()} {hashlib.sha256(compiled).hexdigest()} {len(compiled)} 3 CLI.WSM\n"
+    body = ("nacre translations 1\n" + entry).encode()
+    base = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator,
+            wasm_tool_path("run", True): other_runner, wasm_tool_path("tr", True): other_translator,
+            # No memory in the policy: a component has its 8 MiB counted as asked for. With one, a start by a policy on a machine where the shell has
+            # 64 MiB waits for 48 MiB more to be free (the rest is kept for programs that were asked for), which is this shell's rule for every program.
+            "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY_NO_MEMORY, "etc/big.toml": WASM_POLICY_BIG_MEMORY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+            ".nacre/translations": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode(),
+            translate_run_kept(wasm): b"\xa5" * len(compiled)}
+    start = ["nacre shell; type help", "> "]
+    rights = "CLI.WSM runs with its policy: read /in, read /in/sub"
+    allow = "policy allow --var dir=/in/sub /etc/c.toml /in/CLI.WSM\r"
+    first = [
+        (start, allow),
+        # Each piece lies in one row of the screen, which goes on with a line break and blanks at 79 columns (`GOES_ON`).
+        (["/in/CLI.WSM may", "translator of this Nacre", "a new version of Nacre ends this permission for .wasm",
+          "allow it, with any arguments? y/n "], "y\r"),
+        (["/in/CLI.WSM is allowed its policy", "> "], "translation list\r"),
+        # `policy allow` translated nothing: the entry is there, and its copy is not whole.
+        (["CLI.WSM", "the copy is missing or damaged", "1 of 64 kept", "> "], "run /in/CLI.WSM hello\r"),
+        ([rights, "its kept translation is not whole: translating it again", "translated in", "and kept", "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "],
+         "run /in/CLI.WSM hello\r"),
+        ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "remove /in/CLI.WSM\r"),
+        (["> "], "copy /in/OTHER.WSM /in/CLI.WSM\r"),
+        (["copied", "> "], "run /in/CLI.WSM hello\r"),
+        (["is not the file that was allowed its policy: it has changed since", "> "], "remove /in/CLI.WSM\r"),
+        (["> "], "copy /in/KEEP.WSM /in/CLI.WSM\r"),
+        (["copied", "> "], "run /in/CLI.WSM hello\r"),
+        ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "policy allow --var dir=/in/sub /etc/big.toml /in/KEEP.WSM\r"),
+        # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): the shell keeps 48 of its 64 MiB for programs asked for with --mem,
+        # so 48 + 16 = 64 MiB, more than the shell ever has free (it holds some itself), whatever else is free.
+        # Since the owner's decision of 2027-01-01 that memory counts as asked for once the person has confirmed the file, the start is not refused: the
+        # 16 MiB are paid as `--mem 16M` is, because `policy allow` was answered yes. (A file that is only found or changed never gets as far: it is
+        # refused before it starts, as the changed `.wasm` above is; the decision itself is tested on the host, `counts_as_asked`.)
+        (["/in/KEEP.WSM may", "memory", "16 MiB", "allow it, with any arguments? y/n "], "y\r"),
+        (["/in/KEEP.WSM is allowed its policy", "> "], "run /in/KEEP.WSM hello\r"),
+        (["KEEP.WSM runs with its policy: read /in, read /in/sub", "cli: argument 1: [hello]", "KEEP.WSM exited with code 0", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    second = [
+        (start, "run /in/CLI.WSM hello\r"),
+        (["this version of Nacre runs WebAssembly with other programs than those it was allowed with", "`policy allow` it again, or `run --bare`", "> "], "policy list\r"),
+        (["/in/CLI.WSM", "> "], "off\r"),
+        ([OFF_SAFE, "> "], None),
+    ]
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    posix_pool(disk, base)
+    texts, problems = [], []
+    for number, (kernel, script) in enumerate([("fullwasm", first), ("fullwasmother", second)], 1):
+        command = [a.replace(nvme_file(STICK, "fullwasm"), nvme_file(STICK, kernel)) for a in on_disk(machine, disk)]
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {number} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        found += check_places(text, machine["places"][1][0]) + check_memory(text, machine["ram"]) + host_check(disk)
+        if not problem and number == 1:
+            # Started four times with a policy (the last with 16 MiB), refused once for the other file; translated once, in the first start.
+            if text.count("cli: argument 1: [hello]") != 4 or text.count("and kept") != 1:
+                found.append("the start by the policy ran other than four times, or translated other than once")
+        if not problem and number == 2 and ("and kept" in text or "cli: argument 1" in text or "first start of this file" in text):
+            found.append("a start refused for another version of Nacre translated or ran something")
+        problems.extend(f"boot {number}: {p}" for p in found)
+        if problem:
+            break
+    # What the first boot kept is what Linux makes of the file, byte for byte.
+    if not problems:
+        problems += host_file_is(disk, translate_run_kept(wasm), compiled)
+    os.remove(disk)
+    return "".join(texts), problems
+
+
 def translate_setup_machine():
     """`wasm setup`, and the copy `run x.wasm` makes by itself, on a fresh pool with a stick that holds the two files."""
     base = with_memory(usb_keyboard_machine("x86-full-translate-setup", "fullwasm", "x"), "1G")
@@ -9403,6 +9645,8 @@ def run_posix(machine, name, log, timeout):
     what = machine["what"]
     if what == "std-hello":
         elf = std_hello_elf()
+    elif what == "std-jsonxf":
+        elf = std_jsonxf_elf()
     elif what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         elf = std_tests_elves(what[4:])
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
@@ -9527,6 +9771,8 @@ def run_posix(machine, name, log, timeout):
             problems.append("`library deny` did not read a program of 8 MiB")
     if what.startswith("std-") and what[4:] in STD_TESTS_BOOTS:
         problems += std_tests_failed(text)
+    if what == "std-jsonxf":
+        problems += std_jsonxf_check(text, disk)
     # With the USB controllers of a stick the shell's start has two places fewer (`FULL_USB_PLACES`): any machine that has a stick.
     floor = FULL_USB_PLACES if stick else machine["places"][1][0]
     problems += check_places(text, floor, SHELL_FREE) + check_memory(text, machine["ram"])
@@ -19628,6 +19874,7 @@ def main():
         std_machine(),
         std_files_machine(),
         std_random_machine(),
+        std_jsonxf_machine(),
         std_stick_machine(),
         *[std_tests_machine(name) for name in STD_TESTS_BOOTS],
         std_files_lost_machine(),
@@ -19636,6 +19883,7 @@ def main():
         translate_run_machine(),
         translate_setup_machine(),
         translate_torn_machine(),
+        translate_policy_machine(),
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),

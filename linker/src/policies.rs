@@ -14,6 +14,20 @@ use core::fmt::Write;
 
 use crate::list::{Damaged, Hash, hex, same_path, seal_whole, unhex, unseal};
 
+/// What an entry's runner line holds for a `.wasm` (`docs/design-wasm-direct.md`, T4): one value of the SHA-256 of the runner and that of the
+/// translator this system was made with, as a fixed head and two fields of 32 bytes each. The runner line of a compiled component is the
+/// SHA-256 of a runner file, which is never this (it is a hash of a different message), so the two kinds of entry are never equal; and the
+/// value changes with either tool, and with their order.
+pub fn wasm_pin(runner: &Hash, translator: &Hash) -> Hash {
+    let mut message = [0u8; WASM_PIN_HEAD.len() + 64];
+    message[..WASM_PIN_HEAD.len()].copy_from_slice(WASM_PIN_HEAD);
+    message[WASM_PIN_HEAD.len()..WASM_PIN_HEAD.len() + 32].copy_from_slice(runner);
+    message[WASM_PIN_HEAD.len() + 32..].copy_from_slice(translator);
+    crate::list::hash(&message)
+}
+
+const WASM_PIN_HEAD: &[u8; 20] = b"nacre-wasm-direct 1\n";
+
 /// The most entries: one for a path.
 pub const ENTRIES_MOST: usize = 32;
 /// The longest path kept, as it is, in plain ASCII.
