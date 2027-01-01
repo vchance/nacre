@@ -21,7 +21,7 @@ use console::policy::Asked;
 use console::date::Settings;
 #[cfg(feature = "stick-save")]
 use console::shell::Sources;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
+use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, FreeNow, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -360,7 +360,23 @@ const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem co
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
 const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly component is given 8 MiB when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
-const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 64M; a policy file's memory does not count)";
+const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory does not count)";
+
+/// The most pages the shell could give at once, found by taking and giving back: no call says what is free.
+fn free_pages() -> usize {
+    let (mut least, mut most) = (0, user::link::shell::PAGES_MORE);
+    while least < most {
+        let middle = (least + most).div_ceil(2);
+        match split(BUDGET, middle) {
+            Ok(taken) => {
+                let _ = delete(taken);
+                least = middle;
+            }
+            Err(_) => most = middle - 1,
+        }
+    }
+    least
+}
 
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
 /// of a program: both are taken and given back at once.
@@ -1670,7 +1686,7 @@ impl Jobs {
             console::policy::resolve(typed, &mut at).map_err(Refusal::Said)?;
             let file = match storage::read_input(at.trim_start_matches('/'), FILES, interrupt, INPUT_AT, INPUT_MOST as u64) {
                 Ok(file) => file,
-                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}"))),
+                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256)))),
                 Err(Refusal::Said(why)) => return Err(self.cannot(format_args!("--input {typed}: {why}"))),
                 Err(other) => return Err(other),
             };
@@ -1710,11 +1726,11 @@ impl Jobs {
         }
         let bytes = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
         let Ok(memory) = user::allocate(bytes.div_ceil(4096)) else {
-            return Err(self.cannot(format_args!("{no_room}")));
+            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
         };
         if user::map(memory, OUTPUT_AT.at(bytes)).is_err() {
             let _ = delete(memory);
-            return Err(self.cannot(format_args!("{no_room}")));
+            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
         }
         // SAFETY: the object is mapped writable there, and nothing else touches it before the program has it. The size of the whole
         // object is what the program reads first: its room is that less 8, and the word is above any length it may give, so that a
@@ -1724,7 +1740,7 @@ impl Jobs {
         let kept = derive(memory, rights::READ | rights::WRITE, 0);
         let _ = delete(memory);
         let Ok(kept) = kept else {
-            return Err(self.cannot(format_args!("{no_room}")));
+            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
         };
         self.next_io.1 = Some(at.clone());
         *output = Some(Output { memory: kept, path: at });
@@ -2283,6 +2299,10 @@ impl System for Jobs {
             return Err(RunError::NoRoom);
         };
         self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None })
+    }
+
+    fn free_mib(&mut self) -> Option<usize> {
+        Some(free_pages() / 256)
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {

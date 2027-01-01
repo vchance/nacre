@@ -200,7 +200,7 @@ else**. The syntax below is a sketch:
 run /bin/lua hello.lua                          the console only
 run --read /src --write /out /bin/tool /src/a   two folders
 run --net example.org:443 /bin/curl https://example.org/
-run --mem 64M /bin/python script.py
+run --mem 48M /bin/python script.py
 ```
 
 In the first line, `hello.lua` would not open: an argument is text and grants
