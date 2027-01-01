@@ -7808,6 +7808,14 @@ def translate_inputs():
     return found
 
 
+def translate_direct_inputs():
+    """What `translate` is given in `x86-full-translate`: the components of `translate_inputs`, and a core module of WASI 0.1 (the
+    module of wasm-guests/wasi1 as `W1.WSM`), which the translator makes of it what Linux makes of it all the same."""
+    found = dict(translate_inputs())
+    found["W1.WSM"] = translate_module_inputs()[0]
+    return found
+
+
 # The inputs of `x86-full-translate` that are not to be compiled.
 TRANSLATE_REFUSED = ("DEEPB.WSM", "DEEPV.WSM")
 
@@ -7818,7 +7826,7 @@ def translate_case(elf):
     and of too little memory."""
     with open(os.path.join(os.environ["W1_DIR"], "wasm-run"), "rb") as f:
         runner = f.read()
-    inputs = translate_inputs()
+    inputs = translate_direct_inputs()
     files = {"bin/translate": elf, "bin/wasm-run": runner, "in/BROKEN.WSM": translate_components.broken(), "out/keep": b"kept\n"}
     files.update({f"in/{name}": wasm for name, (wasm, _) in inputs.items()})
     steps = []
@@ -9880,7 +9888,7 @@ def std_stick_machine():
 def translate_machine():
     """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
-                timeout=600, note="Wasmtime's compiler on Nacre makes of a component what it makes of it on Linux")
+                timeout=600, note="Wasmtime's compiler on Nacre makes of a component, and of a core module of WASI 0.1, what it makes of it on Linux")
 
 
 def translate_run_machine():
@@ -10122,7 +10130,7 @@ def run_posix(machine, name, log, timeout):
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "translate":
-        for name, (_, compiled) in translate_inputs().items():
+        for name, (_, compiled) in translate_direct_inputs().items():
             if name not in TRANSLATE_REFUSED:
                 problems += host_file_is(disk, f"out/{name}", compiled)
         problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
