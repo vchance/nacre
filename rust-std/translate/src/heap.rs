@@ -17,8 +17,10 @@ use crate::sys;
 const PAGE: usize = 4096;
 /// The first object's pages.
 const FIRST_GROWTH: usize = 16;
-/// The heap lies somewhere in the 512 MiB from here, and may grow as far as `ROOM` beyond: below where the input and
-/// the output are mapped (sys.rs), above what a parent places (`loader::place`).
+/// The heap lies somewhere in the 512 MiB from here, and may grow as far as `ROOM` beyond, below where the input and the
+/// output are mapped (sys.rs). A parent starts its mapping windows below 448 GiB (`loader::place`) and they may span up to
+/// 64 GiB from there; what holds is that the windows in use are near their start (the furthest so far about 30 GiB in).
+/// Should one reach here, MAP refuses and nothing is harmed.
 const HEAP_AT: usize = 0x4000_0000_0000 + (480 << 30);
 const ROOM: usize = 8 << 30;
 

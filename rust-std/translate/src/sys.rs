@@ -1,6 +1,6 @@
 //! The `unsafe` of `translate` but for Wasmtime's hooks (hooks.rs): what `std` has no safe way to do, each with why.
 //!
-//! - A system call, to use the two objects below and to map the heap'''s memory: `std` offers none.
+//! - A system call, to use the two objects below and to map the heap's memory: `std` offers none.
 //! - Mapping the input and the output, memory objects the parent handed over.
 
 use core::arch::asm;
@@ -56,45 +56,71 @@ unsafe fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     status
 }
 
-/// Maps the input handed over in `slot`: its bytes, which nothing writes.
-pub fn map_input(slot: u64) -> Result<&'static [u8], &'static str> {
-    let at = INPUT_AT + shift(1);
-    // SAFETY: maps at an address where nothing is; once, as `main` calls it.
-    if unsafe { syscall(abi::call::MAP, slot, at as u64, 0) } != abi::status::OK {
-        return Err("the input could not be mapped");
+/// Why an object handed over could not be used.
+pub struct Unusable {
+    /// Memory was what was missing: a mapping's page tables come out of the program's budget.
+    pub memory: bool,
+    pub why: &'static str,
+}
+
+/// Maps the object in `slot` at `at`, where nothing is; `why` says which it was.
+fn map(slot: u64, at: usize, why: &'static str) -> Result<(), Unusable> {
+    // SAFETY: maps at an address where, as the caller says, nothing is.
+    match unsafe { syscall(abi::call::MAP, slot, at as u64, 0) } {
+        abi::status::OK => Ok(()),
+        status => Err(Unusable { memory: status == abi::status::NO_MEMORY, why }),
     }
+}
+
+/// Maps the input handed over in `slot`: its bytes, which nothing writes.
+pub fn map_input(slot: u64) -> Result<&'static [u8], Unusable> {
+    let at = INPUT_AT + shift(1);
+    // Once, as `main` calls it, so nothing is there.
+    map(slot, at, "the input could not be mapped")?;
     // SAFETY: the parent made the object with its length in the first eight bytes and the file after it, and the
     // capability has no right to write, so nothing changes it. The parent is trusted for the length; it is held to the
     // most a file handed over has.
     unsafe {
         let length = (at as *const u64).read() as usize;
         if length > MOST {
-            return Err("the input is larger than 4 MiB, which is the most a file handed over has");
+            return Err(Unusable { memory: false, why: "the input is larger than 4 MiB, which is the most a file handed over has" });
         }
         Ok(core::slice::from_raw_parts((at + 8) as *const u8, length))
     }
 }
 
-/// Maps the output handed over in `slot` and writes `bytes` to it, their length last: the shell makes the file when the
-/// program ends with code 0. `bytes` are no more than [`OUTPUT_MOST`].
-pub fn write_output(slot: u64, bytes: &[u8]) -> Result<(), &'static str> {
+/// The output handed over, mapped.
+pub struct Output {
+    at: usize,
+}
+
+/// Maps the output handed over in `slot`. Done before the compiler runs: its page tables are paid then, and not out of
+/// what the compiler has left.
+pub fn map_output(slot: u64) -> Result<Output, Unusable> {
     let at = OUTPUT_AT + shift(3);
-    // SAFETY: maps at an address where nothing is; once, as `main` calls it.
-    if unsafe { syscall(abi::call::MAP, slot, at as u64, 0) } != abi::status::OK {
-        return Err("the output could not be mapped");
-    }
-    // SAFETY: the parent made the object and wrote its size, header included, into its first eight bytes; it is mapped
-    // with the right to write, and read by the parent only when this program has ended or its console is elsewhere, and
-    // then as it finds it. The room is held to the most an output has.
-    unsafe {
-        let room = (at as *const u64).read().saturating_sub(8).min(OUTPUT_MOST as u64) as usize;
-        if bytes.len() > room {
-            return Err("the output has no room for the result");
+    // Once, as `main` calls it, so nothing is there.
+    map(slot, at, "the output could not be mapped")?;
+    Ok(Output { at })
+}
+
+impl Output {
+    /// Writes `bytes`, their length last: the shell makes the file when the program ends with code 0. `bytes` are no more
+    /// than [`OUTPUT_MOST`].
+    pub fn write(self, bytes: &[u8]) -> Result<(), &'static str> {
+        let at = self.at;
+        // SAFETY: the parent made the object and wrote its size, header included, into its first eight bytes; it is
+        // mapped with the right to write, and read by the parent only when this program has ended or its console is
+        // elsewhere, and then as it finds it. The room is held to the most an output has.
+        unsafe {
+            let room = (at as *const u64).read().saturating_sub(8).min(OUTPUT_MOST as u64) as usize;
+            if bytes.len() > room {
+                return Err("the output has no room for the result");
+            }
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), (at + 8) as *mut u8, bytes.len());
+            (at as *mut u64).write_volatile(bytes.len() as u64);
         }
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), (at + 8) as *mut u8, bytes.len());
-        (at as *mut u64).write_volatile(bytes.len() as u64);
+        Ok(())
     }
-    Ok(())
 }
 
 /// Whether the program's budget pays for `bytes` more, now: asked by making an object of that size and giving it back.
@@ -119,8 +145,10 @@ pub fn map_new(pages: usize, at: usize) -> bool {
 
 /// A new memory object of `pages` pages, if the budget pays for it: its slot.
 fn new_object(pages: usize) -> Option<u64> {
-    // A free place in the table: what the parent gave is at its start, and `std`'s heap takes from its end.
-    for slot in 16..abi::BUDGET_SLOT as u64 {
+    // A free place in the table. What the parent gave is at its start; the heap keeps one slot for each time it grows,
+    // some dozen, and this one allocator's being `translate`'s, `std`'s heap takes none from the end. One that is taken is
+    // passed over.
+    for slot in (16..abi::PRINT_SLOT as u64).filter(|&slot| slot != abi::BUDGET_SLOT as u64) {
         // SAFETY: makes a memory object and maps nothing.
         match unsafe { syscall(abi::call::ALLOCATE, abi::BUDGET_SLOT as u64, pages as u64, slot) } {
             abi::status::OK => return Some(slot),

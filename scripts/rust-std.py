@@ -615,7 +615,9 @@ def self_test():
         for name, other in PINNED_WITH.items():
             of = [{(p["name"], p["version"], p.get("checksum")) for p in lock_packages(lock) if "source" in p}
                   for lock in (os.path.join(HOME, name, "Cargo.lock"), os.path.join(ROOT, other))]
-            beyond = of[0] - of[1] - OWN.get(name, set())
+            own = OWN.get(name, set())
+            assert own <= of[0] - of[1], f"rust-std.py names crates of {name} as its own that are not: {sorted(own - (of[0] - of[1]))}"
+            beyond = of[0] - of[1] - own
             assert not beyond, f"rust-std/{name}/Cargo.lock has versions or checksums {other} has not: {sorted(beyond)}"
 
         # What was compiled, with its licence.

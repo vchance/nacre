@@ -64,11 +64,18 @@ fn end(why: core::fmt::Arguments<'_>) -> ! {
     exit(2)
 }
 
+/// An object handed over could not be used: 3 where memory was why.
+fn unusable(failed: sys::Unusable) -> ! {
+    eprintln!("translate: {}", failed.why);
+    exit(if failed.memory { NO_MEMORY } else { 2 })
+}
+
 fn main() {
     let how = "start it as `run --input FILE.wasm --output FILE.cwasm /bin/translate`";
     let Some(input) = handle(kind::FILE, "input") else { end(format_args!("no input was handed over: {how}")) };
     let Some(output) = handle(kind::OUTPUT, "output") else { end(format_args!("no output was handed over: {how}")) };
-    let wasm = sys::map_input(input.slot).unwrap_or_else(|why| end(format_args!("{why}")));
+    let wasm = sys::map_input(input.slot).unwrap_or_else(|failed| unusable(failed));
+    let output = sys::map_output(output.slot).unwrap_or_else(|failed| unusable(failed));
     // Said before the work, where it is sure: an input that cannot fit.
     let functions = count::functions(wasm);
     let least = least_heap(wasm.len(), functions);
@@ -90,7 +97,7 @@ fn main() {
     if compiled.len() > sys::OUTPUT_MOST {
         end(format_args!("the compiled file has {} bytes, more than the output holds (4 MiB)", compiled.len()));
     }
-    sys::write_output(output.slot, &compiled).unwrap_or_else(|why| end(format_args!("{why}")));
+    output.write(&compiled).unwrap_or_else(|why| end(format_args!("{why}")));
     println!("translate: {} bytes -> {} bytes", wasm.len(), compiled.len());
     println!("translate: {took} ms, {} KiB of heap at most", heap::peak().div_ceil(1024));
 }
