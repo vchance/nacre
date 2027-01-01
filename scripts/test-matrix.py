@@ -9753,9 +9753,11 @@ def run_wasm_wasi1(machine, name, log, timeout):
 
 
 # The tests of the official WASI test suite (scripts/wasi-testsuite.py: assemblyscript and C, `wasm32-wasip1`) that do not pass on Nacre yet:
-# test name: (what kind of failure, why). The kinds are those `testsuite_result` gives: "not typed", "no environment", "not compiled",
+# test name: (what kind of failure, why). The kinds are those `run_wasm_testsuite` gives: "not typed", "no environment", "not compiled",
 # "refused", "exit status", "standard output". A test that fails in another way than listed is red, a test that fails and is not listed is
-# red, and a listed test that passes is red (take it off): the list only shrinks.
+# red, and a listed test that passes is red (take it off): the list only shrinks. An entry may have a third word that the test's part of the log must
+# say, so that another failure of the same kind does not hide behind it. `testsuite_untyped` must change when the shell gets an escape for a
+# double quote or the runner an environment: those four tests are never run, and cannot tell. (Until then no test of the suite has more than one variable.)
 TESTSUITE_EXPECTED_FAILURES = {
     # (c) The test needs what the script cannot give through the shell of Nacre.
     "args_get-multiple-arguments": ("not typed", "an argument holds a double quote, which the shell cannot type (no escape)"),
@@ -9764,8 +9766,8 @@ TESTSUITE_EXPECTED_FAILURES = {
     "environ_sizes_get-multiple-variables": ("no environment", "the shell gives a WebAssembly program no environment variables"),
     # (b) Left out on purpose: the time of day is not given to any program yet (docs/design-wasm-programs.md, Part 5: "`clock_*` of the time
     # of day (`notsup`, and one line to the person at the first ask)"; docs/entropy-and-time.md). The test ends in `unreachable` when the call fails.
-    "clock_getres-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused"),
-    "clock_gettime-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused"),
+    "clock_getres-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused", "asked for the time of day, which no program is given yet"),
+    "clock_gettime-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused", "asked for the time of day, which no program is given yet"),
 }
 
 TESTSUITE = "/bin/suite"
@@ -9874,7 +9876,7 @@ def run_wasm_testsuite(machine, name, log, timeout):
         marks.append((lang, case, described, why, found))
         if found >= 0:
             at = found + 1
-    results = {}
+    results, parts = {}, {}
     for n, (lang, case, described, why, found) in enumerate(marks):
         if why is not None:
             results[case] = ("not compiled", why.splitlines()[-1] if why else "the compiler said nothing")
@@ -9887,6 +9889,7 @@ def run_wasm_testsuite(machine, name, log, timeout):
             continue
         ends = [m[4] for m in marks[n + 1:] if m[4] is not None and m[4] > found]
         part = text[found:(ends[0] if ends else len(text))]
+        parts[case] = part
         want = described.get("exit_code", 0)
         said = re.findall(r"exited with code (\d+)", part)
         if "was refused or stopped by the WebAssembly runner" in part:
@@ -9915,6 +9918,8 @@ def run_wasm_testsuite(machine, name, log, timeout):
             problems.append(f"the test {case} passes and is on the list of failures ({listed[1]}): take it off")
         elif listed is not None and listed[0] != kind:
             problems.append(f"the test {case} is on the list as `{listed[0]}` ({listed[1]}) and now fails as `{kind}`: {why}")
+        elif listed is not None and len(listed) > 2 and listed[2] not in parts.get(case, ""):
+            problems.append(f"the test {case} fails as listed, but its part of the log does not say `{listed[2]}`")
     for case in TESTSUITE_EXPECTED_FAILURES:
         if case not in results:
             problems.append(f"{case} is on the list of failures, and the pinned commit has no such test")
