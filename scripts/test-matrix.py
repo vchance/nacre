@@ -8029,6 +8029,8 @@ def run_pearl_write(machine, name, log, timeout):
             answered(f"rename {volume}back.txt {volume}made/", [])
             answered(f"remove {volume}gone.txt", [])
             answered(f"files {volume}", ["made", "hello.txt"], absent=("gone.txt",))
+            # A program is not handed a folder of the stick to write (its `undo` and `changes` are of the pool): refused before anything is granted.
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
             answered(f"files {volume}made", ["back.txt"])
             # Eject at once: the service says durable (not untouched: something was written) and the stick is ended.
             answered(f"folder {volume}late", [])
@@ -8063,7 +8065,7 @@ def run_pearl_write(machine, name, log, timeout):
             made, safe = shown.find("made safe: durable"), shown.find("safe to remove")
             if made < 0 or (safe >= 0 and not made < safe):
                 raise OSError(f"the shell said safe before the stick was made durable: {shown[-700:]!r}")
-            if safe < 0 and not ("interrupted: the eject of" in shown and "there is no volume" in shown):
+            if safe < 0 and not ("interrupted: the eject of" in shown and "there is no volume" in shown and "the eject that Ctrl-C interrupted went on" in shown):
                 raise OSError(f"neither safe to remove, nor an interrupted eject and no volume: {shown[-700:]!r}")
             monitor.command("device_del pearl")
             time.sleep(4)
