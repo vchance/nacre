@@ -9757,6 +9757,15 @@ def run_wasm_wasi1(machine, name, log, timeout):
 # "refused", "exit status", "standard output". A test that fails in another way than listed is red, a test that fails and is not listed is
 # red, and a listed test that passes is red (take it off): the list only shrinks.
 TESTSUITE_EXPECTED_FAILURES = {
+    # (c) The test needs what the script cannot give through the shell of Nacre.
+    "args_get-multiple-arguments": ("not typed", "an argument holds a double quote, which the shell cannot type (no escape)"),
+    "args_sizes_get-multiple-arguments": ("not typed", "the same argument, with a double quote in it"),
+    "environ_get-multiple-variables": ("no environment", "the shell gives a WebAssembly program no environment variables"),
+    "environ_sizes_get-multiple-variables": ("no environment", "the shell gives a WebAssembly program no environment variables"),
+    # (b) Left out on purpose: the time of day is not given to any program yet (docs/design-wasm-programs.md, Part 5: "`clock_*` of the time
+    # of day (`notsup`, and one line to the person at the first ask)"; docs/entropy-and-time.md). The test ends in `unreachable` when the call fails.
+    "clock_getres-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused"),
+    "clock_gettime-realtime": ("refused", "the time of day is not given (notsup), and the test traps when it is refused"),
 }
 
 TESTSUITE = "/bin/suite"
