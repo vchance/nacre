@@ -16,6 +16,8 @@ mod stacks;
 mod text;
 mod tree;
 mod volume;
+mod wasi1;
+mod wasi1_link;
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
@@ -31,8 +33,10 @@ pub use config::{STACK_LIMIT, STACK_SIZE, config};
 pub use kind::is_component;
 pub use exec::{Pause, block_on};
 pub use filesystem::Fs;
+pub use wasi1::{Host as Wasi1, Io as Wasi1Io};
+pub use wasi1_link::{Started, load_module};
 pub use volume::{Entry, Errno, MOST_OPEN, Root, STEP, Stat, Volume};
-pub use host::{Loaded, add_clocks_and_random, escape, load, load_with, plain};
+pub use host::{Loaded, add_clocks_and_random, escape, load, load_with, plain, weak_fill};
 pub use stacks::{GUARD, StackSource, Stacks};
 
 /// One thread, so two statics: slot 0 is the runtime's, slot 1 the async components' (wasmtime-platform.h).
