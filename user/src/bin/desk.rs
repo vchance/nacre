@@ -116,3 +116,5 @@ fn main(argument: usize) {
         println!("desk: {what}");
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[&[PICTURE]]));
