@@ -60,6 +60,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import time
 import uuid
 
@@ -3890,10 +3891,25 @@ def self_test():
     """Checks of this script's own checks, with no machine. Raises."""
     # The parts of the daily run are together every machine, once.
     for size in (0, 1, 5, 6, 7, 240):
-        for count in (1, 6):
+        for count in (1, 6, 8):
             parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
             assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
     assert shard_of("2/6") == (2, 6)
+    # A machine whose own script raises is that machine's failure, with the end of the traceback, and its log has all of it.
+    global OUT
+    kept, OUT = OUT, tempfile.mkdtemp()
+    try:
+        def crash(*_):
+            raise AttributeError("'NoneType' object has no attribute 'group'")
+        broken = dict(name="crashes", runner=crash, supported=True, gating=True, note="a machine that raises", cores=1)
+        result = run_caught(broken, 0, 5)
+        assert verdict_of(result) == ("FAIL", True), result
+        assert "AttributeError" in result["problems"][0] and "crashed" in result["problems"][0], result["problems"]
+        assert "Traceback" in log_text(result["log"]) and "crashes" in result_lines(result)[0], result_lines(result)
+    finally:
+        shutil.rmtree(OUT, ignore_errors=True)
+        OUT = kept
+    assert shard_of("8/8") == (8, 8)
     # A run of plain machines builds the kernels they name, and any other run builds everything.
     arm_one = dict(name="a", command=["qemu-system-aarch64", "-kernel", ARM_IMAGE])
     assert plain_named([arm_one]) == {ARM_IMAGE}
@@ -3910,7 +3926,7 @@ def self_test():
             assert "daily.yml" in str(refusal), refusal
         else:
             raise AssertionError(f"boots on a Mac were not refused: {environ}")
-    for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
+    for bad in ("0/8", "9/8", "8", "a/8", "1/0", "-1/8"):
         try:
             shard_of(bad)
         except argparse.ArgumentTypeError:
@@ -16652,7 +16668,11 @@ def run_full_volumes_paths(machine, name, log, timeout):
         # The names are what this line is about.
         b.unnamed = False
         b.answered("volumes", "Nacre pool, virtio disk")
-        pool = re.search(r"(NACRE-[0-9A-F]+) +Nacre pool", b.output()).group(1)
+        # The pool is named by what the shell says (`VOLUME-` and four digits when it has no label, `NACRE-` when it has one).
+        pool = re.search(r"([A-Z]+-[0-9A-F]{4}) +Nacre pool", b.output())
+        if not pool:
+            raise OSError(f"'volumes' names no Nacre pool: {b.output()[-600:]!r}")
+        pool = pool.group(1)
 
         def unplug(ident):
             gone = len(b.lines(USB_GONE))
@@ -21380,13 +21400,62 @@ def stack_checked(result):
     return result
 
 
+def run_caught(machine, attempt, timeout):
+    """`run`, except that an exception of the machine's own script is that machine's failure: the last lines of its traceback are its
+    problem and the whole of it is in its log, and the other machines of the part go on (one crash used to end the part and lose every result)."""
+    name = machine["name"] + (f"-{attempt}" if attempt else "")
+    log = os.path.join(OUT, name + ".log")
+    start = time.monotonic()
+    try:
+        return run(machine, attempt, timeout)
+    except Exception:
+        said = traceback.format_exc()
+        os.makedirs(OUT, exist_ok=True)
+        with open(log, "a") as f:
+            f.write("\n" + said)
+        last = " | ".join(line.strip() for line in said.strip().splitlines()[-4:])
+        return dict(name=name, machine=machine, seconds=time.monotonic() - start, log=log,
+                    problems=[f"the machine's script crashed (a fault of the test, not what Nacre said): {last}"])
+
+
+def verdict_of(r):
+    """The verdict of one result, and whether it is a regression."""
+    supported = r["machine"]["supported"]
+    if not r["problems"]:
+        return ("pass" if supported else "PASS (unexpected: marked not yet supported)"), False
+    if supported and not r["machine"]["gating"]:
+        return "FAIL (not gating)", False
+    if supported:
+        return "FAIL", True
+    return "fails, not yet supported", False
+
+
+def result_lines(r):
+    """What is printed for one machine: its line, a note, and up to three problems."""
+    verdict, _ = verdict_of(r)
+    lines = [f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}"]
+    if r.get("note"):
+        lines.append(f"    {r['note']}")
+    if r.get("stack_line"):
+        lines.append(f"    {r['stack_line']}")
+    lines += [f"    {problem}" for problem in r["problems"][:3]]
+    return lines
+
+
+PRINTING = threading.Lock()
+
+
 def run_all(chosen, args):
     cores = Cores(host_cores())
 
     def booted(w):
         machine, attempt = w
         with cores.take(machine["cores"]):
-            return stack_checked(run(machine, attempt, args.timeout if machine["supported"] else 20))
+            result = stack_checked(run_caught(machine, attempt, args.timeout if machine["supported"] else 20))
+        # Said as soon as it is known (a part that is cut off at its time still says what it had); all of them are said again, together, at the end.
+        with PRINTING:
+            print("ended: " + "\n".join(result_lines(result)), flush=True)
+        return result
 
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -21396,30 +21465,15 @@ def run_all(chosen, args):
     # machines at once, is booted again alone.
     for i, r in enumerate(results):
         if r["machine"]["supported"] and r["problems"] and all(p in TIMING for p in r["problems"]):
-            again = stack_checked(run(r["machine"], f"retry{i}", args.timeout))
+            again = stack_checked(run_caught(r["machine"], f"retry{i}", args.timeout))
             again["note"] = "passed on a rerun alone; first run: " + "; ".join(r["problems"]) if not again["problems"] \
                 else "failed again alone"
             results[i] = again
 
     regressions = 0
     for r in results:
-        supported = r["machine"]["supported"]
-        if not r["problems"]:
-            verdict = "pass" if supported else "PASS (unexpected: marked not yet supported)"
-        elif supported and not r["machine"]["gating"]:
-            verdict = "FAIL (not gating)"
-        elif supported:
-            verdict = "FAIL"
-            regressions += 1
-        else:
-            verdict = "fails, not yet supported"
-        print(f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}")
-        if r.get("note"):
-            print(f"    {r['note']}")
-        if r.get("stack_line"):
-            print(f"    {r['stack_line']}")
-        for problem in r["problems"][:3]:
-            print(f"    {problem}")
+        regressions += verdict_of(r)[1]
+        print("\n".join(result_lines(r)))
     print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")
     return 1 if regressions else 0
 
