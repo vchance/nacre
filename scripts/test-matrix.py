@@ -7054,7 +7054,8 @@ def posix_pool(disk, files):
 
 
 def posix_said(number, name, code):
-    return f"{number} {name} exited with code {code}"
+    # Whole: `code 1` is not `code 126`, nor `7 check` `17 check`.
+    return Whole(f"{number} {name} exited with code {code}")
 
 
 def posix_run_case(elf):
@@ -9164,6 +9165,11 @@ def plain_serial(log):
 
 # What starts a line of the kernel's log or of a part's, on a serial line.
 LOG_STARTS = r"\[kernel\] |root: |xhci: |usbread: |usbdisk: |files: |vnet: |(?<![a-z])net: |block: |kernel panic: |fault: "
+# What else writes to the log in the boots that type: their lines are pieces too, for the matcher (not for what `LOG_STARTS` is used for).
+LOG_PIECE_STARTS = LOG_STARTS + r"|nvme: |igb: |usbnet: |console: "
+# Where a piece of the log begins, in the middle of a line of the shell's or at a line's start. The kernel ends the open line before its own
+# (docs/terminal.md): CAN, the plain colours and a line's end, each if it was needed, and then its line.
+LOG_PIECE = re.compile(r"\x18?(?:\x1b\[0m)?\n?(?:" + LOG_PIECE_STARTS + ")")
 
 
 def whole_lines(text):
@@ -15436,7 +15442,7 @@ def run_shell_net(machine, name, log, timeout):
         (["fetched 0 bytes", "> "], f"fetch {at}/escape escape\r"),
         (["fetched 19 bytes", "> "], "show escape\r"),
         (["\\x1b[2J\\x1b]0;mine\\x07 seen", "> "], "fetch https://10.0.2.2:1/ target\r"),
-        (["fetch: https://10.0.2.2:1 refused: the server refused the connection", "> "], "fetch http://10.0.2.2:1/ target\r"),
+        (["fetch: https://10.0.2.2:1/ refused: the server refused the connection", "> "], "fetch http://10.0.2.2:1/ target\r"),
         (["the server refused the connection", "> "], None),
     ]
     for path, said in refusals:
@@ -16479,18 +16485,96 @@ def scroll_back(monitor, log):
 
 
 def find(text, want, start=0):
-    """Where `want` ends in `text` from `start`, or -1.
+    """Where `want` ends in `text` from `start`, or -1 (see `find_how`)."""
+    return find_how(text, want, start)[0]
+
+
+class Whole(str):
+    """A line that is found where it stands alone: the number at its start is not the end of a longer one (`7 check` in `17 check`), and
+    what ends it is not the start of a longer one (`code 1` in `code 126`)."""
+
+
+def find_whole(text, want, start=0):
+    """The end of `want` (a `Whole`) in `text` from `start` where it stands alone, or -1."""
+    match = re.compile(r"(?<![0-9A-Za-z])" + re.escape(want) + r"(?![0-9A-Za-z])").search(text, start)
+    return match.end() if match else -1
+
+
+def find_how(text, want, start=0):
+    """Where `want` ends in `text` from `start`, or -1, and whether it was found only with pieces of the log inside it.
 
     The kernel writes to the serial port the console driver writes to
     (docs/terminal.md), so on several cores either's line can have the other's
     bytes in the middle of it. A long enough string is therefore also found
-    with up to 160 other characters inside it.
+    with WHOLE pieces of the log inside it: a piece begins at one of
+    `LOG_STARTS` and runs to the end of its line, and nothing else may stand
+    between the letters of what is looked for ("code 0" is not found in
+    "code 1 ... 0", nor "input 0 bytes" in "input 10 bytes").
     """
-    at = text.find(want, start)
-    if at >= 0:
-        return at + len(want)
+    if isinstance(want, Whole):
+        at = find_whole(text, want, start)
+        if at >= 0:
+            return at, False
+    else:
+        at = text.find(want, start)
+        if at >= 0:
+            return at + len(want), False
     if len(want) < 12:
+        return -1, False
+    found_pieces = list(LOG_PIECE.finditer(text, start))
+    if not found_pieces:
+        return -1, False
+    pieces = [m.start() for m in found_pieces]
+    bodies = {m.start(): m.end() for m in found_pieces}
+    ends = {}
+
+    def piece_end(begin):
+        if begin not in ends:
+            stop = text.find("\n", bodies[begin])
+            ends[begin] = stop + 1 if stop >= 0 else -1
+        return ends[begin]
+
+    def after(position, done, depth):
+        """The end of `want[done:]` that begins at `position`, or -1."""
+        rest = want[done:]
+        if text.startswith(rest, position):
+            return position + len(rest)
+        if depth == 0:
+            return -1
+        same = 0
+        while same < len(rest) and position + same < len(text) and text[position + same] == rest[same]:
+            same += 1
+        for begin in pieces:
+            if begin < position or begin > position + same:
+                continue
+            end = piece_end(begin)
+            if end < 0:
+                continue
+            found = after(end, done + (begin - position), depth - 1)
+            if found >= 0:
+                return found
         return -1
+
+    # Where a part of `want` that was cut can end, by the character it ends with.
+    lengths = {}
+    for length in range(1, len(want)):
+        lengths.setdefault(want[length - 1], []).append(length)
+    for begin in pieces:
+        end = piece_end(begin)
+        if end < 0:
+            continue
+        # What stands before the piece is the first part of `want`: at least one character of it.
+        for length in reversed(lengths.get(text[begin - 1:begin], ())):
+            if length <= begin - start and text.startswith(want[:length], begin - length):
+                found = after(end, length, 3)
+                if found >= 0:
+                    return found, True
+    return -1, False
+
+
+def loose_find(text, want, start=0):
+    """What the matcher was before: where `want` ends with up to 160 other characters of any kind inside it, or -1. Used to say what is
+    near when `find` does not find a line."""
     first = text.find(want[0], start)
     while first >= 0:
         end = first + 1
@@ -16504,6 +16588,10 @@ def find(text, want, start=0):
     return -1
 
 
+# By log: the lines that were found only with pieces of the log between their letters. Said once for the boot, when its script ends.
+PIECED = {}
+
+
 def next_prompt(text, line, start=0):
     """Where the first prompt from `start` ends that has nothing of `line`, the
     last typed, behind it, or -1."""
@@ -16515,7 +16603,16 @@ def next_prompt(text, line, start=0):
 
 def type_script(process, log, timeout, type_text=None, script=None):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
-    returns the problem, or None."""
+    returns the problem, or None. Says, once for the boot, which lines were found only with pieces of the log inside them."""
+    try:
+        return type_script_lines(process, log, timeout, type_text, script)
+    finally:
+        pieced = PIECED.pop(log, [])
+        if pieced:
+            print(f"matcher: {os.path.basename(log)}: found with pieces of the log between their letters: {pieced!r}", flush=True)
+
+
+def type_script_lines(process, log, timeout, type_text=None, script=None):
     start = time.monotonic()
     seen, line = 0, ""
     said, since = -1, 0.0
@@ -16527,7 +16624,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
             process.stdin.write(text.encode())
             process.stdin.flush()
 
-    def stuck(want):
+    def stuck(want, before):
         """Asks a machine that still runs where it is, for the log: Ctrl-]
         takes the terminal back from a program that has it, and `stats` says
         where the console sent each Ctrl-C (to a read, to a watch, or kept
@@ -16538,7 +16635,16 @@ def type_script(process, log, timeout, type_text=None, script=None):
                 time.sleep(2)
         except Exception:  # whatever it is, the problem to report is the first
             pass
-        return f"no '{want}' after typing"
+        # Said of the log as it was before anything was typed here: what `stats` and `list` add is not what was waited for. Not there, or
+        # there but cut by something that is no whole piece of the log: the old, loose match says which, from this step on and before it.
+        if len(want) >= 12:
+            near = loose_find(before, want, seen)
+            if near >= 0:
+                cut = before[max(0, near - len(want) - 160):near].replace("\n", "\\n")
+                return f"no '{want}' after typing; only a loose match, with text between its letters that is no whole log line: ...{cut[-240:]!r}"
+            if loose_find(before, want) >= 0:
+                return f"no '{want}' after typing; found only before this step (the log has it earlier)"
+        return f"no '{want}' after typing (not in the log, not even loosely)"
 
     for expected, typed in script or SCRIPT:
         for want in expected:
@@ -16546,7 +16652,12 @@ def type_script(process, log, timeout, type_text=None, script=None):
                 text = log_text(log)
                 if len(text) != said:
                     said, since = len(text), time.monotonic()
-                end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
+                if want == "> ":
+                    end = next_prompt(text, line, seen)
+                else:
+                    end, pieced = find_how(text, want, seen)
+                    if pieced and want not in PIECED.setdefault(log, []):
+                        PIECED[log].append(want)
                 # A prompt with nothing after it, where the log has spoken,
                 # may be one still being written again: as `prompt_after`.
                 if (end >= 0 and want == "> " and not unmarked(text[end:]) and time.monotonic() - since < 0.3
@@ -16560,7 +16671,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
                 if process.poll() is not None:
                     return f"no '{want}' after typing"
                 if time.monotonic() - start > timeout:
-                    return stuck(want)
+                    return stuck(want, text)
                 time.sleep(0.05)
         if isinstance(typed, tuple):
             # Not typed: something on the host to wait for.
