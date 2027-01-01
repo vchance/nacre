@@ -395,6 +395,7 @@ fn supervisor_call(driver_ep: u64, label: u32, words: [u64; 4]) -> bool {
 /// Binds the session of the file service's `badge` at the driver to the partition (`op::PIN`), before that service is
 /// started or put on a new driver: without it the driver refuses the service's `OPEN` and never opens the whole disk.
 /// `false` is a start that does not happen.
+#[inline(never)]
 pub fn pin_session(driver_ep: u64, badge: u64, start: u64, blocks: u64, write: bool) -> bool {
     let bound = supervisor_call(driver_ep, op::PIN, [badge, start, blocks, u64::from(write)]);
     if !bound {

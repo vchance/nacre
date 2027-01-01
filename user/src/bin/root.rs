@@ -59,6 +59,12 @@ fn check_stack() {
     static SAID: AtomicBool = AtomicBool::new(false);
     let pages = STACK.load(Relaxed);
     let used = user::stack::used(pages);
+    // Each new kibibyte of depth is said once, so that a log shows the highest use of the boot (not a failure).
+    static HIGH: AtomicU64 = AtomicU64::new(0);
+    if used / 1024 > HIGH.load(Relaxed) {
+        HIGH.store(used / 1024, Relaxed);
+        println!("root: stack: {used} of {} bytes used at the deepest so far", pages * 4096);
+    }
     if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {
         println!("root: WRONG: {used} of {} bytes of the stack have been used", pages * 4096);
     }
@@ -2281,6 +2287,7 @@ fn virtio_steps(
 
 /// Asks `store` what the data partition is (`INFO`) and has the driver bind the first file service's session to it. Writes
 /// are bound only where the partition and the driver both take them.
+#[inline(never)]
 fn pin_first(data_cap: u64, driver_ep: u64) -> Result<(), &'static str> {
     use nacre_blk::info_flag;
     let asked = call(data_cap, &Message::new(nacre_blk::op::INFO, [0; 4]), 0, clock().saturating_add(VIRTIO_PATIENCE));
