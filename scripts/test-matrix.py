@@ -663,14 +663,18 @@ def build_net(services=ALL_NET_KERNELS):
                        cwd=ROOT, check=True)
 
 
+def all_nvme_kernels():
+    """Those of `NVME_KERNELS` that a run which names none builds, and makes sticks of: without the WebAssembly runner
+    and translator of this run (W1_DIR) the kernels that hold their hashes cannot be built, and no machine chosen boots them."""
+    return [k for k in NVME_KERNELS if k not in WASM_KERNELS or os.environ.get("W1_DIR")]
+
+
 def build_block(kernels=None):
     """The kernels that embed `block`, for the machines with a disk: `nvme`
     read-only, and `nvme` with the matrix's write gates (`kernels`: which of
-    `NVME_KERNELS`; all if not said)."""
-    for kind in (kernels if kernels is not None else NVME_KERNELS):
+    `NVME_KERNELS`; `all_nvme_kernels` if not said)."""
+    for kind in (kernels if kernels is not None else all_nvme_kernels()):
         if kind in WASM_KERNELS and not os.environ.get("W1_DIR"):
-            if kernels is None:
-                continue
             raise SystemExit(f"the kernel `{kind}` holds the hashes of the runner and translator of this run: W1_DIR is not set (scripts/wasm-build.sh)")
         feature, gate = NVME_KERNELS[kind]
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
@@ -20390,7 +20394,7 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
     if block_only or net_only:
         if block_only:
             make_stick(in_block_target(X86_KERNEL), block_file(STICK))
-            for kind in kernels if kernels is not None else NVME_KERNELS:
+            for kind in kernels if kernels is not None else all_nvme_kernels():
                 make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
             make_virtio_disk()
         if net_only:
@@ -20407,7 +20411,7 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
-    for kind in NVME_KERNELS:
+    for kind in all_nvme_kernels():
         make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
     make_stick(in_nvme_target(X86_KERNEL, "portstest"), STICK_PORTS_OFF, UNSHARED_OPTIONS)
     for service in ALL_NET_KERNELS:
