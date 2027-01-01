@@ -292,7 +292,8 @@ stick.
   self-test holds. Then, only if that passed, `scripts/rust-std.py verify` builds every program and downloads each outside
   crate's archive from crates.io, compares its SHA-256 with the lock's, and its files with the folder compiled from: a
   changed, missing or added file fails the step.
-- **Not done:** no `THIRD-PARTY-NOTICES` for a program built this way; one that is shipped needs it.
+- `scripts/rust-std.py notices DIR OUT` makes the notices of such a program: every licence file of the crates in its build, and for a crate with none one borrowed only from a crate of the same git commit, the same repository and the same stated licence (each loan is printed, and a crate that would need one from elsewhere is an error); `scripts/stick-programs.py` ships them with the programs.
+- **Not done:** nothing here is checked by a person's reading of the text itself; the notices say what the crates' files say.
 
 ### `translate`'s crates
 

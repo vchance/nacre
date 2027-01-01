@@ -613,14 +613,15 @@ def source_of(folder):
     return sha, (said[1].removesuffix(".git") if said else None)
 
 
-def choose_lender(source, lenders):
-    """The lender (an item of `lenders`: (source, crate, version, folder)) whose text a crate with no licence file of the given `source` takes:
-    the same commit, and the same repository where both state one (a crate that states none cannot contradict; a commit is of one repository).
+def choose_lender(source, lenders, stated="none said"):
+    """The lender (an item of `lenders`: (source, crate, version, folder, stated licence)) whose text a crate with no licence file of the given
+    `source` takes: the same commit, the same repository where both state one (a crate that states none cannot contradict; a commit is of one
+    repository), and the same licence stated in Cargo.toml (the text of another licence is not the text of this one).
     None if there is none, and then the build ends."""
     if source is None:
         return None
     for lender in lenders:
-        if lender[0] is not None and lender[0][0] == source[0] and (lender[0][1] == source[1] or None in (lender[0][1], source[1])):
+        if lender[0] is not None and lender[0][0] == source[0] and (lender[0][1] == source[1] or None in (lender[0][1], source[1])) and lender[4] == stated:
             return lender
     return None
 
@@ -640,11 +641,11 @@ def notices(program):
     def files_of(folder):
         return sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
 
-    lenders = [(source_of(folder), name, version, folder) for (name, version), folder in compiled if files_of(folder)]
+    lenders = [(source_of(folder), name, version, folder, licence(folder)) for (name, version), folder in compiled if files_of(folder)]
     for (name, version), folder in compiled:
         files, source, note = files_of(folder), folder, ""
         if not files:
-            lender = choose_lender(source_of(folder), lenders)
+            lender = choose_lender(source_of(folder), lenders, licence(folder))
             if lender:
                 source, files = lender[3], files_of(lender[3])
                 note = f" (the archive holds no licence file; the text of {lender[1]} {lender[2]}, packaged from the same commit {lender[0][0]})"
@@ -702,13 +703,16 @@ def self_test():
     """What must be refused is."""
     check_sources()
     # Who may lend a licence text: the same commit, and the same repository where both state one; nobody else.
-    lenders = [(("a1", "github.com/o/r"), "bforest", "1", "/x"), (("b2", None), "plain", "2", "/y")]
-    assert choose_lender(("a1", "github.com/o/r"), lenders) == lenders[0]
-    assert choose_lender(("a1", None), lenders) == lenders[0]
-    assert choose_lender(("a1", "github.com/o/other"), lenders) is None
-    assert choose_lender(("zz", "github.com/o/r"), lenders) is None
-    assert choose_lender(("b2", "github.com/x/y"), lenders) == lenders[1]
-    assert choose_lender(None, lenders) is None and choose_lender(("a1", None), []) is None
+    lenders = [(("a1", "github.com/o/r"), "bforest", "1", "/x", "Apache-2.0"), (("b2", None), "plain", "2", "/y", "MIT")]
+    assert choose_lender(("a1", "github.com/o/r"), lenders, "Apache-2.0") == lenders[0]
+    assert choose_lender(("a1", None), lenders, "Apache-2.0") == lenders[0]
+    assert choose_lender(("a1", "github.com/o/other"), lenders, "Apache-2.0") is None
+    assert choose_lender(("zz", "github.com/o/r"), lenders, "Apache-2.0") is None
+    assert choose_lender(("b2", "github.com/x/y"), lenders, "MIT") == lenders[1]
+    # The same commit with another licence stated is no lender.
+    assert choose_lender(("a1", "github.com/o/r"), lenders, "MIT") is None
+    assert choose_lender(("a1", "github.com/o/r"), lenders) is None
+    assert choose_lender(None, lenders, "MIT") is None and choose_lender(("a1", None), [], "MIT") is None
     def refused(check, *args):
         try:
             check(*args)

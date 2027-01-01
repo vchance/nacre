@@ -152,7 +152,7 @@ fn define(linker: &mut Linker<State>) -> Result<()> {
         "fd_fdstat_set_rights" => |h, _m, fd: u32, base: u64, inheriting: u64| h.fd_fdstat_set_rights(fd, base, inheriting);
         "fd_filestat_get" => |h, m, fd: u32, out: u32| h.fd_filestat_get(m, fd, out);
         "fd_filestat_set_size" => |h, _m, fd: u32, size: u64| h.fd_filestat_set_size(fd, size);
-        "fd_filestat_set_times" => |h, _m, fd: u32, _atim: u64, _mtim: u64, _flags: u32| h.fd_filestat_set_times(fd);
+        "fd_filestat_set_times" => |h, _m, fd: u32, _atim: u64, _mtim: u64, flags: u32| h.fd_filestat_set_times(fd, flags);
         "fd_pread" => |h, m, fd: u32, iovs: u32, count: u32, offset: u64, out: u32| h.fd_read(m, fd, iovs, count, out, Some(offset));
         "fd_prestat_dir_name" => |h, m, fd: u32, path: u32, len: u32| h.fd_prestat_dir_name(m, fd, path, len);
         "fd_prestat_get" => |h, m, fd: u32, out: u32| h.fd_prestat_get(m, fd, out);
@@ -166,7 +166,7 @@ fn define(linker: &mut Linker<State>) -> Result<()> {
         "fd_write" => |h, m, fd: u32, iovs: u32, count: u32, out: u32| h.fd_write(m, fd, iovs, count, out, None);
         "path_create_directory" => |h, m, fd: u32, path: u32, len: u32| h.path_create_directory(m, fd, (path, len));
         "path_filestat_get" => |h, m, fd: u32, flags: u32, path: u32, len: u32, out: u32| h.path_filestat_get(m, fd, flags, (path, len), out);
-        "path_filestat_set_times" => |h, _m, fd: u32, _flags: u32, _path: u32, _len: u32, _atim: u64, _mtim: u64, _fst: u32| h.path_filestat_set_times(fd);
+        "path_filestat_set_times" => |h, _m, fd: u32, _flags: u32, _path: u32, _len: u32, _atim: u64, _mtim: u64, fst: u32| h.path_filestat_set_times(fd, fst);
         "path_link" => |h, _m, fd: u32, _flags: u32, _path: u32, _len: u32, _new_fd: u32, _new_path: u32, _new_len: u32| h.path_unsupported(fd);
         "path_open" => |h, m, fd: u32, _dirflags: u32, path: u32, len: u32, oflags: u32, base: u64, _inheriting: u64, fdflags: u32, out: u32|
             h.path_open(m, fd, (path, len), (oflags, fdflags), base, out);

@@ -80,6 +80,7 @@ pub mod rights {
     pub const PATH_RENAME_SOURCE: u64 = 1 << 16;
     pub const PATH_RENAME_TARGET: u64 = 1 << 17;
     pub const PATH_FILESTAT_GET: u64 = 1 << 18;
+    pub const PATH_FILESTAT_SET_SIZE: u64 = 1 << 19;
     pub const FD_FILESTAT_GET: u64 = 1 << 21;
     pub const FD_FILESTAT_SET_SIZE: u64 = 1 << 22;
     pub const PATH_REMOVE_DIRECTORY: u64 = 1 << 25;
@@ -103,7 +104,7 @@ fn file_rights(read: bool, write: bool, read_only: bool) -> u64 {
 fn dir_rights(read_only: bool) -> u64 {
     let mut b = r::PATH_OPEN | r::FD_READDIR | r::PATH_FILESTAT_GET | r::FD_FILESTAT_GET | r::FD_ADVISE | r::FD_SYNC | r::FD_DATASYNC;
     if !read_only {
-        b |= r::PATH_CREATE_DIRECTORY | r::PATH_CREATE_FILE | r::PATH_RENAME_SOURCE | r::PATH_RENAME_TARGET | r::PATH_REMOVE_DIRECTORY | r::PATH_UNLINK_FILE;
+        b |= r::PATH_FILESTAT_SET_SIZE | r::PATH_CREATE_DIRECTORY | r::PATH_CREATE_FILE | r::PATH_RENAME_SOURCE | r::PATH_RENAME_TARGET | r::PATH_REMOVE_DIRECTORY | r::PATH_UNLINK_FILE;
     }
     b
 }
@@ -596,9 +597,19 @@ impl Host {
         self.tree.set_size(f.node()?, size).guest()
     }
 
+    /// The flags of a call that sets times (`atim`, `atim_now`, `mtim`, `mtim_now`): a bit that is none of them, or a time both given and
+    /// taken from the clock, is `inval` before anything else is said.
+    fn times_flags(flags: u32) -> R {
+        if flags & !0xf != 0 || flags & 3 == 3 || flags & 12 == 12 {
+            return Err(e::INVAL);
+        }
+        Ok(())
+    }
+
     /// The service sets no times.
-    pub fn fd_filestat_set_times(&mut self, fd: u32) -> R {
+    pub fn fd_filestat_set_times(&mut self, fd: u32, flags: u32) -> R {
         self.fd(fd)?;
+        Self::times_flags(flags)?;
         Err(e::NOTSUP)
     }
 
@@ -820,12 +831,37 @@ impl Host {
         if !d.folder {
             return Err(e::NOTDIR);
         }
+        // A listing begins with `.` (the folder: its own number) and `..` (which says nothing of what is outside the folder handed over, so at
+        // its top it is the folder itself), as WASI 0.1 gives them; their cookies are 1 and 2, and the names of the folder go on from 3. (Nacre's own
+        // listings and the 0.3 ones have no such entries.)
+        let (first, cookie) = (cookie.min(2), cookie.saturating_sub(2));
         let mut cur = if cookie == f.cursor.cookie { f.cursor.clone() } else { Cursor::default() };
         let mut skip = if cookie == cur.cookie { 0 } else { cookie };
         let mut filled = 0usize;
         let (mut full, mut done, mut rounds) = (false, false, 0u32);
         {
             let out = m.get_mut(buf, len)?;
+            // One entry at the end of what is filled: false if only a part of it fitted.
+            let mut put = |filled: &mut usize, next: u64, ino: u64, kind: u8, name: &[u8]| -> bool {
+                let mut header = [0u8; 24];
+                header[0..8].copy_from_slice(&next.to_le_bytes());
+                header[8..16].copy_from_slice(&ino.to_le_bytes());
+                header[16..20].copy_from_slice(&(name.len() as u32).to_le_bytes());
+                header[20] = kind;
+                let whole = 24 + name.len();
+                let take = whole.min(out.len() - *filled);
+                for (i, b) in header.iter().chain(name).take(take).enumerate() {
+                    out[*filled + i] = *b;
+                }
+                *filled += take;
+                take == whole
+            };
+            for (n, dots) in [".", ".."].iter().enumerate().skip(first as usize) {
+                if !put(&mut filled, n as u64 + 1, d.ident, 3, dots.as_bytes()) {
+                    full = true;
+                    break;
+                }
+            }
             while !full && !done && rounds < 100_000 {
                 rounds += 1;
                 let (entries, next) = self.tree.volume.list(d.handle, &cur.after, 64).guest()?;
@@ -839,19 +875,9 @@ impl Host {
                         cur.after = entry.name.into_bytes();
                         continue;
                     }
-                    let mut header = [0u8; 24];
-                    header[0..8].copy_from_slice(&(cur.cookie + 1).to_le_bytes());
-                    // d_ino stays 0: the service has no number for an object, and `filestat` gives one for a name below a folder, which is not this one.
-                    header[16..20].copy_from_slice(&(entry.name.len() as u32).to_le_bytes());
-                    header[20] = if entry.folder { 3 } else { 4 };
-                    let room = out.len() - filled;
-                    let whole = 24 + entry.name.len();
-                    let take = whole.min(room);
-                    for (i, b) in header.iter().chain(entry.name.as_bytes()).take(take).enumerate() {
-                        out[filled + i] = *b;
-                    }
-                    filled += take;
-                    if take < whole {
+                    // The number `filestat` gives for the name below this folder (0 if it is gone by now).
+                    let ino = self.tree.ident_path(rep, &entry.name).unwrap_or(0);
+                    if !put(&mut filled, cur.cookie + 3, ino, if entry.folder { 3 } else { 4 }, entry.name.as_bytes()) {
                         full = true;
                         break;
                     }
@@ -907,8 +933,10 @@ impl Host {
         if rights_base & r::FD_WRITE != 0 && parent_read_only {
             return Err(e::ROFS);
         }
-        if truncate && inherit & r::FD_FILESTAT_SET_SIZE == 0 {
-            return Err(e::NOTCAPABLE);
+        // The right is the folder's own (`path_filestat_set_size`), given only to a folder handed over for writing; a program that gives it up
+        // does not have it again, and the limit stays in what Nacre handed over, which the rights here only narrow.
+        if truncate {
+            parent.need(r::PATH_FILESTAT_SET_SIZE)?;
         }
         let write = rights_base & (r::FD_WRITE | r::FD_ALLOCATE | r::FD_FILESTAT_SET_SIZE) != 0 && !parent_read_only || fdflags & APPEND != 0 || truncate;
         let want = Want {
@@ -941,8 +969,9 @@ impl Host {
         m.put(out, &Self::stat_bytes(if stat.folder { 3 } else { 4 }, stat, ident))
     }
 
-    pub fn path_filestat_set_times(&mut self, dirfd: u32) -> R {
+    pub fn path_filestat_set_times(&mut self, dirfd: u32, flags: u32) -> R {
         self.fd(dirfd)?;
+        Self::times_flags(flags)?;
         Err(e::NOTSUP)
     }
 

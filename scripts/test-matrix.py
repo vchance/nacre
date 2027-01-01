@@ -10074,11 +10074,6 @@ TESTSUITE_RUST_EXPECTED_FAILURES = {
     "path_open_preopen": ("refused", "the rights of the folder lack PATH_LINK_SOURCE (and PATH_READLINK, PATH_SYMLINK and the two that set times), because links and times are left out (part 5)", ("src/bin/path_open_preopen.rs:51:9", "PATH_LINK_SOURCE")),
     "interesting_paths": ("refused", "`..` anywhere in a path is notcapable, even one that stays inside the folder (part 5 and the `path.rs` rule: a path cannot leave its folder)", ("src/bin/interesting_paths.rs:33:6", "opening a file with \"..\" in the path: Errno { code: 76")),
     "path_rename": ("refused", "a folder is never taken over by a rename, not even an empty one (`exist`; design part 4, \"A rename over a file is whole\"); over a folder that holds something the test wants `notempty`", ("src/bin/path_rename.rs:38:63", "renaming a directory: Errno { code: 20")),
-    # The test skips itself and ends with 0: a skip is never a pass.
-    "truncation_rights": ("skipped", "the rights of the folder do not include PATH_FILESTAT_SET_SIZE, so the test says it is skipping; given it, the test truncates after dropping FD_FILESTAT_SET_SIZE from the inheriting rights, where `path_open` answers notcapable. To be decided", "implementation doesn't support setting file sizes, skipping"),
-    # (a) Faults of the runner, each to be fixed in a small follow-up (wasm/engine/src/wasi1.rs).
-    "fd_readdir": ("refused", "FAULT: a WASI 0.1 listing gives `.` and `..` and the test wants them, and the `d_ino` of `.` and of a file equal to the `filestat`'s; the design (part 5) says the listing has none, to be changed; about 60 lines in fd_readdir, its host tests and the design", ("src/bin/fd_readdir.rs:75:5", "expected two entries in an empty directory")),
-    "fstflags_validate": ("refused", "FAULT: the calls that set times answer notsup before they check the flags (MTIM with MTIM_NOW, then ATIM with ATIM_NOW, are inval); about 15 lines in wasi1.rs and the link", "src/bin/fstflags_validate.rs:24:5"),
 }
 
 TESTSUITE = "/bin/suite"
