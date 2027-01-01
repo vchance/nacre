@@ -2371,7 +2371,36 @@ impl Jobs {
 }
 
 /// The commands that may change something, each under one watch.
+/// What a name stands for, to tell whether two names stand for the same.
+#[derive(PartialEq, Eq)]
+enum Stand {
+    Pool,
+    /// A FAT stick, by its session's number, which another stick does not have.
+    Stick(u64),
+    /// A Pearl stick, by what it is called.
+    Pearl(alloc::string::String),
+}
+
+impl Stand {
+    fn of(place: &Place) -> Stand {
+        match place {
+            Place::Pool => Stand::Pool,
+            Place::Stick { session, .. } => Stand::Stick(session.number()),
+            Place::Pearl { called, .. } => Stand::Pearl(called.clone()),
+        }
+    }
+}
+
 impl Jobs {
+    /// What the name of a volume stands for; none is the default's.
+    fn stands(&mut self, volume: Option<&str>) -> Result<Stand, Refusal> {
+        let place = match volume {
+            Some(name) => self.place(name, "")?,
+            None => self.usual()?,
+        };
+        Ok(Stand::of(&place))
+    }
+
     fn file_watched(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
         let (at, to) = match command {
             FileCommand::Rename(from, _, to) => (from, to.volume),
@@ -2387,20 +2416,22 @@ impl Jobs {
             | FileCommand::Keep(at, _) => (at, None),
         };
         let changes = command.changes();
-        // The second name first: the session that is kept is then `at`'s.
-        let to_stick = match to {
-            Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
-            None => false,
+        // What the second name of a rename stands for, asked first: the session that is kept is then `at`'s. A name with no volume is the
+        // default's, as it is for the first.
+        let second = match command {
+            FileCommand::Rename(..) => Some(self.stands(to)?),
+            _ => None,
         };
         let place = match at.volume {
             Some(name) => self.place(name, at.path)?,
             None if changes => self.usual()?,
             None => self.unnamed()?,
         };
-        if let FileCommand::Rename(_, _, to) = command
-            && to.volume.is_none()
+        // A rename is within one volume, whichever two names it is given: what they stand for is compared, not their spelling or their kinds.
+        if let Some(second) = second
+            && second != Stand::of(&place)
         {
-            self.usual()?;
+            return Err(Refusal::Said(ACROSS));
         }
         let interrupt = self.interrupt;
         match place {
@@ -2410,9 +2441,6 @@ impl Jobs {
                 storage::run_on_stick(command, grant.slot(), interrupt, self)
             }
             Place::Pool => {
-                if to_stick {
-                    return Err(Refusal::Said(ACROSS));
-                }
                 self.files_there()?;
                 self.read_names()?;
                 self.unstopped()?;
@@ -2422,7 +2450,6 @@ impl Jobs {
                 let done = match command {
                     FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
                     FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
-                    FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
                     FileCommand::ShowVersion(..) | FileCommand::Versions(_) | FileCommand::Info(_) => {
                         Err(Refusal::Said("a stick keeps no versions"))
                     }
