@@ -6707,7 +6707,12 @@ FILE_SCRIPTS = [
     [
         (["nacre shell; type help", "> "], "files\r"),
         (["  last  22 bytes", "> "], "show letter\r"),
-        (["no such file or folder", "> "], None),
+        # `date` where there is no network (docs/design-tls.md 7): the clock is the shell's in every kernel.
+        (["no such file or folder", "> "], "date\r"),
+        (["set 0 time(s) since the system started", "not confirmed: ", "> "], "date set 2027-03-01 12:00:00\r"),
+        (["it is now 2027-03-01 12:00:00 UTC", "> "], "date\r"),
+        (["2027-03-01 12:0", "from set by hand; set 1 time(s)", "not confirmed: ", "> "], "help\r"),
+        (["date set <day> <time>", "> "], None),
     ],
 ]
 # On a disk whose partition is somebody else's.

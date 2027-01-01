@@ -1254,11 +1254,15 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     if terminal.usb {
         argument |= user::link::shell::WITH_USB;
     }
-    if let Some((entropy, wall)) = terminal.tls {
+    if let Some(wall) = terminal.clock {
+        capabilities[count] = give(wall, user::link::shell::TLS_CLOCK, READ | WRITE, 0);
+        argument |= user::link::shell::WITH_CLOCK;
+        count += 1;
+    }
+    if let Some(entropy) = terminal.tls {
         capabilities[count] = give(entropy, user::link::shell::TLS_ENTROPY, READ, 0);
-        capabilities[count + 1] = give(wall, user::link::shell::TLS_CLOCK, READ | WRITE, 0);
         argument |= user::link::shell::WITH_TLS;
-        count += 2;
+        count += 1;
     }
     if let Some(stick) = terminal.stick {
         capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
@@ -1282,8 +1286,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // Its commands on files and the network go deeper than most programs do.
     let shell = start_parent(boot, "shell", argument, &capabilities[..count], shell_pages)
         .ok_or("no shell")?;
-    let tls = terminal.tls.into_iter().flat_map(|(entropy, wall)| [entropy, wall]);
-    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save].into_iter().flatten().chain(tls) {
+    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.tls].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log` and `tls` are the shell's alone from here.
@@ -1307,10 +1310,12 @@ struct Terminal {
     stick: Option<u64>,
     /// And the one to call the save endpoint, in a kernel that saves to sticks.
     save: Option<u64>,
-    /// A read-only copy of the generator, and the wall clock with `READ | WRITE`: the shell reads it for `date` and sets it for `date set`
-    /// (docs/design-tls.md 7), and lends `tls` a `READ` copy of both for one fetch. Made while this program still holds the originals,
-    /// only when there is a network and the image: where `https` is, whose certificates' dates the clock decides.
-    tls: Option<(u64, u64)>,
+    /// The wall clock with `READ | WRITE`, for `date` and `date set` (docs/design-tls.md 7): in every kernel with a shell. Made, as the
+    /// generator's copy is, while this program still holds the original.
+    clock: Option<u64>,
+    /// A read-only copy of the generator, which the shell lends `tls`, with a `READ` copy of the clock, for one fetch. Only when there is a
+    /// clock, a network and the image: where `https` is.
+    tls: Option<u64>,
 }
 
 /// Starts the network of a `full` kernel: its root grant, which outlives
@@ -1643,16 +1648,20 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
             Err(what) => println!("root: no network: {what}"),
         }
     }
-    // `fetch https://`: the shell is given the generator and the clock to lend `tls`, one fetch at a time.
-    let tls = if network.is_some() && !boot.image("tls").is_empty() {
-        match (derive(ENTROPY_SLOT as u64, READ, 0), derive(CLOCK_SLOT as u64, READ | WRITE, 0)) {
-            (Ok(entropy), Ok(wall)) => Some((entropy, wall)),
-            (first, second) => {
-                // One copy that was made is not kept for nothing: its slot is freed.
-                for copy in [first, second].into_iter().flatten() {
-                    let _ = delete(copy);
-                }
-                println!("root: no https: could not derive the generator and the clock");
+    // The shell's clock, whatever else the kernel has: a time that is wrong is seen and put right where there is no network.
+    let clock = match derive(CLOCK_SLOT as u64, READ | WRITE, 0) {
+        Ok(wall) => Some(wall),
+        Err(_) => {
+            println!("root: no date: could not derive the clock");
+            None
+        }
+    };
+    // `fetch https://`: the shell is given the generator to lend `tls` with the clock, one fetch at a time.
+    let tls = if network.is_some() && clock.is_some() && !boot.image("tls").is_empty() {
+        match derive(ENTROPY_SLOT as u64, READ, 0) {
+            Ok(entropy) => Some(entropy),
+            Err(_) => {
+                println!("root: no https: could not derive the generator");
                 None
             }
         }
@@ -1687,7 +1696,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
-    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, save, tls }));
+    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, save, clock, tls }));
     if !(boot.image("block").is_empty() && boot.image("nvme").is_empty())
         && let Err(what) = virtio(boot, &terminal)
     {

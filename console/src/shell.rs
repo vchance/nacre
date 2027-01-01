@@ -91,7 +91,7 @@ unalias <name>|all   drop one, or all
 default [name]       the volume of a path with no name, until the next start
 ";
 
-/// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
+/// And where there is a clock to read and set.
 const DATE_HELP: &str = "date                 the time, where it came from, and how often it was set
 date set <day> <time>  set the time (UTC): date set 2027-03-01 12:00:00
 ";
