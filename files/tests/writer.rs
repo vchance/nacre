@@ -30,7 +30,7 @@ impl Start {
 
     /// The same medium, read by another start.
     fn opened_by(&mut self, boot: [u8; 16]) -> Self {
-        let image = self.service.fs().unwrap().device().base().to_vec();
+        let image = self.service.fs().unwrap().device().image().to_vec();
         Self::of(Fs::open(FaultDevice::from_image(image), Default::default()).unwrap(), boot)
     }
 
