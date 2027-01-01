@@ -104,15 +104,10 @@ pub(super) fn hashes() -> Option<(Hash, Hash)> {
 /// hash of the runner and that of the translator of this image, with a fixed head and two fields of 32 bytes. A compiled component's entry holds
 /// the hash of the file `/bin/wasm-run`, so the two kinds of entry are never equal, whatever the files are; and the value changes with either
 /// tool. What is read from the pool was checked against those very hashes (`read_wasm_tool`).
-const PIN_HEAD: &[u8; 20] = b"nacre-wasm-direct 1\n";
-
+/// (`nacre_linker::policies::wasm_pin`, which has the host tests.)
 pub(super) fn pin() -> Option<Hash> {
     let (runner, translator) = hashes()?;
-    let mut bytes = [0u8; 20 + 32 + 32];
-    bytes[..20].copy_from_slice(PIN_HEAD);
-    bytes[20..52].copy_from_slice(&runner);
-    bytes[52..].copy_from_slice(&translator);
-    Some(hash(&bytes))
+    Some(nacre_linker::policies::wasm_pin(&runner, &translator))
 }
 
 /// The files a `.wasm`'s start is made of, in the pool: the runner and the translator of this Nacre. No program may change them.

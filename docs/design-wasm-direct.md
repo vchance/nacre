@@ -468,6 +468,18 @@ lines 73 to 77, parsed at 269); `Entry::differs` compares libs, runner, reach an
 runner from `showing.runner` and `self.runner_read` (`shell/policy.rs` lines 307 to 336). T4 therefore only has to set `showing.runner`
 and the runner's hash for a plain component too. With way C the runner's hash is the image's constant.
 
+**As built in T4.** The `runner` line of a `.wasm` entry holds `wasm_pin(runner hash, translator hash)` (`linker/src/policies.rs`): SHA-256 of
+`"nacre-wasm-direct 1\n"` and the two hashes of this image, 32 bytes each (fixed fields). No format change. A compiled component's entry holds the hash
+of a runner *file*, a hash of another message, so the two kinds never share an entry; and which kind a file is, is told by its bytes (`classify`), never
+its name. `policy allow x.wasm` hashes the `.wasm`, shows the screen and keeps the entry; **it translates nothing**, and a start by a remembered policy
+asks the policy first (the `.wasm`'s hash: `hashed`; then the pin: `same_as_allowed`), and only then looks for the kept translation. After a change the
+start is **refused** (not asked in the middle of it): the `.wasm` by its own hash ("has changed since"), the runner and the translator together as
+"this version of Nacre runs WebAssembly with other programs than those it was allowed with", and `policy allow` again is the way on. The screen says, before
+the question, that a new version of Nacre ends the permission for `.wasm` programs. The refusal that a policy may not let the program change the
+runner covers the runner and translator files of the pool too. Tests: `linker/tests/policies.rs` (the value), and the boot `x86-full-translate-policy`
+(allow, a start whose kept copy is not its entry's bytes and is made again, the kept copy taken, a changed `.wasm` refused, put back, and a second
+kernel that holds other hashes refusing the same start).
+
 ## 10. What "no different from any other program" still lacks (question 8)
 
 | Point | State after T1 to T4 | Next |
