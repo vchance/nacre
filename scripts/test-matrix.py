@@ -39,6 +39,7 @@ once.
 
 import argparse
 import binascii
+import calendar
 import concurrent.futures
 import contextlib
 import errno
@@ -2572,8 +2573,8 @@ def tls_pattern(n):
 
 
 def build_tls_host():
-    subprocess.run(["cargo", "build", "-q", "-p", "nacre-tls-test-server", "-p", "nacre-tls-test-pki", "--target-dir", TLS_HOST_TARGET],
-                   cwd=TLS_HOST, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-tls-test-server", "-p", "nacre-tls-test-pki", "-p", "nacre-nts-test-server",
+                    "--target-dir", TLS_HOST_TARGET], cwd=TLS_HOST, check=True)
 
 
 class TlsServer:
@@ -3030,6 +3031,155 @@ def run_tls(machine, name, log, timeout):
     elif variant == "crash":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "after", tls_pattern(4000))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "before", tls_pattern(70000))]
+    problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
+    if not problems:
+        os.remove(disk)
+    return text, problems
+
+
+# docs/design-time.md 10: network time against two time servers of ours on the host (NTS key establishment on 4460 and NTP on 123, one process,
+# the test authority's certificate, a time of its own that runs with the guest's clock). The guest names them `time-a.nacre.test` and
+# `time-b.nacre.test`: the host's resolver (which QEMU's DNS asks) has both as 10.0.2.2, the host as the guest sees it, so the guest
+# reaches them and no public server is asked. Needs a runner that may `sudo` without a password (a hosted one does) for its /etc/hosts
+# and for the two ports below 1024.
+TIME_SERVER = os.path.join(TLS_HOST_TARGET, "debug", "nacre-nts-test-server")
+TIME_NAMES = ("time-a.nacre.test", "time-b.nacre.test")
+
+
+def build_time_server():
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-nts-test-server", "-p", "nacre-tls-test-pki", "--target-dir", TLS_HOST_TARGET],
+                   cwd=TLS_HOST, check=True)
+
+
+def prepare_time_host():
+    """The names and the low ports, for a host that may `sudo`; the problem, or None."""
+    lines = "".join(f"10.0.2.2 {name}\n" for name in TIME_NAMES)
+    for command in (["sudo", "-n", "sysctl", "-q", "-w", "net.ipv4.ip_unprivileged_port_start=0"],
+                    ["sudo", "-n", "sh", "-c", f"grep -q {TIME_NAMES[0]} /etc/hosts || printf '{lines}' >> /etc/hosts"]):
+        done = subprocess.run(command, capture_output=True, text=True)
+        if done.returncode != 0:
+            return f"the host is not ready for the time servers ({' '.join(command[:4])}: {done.stderr.strip()[:120]})"
+    return None
+
+
+class TimeServer:
+    """The test time server (tls-host/nts): `operators` is `{name: "mode[:millis]"}`; its time is `base` plus the time since it started."""
+
+    def __init__(self, folder, base, operators):
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run([TLS_PKI, "issue", TLS_ROOT_KEY, folder, "good", "10.0.2.2", *TIME_NAMES], check=True)
+        command = [TIME_SERVER, "--chain", os.path.join(folder, "chain.bin"), "--key", os.path.join(folder, "key.der"), "--base", str(base)]
+        for name, what in operators.items():
+            command += ["--operator", f"{name}={what}"]
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.events = []
+        if self.process.stdout.readline().strip() != "ready":
+            raise SystemExit(f"the test time server did not start ({operators})")
+        threading.Thread(target=lambda: self.events.extend(line.strip() for line in self.process.stdout), daemon=True).start()
+
+    def seen(self, event):
+        return lambda: event in self.events
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+
+
+def time_machine():
+    """`tls_machine`'s image (the test authority for `time` too), with the name of the boot that tries network time."""
+    machine = tls_machine("tls")
+    note = ("network time (docs/design-time.md): two time servers of ours on the host, with NTS; both agree and the clock is set from the network, "
+            "then one that says nothing, two that disagree, one that says DENY, one that names another server; `date` says each in words")
+    return dict(machine, name="x86-full-shell-time", runner=run_time, tls="time", note=note)
+
+
+def run_time(machine, name, log, timeout):
+    """The boot of `time_machine`. The server is started again, with another answer, for each case; its time is the guest's (`base` plus
+    the time since QEMU started), so an answer agrees with the clock but for the cases that are meant not to."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    unready = prepare_time_host()
+    if unready:
+        return "", [unready]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    folder = os.path.join(OUT, name + "-pki")
+    base = calendar.timegm(time.strptime(TLS_CLOCK, "%Y-%m-%dT%H:%M:%S"))
+    a, b = TIME_NAMES
+    booted, started, servers = [None], [0], []
+
+    def serve(operators):
+        """The wait step that stops the server there is and starts one with `operators` (mode and millis for each of the two names)."""
+        def start():
+            for old in servers:
+                old.close()
+            servers.clear()
+            now = base + int(time.monotonic() - booted[0])
+            started[0] += 1
+            servers.append(TimeServer(os.path.join(folder, f"server-{started[0]}"), now, {a: operators[0], b: operators[1]}))
+            return True
+        return ([], ("wait", start))
+
+    def seen(event, pause=0):
+        def check():
+            if servers and servers[-1].seen(event)():
+                time.sleep(pause)
+                return True
+            return False
+        return ([], ("wait", check))
+
+    def files_ready():
+        return re.search(r"files: opened a pool [^\n]* sessions at most", log_text(log))
+
+    start = [(["nacre shell; type help", "> "], ("wait", files_ready))]
+    script = start + [
+        ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], "date\r"),
+        # No name is built in for a test: the shell asks nobody until two are named.
+        (["network time: no time servers are named (date server A B)", "> "], None),
+        serve(("normal", "normal")),
+        ([], f"date server {a} {b}\r"), ([f"time servers: {a}, {b}", "> "], None),
+        ([f"time: set from the network, within"], "date\r"),
+        ([f"network time: {a} and {b} agree:", "ms", "from the network, authenticated", "> "], None),
+        # One that says nothing: the other one's answer alone does not make the first time, and is said.
+        serve(("normal", "mute")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} mute", 10),
+        ([], "date\r"), ([f"network time: only {a} answered", "> "], None),
+        # Two that do not agree: nothing moves.
+        serve(("normal", "normal:3600000")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {b} normal", 6),
+        ([], "date\r"), (["the two disagree, so nothing moves", "> "], None),
+        # DENY: that one is not asked again.
+        serve(("deny", "normal")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ntp {a} deny", 6),
+        ([], "date\r"), ([f"{a} asked us to stop", "> "], None),
+        # Another server named for the time is not followed.
+        serve(("normal", "other-server")),
+        ([], "date auto\r"), (["asked for now", "> "], None), seen(f"ke {b} other-server", 6),
+        ([], "date\r"), ([f"{b} refused: it named another server", "> "], None),
+        ([], "date network off\r"), (["network time is off", "> "], "date\r"), (["network time: off", "> "], None),
+    ]
+    text, problem = "", None
+    try:
+        with open(log, "wb") as out:
+            booted[0] = time.monotonic()
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        for server in servers:
+            server.close()
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    for once in (f"time: asking {a}, {b}", "time: set from the network, within"):
+        if text.count(once) != 1:
+            problems.append(f"the boot log says '{once}' {text.count(once)} times, not once")
     problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
     if not problems:
         os.remove(disk)
@@ -15208,6 +15358,7 @@ def full_machines():
         tls_machine("speed"),
         tls_machine("history"),
         tls_machine("redirect"),
+        time_machine(),
         full_cards_machine(),
         full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),

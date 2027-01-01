@@ -185,7 +185,8 @@ fn why(refusal: &Refusal) -> Why {
 fn config() -> Result<Config, Refusal> {
     #[cfg(feature = "test-image")]
     {
-        nacre_rt::println!("time: TEST IMAGE: {}", core::hint::black_box(MARKER));
+        // Kept in the image, which `kernel/build.rs` reads for it; the program prints nothing: it has no console.
+        core::hint::black_box(MARKER);
         Config::with_test_roots(&[core::hint::black_box(TEST_ROOT)], fill, Arc::new(Wall))
     }
     #[cfg(not(feature = "test-image"))]
