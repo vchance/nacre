@@ -247,15 +247,15 @@ pub mod shell {
     /// much memory. What it has beyond [`PAGES`] is for programs that were
     /// asked for with `--mem`.
     pub const WITH_MORE: u64 = 1 << 13;
-    /// The shell holds the wall clock, `READ | WRITE`, in [`TLS_CLOCK`], in any kernel with a shell: it reads it for `date` and, typed at its
+    /// The shell holds the wall clock, `READ | WRITE`, in [`CLOCK`], in any kernel with a shell: it reads it for `date` and, typed at its
     /// console, sets it for `date set` (`docs/design-tls.md` 7). No program it starts is given it; `tls` is lent a `READ` copy.
     pub const WITH_CLOCK: u64 = 1 << 14;
     /// Pages of the shell's budget, its own use included.
     pub const PAGES: usize = 4096;
     pub const PAGES_MORE: usize = 16384;
     pub const TLS_ENTROPY: u64 = 34;
-    pub const TLS_CLOCK: u64 = 35;
-    const _: () = assert!(TLS_CLOCK < abi::BUDGET_SLOT as u64 + 5 && TLS_ENTROPY > OFF_ANSWER);
+    pub const CLOCK: u64 = 35;
+    const _: () = assert!(CLOCK < abi::BUDGET_SLOT as u64 + 5 && TLS_ENTROPY > OFF_ANSWER);
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }
