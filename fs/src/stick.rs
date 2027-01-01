@@ -1,17 +1,4 @@
-//! The program that makes a stick (`docs/design-pear            let label = match volume.label() {
-                Ok(label) => label.map(|l| plain(&blank(&l))).unwrap_or_default(),
-                Err(e) => {
-                    out.unreadable.get_or_insert_with(|| format!("the label of the volume at block {start} does not read ({e})"));
-                    return;
-                }
-            };
-            let names = match volume.root_names() {
-                Ok(names) => names,
-                Err(e) => {
-                    out.unreadable.get_or_insert_with(|| format!("the top of the volume at block {start} does not read ({e})"));
-                    return;
-                }
-            };-sticks.md` 7): a GPT
+//! The program that makes a stick (`docs/design-pearl-sticks.md` 7): a GPT
 //! with a FAT32 boot partition and a Pearl partition holding a formatted pool.
 //!
 //! It runs on another computer, never on Nacre. It erases what is on its
@@ -336,8 +323,20 @@ fn look_fat(disk: &mut Disk, start: u64, blocks: u64, must: bool, out: &mut Cont
     }
     match Volume::open(Part { disk, start, blocks }) {
         Ok(mut volume) => {
-            let label = volume.label().ok().flatten().map(|l| blank(&l)).unwrap_or_default();
-            let names = volume.root_names().unwrap_or_default();
+            let label = match volume.label() {
+                Ok(label) => label.map(|l| plain(&blank(&l))).unwrap_or_default(),
+                Err(e) => {
+                    out.unreadable.get_or_insert_with(|| format!("the label of the volume at block {start} does not read ({e})"));
+                    return;
+                }
+            };
+            let names = match volume.root_names() {
+                Ok(names) => names,
+                Err(e) => {
+                    out.unreadable.get_or_insert_with(|| format!("the top of the volume at block {start} does not read ({e})"));
+                    return;
+                }
+            };
             let boot = names.iter().any(|n| n == b"EFI        " || n == b"NACRE   CFG");
             out.lines.push(format!(
                 "    a FAT32 volume, label \"{label}\", {} names at its top{}",
