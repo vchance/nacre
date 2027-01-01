@@ -36,7 +36,7 @@ use wasmtime::{AsContextMut, Error, Result, StoreContextMut};
 
 use crate::cli::Ended;
 use crate::tree::{Desc, MOST_FOLDERS, Tree, Want};
-pub use crate::volume::{Entry, Errno, MOST_OPEN, Root, STEP, Stat, Volume};
+use crate::volume::{Errno, Root, STEP, Stat, Volume};
 
 /// The most entries a directory stream gives at once.
 const MOST_ENTRIES: usize = 64;
