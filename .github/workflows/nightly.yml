@@ -84,6 +84,9 @@ jobs:
     timeout-minutes: 345
     strategy:
       fail-fast: false
+      # About 20 jobs run at once for the whole account. This run has 67, and with no limit it held every place for
+      # most of an hour while pull requests waited. 5 here and 6 in `fuzz` leave at least 7 free.
+      max-parallel: 5
       matrix:
         # 20 shards: the 20 in the name and in the step is this list's length.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
@@ -138,6 +141,8 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # Room for pull requests: see `miri-tb`.
+      max-parallel: 6
       matrix:
         target: [blk_vector, cdc_ncm, console, console_stream, dmar, elf, fat_volume, files, files_damage, files_grant, fs, group, igb_device, igb_ring, liblist, linker, loader, net_dhcp, net_dns, net_frame, net_proto, net_tcp, nts_ke, nts_ntp, pci, policies, policy, ports, posix_path, ring, start, stick_put, stick_server, syscall, tls_chain, tls_records, tls_session, tls_wire, translations, usb_control_filter, usb_descriptors, usbstor_answers, vnet_used, xhci_events]
     env:
