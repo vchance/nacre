@@ -10732,8 +10732,8 @@ def std_stick_case(elf):
 
 def limits_case(elf, large):
     """The limits on a program file and on `--mem`, on a machine where the
-    shell has 16 MiB and, `large`, on one where it has 64
-    (docs/filesystem-service.md, "The shell's memory"). `full8` is `check`
+    shell has 16 MiB and, `large`, on one of 1 GiB where it has half of what is
+    free (docs/filesystem-service.md, "The shell's memory"). `full8` is `check`
     with zeros after it, 8 MiB in all: what the loader does not read."""
     most = elf + bytes((8 << 20) - len(elf))
     # A program that takes plugins, past the 4 MiB of a library, under two paths.
@@ -10768,18 +10768,21 @@ def limits_case(elf, large):
                 (["start it? y/n "], "y\r"),
                 # The owner's decision of 2027-01-01: the memory of a file the person has said yes to counts as asked for, as `--mem` does, so it starts.
                 ([posix_said(4, "check", 0), "> "], "run --mem 57M /bin/check\r"),
-                (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
-                ([posix_said(5, "check", 0), "> "], "run --mem 48M /bin/check heap 40000\r"),
+                ([posix_said(5, "check", 0), "> "], "run --mem 2T /bin/check\r"),
+                (["not a size; --mem 8M, 512K or 2G, 64K at the least", "> "], "run --mem 48M /bin/check heap 40000\r"),
                 (["40000 KiB: got", posix_said(6, "check", 0), "> "], "run --mem 56M /bin/check\r"),
-                ([posix_said(7, "check", 0), "> "], "run --mem 56M /bin/full8\r"),
-                # A program's file of 8 MiB, held while it starts, and 56 more are not in 64.
-                (["no room to start it", "MiB of the shell's memory is free now", "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(8, "check", 1), "> "], None),
+                # More than half of 1 GiB: more than the shell has.
+                ([posix_said(7, "check", 0), "> "], "run --mem 1G /bin/check\r"),
+                (["no room to start it", "MiB of the shell's memory is free now, of ", "> "], "run --mem 200M /bin/full8\r"),
+                ([posix_said(8, "full8", 0), "> "], "run /bin/check heap 4096\r"),
+                (["4096 KiB: no memory", posix_said(9, "check", 1), "> "], None),
             ]
         else:
             script += [
                 (["no room to start it", "MiB of the shell's memory is free now", "> "], "run --mem 57M /bin/check\r"),
-                (["not a size; --mem 8M, from 64K to 56M", "> "], "run --mem 17M /bin/check\r"),
+                # The shell of a small machine is as it was: 16 MiB.
+                (["no room to start it", "MiB of the shell's memory is free now, of 16 MiB", "> "], "run --mem 2T /bin/check\r"),
+                (["not a size; --mem 8M, 512K or 2G", "> "], "run --mem 17M /bin/check\r"),
                 (["no room to start it", "MiB of the shell's memory is free now", "> "], "run --mem 4M /bin/check heap 2048\r"),
                 (["2048 KiB: got", posix_said(3, "check", 0), "> "], None),
             ]
@@ -10787,6 +10790,92 @@ def limits_case(elf, large):
 
     files = {"bin/check": elf, "bin/full8": most, "bin/over": most + b"\0", "bin/lua": lua, "bin/other": lua,
              "lib/vector.so": plugin_so("vector"), "etc/large.toml": policy}
+    return files, script_of
+
+
+def limits_gigabytes_case(elf):
+    """On 4 GiB the shell has half of what is free: a program writes 1 GiB of its own and ends, and the memory comes back; what is asked
+    beyond the shell's memory is refused, and so is the second of two that do not fit together (nothing is overcommitted)."""
+
+    def script_of(said):
+        at = {}
+
+        def mark(name, want=None):
+            def seen():
+                if want is not None and want not in said():
+                    return False
+                at[name] = time.monotonic()
+                return True
+            return ([], ("wait", seen))
+
+        def times():
+            print(f"gigabytes: from the line typed to 1 GiB written {at['used'] - at['typed']:.2f} s, "
+                  f"from there to the program gone {at['gone'] - at['used']:.2f} s (host, TCG)", flush=True)
+            return True
+
+        no_room = ["no room to start it", "MiB of the shell's memory is free now, of ", "> "]
+        return [
+            (["nacre shell; type help", "> "], "stats\r"),
+            (["memory for programs: ", "> "], "run --mem 1200M /bin/check use 1024\r"),
+            mark("typed"),
+            mark("used", "startcheck: used 1024 MiB: ok"),
+            mark("gone", "1 check exited with code 0"),
+            ([posix_said(1, "check", 0), "> "], "stats\r"),
+            ([], ("wait", times)),
+            (["memory for programs: ", "> "], "run --mem 3G /bin/check\r"),
+            (no_room, "run --mem 1G /bin/check wait\r"),
+            ([], ("wait", lambda: "startcheck: waiting" in said())),
+            ([], "\x1d"),
+            (["console taken back: 2 is still running", "> "], "run --mem 1G /bin/check\r"),
+            (no_room, "run --mem 800M /bin/check use 700\r"),
+            (["startcheck: used 700 MiB: ok", posix_said(3, "check", 0), "> "], "run /bin/check\r"),
+            ([posix_said(4, "check", 0), "> "], "end 2\r"),
+            (["ended 2", "> "], "stats\r"),
+            (["programs: 4 started, 4 ended", "memory for programs: ", "> "], None),
+        ]
+
+    return {"bin/check": elf}, script_of
+
+
+def limits_gigabytes_wrong(text):
+    """What the shell said of its memory: the same free at the start, after the gigabyte and at the end."""
+    said = [(int(all), int(free)) for all, free in re.findall(r"memory for programs: (\d+) MiB, (\d+) MiB free now", text)]
+    if len(said) != 3 or said[0][0] < 1800 or any(abs(free - said[0][1]) > 2 for _, free in said):
+        return [f"the shell's memory and what is free of it: {said}: wanted 1800 MiB or more, and the same free three times"]
+    return []
+
+
+# MEASURE (temporary, not to be merged): what the translator takes for inputs of 1 to 3.6 MiB.
+def measure_translate_case(elf):
+    folder = os.environ["W1_DIR"]
+    made = lambda n: translate_components.component([translate_components.work(i, 12) for i in range(n)])
+    files = {"bin/translate": elf, "in/M1.WSM": made(3600), "in/M18.WSM": made(6500), "in/M30.WSM": made(10800)}
+    for tool in ("hexyl", "jaq"):
+        with open(os.path.join(folder, "tools", tool + ".wasm"), "rb") as f:
+            files[f"in/{tool}.wasm"] = f.read()
+    names = [name[3:] for name in files if name.startswith("in/")]
+    print("measure: " + ", ".join(f"{name} {len(files['in/' + name])}" for name in names), flush=True)
+
+    def script_of(said):
+        def command(name, factor):
+            def typed(text):
+                if factor is None:
+                    memory = 1900
+                else:
+                    peaks = re.findall(r"measured \d+ KiB input, [^\r\n]*?(\d+) KiB of heap", text)
+                    memory = max(8, int(int(peaks[-1]) * factor / 1024) + 8) if peaks else 1900
+                print(f"measure: {name} with {memory}M", flush=True)
+                return f"run --mem {memory}M --input /in/{name} --output /out/{name} /bin/translate\r"
+            return typed
+
+        script, expected = [], ["nacre shell; type help", "> "]
+        for name in names:
+            for factor in (None, 1.0, 1.2, 1.4, 1.7, 2.2):
+                script.append((expected, command(name, factor)))
+                expected = ["translate exited with code ", "> "]
+        script.append((expected, None))
+        return script
+
     return files, script_of
 
 
@@ -10892,6 +10981,7 @@ def posix_output_more_case(elf):
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
+               "limits-gigabytes": limits_gigabytes_case, "measure": measure_translate_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case, "translate-module": translate_module_case}
 
 
@@ -10918,16 +11008,25 @@ def with_memory(machine, memory):
 
 
 def limits_large_machine():
-    return with_memory(posix_machine("limits-large", "as x86-full-posix-limits, where the shell has 64 MiB"), "1G")
+    return with_memory(posix_machine("limits-large", "as x86-full-posix-limits, on 1 GiB, where the shell has half of what is free"), "1G")
+
+
+def limits_gigabytes_machine():
+    note = "on 4 GiB a program writes 1 GiB of its own and ends, and the memory comes back; what does not fit is refused"
+    return dict(with_memory(posix_machine("limits-gigabytes", note), "4G"), timeout=900)
+
+
+def measure_translate_machine():
+    return dict(with_memory(posix_machine("measure", "MEASURE"), "4G"), name="x86-full-measure-translate", timeout=3000, wasm=True, tools=True)
 
 
 def limits_restart_machine():
     """The most that is reserved at once: the file service's 64 MiB, the
-    shell's 64 with a program of 48 in it, and then a driver (`vnet`) ended and
-    started again."""
+    shell's half of what is free with a program in it that takes nearly all of
+    it, and then a driver (`vnet`) ended and started again."""
     machine = with_memory(shell_restart_machine("vnet"), "1G")
     return dict(machine, name="x86-full-limits-restart", runner=run_limits_restart,
-                note="a program of 48 MiB stays while `vnet` faults and is restarted, on 1 GiB")
+                note="a program of 440 MiB, nearly all the shell has, stays while `vnet` faults and is restarted, on 1 GiB")
 
 
 def run_limits_restart(machine, name, log, timeout):
@@ -10944,11 +11043,12 @@ def run_limits_restart(machine, name, log, timeout):
     at = f"http://10.0.2.2:{web.port}"
     problems = []
     script = [
-        (["nacre shell; type help", "> "], "run --mem 48M /bin/check wait\r"),
+        (["nacre shell; type help", "> "], "run --mem 440M /bin/check wait\r"),
         # The whole line: `type_script` also takes it with other text between its letters.
         ([], ("wait", lambda: "startcheck: waiting" in log_text(log))),
         ([], "\x1d"),
-        (["console taken back: 1 is still running", "> "], "lookup crash-vnet-1.test\r"),
+        (["console taken back: 1 is still running", "> "], "stats\r"),
+        (["memory for programs: ", "> "], "lookup crash-vnet-1.test\r"),
         (["there is no such name", "> "], None),
         ([], ("wait", lambda: "root: vnet restarted (instance 1," in log_text(log))),
         ([], ("wait", lambda: "root: net rewired" in log_text(log))),
@@ -10975,11 +11075,13 @@ def run_limits_restart(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
-    for wanted in ("root: the file service has 64 MiB", "root: the shell has 64 MiB"):
-        if wanted not in text:
-            problems.append(f"no '{wanted}'")
+    if "root: the file service has 64 MiB" not in text:
+        problems.append("no 'root: the file service has 64 MiB'")
+    said = re.search(r"memory for programs: (\d+) MiB, (\d+) MiB free now", text)
+    if not said or int(said[1]) < 450 or int(said[2]) > 40:
+        problems.append(f"the shell's memory with the program in it: {said and said.groups()}: wanted 450 MiB or more, and 40 or less free")
     if "programs: 2 started, 1 ended, 0 refused" not in text:
-        problems.append("the program of 48 MiB did not stay")
+        problems.append("the program of 440 MiB did not stay")
     free = re.search(r"^(\d+) MiB free", text, re.MULTILINE)
     machine["bench_note"] = f"{free and free.group(1)} MiB free of {machine['ram']} at boot"
     problems += check_memory(text, machine["ram"]) + host_check(disk)
@@ -11199,7 +11301,7 @@ def run_posix(machine, name, log, timeout):
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module", "measure"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -11285,6 +11387,10 @@ def run_posix(machine, name, log, timeout):
             problems.append("the kernel did not count one recovered fault in the exit line of `late`: the copy did not fault")
     if what == "std-files-drv":
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
+    if what == "limits-gigabytes":
+        problems += limits_gigabytes_wrong(text)
+    if what == "measure":
+        print("\n".join(re.findall(r"(?:translate: measured|translate exited|translate: the memory|translate: too little|no room)[^\r\n]*", text)), flush=True)
     if what == "translate":
         for name, (_, compiled) in translate_direct_inputs().items():
             if name not in TRANSLATE_REFUSED:
@@ -22216,6 +22322,8 @@ def main():
         dict(posix_machine("limits", "a program file of 8 MiB, and `--mem` where the shell has 16 MiB"), c=True),
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),
+        dict(limits_gigabytes_machine(), c=True),
+        measure_translate_machine(),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),

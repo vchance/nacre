@@ -61,7 +61,7 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
 /// And where there are both.
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
-run --mem 8M </path> with that much memory, not 2 MiB; 56M at most
+run --mem 8M </path> with that much memory, not 2 MiB (K, M or G)
 run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
 run --space 128M ... </path>  and each run may store that much, not 64M
@@ -295,12 +295,32 @@ fn library<'a>(words: &mut Words<'a>) -> Result<LibraryCommand<'a>, ParseError> 
 
 /// The least and the most `--mem` may ask for.
 pub const MEM_LEAST: u64 = 64 << 10;
-/// The shell's own budget, which a program's comes out of, is 16 MiB, or 64 on
-/// a machine with much memory. What the shell holds comes out of it too, the
-/// program's file while it starts among it: 56 MiB leaves room for a file of a few
-/// MiB (52 with `--input` and `--output`), though a very small program could have
-/// had a little more. What cannot be given now, the start says.
-pub const MEM_MOST: u64 = 56 << 20;
+/// The most `--mem` is read as: a guard against a number that means nothing. What
+/// this computer has is the shell's budget ([`pool_pages`]), and a start that
+/// asks for more than is free says how much there is.
+pub const MEM_MOST: u64 = 1 << 40;
+
+/// Below this much free at the start (512 MiB, in pages) the shell has the least.
+const POOL_FROM: usize = 512 << 8;
+/// What is always left free beside the shell's budget on a larger machine (in
+/// pages): the file service's 64 MiB, and 384 MiB for drivers, the network,
+/// programs of the system, restarts and what the kernel takes as they run.
+pub const POOL_LEAVES: usize = (64 + 384) << 8;
+/// The budget is a multiple of this: 2 MiB, a large page.
+const POOL_STEP: usize = 512;
+
+/// Pages of the shell's budget, which every program it starts is paid from, on a
+/// computer with `free` pages when it starts: `least` under 512 MiB free, and
+/// else half of what is free, but never so much that under [`POOL_LEAVES`] is
+/// left (64 MiB at 512 MiB free, half from 896 MiB free up).
+pub const fn pool_pages(free: usize, least: usize) -> usize {
+    if free < POOL_FROM {
+        return least;
+    }
+    let (half, spare) = (free / 2, free - POOL_LEAVES);
+    let pool = if half < spare { half } else { spare };
+    pool / POOL_STEP * POOL_STEP
+}
 /// The most a policy file's `memory` gives: more is asked for by the person,
 /// with `--mem`.
 pub const POLICY_MEM_MOST: u64 = 16 << 20;
@@ -356,11 +376,12 @@ pub fn words(text: &str) -> impl Iterator<Item = &str> {
     core::iter::from_fn(move || words.name().ok().flatten())
 }
 
-/// `8M`, `512K` or a number of bytes.
+/// `8M`, `512K`, `2G` or a number of bytes.
 fn size(word: &str) -> Option<u64> {
     let (digits, unit) = match word.as_bytes().last()? {
         b'K' | b'k' => (&word[..word.len() - 1], 1 << 10),
         b'M' | b'm' => (&word[..word.len() - 1], 1 << 20),
+        b'G' | b'g' => (&word[..word.len() - 1], 1 << 30),
         _ => (word, 1),
     };
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -917,7 +938,7 @@ impl ParseError {
             ParseError::Dashes => "--read, --write, --policy and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
-            ParseError::Size => "not a size; --mem 8M, from 64K to 56M",
+            ParseError::Size => "not a size; --mem 8M, 512K or 2G, 64K at the least",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (the year 1970 to 2261)",
             ParseError::Server => "not two different server names; date server time.example nts.example, or date server default",
             ParseError::Zone => "not a zone; date zone +01:00, -05:30, utc or none",
@@ -1404,8 +1425,9 @@ pub trait System: Write {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str));
     /// Starts a program and returns its number.
     fn run(&mut self, name: &str) -> Result<u32, RunError>;
-    /// The memory the shell could give now, in MiB, said with a start that it had no room for; none where nobody can tell.
-    fn free_mib(&mut self) -> Option<usize> {
+    /// The memory the shell could give now and what it has in all, in MiB, said with a start that it had no room for; none where
+    /// nobody can tell.
+    fn free_mib(&mut self) -> Option<(usize, usize)> {
         None
     }
 
@@ -1714,12 +1736,12 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
     }
 }
 
-/// What follows a refusal for memory: how much there is, and what else is paid for out of it.
-pub struct FreeNow(pub usize);
+/// What follows a refusal for memory: how much there is, of how much, and what else is paid for out of it (both in MiB).
+pub struct FreeNow(pub usize, pub usize);
 
 impl core::fmt::Display for FreeNow {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, ". {} MiB of the shell's memory is free now: running programs, the program's file, --input and --output come out of the same memory", self.0)
+        write!(f, ". {} MiB of the shell's memory is free now, of {} MiB: running programs, the program's file, --input and --output come out of the same memory", self.0, self.1)
     }
 }
 
@@ -1727,9 +1749,9 @@ impl core::fmt::Display for FreeNow {
 fn not_started(system: &mut impl System, failed: Failure) -> core::fmt::Result {
     if let Failure::Said(why) = failed
         && why.starts_with("no room")
-        && let Some(free) = system.free_mib()
+        && let Some((free, all)) = system.free_mib()
     {
-        return complain(system, format_args!("{why}{}", FreeNow(free)));
+        return complain(system, format_args!("{why}{}", FreeNow(free, all)));
     }
     outcome(system, Err(failed))
 }

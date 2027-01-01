@@ -14,7 +14,7 @@ extern crate alloc;
 use alloc::borrow::Cow;
 use user::mapping::Spot;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use console::protocol::Then;
 use console::policy::Asked;
@@ -25,7 +25,7 @@ use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
-    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, CLOCK, ENTROPY, WITH_CLOCK, WITH_ENTROPY, WITH_FILES, WITH_MORE, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, CLOCK, ENTROPY, WITH_CLOCK, WITH_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{self, GRANT, SEND, SPEND};
 use nacre_linker::{Joined, Library, Unjoined, Wiring, wire};
@@ -72,6 +72,16 @@ use user::stick::wiring::SHELL as STICK;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
 const PAGES: usize = 512;
+/// The pages of the budget the shell was given, as its argument says: every
+/// program it starts is paid from it.
+static POOL: AtomicUsize = AtomicUsize::new(user::link::shell::PAGES);
+fn pool() -> usize {
+    POOL.load(Relaxed)
+}
+/// What follows a refusal for memory, with the numbers of now.
+fn free_now() -> FreeNow {
+    FreeNow(free_pages() / 256, pool() / 256)
+}
 /// The most programs running at once.
 const RUNNING: usize = 8;
 /// The most in a kernel with the USB programs, which leave that many of the
@@ -387,15 +397,15 @@ struct OnStick {
 }
 
 /// What is said when the shell cannot pay for a start.
-const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the shell's memory: 16 MiB, or 64 on a machine with much), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM: &str = "no room to start it: there is not enough memory (--mem comes out of the memory the shell has for programs), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said when a component that was given no `--mem` cannot be paid for: the 8 MiB is the shell's choice, not the person's.
-const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB (for a large one, 2 MiB more than the least it needs: 4 MiB and nine tenths of its file) when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the shell's memory: 16 MiB, or 64 on a machine with much; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
+const NO_ROOM_COMPONENT: &str = "no room to start it: a WebAssembly program is given 8 MiB (for a large one, 2 MiB more than the least it needs: 4 MiB and nine tenths of its file) when nothing says its memory (no --mem, and none in a policy file), and either this shell does not have that much left (it comes out of the memory the shell has for programs; end a program, or wait for one to end), or the shell has used its share of domains and threads (each program it starts has one domain and four threads)";
 /// What is said on a machine with much when a program that was not asked for would be paid from what is kept.
-const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (64K to 56M; a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
+const NOT_ASKED: &str = "no room to start it: the memory this shell has for programs not asked for with --mem is taken; with --mem it may have more (a policy file's memory counts as asked for once you have allowed that file, and it names at most 16M)";
 
 /// The most pages the shell could give at once, found by taking and giving back: no call says what is free.
 fn free_pages() -> usize {
-    let (mut least, mut most) = (0, user::link::shell::PAGES_MORE);
+    let (mut least, mut most) = (0, pool());
     while least < most {
         let middle = (least + most).div_ceil(2);
         match split(BUDGET, middle) {
@@ -426,7 +436,9 @@ fn free_places() -> usize {
 }
 
 /// Whether the shell can still have `heap` pages for itself beside the `pages`
-/// of a program: both are taken and given back at once.
+/// of a program: both are taken and given back at once. The program's are split
+/// off as a budget and not allocated, which would clear them all, gigabytes of
+/// them for a large `--mem`.
 fn room_for(heap: usize, pages: usize) -> bool {
     // And what the heap's objects take beside their pages.
     let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
@@ -434,9 +446,9 @@ fn room_for(heap: usize, pages: usize) -> bool {
     if pages == 0 {
         return user::delete(ours).is_ok();
     }
-    let theirs = user::allocate(pages);
+    let theirs = split(BUDGET, pages);
     let _ = user::delete(ours);
-    theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
+    theirs.is_ok_and(|theirs| delete(theirs).is_ok())
 }
 
 /// What is said when no address is found for a library.
@@ -595,6 +607,14 @@ struct Jobs {
 impl Write for Jobs {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.out.write_str(s)
+    }
+}
+
+impl Jobs {
+    /// The numbers of this computer, for `help` and `stats`.
+    fn say_memory(&mut self) -> fmt::Result {
+        let (all, free) = (pool() / 256, free_pages() / 256);
+        writeln!(self, "memory for programs: {all} MiB, {free} MiB free now; --mem takes up to what is free")
     }
 }
 
@@ -1197,9 +1217,9 @@ impl Jobs {
         // that was not asked for starts only if what is kept and not yet taken
         // would still be free beside it. The check gives everything back.
         self.kept_back = false;
-        if start.asked == 0 && self.argument & WITH_MORE != 0 {
+        if start.asked == 0 && pool() > user::link::shell::PAGES {
             let used: usize = self.jobs.iter().flatten().map(|job| job.asked).sum();
-            let kept = (user::link::shell::PAGES_MORE - user::link::shell::PAGES).saturating_sub(used);
+            let kept = (pool() - user::link::shell::PAGES).saturating_sub(used);
             match split(BUDGET, kept + start.pages) {
                 Ok(both) => {
                     let _ = delete(both);
@@ -2021,7 +2041,7 @@ impl Jobs {
             console::policy::resolve(typed, &mut at).map_err(Refusal::Said)?;
             let file = match storage::read_input(at.trim_start_matches('/'), FILES, interrupt, INPUT_AT, INPUT_MOST as u64) {
                 Ok(file) => file,
-                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256)))),
+                Err(Refusal::Said("no room to read it")) => return Err(self.cannot(format_args!("{no_room}{}", free_now()))),
                 Err(Refusal::Said(why)) => return Err(self.cannot(format_args!("--input {typed}: {why}"))),
                 Err(other) => return Err(other),
             };
@@ -2061,11 +2081,11 @@ impl Jobs {
         }
         let bytes = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
         let Ok(memory) = user::allocate(bytes.div_ceil(4096)) else {
-            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
+            return Err(self.cannot(format_args!("{no_room}{}", free_now())));
         };
         if user::map(memory, OUTPUT_AT.at(bytes)).is_err() {
             let _ = delete(memory);
-            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
+            return Err(self.cannot(format_args!("{no_room}{}", free_now())));
         }
         // SAFETY: the object is mapped writable there, and nothing else touches it before the program has it. The size of the whole
         // object is what the program reads first: its room is that less 8, and the word is above any length it may give, so that a
@@ -2075,7 +2095,7 @@ impl Jobs {
         let kept = derive(memory, rights::READ | rights::WRITE, 0);
         let _ = delete(memory);
         let Ok(kept) = kept else {
-            return Err(self.cannot(format_args!("{no_room}{}", FreeNow(free_pages() / 256))));
+            return Err(self.cannot(format_args!("{no_room}{}", free_now())));
         };
         self.next_io.1 = Some(at.clone());
         *output = Some(Output { memory: kept, path: at });
@@ -2680,7 +2700,8 @@ impl System for Jobs {
             return writeln!(self, "{FILES_OFF}");
         }
         let argument = self.argument;
-        say_files(self, argument)
+        say_files(self, argument)?;
+        self.say_memory()
     }
 
     fn off(&mut self) -> Result<(), Refusal> {
@@ -2752,8 +2773,8 @@ impl System for Jobs {
         self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None, console: true })
     }
 
-    fn free_mib(&mut self) -> Option<usize> {
-        Some(free_pages() / 256)
+    fn free_mib(&mut self) -> Option<(usize, usize)> {
+        Some((free_pages() / 256, pool() / 256))
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
@@ -2890,7 +2911,7 @@ impl System for Jobs {
                         // and that counts as if it had been typed (`launch_file`). What was said, less than that, is refused below.
                         // The least `--mem` for this file (`component_least`); the file itself is the shell's and not in it.
                         let least = component_least(file.bytes);
-                        let total = (if shell.argument & WITH_MORE != 0 { user::link::shell::PAGES_MORE } else { user::link::shell::PAGES }) * 4096;
+                        let total = pool() * 4096;
                         if launch.mem.is_none() {
                             // Said nothing: 2 MiB over what the line gives (`component_least` before its floor), and not less than 8 MiB (hexyl keeps its 8 MiB; jaq, 6.5 MiB, gets 12 MiB, with 2
                             // over the 10 that `component_least` gives and 3 over the 9 it needed when measured), but not more than the shell has left
@@ -2921,13 +2942,13 @@ impl System for Jobs {
                             )));
                         }
                         // The shell holds the file, and the runner runs it where it lies (no second copy): the file, the runner's own file and start
-                        // (`RUNNER_START`) and the least `--mem` are all read out of what the shell has in all, 16 MiB, or 64 on a machine with
-                        // much (`WITH_MORE`). A program that cannot be held even when nothing else runs is not waited for.
+                        // (`RUNNER_START`) and the least `--mem` are all read out of what the shell has in all (`pool`). A program that
+                        // cannot be held even when nothing else runs is not waited for.
                         let holds = file.bytes + RUNNER_START + least;
                         if holds > total {
                             return Err(shell.cannot(format_args!(
                                 "this computer has too little memory to run this WebAssembly program: its {} bytes are held by the shell, with {} KiB more for the runner's own file and its start and at least {} KiB of --mem for the program, \
-                                 at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB)",
+                                 at least {} KiB in all, and the shell has {} MiB (a computer with 512 MiB of memory free when it starts gives the shell 64 MiB or more)",
                                 file.bytes,
                                 RUNNER_START >> 10,
                                 least >> 10,
@@ -3411,6 +3432,7 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
         writeln!(self, "console take-backs: {taken_back}")?;
+        self.say_memory()?;
         let (sealed, refused) = (self.sealed, self.write_refused);
         writeln!(self, "compiled programs sealed: {sealed}, writes refused: {refused}")?;
         // What is left of this program's own table of capabilities: what each helper the shell starts must give back (`translate`, `wasm_run.rs`).
@@ -3570,6 +3592,7 @@ fn say_files(out: &mut impl Write, argument: u64) -> core::fmt::Result {
 user::program!(main);
 
 fn main(argument: usize) {
+    POOL.store(argument >> user::link::shell::POOL_SHIFT, Relaxed);
     let mut jobs = match setup(argument as u64) {
         Ok(jobs) => jobs,
         Err(error) => {

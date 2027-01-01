@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use core::fmt::Write;
 
-use console::shell::{At, Failure as Refusal, FreeNow, Launch};
+use console::shell::{At, Failure as Refusal, Launch};
 use console::volume::name as volume_name;
 use nacre_linker::list::{Hash, hash, hex, printable, unhex};
 use nacre_linker::translations::{COPY_MOST, hint};
@@ -269,7 +269,7 @@ impl Jobs {
         }
         // A memory the shell cannot give is said before the file is translated, not after: the run would end in this.
         if !super::room_for(0, *pages) {
-            return Err(self.cannot(format_args!("no room to start it with that memory{}", FreeNow(super::free_pages() / 256))));
+            return Err(self.cannot(format_args!("no room to start it with that memory{}", super::free_now())));
         }
         let name = hint(At::typed(launch.program).path.rsplit('/').next().unwrap_or("?"));
         Ok(Plain { wasm: hash(image), name, bytes: image.len(), memory, component })

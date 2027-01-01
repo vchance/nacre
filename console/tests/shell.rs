@@ -635,12 +635,17 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run --mem"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --mem 8M"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --mem 1 /x"), Err(ParseError::Size));
-    assert_eq!(parse(b"run --mem 2000M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem M /x"), Err(ParseError::Size));
+    assert_eq!(parse(b"run --mem G /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem +8M /x"), Err(ParseError::Size));
-    // More than ever starts.
-    assert_eq!(parse(b"run --mem 56M /x"), launch("/x", "", Some(56 << 20)));
-    assert_eq!(parse(b"run --mem 57M /x"), Err(ParseError::Size));
+    // What this machine has is the start's to say, not the words'.
+    assert_eq!(parse(b"run --mem 57M /x"), launch("/x", "", Some(57 << 20)));
+    assert_eq!(parse(b"run --mem 2000M /x"), launch("/x", "", Some(2000 << 20)));
+    assert_eq!(parse(b"run --mem 1G /x"), launch("/x", "", Some(1 << 30)));
+    assert_eq!(parse(b"run --mem 3g /x"), launch("/x", "", Some(3 << 30)));
+    assert_eq!(parse(b"run --mem 1024G /x"), launch("/x", "", Some(1 << 40)));
+    assert_eq!(parse(b"run --mem 1025G /x"), Err(ParseError::Size));
+    assert_eq!(parse(b"run --mem 18446744073709551615G /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem 8M --mem 8M /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run --wrote /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run --write /x"), Err(ParseError::Missing));
@@ -1053,4 +1058,28 @@ fn the_generator_is_for_programs_a_person_runs_and_not_the_translator() {
     assert!(!given(false, true, true));
     assert!(!given(true, false, true));
     assert!(!given(true, true, false));
+}
+
+#[test]
+fn the_memory_for_programs_grows_with_what_is_free() {
+    use console::shell::{POOL_LEAVES, pool_pages};
+    const LEAST: usize = 4096;
+    let mib = |mib: usize| mib << 8;
+    let pool = |free| pool_pages(mib(free), LEAST) >> 8;
+    // Under 512 MiB free nothing changes.
+    assert_eq!(pool_pages(0, LEAST), LEAST);
+    assert_eq!(pool_pages(mib(512) - 1, LEAST), LEAST);
+    // At 512 MiB the 64 MiB of before, then all that is beside 448 MiB, and half from 896 MiB up.
+    assert_eq!(pool(512), 64);
+    assert_eq!(pool(600), 152);
+    assert_eq!(pool(896), 448);
+    assert_eq!(pool(940), 470);
+    for (gib, want) in [(1, 512), (2, 1024), (4, 2048), (8, 4096), (16, 8192), (64, 32768)] {
+        assert_eq!(pool(gib * 1024), want, "{gib} GiB");
+    }
+    // A multiple of 2 MiB, never under 64 MiB nor over half, and always enough left.
+    for free in (mib(512)..mib(5000)).step_by(997) {
+        let got = pool_pages(free, LEAST);
+        assert!(got % 512 == 0 && got >= mib(64) && got <= free / 2 && free - got >= POOL_LEAVES, "{free}");
+    }
 }

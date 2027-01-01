@@ -102,6 +102,8 @@ fn main() {
     let from = Instant::now();
     let compiled = compile(wasm).unwrap_or_else(|why| end(format_args!("the input cannot be compiled: {}", printable(&format!("{why:#}")))));
     let took = from.elapsed().as_millis();
+    // MEASURE (temporary): also where the result is too large.
+    println!("translate: measured {} KiB input, {} KiB output, {took} ms, {} KiB of heap at most", wasm.len() / 1024, compiled.len() / 1024, heap::peak().div_ceil(1024));
     if compiled.len() > sys::OUTPUT_MOST {
         end(format_args!("the compiled file has {} bytes, more than the output holds (4 MiB)", compiled.len()));
     }
