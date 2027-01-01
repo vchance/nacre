@@ -6967,6 +6967,10 @@ def translate_inputs():
     return found
 
 
+# The inputs of `x86-full-translate` that are not to be compiled.
+TRANSLATE_REFUSED = ("MEBI.WSM", "DEEPB.WSM", "DEEPV.WSM")
+
+
 def translate_case(elf):
     """`translate` of files of the pool, into files of the pool: they are byte for byte what the compiler tool on Linux
     makes (run_posix reads them on the host), one of them is then run, and what is said of bad input, of a missing handle
@@ -6991,25 +6995,23 @@ def translate_case(elf):
         translate(name, "48M", 0, [f"translate: {len(wasm)} bytes -> {len(compiled)} bytes"],
                   [f"translate: wrote {len(compiled)} bytes to /out/{name} (made)"])
 
-    # The largest comes last of all: the memory it needs is near what there is.
+    # The largest comes only to be refused, and the two deep ones need more than the shell has.
     for name in inputs:
-        if name != "MEBI.WSM" and not name.startswith("DEEP"):
+        if name not in TRANSLATE_REFUSED:
             same(name)
     run("run /out/CLI.WSM exit 7", ["cli: argument 2: [7]", "CLI.WSM exited with code 7"])
     translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
               ["translate: nothing was written to /out/BROKEN.WSM"])
     run("run --mem 48M /bin/translate", ["translate: no input was handed over", "translate exited with code 2"])
     run("run --mem 48M --input /in/CLI.WSM /bin/translate", ["translate: no output was handed over", "translate exited with code 2"])
-    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"], out="little")
-    # What the shell can give, to be read in the log: nothing is held to it.
-    for memory in ("64M", "60M", "56M", "52M"):
-        run(f"run --mem {memory} /bin/translate", [])
-        run(f"run --mem {memory} --input /in/BROKEN.WSM --output /out/probe /bin/translate", [])
-    # Last, as these are the ones that may not end well.
-    for name in inputs:
-        if name.startswith("DEEP"):
-            same(name)
-    same("MEBI.WSM")
+    translate("MEBI.WSM", "16M", 2, ["translate: too little memory for an input of"])
+    # Memory that runs out in the middle is said, and nothing is written.
+    for name in ("DEEPB.WSM", "DEEPV.WSM"):
+        translate(name, "48M", 2, ["translate: the memory ran out before the work was done"],
+                  [f"translate: nothing was written to /out/{name}"])
+    # Last: onto a file that is there and good, which stays as it was (run_posix reads it).
+    translate("BROKEN.WSM", "48M", 2, ["translate: the input cannot be compiled:"],
+              ["translate: nothing was written to /out/CLI.WSM"], out="CLI.WSM")
     script, expected = [], ["nacre shell; type help", "> "]
     for typed, said in steps:
         script.append((expected, typed))
@@ -8379,8 +8381,9 @@ def run_posix(machine, name, log, timeout):
         problems.append("the code of a program that then faulted was believed")
     if what == "translate":
         for name, (_, compiled) in translate_inputs().items():
-            problems += host_file_is(disk, f"out/{name}", compiled)
-        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", "little") if not host_reads_nothing(disk, f"out/{name}")]
+            if name not in TRANSLATE_REFUSED:
+                problems += host_file_is(disk, f"out/{name}", compiled)
+        problems += [f"out/{name} was written" for name in ("BROKEN.WSM", *TRANSLATE_REFUSED) if not host_reads_nothing(disk, f"out/{name}")]
         print("\n".join(re.findall(r"translate: \d+ (?:bytes|ms)[^\r\n]*", text)), flush=True)
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")

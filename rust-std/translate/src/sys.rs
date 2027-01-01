@@ -2,8 +2,6 @@
 //!
 //! - A system call, to use the two objects below: `std` offers none.
 //! - Mapping the input and the output, memory objects the parent handed over.
-//! - A stack of the program's own for the compiler, whose recursion goes with its input and is not bounded by the 512 KiB
-//!   a program is started with. Below it nothing is mapped, so running over it is a fault, not a write into the heap.
 //! - A count of the heap, which needs an allocator of its own around `std`'s.
 
 use core::arch::asm;
@@ -11,12 +9,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// The input is mapped, and the stack, somewhere in the 512 MiB from here, in program memory (from 0x4000_0000_0000,
+/// The input and the output are mapped somewhere in the 512 MiB from here, in program memory (from 0x4000_0000_0000,
 /// 512 GiB of it). A parent places image, stack and heap below 384 GiB and starts the mapping windows below 448 GiB
 /// (`loader::place`); what a program then puts in its windows is near their start.
 const INPUT_AT: usize = 0x4000_0000_0000 + (500 << 30);
 const OUTPUT_AT: usize = 0x4000_0000_0000 + (502 << 30);
-const STACK_AT: usize = 0x4000_0000_0000 + (501 << 30);
 
 /// A page's offset below 512 MiB, as random as where the heap starts, which the parent draws: a start block gives a
 /// program built with `std` no random bytes of its own. `which` gives each use other bits of it.
@@ -119,49 +116,6 @@ fn new_object(pages: usize) -> Option<u64> {
         }
     }
     None
-}
-
-/// Runs `work` on a stack of `pages` pages of its own; what it gives and the bytes of the stack it went down to. `None` if
-/// the program's budget does not pay for the stack.
-pub fn on_stack<R, F: FnOnce() -> R>(pages: usize, work: F) -> Option<(R, usize)> {
-    let slot = new_object(pages)?;
-    let bottom = STACK_AT + shift(2);
-    // SAFETY: maps new memory where nothing is, with nothing below it.
-    if unsafe { syscall(abi::call::MAP, slot, bottom as u64, 0) } != abi::status::OK {
-        return None;
-    }
-
-    struct Run<F, R> {
-        work: Option<F>,
-        out: Option<R>,
-    }
-    extern "C" fn enter<F: FnOnce() -> R, R>(run: *mut Run<F, R>) {
-        // SAFETY: `on_stack`'s own, which waits for this to return.
-        let run = unsafe { &mut *run };
-        run.out = run.work.take().map(|work| work());
-    }
-    let mut run = Run { work: Some(work), out: None };
-    let top = bottom + pages * 4096;
-    // SAFETY: the new stack is mapped, writable and aligned at its top, and used by nothing else. `r15`, which a call
-    // keeps, holds the old stack. A panic ends the program (`panic=abort`), so nothing unwinds across the change.
-    unsafe {
-        asm!(
-            "mov r15, rsp",
-            "mov rsp, {top}",
-            "call {enter}",
-            "mov rsp, r15",
-            top = in(reg) top,
-            enter = in(reg) enter::<F, R> as extern "C" fn(*mut Run<F, R>),
-            in("rdi") &raw mut run,
-            out("r15") _,
-            clobber_abi("C"),
-        );
-    }
-    // A new object is all zero: what is not is what was written.
-    // SAFETY: mapped above, and nothing runs on it any more.
-    let stack = unsafe { core::slice::from_raw_parts(bottom as *const u8, pages * 4096) };
-    let deepest = stack.len() - stack.iter().position(|&byte| byte != 0).unwrap_or(stack.len());
-    run.out.map(|out| (out, deepest))
 }
 
 static HEAP_NOW: AtomicUsize = AtomicUsize::new(0);
