@@ -578,3 +578,51 @@ Read: `design-wasm-programs.md` (all), `plan-rust-std.md` (1 to 9 as needed), `r
 (section 9); `kernel/src/kmain.rs` (`mod programs`), `kernel/build.rs` (program checks), `scripts/make-image.py` (section 7).
 **Not read:** `shell/remembered.rs` in full; whether the shell reads the stick the machine booted from; the size of today's `BOOTX64.EFI` and of the boot
 partition; `wasi-01`, which is not on the remote yet. Each is named where it matters.
+
+## 13. What it takes for jaq to run (the 8 MiB and the 4 MiB), on paper
+
+**The case.** jaq 3.3.0, built for `wasm32-wasip1` and compiled, is 8,662,400 bytes as its authors ship it and 6,790,344 built for size
+(`opt-level=s`); hexyl is 1.6 MB (runs 53149017596, 53154418521; `docs/third-party.md`). **[M]** = measured, **[R]** = read in the code, **[I]** = inferred, not measured.
+
+**Where the two numbers come from.**
+- **8 MiB** is `storage::PROGRAM_MOST` (`user/src/bin/shell/storage.rs:811`), the most of a program file the shell reads. The file is read *once*
+  into one memory object, `held_with` (`storage.rs:872`), allocated from the shell's own budget (`user::allocate`) and mapped into a fixed address range
+  of `PROGRAM_MOST + 4096` (`shell.rs:104` `IMAGE`, `:107` `RUNNER`, `:109` `TOOL`, `:137` `PART` for each of four libraries). Those ranges are
+  address space, not pages; the pages are the object's.
+- **4 MiB** is `COMPONENT_MOST` (`shell.rs:119`, checked at `:2764`), which is the runner's own range `AT` = 4 MiB + 4096 (`wasm/runner/src/run.rs:21`,
+  mapped at `:33`, length cut at `:39`). The runner *maps the shell's object* (no second read); the range is a constant of the runner, and the
+  shell's check repeats it, so that a longer file is refused with a sentence before the runner starts.
+- A third, **4 MiB again**, is `INPUT_MOST`/`OUTPUT_MOST` (`shell.rs:123`, `start/src/lib.rs:47`): the translator's input and output objects. They
+  do not matter for a `.cwasm` (no translation); for jaq's own 3.6 MB `.wasm` they do: the translator failed at 1.8 MiB **[M]** (section 5), so jaq could only ever be
+  compiled elsewhere, as here.
+
+**Is the compiled program held twice?** Yes **[I]**: once as the shell's object (mapped in the runner at `AT`, shared, no copy), and once by the engine.
+`Component::deserialize`/`Module::deserialize` (`wasm/engine/src/host.rs:134`, `wasi1_link.rs:215`) take a slice; the engine has no virtual memory
+(`config.rs`: `memory_reservation(0)`, no `wasmtime_mmap_*` hooks in `lib.rs`, only the thread-local ones), so wasmtime's code memory is a heap
+allocation that the bytes are copied into, and that heap is the run's `--mem`. That fits `COMPONENT_LEAST` (`shell.rs:117`): 8 MiB ran and 7 MiB did not, for a 0.75 MiB
+component: the runner 1.4 MiB, a fiber stack 0.5 MiB and about 4.4 MiB of heap; "a larger program needs more". So a run costs about
+**2 × F + 6.4 MiB + what the program itself grows to** (F = the file), of which F is the shell's and F + 6.4 + the growth is `--mem`.
+**Piece by piece:** the runner could read or map only what is being run, if wasmtime accepted the bytes in place (`deserialize_raw` takes memory that is
+already mapped, page aligned, and marked as code). I did not read wasmtime 48 for whether it does this without virtual memory hooks, nor whether Pulley's code
+may be used in the shell's read-only mapping; this is the first thing to read, before a line of code. If it works, F is paid once: jaq at 6.8 MiB costs about 6.8 + 6.4 + growth.
+
+**What 16 MiB for both costs.** The shell's budget is `PAGES` = 16 MiB, or `PAGES_MORE` = 64 MiB when at least 512 MiB are free at the start
+(`user/src/link.rs:253`, `root.rs` `choose_pages`: `free / 8 >= PAGES_MORE`).
+- **256 MiB machine [R]:** the shell has 16 MiB. One 16 MiB object is the whole budget: nothing is left for the runner's 1.4 MiB read, so it is refused
+  ("no room to read it") before it runs. Even 4 MiB is near the ceiling: 2 × 4 + 6.4 already leaves about 1.6 MiB. Raising a constant **gains nothing here** and makes the
+  refusal come from a different place. jaq (6.8 MiB) cannot run on such a machine in either form; only the piece-by-piece read would bring it near (6.8 + 8M > 16).
+- **The laptop [R/I]** (and any machine with 512 MiB or more free; the laptop has far more, exact RAM not read here): the shell has 64 MiB, `--mem` up to 56M. A 16 MiB
+  program: object 16 + `--mem` of at least 16 + 6.4 + growth. Of the 48 MiB left for `--mem`, about **25 MiB is what the program itself may grow to**, and nothing is left for a second
+  `--mem` program or for a translation (48M) while it runs. At 8 MiB: growth of about 40 MiB is left. Address space for the four ranges grows by 8 MiB each (48 MiB
+  of address space in all), which costs no pages.
+- **What a program from a stick may then use at most:** its own file F, as much as the shell's 64 MiB less the runner and the others; in any case **never more than the shell's
+  budget, and not more than 56M of `--mem`**. The limit on one program's memory is set by the shell's budget and `--mem`, not by the file limit, and neither is changed by this page.
+
+**Recommendation.** Do not go to 16 MiB. (1) Make the two numbers **one**: `COMPONENT_MOST` = `PROGRAM_MOST` = **8 MiB**, a constant of the runner (`AT`), the shell's check and its message (three lines, host-tested; no kernel,
+ABI or budget change). That admits jaq built for size (6.8 MiB) on a machine with a 64 MiB shell with `--mem 24M`, and hexyl and the like at any level. (2) Read wasmtime for
+the in-place `deserialize_raw`; if it holds, it halves the cost and is what makes small machines possible. (3) jaq as its authors ship it (8.66 MB) needs either the 16 MiB (both
+constants and 9 MiB more of the shell's budget per run) or the size build; I would take the size build, since nothing of the tool is kept and the build flag is an environment variable, not a patch.
+
+**What the owner decides.** (a) Whether the WebAssembly runner's limit may rise from 4 MiB to 8 MiB (recommended; a stated limit, not a right). (b) Whether a tool built
+for size (`opt-level=s`) counts as "as its authors ship it" for a known tool, or whether only the crate's own profile does (then 16 MiB). (c) Whether machines with a 16 MiB shell are
+allowed to say "not here" for such tools (recommended) or the shell's budget is to grow for them (a larger decision, not proposed).
