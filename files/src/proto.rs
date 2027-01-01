@@ -354,8 +354,11 @@ pub mod op {
     /// as its handles 1, 2 and so on, and nothing else
     /// (`docs/filesystem-service.md` 3.1).
     pub const DERIVE: u32 = 36;
-    /// (the grant's number) -> (). The derived grant is gone, and every
-    /// session opened through it. Only for a session of the grant that made it.
+    /// (the grant's number) -> (bytes, -, -, generation). The derived grant is
+    /// gone, and every session opened through it. Only for a session of the
+    /// grant that made it. The buffer: for a grant that could change
+    /// something, or a watch, the [`crate::changes::Filter`] of what others
+    /// changed since it was made; `bytes` is 0 for any other.
     pub const UNDERIVE: u32 = 37;
     /// (folder, commit to look below or 0, path bytes) -> (entries, bytes, the
     /// commit to go on below or 0, generation). What the path named from that
@@ -372,6 +375,14 @@ pub mod op {
     /// since the last checkpoint is not said: `SYNC` first. Needs `HISTORY`
     /// and `LIST`.
     pub const GONE: u32 = 39;
+    /// (folder, commit a, commit b or 0 for now, [`crate::changes::lengths`])
+    /// -> (entries, bytes, more, generation). The buffer going in: the path of
+    /// the folder in a, its path in b, the name to start after. Coming out:
+    /// [`crate::changes::answer`]. The names of one folder that differ, and
+    /// every folder, [`crate::changes::NAMES`] looked at most
+    /// (`docs/design-run-undo.md` 2). Needs `HISTORY`, `LIST` and `LOOKUP`.
+    /// (40 is kept for another change.)
+    pub const COMPARE: u32 = 41;
 }
 
 /// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:
@@ -488,11 +499,13 @@ pub mod mark {
 /// out before it looks at them. `None` for a request that says more than
 /// the buffer holds.
 pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
+    // `d` is the last word; `COMPARE`'s holds the lengths.
     let [_, _, c, d] = words;
     let bytes = match label & OP_MASK {
         op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::LIST_STAT | op::DERIVE | op::PAST | op::GONE => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
         op::WRITE | op::APPEND | op::MAP_STORE => d,
+        op::COMPARE => crate::changes::input_len(d),
         _ => 0,
     };
     usize::try_from(bytes).ok().filter(|&bytes| bytes <= BUFFER)
