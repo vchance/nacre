@@ -213,5 +213,5 @@ impl fmt::Display for Misfit<'_> {
 /// What is said of a WebAssembly file that has not been compiled: what to do with it today.
 pub const PLAIN: &str = "this is a WebAssembly file that is not compiled, and Nacre does not compile it yet: compile it on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance), and run the .cwasm file it makes";
 
-/// A plain WebAssembly core module needs the same: it is compiled on another machine, and then runs if it imports only `wasi_snapshot_preview1`.
-pub const PLAIN_MODULE: &str = "this is a WebAssembly core module that is not compiled; compiled core modules (WASI 0.1) and components (WASI 0.3) run, both compiled on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance)";
+/// A plain WebAssembly core module needs the same, and does not run yet either way (WASI 0.1 comes with a later change).
+pub const PLAIN_MODULE: &str = "this is a WebAssembly core module that is not compiled; compiled core modules (WASI 0.1) do not run yet; components (WASI 0.3) do, and they are compiled on another machine with nacre-wasm-compile (wasm-tools/compile in the Nacre repository, not the wasm-tools of the Bytecode Alliance)";

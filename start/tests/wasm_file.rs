@@ -157,3 +157,17 @@ fn the_runner_is_pinned_to_the_version_this_file_names() {
     let manifest = include_str!("../../wasm/Cargo.toml");
     assert!(manifest.contains(&format!("version = \"={WASMTIME}.")), "wasm/Cargo.toml pins another Wasmtime");
 }
+
+#[path = "../../wasm/engine/src/kind.rs"]
+mod kind;
+
+#[test]
+fn a_component_is_told_from_a_module_by_the_eight_bytes() {
+    assert!(kind::is_component(b"\0asm\x0d\0\x01\0rest"));
+    assert!(kind::is_component(b"\0asm\x0d\0\x01\0"));
+    assert!(!kind::is_component(b"\0asm\x01\0\0\0rest"));
+    // Short, empty, another version of the component layer, another layer, not WebAssembly at all: none is a component.
+    for not in [&b""[..], b"\0asm", b"\0asm\x0d\0\x01", b"\0asm\x0e\0\x01\0", b"\0asm\x0d\0\x02\0", b"\0asm\x0d\x01\x01\0", b"\x7fELF\x0d\0\x01\0"] {
+        assert!(!kind::is_component(not), "{not:?}");
+    }
+}
