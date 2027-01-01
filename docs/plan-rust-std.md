@@ -361,3 +361,6 @@ once, on a file open at the time and on one opened again at that path). If the s
 mapped every file call answers `EIO`, as a C program whose start fails. A folder of a stick answers `EIO`: its reader is not
 asked from here yet.
 `x86-full-std-files` runs `rust-std/files` with `--read /in --write /out`.
+`x86-full-std-files-lost` (the `full-crash` kernel) ends the file service itself under a write: the write, the handles held and
+every later open answer `EIO` for the rest of that run, because a program's folders are grants derived from the instance that
+ended and the new instance does not know them (docs/design-restart.md). Only the root grants, such as the shell's, survive.

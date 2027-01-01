@@ -2721,10 +2721,7 @@ def run_tls_history(machine, name, log, timeout):
         at = f"https://10.0.2.2:{server.port}"
 
         def first(path):
-            # `sync_all` on the handle whose write was lost is an error, never Ok (posix-logic `files.rs` `sync`, tests
-    # `a_write_cut_by_a_lost_session_is_told_when_the_file_is_opened_again`); the later two say what a handle opened after
-    # the loss may say, which the C library leaves open, and are not asserted.
-    script = [(["nacre shell; type help", "> "], ("wait", files_ready(path))), ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
+            script = [(["nacre shell; type help", "> "], ("wait", files_ready(path))), ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
             for n in first_files:
                 script += [([], f"fetch {at}/{n} {n}\r"), (["fetched 1000 bytes", "> "], None)]
             return script + [([], "files\r"), (["  f23  1000 bytes", "> "], None), sleep(20)]
@@ -7245,11 +7242,15 @@ def std_files_case(elf):
 
 
 def std_files_lost_case(elf):
-    """The file service ends under a write of a program built with `std` (the `full-crash` kernel does that at `END.FS!`): what it
-    held answers EIO, what it opens after is the new service's, and the loss is said once."""
+    """The file service ends under a write of a program built with `std` (the `full-crash` kernel does that at `END.FS!`):
+    the write, the old handle and a new open answer EIO, `sync_all` says the loss once, and the program goes on to exit 0.
+    The program's folders are derived grants of the instance that ended, so they are gone for the rest of the run
+    (docs/design-restart.md)."""
     script = [(["nacre shell; type help", "> "], "run --mem 8M --write /out /bin/files lost\r"),
-              (["lost: write InputOutputError", "old handle: InputOutputError", 'reopened: "kept\\n"',
-                "sync after a loss: InputOutputError ", posix_said(1, "files", 0), "> "], None)]
+              (["files: ending, as the test asks", "lost: write InputOutputError", "old handle: InputOutputError",
+                "reopened: error InputOutputError",
+                # The lost write is counted and the descriptor has not said it: an error, once; then ok.
+                "sync after a loss: InputOutputError ok", posix_said(1, "files", 0), "> "], None)]
     return {"bin/files": elf, "out/keep": b"kept\n"}, script
 
 
