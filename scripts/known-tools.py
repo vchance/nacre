@@ -54,7 +54,7 @@ def fetch(dest):
                 # Only regular files and folders, all below `NAME-VERSION/`.
                 if not (member.isfile() or member.isdir()) or not member.name.startswith(f"{name}-{version}/") or ".." in member.name.split("/"):
                     raise SystemExit(f"known-tools: {name} {version}: the archive holds {member.name!r}")
-            tar.extractall(dest)
+            tar.extractall(dest, filter="data")
         print(name, os.path.join(dest, f"{name}-{version}"), *flags)
 
 

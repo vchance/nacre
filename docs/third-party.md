@@ -409,7 +409,8 @@ see that what people really use runs on Nacre. Nothing of it is in the repositor
 - **How it is built:** the crate is downloaded without a token, its SHA-256 is checked against the table (a crate that is not the one ends the
   run before anything is built), and it is built as its authors ship it, at the crate's own optimisation level, with `cargo install --locked --path`:
   the crates it depends on are those of the crate's own `Cargo.lock`, each checked by the checksum in it. Nothing of the source is changed. The
-  compiler is that of `wasm-guests/`. The step has the workflow's read-only permission. If a tool needed a patch, it would be left out, with the reason.
+  compiler is that of `wasm-guests/`. The build scripts and proc-macros of its dependencies run on the runner, in the job whose token can only read.
+  The step has the workflow's read-only permission. If a tool needed a patch, it would be left out, with the reason.
 - **Left out: jaq 3.3.0** (MIT, Michael Färber; `d937448a41dd569c373b6579a12b5392466248c37a1b9f5bd933182f8bfd2477`, built with
   `--no-default-features`, which drops `mimalloc`, a C allocator). It builds for `wasm32-wasip1`, but the compiled program is 8,662,400 bytes at the
   crate's own level and 6,790,344 bytes built for size (`opt-level=s`, runs 53149017596 and 53154418521), and the WebAssembly runner takes 4 MiB

@@ -10402,11 +10402,11 @@ def wasm_tools_machine():
     machine["command"] = machine["command"] + ["-cpu", "max"]
     return dict(machine, name="x86-full-wasm-tools", runner=run_wasm_tools, timeout=900, what="tools", wasm=True, tools=True,
                 entropy=("seed", "generator"),
-                note="hexyl, built unchanged for wasm32-wasip1 from crates pinned by SHA-256, run as programs and say what they say on Linux")
+                note="hexyl, built unchanged for wasm32-wasip1 from a crate pinned by SHA-256, run as a program and says what its source says it prints")
 
 
 def run_wasm_tools(machine, name, log, timeout):
-    """One boot of `wasm_tools_machine`: the runner, the compiled tools and their two input files on the pool."""
+    """One boot of `wasm_tools_machine`: the runner, the compiled tool and its input file on the pool."""
     folder = os.environ.get("W1_DIR")
     try:
         if not folder:
@@ -10434,12 +10434,15 @@ def run_wasm_tools(machine, name, log, timeout):
     script = [
         (["nacre shell; type help", "> "], f"{hexyl} --plain /in/sample.bin\r"),
         (["48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "hexyl.cwasm exited with code 0", "> "], f"{hexyl} /in/sample.bin\r"),
-        (["00000000", "48 65 6c 6c 6f 2c 20 4e", "hexyl.cwasm exited with code 0", "> "], None),
+        # The default view is in colour (hexyl's `--color` is `always`, whatever the terminal): a code sits between bytes of different kinds, so
+        # the pieces of one colour are awaited in the order they come (the address, the first bytes up to the space, the second line's bytes,
+        # and the character panel).
+        (["00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwasm exited with code 0", "> "], None),
     ]
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            problem = type_script(process, log, timeout, script=script)
+            problem = type_script(process, log, timeout, script=script, ends=True)
         finally:
             process.kill()
             process.wait()
