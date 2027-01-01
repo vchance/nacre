@@ -7477,9 +7477,13 @@ STD_TESTS_SKIPPED = {
 STD_TESTS_BOOTS = {"path": ("path",), "io": ("alloc_io", "core_io")}
 # How many of a file's tests run: the `#[test]`s built for Nacre (32 of `library/std/tests/path.rs`: the rest are for unix,
 # Windows and Cygwin) less the skipped. "ok. 0 passed" is red.
-# `alloc_io`: 42+6+30+41+6 `#[test]`s, less one for 32-bit pointers, less the four left out; `core_io`: 26+1+8, less four
-# (counted by reading the files).
-STD_TESTS_PASSED = {"path": 29, "alloc_io": 120, "core_io": 31}
+# `alloc_io`: 42+6+29+41+6 `#[test]`s (one more is for 32-bit pointers) and 8 `#[bench]`s, which libtest runs once each without
+# `--bench`: 132, less the four `#[should_panic]` left out: 128 run, of which two are ignored (`ignore` unless
+# `panic = "unwind"`: they use `catch_unwind`); `core_io`: 26+1+8, less four. Counted by reading the files.
+STD_TESTS_PASSED = {"path": 29, "alloc_io": 126, "core_io": 31}
+STD_TESTS_IGNORED = {"path": 0, "alloc_io": 2, "core_io": 0}
+# The programs that leave every `#[should_panic]` out by the flag, not by name: the shell takes a line of 256 bytes.
+STD_TESTS_BY_FLAG = ("alloc_io", "core_io")
 STD_TESTS_ARGS = "-Zunstable-options --force-run-in-process --test-threads=1"
 
 
@@ -7504,14 +7508,16 @@ def std_tests_case(group):
     def case(elves):
         script, files = [], {}
         for number, name in enumerate(STD_TESTS_BOOTS[group], 1):
-            skipped = "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
-            passed = STD_TESTS_PASSED[name]
-            # Without the number asserted, "ok. 0 passed" would be green; a count is None only while it is being found.
-            said = (["running %d tests" % passed,
-                     "test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; %d filtered out" % (passed, len(STD_TESTS_SKIPPED[name]))]
-                    if passed is not None else ["test result: ok. "])
+            skipped = " --exclude-should-panic" if name in STD_TESTS_BY_FLAG else "".join(f" --skip {test}" for test in STD_TESTS_SKIPPED[name])
+            passed, ignored = STD_TESTS_PASSED[name], STD_TESTS_IGNORED[name]
+            # Without the number asserted, "ok. 0 passed" would be green.
+            said = ["running %d tests" % (passed + ignored),
+                    "test result: ok. %d passed; 0 failed; %d ignored; 0 measured; %d filtered out" % (passed, ignored, len(STD_TESTS_SKIPPED[name]))]
             first = ["nacre shell; type help", "> "] if number == 1 else ["> "]
-            script += [(first, f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}\r"),
+            line = f"run --mem 8M /bin/{name} {STD_TESTS_ARGS} --exact{skipped}"
+            # The shell's line is 256 bytes and the rest of what is typed is dropped (console/src/line.rs).
+            assert len(line) <= 256, f"{line!r} is too long for the shell"
+            script += [(first, line + "\r"),
                        (said + [posix_said(number, name, 0)], None)]
             files[f"bin/{name}"] = elves[name]
         script[-1] = (script[-1][0] + ["> "], None)
@@ -7521,8 +7527,10 @@ def std_tests_case(group):
 
 def std_tests_failed(text):
     """What a red run of std's tests says: the test it ended in, which is the last one begun."""
-    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", text)
-    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in text else []
+    # Of the last program that started only: an earlier one's "ok" says nothing of it.
+    last = text[text.rfind("running "):] if "running " in text else text
+    begun = re.findall(r"(?m)^test (\S+)(?: - [^\r\n]*?)? \.\.\. ", last)
+    return [f"the test {begun[-1]} did not end ok"] if begun and "test result: ok. " not in last else []
 
 
 def std_files_case(elf):
