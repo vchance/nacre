@@ -5268,18 +5268,19 @@ USBROOT_PLACES = 37
 USBREAD_PLACES = 29
 
 
-def flat_places(places):
+def flat_places(places, served=False):
     """The USB supervisor's free places, as it says them (`N slots are free, M at the least so far`), in order: what a stick costs is paid
     while it is served and given back when it is gone, so the number of places that are free comes back to its high again and again. A place
     that is lost for good makes that number fall from stick to stick, and the high is never reached again in the second half. (The *lowest*
     number is not judged here: it falls once, by one, when the keyboard is started while the reader of an empty drive waits, which is an overlap
     of two things that are each given back, and stays there for ever, as it is a minimum; the floors above are its check.)
-    `places`: the pairs that the regular expression found. The first is the supervisor before any stick."""
+    `places`: the pairs that the regular expression found. The first is the supervisor before any stick. The last number said must be back at the high too (a place lost in the
+    last step or two is seen): a boot that ends while something is still served says so at its call (`served=True`), and is exempt by name."""
     frees = [int(free) for free, _ in places][1:]
     if len(frees) < 4:
         return []
     rest = frees[len(frees) // 2:]
-    if max(rest) < max(frees):
+    if max(rest) < max(frees) or (not served and frees[-1] < max(frees)):
         return [f"the USB supervisor's free places do not come back: {frees}"]
     return []
 
@@ -5291,6 +5292,9 @@ def flat_places_selftest():
     leak = [("42", "37")] + [(str(35 - n // 2), str(31 - n // 2)) for n in range(10)]
     assert flat_places(dip) == [] and flat_places(keyboard) == [], "a single dip was taken for a leak"
     assert flat_places(leak), "a place lost for each stick was not seen"
+    late = [("42", "37")] + [("35", "31")] * 7 + [("35", "31"), ("34", "30"), ("34", "30")]
+    assert flat_places(late), "a place lost in the last step was not seen"
+    assert not flat_places(late, served=True), "a boot that says it ends with a stick served was not let off"
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
