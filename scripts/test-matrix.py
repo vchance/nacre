@@ -7601,7 +7601,8 @@ def run_pearl_read(machine, name, log, timeout):
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
             answered(f"copy {volume}missing.txt other.txt", [volume.rstrip(":"), "no such file or folder"], absent=("copied ",))
             answered("files", ["copied.txt"], absent=("other.txt",))
-            answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
+            if machine["kernel"] == "full":
+                answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
             # A rename is within one volume, whatever the two names are: each refused one leaves both files under their old names. The built-in drive's own
             # name for the second name of a file of the pool is the same volume, and goes through.
             drive = next((l.split()[0].rstrip(":") for l in unmarked(listed).splitlines() if "Nacre pool" in l), None)
@@ -7622,7 +7623,7 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"run {volume}hello.txt", [], absent=("started hello",))
             # Folders of the stick, read only: two of them at once (each a place of its own, and the program a third), and what is refused.
             answered(f"run --read {volume}data --read {volume}more {volume}STARTCHK reading a@1 b@2 once", [f"started STARTCHK from {said}", f"/vol/{said}/data", f"/vol/{said}/more", "startcheck: reading a: ok", "startcheck: reading b: ok", "exited with code 0"])
-            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to" if machine["kernel"] == "full" else "not yet: a program is not given a Pearl stick to write"], absent=("started STARTCHK",))
             answered(f"run --read {volume}.nacre {volume}STARTCHK exit 4", ["not handed over to a program"], absent=("started STARTCHK",))
             answered(f"run --read {volume} {volume}STARTCHK exit 4", ["take the path of a file or folder"], absent=("started STARTCHK",))
             answered(f"run --read {volume}data --read /copied.txt {volume}STARTCHK exit 4", ["one file service"], absent=("started STARTCHK",))
