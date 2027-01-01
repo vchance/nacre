@@ -745,6 +745,7 @@ fn every_handle_of_the_service_is_given_back_when_a_descriptor_is_closed_or_a_ca
     assert_eq!(h.path_remove_directory(&mut Mem(&mut v), 3, p), Ok(()));
     let p = text_of(&mut v, "a");
     assert_eq!(h.path_unlink_file(&mut Mem(&mut v), 3, p), Ok(()));
+    assert_eq!(fake.open_handles(), before, "handles of the service that were not given back");
     // Failures after the lookup: an exclusive create of what is there, a folder asked for writing, a file named as a folder, a rename to a parent that
     // is not there. Whatever each says, what it opened is closed and the count stays.
     let sub = text(&mut v, 4000, "sub");

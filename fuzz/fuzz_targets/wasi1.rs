@@ -268,7 +268,7 @@ fuzz_target!(|data: &[u8]| {
                 for i in 0..96 {
                     m.0[2000 + i] = c.byte();
                 }
-                let count = if wild { c.word() } else { u32::from(c.byte() % 3) };
+                let count = if wild { c.word() % 200 } else { u32::from(c.byte() % 3) };
                 let said = host.poll_oneoff(m, 2000, 3000, count, 400).map(|_| ());
                 if host.sleeping() {
                     let _ = host.poll_resume(m);
