@@ -26,6 +26,8 @@ struct World {
     /// The most bytes of folders the walk may hold, if less than usual.
     room: Option<usize>,
     meddle: Option<Meddle>,
+    /// The folder a run is handed.
+    handed: &'static str,
 }
 
 impl Link for World {
@@ -60,7 +62,7 @@ impl World {
     fn new() -> World {
         let options = FormatOptions { pool: *b"run undo pool !!", ..FormatOptions::default() };
         let fs = Fs::format(MemDevice::new(32 << 10), options).unwrap();
-        let mut world = World { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1_000_000_000, shell: 0, allowed: None, room: None, meddle: None };
+        let mut world = World { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1_000_000_000, shell: 0, allowed: None, room: None, meddle: None, handed: "in" };
         world.shell = world.open(0x1_0000 | u64::from(Rights::ALL.0));
         world
     }
@@ -192,7 +194,7 @@ impl World {
     /// A grant of the folder `in`, and its session.
     fn derive(&mut self, watch: bool) -> (u64, usize) {
         let shell = self.shell;
-        let folder = self.at(shell, "in");
+        let folder = self.at(shell, self.handed);
         let mut input = [0; ROOT_BYTES];
         input[..8].copy_from_slice(&folder.to_le_bytes());
         input[8..].copy_from_slice(&proto::GIVEN.to_le_bytes());
@@ -212,7 +214,7 @@ impl World {
         let out = self.ok(shell, op::UNDERIVE, [number, 0, 0, 0], &[]).1;
         assert_eq!(out.len(), FILTER_BYTES);
         let others = Some(Box::new(Filter(out.try_into().unwrap())));
-        Run { before, after, generation, roots: vec![Root { folder: "in".into(), file: None }], others }
+        Run { before, after, generation, roots: vec![Root { folder: self.handed.into(), file: None }], others }
     }
 
     fn run(&mut self, act: impl FnOnce(&mut World, usize)) -> Run {
@@ -561,16 +563,17 @@ fn a_made_file_renamed_to_an_old_name_by_a_person_stays() {
 
 #[test]
 fn an_old_folder_with_any_first_letter_is_made_again() {
-    let (mut world, _) = world();
+    let mut world = World::new();
     let shell = world.shell;
-    world.mkdir(shell, "in/Übung");
-    world.mkdir(shell, "in/Übung/sub");
-    world.put(shell, "in/Übung/sub/x", "ex");
+    // The path from the top begins with a letter of two bytes.
+    world.handed = "Übung";
+    world.mkdir(shell, "Übung");
+    world.mkdir(shell, "Übung/sub");
+    world.put(shell, "Übung/sub/x", "ex");
     let before = world.tree();
     let run = world.run(|world, program| {
-        world.mv(program, "Übung/sub/x", "x");
-        world.rm(program, "Übung/sub");
-        world.rm(program, "Übung");
+        world.mv(program, "sub/x", "x");
+        world.rm(program, "sub");
     });
     all_done(&world.undo(&run));
     assert_eq!(world.tree(), before);
