@@ -3906,6 +3906,10 @@ def self_test():
         assert verdict_of(result) == ("FAIL", True), result
         assert "AttributeError" in result["problems"][0] and "crashed" in result["problems"][0], result["problems"]
         assert "Traceback" in log_text(result["log"]) and "crashes" in result_lines(result)[0], result_lines(result)
+        def gives_up(*_):
+            raise SystemExit("the test time server did not start")
+        result = run_caught(dict(broken, runner=gives_up), 0, 5)
+        assert verdict_of(result) == ("FAIL", True) and "did not start" in result["problems"][0], result
     finally:
         shutil.rmtree(OUT, ignore_errors=True)
         OUT = kept
@@ -21430,7 +21434,8 @@ def run_caught(machine, attempt, timeout):
     start = time.monotonic()
     try:
         return run(machine, attempt, timeout)
-    except Exception:
+    except (Exception, SystemExit):
+        # `SystemExit` too: a machine's script ends with it where it cannot go on ("the test time server did not start"), and that ended the whole part.
         said = traceback.format_exc()
         os.makedirs(OUT, exist_ok=True)
         with open(log, "a") as f:
