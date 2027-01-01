@@ -17,6 +17,8 @@ library source is in the repository.
   rust-std.py deny             cargo-deny, by rust-std/deny.toml: the advisories
                                of the library's lock and, for every program, its
                                advisories, licences, bans and sources
+  rust-std.py notices DIR OUT  build the program in DIR and write the licence texts of every outside crate it compiled, and of the
+                               standard library, to the file OUT; a crate with no licence file ends it
   rust-std.py digest           the digest of rust-src's library/ (to raise the pin)
   rust-std.py self-test        the checks of this script on made-up builds
 
@@ -597,6 +599,37 @@ def verify(tests=False):
         raise SystemExit("what was compiled is not what crates.io has:\n" + "\n".join(wrong))
 
 
+LICENCE_FILE = re.compile(r"^(LICENSE|LICENCE|COPYING|COPYRIGHT|UNLICENSE|NOTICE)([-_.].*)?$", re.I)
+
+
+def notices(program):
+    """The licence texts that go with a program built from `program`: one block for each outside crate it compiled (the licence it
+    states, and every file of its folder that is a licence or a notice), then the standard library's (MIT OR Apache-2.0). A crate with no
+    such file is an error: nothing is handed out without its text."""
+    _, packages = build(program)
+    blocks, missing = [], []
+    for (name, version), folder in sorted(outside(program, packages).items()):
+        files = sorted(f for f in os.listdir(folder) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)))
+        if not files:
+            missing.append(f"{name} {version}")
+            continue
+        blocks.append(f"=== {name} {version}: {licence(folder)}\n\n" + "\n".join(f"--- {f}\n{read(os.path.join(folder, f)).strip()}\n" for f in files))
+    library = rust_src()
+    sysroot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(library)))))
+    found = {}
+    for folder in (os.path.join(sysroot, "share", "doc", "rust"), os.path.dirname(library), library):
+        if os.path.isdir(folder):
+            for f in sorted(os.listdir(folder)):
+                if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f)):
+                    found.setdefault(f, os.path.join(folder, f))
+    if not found:
+        missing.append("the Rust standard library (no licence file in the toolchain)")
+    if missing:
+        raise SystemExit("no licence text for: " + "; ".join(missing))
+    blocks.append("=== the Rust standard library: MIT OR Apache-2.0\n\n" + "\n".join(f"--- {f}\n{read(path).strip()}\n" for f, path in sorted(found.items())))
+    return ("Licence texts of the outside code in this program (made by scripts/rust-std.py notices).\n\n" + "\n".join(blocks))
+
+
 def deny():
     found = programs()
     check_config()
@@ -788,7 +821,7 @@ def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
     if what == "self-test":
         return self_test()
-    if what not in ("digest", "prepare", "build", "verify", "deny"):
+    if what not in ("digest", "prepare", "build", "verify", "deny", "notices"):
         raise SystemExit(__doc__)
     with locked():
         if what == "digest":
@@ -801,6 +834,13 @@ def main():
             print(made)
         elif what == "deny":
             deny()
+        elif what == "notices":
+            if len(sys.argv) != 4:
+                raise SystemExit(__doc__)
+            text = notices(os.path.abspath(sys.argv[2]))
+            with open(sys.argv[3], "w", encoding="utf-8") as f:
+                f.write(text)
+            print(f"{sys.argv[3]}: {len(text)} characters")
         else:
             if sys.argv[2:] not in ([], ["--tests"]):
                 raise SystemExit(__doc__)

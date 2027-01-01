@@ -4,7 +4,8 @@ name: Stick programs
 # machine): the WebAssembly runner and the translator (WASMRUN.BIN, TRANSLAT.BIN), Lua (LUA) and its plugin (VECTOR.SO), and the licence
 # texts that go with them. By hand only:
 #   gh workflow run stick-programs.yml --ref <branch> [-f revision=<commit>]
-# The artifact is kept three days; its SHA256SUMS lists name, size and SHA-256. Nothing of the laptop's is here: no report, serial or kernel.
+# The artifact is kept three days: SHA256SUMS (as `sha256sum -c` reads it), SIZES.txt and REVISION. The files of ONE artifact belong together: use
+# them as they are, and do not compare them with those of another run. Nothing of the laptop's is here: no report, serial or kernel.
 on:
   # TEMPORARY, taken out before the merge: a workflow that is not on master cannot be started by hand, so the branch's own pushes start it.
   push:
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: "The commit to build (empty: the head of the branch this was started on)"
+        description: "The commit to build (empty: the head of the branch this was started on); it must hold scripts/stick-programs.py"
         required: false
         default: ""
 

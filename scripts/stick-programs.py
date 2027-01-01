@@ -7,25 +7,25 @@ person's machine (.github/workflows/stick-programs.yml):
 
 It calls the functions of scripts/test-matrix.py (`wasm_tool_files`, `lua_elf`, `plugin_so`), which call scripts/wasm-build.sh, scripts/rust-std.py
 and scripts/posix-toolchain.py's clang: there is no second way to build them. Only our own programs and the licence texts that go with Lua, picolibc
-and the crates of Wasmtime are written, with a line each of name, size and SHA-256 in `SHA256SUMS`. A file larger than the shell takes ends the run.
+and the crates of Wasmtime (THIRD-PARTY-NOTICES, which is of `tls` and `wasm/`), of the translator's own crates and Rust's standard library
+(`scripts/rust-std.py notices`, which ends the run if a crate has no licence text) and of Lua and picolibc (posix/THIRD-PARTY-NOTICES) are written; `SHA256SUMS`
+holds hash and name as `sha256sum -c` reads them, `SIZES.txt` the sizes, `REVISION` the commit. The files of one artifact belong together (each is
+hashed by what puts it on a stick). A file larger than the shell takes (programs PROGRAM_MOST, the plugin LIBRARY_MOST) ends the run.
 """
 import hashlib
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# The shell reads a program of at most `storage::PROGRAM_MOST` (user/src/bin/shell/storage.rs) and the runner as such; a plugin is a program's library.
-PROGRAM_MOST = 8 << 20
-
-
-def programs_limit():
-    """PROGRAM_MOST as the shell has it, so that this file does not keep a second number."""
+def limit(name):
+    """`storage::PROGRAM_MOST` or `LIBRARY_MOST` as the shell has it (user/src/bin/shell/storage.rs), so that this file keeps no second number."""
     with open(os.path.join(ROOT, "user", "src", "bin", "shell", "storage.rs"), encoding="utf-8") as f:
-        found = re.search(r"pub const PROGRAM_MOST: u64 = (\d+) << (\d+);", f.read())
+        found = re.search(r"pub const " + name + r": u64 = (\d+) << (\d+);", f.read())
     if not found:
-        raise SystemExit("storage.rs: PROGRAM_MOST is not said as `N << M` any more: change scripts/stick-programs.py")
+        raise SystemExit(f"storage.rs: {name} is not said as `N << M` any more: change scripts/stick-programs.py")
     return int(found.group(1)) << int(found.group(2))
 
 
@@ -48,30 +48,41 @@ def main(argv):
     matrix = importlib.util.module_from_spec(spec)
     sys.modules["test_matrix"] = matrix
     spec.loader.exec_module(matrix)
-    limit = programs_limit()
+    most = {"WASMRUN.BIN": limit("PROGRAM_MOST"), "TRANSLAT.BIN": limit("PROGRAM_MOST"), "LUA": limit("PROGRAM_MOST"), "VECTOR.SO": limit("LIBRARY_MOST")}
     runner, translator = matrix.wasm_tool_files()
     files = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, "LUA": matrix.lua_elf(), "VECTOR.SO": matrix.plugin_so("vector")}
     bad = []
     for name, data in files.items():
         if not data:
             bad.append(f"{name} is empty")
-        elif len(data) > limit:
-            bad.append(f"{name} is {len(data)} bytes, and the shell takes a program of at most {limit}")
+        elif len(data) > most[name]:
+            bad.append(f"{name} is {len(data)} bytes, and the shell takes at most {most[name]}")
     if bad:
         sys.exit("stick-programs: " + "; ".join(bad))
+    translate_notices = os.path.join(out, "TRANSLAT-NOTICES.TXT")
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rust-std.py"), "notices", os.path.join(ROOT, "rust-std", "translate"), translate_notices], check=True)
     texts = {"LICENCE-LUA.TXT": lua_licence().encode()}
-    for name, path in (("COPYING.PICOLIBC", "posix/third_party/picolibc/COPYING.picolibc"), ("THIRD-PARTY-NOTICES", "THIRD-PARTY-NOTICES")):
+    for name, path in (("NOTICES-POSIX", "posix/THIRD-PARTY-NOTICES"), ("COPYING.PICOLIBC", "posix/third_party/picolibc/COPYING.picolibc"),
+                       ("NOTICES-RUNNER", "THIRD-PARTY-NOTICES")):
         with open(os.path.join(ROOT, path), "rb") as f:
             texts[name] = f.read()
-    lines = []
+    with open(translate_notices, "rb") as f:
+        texts["TRANSLAT-NOTICES.TXT"] = f.read()
+    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+    texts["REVISION"] = (revision + "\n").encode()
+    sums, sizes = [], []
     for name, data in {**files, **texts}.items():
         with open(os.path.join(out, name), "wb") as f:
             f.write(data)
-        lines.append(f"{hashlib.sha256(data).hexdigest()}  {len(data):>9}  {name}")
+        sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+        sizes.append(f"{len(data):>9}  {name}")
     with open(os.path.join(out, "SHA256SUMS"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write("\n".join(sums) + "\n")
+    with open(os.path.join(out, "SIZES.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(sizes) + "\n")
+    lines = [f"{h.split()[0]}  {z}" for h, z in zip(sums, sizes)]
     print("\n".join(lines))
-    print(f"stick-programs: {len(files)} programs (each at most {limit} bytes) and {len(texts)} licence files written below {out}")
+    print(f"stick-programs: revision {revision}: {len(files)} programs and {len(texts)} other files written below {out}")
     return 0
 
 
