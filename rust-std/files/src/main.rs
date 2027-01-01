@@ -3,6 +3,8 @@
 //! says. Files only through `std::fs`: what the run handed over is there, what it
 //! did not is not, and what Nacre cannot do says `Unsupported`.
 
+#![feature(random)]
+
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -133,6 +135,30 @@ fn main() {
             println!("late: still here");
             return;
         }
+        // A `HashMap` works whether or not there is a seeded generator: its keys fall back to addresses (docs/plan-rust-std.md,
+        // section 10).
+        Some("map") => {
+            use std::collections::HashMap;
+            let mut map = HashMap::new();
+            for i in 0..1000u32 {
+                map.insert(i, i * 2);
+            }
+            println!("map: {} {:?}", map.len(), map.get(&999));
+            return;
+        }
+        // Random numbers from the generator the shell lends every program: `fill_bytes` gives real bytes, or panics with a
+        // sentence that says why it cannot (the generator is not seeded on a machine with no source).
+        Some("random") => {
+            use std::random::{Rng, SystemRng};
+            let (mut a, mut b) = ([0u8; 100], [0u8; 100]);
+            SystemRng.fill_bytes(&mut a);
+            SystemRng.fill_bytes(&mut b);
+            println!("random: draws differ: {}", a != b);
+            println!("random: a draw of 100 bytes is not all zero: {}", a.iter().any(|&x| x != 0));
+            // 100 bytes are three chunks of 32 and one of 4: the last is filled too.
+            println!("random: the last 4 bytes are filled: {}", a[96..].iter().any(|&x| x != 0) || b[96..].iter().any(|&x| x != 0));
+            return;
+        }
         Some("after") => {
             println!("after: {:?}", list("/out"));
             return;
@@ -146,6 +172,8 @@ fn main() {
     println!("up: {}", kind(fs::read_to_string("/in/../secret/s")));
     println!("secret: {}", kind(File::open("/secret/s")));
     println!("missing: {}", kind(File::open("/in/none")));
+    // `last_os_error` is the number of the last error the file layer made (ENOENT is 2, as in C).
+    println!("last error: {:?}", io::Error::last_os_error().raw_os_error());
     println!("not a folder: {}", kind(File::open("/in/a/b")));
     show("listing", list("/in"));
     show("listing of a file", list("/in/a"));
