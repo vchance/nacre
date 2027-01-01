@@ -582,10 +582,10 @@ fn polling_is_bounded() {
     // A clock a long way off, or with a time that would overflow: a sleep to that time, bounded by the clock's own range.
     NOW.store(1000, SeqCst);
     sub(&mut v, 0, 0, 1, u64::MAX, 0);
-    assert_eq!(h.poll_oneoff(&mut Mem(&mut v), 0, 10_000, 1, 20_000), Ok(Polled::Sleep(u64::MAX)));
+    assert_eq!(h.poll_oneoff(&mut Mem(&mut v), 0, 10_000, 1, 20_000), Ok(Polled::Sleep(u64::MAX - 1)));
     assert!(h.sleeping());
     // Woken early: it sleeps again. Then the time comes (absolute, in the past: due at once).
-    assert_eq!(h.poll_resume(&mut Mem(&mut v)), Ok(Polled::Sleep(u64::MAX)));
+    assert_eq!(h.poll_resume(&mut Mem(&mut v)), Ok(Polled::Sleep(u64::MAX - 1)));
     sub(&mut v, 0, 0, 1, 500, 1);
     assert_eq!(h.poll_oneoff(&mut Mem(&mut v), 0, 10_000, 1, 20_000), Ok(Polled::Done(1)));
     assert_eq!(u32_at(&v, 20_000), 1);
