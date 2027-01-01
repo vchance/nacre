@@ -696,13 +696,14 @@ and the boots. Where it differs from the text above:
   final `Z` optional, always UTC) sets it.
   **Who may.** Only the shell, at its own console: the root task gives it its copy of the clock with `READ | WRITE` (it had `READ`), the kernel's own
   `WRITE` right on the clock being the authority (`TIME_SET`: no ABI change). `tls` still gets a copy with `READ` only, and nothing that the shell lends
-  carries `WRITE`; no program the shell runs, no file, no network answer reaches `date set`. The command exists only in a kernel that has `tls` (the
-  one with the network): there is no clock grant in the others. A departure from the plan: the `shell` kernels with no network
-  (including the AArch64 `shell` kernel) have no `date` at all; the design asked for it for `https` only.
+  carries `WRITE`; no program the shell runs, no file, no network answer reaches `date set`.
   **The floor.** Nothing earlier than 2024-01-01 00:00:00 UTC (`abi::time::EARLIEST`, the lowest the kernel takes and the lowest `ROOTS_PUBLISHED` can be: the floor of section 7) is taken: the shell says so in words
   before it asks, and the kernel refuses it too (`INVALID`). The upper limit is the year 2261 (2^63 nanoseconds). There is no other check: a date in
   the future is taken, and then certificates that are not yet valid are accepted as valid; `date set` says so ("certificate dates are checked against this
   time"). A time between 2024-01-01 and `ROOTS_PUBLISHED` is taken by `date set` and then makes `https` refuse with `ClockTooEarly` (the rule of section 7, item 2, is `tls`'s; the boot sets 2025-06-01 to see it): `date set` does not duplicate it, so that a clock can still be set to what it really is.
+  **In every kernel with a shell** (2026-12-31). The shell's clock is its own argument bit, `WITH_CLOCK`, and no longer comes with the
+  generator: a machine without a network, or whose card is not driven, sees and sets its time. `date` also says "not confirmed": the
+  kernel's standing of the boot reading is not in what `TIME_READ` answers. The line about certificates is said only where `https` is.
 - **Review of T3, M1: `date set` and the file history.** The file service read a clock whose source is `SET` as confirmed, which was written for a
   time service that does not exist; with `date set` one wrong year typed would thin the history by age (the reviewer's host test: a year 40 ahead,
   101 commits to 33 in ten passes, one after thirty) and the date put back did not restore it. Fixed in the program: `nacre_files::service::Clock::from_wall`
