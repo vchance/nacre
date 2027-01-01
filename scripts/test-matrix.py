@@ -10849,7 +10849,7 @@ def limits_gigabytes_wrong(text):
 def measure_translate_case(elf):
     folder = os.environ["W1_DIR"]
     made = lambda n: translate_components.component([translate_components.work(i, 12) for i in range(n)])
-    files = {"bin/translate": elf, "in/M1.WSM": made(3600), "in/M18.WSM": made(6500), "in/M30.WSM": made(10800)}
+    files = {"bin/translate": elf, "in/M1.WSM": made(3600), "in/M18.WSM": made(6500), "in/M30.WSM": made(10800), "out/keep": b""}
     for tool in ("hexyl", "jaq"):
         with open(os.path.join(folder, "tools", tool + ".wasm"), "rb") as f:
             files[f"in/{tool}.wasm"] = f.read()
