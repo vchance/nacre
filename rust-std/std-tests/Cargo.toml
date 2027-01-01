@@ -12,6 +12,16 @@ publish = false
 name = "path"
 path = "../../target/rust-std/library/std/tests/path.rs"
 
+# `alloctests/tests/io` and `coretests/tests/io`: the `io` traits and types of `alloc` and `core`, which `std::io` re-exports;
+# the files are made by scripts/rust-std.py, with the features their own `lib.rs` asks for.
+[[test]]
+name = "alloc_io"
+path = "../../target/rust-std/std-tests/alloc_io.rs"
+
+[[test]]
+name = "core_io"
+path = "../../target/rust-std/std-tests/core_io.rs"
+
 [profile.release]
 panic = "abort"
 opt-level = "s"
