@@ -4,9 +4,12 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nacre_usb::request::Setup;
+use nacre_usb::request::{Setup, class, standard, to};
 use nacre_usb::{CONFIGURATION_MAX, Speed};
 use nacre_usbnic::{Adapter, FRAME_MAX, FRAME_MIN, Pipe, PipeError, Target, ecm, ncm, notify, strings};
+
+#[path = "../../usb/tests/sets/mod.rs"]
+mod sets;
 
 /// Each control request takes the next piece: a length of two bytes, and that
 /// many bytes.
@@ -122,10 +125,84 @@ fn adapter(data: &[u8]) {
     adapter.stop();
 }
 
+/// A SuperSpeed adapter's good answers (`usb/tests/sets`, much of it
+/// assumed), so that damage reaches past the descriptors: the device, the two
+/// configurations, the MAC string and the NTB parameters.
+struct Damaged([Vec<u8>; 5]);
+
+impl Pipe for Damaged {
+    fn control(&mut self, setup: Setup, data: &mut [u8], _: u64) -> Result<usize, PipeError> {
+        let [device, vendor, ncm, mac, parameters] = &self.0;
+        let from: &[u8] = if setup.request_type == to::IN && setup.request == standard::GET_DESCRIPTOR {
+            match setup.value.to_le_bytes() {
+                [0, 1] => device,
+                [0, 2] => vendor,
+                [1, 2] => ncm,
+                [0, 3] => &[4, 3, 9, 4],
+                [_, 3] => mac,
+                _ => return Err(PipeError::Stall),
+            }
+        } else if setup.request == class::GET_NTB_PARAMETERS {
+            parameters
+        } else {
+            return Ok(data.len());
+        };
+        let n = from.len().min(data.len());
+        data[..n].copy_from_slice(&from[..n]);
+        Ok(n)
+    }
+
+    fn clear_halt(&mut self, _: u8, _: u64) -> Result<(), PipeError> {
+        Ok(())
+    }
+
+    fn now_ns(&mut self) -> u64 {
+        0
+    }
+}
+
+/// Eight changes of one byte each, then blocks as the damaged adapter sends
+/// them.
+fn damaged(data: &[u8]) {
+    let Some((changes, rest)) = data.split_at_checked(8 * 3) else {
+        return;
+    };
+    let set = sets::net_ax88179b_assumed();
+    let mac = [2u8, b'0', b'2', b'A', b'A', b'B', b'B', b'C', b'C', b'D', b'D', b'E', b'E'];
+    let mac = [26, 3].into_iter().chain(mac[1..].iter().flat_map(|&c| [c, 0])).collect();
+    let mut parameters = vec![28, 0, 3, 0];
+    parameters.extend(32768u32.to_le_bytes());
+    parameters.extend([4, 0, 0, 0, 4, 0, 0, 0]);
+    parameters.extend(16384u32.to_le_bytes());
+    parameters.extend([4, 0, 2, 0, 4, 0, 0, 0]);
+    let mut parts = [set.device, sets::ax88179b_vendor_assumed(), set.config, mac, parameters];
+    for change in changes.chunks_exact(3) {
+        let part = &mut parts[usize::from(change[0] % 5)];
+        let at = usize::from(change[1]) % part.len();
+        part[at] = change[2];
+    }
+    let target = Target { interface: 0, configuration: 2, speed: Speed::Super };
+    let mut adapter = Adapter::new(Damaged(parts), target);
+    let Ok(info) = adapter.start(&mut [0; CONFIGURATION_MAX]) else {
+        return;
+    };
+    assert!(info.receive_bytes() <= ncm::BLOCK_MAX && info.send_bytes() <= ncm::BLOCK_MAX);
+    let mut out = [0; ncm::BLOCK_MAX];
+    for piece in rest.chunks(1024) {
+        let mut inbound = adapter.receive(piece);
+        while inbound.next(piece).is_some() {}
+        adapter.notification(&piece[..piece.len().min(16)]);
+        adapter.send(&mut out, piece.chunks(700));
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
+    if which >= 0xe0 {
+        return damaged(rest);
+    }
     match which % 4 {
         0 => blocks(rest),
         1 => building(rest),

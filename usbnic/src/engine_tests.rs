@@ -12,13 +12,14 @@ use crate::engine::{
     Bounded, Buffers, ECM_SENDS, End, Engine, How, Io, LINK_EVERY_NS, NOTICES, Notice, Post, RECEIVE_SLOTS,
     SLOT_BYTES, START_NS, Stack, start,
 };
+use crate::ax_tests::{ax, device_block};
 use crate::fake::{CLEAR, ECM, Fake, NCM, Shape};
 use crate::{Adapter, Error, FRAME_MAX, Pipe, PipeError, Target, ncm};
 
 const POOL: usize = 256 * BUFFER;
 
-struct Session {
-    fake: Fake,
+pub(crate) struct Session {
+    pub(crate) fake: Fake,
     /// Posted and not answered, in order.
     out: Vec<(u64, Post)>,
     /// Answered in the session's ring and not taken yet.
@@ -99,7 +100,10 @@ struct Rig {
 }
 
 fn adapter(shape: Shape) -> Adapter<Bounded<Session>> {
-    let fake = Fake::new(shape);
+    adapter_of(Fake::new(shape), 1)
+}
+
+fn adapter_of(fake: Fake, configuration: u8) -> Adapter<Bounded<Session>> {
     let speed = fake.speed;
     let session = Session {
         fake,
@@ -113,14 +117,22 @@ fn adapter(shape: Shape) -> Adapter<Bounded<Session>> {
     };
     let target = Target {
         interface: 0,
-        configuration: 1,
+        configuration,
         speed,
     };
     Adapter::new(Bounded::new(session), target)
 }
 
 fn rig(shape: Shape) -> Rig {
-    let mut adapter = adapter(shape);
+    running(adapter(shape))
+}
+
+/// The adapter of `ax_tests`, which is in its configuration of value 2.
+fn ax_rig() -> Rig {
+    running(adapter_of(ax(), 2))
+}
+
+fn running(mut adapter: Adapter<Bounded<Session>>) -> Rig {
     start(&mut adapter, &mut [0; 4096]).expect("starts");
     let mut engine = Engine::new(adapter, Box::leak(Box::new(Buffers::new()))).expect("started");
     engine.begin().expect("posted");
@@ -605,4 +617,63 @@ fn a_failure_still_in_the_ring_is_recovered_as_a_stack_attaches() {
     }
     assert_eq!(rig.count(receives), RECEIVE_SLOTS);
     assert_eq!(rig.engine.notice(), Some(Notice::Recovered));
+}
+
+// The adapter shaped like the owner's (`ax_tests`).
+
+#[test]
+fn a_busy_block_and_the_packets_of_no_bytes_between_blocks() {
+    let mut rig = ax_rig();
+    let frames: Vec<_> = (0..10).map(|n| frame(FRAME_MAX, n)).collect();
+    for id in 0..10 {
+        rig.rx_post(id);
+    }
+    rig.arrive(&device_block(0, &frames));
+    rig.arrive(&[]);
+    rig.arrive(&device_block(1, &[frame(60, 99)]));
+    rig.pump();
+    // Ten buffers, ten frames; the last one waits for a buffer.
+    assert_eq!(rig.net.got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), frames);
+    rig.rx_post(10);
+    rig.pump();
+    assert_eq!(rig.net.got[10], (10, frame(60, 99)));
+    assert_eq!(rig.count(receives), RECEIVE_SLOTS);
+    assert_eq!(rig.engine.notice(), None);
+}
+
+#[test]
+fn a_pull_with_everything_under_way() {
+    // Whichever request is answered first.
+    let posted = {
+        let mut rig = ax_rig();
+        rig.send(0, frame(100, 1));
+        rig.pump();
+        rig.session().out.clone()
+    };
+    for (_, first) in posted {
+        let mut rig = ax_rig();
+        rig.send(0, frame(100, 1));
+        rig.pump();
+        assert_eq!(rig.answer(|p| *p == first, How::Gone, 0), Err(End::Removed), "{first:?}");
+        assert_eq!(rig.engine.adapter().ended(), Some(Error::Removed));
+    }
+}
+
+#[test]
+fn a_pull_at_any_step_of_a_recovery_in_the_engine() {
+    // While the cancels go.
+    for cancelled in 0..3 {
+        let mut rig = ax_rig();
+        rig.answer(receives, How::Failed, 0).unwrap();
+        for _ in 0..cancelled {
+            rig.answer(cancels, How::Ok, 0).unwrap();
+        }
+        assert_eq!(rig.answer(cancels, How::Gone, 0), Err(End::Removed), "{cancelled}");
+    }
+    // And while the adapter is set up again.
+    for requests in 0..8 {
+        let mut rig = ax_rig();
+        rig.session().fake.leaves_after = Some(requests);
+        assert_eq!(recover(&mut rig, 0), Err(End::Removed), "{requests}");
+    }
 }
