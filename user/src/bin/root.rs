@@ -1617,7 +1617,9 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     let list_endpoint = create_endpoint(BUDGET).ok();
     let list = list_endpoint.and_then(|made| derive(made, SEND, 0).ok());
     // info, function, bar, stick, save, keys, network link, and the seven images (xhci, usbkbd, usbdisk, usbread, usbput, files, options).
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 15];
+    // Room for every capability that can be given (info, function, bar, stick, save, list, keys, link and the seven images: 16) and four more:
+    // whoever adds one adds to the count of this comment and to the array.
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 20];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
@@ -1627,16 +1629,22 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
         gives[count] = give(save_endpoint, wire::SUPERVISOR_SAVE, user::rights::RECEIVE, 0);
         count += 1;
     }
-    if let (Some(made), Some(_)) = (list_endpoint, list) {
+    let lists = if let (Some(made), Some(_)) = (list_endpoint, list) {
         gives[count] = give(made, wire::SUPERVISOR_LIST, user::rights::RECEIVE, 0);
         count += 1;
-    }
+        true
+    } else {
+        false
+    };
     // What types at the shell is given only where a keyboard is named.
     if usb::keyboard_named(boot) {
         gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
         count += 1;
     }
     let mut argument = wire::SUPERVISOR | (pages as u64) << wire::SUPERVISOR_PAGES_SHIFT;
+    if lists {
+        argument |= wire::SUPERVISOR_LISTS;
+    }
     // The link the network's supervisor calls on, for a USB network adapter.
     if let Some(link) = network {
         gives[count] = give(link, wire::SUPERVISOR_NET_LINK, user::rights::RECEIVE, 0);
@@ -1679,6 +1687,10 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     Ok((Some(stick), save))
 }
 
+/// The USB supervisor has the list endpoint (`wire::SUPERVISOR_LISTS`): set at its start.
+#[cfg(not(feature = "usb-report"))]
+static LISTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// The shell's capability to ask which sticks are there, if the USB supervisor has an endpoint for it; `u64::MAX`: none.
 #[cfg(not(feature = "usb-report"))]
 static LIST_CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1698,7 +1710,7 @@ fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
         boot,
         wire::SUPERVISOR_FUNCTION,
         wire::SUPERVISOR_BAR,
-        ((argument & !wire::SUPERVISOR_NETWORK) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
+        ((argument & !(wire::SUPERVISOR_NETWORK | wire::SUPERVISOR_LISTS)) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
         usb::keyboard_named(boot).then_some(wire::SUPERVISOR_KEYS),
         true,
         argument & wire::SUPERVISOR_NETWORK != 0,
@@ -3122,6 +3134,11 @@ fn main(argument: usize) {
         user::slots::reserve(wire::SUPERVISOR_SAVE);
         if argument as u64 & wire::SUPERVISOR_NETWORK != 0 {
             user::slots::reserve(wire::SUPERVISOR_NET_LINK);
+        }
+        // The list endpoint is this program's only where it was given: that slot is reserved, and answered on, only then.
+        if argument as u64 & wire::SUPERVISOR_LISTS != 0 {
+            user::slots::reserve(wire::SUPERVISOR_LIST);
+            LISTS.store(true, Relaxed);
         }
         // Looked at before anything is made that could take the empty slot.
         if usb::keyboard_named(&boot) {

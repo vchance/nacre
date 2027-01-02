@@ -912,7 +912,11 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
     // answer, nothing more is known and nothing more is said.
     if let Some(list) = sources.list {
         stopped(interrupt)?;
-        waiting(out, &user::stick::which(list), in_use.as_ref())?;
+        let (found, whole) = user::stick::which(list);
+        waiting(out, &found, in_use.as_ref())?;
+        if !whole && !found.is_empty() {
+            writeln!(out, "(this list of the sticks that are there may not be whole: the USB supervisor stopped answering)")?;
+        }
     }
     if known.is_empty() && !any {
         writeln!(out, "there are no volumes")?;
@@ -941,7 +945,7 @@ fn waiting(out: &mut impl Write, found: &[nacre_stick::list::Listed], in_use: Op
                 writeln!(out, "USB port {port}: a stick ({maker}) is not used: {because}")?;
             }
             state::PORT_OFF => {
-                writeln!(out, "USB port {port}: turned off until it was empty (after an eject or faults): take out what is in it, wait a few seconds, put the stick in again")?;
+                writeln!(out, "USB port {port}: turned off until it was empty (after an eject or faults): take out what was in it, wait a few seconds, put the stick in again")?;
             }
             state::PENDING => writeln!(out, "USB port {port}: a stick ({maker}) is not served yet")?,
             _ => {}

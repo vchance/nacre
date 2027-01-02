@@ -13,8 +13,10 @@
 pub const WHICH: u32 = 1;
 /// The most sticks one answer counts.
 pub const MOST: usize = 8;
-/// How long the shell waits for one answer.
+/// How long the shell waits for an answer after the first: the supervisor waits for the next question a moment, so that they follow at once.
 pub const WAIT_NS: u64 = 300_000_000;
+/// How long it waits for the first: the supervisor looks at this endpoint from time to time, and a pass may take a moment.
+pub const FIRST_WAIT_NS: u64 = 2_000_000_000;
 
 /// An answer that holds a stick.
 pub const OK: u32 = 0;

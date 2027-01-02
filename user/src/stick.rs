@@ -100,12 +100,16 @@ pub type Session = Client<Shared>;
 
 /// Which sticks are there, asked of the USB supervisor on `endpoint` (`nacre_stick::list`): one call for each, at most [`nacre_stick::list::MOST`],
 /// each for a moment. What it says, and nothing where it does not answer; every answer is checked.
-pub fn which(endpoint: u64) -> alloc::vec::Vec<nacre_stick::list::Listed> {
+pub fn which(endpoint: u64) -> (alloc::vec::Vec<nacre_stick::list::Listed>, bool) {
     use nacre_stick::list;
     let mut found = alloc::vec::Vec::new();
+    // Whether the list was heard whole: every one of the number it says, or its end.
+    let mut whole = false;
     for index in 0..list::MOST {
         let asked = Message::new(list::WHICH, [index as u64, 0, 0, 0]);
-        let Ok(answer) = call(endpoint, &asked, 0, clock().saturating_add(list::WAIT_NS)) else {
+        // The first answer may wait for the supervisor's pass; the rest follow at once.
+        let wait = if index == 0 { list::FIRST_WAIT_NS } else { list::WAIT_NS };
+        let Ok(answer) = call(endpoint, &asked, 0, clock().saturating_add(wait)) else {
             break;
         };
         let Some((count, at, one)) = (answer.label == list::OK).then(|| list::decode(answer.words)).flatten() else {
@@ -116,10 +120,11 @@ pub fn which(endpoint: u64) -> alloc::vec::Vec<nacre_stick::list::Listed> {
         }
         found.push(one);
         if found.len() >= count {
+            whole = true;
             break;
         }
     }
-    found
+    (found, whole)
 }
 
 /// The endpoint alone, for a call that needs no buffer.
