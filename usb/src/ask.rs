@@ -11,8 +11,9 @@
 //! in, also when that keyboard drops or `xhci` restarts; and the named port has
 //! its device whenever it is there, unless a person said `yes` to another.
 
-/// The two kinds, which are also the numbers of `GRANT_HID`.
+/// The keyboard's kind, which is also its number in `GRANT_HID`.
 pub const KEYBOARD: usize = 0;
+/// The mouse's.
 pub const MOUSE: usize = 1;
 /// Questions about one kind that are put in one start, at most. After them a
 /// device is listed only.
@@ -61,21 +62,51 @@ pub struct World<'a> {
     pub now: u64,
 }
 
+/// The one thing [`Asking::step`] wants done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Nothing until something changes.
     Nothing,
     /// Nothing yet: look again shortly.
     Wait,
-    /// Name `place` to `xhci` for the kind, in place of `old`, and serve it:
-    /// with `connection`, which it was given on, or `None` for the named
-    /// port. `say`: it is taken without a question.
-    Give { kind: usize, place: u32, connection: Option<u32>, old: u32, say: bool },
+    /// Name a place to `xhci` for the kind, in place of another, and serve it.
+    Give {
+        /// [`KEYBOARD`] or [`MOUSE`].
+        kind: usize,
+        /// The place to serve.
+        place: u32,
+        /// The connection it is given on; `None` for the named port.
+        connection: Option<u32>,
+        /// The place served until now; 0 for none.
+        old: u32,
+        /// It is taken without a question, which is to be said.
+        say: bool,
+    },
     /// The device given has left: the named port (or none) again.
-    Back { kind: usize, named: u32, old: u32 },
+    Back {
+        /// [`KEYBOARD`] or [`MOUSE`].
+        kind: usize,
+        /// The named port; 0 for none.
+        named: u32,
+        /// The place that was served.
+        old: u32,
+    },
     /// Put the question; [`Asking::put`] once it is put.
-    Ask { kind: usize, place: u32, replaces: bool },
+    Ask {
+        /// [`KEYBOARD`] or [`MOUSE`].
+        kind: usize,
+        /// The place asked about.
+        place: u32,
+        /// A yes would put it in place of the one served.
+        replaces: bool,
+    },
     /// Take the question off the screen. It was not answered.
-    Withdraw { kind: usize, place: u32 },
+    Withdraw {
+        /// [`KEYBOARD`] or [`MOUSE`].
+        kind: usize,
+        /// The place that was asked about.
+        place: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default)]

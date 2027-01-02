@@ -1,6 +1,10 @@
 //! The choice in single orders, and a model that plugs, pulls, restarts, types
 //! and answers at random.
 
+extern crate std;
+
+use std::vec::Vec;
+
 use super::*;
 
 fn kbd(place: u32, generation: u32) -> Seen {
