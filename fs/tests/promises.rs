@@ -2,10 +2,13 @@
 //! durable is there after any cut, and what was not answered is there whole or
 //! not at all.
 //!
-//! Nothing here knows a block, a record or a sequence number: only files, and a
-//! drive that loses things. The same file passed on format version 1. **A new
-//! format or engine does not change it.**
+//! Nothing here knows a block, a record or a sequence number: only files, and
+//! drives that lose things. What is said here of a volume of one part passed, word
+//! for word, on format version 1 too. **A new format or engine does not change
+//! it.** A volume of several parts has to keep the same promises, whether each
+//! part loses its own writes or all lie on one drive, and while a part joins.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Durability, Error, FileFlags, FormatOptions, Fs, MemDevice, OpenOptions};
@@ -36,14 +39,24 @@ enum Fault {
     Flush(u64),
 }
 
-/// A drive with a volatile cache. A write that a failed flush gave up is not
+/// A partition with a volatile cache. A write that a failed flush gave up is not
 /// known to be on the medium, whatever later flushes say, and reads go on
 /// showing it until it is written again.
 #[derive(Clone, Default)]
-struct Drive {
+struct Disk {
     medium: Vec<u8>,
     cache: BTreeMap<u64, Vec<u8>>,
     given_up: BTreeMap<u64, Vec<u8>>,
+}
+
+/// The partitions of a machine. A fault is at one of the writes and flushes of
+/// all of them together, and nothing answers after it.
+#[derive(Clone, Default)]
+struct Drive {
+    disks: Vec<Disk>,
+    /// They lie on one drive: a flush of one is a flush of all, and one that
+    /// fails may give up what any of them had. Otherwise each has its own.
+    together: bool,
     fua: bool,
     fault: Option<Fault>,
     ops: u64,
@@ -52,6 +65,26 @@ struct Drive {
 }
 
 impl Drive {
+    /// The disks that a flush of the one with number `n` is for.
+    fn flushed_with(&mut self, n: usize) -> &mut [Disk] {
+        if self.together { &mut self.disks } else { &mut self.disks[n..=n] }
+    }
+
+    /// The machine after the power went and came back, as [`Disk::after_power`]
+    /// has it for each disk by itself.
+    fn after_power(&self, dice: u64) -> Self {
+        let own = |n: usize| if dice == 0 || n == 0 { dice } else { mix(dice ^ (n as u64) << 50) | 1 };
+        let disks = self.disks.iter().enumerate().map(|(n, disk)| Disk { medium: disk.after_power(own(n)), ..Disk::default() });
+        Self { disks: disks.collect(), together: self.together, fua: self.fua, ..Self::default() }
+    }
+
+    /// For a new instance, and what goes wrong in it.
+    fn begin(&mut self, fault: Option<Fault>) {
+        (self.fault, self.ops, self.flushes, self.gone) = (fault, 0, 0, false);
+    }
+}
+
+impl Disk {
     fn give_up(&mut self, mask: u64) {
         for (n, (block, data)) in std::mem::take(&mut self.cache).into_iter().enumerate() {
             let to = if mask >> (n % 64) & 1 == 1 { &mut self.given_up } else { &mut self.cache };
@@ -86,73 +119,127 @@ impl Drive {
     }
 }
 
-impl BlockDevice for Drive {
+/// The partition with number `n` of a machine.
+struct Part<'a> {
+    drive: &'a RefCell<Drive>,
+    n: usize,
+}
+
+impl BlockDevice for Part<'_> {
     fn info(&self) -> DeviceInfo {
-        DeviceInfo { fua: self.fua, ..MemDevice::new((self.medium.len() / BLOCK) as u64).info() }
+        let drive = self.drive.borrow();
+        let blocks = (drive.disks[self.n].medium.len() / BLOCK) as u64;
+        DeviceInfo { blocks, fua: drive.fua, ..MemDevice::new(1).info() }
     }
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
-        if self.gone {
+        let drive = self.drive.borrow();
+        if drive.gone {
             return Err(DeviceError::Gone);
         }
+        let disk = &drive.disks[self.n];
         for (at, part) in (block..).zip(buffer.chunks_mut(BLOCK)) {
-            match self.cache.get(&at).or_else(|| self.given_up.get(&at)) {
+            match disk.cache.get(&at).or_else(|| disk.given_up.get(&at)) {
                 Some(held) => part.copy_from_slice(held),
-                None => part.copy_from_slice(&self.medium[at as usize * BLOCK..][..BLOCK]),
+                None => part.copy_from_slice(&disk.medium[at as usize * BLOCK..][..BLOCK]),
             }
         }
         Ok(())
     }
 
     fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
-        if self.gone {
+        let mut drive = self.drive.borrow_mut();
+        if drive.gone {
             return Err(DeviceError::Gone);
         }
-        let stop = match self.fault {
-            Some(Fault::Stop { at, done, .. }) if at == self.ops => Some(done),
+        let stop = match drive.fault {
+            Some(Fault::Stop { at, done, .. }) if at == drive.ops => Some(done),
             _ => None,
         };
-        self.ops += 1;
+        drive.ops += 1;
+        let disk = &mut drive.disks[self.n];
         if stop != Some(false) {
             for (at, part) in (block..).zip(data.chunks(BLOCK)) {
-                self.given_up.remove(&at);
-                self.cache.insert(at, part.to_vec());
+                disk.given_up.remove(&at);
+                disk.cache.insert(at, part.to_vec());
             }
         }
         if stop.is_some() {
-            self.gone = true;
+            drive.gone = true;
             return Err(DeviceError::Gone);
         }
         if fua {
             for (at, part) in (block..).zip(data.chunks(BLOCK)) {
-                self.cache.remove(&at);
-                self.medium[at as usize * BLOCK..][..BLOCK].copy_from_slice(part);
+                disk.cache.remove(&at);
+                disk.medium[at as usize * BLOCK..][..BLOCK].copy_from_slice(part);
             }
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
-        if self.gone {
+        let mut drive = self.drive.borrow_mut();
+        if drive.gone {
             return Err(DeviceError::Gone);
         }
-        let mask = match self.fault {
-            Some(Fault::Stop { at, mask, .. }) if at == self.ops => Some(mask),
-            Some(Fault::Flush(n)) if n == self.flushes => Some(u64::MAX),
+        let mask = match drive.fault {
+            Some(Fault::Stop { at, mask, .. }) if at == drive.ops => Some(mask),
+            Some(Fault::Flush(n)) if n == drive.flushes => Some(u64::MAX),
             _ => None,
         };
-        self.ops += 1;
-        self.flushes += 1;
+        drive.ops += 1;
+        drive.flushes += 1;
         if let Some(mask) = mask {
-            self.give_up(mask);
-            self.gone = true;
+            drive.flushed_with(self.n).iter_mut().for_each(|disk| disk.give_up(mask));
+            drive.gone = true;
             return Err(DeviceError::Timeout);
         }
-        for (at, data) in std::mem::take(&mut self.cache) {
-            self.medium[at as usize * BLOCK..][..BLOCK].copy_from_slice(&data);
+        for disk in drive.flushed_with(self.n) {
+            for (at, data) in std::mem::take(&mut disk.cache) {
+                disk.medium[at as usize * BLOCK..][..BLOCK].copy_from_slice(&data);
+            }
         }
         Ok(())
     }
+}
+
+/// Opens the volume with every partition there is. The last may have nothing to
+/// do with it, and then it is opened without that one.
+fn open(drive: &RefCell<Drive>) -> Result<Fs<Part<'_>>, Error> {
+    let with = |count: usize| Fs::open_parts((0..count).map(|n| Part { drive, n }).collect(), OpenOptions::default());
+    let all = drive.borrow().disks.len();
+    match with(all) {
+        Err(Error::NotFormatted) if all > 1 => with(all - 1),
+        opened => opened,
+    }
+}
+
+/// The partitions of a volume, by their blocks, and whether they lie on one
+/// drive.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    sizes: &'static [u64],
+    together: bool,
+}
+
+const ONE: Shape = Shape { sizes: &[448], together: false };
+const TWO: Shape = Shape { sizes: &[300, 360], together: false };
+const TWO_TOGETHER: Shape = Shape { together: true, ..TWO };
+const THREE: Shape = Shape { sizes: &[280, 256, 300], together: false };
+const SHAPES: [Shape; 4] = [ONE, TWO, TWO_TOGETHER, THREE];
+
+/// An empty volume of such parts.
+fn made(shape: Shape) -> Drive {
+    let disks = shape.sizes.iter().map(|&blocks| Disk { medium: vec![0; blocks as usize * BLOCK], ..Disk::default() });
+    let drive = RefCell::new(Drive { disks: disks.collect(), together: shape.together, ..Drive::default() });
+    {
+        let mut fs = Fs::format(Part { drive: &drive, n: 0 }, FormatOptions::default()).unwrap();
+        fs.set_smallest_part(256);
+        for n in 1..shape.sizes.len() {
+            fs.join(Part { drive: &drive, n }, [n as u8; 16]).unwrap();
+        }
+    }
+    drive.into_inner()
 }
 
 /// The files, and the byte that each is filled with.
@@ -175,13 +262,17 @@ fn state<D: BlockDevice>(fs: &mut Fs<D>) -> Result<State, String> {
 
 /// Writes the files that the bits of `files` name, all in one commit.
 fn write<D: BlockDevice>(fs: &mut Fs<D>, files: u64, byte: u8) -> Result<(), Error> {
+    write_as(fs, files, byte, Durability::Durable)
+}
+
+fn write_as<D: BlockDevice>(fs: &mut Fs<D>, files: u64, byte: u8, durability: Durability) -> Result<(), Error> {
     let mut txn = fs.begin();
     let root = fs.root();
     for n in (0..FILES).filter(|n| files >> n & 1 == 1) {
         let file = fs.lookup(Some(&mut txn), &root, &format!("f{n}"))?;
         fs.write(&mut txn, &file, 0, &vec![byte; 6 * BLOCK])?;
     }
-    fs.commit(txn, Durability::Durable).map(drop)
+    fs.commit(txn, durability).map(drop)
 }
 
 fn sound<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
@@ -189,71 +280,135 @@ fn sound<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
     if report.ok() { Ok(()) } else { Err(format!("{:?}", report.errors)) }
 }
 
-/// A drive, and what may be found on it.
+/// The partitions, and what may be found on them.
 #[derive(Clone)]
 struct Kept {
     drive: Drive,
     /// What was last answered as durable, and whatever was tried since.
     allowed: BTreeSet<State>,
+    /// How many partitions the volume was last answered to have.
+    parts: usize,
     byte: u8,
+}
+
+/// `state`, with some of the files written anew.
+fn rewritten(mut state: State, files: u64, byte: u8) -> State {
+    state.iter_mut().enumerate().filter(|(n, _)| files >> n & 1 == 1).for_each(|(_, old)| *old = byte);
+    state
 }
 
 impl Kept {
     /// A small volume that has been written until old versions had to go.
-    fn new(fua: bool) -> Self {
-        let mut fs = Fs::format(MemDevice::new(448), FormatOptions::default()).unwrap();
-        let root = fs.root();
-        let mut txn = fs.begin();
-        for n in 0..FILES {
-            fs.create_file(&mut txn, &root, &format!("f{n}")).unwrap();
+    fn new(shape: Shape, fua: bool) -> Self {
+        let drive = RefCell::new(made(shape));
+        {
+            let mut fs = open(&drive).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            for n in 0..FILES {
+                fs.create_file(&mut txn, &root, &format!("f{n}")).unwrap();
+            }
+            fs.commit(txn, Durability::Durable).unwrap();
+            for byte in 1..=13 {
+                write(&mut fs, 0b11111, byte).unwrap();
+            }
         }
-        fs.commit(txn, Durability::Durable).unwrap();
-        for byte in 1..=13 {
-            write(&mut fs, 0b11111, byte).unwrap();
+        let drive = Drive { fua, ..drive.into_inner() };
+        assert!(drive.disks.iter().all(|disk| disk.cache.is_empty()));
+        Self { drive, allowed: BTreeSet::from([[13; FILES]]), parts: shape.sizes.len(), byte: 13 }
+    }
+
+    /// Opens the volume and looks at it: everything that was answered is there.
+    fn look<'a>(&self, drive: &'a RefCell<Drive>) -> Result<(Fs<Part<'a>>, State), String> {
+        let mut fs = open(drive).map_err(|e| format!("does not open: {e:?}"))?;
+        let found = state(&mut fs)?;
+        if !self.allowed.contains(&found) {
+            return Err(format!("found {found:?}, allowed {:?}", self.allowed));
         }
-        let medium = fs.into_device().image().to_vec();
-        Self { drive: Drive { medium, fua, ..Drive::default() }, allowed: BTreeSet::from([[13; FILES]]), byte: 13 }
+        if fs.parts().len() < self.parts {
+            return Err(format!("{} partitions of {}", fs.parts().len(), self.parts));
+        }
+        sound(&mut fs)?;
+        Ok((fs, found))
     }
 
     /// Opens the volume, looks at it, and writes `files`, or for 0 asks that
     /// what it found be durable. Whether nothing went wrong.
     fn instance(&mut self, files: u64, fault: Option<Fault>) -> Result<bool, String> {
-        let drive = &mut self.drive;
-        (drive.fault, drive.ops, drive.flushes, drive.gone) = (fault, 0, 0, false);
-        let mut fs = Fs::open(&mut self.drive, OpenOptions::default()).map_err(|e| format!("does not open: {e:?}"))?;
-        let found = state(&mut fs)?;
-        if !self.allowed.contains(&found) {
-            return Err(format!("found {found:?}, allowed {:?}", self.allowed));
-        }
-        sound(&mut fs)?;
-        if fs.device().ops != 0 {
-            return Err("an opening that was only read from wrote".into());
-        }
-        self.byte = self.byte % 250 + 1;
-        let mut new = found;
-        for (_, byte) in new.iter_mut().enumerate().filter(|(n, _)| files >> n & 1 == 1) {
-            *byte = self.byte;
-        }
-        self.allowed.insert(new);
-        match if files == 0 { fs.checkpoint().map(drop) } else { write(&mut fs, files, self.byte) } {
-            Ok(()) => {
-                self.allowed = BTreeSet::from([new]);
-                Ok(true)
+        self.run(fault, |kept, drive| {
+            let (mut fs, found) = kept.look(drive)?;
+            if drive.borrow().ops != 0 {
+                return Err("an opening that was only read from wrote".into());
             }
-            Err(_) if fs.device().gone => Ok(false),
-            Err(e) => Err(format!("{e:?}")),
-        }
+            kept.byte = kept.byte % 250 + 1;
+            let new = rewritten(found, files, kept.byte);
+            kept.allowed.insert(new);
+            match if files == 0 { fs.checkpoint().map(drop) } else { write(&mut fs, files, kept.byte) } {
+                Ok(()) => {
+                    (kept.parts, kept.allowed) = (fs.parts().len(), BTreeSet::from([new]));
+                    Ok(true)
+                }
+                Err(_) if drive.borrow().gone => Ok(false),
+                Err(e) => Err(format!("{e:?}")),
+            }
+        })
+    }
+
+    /// One instance on the partitions as they are, with what goes wrong in it.
+    fn run<T>(&mut self, fault: Option<Fault>, does: impl FnOnce(&mut Self, &RefCell<Drive>) -> T) -> T {
+        let drive = RefCell::new(std::mem::take(&mut self.drive));
+        drive.borrow_mut().begin(fault);
+        let out = does(self, &drive);
+        self.drive = drive.into_inner();
+        out
     }
 
     fn after_power(&self, dice: u64) -> Result<(), String> {
-        let context = |e| format!("after the power went ({dice:#x}): {e}");
-        let opened = Fs::open(MemDevice::from_image(self.drive.after_power(dice)), OpenOptions::default());
-        let mut fs = opened.map_err(|e| context(format!("does not open: {e:?}")))?;
-        let found = state(&mut fs).map_err(context)?;
-        if !self.allowed.contains(&found) {
-            return Err(context(format!("found {found:?}, allowed {:?}", self.allowed)));
-        }
-        sound(&mut fs).map_err(context)
+        let drive = RefCell::new(self.drive.after_power(dice));
+        self.look(&drive).map(drop).map_err(|e| format!("after the power went ({dice:#x}): {e}"))
+    }
+
+    /// A partition beside the volume, with something else in it.
+    fn beside(mut self, blocks: u64) -> Self {
+        let medium = (0..blocks * BLOCK as u64 / 8).flat_map(|n| mix(n).to_le_bytes()).collect();
+        self.drive.disks.push(Disk { medium, ..Disk::default() });
+        self
+    }
+
+    /// An instance that writes a file, makes the partition beside the volume a
+    /// part of it, unless it is one, and then writes another. Whether nothing
+    /// went wrong, or `None` if the partition was refused.
+    fn joining(&mut self, fault: Option<Fault>) -> Result<Option<bool>, String> {
+        self.run(fault, |kept, drive| {
+            let (mut fs, found) = kept.look(drive)?;
+            fs.set_smallest_part(256);
+            let all = drive.borrow().disks.len();
+            kept.byte = kept.byte % 200 + 2;
+            let first = rewritten(found, 0b00101, kept.byte);
+            let second = rewritten(first, 0b11010, kept.byte + 1);
+            let went = |e: Error| if drive.borrow().gone { Ok(Some(false)) } else { Err(format!("{e:?}")) };
+            // Not waited for: it goes to the medium before the joining does.
+            kept.allowed.insert(first);
+            if let Err(e) = write_as(&mut fs, 0b00101, kept.byte, Durability::Atomic) {
+                return went(e);
+            }
+            if fs.parts().len() < all {
+                let aside = fs.aside().first().and_then(|id| fs.take_aside(id));
+                match fs.join(aside.unwrap_or(Part { drive, n: all - 1 }), [all as u8; 16]) {
+                    Ok(_) => (kept.parts, kept.allowed) = (all, BTreeSet::from([first])),
+                    Err(Error::NotJoined(_)) => return Ok(None),
+                    Err(e) => return went(e),
+                }
+            }
+            kept.allowed.insert(second);
+            match write(&mut fs, 0b11010, kept.byte + 1) {
+                Ok(()) => {
+                    (kept.parts, kept.allowed) = (all, BTreeSet::from([second]));
+                    Ok(Some(true))
+                }
+                Err(e) => went(e),
+            }
+        })
     }
 
     /// An instance that stops at each of its writes and flushes in turn; then
@@ -285,29 +440,33 @@ impl Kept {
 
 #[test]
 fn what_was_answered_is_there_after_any_cut() {
-    let mut cuts = 0;
-    for fua in [false, true] {
-        for files in [0, 1, 0b10110, 31] {
-            cuts += Kept::new(fua).stopped_anywhere(files).unwrap_or_else(|e| panic!("FUA {fua}: {e}"));
+    for shape in SHAPES {
+        let mut cuts = 0;
+        for fua in [false, true] {
+            for files in [0, 1, 0b10110, 31] {
+                let kept = Kept::new(shape, fua);
+                cuts += kept.stopped_anywhere(files).unwrap_or_else(|e| panic!("{shape:?}, FUA {fua}: {e}"));
+            }
         }
+        println!("{shape:?}: {cuts} cuts");
+        assert!(cuts > 500, "{cuts}");
     }
-    println!("{cuts} cuts");
-    assert!(cuts > 500, "{cuts}");
 }
 
 /// Seventy instances in a row that each lose what one of their flushes had.
 /// Which one is the same each time, or drawn.
-#[test]
-fn what_was_answered_outlives_any_number_of_lost_flushes() {
-    let mut lost = [0; 5];
+fn lost_flushes(shape: Shape) {
+    // Where each part is flushed by itself there are as many more of them.
+    let flushes = 4 * shape.sizes.len() as u64;
+    let mut lost = vec![0; flushes as usize + 1];
     for fua in [false, true] {
-        for which in 0..5 {
-            let mut run = Kept::new(fua);
+        for which in 0..=flushes {
+            let mut run = Kept::new(shape, fua);
             for n in 0..70 {
                 let dice = mix(n ^ which << 32);
-                let flush = if which == 4 { dice % 4 } else { which };
+                let flush = if which == flushes { dice % flushes } else { which };
                 let files = if dice >> 8 & 7 == 0 { 0 } else { (dice >> 16 & 31).max(1) };
-                let context = |e| format!("FUA {fua}, flush {which}, instance {n}: {e}");
+                let context = |e| format!("{shape:?}, FUA {fua}, flush {which}, instance {n}: {e}");
                 let complete = run.instance(files, Some(Fault::Flush(flush))).map_err(context).unwrap();
                 lost[which as usize] += u64::from(!complete);
                 run.after_power(0).map_err(context).unwrap();
@@ -318,8 +477,172 @@ fn what_was_answered_outlives_any_number_of_lost_flushes() {
             }
         }
     }
-    println!("instances that lost a flush, by which: {lost:?}");
+    println!("{shape:?}: instances that lost a flush, by which: {lost:?}");
     assert!(lost[0] >= 70 && lost[1] >= 70, "{lost:?}");
+}
+
+#[test]
+fn what_was_answered_outlives_any_number_of_lost_flushes() {
+    lost_flushes(ONE);
+}
+
+#[test]
+fn and_so_it_does_on_two_partitions() {
+    lost_flushes(TWO);
+}
+
+#[test]
+fn and_on_two_partitions_of_one_drive() {
+    lost_flushes(TWO_TOGETHER);
+}
+
+/// A partition joins a volume while a program writes. The machine stops at each
+/// write and flush of that, and every file and the volume are there, with the
+/// partition or without it: with it if that was answered. After it the joining
+/// can be done, and so it can when it is stopped a second time.
+#[test]
+fn a_partition_joins_wherever_it_is_cut() {
+    let (mut cuts, mut refused) = (0, 0);
+    for (shape, fua) in [(ONE, false), (ONE, true), (Shape { together: true, ..ONE }, false), (TWO, false)] {
+        let kept = Kept::new(shape, fua).beside(290);
+        for at in 0.. {
+            let mut complete = false;
+            for (done, mask) in [(true, u64::MAX), (false, 0), (true, mix(at))] {
+                let context = |e| format!("{shape:?}, FUA {fua}, stopped at {at} ({done}, {mask:#x}): {e}");
+                let mut run = kept.clone();
+                let stop = |at| Some(Fault::Stop { at, done, mask });
+                complete = run.joining(stop(at)).map_err(context).unwrap() == Some(true);
+                // The service starts again, and it is asked for once more.
+                let mut again = run.clone();
+                assert_eq!(again.joining(None).map_err(context).unwrap(), Some(true), "{}", context("refused".into()));
+                again.after_power(0).map_err(context).unwrap();
+                for dice in [0, mix(at) | 1, mix(at ^ 77) | 1] {
+                    let mut cut = Kept { drive: run.drive.after_power(dice), ..run.clone() };
+                    let context = |e| context(format!("after the power went ({dice:#x}): {e}"));
+                    assert_eq!(cut.joining(None).map_err(context).unwrap(), Some(true), "{}", context("refused".into()));
+                    cut.after_power(0).map_err(context).unwrap();
+                    cuts += 1;
+                }
+                // Or it is stopped a second time.
+                let step = if short() { 11 } else { 3 };
+                for second in (at % step..).step_by(step as usize) {
+                    let context = |e| context(format!("and again at {second}: {e}"));
+                    let mut two = run.clone();
+                    let what = two.joining(stop(second)).map_err(context).unwrap();
+                    two.after_power(0).map_err(context).unwrap();
+                    two.after_power(mix(second) | 1).map_err(context).unwrap();
+                    // A partition that may have been a part is refused, where
+                    // two flushes failed around the root that took it in.
+                    let last = two.joining(None).map_err(context).unwrap();
+                    refused += u64::from(last.is_none());
+                    two.after_power(0).map_err(context).unwrap();
+                    cuts += 3;
+                    if what != Some(false) {
+                        break;
+                    }
+                }
+            }
+            if complete {
+                break;
+            }
+        }
+    }
+    println!("{cuts} cuts around a joining, {refused} refused");
+    assert!(cuts > 1000, "{cuts}");
+}
+
+/// Every two openings of a volume of several parts in a row, each ended at each
+/// of its writes and flushes: a write is done or not, a flush gives up all,
+/// nothing or some, and after some of the first the power goes too. Then the
+/// power goes, or a third opening says that what it found is durable, and it
+/// goes after that. What was answered is there each time.
+///
+/// Whole this takes hours: of the ends of the first opening it takes each
+/// `n`-th from `k` on, as `NACRE_FS_PART=k/n` says, and where that is not set a
+/// few, and a few of the second.
+fn two_openings(shape: Shape, fua: bool, files: [u64; 2]) {
+    let part = std::env::var("NACRE_FS_PART").ok().map(|part| {
+        let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
+        (k.parse().unwrap(), n.parse().unwrap())
+    });
+    let few = if short() { 31 } else { 13 };
+    let ((k, n), step): ((u64, u64), u64) = part.map_or(((0, few), few), |part| (part, 1));
+    assert!(k < n, "NACRE_FS_PART is {k}/{n}");
+    // How an opening ends: whether the write is done, what the flush gives up,
+    // and whether the power goes.
+    let ends = |dice: u64| [(false, 0, false), (true, u64::MAX, false), (true, dice, false), (true, dice, true)];
+    let ended = |from: &Kept, files: u64, at: u64, (done, mask, power): (bool, u64, bool)| -> Result<(Kept, bool), String> {
+        let mut run = from.clone();
+        let complete = run.instance(files, Some(Fault::Stop { at, done, mask }))?;
+        if power {
+            run.after_power(mask | 1)?;
+            run.drive = run.drive.after_power(mask | 1);
+        }
+        Ok((run, complete))
+    };
+    let mut pairs = 0;
+    for doubtful in [false, true] {
+        let mut base = Kept::new(shape, fua);
+        if doubtful {
+            // After an opening whose last flush, that of its root, gave all up.
+            let flushes = {
+                let mut whole = base.clone();
+                whole.instance(5, None).unwrap();
+                whole.drive.flushes
+            };
+            assert!(!base.instance(5, Some(Fault::Flush(flushes - 1))).unwrap());
+        }
+        for end in 0..4 {
+            for at in (k..).step_by(n as usize) {
+                let first = ends(mix(at))[end];
+                let context = |e: String| format!("{shape:?}, FUA {fua}, doubtful {doubtful}, files {files:?}, {first:?} at {at}: {e}");
+                let (one, complete) = ended(&base, files[0], at, first).map_err(context).unwrap();
+                for then in 0..4 {
+                    for second in ((at + then as u64) % step..).step_by(step as usize) {
+                        let then = ends(mix(second ^ at << 20))[then];
+                        let context = |e: String| context(format!("{then:?} at {second}: {e}"));
+                        let (mut two, last) = ended(&one, files[1], second, then).map_err(context).unwrap();
+                        two.after_power(0).map_err(context).unwrap();
+                        two.after_power(mix(second) | 1).map_err(context).unwrap();
+                        assert!(two.instance(0, None).map_err(context).unwrap());
+                        two.after_power(0).map_err(context).unwrap();
+                        assert!(two.instance(31, None).map_err(context).unwrap());
+                        two.after_power(0).map_err(context).unwrap();
+                        pairs += 1;
+                        if last {
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    break;
+                }
+            }
+        }
+    }
+    println!("{pairs} pairs of openings: {shape:?}, FUA {fua}, files {files:?}, part {k}/{n}");
+    assert!(pairs > 20, "{pairs}");
+}
+
+macro_rules! two_openings_of_several_parts {
+    ($($name:ident: $files:expr;)*) => {
+        mod two_openings_of_several_parts {
+            $(mod $name {
+                #[test]
+                fn apart() { super::super::two_openings(super::super::TWO, false, $files); }
+                #[test]
+                fn together() { super::super::two_openings(super::super::TWO_TOGETHER, false, $files); }
+                #[test]
+                fn apart_fua() { super::super::two_openings(super::super::TWO, true, $files); }
+            })*
+        }
+    };
+}
+two_openings_of_several_parts! {
+    sync_sync: [0, 0];
+    sync_write: [0, 3];
+    write_sync: [9, 0];
+    write_write: [3, 31];
 }
 
 /// The names there are, and the first byte of each file.
@@ -342,19 +665,28 @@ fn names<D: BlockDevice>(fs: &mut Fs<D>) -> Names {
 /// `SYNC` that was answered: never a later commit without an earlier one.
 #[test]
 fn commits_come_back_in_their_order() {
-    let fresh = Fs::format(MemDevice::new(448), FormatOptions::default()).unwrap().into_device().image().to_vec();
+    in_their_order(ONE);
+}
+
+#[test]
+fn commits_to_two_partitions_come_back_in_their_order() {
+    in_their_order(TWO);
+}
+
+fn in_their_order(shape: Shape) {
+    let fresh = made(shape);
     let mut cuts = 0;
     for seed in 0..if short() { 3 } else { 12u64 } {
         let mut complete = false;
         let mut at = 0;
         while !complete {
             let (done, mask) = (mix(at) & 1 == 0, mix(at ^ seed << 40));
-            let fault = Some(Fault::Stop { at, done, mask });
-            let mut drive = Drive { medium: fresh.clone(), fua: seed % 2 == 1, fault, ..Drive::default() };
+            let drive = RefCell::new(Drive { fua: seed % 2 == 1, ..fresh.clone() });
+            drive.borrow_mut().begin(Some(Fault::Stop { at, done, mask }));
             let mut states = vec![Names::new()];
             let mut durable = 0;
             {
-                let mut fs = Fs::open(&mut drive, OpenOptions::default()).unwrap();
+                let mut fs = open(&drive).unwrap();
                 let root = fs.root();
                 complete = true;
                 for n in 0..40u64 {
@@ -390,7 +722,7 @@ fn commits_come_back_in_their_order() {
                         Ok(true) => durable = states.len() - 1,
                         Ok(false) => {}
                         Err(e) => {
-                            assert!(fs.device().gone, "{e:?}");
+                            assert!(drive.borrow().gone, "{e:?}");
                             complete = false;
                             break;
                         }
@@ -398,7 +730,8 @@ fn commits_come_back_in_their_order() {
                 }
             }
             for dice in [0, mix(at ^ 9) | 1, mix(at ^ 99) | 1] {
-                let mut fs = Fs::open(MemDevice::from_image(drive.after_power(dice)), OpenOptions::default()).unwrap();
+                let after = RefCell::new(drive.borrow().after_power(dice));
+                let mut fs = open(&after).unwrap();
                 let found = names(&mut fs);
                 assert!(states[durable..].contains(&found), "seed {seed}, stopped at {at}, {dice:#x}: {found:?} after state {durable}");
                 sound(&mut fs).unwrap();
@@ -407,7 +740,7 @@ fn commits_come_back_in_their_order() {
             at += 1;
         }
     }
-    println!("{cuts} cuts among names");
+    println!("{shape:?}: {cuts} cuts among names");
     assert!(cuts > 300, "{cuts}");
 }
 
@@ -415,7 +748,12 @@ fn commits_come_back_in_their_order() {
 /// full and everything else that is old had to go.
 #[test]
 fn a_full_volume_keeps_every_version_of_a_file_that_must_be_kept() {
-    let mut fs = Fs::format(MemDevice::new(448), FormatOptions::default()).unwrap();
+    SHAPES.into_iter().for_each(full);
+}
+
+fn full(shape: Shape) {
+    let drive = RefCell::new(made(shape));
+    let mut fs = open(&drive).unwrap();
     let root = fs.root();
     let mut txn = fs.begin();
     let deed = fs.create_file_flagged(&mut txn, &root, "deed", 12, FileFlags::NEVER_PURGE).unwrap();
@@ -436,8 +774,9 @@ fn a_full_volume_keeps_every_version_of_a_file_that_must_be_kept() {
         }
         made += 1;
     }
-    assert!(made > 20 && !fs.info().failed, "{made}");
-    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    assert!(made > 20 && !fs.info().failed, "{shape:?}: {made}");
+    drop(fs);
+    let mut fs = open(&drive).unwrap();
     let mut kept = BTreeSet::new();
     for commit in fs.versions(&deed).unwrap().iter().filter_map(|version| version.commit) {
         let then = fs.open_at(&root, commit).unwrap();
@@ -453,16 +792,21 @@ fn a_full_volume_keeps_every_version_of_a_file_that_must_be_kept() {
 /// wherever that is cut.
 #[test]
 fn a_pinned_version_outlives_what_comes_after_it() {
-    let mut base = Kept::new(false);
-    let pinned = {
-        let mut fs = Fs::open(&mut base.drive, OpenOptions::default()).unwrap();
+    SHAPES.into_iter().for_each(pinned);
+}
+
+fn pinned(shape: Shape) {
+    let mut base = Kept::new(shape, false);
+    let pinned = base.run(None, |_, drive| {
+        let mut fs = open(drive).unwrap();
         let head = fs.head();
         fs.pin("keep", head).unwrap();
         fs.checkpoint().unwrap();
         head
-    };
-    let still_there = |image: Vec<u8>| {
-        let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap();
+    });
+    let still_there = |drive: Drive| {
+        let drive = RefCell::new(drive);
+        let mut fs = open(&drive).unwrap();
         assert!(fs.pins().unwrap().contains(&("keep".into(), pinned)));
         let root = fs.root();
         let then = fs.open_at(&root, pinned).unwrap();
@@ -474,7 +818,7 @@ fn a_pinned_version_outlives_what_comes_after_it() {
     for at in 0..150 {
         let dice = mix(at);
         let fault = Fault::Stop { at: dice % 50, done: dice >> 8 & 1 == 1, mask: dice };
-        base.instance((dice >> 16 & 31).max(1), Some(fault)).unwrap_or_else(|e| panic!("instance {at}: {e}"));
+        base.instance((dice >> 16 & 31).max(1), Some(fault)).unwrap_or_else(|e| panic!("{shape:?}, instance {at}: {e}"));
         still_there(base.drive.after_power(0));
         still_there(base.drive.after_power(dice | 1));
     }
