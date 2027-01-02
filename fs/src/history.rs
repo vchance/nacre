@@ -304,7 +304,9 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Names the kept commit `sequence`: a snapshot. Durable at the next
-    /// checkpoint.
+    /// checkpoint. In a full volume older versions are given up for it, as for
+    /// a write, and it is refused where there is no room all the same: a pin may
+    /// not use what is kept back for removals.
     pub fn pin(&mut self, name: &str, sequence: u64) -> Result<(), Error> {
         self.writable()?;
         if !name_ok(name) {
@@ -317,8 +319,14 @@ impl<D: BlockDevice> Fs<D> {
         if self.pool.get(&mut self.st, &k)?.is_some() {
             return Err(Error::Exists);
         }
+        self.room_for_item(Some(sequence))?;
+        self.put_pin(&k, sequence)
+    }
+
+    /// The item of a pin. Whether there is room for it is for the caller to ask.
+    pub(crate) fn put_pin(&mut self, k: &[u8], sequence: u64) -> Result<(), Error> {
         self.mutate(|fs| {
-            fs.pool.put(&mut fs.st, &k, sequence.to_le_bytes().to_vec())?;
+            fs.pool.put(&mut fs.st, k, sequence.to_le_bytes().to_vec())?;
             fs.pool_dirty = true;
             Ok(())
         })
@@ -334,6 +342,7 @@ impl<D: BlockDevice> Fs<D> {
         if self.pool.get(&mut self.st, &k)?.is_none() {
             return Err(Error::NotFound);
         }
+        self.room_for_item(None)?;
         self.mutate(|fs| {
             fs.pool.delete(&mut fs.st, &k)?;
             fs.pool_dirty = true;
@@ -536,9 +545,11 @@ impl<D: BlockDevice> Fs<D> {
         self.vol.retention
     }
 
-    /// Sets the volume's retention policy. Durable at the next checkpoint.
+    /// Sets the volume's retention policy. Durable at the next checkpoint. Refused
+    /// where a full volume has no room for that checkpoint, as a removal is.
     pub fn set_retention(&mut self, policy: Retention) -> Result<(), Error> {
         self.writable()?;
+        self.room_for_item(None)?;
         self.vol.retention = policy;
         self.pool_dirty = true;
         Ok(())

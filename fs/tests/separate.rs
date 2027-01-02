@@ -844,28 +844,43 @@ fn removals_from_a_full_volume_during_a_move_never_fail_it() {
     assert!(began > 4 && removed > 200, "{began} moves, {removed} removals");
 }
 
-/// Removals may use what is kept back for the move, where every version is
+/// Removals may use what is kept back for the move, where what was there is
 /// pinned: then there is nowhere to move to. It says so, loses nothing, and goes
 /// on when a partition has joined.
 #[test]
 fn a_move_without_room_waits_for_it() {
-    let mut fs = fresh(700);
+    const FILES: u64 = 700;
+    let mut fs = fresh(1400);
     let root = fs.root();
-    with(&mut fs, Durability::Durable, |fs, t| {
-        (0..300).try_for_each(|n| {
-            let file = fs.create_file(t, &root, &format!("i{n}"))?;
-            fs.write(t, &file, 0, &pattern(n, 900))
+    for some in 0..FILES / 50 {
+        with(&mut fs, Durability::Durable, |fs, t| {
+            (some * 50..(some + 1) * 50).try_for_each(|n| {
+                let file = fs.create_file(t, &root, &format!("i{n}"))?;
+                fs.write(t, &file, 0, &pattern(n, 900))
+            })
         })
-    })
-    .unwrap();
-    put(&mut fs, "large", &pattern(1, 400_000)).unwrap();
-    join(&mut fs, MemDevice::new(520), 2);
+        .unwrap();
+    }
+    put(&mut fs, "large", &pattern(1, 100_000)).unwrap();
+    // Every leaf that a removal changes is then written anew and not freed.
+    fs.pin("all", fs.head()).unwrap();
+    fs.checkpoint().unwrap();
     let id = fs.parts()[0].id;
+    let missing = fs.room_to_separate(&id).unwrap().missing;
+    join(&mut fs, MemDevice::new(missing + 180), 2);
     fs.separate(&id).unwrap();
+    // The leaves are on the other partition by then, and little is kept back.
+    while fs.separation().unwrap().left > 20 {
+        assert_eq!(fs.move_some(Slice { blocks: 4, pieces: 4 }).unwrap(), Moving::More);
+    }
     let mut waits = 0;
-    for n in 0..300 {
-        fs.pin(&format!("p{n}"), fs.head()).unwrap();
-        match with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("i{}", n * 7 % 300))) {
+    for n in 0..FILES {
+        match fs.pin(&format!("p{n}"), fs.head()) {
+            // A pin adds, so it may not use what is kept back.
+            Ok(()) | Err(Error::NoSpace) => {}
+            Err(e) => panic!("{n}: {e:?}"),
+        }
+        match with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("i{}", n * 37 % FILES))) {
             Ok(()) | Err(Error::NoSpace) => {}
             Err(e) => panic!("{n}: {e:?}"),
         }
