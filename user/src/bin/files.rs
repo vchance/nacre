@@ -702,7 +702,7 @@ impl BlockDevice for DiskDevice {
                 &sizes[..chunk.len()],
                 self.factor,
                 DISK_DATA,
-                |index, within, offset, bytes| buffer_put(self.at, offset,&chunk[index].1[within..within + bytes]),
+                |index, within, offset, bytes| buffer_put(at, offset, &chunk[index].1[within..within + bytes]),
                 |pack| self.send(nacre_blk::op::WRITEV, pack),
             )?;
         }
@@ -729,7 +729,7 @@ impl BlockDevice for DiskDevice {
                     self.send(nacre_blk::op::READV, pack)?;
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
                     for &(index, within, offset, bytes) in pack.parts() {
-                        buffer_get(self.at, offset,&mut chunk[index].1[within..within + bytes]);
+                        buffer_get(at, offset, &mut chunk[index].1[within..within + bytes]);
                     }
                     Ok(())
                 },
