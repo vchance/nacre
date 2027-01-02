@@ -259,7 +259,7 @@ impl Places {
         let id = space.slab_at(index)?.id;
         let stack = self.stack(index, space.panes(id).count());
         let tabs = Tabs::of(space, id, &stack, space.chosen(id, at), self.dot);
-        let pane = |run: &Run| At::Pane { slab: id, run: run.number };
+        let pane = |run: &super::Run| At::Pane { slab: id, run: run.number };
         if let Some((_, run)) = tabs.shown(space, id).find(|(n, _)| inside(tabs.tab(*n))) {
             return Some(pane(run));
         }
@@ -696,7 +696,7 @@ impl Tabs {
     }
 
     /// The runs that have one, by the places of their panes.
-    fn shown<'a>(&self, space: &'a Space, slab: u64) -> impl Iterator<Item = (usize, &'a Run)> {
+    fn shown<'a>(&self, space: &'a Space, slab: u64) -> impl Iterator<Item = (usize, &'a super::Run)> {
         space.panes(slab).enumerate().skip(self.first).take(self.fit)
     }
 

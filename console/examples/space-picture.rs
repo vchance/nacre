@@ -18,9 +18,12 @@
 //!     holds|PATH|read or change|IN   what it holds, in the folder IN's slab
 //!     was|PATH|RUN                   that run's pane on the folder PATH is lifted
 //!     then|NAME                      a name that was in the folder before it
+//!     silent                         the file service said nothing of the last folder
+//!     arrow|X|Y                      the mouse's arrow, its tip there on the screen
 
 use console::bar::{self, COLUMNS, Face};
 use console::draw::Canvas;
+use console::pointer;
 use console::render::{Format, Surface};
 use console::space::{Arrow, Did, How, Listing, Names, Places, Space, draw, enlarged, text_scale};
 use font::Layout;
@@ -132,14 +135,29 @@ fn kind(name: &str) -> (&[u8], bool) {
     name.strip_suffix('/').map_or((name.as_bytes(), false), |name| (name.as_bytes(), true))
 }
 
-/// A lifted pane: its slab, its run, and what the folder held before that.
-type Was = Option<(u64, u32, Names)>;
+/// What there is to draw.
+struct Told {
+    space: Space,
+    /// What the console's line says, and whether there are windows.
+    words: String,
+    windows: bool,
+    /// A lifted pane: its slab, its run, and what the folder held before that.
+    was: Option<(u64, u32, Names)>,
+    /// The tip of the mouse's arrow.
+    arrow: Option<(usize, usize)>,
+}
 
-/// What the lines of a file name, with what the console's line says, whether
-/// there are windows, and the pane that is lifted.
-fn told(text: &str) -> (Space, String, bool, Was) {
-    let (mut space, mut words, mut windows, mut was) = (Space::new(), String::new(), false, None::<(u64, u32, Names)>);
+impl Told {
+    fn plain(space: Space) -> Told {
+        Told { space, words: String::new(), windows: false, was: None, arrow: None }
+    }
+}
+
+/// What the lines of a file name.
+fn told(text: &str) -> Told {
+    let Told { mut space, mut words, mut windows, mut was, mut arrow } = Told::plain(Space::new());
     let mut slabs: Vec<(&str, Names)> = Vec::new();
+    let mut silent: Vec<usize> = Vec::new();
     let id = |slabs: &[(&str, Names)], path: &str| {
         slabs.iter().position(|(slab, _)| *slab == path).expect("a slab's path") as u64
     };
@@ -177,13 +195,15 @@ fn told(text: &str) -> (Space, String, bool, Was) {
                 let (name, folder) = kind(name);
                 was.as_mut().expect("a lifted pane first").2.add(name, folder, None);
             }
+            ["silent"] => silent.push(slabs.len() - 1),
+            ["arrow", x, y] => arrow = Some((x.parse().expect("x"), y.parse().expect("y"))),
             _ => panic!("not a line of a space: {line}"),
         }
     }
-    for (id, (_, names)) in (0..).zip(slabs) {
-        space.listing(id, Listing::There(names));
+    for (n, (_, names)) in slabs.into_iter().enumerate() {
+        space.listing(n as u64, if silent.contains(&n) { Listing::Silent } else { Listing::There(names) });
     }
-    (space, words, windows, was)
+    Told { space, words, windows, was, arrow }
 }
 
 fn crc(bytes: &[u8]) -> u32 {
@@ -236,9 +256,9 @@ fn main() {
     };
     let width: usize = width.parse().expect("a width");
     let height: usize = height.parse().expect("a height");
-    let (mut space, words, windows, was) = match rest.first().map_or("few", |word| word) {
-        "few" => (few(), String::new(), false, None),
-        "many" => (many(), String::new(), false, None),
+    let Told { mut space, words, windows, was, arrow } = match rest.first().map_or("few", |word| word) {
+        "few" => Told::plain(few()),
+        "many" => Told::plain(many()),
         file => told(&std::fs::read_to_string(file).expect("the file that says what there is")),
     };
     let (scale, above) = (font::scale(width), bar::height(width));
@@ -270,6 +290,18 @@ fn main() {
     for y in 0..high * by {
         for x in 0..wide * by {
             memory.0[(above + y) * width + x] = drawn[y / by * wide + x / by];
+        }
+    }
+    // The arrow is over everything.
+    if let Some((x, y)) = arrow {
+        let arrow = pointer::Arrow { x, y, scale };
+        let bounds = arrow.bounds();
+        for y in bounds.y..(bounds.y + bounds.height).min(height) {
+            for x in bounds.x..(bounds.x + bounds.width).min(width) {
+                if let Some(colour) = arrow.at(x, y) {
+                    memory.0[y * width + x] = colour;
+                }
+            }
         }
     }
     if let Some(folder) = std::path::Path::new(out).parent() {
