@@ -356,14 +356,32 @@ and a block, sends each write to its part, and flushes.
 `undo`. This is the way without it: **every part has a session of its own, with a badge of its own.** No session is ever
 widened. A new area gets a new session, and only the root task can allow it.
 
-1. The shell asks the root task. The root task looks at the partition again, and **first** notes that it may belong to the
-   volume, for a restart.
+1. The shell asks the root task, by the partition's number, start and size, which are what the person has confirmed (7.5). The
+   root task takes only a partition of its record of free ones (below), and **first** notes that it may belong to the volume,
+   for a restart.
 2. It binds the badge of a free place to exactly that area (`PIN`), and gives the service a range of the kernel for it, in a
    new request that only the root task's badge may make.
 3. The service opens the session between two requests, checks the partition itself (section 4) and joins it. Its other sessions
    are not touched. The volume is not opened again, so the generation stays, and with it open files, transactions and
    `undo` (`docs/design-run-undo.md` 3 asks for the same generation) *(read)*.
 4. After "gone" the service closes the session; the root task releases the badge and takes the range back.
+
+**The record of free partitions** *(changed 2027-01-02)*. This note first had the root task look at the partition again at
+`join`. It would have had to read the partition table itself: the storage manager has ended by then, and `full` has no free
+domain to start it again (7.4). Instead the storage manager, which reads the table at the start anyway, tells the root task which
+partitions of the Nacre type are in no volume: number, start and size. So the most trusted program has no parser for what
+a drive holds. Nacre writes no partition table on a fixed drive. A table that something else changes after the start is
+noticed at the next start, not before. What a partition holds is still checked at `join`, by the file service (section 4).
+
+- **It is bounded, and it is checked,** since it comes from a program that parsed a drive. The record has a fixed number of
+  places. The root task takes an entry only if its number is not there twice, its size is not zero, and it ends, without
+  overflow, within the drive as the driver gives its size. It must overlap no other entry and no partition in use,
+  the EFI partition among them. One entry that fails makes the whole record void: nothing can then be joined until the next start.
+- **It belongs to one drive.** It is void once the driver is started for another drive, or a stick is changed. A driver that
+  was restarted must say the same drive size as before, or it is void too.
+- **The person confirms exactly what is joined.** `join` shows the number and the size, says that what is on the partition
+  is lost, and asks for that size and the word. The root task gets the same number, start and size, and refuses if they are
+  not those of its record.
 
 **What changes in the driver's code:**
 
