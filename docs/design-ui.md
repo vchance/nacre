@@ -1080,7 +1080,7 @@ pane back. A window that changes size lays its text out again. When a text progr
 | Domains | root, console, shell, disk driver, files, `desk`, `term` and 8 programs: 15 | 16 | Yes, one free: no ninth helper beside a program that starts one |
 | Threads (the shares) | root 3, console 3, driver 3, files 4, `desk` 3, `term` 2, shell 36, and 4 kept for a restart: 58 | 64 | Yes |
 | `term`'s capability places | about 15 of its own and 5 a window: 55, and a few while a window opens | 62 | **Yes, closely.** A ninth window, or one more capability a window, would not |
-| The shell's memory: text programs | 2 MiB each: 16 MiB | 64 MiB | Yes (the boot opens eight). **No on a machine where the shell has 16 MiB** (under 512 MiB free at the start): the boot there ran seven and the eighth was refused |
+| The shell's memory: text programs | 2 MiB each: 16 MiB | **16 MiB**, which all programs started without `--mem` share, whatever the shell has | **No: seven fit.** The eighth starts with `run --mem 2M`, on a machine where the shell has 64 MiB (512 MiB free at the start); the boot shows both. This is the shell's rule from before; PR #358 changes these numbers |
 | The shell's memory: drawn windows | 2 MiB and a picture of the screen each | 64 MiB | 1280x800: eight. 1920x1080: six. 2560x1600: three. **3840x2400: one** |
 | `term`'s memory | its windows' pictures, together at most a screen's, and 4 MiB | root's | Yes |
 
@@ -1089,7 +1089,7 @@ text windows wait with it; the text console and the shell are not held. With `te
 keep their places until the next start: the shell cannot tell a `term` that ended from one that is slow. The word
 `copied` in the line goes only at the next chord after the text's ten minutes are over.
 
-What does not fit is drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
+What does not fit is the eighth program without `--mem`, and drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
 shown in a tile. Giving it the tile's size, and more when the tile grows, is the cure; it is not built.
 
 ## 10. Questions for the owner

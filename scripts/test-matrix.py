@@ -7845,9 +7845,12 @@ def desk_text_session(screen):
 
     # Eight programs, each in a window, and no ninth.
     screen.to_text(held)
-    for number in range(8, 16):
+    for number in range(8, 15):
         screen.command("run --term panes talk", f"started {number}")
-    screen.command("run --term panes talk", "8 programs run already")
+    # Programs not asked for with `--mem` share the shell's first 16 MiB, which seven of 2 MiB fill.
+    screen.command("run --term panes talk", "not asked for with --mem")
+    screen.command("run --mem 2M --term panes talk", "started 15")
+    screen.command("run --mem 2M --term panes talk", "8 programs run already")
     screen.command("list", "running:")
     screen.command("access", "window  one, as its console")
     screen.to_windows()
