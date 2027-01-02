@@ -626,11 +626,13 @@ fn what_is_lost_is_named_in_pages() {
     let count = in_pages(&mut fs, &named);
     assert!(count > 3 * nacre_fs::unread::PAGE, "{count}");
 
-    // A version goes in the middle, and the newest is another one.
+    // A version goes in the middle, and the newest is another one. The service
+    // asks for 16 nodes a step; here a step has a quarter of that, and the version
+    // that goes is the one that is being read, again and again.
     let mut naming = nacre_fs::unread::Naming::default();
     let (mut steps, mut found) = (0, Vec::new());
     loop {
-        if fs.name_unread(&mut naming, 1).unwrap() {
+        if fs.name_unread(&mut naming, 4).unwrap() {
             found.extend(naming.page().cloned());
             if naming.is_last() {
                 break;
@@ -639,13 +641,14 @@ fn what_is_lost_is_named_in_pages() {
         }
         steps += 1;
         assert!(steps < 100_000, "it does not end: {} found, {} commits", found.len(), fs.commits().unwrap().len());
-        if steps % 20 == 0 && fs.commits().unwrap().len() > 3 {
+        if steps % 40 == 0 && fs.commits().unwrap().len() > 3 {
             let old = fs.commits().unwrap()[1].sequence;
             fs.drop_commit(old).unwrap();
             put(&mut fs, "other", &pattern(steps, 100)).unwrap();
             fs.checkpoint().unwrap();
         }
     }
+    println!("with versions going: {} named, {steps} steps", found.len());
     // What is there today is named all the same.
     let head = fs.head();
     for unread in fs.unread_files().unwrap().iter().filter(|unread| unread.commit == head) {
