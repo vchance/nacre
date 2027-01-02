@@ -147,6 +147,23 @@ def self_test():
                 refused = True
             assert refused != good, image[-40:]
     print("ok: a USB save stick is refused without the writer or with a test's part in it, and only then")
+    # The desktop's stick (`--full-desk`): a made-up image that has all it asks for, and then each thing it refuses, alone.
+    rev = "0123abc"
+    built = f"built from revision {rev};".encode()
+    desk = b"".join((laptop.READ_ONLY_MARK, b" nacre-gate: none; ", laptop.NO_BUILT_IN, laptop.DESK_MARK, built))
+    cases = [(desk, True), (desk.replace(laptop.DESK_MARK, b""), False), (desk.replace(built, b""), False),
+             (desk + built, False), (desk.replace(laptop.NO_BUILT_IN, b""), False), (desk.replace(laptop.READ_ONLY_MARK, b""), False),
+             *[(desk + mark, False) for mark in (b"nacre-gate: serial=", laptop.WRITE_MARK, laptop.ZERO_MARK, matrix.DESK_TEST_MARK,
+                                                 matrix.USB_STOR_WRITE_MARK, matrix.PEARL_WRITE_MARK, *matrix.USB_WRITE_MARKS,
+                                                 *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK)]]
+    for image, good in cases:
+        try:
+            laptop.check_desk_image(image, matrix, rev)
+            refused = False
+        except laptop.Refused:
+            refused = True
+        assert refused != good, image
+    print("ok: a desktop stick is refused with a write mark, a gate, a test's hook, no screen program or no revision, and only then")
     return 0
 
 

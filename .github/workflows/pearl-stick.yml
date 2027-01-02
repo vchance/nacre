@@ -46,6 +46,37 @@ jobs:
           path: ${{ runner.temp }}/out/*
           retention-days: 3
 
+  # The desktop's stick (docs/hardware.md, "The desktop"): the kernel `full-desk`, as `scripts/laptop-stick.py --full-desk` builds and checks it. It
+  # writes nothing and holds nothing of anybody's; the file goes to EFI/BOOT/ on an ordinary FAT32 stick.
+  desk:
+    name: The kernel full-desk
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The revision built
+        run: git log -1 --format='%H %s'
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build, and check the image
+        run: |
+          set -euo pipefail
+          export NACRE_LAPTOP_OUT="$RUNNER_TEMP/desk"
+          python3 scripts/laptop-stick.py --full-desk HEAD | tee "$RUNNER_TEMP/desk-build.log"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP"/desk/fulldesk-*/EFI/BOOT/BOOTX64.EFI "$RUNNER_TEMP/out/BOOTX64.EFI"
+          git rev-parse HEAD > "$RUNNER_TEMP/out/REVISION"
+          cp "$RUNNER_TEMP/desk-build.log" "$RUNNER_TEMP/out/BUILD.txt"
+          (cd "$RUNNER_TEMP/out" && sha256sum BOOTX64.EFI REVISION > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desk-stick-kernel
+          path: ${{ runner.temp }}/out/*
+          retention-days: 3
+
   tool:
     name: The program nacre-fs for macOS on Apple silicon
     runs-on: macos-latest
