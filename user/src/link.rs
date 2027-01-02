@@ -307,16 +307,15 @@ pub mod shell {
     /// `fetch https://` is possible: the shell lends `tls` a `READ` copy of the generator ([`ENTROPY`]) and of the clock ([`CLOCK`]) for one
     /// fetch (`docs/design-tls.md` 4). Only in a kernel that has both a network and the image, and the clock.
     pub const WITH_TLS: u64 = 1 << 12;
-    /// The shell's budget is [`PAGES_MORE`], not [`PAGES`]: a machine with
-    /// much memory. What it has beyond [`PAGES`] is for programs that were
-    /// asked for with `--mem`.
-    pub const WITH_MORE: u64 = 1 << 13;
     /// The shell holds the wall clock, `READ | WRITE`, in [`CLOCK`], in any kernel with a shell: it reads it for `date` and, typed at its
     /// console, sets it for `date set` (`docs/design-tls.md` 7). No program it starts is given it; `tls` is lent a `READ` copy.
     pub const WITH_CLOCK: u64 = 1 << 14;
-    /// Pages of the shell's budget, its own use included.
+    /// Pages of the shell's budget on a small machine, its own use included,
+    /// and what programs that were not asked for with `--mem` share on any.
     pub const PAGES: usize = 4096;
-    pub const PAGES_MORE: usize = 16384;
+    /// The argument from this bit up: the pages of the budget the shell was
+    /// given (`console::shell::pool_pages`), [`PAGES`] or more.
+    pub const POOL_SHIFT: u32 = 32;
     /// The shell holds the generator, read only, in [`ENTROPY`], in any kernel whose root could derive it ([`WITH_ENTROPY`]): it gives every
     /// program it starts for a person a `READ` copy (`start::kind::ENTROPY`; the owner's decision of 2027-01-01), and lends `tls` one.
     pub const ENTROPY: u64 = 34;

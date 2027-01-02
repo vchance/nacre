@@ -66,6 +66,31 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             writeln!(console, "startcheck: {} KiB: {}", bytes / 1024, if got { "got" } else { "no memory" })?;
             Ok(u32::from(!got))
         }
+        // As many MiB of memory, every byte of it written and then one byte of each page read back: how long the kernel took
+        // to give it (cleared) and the program to write it.
+        b"use" => {
+            let bytes = (number.unwrap_or(0) as usize) << 20;
+            let from = user::clock();
+            let mut memory = Vec::<u8>::new();
+            if memory.try_reserve_exact(bytes).is_err() {
+                writeln!(console, "startcheck: {} MiB: no memory", bytes >> 20)?;
+                return Ok(1);
+            }
+            let given = user::clock();
+            memory.resize(bytes, 1);
+            let written = user::clock();
+            let sum: usize = memory.iter().step_by(4096).map(|&byte| usize::from(byte)).sum();
+            let ok = sum == bytes.div_ceil(4096);
+            writeln!(
+                console,
+                "startcheck: used {} MiB: {}, given in {} ms, written in {} ms",
+                bytes >> 20,
+                if ok { "ok" } else { "WRONG" },
+                (given - from) / 1_000_000,
+                (written - given) / 1_000_000
+            )?;
+            Ok(u32::from(!ok))
+        }
         // A program the shell starts has no print capability: the kernel says so
         // for the call, and the retired call 0 is an unknown number.
         b"print" => {

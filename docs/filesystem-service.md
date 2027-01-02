@@ -691,38 +691,69 @@ from the clocks at start. The service holds no entropy capability.
 
 ### The shell's memory
 
+The owner approved on 2027-01-01 both limits that this raises: the shell's
+budget grows to about half of what is free, with at least 384 MiB left to the
+rest of Nacre (beside the file service's 64), and `--mem` may ask for most of
+it. Before, the budget was 16 or 64 MiB and `--mem` 56M at most.
+
 A program's budget comes out of the shell's, and so does the program's file
-while it is read. The shell's budget, its own use included, is chosen by the
-same test as the file service's largest:
+while it is read. The shell's budget, its own use included, grows with the
+memory that is free when root starts it (`console::shell::pool_pages`, tested on
+the host):
 
-| Free at the start | The shell's budget | `--mem` gives at most |
-|---|---|---|
-| under 512 MiB | 16 MiB | what of the 16 is free |
-| 512 MiB or more (machines of 1 GiB and up) | 64 MiB | what of the 64 is free, 56 MiB at most |
+- under 512 MiB free: 16 MiB;
+- from 512 MiB free: **half of what is free, and never so much that less than
+  448 MiB stay free** (the file service's 64 MiB, and 384 MiB for drivers, the
+  network, programs of the system, restarts and what the kernel takes as they
+  run), rounded down to a multiple of 2 MiB. At 512 MiB that is the 64 MiB of
+  before; from 896 MiB up it is half.
 
-`--mem` takes 64K to 56M. The shell's own use, and the program's file while it starts, come out of the same 64 MiB: 56M
-leaves room for a file of a few MiB (about 52M with `--input` and `--output`), though a very small program could have had
-a little more. A start refused for memory says how much is free.
+| Free at the start | The shell's budget |
+|---|---|
+| 256 MiB | 16 MiB |
+| 512 MiB | 64 MiB |
+| 1 GiB | 512 MiB |
+| 2 GiB | 1 GiB |
+| 4 GiB | 2 GiB |
+| 8 GiB | 4 GiB |
+| 16 GiB | 8 GiB |
+| 64 GiB | 32 GiB |
 
-The 48 MiB more are kept for programs asked for with `--mem`: those are paid
-from them first, and the others share the first 16 MiB, the shell's own use
-included. A program started without `--mem` starts only if what is kept and not
-yet taken would still be free beside it. So it may start where a shell of 16 MiB
-would refuse it, because the running programs that were asked for took nothing
-from the 16. The TLS helper's 2 MiB is not checked in this way. A policy file's
-`memory` counts as asked for once the person has confirmed that file (a yes to
-the screen that shows the amount, or an entry of `policy allow` whose pins
-match), as `--mem` does, and stays at 16 MiB at most.
+The free memory is the machine's less the firmware's and the kernel's: a
+machine of 1 GiB has about 940 MiB free and a budget of 470 MiB, one of 4 GiB
+about 3.7 GiB and 1.85 GiB. Root passes the budget's size to the shell in its
+argument (`link::shell::POOL_SHIFT`), so the shell has no number of its own;
+`help` and `stats` say it and what is free of it.
 
-A budget is taken from its parent when it is split, so a program that was let
-start has its memory until it ends; a shortage is said at the start. The
-shell's 64 MiB are held for good. At the threshold, the file service's 64 MiB
-and the shell's 64 are a quarter of what is free: 384 MiB or more are left to
-drivers, the network, programs of the system and restarts. The boot
-`x86-full-limits-restart` keeps a program of 48 MiB while a driver is ended and
-started again, on 1 GiB, of which 940 MiB were free at boot: about 810 MiB are
-left beside the two 64s. The file service's budget is taken whole when it
-starts, so a full one takes nothing more from the others.
+`--mem` takes 64K and up, with K, M or G. It is not bounded by a constant: a
+start that asks for more than is free says how much is free, of how much. The
+shell's own use, and the program's file while it starts, come out of the same
+budget.
+
+What the budget has beyond 16 MiB is kept for programs asked for with `--mem`:
+those are paid from it first, and the others share the first 16 MiB, the
+shell's own use included. A program started without `--mem` starts only if what
+is kept and not yet taken would still be free beside it. So it may start where a
+shell of 16 MiB would refuse it, because the running programs that were asked
+for took nothing from the 16. The TLS helper's 2 MiB is not checked in this
+way. A policy file's `memory` counts as asked for once the person has confirmed
+that file (a yes to the screen that shows the amount, or an entry of
+`policy allow` whose pins match), as `--mem` does, and stays at 16 MiB at most.
+
+Nothing is overcommitted and nothing is swapped. A budget is taken from its
+parent when it is split, whole, whether the program uses it or not, so a program
+that was let start has its memory until it ends; a shortage is said at the
+start. Several large programs therefore share the budget by what they asked
+for: on 4 GiB, with a budget of 1.85 GiB, a second `--mem 1G` is refused while
+the first runs, whatever the first really uses. The shell's budget is held for
+good, and the file service's is taken whole when it starts, so a full one takes
+nothing more from the others. The pages of a budget are cleared when a program
+allocates them, 512 at a time and preemptibly (not when the budget is split),
+and a budget that is destroyed goes in steps (`docs/teardown.md`).
+
+The boot `x86-full-limits-restart` (1 GiB) keeps a program of 440 MiB while a
+driver is ended and started again; `x86-full-posix-limits-gigabytes` (4 GiB)
+writes 1 GiB in a program and finds the same memory free after it ended.
 
 A program file may be 8 MiB; libraries (together) and the files of `--read`
 (together) stay at 4 MiB each. In a shell of 16 MiB a program file of more than

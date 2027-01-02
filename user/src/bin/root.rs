@@ -1138,7 +1138,7 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
 const SCALE_SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 95 / 100;
 
 /// Pages of the console. The shell's, which pays for what it runs, are
-/// `user::link::shell::PAGES`, or `PAGES_MORE` ([`choose_pages`]).
+/// `user::link::shell::PAGES`, or more ([`choose_pages`]).
 const CONSOLE_PAGES: usize = 256;
 /// What the console has beside them where there is a desktop: a thread's
 /// stack and the page tables of the screen program's picture.
@@ -1381,11 +1381,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     if !tables_are_known() {
         panic!("root: the kernel's tables are not the size root's shares were made for");
     }
-    let mut shell_pages = user::link::shell::PAGES;
-    if SHELL_MORE.load(Relaxed) {
-        argument |= user::link::shell::WITH_MORE;
-        shell_pages = user::link::shell::PAGES_MORE;
-    }
+    let shell_pages = SHELL_BUDGET.load(Relaxed);
+    argument |= (shell_pages as u64) << user::link::shell::POOL_SHIFT;
     if let Some(grants) = files {
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
         argument |= user::link::shell::WITH_FILES;
@@ -1903,23 +1900,25 @@ const FILES_PAGES_MOST: usize = 16384;
 /// gets what the first start did.
 static FILES_BUDGET: AtomicUsize = AtomicUsize::new(FILES_PAGES);
 
-/// The shell has 64 MiB and not 16 where the test that gives the file service
-/// its 64 MiB passes (`docs/filesystem-service.md`, "Who holds how much").
-static SHELL_MORE: AtomicBool = AtomicBool::new(false);
+/// The pages of the shell's budget, which grow with what is free at the start
+/// (`console::shell::pool_pages`; `docs/filesystem-service.md`, "The shell's
+/// memory").
+static SHELL_BUDGET: AtomicUsize = AtomicUsize::new(user::link::shell::PAGES);
 
 fn files_pages() -> usize {
     FILES_BUDGET.load(Relaxed)
 }
 
-/// Sets [`files_pages`] and [`SHELL_MORE`] by what is free now, and says it.
+/// Sets [`files_pages`] and [`SHELL_BUDGET`] by what is free now, and says it.
 fn choose_pages() {
     let free = left(BUDGET);
     let pages = [FILES_PAGES_MOST, FILES_PAGES_MIDDLE].into_iter().find(|&pages| free / 8 >= pages).unwrap_or(FILES_PAGES);
     FILES_BUDGET.store(pages, Relaxed);
     println!("root: the file service has {} MiB", pages / 256);
-    if free / 8 >= user::link::shell::PAGES_MORE {
-        SHELL_MORE.store(true, Relaxed);
-        println!("root: the shell has {} MiB", user::link::shell::PAGES_MORE / 256);
+    let shell = console::shell::pool_pages(free, user::link::shell::PAGES);
+    if shell > user::link::shell::PAGES {
+        SHELL_BUDGET.store(shell, Relaxed);
+        println!("root: the shell has {} MiB", shell / 256);
     }
 }
 /// How long the file service's test may take, on an emulator.
