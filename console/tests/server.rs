@@ -1,9 +1,10 @@
 //! One console's requests, waiting reads, watch and reset.
 
 use console::protocol::{
-    Chunk, DESK_BADGE, DEVICE_BADGE,DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size, Then,
+    Chunk, DESK_BADGE, DEVICE_BADGE, DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size, Then,
     WINDOW_BADGE, writes,
 };
+use console::ask::Question;
 use console::{Console, Gate, Handled, Signal, gate};
 
 const SIZE: Size = Size {
@@ -423,4 +424,27 @@ fn the_server_itself_takes_no_keys() {
     let mut t = Test::new();
     let handled = t.call(Request::Keys(Chunk::take(&[0x1e])));
     assert_eq!(handled.reply, Some(Reply::Failed { op: Some(Op::Keys), error: Error::Malformed }));
+}
+
+/// A question waits for a begun line, and a reset takes a line away only from
+/// raw mode: the program asks `is_editing` after each before it forgets one.
+#[test]
+fn a_reset_keeps_a_half_typed_line_and_the_question_keeps_waiting() {
+    for (raw, comes) in [(false, false), (true, true)] {
+        let mut test = Test::new();
+        let mut question = Question::default();
+        if raw {
+            test.call(Request::Mode(Mode::RAW));
+        }
+        for &byte in b"ls" {
+            question.line(&[byte]);
+            test.console.typed(byte, &mut |_| true);
+        }
+        question.put(Device::default());
+        test.call(Request::Reset);
+        if !test.console.is_editing() {
+            question.line_over();
+        }
+        assert_eq!(question.to_show().is_some(), comes, "raw {raw}");
+    }
 }

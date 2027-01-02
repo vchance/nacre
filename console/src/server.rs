@@ -164,6 +164,11 @@ impl<W: Copy> Console<W> {
         self.line.mode()
     }
 
+    /// Whether a line is begun in the editor: line mode, and not ended.
+    pub fn is_editing(&self) -> bool {
+        !self.line.editing().is_empty()
+    }
+
     /// Whether a read waits, and so a reply object is held.
     pub fn is_reading(&self) -> bool {
         self.waiting.is_some()
