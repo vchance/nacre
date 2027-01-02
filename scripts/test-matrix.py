@@ -20432,7 +20432,7 @@ def run_full_join(machine, name, log, timeout):
             long_line(b, f"copy VOLUME-0000:{source} {target}", "copied ")
         undone = run_number(long_line(b, "run --read /before.lua --write /two /lua /before.lua", r"\(run \d+;"))
         b.serial("run --read /live.lua --write /in --space 14M /lua /live.lua\r")
-        b.wait(lambda: said_in("started lua", b.output()), "the program's start")
+        b.wait(lambda: said_in("started 2", b.output()), "the program's start")
         time.sleep(2)
         b.serial("\x1d")
         b.until(r"console taken back: \d+ is still running$")
