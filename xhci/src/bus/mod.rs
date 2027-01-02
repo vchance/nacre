@@ -695,6 +695,22 @@ impl<'s> Bus<'s> {
         self.named.mouse = path;
     }
 
+    /// The same for the port path of the keyboard, which may change while the
+    /// bus runs ([`Bus::look_again_at`]).
+    pub fn name_keyboard(&mut self, path: Option<PortPath>) {
+        self.named.keyboard = path;
+    }
+
+    /// Enumerates the device at the place of `word` anew, so that what is
+    /// named now holds for it. It goes under a new name on the same
+    /// connection, its sessions end, and nothing is counted against its port.
+    pub fn look_again_at(&mut self, word: u32) {
+        let found = self.devices().map(|(id, _)| id).find(|id| u32::from(id.port) | id.route << 8 == word);
+        if let Some(id) = found {
+            self.again(id);
+        }
+    }
+
     /// The place of a port path's word: a controller's port is its number.
     fn place_of(&self, word: u32) -> Option<usize> {
         if word == 0 {
