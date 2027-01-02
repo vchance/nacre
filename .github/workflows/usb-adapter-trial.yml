@@ -13,7 +13,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+      - name: An NCM device of the runner's own
+        run: |
+          sudo python3 -I .github/ncm-trial.py
+          lsusb
+          lsusb -v -d 1d6b:0103 | grep -E 'bConfigurationValue|bInterfaceClass|bInterfaceSubClass|wMaxPacketSize|bcdUSB|bNumConfigurations'
+          ip -br link
+          sudo dmesg | grep -iE 'ncm|vhci|vudc|usb [0-9]' | tail -20
+      - name: Can QEMU take it
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+          qemu-system-x86_64 -version
+          qemu-system-x86_64 -device help | grep -E 'usb-host|usb-redir'
+          (sleep 5; echo info usb; sleep 2; echo quit) | sudo timeout 30 qemu-system-x86_64 -display none -machine q35 \
+            -device qemu-xhci,id=x -device usb-host,bus=x.0,vendorid=0x1d6b,productid=0x0103 -monitor stdio -serial null -S
       - name: What the kernel has
+        if: always()
         run: |
           uname -r
           grep -E 'CONFIG_USB_(GADGET|DUMMY_HCD|CONFIGFS_NCM|F_NCM|CONFIGFS)\b|CONFIG_USB_GADGET=|CONFIG_USBIP' /boot/config-$(uname -r) || echo "no such line"
