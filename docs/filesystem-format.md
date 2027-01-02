@@ -622,15 +622,19 @@ newer than `h`, and need not be complete.
 - an open for writing with the override (`OpenOptions::allow_rollback`; the
   host tool's `rollback <image> --allow-rollback`; `accept` at Nacre's prompt,
   S7) goes on from the older root `r`. Before it returns it flushes, **writes a
-  spare copy of `r`** into both rings of every part that `r` names, in the first of
-  the slots `r + 2` to `r + 8` that does not show `r`, and flushes: what is shown of
+  spare copy of `r`** into both rings of every part that `r` names, in slot `S` as a
+  take-over at `r` would choose it (7.3), and flushes: what is shown of
   `r` may be in the cache only. Only then it **writes zeros over every slot, in both
-  rings of every part that is here, that holds a record newer than `r`, and
-  flushes.** These are the only writes an opening makes. Without the zeros a record of the
-  history given up could later be the newest again, over blocks used again since.
-  After a cut part of the way, some of those records are left. None of them read,
-  so the next opening finds the same older root and asks the same question, or
-  finds nothing newer than `r` that matters and opens at `r`.
+  rings of every part that is here, that holds a record newer than `r` or does not
+  read, and flushes.** If one of these writes fails, the roll-back has failed. These
+  are the only writes an opening makes. Without the zeros a record of the
+  history given up could later be the newest again, over blocks used again since;
+  and one in a slot that does not read today may read again tomorrow.
+  After a cut part of the way, some of those records are left. None of their trees read,
+  so the next opening finds the same older root and asks the same question; or it is
+  read-only, since what is left is not complete and newer than `r + 1` (line 10 of
+  the table), and the override is taken there too; or nothing is left that matters, and
+  it opens at `r`.
 
 ### 7.3 The take-over
 
@@ -812,7 +816,7 @@ each ring of each part: old, new, or torn.
 | In step 2, `S` whole in some ring of `P` or `Q` | `h` | `h + 3` | `h`, from slot `h` | `h` | `h` or `h + 1` |
 | In step 3, any zeros, any leftover of `h + 1` | `h` | `h + 3` | `h`, from `h` and `h + 2` | `h`. The leftover is not complete | `h` or the new `h + 1` |
 | In the data | `h` | `h + 3` | the same | the same | the same |
-| In root `h + 1`, not complete | `h` | `h + 3` | the same | the same: what is left of `h + 1` is erased before any data | `h` or the new `h + 1`, never a mixture: they differ in bytes |
+| In root `h + 1`, not complete | `h` | `h + 3` | the same | the same: what is left of `h + 1` is erased before any data | `h` or the new `h + 1`, never a mixture: they differ in bytes. (If they do not, they name the same trees at the same places, by their hash, and either is right) |
 | In root `h + 1`, complete; or after its flush | `h + 1` | `h + 3`, or `h + 4` if that shows `h` | `h + 1`, from slot `h + 1` | `h + 1` | `h + 1` or `h + 2` |
 
 The third opening, and every later one, begins in one of the states of the left

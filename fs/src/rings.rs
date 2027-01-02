@@ -164,7 +164,10 @@ impl<R: Record> Look<R> {
             Slot::Other => return Mark::Other,
         };
         let on = (slot + SLOTS - record.sequence() % SLOTS) % SLOTS;
-        if record.sequence() == 0 || on != 0 && !SPARES.contains(&on) {
+        // No pool gets near the last numbers: one that says so is made up, and
+        // the sums here would pass the end.
+        let number = 1..u64::MAX - SLOTS;
+        if !number.contains(&record.sequence()) || on != 0 && !SPARES.contains(&on) {
             return Mark::Other;
         }
         let at = self.records.iter().position(|known| *known == record).unwrap_or_else(|| {
@@ -199,9 +202,11 @@ impl<R: Record> Look<R> {
         self.rings[part].iter().flatten().copied()
     }
 
-    /// Whether every part that the record names has it.
+    /// Whether every part that the record names has it. One that names none is
+    /// not a root.
     pub fn complete(&self, at: usize) -> bool {
-        self.records[at].named().iter().all(|id| {
+        let named = self.records[at].named();
+        !named.is_empty() && named.iter().all(|id| {
             let here = self.parts.iter().position(|part| part == id);
             here.is_some_and(|part| self.marks(part).any(|mark| mark == Mark::Holds(at)))
         })
@@ -231,10 +236,8 @@ impl<R: Record> Look<R> {
         let complete: Vec<usize> = (0..self.records.len()).filter(|&at| self.complete(at)).collect();
         let newest = complete.iter().copied().max_by_key(|&at| self.records[at].sequence());
         if (0..self.records.len()).any(|at| self.records[at].sequence() == highest && self.misses(at)) {
-            return match newest {
-                Some(at) if self.records[at].sequence() + 1 == highest => Verdict::BeforeJoining(at),
-                _ => Verdict::Missing,
-            };
+            let before = complete.iter().find(|&&at| self.records[at].sequence() + 1 == highest);
+            return before.map_or(Verdict::Missing, |&at| Verdict::BeforeJoining(at));
         }
         if self.unknown() {
             return Verdict::ReadOnly(Why::Unknown);
@@ -327,8 +330,9 @@ pub fn take_over<D: BlockDevice, R: Record>(
 }
 
 /// Goes back to the older root with index `at`, whose block is `block`, because
-/// a person said so: makes sure of it, then erases every newer record. The
-/// rings have to be looked at again before the take-over that follows.
+/// a person said so: makes sure of it, then erases every newer record, and
+/// every slot that did not read, where one may be. The rings have to be looked
+/// at again before the take-over that follows.
 pub fn roll_back<D: BlockDevice, R: Record>(
     parts: &mut [Part<'_, D>],
     found: &Look<R>,
@@ -339,13 +343,18 @@ pub fn roll_back<D: BlockDevice, R: Record>(
     for part in parts.iter_mut() {
         part.dev.flush()?;
     }
-    put(parts, record, &[found.spare(at)], block)?;
+    let spare = found.spare(at);
+    put(parts, record, &[spare], block)?;
     for (part, rings) in parts.iter_mut().zip(&found.rings) {
         for (ring, marks) in rings.iter().enumerate() {
             for (slot, mark) in marks.iter().enumerate() {
+                let erased = match mark {
+                    Mark::Unread => true,
+                    Mark::Holds(other) => found.records[*other].sequence() > record.sequence(),
+                    Mark::Zero | Mark::Other => false,
+                };
                 // The spare may have gone over one of them.
-                let newer = matches!(mark, Mark::Holds(other) if found.records[*other].sequence() > record.sequence());
-                if newer && !(record.names(&part.id) && slot as u64 == found.spare(at)) {
+                if erased && !(record.names(&part.id) && slot as u64 == spare) {
                     part.dev.write(part.geometry.slot(ring, slot as u64), &ZEROS, false)?;
                 }
             }
