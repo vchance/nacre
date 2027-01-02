@@ -548,8 +548,8 @@ impl DirtyNodes {
 /// in: the next is put where it fits whole.
 #[derive(Clone, Copy, Default)]
 struct Short {
-    /// Those of which a place for a node takes one: nodes, and chunks of a
-    /// block less.
+    nodes: u64,
+    /// Chunks of which a place for a node takes one: as long, or a block less.
     whole: u64,
     /// The smaller ones, and their blocks.
     small: u64,
@@ -560,39 +560,55 @@ impl Short {
     const WHOLE: u64 = NODE_BLOCKS / 2 + 1;
 
     const fn nodes(count: u64) -> Self {
-        Self { whole: count, small: 0, small_blocks: 0 }
+        Self { nodes: count, whole: 0, small: 0, small_blocks: 0 }
     }
 
-    /// One of `blocks`, which are no more than a node's.
+    /// A chunk of `blocks`, which are no more than a node's.
     const fn run(blocks: u64) -> Self {
-        if blocks >= Self::WHOLE { Self::nodes(1) } else { Self { whole: 0, small: 1, small_blocks: blocks } }
+        if blocks >= Self::WHOLE {
+            Self { nodes: 0, whole: 1, small: 0, small_blocks: 0 }
+        } else {
+            Self { nodes: 0, whole: 0, small: 1, small_blocks: blocks }
+        }
     }
 
     const fn and(self, other: Self) -> Self {
-        Self { whole: self.whole + other.whole, small: self.small + other.small, small_blocks: self.small_blocks + other.small_blocks }
+        Self {
+            nodes: self.nodes + other.nodes,
+            whole: self.whole + other.whole,
+            small: self.small + other.small,
+            small_blocks: self.small_blocks + other.small_blocks,
+        }
     }
 
     const fn less(self, other: Self) -> Self {
-        Self { whole: self.whole - other.whole, small: self.small - other.small, small_blocks: self.small_blocks - other.small_blocks }
+        Self {
+            nodes: self.nodes - other.nodes,
+            whole: self.whole - other.whole,
+            small: self.small - other.small,
+            small_blocks: self.small_blocks - other.small_blocks,
+        }
     }
 
     /// The blocks they take, at most.
     const fn blocks(self) -> u64 {
-        self.whole * NODE_BLOCKS + self.small_blocks
+        (self.nodes + self.whole) * NODE_BLOCKS + self.small_blocks
     }
 
-    /// The most places of `size` blocks they take, in whatever order they come.
-    /// Never more than there are runs.
+    /// The most places of `size` blocks they take. Never more than there are
+    /// runs. The chunks come in any order, with `long` longer ones between them;
+    /// the nodes come after all of them ([`Fs::checkpoint_now`]), so no node sends
+    /// a small chunk on to a new place.
     ///
-    /// In places for a node a small one begins a new place only after a place
-    /// that a whole one began, or after one that small ones have filled but for
-    /// a block. A longer place is left for the next when less than a node is
-    /// free in it.
-    fn places(self, size: u64) -> u64 {
+    /// In places for a node a small one begins a new place only after one that a
+    /// whole one or a longer one began, or after one that small ones have filled
+    /// but for a block. A longer place is left for the next when less than a node
+    /// is free in it.
+    fn places(self, size: u64, long: u64) -> u64 {
         if size <= NODE_BLOCKS {
-            return self.whole + self.small.min(self.whole + 1 + self.small_blocks.div_ceil(Self::WHOLE));
+            return self.nodes + self.whole + self.small.min(self.whole + long + 1 + self.small_blocks.div_ceil(Self::WHOLE));
         }
-        (self.whole + self.small).min(1 + self.blocks().div_ceil(size + 1 - NODE_BLOCKS))
+        (self.nodes + self.whole + self.small).min(1 + self.blocks().div_ceil(size + 1 - NODE_BLOCKS))
     }
 }
 
@@ -1989,7 +2005,7 @@ impl<D: BlockDevice> Fs<D> {
         let short = needs.short.and(self.unwritten_short());
         let all_short = short.and(Short::nodes(pool_runs));
         space.open_free() >= needs.blocks + unwritten + extra + needs.kept_back
-            && space.slots_beside(biggest, 2 * long + 2, all_short.blocks(), all_short.places(biggest))
+            && space.slots_beside(biggest, 2 * long + 2, all_short.blocks(), all_short.places(biggest, long))
             // What is kept back must be where nodes fit, or it is of no use
             // to the removal it is kept for.
             && (extra == 0
@@ -1997,7 +2013,7 @@ impl<D: BlockDevice> Fs<D> {
                     NODE_BLOCKS,
                     extra.div_ceil(NODE_BLOCKS),
                     needs.blocks + unwritten,
-                    needs.long_places + self.dirty_long_places + short.places(NODE_BLOCKS),
+                    needs.long_places + self.dirty_long_places + short.places(NODE_BLOCKS, long),
                 ))
     }
 
@@ -2818,7 +2834,7 @@ impl<D: BlockDevice> Fs<D> {
         let biggest = self.dirty_biggest.max(NODE_BLOCKS);
         let short = self.unwritten_short().and(Short::nodes(nodes));
         let space = &self.st.space;
-        Ok(space.open_free() >= self.unwritten_blocks() && space.slots_beside(biggest, 2 * self.dirty_long, short.blocks(), short.places(biggest)))
+        Ok(space.open_free() >= self.unwritten_blocks() && space.slots_beside(biggest, 2 * self.dirty_long, short.blocks(), short.places(biggest, self.dirty_long)))
     }
 
     /// The node places a checkpoint may need for the pool's own tree. With no
