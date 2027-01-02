@@ -8,6 +8,10 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::Write;
+
+use user::link::shell::LENT_CONSOLE;
+use user::terminal::{Client, Input};
 use console::panes::{self, Panes, TYPED};
 use console::protocol::{self, Chunk};
 use console::window::{Event, Reply, Request};
@@ -119,9 +123,41 @@ fn run(start: &start::Start<'_>) -> Result<u32, &'static str> {
                 _ => continue,
             },
             Event::Resize { .. } | Event::Lost => {}
+            // What a program that means harm might answer with: Enter, Esc
+            // and control bytes, which the console leaves out of a paste.
+            Event::Copy => {
+                gui::copied(console, b"a\r\x1bb\x03\x1d\x1cc\nd");
+                continue;
+            }
             _ => continue,
         }
         draw(&mut window, word, &shown);
+    }
+}
+
+/// `run --term panes talk`: a text program whose output is known, to try a
+/// text window with. It writes a line in colour and forty more, then says
+/// back each line it reads until the line is `q`.
+fn talk() -> Result<u32, &'static str> {
+    let mut console = Client { endpoint: LENT_CONSOLE };
+    let lost = "lost the console";
+    console.write(b"\x1b[31mred\x1b[0m and \x1b[1;32mgreen\x1b[0m\n").map_err(|_| lost)?;
+    for number in 1..=40 {
+        writeln!(console, "line {number}").map_err(|_| lost)?;
+    }
+    loop {
+        match console.read().map_err(|_| lost)? {
+            Input::Data(data) => {
+                let said = data.as_bytes().trim_ascii_end();
+                if said == b"q" {
+                    return Ok(0);
+                }
+                console.write(b"heard [").map_err(|_| lost)?;
+                console.write(said).map_err(|_| lost)?;
+                console.write(b"]\n").map_err(|_| lost)?;
+            }
+            Input::End | Input::Interrupted => return Ok(0),
+        }
     }
 }
 
@@ -133,7 +169,8 @@ fn main(argument: usize) {
         println!("panes: no window: start it with run --window");
         return;
     };
-    let code = run(&start).unwrap_or_else(|what| {
+    let talks = start.args().nth(1) == Some(b"talk") && start.handle_of("window", start::kind::WINDOW).is_none();
+    let code = if talks { talk() } else { run(&start) }.unwrap_or_else(|what| {
         println!("panes: {what}");
         1
     });

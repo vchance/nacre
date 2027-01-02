@@ -45,14 +45,40 @@ pub fn ask(endpoint: u64, request: Request, caps: [Option<u64>; 2], deadline: u6
     Reply::decode(&from_message(&answer))
 }
 
+/// Answers a copy the person asked a window for, with `text`, through the
+/// window's capability at the console. Whether the console took it.
+pub fn copied(console: u64, text: &[u8]) -> bool {
+    let Ok(memory) = allocate(1) else {
+        return false;
+    };
+    let len = text.len().min(PAGE);
+    let mut taken = false;
+    if map(memory, COPY_AT.at(PAGE)).is_ok() {
+        // SAFETY: the page mapped there, this program's own, which holds
+        // `len` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), COPY_AT.here() as *mut u8, len) };
+        if let Ok(shared) = derive(memory, READ, 0) {
+            let request = Request::Copied { len: len as u32 };
+            let deadline = clock().saturating_add(PATIENCE);
+            taken = ask(console, request, [Some(shared), None], deadline) == Some(Reply::Done);
+            let _ = delete(shared);
+        }
+    }
+    // Deleting what it was mapped through takes the mapping.
+    let _ = delete(memory);
+    taken
+}
+
 /// The most windows one program has.
 pub const PLACES: usize = 8;
 /// The most bytes of one window's picture.
 const PICTURE_MOST: usize = 64 << 20;
 const EVENTS_AT: Spot = crate::spot!(0x2_0000_0000, PLACES * PAGE);
 const PICTURES_AT: Spot = crate::spot!(0x3_0000_0000, PLACES * PICTURE_MOST);
+/// Where a copy's page is while it is written.
+const COPY_AT: Spot = crate::spot!(0x2_1000_0000, PAGE);
 /// Where this module maps (`mapping::apart`).
-pub const SPOTS: &[Spot] = &[EVENTS_AT, PICTURES_AT];
+pub const SPOTS: &[Spot] = &[EVENTS_AT, PICTURES_AT, COPY_AT];
 /// How long an answer of the screen program or the console is waited for.
 const PATIENCE: u64 = 2_000_000_000;
 

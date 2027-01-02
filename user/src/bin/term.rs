@@ -21,7 +21,7 @@ use console::window::{self, Event, MOST, Reply as Answer, Request as Ask, Server
 use console::{Console, Handled, Signal, draw::Rect};
 use user::gui::{self, Window, events_bit, from_message as from_window, to_message as window_message};
 use user::mapping::Spot;
-use user::rights::{READ, SIGNAL};
+use user::rights::SIGNAL;
 use user::sync::Mutex;
 use user::terminal::{STATS, from_message, to_message};
 use user::{
@@ -42,8 +42,6 @@ const ENDED: &[u8] = b"\r\n\x1b[0m[ended: press Enter to close]";
 
 const STACK: Spot = user::spot!(0x2100_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 8;
-/// Where a copy's page is while it is written.
-const COPY_AT: Spot = user::spot!(0x2200_0000, 4096);
 
 /// A program's output as it was written, the newest last.
 struct Log {
@@ -315,7 +313,13 @@ impl State {
                 let way = if up { Scroll::Up } else { Scroll::Down };
                 TEXTS.with(texts, |t| t.terminals[slot].scroll(way));
             }
-            Event::Copy => copy(pane, slot, texts),
+            // The line above the cursor's.
+            Event::Copy => {
+                let console = pane.caps[1];
+                TEXTS.with(texts, |t| {
+                    gui::copied(console, t.terminals[slot].last_line());
+                });
+            }
             Event::Lost => {}
         }
     }
@@ -373,30 +377,6 @@ impl State {
         }
         waits
     }
-}
-
-/// Answers a copy with the line above the cursor's.
-fn copy(pane: &mut Pane, slot: usize, texts: u64) {
-    let Ok(memory) = allocate(1) else {
-        return;
-    };
-    if map(memory, COPY_AT.at(4096)).is_ok() {
-        let len = TEXTS.with(texts, |t| {
-            let line = t.terminals[slot].last_line();
-            let len = line.len().min(4096);
-            // SAFETY: the page mapped there, this program's own.
-            unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), COPY_AT.here() as *mut u8, len) };
-            len
-        });
-        if let Ok(shared) = derive(memory, READ, 0) {
-            let request = Ask::Copied { len: len as u32 };
-            let deadline = clock().saturating_add(1_000_000_000);
-            let _ = gui::ask(pane.caps[1], request, [Some(shared), None], deadline);
-            let _ = delete(shared);
-        }
-    }
-    // Deleting what it was mapped through takes the mapping.
-    let _ = delete(memory);
 }
 
 /// Waits for the windows' events.
@@ -520,4 +500,4 @@ fn main(argument: usize) {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[&[STACK, COPY_AT], user::gui::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[STACK], user::gui::SPOTS]));

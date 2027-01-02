@@ -1349,7 +1349,7 @@ fn start_term(boot: &Boot, screen: user::link::console::Argument) -> Result<(), 
     let calls = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability")?;
     let capabilities = [give(endpoint, user::link::term::SERVICE, RECEIVE, 0)];
     let scale = font::scale(screen.width);
-    let started = start(boot, "term", scale, &capabilities, picture.div_ceil(4096) + TERM_PAGES);
+    let started = start(boot, "term", scale as u64, &capabilities, picture.div_ceil(4096) + TERM_PAGES);
     delete(endpoint).map_err(|_| "could not delete")?;
     if started.is_some() {
         TERM_SERVICE.store(calls, Relaxed);
