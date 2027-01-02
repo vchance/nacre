@@ -12,6 +12,8 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod free;
+
 /// Firmware does not expose this partition as a block device.
 const NO_BLOCK_IO: u64 = 1 << 1;
 /// The platform is asked not to write it.
@@ -154,6 +156,8 @@ pub struct Range {
 /// A partition the storage manager can hand out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
+    /// Its number in the partition table, from one.
+    pub number: u32,
     /// Where it sits on the whole device.
     pub range: Range,
     /// The type, in on-disk GUID order.
@@ -193,6 +197,7 @@ fn handed_out(found: Vec<nacre_gpt::Partition>) -> Result<Vec<Partition>, Error>
             return Err(Error::Empty);
         }
         out.push(Partition {
+            number: part.number,
             range: Range { start: part.start, blocks, write: part.attributes & READ_ONLY == 0 },
             type_guid: part.type_guid,
             name: part.name,

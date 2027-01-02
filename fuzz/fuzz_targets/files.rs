@@ -5,7 +5,8 @@
 //! lengths out of range, broken names, any label with any words); commits are
 //! grouped and flushed; the clock moves; clients vanish; a device call fails
 //! or the driver goes at any of them and the pool is put on a new one; the
-//! service is restarted on the same drive, with or without a power cut.
+//! service is restarted on the same drive, with or without a power cut. In
+//! `files` a second partition of the drive joins the pool while all that goes on.
 //!
 //! Every `OK` is judged against a small model of the volume and of each
 //! session: the handle must be one that session was given and not one more,
@@ -45,13 +46,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
-use nacre_files::open::open_pool;
+use nacre_files::open::{open_pool, open_volume};
 use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, OP_MASK, ROOT_HANDLE, SESSIONS, TXN_BYTES, TXNS, kind, mark, op, status};
 use nacre_files::service::group::{Flushed, Submitted};
-use nacre_files::service::{Clock, Config, Interrupted, Reply, RewireError, Service};
+use nacre_files::service::{Clock, Config, Interrupted, Joined, Reply, RewireError, Service};
 use nacre_fs::device::BLOCK;
 use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Error, FormatOptions, Fs, Kind, MemDevice, OpenOptions, Retention, Rights, Stamp, WallClock};
 
@@ -63,6 +64,10 @@ const TXN_AGE: u64 = 30 * SECOND;
 const IDLE: u64 = 60 * SECOND;
 /// Which of the two targets this is.
 const DAMAGE: bool = same(env!("CARGO_BIN_NAME"), "files_damage");
+/// Blocks of the drive's second partition, which is blank and may join the pool
+/// (`files` only: what `files_damage` knows of where the labels and the roots are
+/// is of a drive with one).
+const SECOND_PART: u64 = 256;
 /// A root slot's ring holds this many.
 const SLOTS: u64 = nacre_fs::format::SLOTS;
 
@@ -266,9 +271,25 @@ struct Driver {
     drive: Rc<RefCell<Drive>>,
     plan: Rc<Plan>,
     read_only: bool,
+    /// The partition of the drive: where it begins, and its blocks.
+    from: u64,
+    blocks: u64,
 }
 
 impl Driver {
+    /// The drive's first partition, where the pool was made: all before the
+    /// second.
+    fn on(drive: Rc<RefCell<Drive>>, plan: Rc<Plan>, read_only: bool) -> Self {
+        let blocks = drive.borrow().blocks() - if DAMAGE { 0 } else { SECOND_PART };
+        Self { drive, plan, read_only, from: 0, blocks }
+    }
+
+    /// The second partition, by the same driver.
+    fn beside(&self) -> Self {
+        assert!(!DAMAGE && self.from == 0);
+        Self { from: self.blocks, blocks: SECOND_PART, ..self.clone() }
+    }
+
     fn step(&self) -> Result<(), DeviceError> {
         let plan = &self.plan;
         if plan.quiet.get() {
@@ -304,7 +325,7 @@ impl Driver {
     fn put(&self, block: u64, data: &[u8]) {
         let mut drive = self.drive.borrow_mut();
         for (n, part) in data.chunks(BLOCK).enumerate() {
-            let at = block + n as u64;
+            let at = self.from + block + n as u64;
             if DAMAGE {
                 let before = drive.held(at).into();
                 drive.damage.before.insert(at, before);
@@ -323,10 +344,9 @@ impl Driver {
     }
 
     fn range(&self, block: u64, length: usize) -> Result<(), DeviceError> {
-        let blocks = (self.drive.borrow().stable.len() / BLOCK) as u64;
         match block.checked_add((length / BLOCK) as u64) {
-            Some(end) if end <= blocks && length % BLOCK == 0 => Ok(()),
-            _ => panic!("the engine asked past the device"),
+            Some(end) if end <= self.blocks && length % BLOCK == 0 => Ok(()),
+            _ => panic!("the engine asked past the partition"),
         }
     }
 }
@@ -334,7 +354,7 @@ impl Driver {
 impl BlockDevice for Driver {
     fn info(&self) -> DeviceInfo {
         DeviceInfo {
-            blocks: (self.drive.borrow().stable.len() / BLOCK) as u64,
+            blocks: self.blocks,
             atomic_bytes: BLOCK as u32,
             volatile_cache: true,
             flush: true,
@@ -351,7 +371,7 @@ impl BlockDevice for Driver {
         }
         let drive = &mut *self.drive.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
-            let at = block + n as u64;
+            let at = self.from + block + n as u64;
             part.copy_from_slice(drive.held(at));
             if DAMAGE {
                 drive.damaged(at, part, self.plan.quiet.get());
@@ -752,19 +772,28 @@ struct Rig {
     forks: Vec<BTreeMap<u64, Tree>>,
     /// The model no longer knows which history the pool has: the run ends.
     blind: bool,
+    /// The second partition is given to the pool with the first: it was said to
+    /// be a part, or that it may be one.
+    beside: bool,
+    /// It was said to be a part. No opening may leave it out.
+    joined: bool,
 }
 
 impl Rig {
     fn new(size: usize) -> Self {
+        let mut stable = image(size).to_vec();
+        if !DAMAGE {
+            stable.resize(stable.len() + SECOND_PART as usize * BLOCK, 0);
+        }
         let drive = Drive {
-            stable: image(size).to_vec(),
+            stable,
             cache: BTreeMap::new(),
             given_up: BTreeMap::new(),
             faults: 0,
             unread: 0,
             damage: Damage::default(),
         };
-        let driver = Driver { drive: Rc::new(RefCell::new(drive)), plan: Rc::default(), read_only: false };
+        let driver = Driver::on(Rc::new(RefCell::new(drive)), Rc::default(), false);
         let (fs, _) = open_pool(driver.clone(), None).unwrap();
         let durable = fs.info().sequence;
         let service = Service::new(fs, Config::F3).with_instance(1).unwrap();
@@ -792,7 +821,99 @@ impl Rig {
             asked_newer: false,
             forks: Vec::new(),
             blind: false,
+            beside: false,
+            joined: false,
         }
+    }
+
+    /// What the pool is given when it is opened: the second partition too where it
+    /// is, or may be, a part.
+    fn devices(&self, both: bool) -> Vec<Driver> {
+        let mut devices = vec![self.driver.clone()];
+        if both && !DAMAGE {
+            devices.push(self.driver.beside());
+        }
+        devices
+    }
+
+    /// How many parts the pool has, and how many partitions it holds.
+    fn parts(&mut self) -> Option<(usize, usize)> {
+        self.look(|fs| (fs.parts().len(), fs.partitions().count()))
+    }
+
+    /// The second partition joins the pool, as the root task has it
+    /// (`Service::join`), with the driver lost or a call failed at any point.
+    fn join(&mut self, input: &mut Input) {
+        // As the program does: what waits for a group checkpoint is answered first.
+        self.flush();
+        // One that may be a part is not offered again, one that is may be asked for.
+        let Some((parts, held)) = self.parts() else { return };
+        if self.beside && parts == 1 {
+            return;
+        }
+        assert_eq!((parts, held), if self.beside { (2, 2) } else { (1, 1) });
+        let how = input.byte();
+        if how < 160 {
+            let after = u32::from(input.byte() % 64);
+            if how < 80 {
+                self.driver.plan.lose.set(Some(after));
+            } else if how < 120 {
+                self.driver.plan.fail.set(Some((after, how & 1 == 1)));
+            } else {
+                self.driver.plan.fail_flush.set(Some(after % 12));
+            }
+            self.driver.plan.apply.set(how & 2 == 2);
+            self.driver.plan.forget.set(input.byte());
+        }
+        self.look(|fs| fs.set_smallest_part(SECOND_PART));
+        let Some(info) = self.look(|fs| fs.info()) else { return };
+        let generation = self.service.generation();
+        let faults = self.faults();
+        self.asked();
+        let said = self.service.join(self.driver.beside(), [9; 16]);
+        let hit = self.hit(faults);
+        self.driver.plan.fail_flush.set(None);
+        met(match said {
+            Joined::Done if hit => "a join done after a failure",
+            Joined::Done => "a join done",
+            Joined::Unknown => "a join in doubt",
+            Joined::Failed => "a join that failed",
+            Joined::Refused(_) => "a join refused",
+            Joined::ReadOnly => "a join of a read-only pool",
+        });
+        match said {
+            Joined::Done => {
+                assert!(!info.read_only && !self.beside, "a partition joined a pool that takes none");
+                (self.beside, self.joined) = (true, true);
+            }
+            Joined::Unknown => {
+                assert!(hit, "a join ended in doubt with nothing wrong");
+                self.beside = true;
+            }
+            Joined::ReadOnly => assert!(info.read_only, "READ_ONLY of a pool that takes writes"),
+            Joined::Failed => assert!(hit || info.failed, "a join failed by itself"),
+            Joined::Refused(why) => {
+                let why = nacre_fs::join::REASONS[why];
+                assert!(hit || self.beside && why.contains("already"), "a blank partition was refused: {why}");
+            }
+        }
+        self.notice_reopen(&[]);
+        // Nothing of the sessions changes where nothing failed.
+        assert!(hit || self.service.generation() == generation, "a join opened the pool again");
+        if self.service.detached() {
+            let _ = self.service.take_interrupted();
+            return;
+        }
+        if let Some((parts, held)) = self.parts() {
+            assert_eq!(held, if self.beside { 2 } else { 1 }, "{said:?}: the partitions the pool holds");
+            assert!(!self.joined || parts == 2, "{said:?}: {parts} parts");
+            if said == Joined::Done {
+                // With all there was before it.
+                assert!(self.service.fs().is_some_and(|fs| !fs.durable_pending()), "a join was said of a root that may be lost");
+                self.durable = self.durable.max(self.service.pool_sequence());
+            }
+        }
+        self.as_before("a join");
     }
 
     fn clock(&self) -> Clock {
@@ -870,6 +991,9 @@ impl Rig {
             return false;
         };
         let sequence = info.sequence;
+        if let Some((parts, _)) = self.parts() {
+            assert!(!self.joined || parts == 2, "the partition that joined is no part of the pool at {sequence}");
+        }
         // A newer root that is there, with trees that do not read, is named.
         let shown = info.rolled_back_from.unwrap_or(sequence);
         assert!(info.rolled_back_from.is_none() || (info.read_only && self.lies() > 0), "an older root is written on");
@@ -1312,12 +1436,20 @@ impl Rig {
                 assert_eq!((words[0], words[1]), (out.len() as u64, 0), "the volume");
                 self.as_before("VOLUME");
             }
-            // The volume has one partition here, all of it in use, and it stays.
+            // The volume has one partition here, or two, all of them in use, and they stay.
             op::PARTS => {
-                let line = proto::PartLine::decode(out.as_slice().try_into().expect("one partition"));
-                let blocks = self.driver.drive.borrow().blocks();
+                let (lines, rest) = out.as_slice().as_chunks();
+                let lines: Vec<_> = lines.iter().map(proto::PartLine::decode).collect();
+                assert!(rest.is_empty() && !lines.is_empty(), "the partitions: {} bytes", out.len());
+                let (parts, held) = self.parts().unwrap_or((1, lines.len()));
+                assert_eq!(lines.len(), held, "the partitions");
                 let in_use = nacre_fs::format::PartState::InUse as u64;
-                assert_eq!((line.blocks, line.left, line.state), (blocks, 0, in_use), "the partition");
+                for (n, (line, blocks)) in lines.iter().zip([self.driver.blocks, SECOND_PART]).enumerate() {
+                    // One that may be a part and is none has no state.
+                    let state = if n < parts { in_use } else { 0 };
+                    assert_eq!((line.blocks, line.left, line.state), (blocks, 0, state), "partition {n}");
+                }
+                let blocks: u64 = lines.iter().map(|line| line.blocks).sum();
                 assert_eq!(words[0], out.len() as u64, "the partitions");
                 assert!(words[1] <= words[2] && words[2] < blocks, "{} blocks free, {} for data, of {blocks}", words[1], words[2]);
                 assert_eq!(words[3], self.service.generation(), "PARTS of another generation");
@@ -1733,15 +1865,20 @@ impl Rig {
         }
     }
 
-    /// The driver's replacement: a new one on the same drive.
+    /// The driver's replacement: a new one on the same drive. The service may not
+    /// have noticed that the old one is gone: one lost while a partition was
+    /// prepared to join was not lost under the pool. The program asks it then.
     fn rewire(&mut self, read_only: bool, cut: Option<u8>, lose: Option<u32>) {
-        if !self.service.detached() {
+        if !self.service.detached() && !self.driver.plan.gone.get() {
             return;
+        }
+        if !self.service.detached() {
+            met("a driver replaced before its loss was noticed");
         }
         if let Some(mask) = cut {
             self.power_cut(mask);
         }
-        let mut driver = Driver { drive: self.driver.drive.clone(), plan: Rc::default(), read_only };
+        let mut driver = Driver::on(self.driver.drive.clone(), Rc::default(), read_only);
         let flushed = !read_only;
         if flushed {
             driver.flush().unwrap();
@@ -1752,7 +1889,7 @@ impl Rig {
         // drive holds an older pool than the service had, and is refused.
         let may_be_older = cut.is_some() && self.service.pool_sequence() > self.durable;
         let lies = self.lies();
-        let answer = self.service.rewire(self.driver.clone(), flushed);
+        let answer = self.service.rewire_parts(self.devices(self.beside), flushed);
         let lied = self.lies() != lies;
         match answer {
             Ok(()) => {}
@@ -1837,7 +1974,7 @@ impl Rig {
         if let Some(mask) = cut {
             self.power_cut(mask);
         }
-        self.driver = Driver { drive: self.driver.drive.clone(), plan: Rc::default(), read_only: false };
+        self.driver = Driver::on(self.driver.drive.clone(), Rc::default(), false);
         // A later instance of the program flushes before it opens the pool; the
         // first start of a machine that was reset does not, and the drive may
         // have kept its cache.
@@ -1848,7 +1985,8 @@ impl Rig {
         let held = DAMAGE.then(|| self.contents());
         let lies = self.lies();
         let from = self.driver.drive.borrow().damage.lied.len();
-        let (fs, opened) = match open_pool(self.driver.clone(), DAMAGE.then(options)) {
+        // And with every partition of the drive: one that is no part is left out.
+        let (fs, opened) = match open_volume(self.devices(true), DAMAGE.then(options)) {
             Ok(opened) => opened,
             Err(e) => {
                 assert!(self.lies() != lies, "the pool does not open again: {e}");
@@ -1867,6 +2005,7 @@ impl Rig {
             return;
         }
         self.instance += 1;
+        self.beside = fs.partitions().count() == 2;
         self.service = Service::new(fs, Config::F3).with_instance(self.instance).unwrap();
         self.clients.iter_mut().for_each(|c| *c = None);
         self.parked.clear();
@@ -1893,7 +2032,7 @@ impl Rig {
         let held = self.contents();
         let plan = Rc::<Plan>::default();
         plan.quiet.set(true);
-        let driver = Driver { drive: self.driver.drive.clone(), plan, read_only: true };
+        let driver = Driver::on(self.driver.drive.clone(), plan, true);
         let only = OpenOptions { read_only: true, ..OpenOptions::default() };
         if let Ok(mut fs) = Fs::open(driver, only) {
             let report = fs.check().expect("the check runs");
@@ -2105,6 +2244,18 @@ impl Rig {
         {
             assert!(report.ok(), "{:#?}", report.errors);
         }
+    }
+}
+
+/// Says in the log, when it is the first and then at each power of two, how often
+/// a run came by `what`: a green run that never met a case shows nothing of it.
+fn met(what: &'static str) {
+    static MET: Mutex<BTreeMap<&str, u64>> = Mutex::new(BTreeMap::new());
+    let mut met = MET.lock().unwrap();
+    let count = met.entry(what).or_default();
+    *count += 1;
+    if count.is_power_of_two() {
+        eprintln!("met: {what}: {count}");
     }
 }
 
@@ -2451,6 +2602,10 @@ fuzz_target!(|data: &[u8]| {
     if first & 2 == 0 {
         rig.prologue(&mut input);
     }
+    // Early in every other run, or a short input would hardly ever have one.
+    if !DAMAGE && first & 4 == 0 {
+        rig.join(&mut input);
+    }
     let mut steps = 0;
     while !input.0.is_empty() && steps < STEPS && !rig.blind {
         steps += 1;
@@ -2536,6 +2691,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             255 => rig.lost_roots(3 + input.byte() % 6),
+            253 if !DAMAGE => rig.join(&mut input),
             _ => rig.verify(),
         }
     }
@@ -2547,9 +2703,7 @@ fuzz_target!(|data: &[u8]| {
     if rig.blind {
         return rig.inspect();
     }
-    if rig.service.detached() {
-        rig.rewire(false, None, None);
-    }
+    rig.rewire(false, None, None);
     rig.flush();
     // A drive that would not open leaves what waits for it.
     assert!(rig.parked.is_empty() || (rig.service.detached() && rig.lies() > 0), "a request was never answered");

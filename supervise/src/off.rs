@@ -210,7 +210,21 @@ pub enum Fault {
     Sync = 5,
     /// Nothing ends: the root task cannot give its answer.
     Answer = 6,
+    /// The driver, as the file service is asked to take a partition into the
+    /// volume (`docs/design-strands.md` 7.1).
+    JoinDriver = 7,
+    /// The file service, asked that, before it has written anything.
+    JoinBefore = 8,
+    /// The file service, once the partition is a part, before it says so.
+    JoinAfter = 9,
+    /// The driver, in the middle of it: as the partition's label is to be
+    /// written. The partition gets a number of the test's, [`JOIN_MARK`], that
+    /// the driver finds in the label.
+    JoinWriting = 10,
 }
+
+/// How that number begins.
+pub const JOIN_MARK: [u8; 8] = *b"END.JOIN";
 
 impl Fault {
     /// The one that `options` name.
@@ -222,6 +236,10 @@ impl Fault {
             b"off-ends=service" => Some(Fault::Service),
             b"off-ends=sync" => Some(Fault::Sync),
             b"off-ends=answer" => Some(Fault::Answer),
+            b"join-ends=driver" => Some(Fault::JoinDriver),
+            b"join-ends=before" => Some(Fault::JoinBefore),
+            b"join-ends=after" => Some(Fault::JoinAfter),
+            b"join-ends=writing" => Some(Fault::JoinWriting),
             _ => None,
         })
     }

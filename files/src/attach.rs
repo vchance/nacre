@@ -47,6 +47,12 @@ pub const REWIRE_WORK_NS: u64 = 100_000_000_000;
 /// work, so a service that gave up says so (`FAILED`) before it is given up on.
 pub const REWIRE_ANSWER_NS: u64 = REWIRE_WORK_NS + 20_000_000_000;
 
+/// The same two for `JOIN`. The work is two checkpoints, 130 blocks of zeros
+/// and a few flushes: as long as one slow call to the driver may take, and the
+/// calls that follow.
+pub const JOIN_WORK_NS: u64 = 60_000_000_000;
+pub const JOIN_ANSWER_NS: u64 = JOIN_WORK_NS + 20_000_000_000;
+
 /// The most calls parked at once: one per session, since a session's client
 /// is blocked in its call.
 pub const PARK_MAX: usize = SESSIONS;

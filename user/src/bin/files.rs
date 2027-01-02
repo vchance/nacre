@@ -28,7 +28,7 @@ use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
 use nacre_files::service::group::{self, Replies, Submitted};
-use nacre_files::service::{Clock, Config, Interrupted, Service, said_of};
+use nacre_files::service::{Clock, Config, Interrupted, Joined, Service, said_of};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention};
 use user::files::{Error as Refused, Session, wiring};
@@ -48,6 +48,9 @@ static WHOLE_DISK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// (the client's next copy into the buffer meets memory that the revoke has taken away).
 #[cfg(feature = "usb-crash-test")]
 static END_AFTER_ANSWER: AtomicBool = AtomicBool::new(false);
+/// The same: where this program ends in a `JOIN` (`nacre_supervise::off::Fault`), as the root task said with it.
+#[cfg(feature = "usb-crash-test")]
+static JOIN_ENDS: AtomicU64 = AtomicU64::new(0);
 
 fn main(argument: usize) {
     // What the root task put in the table, before the library hands the
@@ -372,33 +375,49 @@ impl DiskDevice {
 
     /// The driver serves the range of part `part`, which is in slot `range`.
     fn open_on(part: usize, range: u64) -> Result<Self, Error> {
-        let (driver, _) = part_slots(part);
+        Self::open_at(part, part_slots(part).0, range)
+    }
+
+    /// The same through the capability in slot `driver`, with the session buffer
+    /// in place `place` of those there are for the parts.
+    fn open_at(place: usize, driver: u64, range: u64) -> Result<Self, Error> {
         let view = user::range_info(range)?;
         if view.blocks == 0 {
             return Err(Error::Invalid);
         }
         let info = disk_call(driver, &Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[0] & 0xffff_ffff;
-        let mut device = Self::opened(part, logical, view.blocks, Some(range), info.words[3])?;
+        let mut device = Self::opened(place, driver, logical, view.blocks, Some(range), info.words[3])?;
         device.start = view.start;
         device.read_only |= !view.write;
+        if let Err(error) = device.only_its_own(view, info.words[1]) {
+            // The buffer, and its mapping with it.
+            let _ = delete(u64::from(device.buffer));
+            return Err(error);
+        }
+        Ok(device)
+    }
+
+    /// The driver refuses this session all but its partition, `view`. `total` is
+    /// the disk's blocks.
+    fn only_its_own(&self, view: user::RangeInfo, total: u64) -> Result<(), Error> {
         // The first block the range does not cover. The driver refuses it.
-        match disk_call(driver, &Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
+        match disk_call(self.driver, &Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), self.range) {
             Err(Error::Invalid) => {}
             _ => {
                 println!("files: WRONG, a block past the data partition was served");
                 return Err(Error::Invalid);
             }
         }
-        if !check_bound(driver, info.words[1], view.start, view.blocks, "") {
+        if !check_bound(self.driver, total, view.start, view.blocks, "") {
             return Err(Error::Invalid);
         }
         println!("files: a block past the data partition was refused");
-        Ok(device)
+        Ok(())
     }
 
     /// `flags` is word 3 of the `INFO` answer (`nacre_blk::info_flag`).
-    fn opened(part: usize, logical: u64, blocks: u64, range: Option<u64>, flags: u64) -> Result<Self, Error> {
+    fn opened(place: usize, driver: u64, logical: u64, blocks: u64, range: Option<u64>, flags: u64) -> Result<Self, Error> {
         if logical == 0 || (BLOCK as u64) % logical != 0 || blocks == 0 || blocks % ((BLOCK as u64) / logical) != 0 {
             return Err(Error::Invalid);
         }
@@ -409,8 +428,7 @@ impl DiskDevice {
             let _ = delete(buffer);
             return Err(Error::Invalid);
         };
-        let (driver, _) = part_slots(part);
-        if let Err(error) = map(buffer, DISK_AT.part(part * PART_SPAN, DISK_PAGES as usize * PAGE)) {
+        if let Err(error) = map(buffer, DISK_AT.part(place * PART_SPAN, DISK_PAGES as usize * PAGE)) {
             let _ = delete(buffer);
             return Err(error);
         }
@@ -425,7 +443,7 @@ impl DiskDevice {
         use nacre_blk::info_flag;
         Ok(Self {
             driver,
-            at: DISK_AT.here() + part * PART_SPAN,
+            at: DISK_AT.here() + place * PART_SPAN,
             factor,
             fs_blocks,
             range,
@@ -1117,6 +1135,11 @@ trait Rewirable: BlockDevice + Clone {
     fn driver_state(&self) -> Probe;
     /// The slot of the range this device presents, if any.
     fn range_slot(&self) -> Option<u64>;
+    /// A partition more, beside `here`, by the capabilities in the slots `driver`
+    /// and `range`; `Err` is the status to answer with.
+    fn beside(here: &[Self], driver: u64, range: u64) -> Result<Self, u32>;
+    /// Gives back what such a one holds, its two capabilities with it.
+    fn give_up(self);
 }
 
 impl Rewirable for RamDevice {
@@ -1129,6 +1152,10 @@ impl Rewirable for RamDevice {
     fn range_slot(&self) -> Option<u64> {
         None
     }
+    fn beside(_: &[Self], _: u64, _: u64) -> Result<Self, u32> {
+        Err(status::UNSUPPORTED)
+    }
+    fn give_up(self) {}
 }
 
 impl Rewirable for DiskDevice {
@@ -1140,6 +1167,21 @@ impl Rewirable for DiskDevice {
     }
     fn range_slot(&self) -> Option<u64> {
         self.range
+    }
+    fn beside(here: &[Self], driver: u64, range: u64) -> Result<Self, u32> {
+        // Only a supervised instance is given another.
+        if !here.iter().all(|part| part.rewirable) {
+            return Err(status::UNSUPPORTED);
+        }
+        let used = |place: usize| here.iter().any(|part| part.at == DISK_AT.here() + place * PART_SPAN);
+        let place = (0..wiring::PARTS_MOST).find(|&place| !used(place)).ok_or(status::FULL)?;
+        let device = Self::open_at(place, driver, range).map_err(|_| status::FAILED)?;
+        Ok(Self { rewirable: true, ..device })
+    }
+    fn give_up(self) {
+        for slot in [Some(u64::from(self.buffer)), self.range, Some(self.driver)].into_iter().flatten() {
+            let _ = delete(slot);
+        }
     }
 }
 
@@ -1605,7 +1647,8 @@ fn run_service<D: Rewirable>(
         // received without one and an `OPEN` is refused, rather than the
         // service ending (`slots::free` is the library's own count).
         make_room(&mut server, &mut attachment);
-        let accept = (1..=current.len() as u64).rev().find(|&most| slots::in_a_row(most)).unwrap_or(0);
+        // `JOIN` brings two.
+        let accept = (1..=current.len().max(2) as u64).rev().find(|&most| slots::in_a_row(most)).unwrap_or(0);
         beat();
         let deadline = if BEATING.load(Ordering::Relaxed) { deadline.min(clock().saturating_add(BEAT_NS)) } else { deadline };
         let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
@@ -1634,7 +1677,7 @@ fn run_service<D: Rewirable>(
         let came = all[0];
         let supervisor = incoming.badge == proto::REWIRE_BADGE;
         let opening = incoming.badge & proto::SESSION_BADGE == 0 && label == op::OPEN && !supervisor;
-        let rewiring = supervisor && label == op::REWIRE;
+        let rewiring = supervisor && matches!(label, op::REWIRE | op::JOIN);
         if !incoming.message.called() || !(opening || rewiring) {
             // Capabilities nobody asked for.
             for slot in all.into_iter().flatten() {
@@ -1650,6 +1693,13 @@ fn run_service<D: Rewirable>(
             continue;
         }
         let plain = |status: u32, words: [u64; 4]| Message::new(status, words);
+        if supervisor && label == op::JOIN {
+            let brought: Vec<u64> = all.into_iter().flatten().collect();
+            #[cfg(feature = "usb-crash-test")]
+            JOIN_ENDS.store(words[0], Ordering::Relaxed);
+            join(&mut server, &mut current, &mut attachment, answer, &brought);
+            continue;
+        }
         if supervisor {
             if label == op::QUIESCE {
                 let done = if attachment.detached() {
@@ -1875,6 +1925,86 @@ fn wait_gap_and_flush<D: Rewirable>(server: &mut Server<D>, attachment: &mut Att
         let _ = wait_until(server.sleep, 0, clock().saturating_add(left));
     }
     flush_and_watch(server, attachment);
+}
+
+/// `JOIN`: a partition of the drive becomes a part of the volume, by the
+/// capabilities `brought`, the driver's and the range. Between two requests, and
+/// the sessions see nothing of it but the time it takes. The answer says whether
+/// this service holds the partition from here on.
+fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: &mut Attachment<Waiting>, answer: u64, brought: &[u64]) {
+    let began = clock();
+    let refuse = |status: u32, reason: u64| {
+        let _ = reply(answer, &Message::new(status, [0, reason, 0, 0]));
+    };
+    let give_back = || {
+        for &slot in brought {
+            let _ = delete(slot);
+        }
+    };
+    // The calls that wait for a group checkpoint are answered first.
+    if !attachment.detached() {
+        flush_and_watch(server, attachment);
+    }
+    let &[driver, range] = brought else {
+        give_back();
+        return refuse(status::FULL, 0);
+    };
+    if attachment.detached() {
+        give_back();
+        return refuse(status::FAILED, 0);
+    }
+    WORK_UNTIL.store(began.saturating_add(attach::JOIN_WORK_NS), Ordering::Relaxed);
+    let device = match D::beside(current, driver, range) {
+        Ok(device) => device,
+        Err(status) => {
+            WORK_UNTIL.store(0, Ordering::Relaxed);
+            give_back();
+            return refuse(status, 0);
+        }
+    };
+    #[cfg(feature = "usb-crash-test")]
+    join_ends_at(nacre_supervise::off::Fault::JoinBefore);
+    // No secret: it only has to differ from the other parts'.
+    let time = clock().to_le_bytes();
+    let id = core::array::from_fn(|n| server.boot[n] ^ time.get(n).copied().unwrap_or(0));
+    #[cfg(feature = "usb-crash-test")]
+    let id = join_mark(id);
+    let joined = server.service.join(device.clone(), id);
+    WORK_UNTIL.store(0, Ordering::Relaxed);
+    let micros = clock().saturating_sub(began) / 1000;
+    println!("files: a partition was to join the volume: {joined:?}, after {micros} us");
+    #[cfg(feature = "usb-crash-test")]
+    join_ends_at(nacre_supervise::off::Fault::JoinAfter);
+    match joined {
+        Joined::Done | Joined::Unknown => current.push(device),
+        _ => device.give_up(),
+    }
+    match joined {
+        Joined::Done => drop(reply(answer, &Message::new(status::OK, [0; 4]))),
+        Joined::Unknown => drop(reply(answer, &Message::new(status::FAILED, [1, 0, 0, 0]))),
+        Joined::Refused(reason) => refuse(status::FAILED, reason as u64 + 1),
+        Joined::ReadOnly => refuse(status::READ_ONLY, 0),
+        Joined::Failed => refuse(status::FAILED, 0),
+    }
+}
+
+/// The number of a part that is to join, by which the driver knows its label where
+/// the test has it end there.
+#[cfg(feature = "usb-crash-test")]
+fn join_mark(mut id: [u8; 16]) -> [u8; 16] {
+    if JOIN_ENDS.load(Ordering::Relaxed) == nacre_supervise::off::Fault::JoinWriting as u64 {
+        id[..8].copy_from_slice(&nacre_supervise::off::JOIN_MARK);
+    }
+    id
+}
+
+/// This program ends here, if the test names this place.
+#[cfg(feature = "usb-crash-test")]
+fn join_ends_at(place: nacre_supervise::off::Fault) {
+    if JOIN_ENDS.load(Ordering::Relaxed) == place as u64 {
+        println!("files: ending in a join, as the test asks");
+        user::exit();
+    }
 }
 
 /// `REWIRE`: the driver was replaced; `ranges` are the new one's, for each

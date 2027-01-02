@@ -356,14 +356,36 @@ and a block, sends each write to its part, and flushes.
 `undo`. This is the way without it: **every part has a session of its own, with a badge of its own.** No session is ever
 widened. A new area gets a new session, and only the root task can allow it.
 
-1. The shell asks the root task. The root task looks at the partition again, and **first** notes that it may belong to the
-   volume, for a restart.
+1. The shell asks the root task, by the partition's number, start and size, which are what the person has confirmed (7.5). The
+   root task takes only a partition of its record of free ones (below), and **first** notes that it may belong to the volume,
+   for a restart.
 2. It binds the badge of a free place to exactly that area (`PIN`), and gives the service a range of the kernel for it, in a
-   new request that only the root task's badge may make.
+   new request that only the root task's badge may make (`JOIN`).
 3. The service opens the session between two requests, checks the partition itself (section 4) and joins it. Its other sessions
    are not touched. The volume is not opened again, so the generation stays, and with it open files, transactions and
    `undo` (`docs/design-run-undo.md` 3 asks for the same generation) *(read)*.
 4. After "gone" the service closes the session; the root task releases the badge and takes the range back.
+
+The shell asks with a call on an endpoint that only it is given, after a signal on the notification that the root task's
+supervisor waits on anyway (as `off` does). The supervisor waits at most a second for the call, so a shell that signals and
+does not call holds nothing up. Programs are given neither capability.
+
+**The record of free partitions** *(changed 2027-01-02)*. This note first had the root task look at the partition again at
+`join`. It would have had to read the partition table itself: the storage manager has ended by then, and `full` has no free
+domain to start it again (7.4). Instead the storage manager, which reads the table at the start anyway, tells the root task which
+partitions of the Nacre type are in no volume: number, start and size. So the most trusted program has no parser for what
+a drive holds. Nacre writes no partition table on a fixed drive. A table that something else changes after the start is
+noticed at the next start, not before. What a partition holds is still checked at `join`, by the file service (section 4).
+
+- **It is bounded, and it is checked,** since it comes from a program that parsed a drive. The record has a fixed number of
+  places. The root task takes an entry only if its number is not there twice, its size is not zero, and it ends, without
+  overflow, within the drive as the driver gives its size. It must overlap no other entry and no partition in use,
+  the EFI partition among them. One entry that fails makes the whole record void: nothing can then be joined until the next start.
+- **It belongs to one drive.** It is void once the driver is started for another drive, or a stick is changed. A driver that
+  was restarted must say the same drive size as before, or it is void too.
+- **The person confirms exactly what is joined.** `join` shows the number and the size, says that what is on the partition
+  is lost, and asks for that size and the word. The root task gets the same number, start and size, and refuses if they are
+  not those of its record.
 
 **What changes in the driver's code:**
 
@@ -380,7 +402,7 @@ A flush covers the whole drive (`docs/filesystem.md` 4.3, rule 7) *(read)*, so o
 
 | Moment | Who waits | How long |
 |---|---|---|
-| Joining, steps 1 to 3 | One file request | 520 KiB of zeros in slices, and three flushes: at most about 3 ms at a time *(guess)* |
+| Joining, steps 1 to 3 | The file requests of that time | 520 KiB of zeros and three flushes, in one go between two requests *(changed 2027-01-02: slices would save a few milliseconds once in a volume's life, and need a joining that is half done beside requests)*. The service says in the log how long it took |
 | Joining, step 4; each change of state | The same | One checkpoint, 2 to 4 ms, as at any durable write |
 | A slice of the move | The same | About 3 ms |
 | Programs that do not use files, real-time ones among them | Nobody | The service and the driver run in the best-effort class (`docs/filesystem-service.md` 9) *(read)*. To be measured, not assumed |
@@ -389,9 +411,9 @@ A flush covers the whole drive (`docs/filesystem.md` 4.3, rule 7) *(read)*, so o
 
 | | |
 |---|---|
-| The file service | Started again, as today, with the ranges of all parts and of a partition that was being joined. The root on the disk says what counts. A move goes on. Open work and `undo` are lost as in any crash of the service today; joining and separating add no case |
-| The driver | `REWIRE` with all ranges, or none. The service flushes, opens the volume, and goes on |
-| The root task gets no answer to a join | It asks what the volume holds, and does not guess. It takes a range back only when the service has said that the part is gone, or refused before its first write |
+| The file service | Started again, as today, with the ranges of all parts and of a partition that was being joined. That one may have no label yet: then it is left out, and nothing is written to it. The root on the disk says what counts. A move goes on. Open work and `undo` are lost as in any crash of the service today; joining and separating add no case |
+| The driver | `REWIRE` with all ranges, or none. The service flushes, opens the volume, and goes on. Lost before the checkpoint that joins: the service says that it has not joined and holds nothing of the partition. Lost in that checkpoint: the partition stays noted, and the rewire finds out |
+| The root task gets no answer to a join | It does not guess: the partition stays noted as one that may be a part, until the next start, and the shell says that it is not known and to look with `parts`, which asks the file service. It takes a range back only when the service has said that it holds nothing of the partition |
 | The machine | 4 and 5.2 |
 
 **At a start** the storage manager, which reads the partition table today, also reads the labels of the **Nacre** partitions
@@ -424,11 +446,11 @@ at one. The numbers still come from the laptop's own report, and are never typed
 NACRE-4F2A   20.0 GiB, 3.1 GiB free
   partition 5   20.0 GiB   in use
 Not used:
-  partition 4   30.0 GiB   no volume that this Nacre knows
+  partition 4   30.0 GiB   in no volume that this Nacre knows
 > join NACRE-4F2A 4
 Partition 4, 30.0 GiB, becomes part of NACRE-4F2A, which then has 50.0 GiB.
 What is in partition 4 now is LOST. No file of NACRE-4F2A is changed.
-From then on both partitions are needed: if one is deleted by another system, all files are lost.
+From then on all its partitions are needed: if one is deleted by another system, all files are lost.
 Type the size of partition 4, 30.0 GiB, then JOIN:
 > separate NACRE-4F2A 5
 16.9 GiB move from partition 5 to partition 4, which has 29.5 GiB free. About 10 minutes, longer if programs use the disk.

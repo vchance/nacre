@@ -312,6 +312,12 @@ pub mod shell {
     pub const OFF_ASK: u64 = 32;
     pub const OFF_ANSWER: u64 = 33;
     const _: () = assert!(OFF_ASK as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES);
+    /// With [`WITH_OFF`] too: the shell may ask the root task which partitions
+    /// the drive has, and have one join the volume (`nacre_supervise::strand`).
+    /// The capability that signals that it calls, and the one that it calls. No
+    /// program it starts is given either.
+    pub const PARTS_SIGNAL: u64 = 38;
+    pub const PARTS: u64 = 39;
     const _: () = assert!(NOTE_MASK << NOTE_SHIFT < WITH_OFF);
     /// There are no files although there is a disk, whose driver ran and did
     /// not confirm that it is ready for the power to go.

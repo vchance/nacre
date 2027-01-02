@@ -44,6 +44,7 @@ fn a_primary_and_its_backup_name_one_partition() {
     assert_eq!(
         found[0],
         Partition {
+            number: 1,
             type_guid: ESP,
             unique_guid: [0x22; 16],
             start: 34,

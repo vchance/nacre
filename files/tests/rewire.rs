@@ -9,9 +9,9 @@ use std::rc::Rc;
 
 use nacre_files::attach::{self, Attachment, Caller, Facts, Verdict};
 use nacre_files::proto::{self, BUFFER, DURABLE, ROOT_HANDLE, kind, op, status};
-use nacre_files::service::{Clock, Config, RewireError, Service};
+use nacre_files::service::{Clock, Config, Joined, RewireError, Service};
 use nacre_fs::format::{Geometry, Label};
-use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, MemDevice, Retention, Rights, Stamp, WallClock};
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, MemDevice, OpenOptions, Retention, Rights, Stamp, WallClock};
 
 const BLOCK: usize = 4096;
 
@@ -1320,6 +1320,137 @@ fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
     assert!(report.ok(), "{:?}", report.errors);
     let on_second = fs.live_runs().unwrap().iter().filter(|run| run.address >= second).count();
     assert!(on_second > 0, "nothing lies on the second");
+}
+
+/// Another partition of the drive that `driver` drives.
+fn beside(driver: &Driver, partition: &Rc<RefCell<Drive>>) -> Driver {
+    Driver { lost: driver.lost.clone(), budget: driver.budget.clone(), ..Driver::on(partition.clone()) }
+}
+
+/// A service on a pool that takes small partitions, with a session.
+fn to_be_joined() -> (Rig, usize) {
+    let driver = Driver::on(Drive::new(1024));
+    let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    let mut fs = Fs::format(driver.clone(), options).unwrap();
+    fs.set_smallest_part(256);
+    let service = Service::new(fs, Config::F3).with_instance(2).unwrap();
+    let mut rig = Rig { service, driver, buffer: vec![0; BUFFER], now: SECOND };
+    let slot = rig.open();
+    (rig, slot)
+}
+
+/// A partition joins while a session is open: its handles, an open transaction
+/// and the generation stay, and there is more room. With the driver lost at
+/// every one of the calls that the joining makes, the pool has the part or has
+/// it not, as the service says or finds out; every file that was confirmed is
+/// whole, before and after a power cut.
+#[test]
+fn a_partition_joins_while_sessions_are_open_and_the_driver_is_lost_at_every_call() {
+    let (mut failed, mut unknown, mut unknown_joined) = (0, 0, 0);
+    for n in 0.. {
+        let (mut rig, slot) = to_be_joined();
+        let kept = rig.file(slot, "kept", &[1; 50_000]);
+        // Acknowledged, and in no checkpoint.
+        let late = rig.ok(slot, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"late").0[0];
+        rig.ok(slot, op::WRITE, [late, 0, 0, 5], b"later");
+        let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+        let generation = rig.ok(slot, op::INFO, [0; 4], &[]).0[0];
+        let free = rig.service.fs().unwrap().info().free_blocks;
+        let two = Drive::new(1024);
+        rig.lose_after(n);
+        let said = rig.service.join(beside(&rig.driver, &two), [9; 16]);
+        rig.driver.budget.set(None);
+        if !rig.driver.lost.get() {
+            assert_eq!(said, Joined::Done);
+            assert_eq!(rig.ok(slot, op::INFO, [0; 4], &[]).0[0], generation);
+            assert!(rig.service.fs().unwrap().info().free_blocks > free + 500);
+            assert_eq!(rig.read(slot, kept, 50_000).unwrap(), [1; 50_000]);
+            assert_eq!(rig.read(slot, late, 5).unwrap(), b"later");
+            // The transaction that was open goes on.
+            let made = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 2, kind::FILE], b"in").0[0];
+            rig.ok(slot, op::WRITE, [made, txn, 0, 3], b"txn");
+            rig.ok(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+            assert!(n > 10, "only {n} calls");
+            break;
+        }
+        // The root task gives the partition back only where it is told that
+        // nothing holds it.
+        let noted = match said {
+            Joined::Failed => false,
+            Joined::Unknown => true,
+            said => panic!("{n}: {said:?}"),
+        };
+        rig.service.take_interrupted();
+        rig.driver = rig.driver.replaced();
+        let mut devices = vec![rig.driver.clone()];
+        if noted {
+            devices.push(beside(&rig.driver, &two));
+        }
+        for device in &mut devices {
+            device.flush().unwrap();
+        }
+        rig.service.rewire_parts(devices, true).unwrap_or_else(|why| panic!("{n}: {said:?}: {why:?}"));
+        let parts = rig.service.fs().unwrap().parts().len();
+        if noted {
+            unknown += 1;
+            unknown_joined += usize::from(parts == 2);
+        } else {
+            failed += 1;
+            assert_eq!(parts, 1, "{n}");
+        }
+        assert!(!rig.service.fs().unwrap().info().read_only);
+        assert_eq!(rig.read(slot, kept, 50_000).unwrap(), [1; 50_000], "{n}");
+        // What was written before is durable before the partition is a part.
+        if parts == 2 {
+            assert_eq!(rig.read(slot, late, 5).unwrap(), b"later", "{n}");
+        }
+        rig.file(slot, "after", &[2; 50_000]);
+        assert!(rig.service.fs().unwrap().check().unwrap().ok(), "{n}");
+        // The power goes, and all partitions are given, as at a start.
+        let one = rig.driver.disk.clone();
+        for drive in [&one, &two] {
+            drive.borrow_mut().power_cut();
+        }
+        let first = Driver::on(one);
+        let second = beside(&first, &two);
+        // One without a label is not given at a start: here it is left out.
+        let options = OpenOptions { leave_out_strangers: true, ..OpenOptions::default() };
+        let mut fs = Fs::open_parts(vec![first, second], options).unwrap();
+        assert_eq!(fs.parts().len(), parts, "{n}");
+        let root = fs.root();
+        for (name, byte) in [("kept", 1), ("after", 2)] {
+            let file = fs.lookup(None, &root, name).unwrap();
+            assert_eq!(fs.read(None, &file, 0, 60_000).unwrap(), [byte; 50_000], "{n}: {name}");
+        }
+    }
+    assert!(failed > 0 && unknown > unknown_joined && unknown_joined > 0, "{failed} {unknown} {unknown_joined}");
+}
+
+/// What the file system refuses is said as its reason; a pool that takes no
+/// writes says so; and neither holds anything of the partition or changes it.
+#[test]
+fn a_partition_that_is_refused_is_not_held() {
+    let (mut rig, slot) = to_be_joined();
+    rig.file(slot, "kept", b"one");
+    let small = Drive::new(200);
+    let said = rig.service.join(beside(&rig.driver, &small), [9; 16]);
+    let Joined::Refused(why) = said else { panic!("{said:?}") };
+    assert!(nacre_fs::join::REASONS[why].contains("small"), "{}", nacre_fs::join::REASONS[why]);
+    assert_eq!(Rc::strong_count(&small), 1);
+    assert!(small.borrow().cache.is_empty());
+    let mut rig = takes_no_writes();
+    let blank = Drive::new(1024);
+    assert_eq!(rig.service.join(beside(&rig.driver, &blank), [9; 16]), Joined::ReadOnly);
+    assert_eq!(Rc::strong_count(&blank), 1);
+    assert!(blank.borrow().cache.is_empty());
+}
+
+/// A service whose pool takes no writes.
+fn takes_no_writes() -> Rig {
+    let mut rig = Rig::new();
+    rig.driver = Driver { read_only: true, ..rig.driver.replaced() };
+    rig.service.rewire(rig.driver.clone(), false).unwrap();
+    rig
 }
 
 /// A partition that has the volume's label and is no part of it (a joining that

@@ -372,8 +372,30 @@ fn a_volume_of_two_partitions() {
     // Right after the joining it can be read as it was before.
     let (fs, how) = open_volume(vec![device(0)], options()).unwrap();
     assert!(how == Opened::BeforeJoining && fs.info().read_only);
-    // Two that are blank are never formatted, and nor is one beside a volume.
-    for devices in [vec![MemDevice::new(300), MemDevice::new(300)], vec![device(2), device(3), MemDevice::new(300)]] {
-        assert_eq!(open_volume(devices, options()).err(), Some(Refusal::Pool(Error::NotFormatted)));
+    // Two that are blank are never formatted.
+    let blank = open_volume(vec![MemDevice::new(300), MemDevice::new(300)], options()).err();
+    assert_eq!(blank, Some(Refusal::Pool(Error::NotFormatted)));
+}
+
+/// A service that is started again while a partition joins is given that one
+/// too, and it may have no label yet, or still that of what was in it
+/// (`docs/design-strands.md` 7.3): the volume opens without it. One that is a
+/// part is missed as ever, whatever is given in its place.
+#[test]
+fn a_partition_that_was_only_to_join_is_left_out() {
+    let (images, pool) = of_two();
+    let device = |n: usize| MemDevice::from_image(images[n].clone());
+    let blank = || MemDevice::new(300);
+    let other = || Fs::format(MemDevice::new(300), nacre_fs::FormatOptions { pool: [3; 16], ..options().unwrap() }).unwrap().into_devices().remove(0);
+    for stranger in [blank as fn() -> MemDevice, other] {
+        let (fs, how) = open_volume(vec![device(2), device(3), stranger()], options()).unwrap();
+        assert_eq!((how, fs.parts().len(), fs.info().pool), (Opened::Existing, 2, pool));
+        // And nothing of it was held, so that nothing can be written to it.
+        assert_eq!(fs.devices().count(), 2);
+        let missing = open_volume(vec![device(2), stranger()], options()).err();
+        assert_eq!(missing, Some(Refusal::Pool(Error::MissingPart([7; 16]))));
+        // The first is the volume's own: nothing is opened in its place.
+        let first = open_volume(vec![blank(), device(2), device(3)], options()).err();
+        assert_eq!(first, Some(Refusal::Pool(Error::NotFormatted)));
     }
 }

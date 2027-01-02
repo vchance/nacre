@@ -20,6 +20,7 @@ use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op, Unflushed};
 use nacre_files::open::{holds, volume_of, Holds};
 use nacre_fs::device::{BlockDevice, DeviceError, DeviceInfo, BLOCK};
+use nacre_store::free::{self, Free, FREE_BADGE, USED_AT};
 use nacre_store::{choose, may_look, partitions_from, same_volume, Range, INFO_NACRE, INFO_OTHERS_SHIFT, NACRE_POOL, PARTS_MOST};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
@@ -51,6 +52,7 @@ const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const PAGE: usize = 4096;
 /// The EFI partition, and those of one volume.
 const RANGES_MOST: usize = 1 + PARTS_MOST;
+const _: () = assert!(FREE_BADGE > RANGES_MOST as u64);
 const _: () = assert!(PARTS_MOST == nacre_fs::format::PARTS_MOST && PARTS_MOST == nacre_blk::PARTS_MOST as usize);
 const _: () = assert!(RANGES_MOST * WINDOW_STRIDE <= 512 << 20);
 /// What of the driver's `INFO` flags a partition's client is told.
@@ -95,9 +97,10 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
         read_disk(lba, into, logical_usize, PAGE).map_err(|_| nacre_gpt::Error::Read)
     })
     .map_err(|_| "the partition table was refused")?;
-    for (n, part) in found.iter().enumerate() {
-        println!("store: partition {}: LBA {} to {}, {}", n + 1, part.range.start, part.range.start + part.range.blocks - 1, part.name);
+    for part in &found {
+        println!("store: partition {}: LBA {} to {}, {}", part.number, part.range.start, part.range.start + part.range.blocks - 1, part.name);
     }
+    let number_at = |start: u64| found.iter().find(|part| part.range.start == start).map_or(0, |part| part.number);
     // With two partitions of the pool type or more, their labels and root
     // rings are read, and nothing else of them.
     let mut dead = false;
@@ -114,7 +117,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     if let Some(pool) = chosen.pool.filter(|_| !chosen.alone) {
         println!("store: {} partitions of the Nacre pool type: none of them is formatted", held.len());
         for (start, what, late) in held {
-            let n = found.iter().position(|part| part.range.start == start).map_or(0, |at| at + 1);
+            let n = number_at(start);
             let verdict = if start == pool.start { "taken" } else { "left alone" };
             if late {
                 println!("store: partition {n} is slow to read, and was looked at only in part");
@@ -144,15 +147,15 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
         None => (alloc::vec::Vec::new(), 0),
     };
     // Not missing, and not another's: not known.
-    for (start, why) in unseen {
-        let n = found.iter().position(|part| part.range.start == start).map_or(0, |at| at + 1);
+    for &(start, why) in &unseen {
+        let n = number_at(start);
         match chosen.pool {
             Some(pool) if pool.start == start => println!("store: partition {n} {why}: whether others are of its volume is not known, and none is handed out with it"),
             _ => println!("store: partition {n} {why}: whether it is of the same volume is not known, and it is not handed out"),
         }
     }
     for range in parts.iter().skip(1) {
-        let n = found.iter().position(|part| part.range.start == range.start).map_or(0, |at| at + 1);
+        let n = number_at(range.start);
         println!("store: partition {n} is of the same volume, and is handed out with it");
     }
     if left_out != 0 {
@@ -170,11 +173,22 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     }
     // A range of a disk that takes no writes does not either: the driver
     // would refuse to derive a writable one.
-    if flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0 {
+    let takes_none = flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0;
+    if takes_none {
         for range in chosen.esp.iter_mut().chain(&mut parts) {
             range.write = false;
         }
     }
+    // What `join` may take, for the root task. None where that is not sure: the
+    // volume has more partitions than were handed out, or its own label was
+    // not seen, so that of no other one it is known whose it is.
+    let unknown: alloc::vec::Vec<u64> = unseen.iter().map(|&(start, _)| start).collect();
+    let sure = !takes_none && left_out == 0 && chosen.pool.is_some_and(|pool| !unknown.contains(&pool.start));
+    let free = if sure { free::free(&found, &parts, &unknown) } else { alloc::vec::Vec::new() };
+    for one in &free {
+        println!("store: partition {} is in no volume in use", one.number);
+    }
+    let used = free::used(&found, &parts);
     // The range capability makes ranges and nothing else. Probed with calls
     // that do nothing when answered (`SHUTDOWN` and `RELEASE` are not fired
     // at a live driver, even to be refused).
@@ -192,7 +206,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     for (place, range) in ranges[1..].iter_mut().zip(parts) {
         *place = Some(range);
     }
-    serve(&ranges, chosen.alone, logical_usize, flags)
+    serve(&ranges, &free, &used, chosen.alone, logical_usize, flags)
 }
 
 /// Reads whole logical blocks of the disk through this program's buffer,
@@ -295,7 +309,7 @@ struct Session {
 }
 
 /// `alone`: the pool is the disk's only partition of its type.
-fn serve(ranges: &[Option<Range>; RANGES_MOST], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
+fn serve(ranges: &[Option<Range>; RANGES_MOST], free: &[Free], used: &[Free], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; RANGES_MOST] = [const { None }; RANGES_MOST];
@@ -359,6 +373,20 @@ fn serve(ranges: &[Option<Range>; RANGES_MOST], alone: bool, logical: usize, dev
                     (answer::UNSUPPORTED, [0; 4], None)
                 }
             }
+        } else if incoming.badge == FREE_BADGE && incoming.message.called() && incoming.message.label == op::INFO {
+            // The free partition of this place, and how many there are.
+            drop_slot(brought);
+            let count = free.len() as u64;
+            let at = incoming.message.words[0];
+            let (list, at) = match at.checked_sub(USED_AT) {
+                Some(at) => (used, at),
+                None => (free, at),
+            };
+            let words = match usize::try_from(at).ok().and_then(|at| list.get(at)) {
+                Some(one) => [u64::from(one.number), one.start, one.blocks, count],
+                None => [0, 0, 0, count],
+            };
+            (answer::OK, words, None)
         } else {
             drop_slot(brought);
             (answer::INVALID, [0; 4], None)

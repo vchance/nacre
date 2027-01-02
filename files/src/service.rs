@@ -448,6 +448,26 @@ pub enum Quiesced {
     Lost,
 }
 
+/// What became of a partition that was to join ([`Service::join`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// It is a part of the pool, on the medium.
+    Done,
+    /// It is no part, and its device is given up, for the reason at this place of
+    /// `nacre_fs::join::REASONS`.
+    Refused(usize),
+    /// The pool takes no writes. Nothing was done.
+    ReadOnly,
+    /// It is no part, and its device is given up: the pool is not there or failed
+    /// before the partition was named, or the partition failed.
+    Failed,
+    /// The checkpoint that names it failed. The device is among the pool's from
+    /// here on, or is to be given to it with the others at the next
+    /// [`Service::rewire_parts`]. Whether it is a part, the next opening finds
+    /// out; `PARTS` says it.
+    Unknown,
+}
+
 /// Why a pool could not be put on a new device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewireError {
@@ -1410,6 +1430,51 @@ impl<D: BlockDevice + Clone> Service<D> {
             return Quiesced::Untouched;
         }
         if self.make_durable() { Quiesced::Durable } else { Quiesced::Lost }
+    }
+
+    /// The partition `device` becomes a part of the pool while sessions are open
+    /// (`docs/design-strands.md` 4 and 7.1). Nothing of theirs changes, nor the
+    /// generation: the pool is not opened again. The calls parked for a group
+    /// checkpoint are answered by the caller first ([`Service::flush`]).
+    ///
+    /// A failure to write to the partition before the checkpoint that joins is
+    /// not the pool's. One in that checkpoint is, and then the pool is opened
+    /// again with the partition beside it, which finds out whether it is a part;
+    /// or the driver is gone, and the rewire finds out.
+    // Out of line, as [`Self::recover`].
+    #[inline(never)]
+    pub fn join(&mut self, device: D, id: [u8; 16]) -> Joined {
+        self.latch();
+        let Some(fs) = self.fs.as_mut().filter(|_| !self.detached) else { return Joined::Failed };
+        if fs.info().read_only {
+            return Joined::ReadOnly;
+        }
+        fs.set_time(self.stamp);
+        fs.set_time_kind(self.time_said);
+        let (before, parts, here) = (fs.checkpointed(), fs.parts().len(), fs.partitions().count());
+        let made = fs.join(device, id);
+        let holds = fs.partitions().count() > here;
+        let failed = self.settle(before, self.last_checkpoint);
+        // The pool was changed in this service's time.
+        self.changed = true;
+        match made {
+            Ok(_) => {
+                self.bound_pool();
+                Joined::Done
+            }
+            // The pool was opened again and has it. That root was only read: it
+            // may be one that the drive gave up with a flush that failed, and
+            // another has to be written before this is said.
+            Err(_) if holds && self.more_parts(parts) && self.make_durable() && self.more_parts(parts) => Joined::Done,
+            Err(_) if holds => Joined::Unknown,
+            Err(_) if failed => Joined::Failed,
+            Err(error) => nacre_fs::join::reason(&error).map_or(Joined::Failed, Joined::Refused),
+        }
+    }
+
+    /// Whether the pool is open and has more than `parts` parts.
+    fn more_parts(&self, parts: usize) -> bool {
+        !self.detached && self.fs.as_ref().is_some_and(|fs| fs.parts().len() > parts)
     }
 
     /// A parked request of an opening of the pool that is gone: what it did is

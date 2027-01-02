@@ -115,7 +115,8 @@ wasm setup         copy the WebAssembly runner and translator of this Nacre from
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
-parts                the partitions the pool is made of
+parts                the partitions the pool is made of, and those that may join it
+join NAME <number>   make that partition a part of the pool called NAME; what is in the partition is lost
 files NAME:[folder]  a path that begins with a volume's name and : is on that volume
 alias [name volume]  give a volume a name of your own, or list those given
 unalias <name>|all   drop one, or all
@@ -210,6 +211,9 @@ pub enum Command<'a> {
     Volumes,
     /// The partitions the pool is made of.
     Parts,
+    /// `join NAME NUMBER`: the partition of that number becomes a part of the
+    /// pool of that name.
+    Join(&'a str, u32),
     /// `eject NAME`: the stick of that name is made safe to remove.
     Eject(&'a str),
     Alias(AliasCommand<'a>),
@@ -1125,6 +1129,10 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         }
         "volumes" => Command::Volumes,
         "parts" => Command::Parts,
+        "join" => {
+            let name = words.needed()?;
+            Command::Join(name.strip_suffix(':').unwrap_or(name), run_number(&mut words)?.ok_or(ParseError::Missing)?)
+        }
         "eject" => {
             let name = words.needed()?;
             Command::Eject(name.strip_suffix(':').unwrap_or(name))
@@ -1557,6 +1565,11 @@ pub trait System: Write {
     fn parts(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// `join NAME NUMBER`: asks the person, and makes the partition of that
+    /// number a part of the pool.
+    fn join(&mut self, _name: &str, _number: u32) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -1666,6 +1679,10 @@ pub fn execute(
         }
         Ok(Command::Parts) => {
             let done = system.parts();
+            outcome(system, done)
+        }
+        Ok(Command::Join(name, number)) => {
+            let done = system.join(name, number);
             outcome(system, done)
         }
         Ok(Command::Volumes) => {

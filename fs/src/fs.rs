@@ -96,6 +96,13 @@ pub struct OpenOptions {
     /// (`docs/filesystem-format.md` 7). It can read the whole device, so the
     /// file service does not set it: a tool on a host does.
     pub search_for_label: bool,
+    /// Of several partitions, one after the first that has no label, or that of
+    /// another pool, is left out, and what is given to the pool is the others.
+    /// For the file service, which is started again with a partition that was
+    /// being joined when it ended: that one may not have its label yet
+    /// (`docs/design-strands.md` 7.3). If the root names it all the same, it is
+    /// a part that is missing, and the open says so.
+    pub leave_out_strangers: bool,
 }
 
 /// Whether a commit must be on the device before `commit` returns.
@@ -1003,7 +1010,15 @@ impl<D: BlockDevice> Fs<D> {
         let mut read_only = options.read_only;
         let mut all = Vec::with_capacity(devices.len());
         for (seat, dev) in devices.into_iter().enumerate() {
-            all.push(Self::part_on(dev, seat, &options, verify)?);
+            let part = match Self::part_on(dev, seat, &options, verify) {
+                Err(Error::NotFormatted) if options.leave_out_strangers && seat != 0 => continue,
+                part => part?,
+            };
+            let first = all.first().map(|first: &PartHere<D>| first.label.pool);
+            if options.leave_out_strangers && first.is_some_and(|pool| pool != part.label.pool) {
+                continue;
+            }
+            all.push(part);
         }
         let label = all.first().ok_or(Error::InvalidArgument)?.label;
         if all.iter().any(|part| part.label.pool != label.pool) {

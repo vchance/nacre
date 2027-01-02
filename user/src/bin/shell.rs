@@ -3609,6 +3609,10 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         parts::run(sources, self)
     }
 
+    fn join(&mut self, name: &str, number: u32) -> Result<(), Refusal> {
+        self.join_partition(name, number)
+    }
+
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;
@@ -3799,7 +3803,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_OFF, user::link::shell::PARTS_SIGNAL), (WITH_OFF, user::link::shell::PARTS), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }

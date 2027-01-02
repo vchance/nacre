@@ -29,6 +29,7 @@ pub mod netkill;
 #[cfg(any(test, feature = "crash-names"))]
 pub mod netcrash;
 pub mod off;
+pub mod strand;
 pub mod usbstick;
 pub mod usbtest;
 

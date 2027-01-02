@@ -415,6 +415,16 @@ pub mod op {
     /// [`super::PartLine`] has them (`docs/design-strands.md` 7.5). Who may ask
     /// `VOLUME` may ask this.
     pub const PARTS: u32 = 43;
+    /// () and two capabilities, the one for the driver with the new partition's
+    /// badge and the partition's range: **only on [`super::REWIRE_BADGE`]**, the
+    /// root task's. The partition joins the volume while it is in use
+    /// ([`crate::service::Service::join`], `docs/design-strands.md` 7.1). `OK`:
+    /// it is a part. Anything else is -> (kept, reason): `kept` 1 says that the
+    /// service holds the partition and has to be given its range with the
+    /// others' from here on, for it may be a part; with 0 it has let go of it.
+    /// `reason` is the place in `nacre_fs::join::REASONS` and one, or 0.
+    /// `READ_ONLY`: the pool takes no writes. Any other badge: `UNSUPPORTED`.
+    pub const JOIN: u32 = 44;
 }
 
 /// Bytes of a partition in the answer to [`op::PARTS`].

@@ -10,11 +10,34 @@ use crate::fs::Fs;
 use crate::rings::PartId;
 use crate::store::PartHere;
 
-const FULL: Error = Error::NotJoined("the volume has as many partitions as it can have");
-const SMALL: Error = Error::NotJoined("the partition is too small");
-const WAS: Error = Error::NotJoined("the partition was a part of this volume and may hold files of it");
-const HOLDS: Error = Error::NotJoined("the partition holds a volume, or what is left of one");
-const UNREAD: Error = Error::NotJoined("a block of the partition that every part needs does not read");
+/// Why a partition is not taken: every text that [`Error::NotJoined`] has. A
+/// program that cannot send a text sends its place here ([`reason`]).
+pub const REASONS: [&str; 8] = [
+    "the volume has as many partitions as it can have",
+    "the partition is too small",
+    "the partition was a part of this volume and may hold files of it",
+    "the partition holds a volume, or what is left of one",
+    "a block of the partition that every part needs does not read",
+    "the partition takes no writes that last",
+    "the volume has given out all its addresses",
+    "the partition is a part of this volume already, or a copy of one",
+];
+const FULL: Error = Error::NotJoined(REASONS[0]);
+const SMALL: Error = Error::NotJoined(REASONS[1]);
+const WAS: Error = Error::NotJoined(REASONS[2]);
+const HOLDS: Error = Error::NotJoined(REASONS[3]);
+const UNREAD: Error = Error::NotJoined(REASONS[4]);
+const NO_WRITES: Error = Error::NotJoined(REASONS[5]);
+const NO_ADDRESSES: Error = Error::NotJoined(REASONS[6]);
+const PART_ALREADY: Error = Error::NotJoined(REASONS[7]);
+
+/// The place in [`REASONS`] of what `error` says, if that is why it was refused.
+pub fn reason(error: &Error) -> Option<usize> {
+    match error {
+        Error::NotJoined(why) => REASONS.iter().position(|reason| reason == why),
+        _ => None,
+    }
+}
 
 /// Blocks of zeros written at once, and of a ring read at once.
 const PIECE: u64 = 16;
@@ -39,7 +62,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         let info = dev.info();
         if info.read_only || (info.volatile_cache && !info.flush) {
-            return Err(Error::NotJoined("the partition takes no writes that last"));
+            return Err(NO_WRITES);
         }
         if info.blocks < self.smallest_part {
             return Err(SMALL);
@@ -47,7 +70,7 @@ impl<D: BlockDevice> Fs<D> {
         let first = self.next_first();
         let geo = Geometry { first, ..Geometry::new(info.blocks).ok_or(SMALL)? };
         if first.saturating_add(info.blocks) > ADDRESS_END - 2 * UNIT {
-            return Err(Error::NotJoined("the volume has given out all its addresses"));
+            return Err(NO_ADDRESSES);
         }
         let earlier = self.examine(&mut dev, &geo)?;
         let id = earlier.unwrap_or(id);
@@ -79,7 +102,7 @@ impl<D: BlockDevice> Fs<D> {
                 Ok(label) if label.pool != self.label.pool => return Err(HOLDS),
                 Ok(label) => {
                     if self.parts().iter().any(|part| part.id == label.part) {
-                        return Err(Error::NotJoined("the partition is a part of this volume already, or a copy of one"));
+                        return Err(PART_ALREADY);
                     }
                     if label.blocks != geo.blocks || earlier.is_some_and(|id| id != label.part) {
                         return Err(WAS);
