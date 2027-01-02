@@ -406,7 +406,7 @@ impl Kept {
                         Err(e) => return went(e),
                     }
                 }
-                match fs.move_some(Slice { blocks: 16, pieces: 4 }) {
+                match fs.move_some(Slice { blocks: 7, pieces: 4 }) {
                     Ok(Moving::More) => {}
                     Ok(Moving::Done) => break,
                     Ok(other) => return Err(format!("{other:?}")),
@@ -722,30 +722,55 @@ two_openings_of_several_parts! {
     write_write: [3, 31];
 }
 
+/// Older versions go and new ones come until much lies on the partition with the
+/// number `which`, and that one is to leave.
+fn holding(base: &mut Kept, which: usize) {
+    let (id, holds) = base.run(None, |kept, drive| {
+        let mut fs = open(drive).unwrap();
+        let id = fs.parts()[which].id;
+        for _ in 0..60 {
+            if fs.room_to_separate(&id).unwrap().holds > 70 {
+                break;
+            }
+            let commits: Vec<u64> = fs.commits().unwrap().iter().map(|commit| commit.sequence).collect();
+            for &commit in &commits[..commits.len().saturating_sub(4)] {
+                fs.drop_commit(commit).unwrap();
+            }
+            kept.byte += 1;
+            write(&mut fs, 31, kept.byte).unwrap();
+        }
+        (id, fs.room_to_separate(&id).unwrap().holds)
+    });
+    assert!(holds > 70, "partition {which} holds {holds} blocks");
+    base.allowed = BTreeSet::from([[base.byte; FILES]]);
+    base.leaves = Some(id);
+}
+
+fn a_partition_leaves(shape: Shape, which: usize, fua: bool) {
+    let mut base = Kept::new(shape, fua);
+    holding(&mut base, which);
+    cut_anywhere(&base, &format!("{shape:?}, {which} leaves, FUA {fua}"));
+}
+
 /// A partition leaves the volume while a program writes. The machine stops at
 /// each write and flush of that, each partition losing its own writes or all on
 /// one drive. Every file is there; then the move goes on to its end, or is
 /// stopped a second time and then goes on, or the partition stays.
 ///
 /// As [`two_openings`], it takes each `n`-th place from `k` on.
-fn a_partition_leaves(shape: Shape, which: usize, fua: bool) {
+fn cut_anywhere(base: &Kept, name: &str) {
     let part = std::env::var("NACRE_FS_PART").ok().map(|part| {
         let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
         (k.parse().unwrap(), n.parse().unwrap())
     });
-    let (k, n): (u64, u64) = part.unwrap_or((0, if short() { 41 } else { 7 }));
-    let mut base = Kept::new(shape, fua);
-    base.leaves = Some({
-        let drive = RefCell::new(base.drive.clone());
-        open(&drive).unwrap().parts()[which].id
-    });
+    let (k, n): (u64, u64) = part.unwrap_or((0, if short() { 59 } else { 11 }));
     let (mut cuts, mut ops) = (0, 0);
     let mut done = base.clone();
     assert!(done.moving(None, None).unwrap());
     let all = done.drive.ops;
     for at in (k..all).step_by(n as usize) {
         for (written, mask) in [(true, u64::MAX), (false, 0), (true, mix(at))] {
-            let context = |e: String| format!("{shape:?}, {which} leaves, FUA {fua}, stopped at {at} of {all} ({written}, {mask:#x}): {e}");
+            let context = |e: String| format!("{name}, stopped at {at} of {all} ({written}, {mask:#x}): {e}");
             let mut run = base.clone();
             assert!(!run.moving(Some(Fault::Stop { at, done: written, mask }), None).map_err(context).unwrap());
             let goes_on = |mut from: Kept, what: &str| {
@@ -778,14 +803,14 @@ fn a_partition_leaves(shape: Shape, which: usize, fua: bool) {
             }
         }
     }
-    println!("{cuts} cuts in a move of {all} writes and flushes, {ops} after them: {shape:?}, {which} leaves, FUA {fua}, part {k}/{n}");
+    println!("{cuts} cuts in a move of {all} writes and flushes, {ops} after them: {name}, part {k}/{n}");
     assert!(cuts > 100, "{cuts}");
 }
 
 mod a_partition_leaves_wherever_it_is_cut {
     use super::*;
     const FIRST: Shape = Shape { sizes: &[300, 1500], together: false };
-    const SECOND: Shape = Shape { sizes: &[1500, 300], together: false };
+    const SECOND: Shape = Shape { sizes: &[900, 400], together: false };
 
     #[test]
     fn the_first() {
@@ -802,6 +827,25 @@ mod a_partition_leaves_wherever_it_is_cut {
     #[test]
     fn one_of_three() {
         a_partition_leaves(Shape { sizes: &[500, 300, 1200], together: false }, 1, false);
+    }
+    /// What the one that leaves holds was moved there from another that has left,
+    /// so that the same blocks are moved twice.
+    #[test]
+    fn the_second_after_the_first() {
+        let mut base = Kept::new(Shape { sizes: &[300, 800], together: false }, false);
+        holding(&mut base, 0);
+        assert!(base.moving(None, None).unwrap());
+        base.drive.disks.remove(0);
+        base.drive.disks.push(Disk { medium: vec![0; 1500 * BLOCK], ..Disk::default() });
+        assert_eq!(base.joining(None).unwrap(), Some(true));
+        let moved = base.run(None, |_, drive| {
+            let mut fs = open(drive).unwrap();
+            let first = fs.parts()[0];
+            (fs.check().unwrap().moved_blocks, first.id, first.held)
+        });
+        assert!(moved.0 > 60 && moved.2 == 0, "{moved:?}");
+        base.leaves = Some(moved.1);
+        cut_anywhere(&base, "twice");
     }
 }
 
