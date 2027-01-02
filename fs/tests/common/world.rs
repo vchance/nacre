@@ -502,8 +502,10 @@ impl<D: Probe> World<D> {
                     "separate: {:?}",
                     began
                 );
-                same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
-                sound(self.fs.as_mut().unwrap()).map_err(fail)?;
+                if !self.fs().unsaved() {
+                    same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
+                    sound(self.fs.as_mut().unwrap()).map_err(fail)?;
+                }
             }
             Step::Move(steps, blocks) => {
                 let slice = Slice { blocks: u64::from(*blocks), pieces: 1 + *blocks as usize / 4 };

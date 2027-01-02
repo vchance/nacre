@@ -75,11 +75,14 @@ fn two() -> Fs<MemDevice> {
         put(&mut fs, &format!("f{n}"), &pattern(n, 9000 * (n as usize + 1))).unwrap();
     }
     // The free space is used in turn: after this the rest goes on both parts.
-    put(&mut fs, "large", &pattern(99, 1_300_000)).unwrap();
-    let (root, large) = (fs.root(), fs.head());
-    with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, "large")).unwrap();
-    fs.drop_commit(large).unwrap();
-    fs.checkpoint().unwrap();
+    let root = fs.root();
+    for _ in 0..9 {
+        put(&mut fs, "large", &pattern(99, 200_000)).unwrap();
+        let large = fs.head();
+        with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, "large")).unwrap();
+        fs.drop_commit(large).unwrap();
+        fs.checkpoint().unwrap();
+    }
     join(&mut fs, MemDevice::new(900), 2);
     for round in 0..4 {
         for n in 0..6 {
