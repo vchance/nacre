@@ -4387,7 +4387,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         // A `REVOKE` stops where it is: nothing is left to do or to hold.
         match work {
-            Some(Work::Destroy(budget)) => self.release(budget),
+            Some(Work::Destroy(budget, _)) => self.release(budget),
             _ => {}
         }
         if let Some(paid) = paid {

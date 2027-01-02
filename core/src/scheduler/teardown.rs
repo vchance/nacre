@@ -9,9 +9,10 @@
 //! device a domain of the subtree made; destroy one object, deepest budget
 //! first, or unmap a hold's pages of one mapping of it; free a hold's pages
 //! of memory a budget of the subtree has **being freed** (`object.rs`), which
-//! comes before the budget itself can go. Nothing is remembered between steps but
-//! the budget's `dying` mark: each step looks at what is left, so any holder of
-//! `DESTROY` can carry on from where another stopped, and two can work at once.
+//! comes before the budget itself can go. Between steps the budget remembers its
+//! `dying` mark and the thread how far its pass over the domains and threads has
+//! come (`Sweep`), and no more: any holder of `DESTROY` can carry on from where
+//! another stopped, with a pass of its own, and two can work at once.
 //! An `ALLOCATE` whose core is zeroing frames with no lock held cannot be taken
 //! by a step: it is marked, and the `DESTROY` waits as for a running thread
 //! (`allocate`).
@@ -66,11 +67,42 @@ use mapping::{Drops, Freeing, MapWork, RegionWork};
 pub const DEAD_BATCH: usize = if cfg!(loom) { 1 } else { 64 };
 const PORTS_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
+/// How many domains one hold of a `DESTROY` looks at, each with the budgets
+/// above its own; and how many threads, and as many again for what they are
+/// allocating.
+const DOMAINS_BATCH: usize = 16;
+const THREADS_BATCH: usize = 64;
+
+/// How far a `DESTROY` has come with looking for the domains, threads and
+/// allocations its budget pays for. One pass finds them all: nothing that a
+/// dying budget would pay for is made (`Objects::doomed`, `refuse_dying`), so
+/// none can appear behind it. It is one thread's: a `DESTROY` that another
+/// left half done begins with a pass of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sweep {
+    /// The next to look at: the domains, then the threads, then what each
+    /// thread allocates.
+    at: u16,
+    /// One that another core has to let go first was passed: after this pass
+    /// comes another.
+    waiting: bool,
+}
+
+impl Sweep {
+    const START: Sweep = Sweep { at: 0, waiting: false };
+    const THREADS: usize = MAX_DOMAINS;
+    const ALLOCATIONS: usize = Self::THREADS + MAX_THREADS;
+    const END: usize = Self::ALLOCATIONS + MAX_THREADS;
+    /// Nothing is left but what the worker itself needs.
+    const DONE: Sweep = Sweep { at: Self::END as u16, waiting: false };
+}
+
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Work {
-    Destroy(ObjectId),
+    /// A `DESTROY`, and how far its look for what runs on the budget has come.
+    Destroy(ObjectId, Sweep),
     /// A `REVOKE`, which holds nothing (`revoke`).
     Revoke(Revocation),
     /// A `DELETE` of a capability with much mapped through it, which holds
@@ -117,6 +149,14 @@ enum Victim {
     Object(ObjectId),
     /// A budget with memory being freed: a step of that.
     Freeing(ObjectId),
+}
+
+/// The budgets the thread doing a `DESTROY` runs on itself: its domain's and
+/// its own. They go last.
+#[derive(Clone, Copy)]
+struct Needs {
+    domain: Option<ObjectId>,
+    thread: Option<ObjectId>,
 }
 
 /// How a step left things.
@@ -208,7 +248,7 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => return Err(status::NOT_PERMITTED),
         }
         self.g.objects.hold(budget);
-        self.s.thread(t).work = Some(Work::Destroy(budget));
+        self.s.thread(t).work = Some(Work::Destroy(budget, Sweep::START));
         self.s.working.fetch_or(1 << t, Relaxed);
         Ok(self.advance(t))
     }
@@ -223,8 +263,8 @@ impl<H: Host> Locked<'_, '_, H> {
             return Flow::Blocked;
         }
         let work = s.thread(t).work;
-        let root = match work {
-            Some(Work::Destroy(root)) => root,
+        let (root, mut sweep) = match work {
+            Some(Work::Destroy(root, sweep)) => (root, sweep),
             Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
             Some(Work::Delete(deletion)) => return self.continue_delete(t, deletion),
             Some(Work::Allocate) => unreachable!("an ALLOCATE's steps are not taken here"),
@@ -243,7 +283,11 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => return self.answered(t),
         };
         s.metrics.teardown_step();
-        let step = self.teardown_step(Some(t), root);
+        let step = self.teardown_step(Some(t), root, &mut sweep);
+        // Not if the step was the last: then it is `Work::Done`.
+        if let Some(Work::Destroy(_, kept)) = &mut s.thread(t).work {
+            *kept = sweep;
+        }
         match step {
             Step::More => Flow::Working(false),
             Step::Wait => Flow::Working(true),
@@ -267,7 +311,7 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             Step::OwnThread => {
                 self.release_payer(t);
-                while self.teardown_step(Some(t), root) == Step::More {
+                while self.teardown_step(Some(t), root, &mut { Sweep::DONE }) == Step::More {
                     s.metrics.teardown_step();
                 }
                 // As `THREAD_EXIT`, which ends the domain if it was its last.
@@ -299,16 +343,17 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.tree.stop_closing(t);
         self.s.working.fetch_and(!(1 << t), Relaxed);
         match work {
-            Some(Work::Destroy(budget)) => self.release(budget),
+            Some(Work::Destroy(budget, _)) => self.release(budget),
             _ => {}
         }
     }
 
     /// The rest of a `DESTROY` of `root` whose caller has ended: what is left
     /// when only the caller's domain kept it from finishing, a domain object
-    /// and the budgets above it, at most about 17 objects.
+    /// and the budgets above it, at most about 17 objects. All in this hold, so
+    /// without another pass over the domains and threads.
     pub(super) fn finish_teardown(&mut self, root: ObjectId) {
-        while self.teardown_step(None, root) == Step::More {
+        while self.teardown_step(None, root, &mut { Sweep::DONE }) == Step::More {
             self.s.metrics.teardown_step();
         }
     }
@@ -363,34 +408,45 @@ impl<H: Host> Locked<'_, '_, H> {
         Flow::Ran
     }
 
-    /// One step of destroying `root`, by thread `worker` if it is still there.
-    fn teardown_step(&mut self, worker: Option<usize>, root: ObjectId) -> Step {
+    /// Whether the budget of domain `d` is `root` or was split from it.
+    fn paid_within(&self, d: usize, root: ObjectId) -> bool {
+        let domain = self.g.domains[d].as_ref();
+        domain.is_some_and(|domain| self.g.objects.within(domain.budget, root))
+    }
+
+    /// Goes on with the pass over what runs on `root` and the budgets below
+    /// it: ends the next it finds, or takes a step of that, and leaves the
+    /// pass there, so that the next hold sees what became of it. None once the
+    /// pass is through.
+    fn sweep(&mut self, worker: Option<usize>, root: ObjectId, sweep: &mut Sweep) -> Option<Step> {
         let s = self.s;
-        if !matches!(self.g.objects.get(root), Some(Object::Budget { .. })) {
-            return Step::Done;
-        }
         let own = worker.map(|w| s.domain_of(w));
-        let doomed_domain = |g: &Global<H>, d: usize| {
-            g.domains[d]
-                .as_ref()
-                .is_some_and(|domain| g.objects.within(domain.budget, root))
-        };
         // Domains first, so that nothing of them runs while the rest goes.
         // One that is ending is freed a step at a time, once no core holds a
         // thread that ran its program.
-        let mut waiting = false;
-        for d in every_domain() {
-            if own == Some(d) || !doomed_domain(self.g, d) {
+        let mut looks = DOMAINS_BATCH;
+        while usize::from(sweep.at) < Sweep::THREADS {
+            if looks == 0 {
+                return Some(Step::More);
+            }
+            looks -= 1;
+            crate::tally::domains(1);
+            let d = usize::from(sweep.at);
+            if own == Some(d) || !self.paid_within(d, root) {
+                sweep.at += 1;
                 continue;
             }
             let running = self.g.domains[d].as_ref().is_some_and(|domain| !domain.ending);
             if running {
                 self.end(d, domain::how::ENDED, format_args!("destroyed with its budget"));
-                return Step::More;
+                return Some(Step::More);
             }
             match self.free_domain_step(d, &mut Drops::new(self.g.drop_step)) {
-                Freed::More | Freed::Done(None) => return Step::More,
-                Freed::Wait => waiting = true,
+                Freed::More | Freed::Done(None) => return Some(Step::More),
+                Freed::Wait => {
+                    sweep.waiting = true;
+                    sweep.at += 1;
+                }
                 // The domain's end held up a `DESTROY` whose caller is gone:
                 // of this budget or of one below it, which this one covers.
                 // (Not of one above: that one came to its caller's domain
@@ -399,15 +455,23 @@ impl<H: Host> Locked<'_, '_, H> {
                 Freed::Done(Some(other)) => {
                     debug_assert!(self.g.objects.within(other, root), "a larger DESTROY was held up");
                     self.release(other);
-                    return Step::More;
+                    return Some(Step::More);
                 }
             }
         }
         // Then threads paid for, in domains that stay; and the other threads of
         // the worker's domain, if it is to go.
-        let own_doomed = own.is_some_and(|d| doomed_domain(self.g, d));
-        for t in every_thread() {
+        let own_doomed = own.is_some_and(|d| self.paid_within(d, root));
+        let mut looks = THREADS_BATCH;
+        while usize::from(sweep.at) < Sweep::ALLOCATIONS {
+            if looks == 0 {
+                return Some(Step::More);
+            }
+            looks -= 1;
+            crate::tally::threads(1);
+            let t = usize::from(sweep.at) - Sweep::THREADS;
             if Some(t) == worker {
+                sweep.at += 1;
                 continue;
             }
             let (alive, dying, d, paid, frees) = {
@@ -419,21 +483,26 @@ impl<H: Host> Locked<'_, '_, H> {
                 || (own_doomed && own == Some(d));
             // A thread made to free a domain goes with that domain, which is
             // paid for as the thread is, by the steps above.
-            if !alive || !goes || frees {
-                continue;
+            let leaves = alive && goes && !frees;
+            if leaves && !dying {
+                self.stop_thread(t);
+                return Some(Step::More);
             }
-            if dying {
-                waiting = true;
-                continue;
-            }
-            self.stop_thread(t);
-            return Step::More;
+            sweep.waiting |= leaves;
+            sweep.at += 1;
         }
         // Then what is being made of memory it paid for, by threads that stay:
         // their next step finds nothing, and they are answered `GONE`. One
         // whose core is zeroing more frames cannot go until that core has
         // taken the lock again, which it does after at most one chunk.
-        for t in every_thread() {
+        let mut looks = THREADS_BATCH;
+        while usize::from(sweep.at) < Sweep::END {
+            if looks == 0 {
+                return Some(Step::More);
+            }
+            looks -= 1;
+            crate::tally::threads(1);
+            let t = usize::from(sweep.at) - Sweep::ALLOCATIONS;
             let paid = s
                 .making(t)
                 .allocation
@@ -441,10 +510,24 @@ impl<H: Host> Locked<'_, '_, H> {
                 .is_some_and(|a| self.g.objects.within(a.budget, root));
             if paid {
                 if self.cancel_allocation(t) {
-                    return Step::More;
+                    return Some(Step::More);
                 }
-                waiting = true;
+                sweep.waiting = true;
             }
+            sweep.at += 1;
+        }
+        None
+    }
+
+    /// One step of destroying `root`, by thread `worker` if it is still there,
+    /// whose pass over what runs on it has come to `sweep`.
+    fn teardown_step(&mut self, worker: Option<usize>, root: ObjectId, sweep: &mut Sweep) -> Step {
+        let s = self.s;
+        if !matches!(self.g.objects.get(root), Some(Object::Budget { .. })) {
+            return Step::Done;
+        }
+        if let Some(step) = self.sweep(worker, root, sweep) {
+            return step;
         }
         // Then the devices its domains made, which sit in the kernel's chunks.
         for slot in 0..DEVICE_SLOTS {
@@ -455,10 +538,21 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             }
         }
+        // What another core has to let go may still use the rest: look again.
+        if sweep.waiting {
+            *sweep = Sweep::START;
+            return Step::Wait;
+        }
+        #[cfg(all(test, not(loom)))]
+        self.check_sweep(worker, root);
         // Then the objects, the deepest budget's first; and what memory a
         // budget has being freed, a step of it (`Objects::free_step`): its
         // objects went before, but their pages go in steps.
-        match self.victim(root) {
+        let needs = Needs {
+            domain: worker.and_then(|w| self.g.domains[s.domain_of(w)].as_ref()).map(|d| d.budget),
+            thread: worker.and_then(|w| s.thread(w).budget),
+        };
+        match self.victim(root, needs) {
             Some(Victim::Object(object)) => {
                 self.destroy_object(object);
                 return Step::More;
@@ -469,24 +563,13 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             None => {}
         }
-        // Nothing can go until a domain or a thread has.
-        waiting |= every_domain().any(|d| own != Some(d) && doomed_domain(self.g, d));
-        if waiting {
-            return Step::Wait;
-        }
-        if own_doomed {
+        if needs.domain.is_some_and(|paid| self.g.objects.within(paid, root)) {
             return Step::OwnDomain;
         }
-        if worker.is_some_and(|w| {
-            let paid = s.thread(w).budget;
-            paid.is_some_and(|paid| self.g.objects.within(paid, root))
-        }) {
+        if needs.thread.is_some_and(|paid| self.g.objects.within(paid, root)) {
             return Step::OwnThread;
         }
-        assert!(
-            self.g.objects.children(root).next().is_none() && !self.held_up(root),
-            "teardown left something behind"
-        );
+        assert!(self.g.objects.children(root).next().is_none(), "teardown left something behind");
         self.destroy_object(root);
         // More capabilities name it than one hold makes dead.
         if self.g.objects.get(root).is_some() { Step::More } else { Step::Done }
@@ -494,15 +577,16 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// The first object `budget` or a budget below it paid for that can go now:
     /// not a domain object whose domain is still there, and a budget only when
-    /// it is empty, nothing runs on it and none of its memory is still being
-    /// freed; or such memory, of a budget that has nothing else left.
+    /// it is empty, the worker does not run on it and none of its memory is
+    /// still being freed; or such memory, of a budget that has nothing else
+    /// left. Nothing but the worker runs on any of them (`sweep`).
     /// Recursion is as deep as budgets are.
-    fn victim(&self, budget: ObjectId) -> Option<Victim> {
+    fn victim(&self, budget: ObjectId, needs: Needs) -> Option<Victim> {
         let objects = &self.g.objects;
         let found = objects.children(budget).find_map(|id| match objects.get(id)? {
-            Object::Budget { .. } => self.victim(id).or_else(|| {
-                (objects.children(id).next().is_none() && !self.held_up(id))
-                    .then_some(Victim::Object(id))
+            Object::Budget { .. } => self.victim(id, needs).or_else(|| {
+                let needed = needs.domain == Some(id) || needs.thread == Some(id);
+                (objects.children(id).next().is_none() && !needed).then_some(Victim::Object(id))
             }),
             &Object::Domain { slot, .. } => {
                 let held = self.g.domains[slot]
@@ -519,19 +603,27 @@ impl<H: Host> Locked<'_, '_, H> {
         })
     }
 
-    /// Whether a domain, thread or device still runs on `budget`.
-    fn held_up(&self, budget: ObjectId) -> bool {
-        every_domain().any(|d| self.g.domains[d].as_ref().is_some_and(|d| d.budget == budget))
-            || self
-                .g
-                .device_objects
-                .iter()
-                .any(|d| d.is_some_and(|(_, owner)| owner == budget))
-            || every_thread().any(|t| self.s.thread(t).budget == Some(budget))
-            || every_thread().any(|t| {
-                let making = self.s.making(t);
-                making.allocation.as_ref().is_some_and(|a| a.budget == budget)
-            })
+    /// The look at every domain, thread and device that each step took before
+    /// `Sweep`, as the reference: a pass that is through has left nothing but
+    /// what the worker needs.
+    #[cfg(all(test, not(loom)))]
+    fn check_sweep(&self, worker: Option<usize>, root: ObjectId) {
+        let _aside = crate::tally::Aside::new();
+        let own = worker.map(|w| self.s.domain_of(w));
+        let objects = &self.g.objects;
+        for d in (0..MAX_DOMAINS).filter(|&d| own != Some(d)) {
+            assert!(!self.paid_within(d, root), "the pass missed domain {d}");
+        }
+        for (_, owner) in self.g.device_objects.iter().flatten() {
+            assert!(!objects.within(*owner, root), "a device was left");
+        }
+        for t in (0..MAX_THREADS).filter(|&t| worker != Some(t)) {
+            let paid = self.s.thread(t).budget;
+            assert!(!paid.is_some_and(|paid| objects.within(paid, root)), "the pass missed thread {t}");
+            let making = self.s.making(t);
+            let pays = making.allocation.as_ref().map(|a| a.budget);
+            assert!(!pays.is_some_and(|paid| objects.within(paid, root)), "the pass missed what thread {t} makes");
+        }
     }
 
     /// Ends thread `t` as `THREAD_STOP` does, without waiting: at once if no
@@ -674,7 +766,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 for t in every_thread() {
                     let work = s.thread(t).work;
                     match work {
-                        Some(Work::Destroy(budget)) if budget == id => {
+                        Some(Work::Destroy(budget, _)) if budget == id => {
                             s.thread(t).work = Some(Work::Done);
                             self.release(id);
                         }

@@ -667,7 +667,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut n = 0;
         for t in every_thread() {
             let thread = self.s.thread(t);
-            if let (true, Some(Work::Destroy(root))) = (thread.alive, thread.work) {
+            if let (true, Some(Work::Destroy(root, _))) = (thread.alive, thread.work) {
                 roots[n] = Some(root);
                 n += 1;
             }
