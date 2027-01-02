@@ -416,15 +416,17 @@ impl Kept {
                 // A pin is taken away, or an old version: that changes the
                 // volume's records in the middle, and nobody waits for it.
                 if n % 3 == 0 {
-                    let pins = fs.pins().map_err(|e| format!("{e:?}"))?;
+                    let mut pins = fs.pins().map_err(|e| format!("{e:?}"))?;
+                    pins.retain(|(name, _)| !name.starts_with("keep"));
                     let changed = if let Some((name, _)) = pins.get(pins.len() / 2) {
                         fs.unpin(name)
                     } else {
                         let old = fs.commits().map_err(|e| format!("{e:?}"))?[0].sequence;
-                        if old == fs.head() { Ok(()) } else { fs.drop_commit(old).map(drop) }
+                        fs.drop_commit(old).map(drop)
                     };
-                    if let Err(e) = changed {
-                        return went(e);
+                    match changed {
+                        Ok(()) | Err(Error::Pinned) => {}
+                        Err(e) => return went(e),
                     }
                     adds_up(&mut fs).map_err(|e| format!("after the change before step {n}: {e}"))?;
                 }

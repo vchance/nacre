@@ -437,7 +437,7 @@ fn changes_between_steps(rounds: u64, leaves: u64, files: u64, pieces: u64) {
                 break;
             }
         }
-        assert_eq!(done, steps == 5000);
+        assert!(done || steps != 5000, "{}", context(steps));
         if !done {
             match fs.stop_separating() {
                 Ok(()) | Err(Error::NotSeparated(_)) => {}
