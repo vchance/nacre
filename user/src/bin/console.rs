@@ -801,6 +801,8 @@ impl State {
                 self.urgent = true;
             }
             Action::Pane { x, y, buttons, pressed } => self.mark(x, y, buttons, pressed),
+            // A press before the picture is there is on nothing yet.
+            Action::Space { .. } if desktop.awaits_space() => {}
             Action::Space { x, y } => desktop.space_event(Event::Pointer { x, y, buttons: pointer::LEFT }),
         }
     }
@@ -828,10 +830,11 @@ impl State {
     }
 
     /// Takes the arrow from where it is to `arrow`, putting back what it
-    /// covered.
+    /// covered. Before the space's picture is there nothing could be put back:
+    /// the arrow stays where it is until that comes.
     fn move_arrow(&mut self, arrow: Option<Arrow>) {
         let old = arrow_shown();
-        if old == arrow {
+        if old == arrow || self.desktop.as_ref().is_some_and(Desktop::awaits_space) {
             return;
         }
         set_arrow(arrow);
@@ -1392,11 +1395,23 @@ impl State {
                 return;
             }
             (Some(WindowRequest::Space { width, height }), Some(desktop)) => match caps[0] {
-                Some(memory) if desktop.take_space(memory, width, height) => {
-                    caps[0] = None;
-                    true
+                Some(memory) => {
+                    // The arrow goes to where the mouse is by now: the whole
+                    // copy and the line are drawn over the old one.
+                    let waited = desktop.awaits_space();
+                    if waited {
+                        set_arrow(self.mouse.arrow(self.screen.as_ref().map_or(0, |s| s.width)));
+                    }
+                    let taken = desktop.take_space(memory, width, height);
+                    if taken {
+                        caps[0] = None;
+                    }
+                    if waited {
+                        desktop.line();
+                    }
+                    taken
                 }
-                _ => false,
+                None => false,
             },
             // The copier looks, as for everything that is done.
             (Some(WindowRequest::Drawn), Some(desktop)) => desktop.face() == Face::Space,

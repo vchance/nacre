@@ -148,7 +148,7 @@ bounds except where the row or the text below says otherwise:
 |---|---|---|---|---|---|
 | Look up, insert, check free | own table | 1 | 1 | 1 | 1 |
 | `make_dead`: each object destroyed, places read (`teardown.rs:654`) | world | 512 | 1 024 | 2 048 | 4 096 |
-| `DELETE` of one capability: children relinked (`tree.rs`) | world | 1 615 | 2 127 | 3 151 | 5 199 |
+| `DELETE` of one capability: children relinked (`tree.rs`); since K2 of docs/plan-more-programs.md 128 a hold at any size | world | 1 615 | 2 127 | 3 151 | 5 199 |
 | A domain's end: relinks for all its places, in one of two holds (below) | world | 52 000 | 136 000 | 403 000 | 1 330 000 |
 | `detach_ending`: places read for DMA holders (`dma.rs:576-600`) | world | 544 | 1 088 | 2 176 | 4 352 |
 | Fault search: one search (`hopeful`), at worst | world | 0.56 M | 1.1 M | 2.2 M | 4.5 M |

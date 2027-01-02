@@ -408,8 +408,9 @@ fn check_after_the_commits_around_a_pin_are_dropped() {
 }
 
 /// One file of 4 KiB chunks, `chunks` long as far as it fits, and the rest of
-/// the pool filled with other files, whose names are answered.
-fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle, Vec<String>) {
+/// the pool filled with other files, whose names are answered. With `holes` every
+/// hundredth chunk is never written.
+fn long_file_in_a_full_pool(blocks: u64, chunks: u64, holes: bool) -> (Fs<MemDevice>, Handle, Vec<String>) {
     let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
     let root = fs.root();
     let mut txn = fs.begin();
@@ -418,8 +419,9 @@ fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle,
     let mut at = 0;
     while at < chunks {
         let n = (chunks - at).min(50);
+        let hole = u64::from(holes && at % APART == 0);
         let mut txn = fs.begin();
-        fs.write(&mut txn, &file, at * BLOCK as u64, &pattern(at, n as usize * BLOCK)).unwrap();
+        fs.write(&mut txn, &file, (at + hole) * BLOCK as u64, &pattern(at, (n - hole) as usize * BLOCK)).unwrap();
         if fs.commit(txn, Durability::Durable).is_err() {
             break;
         }
@@ -444,7 +446,7 @@ fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle,
 fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
     let pools: &[(u64, u64)] = &[(2048, 1500), (4096, 2000), (4096, 3000)];
     for &(blocks, chunks) in if common::short() { &pools[..1] } else { pools } {
-        let (mut fs, file, names) = long_file_in_a_full_pool(blocks, chunks);
+        let (mut fs, file, names) = long_file_in_a_full_pool(blocks, chunks, false);
         let size = fs.stat(None, &file).unwrap().size;
         for new in [size - BLOCK as u64, size + BLOCK as u64] {
             let mut txn = fs.begin();
@@ -461,6 +463,86 @@ fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
         remove(&mut fs, "long").unwrap_or_else(|e| panic!("{blocks}, {chunks}: the removal: {e:?}"));
         fs.checkpoint().unwrap();
         sound(&mut fs).unwrap_or_else(|e| panic!("{blocks}, {chunks}: {e}"));
+    }
+}
+
+/// From one chunk to the next that is changed: there is another leaf between them.
+const APART: u64 = 100;
+
+/// Commits that are not durable, each to a chunk in another leaf of the tree,
+/// where there is little room: the leaves are copied only when the checkpoint
+/// writes the chunks, and whoever lets such a commit in has to count them.
+/// Chunks that are written over, and chunks that were never there: those add
+/// items, and a full leaf splits. One commit for each, and one for all.
+#[test]
+fn commits_to_many_leaves_leave_room_for_their_checkpoint() {
+    let (blocks, chunks) = if common::short() { (4096, 2800) } else { (8192, 6000) };
+    for (holes, each) in [(false, 1), (true, 1), (false, 1000), (true, 1000)] {
+        let (full, file, names) = long_file_in_a_full_pool(blocks, chunks, holes);
+        let mut fs = again(&full);
+        let size = fs.stat(None, &file).unwrap().size / BLOCK as u64;
+        let places: Vec<u64> = (0..size).step_by(APART as usize).collect();
+        let mut let_in = 0;
+        for gone in 0..=names.len() {
+            let mut fs = again(&full);
+            for name in names.iter().rev().take(gone) {
+                remove(&mut fs, name).unwrap();
+            }
+            let context = format!("holes {holes}, {each} in a commit, {gone} files gone, {} free", fs.info().free_blocks);
+            let mut done = 0;
+            for some in places.chunks(each) {
+                let mut txn = fs.begin();
+                for &at in some {
+                    fs.write(&mut txn, &file, at * BLOCK as u64, &pattern(at + 7, BLOCK)).unwrap();
+                }
+                match fs.commit(txn, Durability::Atomic) {
+                    Ok(_) => done += some.len(),
+                    Err(Error::NoSpace) => break,
+                    Err(error) => panic!("{context}: after {done}: {error:?}"),
+                }
+            }
+            fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint of {done} changes: {e:?}"));
+            let mut fs = again(&fs);
+            for &at in &places[..done] {
+                assert!(fs.read(None, &file, at * BLOCK as u64, BLOCK).unwrap() == pattern(at + 7, BLOCK), "{context}: {at}, {done} changed");
+            }
+            sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+            let_in = let_in.max(done);
+        }
+        assert!(let_in == places.len(), "holes {holes}: {let_in} of {}", places.len());
+    }
+}
+
+/// What a commit that is not durable costs, where there is room: 4 KiB written
+/// over, each in another place of a large file, and 4 KiB at the end of one.
+/// The best of some rounds, the checkpoints not counted.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_small_commit_costs() {
+    let mut fs = Fs::format(MemDevice::new(40_000), options()).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+    fs.write(&mut txn, &file, 0, &pattern(1, 8000 * BLOCK)).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    let data = pattern(2, BLOCK);
+    for (what, apart) in [("over", 97), ("at the end", 0)] {
+        let mut best = u128::MAX;
+        for round in 0..12 {
+            let start = std::time::Instant::now();
+            for n in 0..256 {
+                let at = if apart == 0 { fs.stat(None, &file).unwrap().size } else { (n * apart + round) % 8000 * BLOCK as u64 };
+                let mut txn = fs.begin();
+                fs.write(&mut txn, &file, at, &data).unwrap();
+                fs.commit(txn, Durability::Atomic).unwrap();
+            }
+            best = best.min(start.elapsed().as_nanos() / 256);
+            let start = std::time::Instant::now();
+            fs.checkpoint().unwrap();
+            if round == 11 {
+                println!("4 KiB {what}: {best} ns a commit at best; the checkpoint of 256: {} ns", start.elapsed().as_nanos());
+            }
+        }
     }
 }
 

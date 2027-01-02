@@ -8024,6 +8024,12 @@ def desk_space_session(screen):
     old = ["then|garden.txt", "then|gone", "then|ideas.txt"]
     key("ret")
     save_png(screen.space([*there, "was|notes|2", *old], "ru"), stem + "-stage6-lifted.png")
+    # So does leaving, however soon the person is back.
+    key("ctrl-bracket_right")
+    key("ctrl-bracket_right")
+    screen.space(there, "ru")
+    key("ret")
+    screen.space([*there, "was|notes|2", *old], "ru")
     key("left")
     screen.space(there, "rul")
     key("ret")
@@ -15731,7 +15737,15 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-                problems += flat_places(places)
+                # A served stick holds one place more than an empty drive whose driver waits: the supervisor's capability to call the
+                # stick's reader (`Saver::calls`), from the reader's start until its end. So a report made with no reader running (the
+                # keyboard typing again beside an empty drive) says one more, rightly. What has to come back is what is said as a stick
+                # is served; the first number, before any stick, is left as it is and `flat_places` drops it. The boot with the faults
+                # serves too few sticks to be judged so, and has no such drive: it is judged by all its reports, as before.
+                served = re.findall(r"the stick is served[^\n]*\n(?:(?!root: usb: \d+ slots)[^\n]*\n){0,4}?root: usb: (\d+) slots are free, (\d+) at the least", text)
+                if not crash and len(served) < 4:
+                    problems.append(f"too few of the free places said as a stick is served: {served}")
+                problems += flat_places(places if crash else places[:1] + served)
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):

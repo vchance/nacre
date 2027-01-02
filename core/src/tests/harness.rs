@@ -557,6 +557,64 @@ impl Rig {
         }
     }
 
+    /// A second thread in the domain of `p`, running on core 1: `p`'s
+    /// capability to it, and its slot.
+    pub fn second_thread(&mut self, p: usize) -> (u64, usize) {
+        let budget = crate::scheduler::BUDGET_SLOT as u64;
+        let cap = self.ok(p, call::THREAD_CREATE, [budget, crate::scheduler::NO_SLOT, 0, 0])[1];
+        let base = USER_BASE as u64;
+        self.ok(p, call::THREAD_START, [cap, base, base + (1 << 24), 5]);
+        let object = self.object_in(p, cap).expect("just made");
+        let t = match self.scheduler.global().objects.get(object) {
+            Some(&Object::Thread { slot, .. }) => slot,
+            _ => panic!("not a thread"),
+        };
+        let run = self.world.take_run(self.scheduler.id(t)).expect("queued by the start");
+        assert!(self.scheduler.admit(run.id(), 1).is_some());
+        (cap, t)
+    }
+
+    /// Thread `thread` of `p`'s domain (`second_thread`) deletes `slot`, which
+    /// takes more than one hold, and is stopped after the first. `look` runs
+    /// between the two. Nobody carries on.
+    pub fn delete_and_stop(
+        &mut self,
+        p: usize,
+        (cap, thread): (u64, usize),
+        slot: u64,
+        look: impl FnOnce(&mut Self),
+    ) {
+        self.paused = true;
+        self.core = 1;
+        assert_eq!(self.call(thread, call::DELETE, [slot, 0, 0, 0]), Outcome::Blocked);
+        self.core = 0;
+        self.check();
+        look(self);
+        let id = self.scheduler.id(thread);
+        assert_eq!(self.call(p, call::THREAD_STOP, [cap, 0, 0, 0]), Outcome::Blocked);
+        self.scheduler.interrupted(id);
+        self.collect();
+        assert_eq!(self.woken(p), Some([status::OK, 0, 0]));
+        self.paused = false;
+        assert!(self.object_in(p, slot).is_some(), "nobody carries on");
+        self.check();
+    }
+
+    /// Derives more from `slot` of `p` than one hold of a `DELETE` hands up,
+    /// into the tables of three other programs, which are returned with the
+    /// slots they got.
+    pub fn derive_many(&mut self, p: usize, slot: u64, keep: Rights) -> Vec<(usize, Vec<u64>)> {
+        let from = self.domain(p);
+        let others = (0..3).map(|_| {
+            let budget = self.budget(300);
+            let q = self.spawn(&[], budget);
+            let to = self.domain(q);
+            let given = (0..50).map(|_| self.scheduler.give(from, slot, to, keep));
+            (q, given.collect::<Vec<u64>>())
+        });
+        others.collect()
+    }
+
     /// Whether some process waits with a deadline.
     pub fn has_deadlines(&self) -> bool {
         self.scheduler.has_deadlines()
