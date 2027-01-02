@@ -21,7 +21,9 @@ fuzz_target!(|data: &[u8]| {
 
 /// A hostile mouse's reports through to the console's pointer
 /// (docs/design-ui.md, stage 5): the arrow stays on the screen, a program is
-/// told only of places inside its window, and only a press chooses one.
+/// told only of places inside its window, and only a press chooses one. The
+/// space comes and goes under it too: there a press is the shell's, by its
+/// place, and nothing else is anybody's.
 fn pointer(data: &[u8]) {
     use console::pointer::{Action, Layout, Mouse};
     use console::protocol::Pointer;
@@ -32,11 +34,19 @@ fn pointer(data: &[u8]) {
     let line = console::bar::height(width);
     let area = 400 + usize::from(*size) * 4;
     let numbers = [1, 2, 3, 4, 5, 6, 7, 8];
-    let (mut mouse, mut held) = (Mouse::new(), false);
+    let (mut mouse, mut held, mut was_space) = (Mouse::new(), false, false);
     for (n, bytes) in rest.chunks(4).enumerate() {
-        // Windows come and go under the pointer.
-        let windows = &numbers[..(usize::from(*count) + n / 7) % 9];
-        let layout = Layout { width, area, line, windows };
+        // The face changes under the pointer, as the key changes it: what is
+        // held then is let go.
+        let space = bytes[0] & 0x80 != 0 && (usize::from(*count >> 4) + n / 3) % 3 == 0;
+        if space != was_space {
+            mouse.let_go();
+            was_space = space;
+        }
+        // Windows come and go under the pointer; the space has none.
+        let shown = if space { 0 } else { (usize::from(*count) + n / 7) % 9 };
+        let windows = &numbers[..shown];
+        let layout = Layout { width, area, line, windows, space };
         let Some(motion) = nacre_usb::hid::mouse_report(bytes) else {
             continue;
         };
@@ -52,13 +62,17 @@ fn pointer(data: &[u8]) {
         held = !report.gone && report.buttons != 0;
         for action in mouse.report(report, &layout).into_iter().flatten() {
             match action {
-                Action::Focus(_) => assert!(pressed),
+                Action::Focus(_) => assert!(pressed && !space),
                 Action::Tell { number, x, y, .. } => {
-                    assert!(windows.contains(&number));
+                    assert!(!space && windows.contains(&number));
                     assert!(usize::from(x) < width && usize::from(y) < area);
                 }
-                Action::Swap(a, b) => assert!(a != b && windows.contains(&a) && windows.contains(&b)),
-                Action::Pane { x, .. } => assert!(x < width),
+                Action::Swap(a, b) => assert!(!space && a != b && windows.contains(&a) && windows.contains(&b)),
+                Action::Pane { x, .. } => assert!(!space && x < width),
+                Action::Space { x, y } => {
+                    assert!(space && pressed && report.buttons & 1 != 0);
+                    assert!(usize::from(x) < width && usize::from(y) < area);
+                }
             }
         }
         if let Some(arrow) = mouse.arrow(width) {

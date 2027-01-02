@@ -397,6 +397,7 @@ fn outcome(failed: Failed, changes: bool) -> Outcome {
     match failed.why.status(changes) {
         Status::Gone => Outcome::Dead,
         Status::Medium(_) => Outcome::Medium,
+        Status::Failed => Outcome::Failed,
         Status::Unsupported => Outcome::Unsupported,
         _ => Outcome::Invalid,
     }

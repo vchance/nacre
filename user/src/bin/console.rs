@@ -1220,6 +1220,9 @@ impl State {
                 if let (true, Focus::Window(_)) = (work, focus) {
                     held[..len].chunks(window::KEY).for_each(|piece| desktop.send(Event::key(piece)));
                 } else if text {
+                    // Pasted onto the line as if typed: a question waits for
+                    // its end too.
+                    self.question.line(&held[..len]);
                     held[..len].iter().for_each(|&b| self.typed(b, true));
                 }
             }
@@ -1549,6 +1552,14 @@ impl State {
                     self.reap();
                 }
                 let waits = self.protocol(&protocol, cap, from);
+                // The keys a raw program read were no line: once the mode is
+                // changed or the program has ended, and the editor holds
+                // nothing, no line holds a question back. One typed ahead in
+                // line mode stays.
+                if matches!(decoded, Ok(Request::Mode(_) | Request::Reset)) && !self.console.is_editing() {
+                    self.question.line_over();
+                    self.ask_tick();
+                }
                 if waits {
                     self.reader_lent = badge != 0;
                 }

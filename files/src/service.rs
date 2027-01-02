@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
+use nacre_fs::{BlockDevice, DeviceError, Durability, Error, FileFlags, Fs, Handle, Kind, Listed, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
 use abi::time::{source, standing};
 use nacre_fs::format::{TimeKind, TimeSaid};
 
@@ -257,8 +257,14 @@ fn entry_state(error: Error) -> Option<u32> {
     match error {
         Error::NotFound => Some(status::REMOVED),
         Error::Corrupt(_) | Error::Mismatch(_) | Error::Denied => Some(status_of(error)),
+        _ if unread(error) => Some(status::CORRUPT),
         _ => None,
     }
+}
+
+/// A block that does not read, on a device that answers.
+const fn unread(error: Error) -> bool {
+    matches!(error, Error::Device(DeviceError::Medium(_)))
 }
 
 /// The protocol's word for one of the core's errors.
@@ -1473,11 +1479,19 @@ impl<D: BlockDevice + Clone> Service<D> {
                 self.bound_pool();
                 Joined::Done
             }
-            Err(_) if holds && self.fs.as_ref().is_some_and(|fs| !self.detached && fs.parts().len() > parts) => Joined::Done,
+            // The pool was opened again and has it. That root was only read: it
+            // may be one that the drive gave up with a flush that failed, and
+            // another has to be written before this is said.
+            Err(_) if holds && self.more_parts(parts) && self.make_durable() && self.more_parts(parts) => Joined::Done,
             Err(_) if holds => Joined::Unknown,
             Err(_) if failed => Joined::Failed,
             Err(error) => nacre_fs::join::reason(&error).map_or(Joined::Failed, Joined::Refused),
         }
+    }
+
+    /// Whether the pool is open and has more than `parts` parts.
+    fn more_parts(&self, parts: usize) -> bool {
+        !self.detached && self.fs.as_ref().is_some_and(|fs| fs.parts().len() > parts)
     }
 
     /// A parked request of an opening of the pool that is gone: what it did is
@@ -1592,8 +1606,12 @@ impl<D: BlockDevice + Clone> Service<D> {
         // Before the pool is looked at again: it may be dropped for a reopen.
         let target = self.fs.as_ref().and_then(|fs| fs.commit_target());
         // A read does not go through `mutate`, so a device error there has
-        // not failed the pool yet. It takes the same path as a failed write.
-        if matches!(result, Err(Stop::Fs(Error::Device(_)))) {
+        // not failed the pool yet. It takes the same path as a failed write,
+        // but for a block that does not read: that is damage of what it
+        // holds, and nothing in memory is half done for it. Where a change
+        // met it, or a write that the read handed over failed, the core has
+        // failed the pool itself.
+        if matches!(result, Err(Stop::Fs(error @ Error::Device(_))) if !unread(error)) {
             if let Some(fs) = self.fs.as_mut() {
                 fs.fail();
             }
@@ -1629,6 +1647,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Submitted::Parked
             }
             Err(Stop::Status(status)) => fail(status),
+            // The pool stands, or the lines above had answered.
+            Err(Stop::Fs(error)) if unread(error) => fail(status::CORRUPT),
             Err(Stop::Fs(error)) => fail(status_of(error)),
         }
     }
@@ -2339,5 +2359,10 @@ mod entry_tests {
         assert_eq!(entry_state(Error::Corrupt("x")), Some(status::CORRUPT));
         assert_eq!(entry_state(Error::Denied), Some(status::DENIED));
         assert_eq!(entry_state(Error::Failed), None);
+        // One block that does not read is that entry's; a drive that does
+        // not answer is the pool's.
+        assert_eq!(entry_state(Error::Device(DeviceError::Medium(7))), Some(status::CORRUPT));
+        assert_eq!(entry_state(Error::Device(DeviceError::Timeout)), None);
+        assert_eq!(entry_state(Error::Device(DeviceError::Gone)), None);
     }
 }

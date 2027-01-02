@@ -362,7 +362,11 @@ impl Stick {
                     self.given_up = true;
                     return Outcome::Dead;
                 }
-                return outcome(error);
+                // Passing trouble is not told as a block that does not read.
+                return match outcome(error) {
+                    Outcome::Medium if !error.unread() => Outcome::Failed,
+                    other => other,
+                };
             }
             // SAFETY: the bytes just read, this program's own.
             if unsafe { buffer.copy_out(offset + done as u64, bounce.as_ptr(), length) }.is_err() {

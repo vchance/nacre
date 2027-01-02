@@ -6239,7 +6239,9 @@ def run_usb(machine, name, log, timeout):
             net = [d for d in first if d[3] == "0525:a4a2"]
             if not net or left != (net[0][0], net[0][1]):
                 problems.append(f"the adapter pulled was {net}, the list lost {left}")
-            if not any(d[5] == "not served, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
+            # A boot mouse is something that is served, on a named port: this
+            # kernel names none, so it is listed as the keyboard is.
+            if not any(d[5] == "port not named, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
                        for d in every[4:]):
                 problems.append("the mouse plugged in is not listed")
             settled = until(idle, 3)
@@ -7239,6 +7241,10 @@ def run_driver_giveup(machine, name, log, timeout):
         "nvme: shutdown-only start: flushed, and the drive reports shutdown complete; of writes before this start it knows nothing",
         "all programs done, kernel still running",
     ) if line not in text]
+    # This boot expects a `WRONG` of the client, and not the one about its stack.
+    deep = re.search(r"^files: WRONG, .* of the client's stack used.*$", text, re.MULTILINE)
+    if deep:
+        problems.append(f"saw '{deep.group(0)}'")
     served = len(re.findall(r"^nvme: serving$", text, re.MULTILINE))
     if served != 6:
         problems.append(f"the driver served {served} times, wanted 6")
@@ -21083,6 +21089,78 @@ def run_undo_cases(machine, name, log, timeout):
                       {"LUA": lua_elf(), "CHECK": startcheck_elf(), "ONE": one, "OTHER": other})
 
 
+def full_bad_block_machine():
+    return dict(full_nvme_machine("x86-full-shell-bad-block", "full", "bad-block",
+                                  "one sector of one file does not read: that file says so each time it is asked for, and "
+                                  "the volume goes on, takes changes and keeps them"), runner=run_bad_block)
+
+
+def run_bad_block(machine, name, log, timeout):
+    """A boot that writes the files, one in which a sector of one of them does not read, and one on the whole disk."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    fill = random.Random(20270106).randbytes(1 << 20)
+    opened = r"files: opened a pool .* sessions at most.*$"
+    damaged = "what is on the disk is damaged"
+    texts, problems = [], []
+
+    def files(b):
+        b.until(opened)
+        b.answered("write keep held", "wrote 5 bytes")
+        long_line(b, "copy VOLUME-0000:FILL.BIN lost", "copied ")
+        b.answered("off", OFF_SAFE)
+
+    def unread(b):
+        b.until(opened)
+        # No change between them: a pool that is opened again twice before a checkpoint takes no writes from then on.
+        for _ in range(3):
+            b.answered("copy lost again", damaged)
+        b.answered("show keep", "\nheld")
+        b.answered("write later too", "wrote 4 bytes")
+        b.answered("copy lost again", damaged)
+        b.answered("show later", "\ntoo")
+        b.answered("remove lost", "removed")
+        b.answered("write last one", "wrote 4 bytes")
+        b.answered("off", OFF_SAFE)
+
+    def after(b):
+        b.until(opened)
+        b.answered("show keep", "\nheld")
+        b.answered("show later", "\ntoo")
+        b.answered("show last", "\none")
+        b.answered("show lost", "no such file or folder")
+
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    for step, script in (("the files", files), ("a sector does not read", unread), ("afterwards", after)):
+        file = disk
+        if script is unread:
+            with open(disk, "rb") as f:
+                at = f.read().find(fill[8192:12288])
+            if at < 0 or at % 512:
+                problems.append(f"the file is not found on the disk: {at}")
+                break
+            with open(f"{disk}.rules", "w") as f:
+                f.write(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{at // 512}"\nonce = "off"\n')
+            file = f"blkdebug:{disk}.rules:{disk}"
+        virtio = ("disk", file, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script, more_files={"FILL.BIN": fill})
+        except OSError as error:
+            problems.append(f"{step}: {error}")
+            said = log_text(log)
+        texts.append(f"===== {step} =====\n{said}")
+        if PANIC.search(said):
+            problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+        problems += [f"{step}: {p}" for p in host_check(disk)]
+        if problems:
+            break
+    if not problems:
+        os.remove(disk)
+        os.remove(f"{disk}.rules")
+    return "\n".join(texts), problems
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -21816,7 +21894,11 @@ def run_full_volumes_run(machine, name, log, timeout):
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
 SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
-SAVE_USBROOT_PLACES = 28  # 29 before a reader's endpoint of its own took a place
+# 29, then 28 with a reader's endpoint of its own, then 27 with the capability the
+# supervisor asks the console with (`SUPERVISOR_ASK`). It is the fewest free at any
+# moment of the run: `rt::slots` counts it at every slot taken. It stays there
+# however often the sticks change, and the table has 64.
+SAVE_USBROOT_PLACES = 27
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
@@ -22459,6 +22541,7 @@ def full_machines():
         *full_undo_machines(),
         *full_join_machines(),
         *full_separate_machines(),
+        full_bad_block_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
