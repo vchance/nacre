@@ -173,6 +173,9 @@ question instead, type nothing and tell the maintainers. Then unmount it (`disku
 `pearl/NACRE.CFG` is the options file the laptop's earlier sticks use (it is put at `EFI/BOOT/NACRE.CFG`, where the kernel reads it: an earlier revision of
 this program put it at the top of the boot volume, where nothing reads it). `pearl/files` is a folder of a few small files to read back.
 
+The boot partition of the stick it makes is labelled **PEARLBOOT** (the label of a FAT volume is 11 characters at the most, upper case), so that it is not
+taken on the Mac for the everyday `NACRE` stick; the Pearl partition is named `PEARL`, and the volume in it `pearl` (its label when Nacre lists it).
+
 What the program refuses, before it shows a question: a disk that is not known to be removable, external and attached by USB (every internal disk, and any
 disk the system does not say so of); one of more than 256 GiB (`DEVICE_MOST`: a large drive is somebody's drive); one with anything of it mounted or in
 use; one that already holds an EFI system partition, an `EFI` folder or `NACRE.CFG` (every earlier Nacre stick); one whose table it cannot read; and

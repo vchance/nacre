@@ -1251,7 +1251,7 @@ fn build_esp(o: &Options, plan: &Plan) -> Result<Vec<u8>, String> {
         sectors: esp_blocks,
         hidden: esp_start as u32,
         serial: u32::from_le_bytes(random16(salt.as_bytes())[..4].try_into().unwrap()),
-        label: *b"NACRE      ",
+        label: *b"PEARLBOOT  ",
     };
     format32(&params, &files, &mut |at, bytes| {
         let at = at as usize * block;
