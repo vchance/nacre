@@ -50,13 +50,13 @@ pub fn run(endpoint: u64, out: &mut impl System) -> Result<(), Refusal> {
 fn line(r: &Record, out: &mut impl System) -> core::fmt::Result {
     let port = r.path();
     let speed = match r.speed {
-        1 => "low",
-        2 => "full",
-        3 => "high",
-        4 => "Super",
-        _ => "?",
+        1 => "low speed",
+        2 => "full speed",
+        3 => "high speed",
+        4 => "SuperSpeed",
+        _ => "unknown speed",
     };
-    write!(out, "port {port}  {:04x}:{:04x}  {speed} speed  ", r.vendor, r.product)?;
+    write!(out, "port {port}  {:04x}:{:04x}  {speed}  ", r.vendor, r.product)?;
     match r.verdict {
         verdict::STORAGE => writeln!(out, "a stick or disk"),
         verdict::KEYBOARD => writeln!(out, "keyboard, used"),
