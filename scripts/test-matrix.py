@@ -15859,7 +15859,9 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-            problems += flat_places(places)
+            # With the faults the most free is said when the keyboard types again after `xhci` is started anew, before any stick is, and the
+            # boot ends with a stick served.
+            problems += flat_places(places, served=crash)
         except OSError as error:
             problems.append(str(error))
         finally:

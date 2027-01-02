@@ -969,6 +969,34 @@ fn a_holder_of_a_devices_registers_cannot_keep_their_destroy_going() {
     w.rig.check();
 }
 
+/// A `MAP` of such registers that has more holds to come when the `DESTROY`
+/// begins answers `GONE` at its next one, with nothing left mapped.
+#[test]
+fn a_map_of_a_devices_registers_stops_when_their_destroy_begins() {
+    let mut w = world();
+    let (control, sub) = (w.control, w.sub_object);
+    let q = w.rig.spawn(&[(control, rights::CONTROL)], sub);
+    let registers = w.rig.ok(q, call::DEVICE_MEMORY, [0, DEVICE_BASE as u64, 8, 0])[1];
+    let object = w.rig.object_in(q, registers).expect("made");
+    let x = other(&mut w, &[]);
+    let held = give(&w.rig, q, registers, x);
+    w.rig.scheduler.global().map_step = 1;
+    w.rig.paused = true;
+    assert_eq!(w.rig.call(x, call::MAP, [held, AT, 0, 0]), Outcome::Blocked);
+    let d = w.rig.domain(x);
+    let mapped = |w: &World| {
+        let all = w.rig.scheduler.progress(d);
+        all.into_iter().find(|m| m.0 as u64 == AT).map(|m| m.1)
+    };
+    assert_eq!(mapped(&w), Some(1));
+    let (p, slot) = (w.p, w.sub);
+    assert_eq!(w.rig.call(p, call::DESTROY, [slot, 0, 0, 0]), Outcome::Blocked);
+    assert!(w.rig.exists(object), "the steps have not come to it");
+    assert_eq!(w.rig.step(x), failed(status::GONE));
+    assert_eq!(mapped(&w), None);
+    w.rig.check();
+}
+
 /// An object with more holders than one hold makes dead: between two steps the
 /// holders left copy it, use it, move and delete it, and the `DESTROY` ends
 /// all the same, with every capability to it dead.
