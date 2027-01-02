@@ -371,7 +371,7 @@ pub struct Session {
 const fn generation_of(label: u32, words: [u64; 4]) -> Option<u64> {
     match label & proto::OP_MASK {
         op::INFO => Some(words[0]),
-        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME => Some(words[3]),
+        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME | op::PARTS => Some(words[3]),
         _ => None,
     }
 }
@@ -783,6 +783,13 @@ impl Session {
     /// then the volume's name are left for [`Session::fetch`].
     pub fn volume(&mut self) -> Result<[u64; 4], Error> {
         self.request(op::VOLUME, [0; 4], &[])
+    }
+
+    /// (bytes, free blocks, blocks for data, generation); the volume's
+    /// partitions, a `proto::PartLine` for each, are left for
+    /// [`Session::fetch`].
+    pub fn parts(&mut self) -> Result<[u64; 4], Error> {
+        self.request(op::PARTS, [0; 4], &[])
     }
 
     /// The handle of `path` below the folder `dir`.

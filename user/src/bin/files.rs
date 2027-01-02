@@ -762,6 +762,10 @@ impl BlockDevice for DiskDevice {
     fn lost(&self) -> bool {
         self.rewirable && DRIVER_LOST.load(Ordering::Relaxed)
     }
+
+    fn place(&self) -> Option<u64> {
+        self.start.checked_mul(BLOCK as u64 / self.factor)
+    }
 }
 
 /// Bytes of data a vectored call holds: the session buffer less its list page.

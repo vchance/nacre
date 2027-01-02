@@ -21,7 +21,7 @@ use crate::changes::{FILTER_BYTES, Filter};
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
     DERIVED_BADGE, DERIVED_CAP_MOST, DERIVED_MADE, DERIVED_SESSIONS, GENERATION_SHIFT, GIVEN, GRANTS, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
-    ROOT_BYTES, ROOTS,
+    PART_BYTES, PartLine, ROOT_BYTES, ROOTS,
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
 
@@ -1708,7 +1708,19 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Ok(([result[0], result[1], result[2], generation], output))
             }
             // What a program that was handed folders has no use for.
-            op::INFO | op::VOLUME if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
+            op::INFO | op::VOLUME | op::PARTS if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
+            op::PARTS => {
+                let leaving = fs.separation();
+                let mut end = 0;
+                for ((id, device, state), out) in fs.partitions().zip(buffer.chunks_exact_mut(PART_BYTES)) {
+                    let left = leaving.filter(|separation| separation.part == id).map_or(0, |separation| separation.left);
+                    let state = state.map_or(0, |state| state as u64);
+                    out.copy_from_slice(&PartLine { id, place: device.place(), blocks: device.info().blocks, left, state }.encode());
+                    end += PART_BYTES;
+                }
+                let info = fs.info();
+                Ok(([end as u64, info.free_blocks, info.data_blocks, generation], end))
+            }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::VOLUME => {
                 // A name is at most a record's, far less than the buffer.

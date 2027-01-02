@@ -69,6 +69,8 @@ mod waiting;
 mod desktop;
 #[path = "shell/undo.rs"]
 mod undo;
+#[path = "shell/parts.rs"]
+mod parts;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -3547,6 +3549,11 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
 
     fn translation(&mut self, command: console::shell::TranslationCommand<'_>) -> Result<(), Refusal> {
         self.attended(|shell| shell.translation_watched(command))
+    }
+
+    fn parts(&mut self) -> Result<(), Refusal> {
+        let sources = self.sources();
+        parts::run(sources, self)
     }
 
     fn volumes(&mut self) -> Result<(), Refusal> {

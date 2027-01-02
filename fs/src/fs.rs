@@ -1161,6 +1161,15 @@ impl<D: BlockDevice> Fs<D> {
         &self.st.table
     }
 
+    /// Every partition that was given with the pool and is here: its
+    /// identifier, its device, and what the root says of it; `None` for one
+    /// that is no part ([`Fs::aside`]).
+    pub fn partitions(&self) -> impl Iterator<Item = (rings::PartId, &D, Option<PartState>)> {
+        let state = |id: &rings::PartId| self.st.table.iter().find(|entry| entry.id == *id).map(|entry| entry.state);
+        let parts = self.st.parts.iter().chain(&self.out).map(move |part| (part, state(&part.label.part)));
+        parts.chain(self.aside.iter().map(|part| (part, None))).map(|(part, state)| (part.label.part, &part.dev, state))
+    }
+
     /// For a test: where the run that a pointer names lies, each piece as the
     /// part's number, its block there, and how many.
     #[doc(hidden)]
