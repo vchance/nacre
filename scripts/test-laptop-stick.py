@@ -163,6 +163,15 @@ def self_test():
         except laptop.Refused:
             refused = True
         assert refused != good, image
+    # With the USB mouse's driver it is `--full-desk-usb`'s, and each stick refuses the other's image.
+    for image, usb, good in [(desk + laptop.USB_MOUSE_MARK, True, True), (desk, True, False), (desk + laptop.USB_MOUSE_MARK, False, False),
+                             (desk + laptop.USB_MOUSE_MARK + matrix.USB_STOR_WRITE_MARK, True, False)]:
+        try:
+            laptop.check_desk_image(image, matrix, rev, usb)
+            refused = False
+        except laptop.Refused:
+            refused = True
+        assert refused != good, (image, usb)
     print("ok: a desktop stick is refused with a write mark, a gate, a test's hook, no screen program or no revision, and only then")
     return 0
 

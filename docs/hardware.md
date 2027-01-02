@@ -236,8 +236,7 @@ partition, **read only**. It writes nothing: no drive, no stick, no firmware var
 copy of the laptop's drive layout, at 1280x800, 1920x1080 and 2560x1600), and **started on the laptop** on 2027-01-01, where it worked as the owner reports (`docs/design-ui.md` 3.2 has its times). The emulated firmware did
 not offer 3840x2400, so that size has no boot. A window opened from the text is not on the screen until Ctrl-]; the shell says so when it opens one.
 
-A second kernel, `full-desk-usb`, adds a USB keyboard and mouse on named ports (`usb-keyboard=`, `usb-mouse=` in `NACRE.CFG`; `docs/design-ui.md`
-9d). It has been booted in QEMU only, and no stick is made of it yet.
+A second kernel, `full-desk-usb`, adds a USB keyboard and mouse: see "The desktop with a USB mouse" below.
 
 **What does not work** in `full-desk`: no USB keyboard (the built-in PS/2 one only), no mouse or touchpad, no network, no USB sticks once it has started, and no
 change to any file. A program starts from the drive only if its file was put there earlier, by a stick that writes the drive: `files` lists what is
@@ -271,6 +270,44 @@ would hide the drive).
 **Send back** (nothing is saved on the laptop, so photographs are easiest): the `console:` lines of both `stats` (the screen's size, the times and
 the MiB/s; only the second has the time to copy the picture), whether every key above did what is said, and anything that looked wrong. If it does
 not start or freezes, the last lines on the screen.
+
+## The desktop with a USB mouse
+
+The kernel `full-desk-usb` (`docs/design-ui.md` 9d) is the desktop above with a USB mouse and a USB keyboard. As that one, it **writes nothing**.
+Booted in QEMU only (`x86-full-desk-usb-laptop*`, on an emulated copy of the laptop's drive layout), never yet on a real machine or with a real
+mouse. It differs from the desktop above in this: the Wi-Fi and the USB controller's neighbour are switched off until the laptop is next powered
+on (see "On the owner's laptop"), and five programs run at once, not eight.
+
+**The file.** The workflow `pearl-stick.yml` makes it (artifact `desk-usb-stick-kernel`), or `scripts/laptop-stick.py --full-desk-usb REVISION`.
+Copy `BOOTX64.EFI` to `EFI/BOOT/BOOTX64.EFI` on the stick. Keep an old file of that name, and an old `EFI/BOOT/NACRE.CFG`, under other names.
+
+**A USB mouse or keyboard does nothing until its port is named**, so the stick needs one short file, and getting the number takes one start:
+
+1. Start from the stick (Secure Boot off, the BitLocker recovery key saved first). The built-in keyboard works. Wait for the `>` prompt.
+2. **Now** plug the mouse in, and read the lines at the very bottom of the screen, under the grey line:
+   `root: usb: port N is not named: a mouse there needs usb-mouse=N, ...`. Note N, and which socket you used. Only these bottom lines show it, not
+   `log`. Pull it out and put it in again if it scrolled past. No line after ten seconds: try another socket (the Thunderbolt sockets do not work).
+3. `off`, and switch off by the power button.
+4. On the Mac, make `EFI/BOOT/NACRE.CFG` on the stick, a plain text file with one line, for the number you read: `usb-mouse=N`. A USB keyboard
+   the same way: `usb-keyboard=M`, on the same line after a space. Use **the same sockets** from now on.
+
+**A wireless receiver that serves both a keyboard and a mouse** is one device on one port: plug it in, read N, and write
+`usb-mouse=N usb-keyboard=N`. Both are served (tried on an emulated controller in a host test only, never with a real receiver). If one of the two
+stops while the other works, pull the receiver out and put it back. Some receivers do not speak the simple "boot" form of a keyboard or mouse,
+which is all Nacre reads: then nothing is said of it, or it says it cannot be served.
+
+**Then, with the file on the stick:**
+
+1. Start. Before the prompt, or a moment after, the bottom lines say `the mouse moves the pointer` (and `the keyboard types`).
+2. `run --term panes talk`, twice. **Ctrl-]** shows the two windows.
+3. Move the mouse: an arrow appears. **Is it smooth, or does it jump or lag?** Does it leave marks behind?
+4. Press on one window, then on the other: the bright frame follows, and what you type goes there. Drag the first window's title onto the second:
+   they change places.
+5. Drag across some text in a window, then **Alt-C**, press on the other window, **Alt-V**.
+6. **Ctrl-\\**, then `stats`: photograph the `console:` lines. Then `end 1`, `end 2`, `off`, and the power button.
+
+**Send back:** the `console:` lines of `stats`, above all the **blending** line (on a screen 3840 wide it says how long laying one window over
+another takes) and the screen's line; whether the arrow is smooth; and anything that did not do what is said here.
 
 ## What to report
 
