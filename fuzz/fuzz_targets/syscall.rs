@@ -420,6 +420,7 @@ impl Driver {
                 let child = self.makes_slot(p, call::DOMAIN_CREATE, [budget,0, 0, 0, 0, 0, 0, 0])?;
                 let start = USER_BASE as u64 + (seed >> 8) % 4 * 4096;
                 let region = [child, start, 8, abi::access::READ_WRITE, NONE, 0, 0, 0];
+                self.makes(p, call::DOMAIN_CEILING, [child, 1 + (seed >> 34) % 4, 0, 0, 0, 0, 0, 0])?;
                 let region = self.makes_slot(p, call::REGION_CREATE, region)?;
                 self.makes(p, call::REGION_ATTACH, [region, MEMORY, abi::NO_SLOT, 0, 1, 0, 0, 0])?;
                 let page = (seed >> 16) % 8;
@@ -434,6 +435,9 @@ impl Driver {
                 let set = [context, abi::sched::RESERVATION, NONE, abi::sched::BUDGET_MIN_NS, 100_000_000, 0, 0, 0];
                 self.makes(p, call::CONTEXT_SET, set)?;
                 let thread = [budget, abi::NO_SLOT, 0, 0, 0, 0, 0, 0];
+                // One that no core holds is stopped at once.
+                let stopped = self.makes_slot(p, call::THREAD_CREATE, thread)?;
+                self.makes(p, call::THREAD_STOP, [stopped, 0, 0, 0, 0, 0, 0, 0])?;
                 let thread = self.makes_slot(p, call::THREAD_CREATE, thread)?;
                 self.makes(p, call::CONTEXT_BIND, [context, thread, 0, 0, 0, 0, 0, 0])?;
                 self.makes(p, call::CONTEXT_NOTIFY, [context, 2, 1, 0, 0, 0, 0, 0])?;
@@ -455,7 +459,17 @@ impl Driver {
                 let caller = others.find(|&t| self.ready(t) && self.scheduler.domain_of(t) != domain)?;
                 self.makes(caller, call::CALL, [0, 0, NONE, NONE, 0, 0, 0, 0]);
                 self.makes(p, call::RECEIVE, [1 << 16, 0, NONE, 0, 0, 0, 0, 0])?;
-                self.makes(p, call::REPLY, [1, 0, NONE, 0, 0, 0, 0, 0])?;
+                // Another that waits to be heard is taken with the answer.
+                let mut others = self.processes.iter().copied();
+                let next = others.find(|&t| t != caller && self.ready(t) && self.scheduler.domain_of(t) != domain);
+                if let Some(next) = next
+                    && seed & 8 != 0
+                {
+                    self.makes(next, call::SEND, [0, 0, NONE, NONE, 0, 0, 0, 0]);
+                    self.makes(p, call::REPLY_RECEIVE, [1 << 16, 0, NONE, 0, 0, 0, 0, 0])?;
+                } else {
+                    self.makes(p, call::REPLY, [1, 0, NONE, 0, 0, 0, 0, 0])?;
+                }
             }
             // The time, and a line that interrupts.
             6 => {
@@ -472,6 +486,7 @@ impl Driver {
             _ => {
                 let range = self.makes_slot(p, call::RANGE_CREATE, [budget, 8, 32, 1, 0, 0, 0, 0])?;
                 self.makes_slot(p, call::RANGE_DERIVE, [range, 8 + (seed >> 8) % 16, 1 + (seed >> 16) % 16, 1, 0, 0, 0, 0])?;
+                self.makes(p, call::RANGE_INFO, [range, 0, 0, 0, 0, 0, 0, 0])?;
                 let credit = (seed >> 24) % 257;
                 self.makes(p, call::ENTROPY_ADD, [ENTROPY, 32 | credit << abi::entropy::CREDIT_SHIFT, seed, 0, 0, 0, 0, 0])?;
                 self.makes(p, call::ENTROPY_READ, [ENTROPY, abi::entropy::ALLOW_WEAK, 0, 0, 0, 0, 0, 0])?;
