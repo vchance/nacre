@@ -621,9 +621,12 @@ newer than `h`, and need not be complete.
   cable, a read error that passes); that choice is a person's;
 - an open for writing with the override (`OpenOptions::allow_rollback`; the
   host tool's `rollback <image> --allow-rollback`; `accept` at Nacre's prompt,
-  S7) goes on from the older root `r`. Before it returns it **writes zeros over
-  every slot, in both rings of every part that is here, that holds a record newer
-  than `r`, and flushes.** This is the one write an opening makes. Without it a record of the
+  S7) goes on from the older root `r`. Before it returns it flushes, **writes a
+  spare copy of `r`** into both rings of every part that `r` names, in the first of
+  the slots `r + 2` to `r + 8` that does not show `r`, and flushes: what is shown of
+  `r` may be in the cache only. Only then it **writes zeros over every slot, in both
+  rings of every part that is here, that holds a record newer than `r`, and
+  flushes.** These are the only writes an opening makes. Without the zeros a record of the
   history given up could later be the newest again, over blocks used again since.
   After a cut part of the way, some of those records are left. None of them read,
   so the next opening finds the same older root and asks the same question, or
@@ -750,8 +753,10 @@ in them under some `s ≤ k - 3`. Look at such a block:
 Until `k + 1` is on the medium an opening finds `h = k`, or `k + 1` (claim 2), or a
 person steps back to `k - 1`, `k - 2` or `k - 3`. None of `k - 3` to `k` is harmed,
 and `k + 1` is written only after step 3's flush, when all it names is on the
-medium. So the newest four roots are whole at every moment, with every version
-they hold.
+medium. So what the newest four roots name is whole at every moment, with every
+version they hold. That is said of their trees. Of the *records*, only that of the
+last confirmed root is sure to be on the medium (claim 2): after a flush that failed,
+that of `k - 1` or an older one may be gone.
 
 This uses only *when* a block was freed, not where it lies or what named it. So it
 holds for a chunk, for a node, for a new place that is left, and for a moved
@@ -772,8 +777,9 @@ then still holds:
   and no flush has failed, step 1 puts on the medium all that is shown, and with it `h`
   in its own slot, which no take-over writes.
 - A confirmed root can be lost only if at least six take-overs in a row, with no
-  completed one between them, have each failed or been cut, a write or a flush among
-  them failed, and then the power goes during step 2 of the next.
+  completed one between them, have each failed or been cut (or as many of the slots do
+  not read, or some of each), a write or a flush failed, and then the power goes during
+  step 2 of the next.
 
 **What cannot be told from a cut,** and therefore opens writable: a part put back
 to exactly one checkpoint earlier, and the newest record lost from every place of a
@@ -825,13 +831,22 @@ medium may hold what is not shown. "Place" is that of claim 2.
 | Of the root `h + 1`, and the second finds it complete | `h`, at `S` or in slot `h` | `h + 1`, perhaps from the cache only | The new `S` shows neither `h + 1` nor `h`: the place of `h` is untouched. `h + 1`, or `h` |
 | The same, and it finds it not complete | The same | `h` | `h`; or `h + 1`, if it was on the medium after all: nothing it names is written over |
 
-The fifth line is why `S` must not show `h - 1` either. With the rule "not `h`" alone,
+**D. The two mixed**, beginning with a root that is not sound in its own slot. This is
+what broke the first version of the take-over.
+
+| First | Then | Then the power goes in | Opens |
+|---|---|---|---|
+| A cut in the writing of root `h` tears its slot in one ring, on `P` or on both parts; `h` is complete through the other | A take-over at `h` whose step 2 fails; the service starts again and sees the spare | Step 2 of the next take-over | `h`: its one good ring has not been written |
+| The same | A take-over at `h` whose step 3 fails; the service starts again | Step 2 of the next | `h`, from `S` and from the good ring |
+| The same | A whole take-over, then root `h + 1`, whose flush fails; the service starts again and finds `h + 1` from the cache | Step 2 of the next, which is at `h + 1` | `h + 1`, or `h` from its spare, which was not written over |
+
+In table C, the fifth line is why `S` must not show `h - 1` either. With the rule "not `h`" alone,
 the second instance, at `h + 1`, could put its spare over the spare of `h`. If that
 was the only good copy of a confirmed `h`, one cut lost both.
 
 **The tests** (section 11) run these tables: each line of A with every state of its
 blocks, each of them followed by every line of B, the same after each failure of C,
-and then seeded runs of many openings with cuts and failures mixed. They ask two things:
+the lines of D, a roll-back cut between its steps, and then seeded runs of many openings with cuts and failures mixed. They ask two things:
 what opens is `c` or newer, and it opens writable. One part in S1, two and three in S2.
 
 **Nothing of 7.3 to 7.5 has been run yet.** It is worked out on paper.
