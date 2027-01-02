@@ -168,7 +168,9 @@ fn main() {
         space.moved(at, arrow, &places)
     });
     let mut drawn = vec![0; wide * high];
-    draw(&mut Canvas::new(&mut drawn, wide, high, Layout::Bgr).expect("a picture"), &space, at, dot);
+    let mut canvas = Canvas::new(&mut drawn, wide, high, Layout::Bgr).expect("a picture");
+    draw(&mut canvas, &space, at, dot);
+    println!("{wide}x{high}: {} pixels blended, {} in the picture", canvas.blended(), wide * high);
 
     let mut memory = Memory(vec![0; width * height]);
     let mut text = [0; COLUMNS];
