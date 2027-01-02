@@ -222,8 +222,8 @@ fn ask(slot: u64, what: &str) {
 }
 
 /// A Pearl partition: says where it is, and waits for the root task to end this program, which it does
-/// for a planned end. Nothing is answered meanwhile: the calls that come wait on the stick endpoint,
-/// and the root task answers them after.
+/// for a planned end. Nothing is answered meanwhile, and nobody has been given the way here: the root task
+/// hands out this reader's endpoint only after it is said not to be a Pearl stick.
 fn pearl(place: nacre_fat::Place, disk: &RefCell<Disk<Driver>>) -> Result<(), &'static str> {
     use nacre_fat::Device;
     let (total, logical) = {
@@ -297,7 +297,7 @@ fn run(port: u64) -> Result<(), &'static str> {
         let incoming = match receive(wiring::STICK, answer_slot, 1, clock().saturating_add(BEAT_NS)) {
             Ok(incoming) => incoming,
             Err(user::Error::TimedOut) => continue,
-            Err(_) => return Err("the stick endpoint is gone"),
+            Err(_) => return Err("its endpoint is gone"),
         };
         let (message, badge) = (incoming.message, incoming.badge);
         let slot = message.slots[0];
