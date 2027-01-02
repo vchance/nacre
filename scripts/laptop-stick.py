@@ -710,8 +710,10 @@ USB_MOUSE_MARK = b"usbmouse: the mouse is gone"
 def check_desk_image(image, matrix, revision, usb=False):
     """Raises `Refused` unless the kernel image is `full-desk` of `revision`, or with `usb` its `full-desk-usb`: the desktop (the screen program in
     it), the USB mouse's driver exactly if `usb`, all that `check_full_image` holds of a plain `full` (the read-only NVMe driver, no serial number
-    and no write gate, none of the write marks, no test's hooks or stops), no options compiled in, and the revision said exactly once."""
+    and no write gate, none of the write marks, no test's hooks or stops), no driver of a network or of a stick, no options compiled in, and the
+    revision said exactly once."""
     check_full_image(image, matrix)
+    refuse_marks(image, matrix.NET_STICK_MARKS)
     if DESK_MARK not in image:
         raise Refused("the image holds no screen program: not a desktop")
     if (USB_MOUSE_MARK in image) != usb:

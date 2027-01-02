@@ -783,6 +783,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # Nor is the desktop's test build, whose keys hang a program and whose file service stalls, anything but its own test's.
     if (DESK_TEST_MARK in data) != (kernel == in_nvme_target(X86_KERNEL, "fulldesk")):
         raise SystemExit(f"{kernel}: the desktop's test build is there where it must not be, or not where it must")
+    # A desktop holds no driver of a network or of a stick. `full` holds each of them: without that, their absence elsewhere would prove nothing.
+    held = [mark for mark in NET_STICK_MARKS if mark in data]
+    if kernel == in_nvme_target(X86_KERNEL, "full") and len(held) != len(NET_STICK_MARKS):
+        raise SystemExit(f"{kernel} lacks a mark of a network or stick driver: it has only {held}")
+    if held and kernel in (in_nvme_target(X86_KERNEL, k) for k in ("fulldesk", "fulldeskplain", "fulldeskusb")):
+        raise SystemExit(f"{kernel}: a desktop holds a network or stick driver: {held}")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -14238,6 +14244,9 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
 DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
+# A line each of the network's and the stick's programs (`vnet`, `igb`, `net`, `usbnet`, `usbdisk`, `usbread`): no desktop holds any.
+NET_STICK_MARKS = (b"vnet: refused a call before the hand-over", b"igb: refused a call before the hand-over", b"net: ATTACH failed: ",
+                   b"usbnet: the adapter did not start", b"usbdisk: a client's call used up its time", b"usbread: ready")
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"

@@ -155,7 +155,7 @@ def self_test():
              (desk + built, False), (desk.replace(laptop.NO_BUILT_IN, b""), False), (desk.replace(laptop.READ_ONLY_MARK, b""), False),
              *[(desk + mark, False) for mark in (b"nacre-gate: serial=", laptop.WRITE_MARK, laptop.ZERO_MARK, matrix.DESK_TEST_MARK,
                                                  matrix.USB_STOR_WRITE_MARK, matrix.PEARL_WRITE_MARK, *matrix.USB_WRITE_MARKS,
-                                                 *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK)]]
+                                                 *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK, *matrix.NET_STICK_MARKS)]]
     for image, good in cases:
         try:
             laptop.check_desk_image(image, matrix, rev)
