@@ -1334,7 +1334,7 @@ changes **one** entry by **one** step.
 
 | Step | Written | A cut in it or after it leaves |
 |---|---|---|
-| 1 | Zeros over the two label blocks of the partition. Flush. Skipped if it has a good label of this pool, from a try that was cut | The pool as it was |
+| 1 | A flush of the partition, since an earlier try may have written there and never flushed. Zeros over its two label blocks. Flush. Skipped if it has a good label of this pool, from a try that was cut | The pool as it was |
 | 2 | Zeros over its two rings. Flush | The same |
 | 3 | Its two labels: this pool, and a new part identifier (the one that is there, if step 1 was skipped). Flush | The same |
 | 4 | A checkpoint `n`. Its root has the new part, in use; the part's data blocks are in table 5; the next first address has moved on. The record goes to **all** parts, the new one included | `n - 1`; or `n`, and the part has joined |

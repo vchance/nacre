@@ -30,6 +30,7 @@ mod history;
 pub mod model;
 mod ops;
 mod paged;
+pub mod rings;
 mod runs;
 mod store;
 #[cfg(feature = "stick")]
