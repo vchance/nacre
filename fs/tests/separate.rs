@@ -687,8 +687,8 @@ fn a_move_without_room_waits_for_it() {
         })
     })
     .unwrap();
-    put(&mut fs, "large", &pattern(1, 800_000)).unwrap();
-    join(&mut fs, MemDevice::new(560), 2);
+    put(&mut fs, "large", &pattern(1, 400_000)).unwrap();
+    join(&mut fs, MemDevice::new(520), 2);
     let id = fs.parts()[0].id;
     fs.separate(&id).unwrap();
     let mut waits = 0;
