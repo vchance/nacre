@@ -413,7 +413,7 @@ impl Picture {
             let bytes = picture::bytes(wide, high).filter(|&bytes| bytes <= PICTURE.size().min(super::pool() * 4096 / 2))?;
             // Said where a person who looks into it finds it: the console's
             // line says only that the memory does not suffice.
-            let why = |error| user::println!("shell: no picture of the space, {} pages: {error:?}", bytes / 4096);
+            let why = |error: &Error|user::println!("shell: no picture of the space, {} pages: {error:?}", bytes / 4096);
             let memory = allocate(bytes / 4096).inspect_err(why).ok()?;
             if map(memory, PICTURE.at(bytes)).inspect_err(why).is_err() {
                 let _ = delete(memory);
