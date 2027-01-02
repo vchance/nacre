@@ -77,27 +77,25 @@ impl Manager {
         Some((index, self.list.len(), window.name, window.number))
     }
 
+    /// With `focus` the new window takes the keys.
     pub fn add(&mut self, number: u32, focus: bool, name: Chunk) -> bool {
         if !self.list.add(number, name, Pane::default()) {
             return false;
         }
-        if focus || self.focus.is_none() {
+        if focus {
             self.focus = Some(number);
         }
         true
     }
 
     pub fn remove(&mut self, number: u32) -> bool {
-        let Some(index) = self.list.index_of(number) else {
+        let Some(gone) = self.list.remove(number) else {
             return false;
         };
-        if let Some(events) = self.list.remove(number).and_then(|w| w.own.events) {
+        if let Some(events) = gone.own.events {
             events.give_up();
         }
-        if self.focus == Some(number) {
-            let before = index.saturating_sub(1);
-            self.focus = self.list.at(before).map(|w| w.number);
-        }
+        self.focus = window::focus_without(self.focus, number);
         true
     }
 
@@ -151,15 +149,7 @@ impl Manager {
     /// Gives the keys to the next window, or the one before: whether another
     /// has them.
     pub fn cycle(&mut self, chord: Chord) -> bool {
-        let count = self.list.len();
-        let Some(at) = self.focus.and_then(|number| self.list.index_of(number)) else {
-            return false;
-        };
-        let step = match chord {
-            Chord::Next => 1,
-            Chord::Before => count - 1,
-        };
-        let next = self.list.at((at + step) % count).map(|w| w.number);
+        let next = self.list.cycled(self.focus, chord == Chord::Before);
         core::mem::replace(&mut self.focus, next) != next
     }
 

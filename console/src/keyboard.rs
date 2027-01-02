@@ -92,6 +92,8 @@ pub struct Keyboard {
     extended: bool,
     /// Codes of a Pause sequence still to drop.
     skip: u8,
+    /// There is a desktop: the chords for its windows are taken.
+    chords: bool,
 }
 
 impl Keyboard {
@@ -104,7 +106,14 @@ impl Keyboard {
             caps_held: false,
             extended: false,
             skip: 0,
+            chords: false,
         }
+    }
+
+    /// Takes the chords of a desktop, or with `false` leaves their keys what
+    /// they are without Alt.
+    pub fn set_chords(&mut self, chords: bool) {
+        self.chords = chords;
     }
 
     pub fn caps_lock(&self) -> bool {
@@ -183,7 +192,7 @@ impl Keyboard {
                 _ => Keys::default(),
             };
         }
-        if key == TAB && (self.alt[0] || self.alt[1]) {
+        if self.chords && key == TAB && (self.alt[0] || self.alt[1]) {
             let shift = self.shift[0] || self.shift[1];
             let chord = if shift { Chord::Before } else { Chord::Next };
             return Keys { chord: Some(chord), ..Keys::default() };

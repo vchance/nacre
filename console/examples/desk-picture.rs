@@ -102,6 +102,8 @@ fn main() {
             let holder = (windows[at].name.as_bytes(), Some(focus));
             bar::compose(Face::Work, Some(holder), "", &mut text)
         }
+        // Windows, and nobody has the keys.
+        None if !windows.is_empty() => bar::compose(Face::Work, None, "", &mut text),
         None => bar::compose(Face::Space, None, "", &mut text),
     };
     bar::draw(&format, &mut memory, width, &text[..len]);

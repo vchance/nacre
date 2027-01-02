@@ -16,6 +16,8 @@
 //!
 //! Who may ask what is [`gate`]'s to say.
 
+use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
 use crate::draw::Rect;
 use crate::protocol::{Chunk, DATA, Message, SESSION, WINDOW_BADGE};
 use crate::stream::{HEAD, Lost, Shared, TAIL};
@@ -197,20 +199,19 @@ pub enum Server {
 /// The request, if `badge` may make it of `server`:
 ///
 /// - the shell, with no badge: add and remove;
-/// - a window's badge, at the console: hand over its ring, and remove itself;
+/// - a window's badge, at the console: hand over its ring;
 /// - a window's badge, at the screen program: ask its size, hand over its
-///   picture, say what of it changed, let it go, and remove itself;
+///   picture, say what of it changed, and let it go;
 /// - every other badge: nothing.
 ///
-/// A window removes itself with the number 0, which comes back as its own.
+/// **Only the shell changes the list of windows.** The console and the screen
+/// program each keep one and work the places out from it: a window that could
+/// take itself out of one alone would have another's picture shown where its
+/// own keys still go. A program's window goes when the program ends.
 pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
-    let mut request = Request::decode(message)?;
-    if let (Request::Remove { number: 0 }, Some(own)) = (request, number_of(badge)) {
-        request = Request::Remove { number: own };
-    }
+    let request = Request::decode(message)?;
     let allowed = match (request, number_of(badge)) {
         (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0,
-        (Request::Remove { number }, Some(own)) => number == own,
         (Request::Ring, Some(_)) => server == Server::Console,
         (Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare, Some(_)) => {
             server == Server::Desk
@@ -293,6 +294,62 @@ impl<T> Windows<T> {
 
     pub fn iter(&self) -> impl Iterator<Item = &Window<T>> {
         self.list[..self.count].iter().flatten()
+    }
+
+    /// Who has the keys after the person's chord for the next window, or with
+    /// `before` for the one before, when `focus` has them now. With nobody
+    /// having them the chord gives them to the first, or the last.
+    pub fn cycled(&self, focus: Option<u32>, before: bool) -> Option<u32> {
+        if self.count == 0 {
+            return None;
+        }
+        let next = match focus.and_then(|number| self.index_of(number)) {
+            Some(at) if before => (at + self.count - 1) % self.count,
+            Some(at) => (at + 1) % self.count,
+            None if before => self.count - 1,
+            None => 0,
+        };
+        self.at(next).map(|w| w.number)
+    }
+}
+
+/// Who has the keys once window `gone` is no longer there. **If it had them,
+/// nobody has**: what the person is still typing was for it, and must not
+/// land in a window nobody chose.
+pub fn focus_without(focus: Option<u32>, gone: u32) -> Option<u32> {
+    focus.filter(|&number| number != gone)
+}
+
+/// The shell's places for the programs with windows. A place is taken for one
+/// window's number until that window has been taken off the screen, and not
+/// before: what says that a program has ended names the place.
+#[derive(Default)]
+pub struct Places {
+    numbers: [AtomicU32; MOST],
+}
+
+impl Places {
+    pub const fn new() -> Places {
+        Places { numbers: [const { AtomicU32::new(0) }; MOST] }
+    }
+
+    /// A place for window `number`, which is not 0: `None` while all are
+    /// taken.
+    pub fn take(&self, number: u32) -> Option<usize> {
+        let free = |n: &AtomicU32| n.compare_exchange(0, number, SeqCst, SeqCst).is_ok();
+        self.numbers.iter().position(free)
+    }
+
+    /// The window of `place`, if it is taken.
+    pub fn number(&self, place: usize) -> Option<u32> {
+        self.numbers.get(place).map(|n| n.load(SeqCst)).filter(|&n| n != 0)
+    }
+
+    /// The window of `place` is off the screen.
+    pub fn free(&self, place: usize) {
+        if let Some(n) = self.numbers.get(place) {
+            n.store(0, SeqCst);
+        }
     }
 }
 

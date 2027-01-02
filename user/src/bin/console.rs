@@ -237,6 +237,11 @@ mod keyboard {
             Ok(Ps2(Keyboard::new()))
         }
 
+        /// Takes a desktop's chords.
+        pub fn set_chords(&mut self) {
+            self.0.set_chords(true);
+        }
+
         /// Gives `each` what has been pressed, a bounded number of codes at a
         /// time.
         pub fn drain(&mut self, each: &mut dyn FnMut(u8, Keys)) {
@@ -263,6 +268,7 @@ mod keyboard {
             Err(Absent)
         }
         pub fn drain(&mut self, _: &mut dyn FnMut(u8, Keys)) {}
+        pub fn set_chords(&mut self) {}
     }
 }
 
@@ -1213,7 +1219,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             Err(error) => println!("console: no screen: {error:?}"),
         }
     }
-    let keyboard = if to.keyboard {
+    let mut keyboard = if to.keyboard {
         keyboard::Ps2::open()
             .inspect_err(|error| println!("console: no keyboard: {error:?}"))
             .ok()
@@ -1229,6 +1235,14 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             .ok(),
         _ => None,
     };
+    // Only where there is a desktop is Alt-Tab anything but Tab.
+    let mut usb_keys = Keyboard::new();
+    if desktop.is_some() {
+        usb_keys.set_chords(true);
+        if let Some(keyboard) = &mut keyboard {
+            keyboard.set_chords();
+        }
+    }
     STATE.with(lock, |s| {
         *s = Some(State {
             lock,
@@ -1237,7 +1251,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             uart,
             screen,
             keyboard,
-            usb_keys: Keyboard::new(),
+            usb_keys,
             console: Console::new(size),
             output: Ring::new_with(0),
             transmit: {

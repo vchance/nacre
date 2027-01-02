@@ -1,14 +1,18 @@
-//! The shell's part of the windows (docs/design-ui.md 2.3 and 2.4): it says
-//! which there are, to the console and to the screen program, and makes the
-//! two capabilities a program reaches its own window by. A thread of its own
-//! hears of a program with a window that has ended and takes the window away
-//! at once, whatever the shell is doing; a desktop has no network time, whose
-//! thread this one stands in the place of.
+//! The shell's part of the windows (docs/design-ui.md 2.3 and 2.4): it alone
+//! says which there are, to the console and to the screen program, and makes
+//! the two capabilities a program reaches its own window by. A thread of its
+//! own hears of a program with a window that has ended and takes the window
+//! away at once, whatever the shell is doing; a desktop has no network time,
+//! whose thread this one stands in the place of.
+//!
+//! A window holds one of [`Places`] until it is off the screen, and the end
+//! of its program is said by the bit of that place: so no end is ever taken
+//! for another window's.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use console::protocol::Chunk;
-use console::window::{self, Reply, Request};
+use console::window::{self, MOST, Places, Reply, Request};
 use user::gui::ask;
 use user::link::shell::{CONSOLE, DESK};
 use user::mapping::Spot;
@@ -28,14 +32,11 @@ pub const SPOTS: &[Spot] = &[STACK];
 
 /// The thread's notification; 0 until there is one.
 static NOTE: AtomicU64 = AtomicU64::new(0);
-/// The numbers of the windows whose programs are watched, each by its bit:
-/// numbers only grow, so one bit is another program's only after 63 more.
-const WATCHED: usize = 63;
-static NUMBERS: [AtomicU32; WATCHED] = [const { AtomicU32::new(0) }; WATCHED];
+static PLACES: Places = Places::new();
 
-/// Takes window `number` from the screen and from the console. Whether both
-/// answered.
-pub fn remove(number: u32) -> bool {
+/// Asks both to take window `number` away: whether both answered, and so the
+/// two lists agree.
+fn remove(number: u32) -> bool {
     let request = Request::Remove { number };
     let deadline = clock().saturating_add(PATIENCE);
     // The console first: the keys leave it before it leaves the picture.
@@ -44,24 +45,39 @@ pub fn remove(number: u32) -> bool {
     console.is_some() && desk.is_some()
 }
 
+/// Takes the window of `place` away and gives the place back: false, and the
+/// place stays taken, if one of the two did not answer.
+fn gone(place: usize) -> bool {
+    let Some(number) = PLACES.number(place) else {
+        return true;
+    };
+    let done = remove(number);
+    if done {
+        PLACES.free(place);
+    }
+    done
+}
+
 extern "C" fn watcher(note: usize) -> ! {
+    // The places whose windows are to go, a bit each.
+    let mut ended = 0u64;
     loop {
-        let Ok(mut bits) = wait_until(note as u64, 0, NEVER) else {
-            user::thread_exit()
-        };
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let number = NUMBERS.get(bit).map_or(0, |n| n.swap(0, SeqCst));
-            if number != 0 {
-                let _ = remove(number);
+        // One that did not answer is asked again.
+        let until = if ended == 0 { NEVER } else { clock().saturating_add(PATIENCE) };
+        match wait_until(note as u64, 0, until) {
+            Ok(bits) => ended |= bits,
+            Err(Error::TimedOut) => {}
+            Err(_) => user::thread_exit(),
+        }
+        for place in 0..MOST {
+            if ended & 1 << place != 0 && gone(place) {
+                ended &= !(1 << place);
             }
         }
     }
 }
 
-/// Starts the thread. Without it a window goes when the shell next looks at
-/// its jobs.
+/// Starts the thread.
 pub fn start() -> Result<(), Error> {
     let note = create_notification(BUDGET)?;
     let stack = allocate(STACK_PAGES)?;
@@ -73,34 +89,61 @@ pub fn start() -> Result<(), Error> {
     Ok(())
 }
 
-/// Has the window `number` taken away when the program in `domain` ends.
-pub fn watch(domain: u64, number: u32) {
-    let note = NOTE.load(SeqCst);
-    let bit = number as usize % WATCHED;
-    if note == 0 {
-        return;
-    }
-    NUMBERS[bit].store(number, SeqCst);
-    let _ = domain_notify(domain, note, 1 << bit);
+/// A window as the shell keeps it.
+#[derive(Clone, Copy)]
+pub struct Made {
+    place: usize,
+    /// The capability of it at the screen program and the one at the console,
+    /// which the program is given.
+    pub caps: [u64; 2],
 }
 
-/// A new window `number` called `name`, which takes the keys: the capability
-/// of it at the screen program and the one at the console, which the program
-/// is given. `None` if either does not take it.
-pub fn add(number: u32, name: &str) -> Option<[u64; 2]> {
+/// A new window `number` called `name`, which takes the keys while the text
+/// is shown. `None` if either does not take it, or without the watching
+/// thread, which is what takes a window away.
+pub fn add(number: u32, name: &str) -> Option<Made> {
+    if NOTE.load(SeqCst) == 0 {
+        return None;
+    }
+    let place = PLACES.take(number)?;
     let request = Request::Add { number, focus: true, name: Chunk::take(name.as_bytes()) };
     let deadline = clock().saturating_add(PATIENCE);
     // The picture first: the console names only what is there to be seen.
     let both = [DESK, CONSOLE].into_iter().all(|to| ask(to, request, [None, None], deadline) == Some(Reply::Done));
     let badged = |from| derive(from, rights::SEND | rights::GRANT, window::badge(number)).ok();
     match (both, badged(DESK), badged(CONSOLE)) {
-        (true, Some(desk), Some(console)) => Some([desk, console]),
+        (true, Some(desk), Some(console)) => Some(Made { place, caps: [desk, console] }),
         (_, desk, console) => {
             for slot in [desk, console].into_iter().flatten() {
                 let _ = delete(slot);
             }
-            let _ = remove(number);
+            abandon(place);
             None
         }
+    }
+}
+
+/// Has the window of `made` taken away by the watching thread: at once for a
+/// program that was never started.
+fn abandon(place: usize) {
+    let note = NOTE.load(SeqCst);
+    if let Ok(badged) = derive(note, rights::SIGNAL, 1 << place) {
+        let _ = user::signal(badged);
+        let _ = delete(badged);
+    }
+}
+
+/// The program was not started: its window goes.
+pub fn give_up(made: Made) {
+    abandon(made.place);
+}
+
+/// Has the window taken away when the program in `domain` ends.
+pub fn watch(domain: u64, made: Made) {
+    // A domain that has ended already signals at once. Where the kernel will
+    // not register it the window stays until the next start: it cannot be
+    // taken away while its program may still run.
+    if domain_notify(domain, NOTE.load(SeqCst), 1 << made.place).is_err() {
+        user::println!("shell: WRONG, a window's end will not be heard of");
     }
 }

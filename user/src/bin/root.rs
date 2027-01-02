@@ -1141,9 +1141,10 @@ const CONSOLE_PAGES: usize = 256;
 /// What the console has beside them where there is a desktop: a thread's
 /// stack and the page tables of the screen program's picture.
 const CONSOLE_DESKTOP_PAGES: usize = 64;
-/// What the screen program has beside its picture: itself and the page tables
-/// of the windows' pictures.
-const DESK_PAGES: usize = 256;
+/// What the screen program has beside its picture: itself, and the page
+/// tables of the windows' pictures, which stay once made: eight places of
+/// 64 MiB are at most 32 tables each.
+const DESK_PAGES: usize = 512;
 /// Whether there is a desktop: the shell is told.
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 /// The screen program's endpoint as the shell is given it; 0 where there is

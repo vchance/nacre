@@ -7571,21 +7571,21 @@ def desk_windows_session(screen):
 
     # What a window's program may not do: every request is refused, and all is as it was.
     monitor.type("P")
-    picture = windows(2, (1, "left", "abcd", ""), (2, "right", "xy", "6/6"))
+    picture = windows(2, (1, "left", "abcd", ""), (2, "right", "xy", "8/8"))
     save_png(picture, os.path.join(OUT, screen.seen["name"] + "-stage2.png"))
 
     # One that says without end that its window changed: the other is typed into.
     monitor.type("F")
     monitor.key("alt-tab")
     monitor.type("e")
-    windows(1, (1, "left", "abcde", ""), (2, "right", "xy", "6/6"))
+    windows(1, (1, "left", "abcde", ""), (2, "right", "xy", "8/8"))
     # And one that stops for ever, with keys typed at it until its ring is full.
     monitor.key("alt-tab")
     monitor.type("H")
     monitor.type("z" * 70)
     monitor.key("alt-tab")
     monitor.type("f")
-    windows(1, (1, "left", "abcdef", ""), (2, "right", "xy", "6/6"))
+    windows(1, (1, "left", "abcdef", ""), (2, "right", "xy", "8/8"))
 
     # The hung one is ended from the prompt, which nothing of it keeps away.
     to_text()
@@ -7595,16 +7595,41 @@ def desk_windows_session(screen):
     to_windows()
     windows(1, (1, "left", "abcdef", ""))
 
-    # A program that crashes takes its window with it, with nobody typing a command.
-    monitor.type("X")
-    screen.space()
+    # A window that stays open while many programs are started keeps being itself: after 61 more, ending it takes
+    # it and no other, whatever the new one's number has in common with its own.
     to_text()
-    screen.command("list", "running:")
-
-    # And one that ends itself.
-    screen.command("run --window panes last", "started 3")
+    for number in range(3, 64):
+        screen.command("run panes", f"started {number}")
+    screen.command("run --window panes late", "started 64")
     to_windows()
-    windows(3, (3, "last", "", ""))
+    windows(64, (1, "left", "abcdef", ""), (64, "late", "", ""))
+    to_text()
+    mark = screen.type_line("end 1")
+    screen.prompt(mark, "`end 1`")
+    to_windows()
+    windows(64, (64, "late", "", ""))
+
+    # A window started from the serial port, which is also the prompt, does not take the keys from the window
+    # that is typed into.
+    screen.process.stdin.write(b"run --window panes last\r")
+    screen.process.stdin.flush()
+    windows(64, (64, "late", "", ""), (65, "last", "", ""))
+    monitor.key("alt-tab")
+    windows(65, (64, "late", "", ""), (65, "last", "", ""))
+
+    # The window that is typed into crashes: nobody has the keys, and what is typed on goes nowhere, until the
+    # person chooses a window.
+    monitor.type("X")
+    windows(0, (64, "late", "", ""))
+    monitor.type("mm\r")
+    time.sleep(2)
+    windows(0, (64, "late", "", ""))
+    monitor.key("alt-tab")
+    windows(64, (64, "late", "", ""))
+    monitor.type("g")
+    windows(64, (64, "late", "g", ""))
+
+    # A program that ends takes its window with it, with nobody typing a command.
     monitor.type("Q")
     screen.space()
     to_text()

@@ -10,7 +10,8 @@ use console::protocol::{Chunk, DESK_BADGE, KEYS_BADGE, Message, WINDOW_BADGE};
 use console::scene::{Title, compose, focus};
 use console::stream::{Lost, Shared, TAIL};
 use console::window::{
-    Event, MOST, PAGE, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, gate, number_of, outer,
+    Event, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
+    gate, number_of, outer,
 };
 use font::Layout;
 use proptest::prelude::*;
@@ -61,20 +62,20 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             let shell = matches!(request, Request::Add { .. } | Request::Remove { .. });
             assert_eq!(may(0), shell, "{request:?}");
             let mine = match request {
-                Request::Remove { .. } => true,
+                // Only the shell takes a window off either list.
+                Request::Remove { .. } => false,
                 Request::Ring => server == Server::Console,
                 Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare => server == Server::Desk,
                 Request::Add { .. } => false,
             };
             assert_eq!(may(own), mine, "{request:?}");
-            // Another's badge removes no window but its own.
-            assert_eq!(may(other), mine && !matches!(request, Request::Remove { .. }), "{request:?}");
+            assert_eq!(may(other), mine, "{request:?}");
+        }
+        // Not itself either, by its own number or any other.
+        for number in [0, 7, 8] {
+            assert_eq!(gate(server, own, &Request::Remove { number }.encode()), None);
         }
     }
-    // A window removes itself by the number 0.
-    let itself = Request::Remove { number: 0 }.encode();
-    assert_eq!(gate(Server::Desk, own, &itself), Some(Request::Remove { number: 7 }));
-    assert_eq!(gate(Server::Desk, 0, &itself), Some(Request::Remove { number: 0 }));
     assert_eq!(number_of(own), Some(7));
     assert_eq!(number_of(0), None);
     assert_eq!(number_of(1), None);
@@ -198,6 +199,41 @@ proptest! {
             prop_assert_eq!(pixel != 0x1234_5678, inside);
         }
     }
+}
+
+#[test]
+fn the_keys_of_a_window_that_went_are_nobodys_until_the_person_chooses() {
+    let mut list = Windows::<()>::new();
+    for n in [1, 2, 3] {
+        list.add(n, Chunk::take(b"x"), ());
+    }
+    list.remove(2);
+    assert_eq!(focus_without(Some(2), 2), None, "no neighbour takes them");
+    assert_eq!(focus_without(Some(1), 2), Some(1));
+    assert_eq!(list.cycled(None, false), Some(1));
+    assert_eq!(list.cycled(None, true), Some(3));
+    assert_eq!(list.cycled(Some(3), false), Some(1));
+    assert_eq!(list.cycled(Some(1), true), Some(3));
+    assert_eq!(Windows::<()>::new().cycled(None, false), None);
+}
+
+/// However many programs are started, a window that is still there keeps its
+/// place: what ends another never names it.
+#[test]
+fn a_place_is_one_windows_until_it_is_off_the_screen() {
+    let places = Places::new();
+    let stays = places.take(1).unwrap();
+    for number in 2..500 {
+        let place = places.take(number).unwrap();
+        assert_ne!(place, stays);
+        assert_eq!(places.number(place), Some(number));
+        places.free(place);
+    }
+    assert_eq!(places.number(stays), Some(1));
+    for number in 500..507 {
+        assert!(places.take(number).is_some());
+    }
+    assert_eq!(places.take(600), None, "all taken");
 }
 
 #[test]

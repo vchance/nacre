@@ -141,7 +141,9 @@ impl Desktop {
     }
 
     pub fn add_window(&mut self, number: u32, focus: bool, name: Chunk) -> bool {
-        let added = self.windows.add(number, focus, name);
+        // A new window takes the keys only while the text is shown: whoever
+        // types into a window keeps them, whatever the serial port starts.
+        let added = self.windows.add(number, focus && !self.shown, name);
         if added {
             self.changed();
         }

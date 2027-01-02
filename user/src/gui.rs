@@ -232,15 +232,4 @@ impl Window {
         let _ = wait_until(note, mask, NEVER);
     }
 
-    /// Takes the window from the screen. Its two capabilities stay the
-    /// caller's.
-    pub fn close(mut self) {
-        let deadline = clock().saturating_add(PATIENCE);
-        // 0: this window, whichever it is.
-        let _ = ask(self.desk, Request::Remove { number: 0 }, [None, None], deadline);
-        let _ = ask(self.console, Request::Remove { number: 0 }, [None, None], deadline);
-        if let Some(memory) = self.picture.take() {
-            let _ = delete(memory);
-        }
-    }
 }

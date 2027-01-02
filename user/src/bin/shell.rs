@@ -291,9 +291,8 @@ struct Job {
     asked: usize,
     /// The console was taken back from it (Ctrl-]) before it ended: what it said after that was not shown.
     away: bool,
-    /// It has a window, and no console: the capabilities it was given of it,
-    /// at the screen program and at the console.
-    window: Option<[u64; 2]>,
+    /// It has a window, and no console.
+    window: Option<desktop::Made>,
 }
 
 /// The page a program that may write notes its hidden files in, and what
@@ -584,7 +583,7 @@ struct Jobs {
     taken_back: u64,
     /// The capabilities of the window of the program being started, for its
     /// job.
-    new_window: Option<[u64; 2]>,
+    new_window: Option<desktop::Made>,
     /// Whether `FILES` holds a grant.
     files: bool,
     /// Where `off` is.
@@ -1069,8 +1068,9 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
+                // The window itself goes by what heard of the end.
                 if let Some(window) = job.window {
-                    drop_window(job.number, window);
+                    drop_window(window);
                 }
                 let before = self.runs.ended(job.number);
                 self.stale_on_stick.extend(job.on_stick);
@@ -1328,13 +1328,13 @@ impl Jobs {
         let window = match start.window {
             true => {
                 let Some(window) = desktop::add(self.number + 1, name) else {
-                    let _ = writeln!(self, "{ERROR}the screen program does not take the window{PLAIN}");
+                    let _ = writeln!(self, "{ERROR}no window for it: eight are open, or the screen program does not take it{PLAIN}");
                     let _ = destroy(budget);
                     let _ = delete(budget);
                     let _ = delete(lent);
                     return Err(RunError::Failed);
                 };
-                for (n, &from) in window.iter().enumerate() {
+                for (n, &from) in window.caps.iter().enumerate() {
                     capabilities.push(Give { from, to: granted + 5 + n as u64, rights: SEND | GRANT, badge: 0 });
                 }
                 Some(window)
@@ -1500,7 +1500,8 @@ impl Jobs {
             }
             Err(failure) => {
                 if let Some(window) = window {
-                    drop_window(number, window);
+                    desktop::give_up(window);
+                    drop_window(window);
                 }
                 if named {
                     let _ = self.console.holder("");
@@ -1567,8 +1568,8 @@ impl Jobs {
             self.runs.going.push((self.number, before));
         }
         let window = self.new_window.take();
-        if window.is_some() {
-            desktop::watch(domain, self.number);
+        if let Some(window) = window {
+            desktop::watch(domain, window);
         }
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
@@ -2358,10 +2359,9 @@ impl Jobs {
     }
 }
 
-/// Takes a window off the screen and takes back the capabilities of it.
-fn drop_window(number: u32, window: [u64; 2]) {
-    desktop::remove(number);
-    for slot in window {
+/// Takes back the capabilities of a window.
+fn drop_window(window: desktop::Made) {
+    for slot in window.caps {
         let _ = revoke(slot);
         let _ = delete(slot);
     }
@@ -3654,7 +3654,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
     let faults = hear_crashes(&boot)?;
     if argument & user::link::shell::WITH_DESK != 0 && desktop::start().is_err() {
-        println!("shell: a window goes only when its program's end is next looked at");
+        println!("shell: no program gets a window");
     }
     if waiting::start().is_err() {
         println!("shell: a long wait for a stick will not be said");

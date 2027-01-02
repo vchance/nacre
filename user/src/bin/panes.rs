@@ -2,7 +2,7 @@
 //! WORD`. Its window shows the word, what is typed into it and its size.
 //!
 //! Capital letters are commands, for the tests and for trying: `Q` ends it,
-//! closing its window; `X` makes it crash; `F` says 500 times that all of its
+//! and its window goes with it; `X` makes it crash; `F` says 500 times that all of its
 //! window changed; `H` makes it stop for ever, reading nothing; `P` makes
 //! requests it may not make and shows how many were refused.
 #![no_std]
@@ -46,6 +46,9 @@ fn probe(desk: u64, console: u64) -> (u8, u8) {
         (console, Request::Add { number: 99, focus: true, name }),
         (desk, Request::Remove { number: 1 }),
         (console, Request::Remove { number: 1 }),
+        // Nor itself, at one of the two alone: 0 was once its own number.
+        (desk, Request::Remove { number: 0 }),
+        (console, Request::Remove { number: 0 }),
     ];
     let (mut made, mut refused) = (0, 0);
     for (endpoint, request) in asks {
@@ -86,10 +89,8 @@ fn run(start: &start::Start<'_>) -> Result<u32, &'static str> {
         };
         match event {
             Event::Key { len: 1, bytes } => match bytes[0] {
-                b'Q' => {
-                    window.close();
-                    return Ok(0);
-                }
+                // Its window goes with it.
+                b'Q' => return Ok(0),
                 b'X' => {
                     // SAFETY: none: nothing is mapped at address 16, and the
                     // fault is what is wanted.
