@@ -387,13 +387,13 @@ Something in the port that cannot be read is listed too, with no name and the re
   (`docs/design-pearl-sticks.md` 5; decided by the owner's coordinator for PS2a). Why: a Pearl partition is a pool of
   the file service's own kind, not FAT, so the stick's reader (which parses hostile FAT) does not speak for it and
   the shell must reach the service that does. It is one send-and-grant capability on that service's endpoint,
-  badged for the shell, which the root task derives for each `OPEN` on the stick endpoint (answer `Pearl`) and
+  badged for the shell, which the root task derives for each `TAKE` on the stick endpoint (answer `Pearl`) and
   revokes when the stick or its service goes; the shell keeps one at a time (`user::stick::grant`). It reaches
   nothing but that stick's partition, which the service was given as a read-only range of the driver alone. The
   shell treats it as it treats a FAT stick today, and more strictly for now: read-only, no program is started
   from it or handed folders of it, nothing is copied from it (`show` and `list` only). Two protocols never share
-  one endpoint: the stick endpoint still speaks the reader's protocol, and its `OPEN` answers `Pearl` with the
-  grant instead of a session. A name is text.
+  one endpoint: the stick endpoint is the supervisor's, and its `TAKE` answers `Pearl` with the grant instead of
+  a way to a reader. A name is text.
 - **Writing to a stick stays off in `full`.** Nothing in it holds a way to do it,
   whatever the shell says. `docs/design-stick-write.md`, accepted 2026-12-31, is for a
   kernel of its own, `full-save`: its command is `copy`, and its rules (the mark

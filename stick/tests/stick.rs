@@ -925,6 +925,20 @@ fn a_program_reads_below_its_folder_and_nowhere_else() {
     });
 }
 
+/// A program built with version 4 of the protocol, which it keeps in the pool, reads a folder of a stick as before.
+#[test]
+fn a_program_of_version_4_reads_its_folder() {
+    serve(two_folders().finish(), |server, drive| {
+        let shell = Memory::new();
+        assert_eq!(open(server, &shell).0, Status::Ok);
+        let (status, badge) = grant(server, &shell, &["IN"]);
+        assert_eq!(status, Status::Ok);
+        let memory = Memory::new();
+        assert_eq!(server.borrow_mut().handle(badge, op::ATTACH, [4, 0, 0, 0], Some(memory.clone())).0, Status::Ok);
+        assert_eq!(later(server, drive, badge, &memory, 0, b"A.TXT").unwrap(), b"inside a");
+    });
+}
+
 /// A program's capability.
 struct Held<'s, 'a> {
     server: &'s Reader<'a>,
@@ -988,7 +1002,9 @@ fn what_each_badge_may_ask() {
         assert_eq!(server.borrow_mut().takes(0, op::ATTACH), None);
         assert_eq!(server.borrow_mut().takes(0, op::OPEN), Some(0));
         assert!(server.borrow_mut().takes(badge, op::ATTACH).is_some_and(|place| (1..=GRANTS).contains(&place)));
-        // A client of another version.
+        // A client of another version. A program's `ATTACH` alone takes version 4 still.
+        let answer = server.borrow_mut().handle(0, op::OPEN, [4, 0, 0, 0], Some(Memory::new()));
+        assert_eq!(answer.0, Status::Invalid);
         for version in [3, VERSION + 1] {
             for (badge, label) in [(0, op::OPEN), (badge, op::ATTACH)] {
                 let answer = server.borrow_mut().handle(badge, label, [version, 0, 0, 0], Some(Memory::new()));

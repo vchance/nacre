@@ -316,7 +316,7 @@ impl Reports {
             delete(calls).map_err(|_| "could not delete")?;
             return Ok(false);
         };
-        watched(running, Saver { name: "usbread", domain, budget, heard: clock(), until: NEVER, calls, classified: false }, note, bit)
+        watched(running, Saver { name: "usbread", domain, budget, heard: clock(), until: clock().saturating_add(SILENT_NS), calls, classified: false }, note, bit)
     }
 
     /// `usbread` said that the stick holds one Pearl partition, and where (`nacre_stick::pearl`). The page is
@@ -350,7 +350,7 @@ impl Reports {
         if words[0] == nacre_stick::pearl::NOT_PEARL {
             // From now on the shell may be given the way to this reader.
             if let Some(reader) = &mut running.saver {
-                reader.classified = true;
+                (reader.classified, reader.until) = (true, NEVER);
             }
             // A FAT stick (or one that is refused by `usbread` itself): what only a Pearl partition needs is given up, so that
             // an ordinary stick holds no more places than before once it is classified. While `usbread` starts and reads the peak is as
@@ -663,13 +663,10 @@ impl Reports {
 
     /// Answers the calls on the stick endpoint (`nacre_stick`): which sticks are there, from `sticks` (`nacre_stick::list`), the way to the one
     /// that is served, and an eject. They are the shell's, with badge 0. It asks nothing of any device; at most [`LOOKS`] calls a time. While
-    /// the reader has not said what it holds (`Served::Later`) nothing is taken, and the calls wait.
+    /// the reader has not said what it holds (`Served::Later`) the list is answered and everything else is told to ask again.
     #[inline(never)]
     pub(super) fn answer_stick(&mut self, served: Served, sticks: &[nacre_stick::list::Listed], more: bool) {
         use nacre_stick::{list, op};
-        if matches!(served, Served::Later) {
-            return;
-        }
         // The first call is taken if it is there; after an answer of the list that is not the last the next is waited for a moment, for the shell
         // asks at once, and a pass that found it gone would answer it only a pass later.
         let mut next = clock();
@@ -699,6 +696,9 @@ impl Reports {
                     };
                     // A caller that has ended is not there to hear it.
                     let _ = reply(self.answer, &answer);
+                }
+                _ if matches!(served, Served::Later) => {
+                    let _ = reply(self.answer, &Message::new(Status::Later as u32, [0; 4]));
                 }
                 op::EJECT if shell => self.answer_eject(matches!(served, Served::Pearl(_)), got.message.words[0] != 0),
                 // The one stick that is served is number 0.

@@ -91,9 +91,11 @@
 //!
 //! The buffer is [`BUFFER`] bytes of the **caller's** memory. A session number
 //! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]). A
-//! client of another [`VERSION`] is answered [`Status::Invalid`] at `OPEN`.
-//! While no `usbread` runs, whoever stands for it answers **every** call
-//! [`Status::NoStick`].
+//! client of another [`VERSION`] is answered [`Status::Invalid`] at `OPEN`
+//! (`ATTACH` takes those from [`ATTACH_OLDEST`] on). A reader's endpoint ends
+//! with it: a call on it then brings no answer, and the shell asks the
+//! supervisor for the way to the stick again (`TAKE`), which answers why there
+//! is none.
 //!
 //! # Paths
 //!
@@ -133,6 +135,10 @@ use alloc::vec::Vec;
 
 /// The version `OPEN` names.
 pub const VERSION: u64 = 5;
+
+/// The oldest version `ATTACH` takes. A program carries the client it was built with, and its calls (`ATTACH`, `LIST`, `FILE`, `READ`,
+/// `CLOSE`) have not changed since this one: what version 5 changed is the shell's.
+pub const ATTACH_OLDEST: u64 = 4;
 /// The most grants there are at once.
 pub const GRANTS: usize = 4;
 /// The most folders of one grant.

@@ -449,7 +449,7 @@ struct Folders {
 /// The folders of the stick that a program is handed to read: one grant of its
 /// reader's (`docs/design-posix.md` 8.2).
 struct OnStick {
-    /// The stick endpoint, badged with the grant's number.
+    /// The endpoint of the stick's reader, badged with the grant's number.
     capability: u64,
     number: u64,
     /// What the program opens each as, in the order of the grant.
@@ -3734,7 +3734,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK),#[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }

@@ -163,14 +163,22 @@ impl Link for Bare {
 /// is returned, or the grant on a Pearl volume's file service, with the answer `Pearl`. Nothing else that is brought is kept.
 fn take(endpoint: u64) -> Result<u64, (Error, u32)> {
     let asked = Message::new(op::TAKE, [0; 4]);
-    let answer = call(endpoint, &asked, 1, clock().saturating_add(answer_wait_ns(op::OPEN))).map_err(|error| {
-        let failed = match error {
-            crate::Error::Gone | crate::Error::NoCapability => Failed::Gone,
-            crate::Error::TimedOut => Failed::TimedOut,
-            _ => Failed::Other,
-        };
-        (Error::Call(failed), 0)
-    })?;
+    let until = clock().saturating_add(answer_wait_ns(op::OPEN));
+    let answer = loop {
+        let answer = call(endpoint, &asked, 1, until).map_err(|error| {
+            let failed = match error {
+                crate::Error::Gone | crate::Error::NoCapability => Failed::Gone,
+                crate::Error::TimedOut => Failed::TimedOut,
+                _ => Failed::Other,
+            };
+            (Error::Call(failed), 0)
+        })?;
+        // The stick's reader has not said yet what it reads: asked again, for as long as one call would be waited for.
+        if Status::of(answer.label) != Some(Status::Later) || clock() >= until {
+            break answer;
+        }
+        ask_again_soon();
+    };
     let brought = Some(answer.slots[0]).filter(|&slot| slot != NO_SLOT).map(u64::from);
     let port = u32::try_from(answer.words[3]).unwrap_or(0);
     match (Status::of(answer.label), brought) {
@@ -208,9 +216,26 @@ fn answered(endpoint: u64, message: &Message, within: u64) -> Result<(u32, [u64;
     }
 }
 
-/// One round of an eject of the Pearl stick served behind `endpoint`.
+/// The wait before the supervisor is asked again after `Later`: its answer comes at its next look, so this only keeps the asks apart.
+fn ask_again_soon() {
+    let then = clock().saturating_add(100_000_000);
+    if let Ok(never) = crate::create_notification(crate::BUDGET) {
+        let _ = crate::wait_until(never, u64::MAX, then);
+        let _ = delete(never);
+    }
+}
+
+/// One round of an eject of the Pearl stick served behind `endpoint`. While the stick's reader has not said what it reads, the same ask is
+/// made again, for as long as one call would be waited for.
 pub fn eject(endpoint: u64, repeat: bool) -> Result<nacre_stick::client::Ejecting, Error> {
-    nacre_stick::client::eject(&mut Bare(endpoint), repeat)
+    let until = clock().saturating_add(UNGRANT_WAIT_NS);
+    loop {
+        let answer = nacre_stick::client::eject(&mut Bare(endpoint), repeat);
+        if answer != Err(Error::Status(Status::Later)) || clock() >= until {
+            return answer;
+        }
+        ask_again_soon();
+    }
 }
 
 /// Takes the grant `number` back.

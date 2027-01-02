@@ -474,8 +474,8 @@ format changes. What the sections above left open, and what was chosen:
   whole stick is not handed over. `--write` on a stick stays refused: Nacre
   does not write FAT.
 - The shell asks `usbread` for a grant of those folders (`GRANT`, stick
-  protocol 4) and gives the program the stick endpoint badged with the grant's
-  number. That badge may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`, below the
+  protocol 4 or later) and gives the program the endpoint of that `usbread`
+  badged with the grant's number. That badge may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`, below the
   granted folders only; only the shell's badge, 0, has `OPEN`, `GRANT` and
   `UNGRANT`. A badge `usbread` does not know gets one plain refusal.
 - The grant is of the volume in the port then. A stick pulled out, or another in
