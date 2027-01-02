@@ -4,7 +4,8 @@ Status: **accepted**, 2026-12-17. The proposal was committed the same day
 (`77b0db5`). The hostile read is `docs/review-filesystem-service.md`, by a
 reader who did not write this note. It found S-1 to S-5. S-1 and S-4 were
 fixed before acceptance. S-5 is fixed in the commit that accepts the note:
-a device error fails the pool (section 10). S-2 and S-3 were records. The
+a device error fails the pool (section 10; since 2027-01-02 not one block that
+does not read for a reader). S-2 and S-3 were records. The
 code is the crate `files` (package `nacre-files`), `user::files`, and the
 program `user/src/bin/files.rs`. The engine runs under `cargo test`. The
 QEMU matrix passed on `e493254` (run 49991334200) and on `7e9a64b` (run
@@ -457,7 +458,7 @@ Rules, each of which the engine's tests hold it to:
 | 17 | `PINNED` | |
 | 18 | `NEVER_PURGE` | |
 | 19 | `READ_ONLY` | The pool takes no writes |
-| 20 | `CORRUPT` | What was read failed its hash; this request alone |
+| 20 | `CORRUPT` | What was to be read failed its hash, or a block of it does not read; this request alone |
 | 21 | `FAILED` | The pool failed; see section 10 |
 | 22 | `NO_SESSION` | Closed, or taken back |
 | 23 | `ABORTED` | The transaction was aborted, or never was |
@@ -771,7 +772,8 @@ for want of room.
 | Any opening: the start of the service, the reopening above, a rewire | Nothing is answered as durable (`SYNC`, a `DURABLE` request, a commit a driver's loss interrupted) until this instance has made sure of the root it read (the take-over, `docs/filesystem-format.md` 7.3). The first such request after an opening therefore writes a second copy of that root even with nothing changed; that takes no block of the data area and is not a new checkpoint. Only after it are the blocks that wait for reuse free (`docs/filesystem-format.md` 7 and 8); the engine writes nothing for an opening that is only read (a boot does: the root task sends `SYNC` to the first start before ending it, `finish_first` in `supervise_storage.rs`, and so does `off`). A pool that is read-only can write no root: its `SYNC` answers `READ_ONLY` and an interrupted commit that landed is `FAILED` |
 | Opening finds only an older root readable (12o.1) | Read-only, flag `ROLLED_BACK`. The service never passes the override. (Cannot arise in F3, where the pool is made at start; the engine has it for F4) |
 | A read fails its hash | `CORRUPT` for that request; the session and the pool go on |
-| The device fails a read | The pool is failed, as a failed write is. The request answers `FAILED` and the first row follows. It is not `CORRUPT` |
+| A block does not read (a medium error), on a device that answers | `CORRUPT` for that request, as for a wrong hash, each time it is asked for; the session, the other files and the pool go on, and written anew the data goes to other blocks. An open transaction whose change met it is given up. Where a commit or a checkpoint being applied meets it, the first row holds and nothing is answered `OK`. A write that the drive does not take is the first row too, also one that only waited and that a read handed over |
+| The device fails a read in another way (it does not answer in time, it is gone) | The pool is failed, as a failed write is. The request answers `FAILED` and the first row follows, or the wait for a new driver (`docs/restart-w2.md`). It is not `CORRUPT` |
 | A client ends while it is served, or its deadline passes | The answer finds nobody; the session is closed and what it had open is aborted |
 | A client ends between requests | Its token says so at the next wake-up, or when its place is wanted |
 | The service ends | Callers are told `GONE` by the kernel; the client library answers `Gone` for a buffer that went. In F3 the pool goes with the service |
@@ -817,7 +819,8 @@ list of blocks that failed a write) is for F4.
   session that closes with one open; the session limit, a place reused
   under a new badge, the idle rule; grants without a right; the handle
   limit; 30,000 random requests after which the checker and the scrub pass;
-  a device that fails on a write, twice, and on a read.
+  a device that fails on a write, twice, and on a read. Blocks that do not
+  read, in `files/tests/rewire.rs` and, in a boot, `x86-full-shell-bad-block`.
 * **Fuzz** (`fuzz/fuzz_targets/files.rs`, target `files`, the nightly run):
   several sessions with their own rights against a small model of the volume,
   on a drive with a volatile cache, with faults, driver losses, restarts and
