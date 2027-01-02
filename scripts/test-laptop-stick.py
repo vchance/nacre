@@ -155,7 +155,7 @@ def self_test():
              (desk + built, False), (desk.replace(laptop.NO_BUILT_IN, b""), False), (desk.replace(laptop.READ_ONLY_MARK, b""), False),
              *[(desk + mark, False) for mark in (b"nacre-gate: serial=", laptop.WRITE_MARK, laptop.ZERO_MARK, matrix.DESK_TEST_MARK,
                                                  matrix.USB_STOR_WRITE_MARK, matrix.PEARL_WRITE_MARK, *matrix.USB_WRITE_MARKS,
-                                                 *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK)]]
+                                                 *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK, *matrix.NET_STICK_MARKS)]]
     for image, good in cases:
         try:
             laptop.check_desk_image(image, matrix, rev)
@@ -163,6 +163,15 @@ def self_test():
         except laptop.Refused:
             refused = True
         assert refused != good, image
+    # With the USB mouse's driver it is `--full-desk-usb`'s, and each stick refuses the other's image.
+    for image, usb, good in [(desk + laptop.USB_MOUSE_MARK, True, True), (desk, True, False), (desk + laptop.USB_MOUSE_MARK, False, False),
+                             (desk + laptop.USB_MOUSE_MARK + matrix.USB_STOR_WRITE_MARK, True, False)]:
+        try:
+            laptop.check_desk_image(image, matrix, rev, usb)
+            refused = False
+        except laptop.Refused:
+            refused = True
+        assert refused != good, (image, usb)
     print("ok: a desktop stick is refused with a write mark, a gate, a test's hook, no screen program or no revision, and only then")
     return 0
 

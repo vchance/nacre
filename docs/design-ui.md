@@ -1133,8 +1133,9 @@ needed: this kernel has no stick and no network adapter, and uses two of the thr
 | Double press, right button menus | None; the right and middle buttons reach a drawn window's program and do nothing else | |
 | The hand-over and question rules (2.6) | Not built | Stages 6 and 7 |
 
-**Limits.** One mouse. **A receiver that carries both a wireless keyboard and mouse serves only one of the two**: `xhci` opens one session of a
-device at a time. A program that ends as the person presses can leave the press to land on whatever is tiled there then; the line at the top says who
+**Limits.** One mouse. A receiver that carries both a wireless keyboard and mouse is served as both, with both options naming its port (a host
+test of the bus, `a_keyboard_and_a_mouse_in_one_receiver_are_both_served`; no boot, as QEMU has no such device); if one of its two drivers ends, it
+cannot be started again while the other is open, until the receiver is pulled and put back. A program that ends as the person presses can leave the press to land on whatever is tiled there then; the line at the top says who
 has the keys. A hang of `desk` does not stop the pointer, and a press then still chooses what the console's own layout says.
 
 ## 10. Questions for the owner
