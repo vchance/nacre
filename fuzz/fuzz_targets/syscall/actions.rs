@@ -26,7 +26,12 @@ pub enum Action {
     Interrupt,
 }
 
-/// The calls that came after the first 45.
+/// The ABI's highest call number.
+pub const LAST: u64 = call::TIME_SET_FROM;
+
+/// The calls that came after the first 45. A new call of the ABI goes in here
+/// or in `of`, and is `LAST`: `scripts/fuzz-floor.py --whole` fails its pull
+/// request until then.
 const LATER: [u64; 19] = [
     call::PCI_INFO,
     call::PCI_CLAIM,
@@ -75,15 +80,20 @@ pub fn of(number: u8) -> Action {
 
 /// A call another core makes meanwhile, chosen by `seed`.
 pub fn other_call(seed: u64) -> u64 {
-    match seed % 58 {
+    match seed % (39 + LATER.len() as u64) {
         n @ 0..39 => n,
         n => LATER[n as usize - 39],
     }
 }
 
+/// The action a process does that makes call `number`.
+pub fn made(number: u64) -> Action {
+    if number <= LAST { Action::Call(number) } else { Action::NoCall(number) }
+}
+
 /// The calls of the ABI: 45 to 47 are none, and the retired ones are refused.
 fn calls() -> impl Iterator<Item = u64> {
-    (0..=call::TIME_SET_FROM).filter(|n| !(45..=47).contains(n) && !call::RETIRED.contains(n))
+    (0..=LAST).filter(|n| !(45..=47).contains(n) && !call::RETIRED.contains(n))
 }
 
 /// Everything there is to do.
@@ -93,8 +103,6 @@ fn all() -> BTreeSet<Action> {
 
 /// Panics if a call of the ABI is the action of no number.
 pub fn check() {
-    // A new call comes with a new version: then add it here and to `LATER`.
-    assert_eq!((abi::VERSION_MAJOR, abi::VERSION_MINOR), (6, 1), "has the ABI a call that is not made here?");
     let all = all();
     for number in calls() {
         assert!(all.contains(&Action::Call(number)), "call {number} is never made");
@@ -110,10 +118,11 @@ pub struct Reached {
 
 impl Reached {
     /// `action` was done and answered `answer`, or nothing yet: the caller
-    /// waits, has gone, or has more steps to take. Says what is left whenever
-    /// that changes, so that the last such line of a log is how it ended.
+    /// waits, has gone, or has more steps to take. That is no success: the
+    /// answer is noted when it comes. Says what is left whenever that changes,
+    /// so that the last such line of a log is how it ended.
     pub fn note(&mut self, action: Action, answer: Option<u64>) {
-        let well = answer.is_none_or(|status| status == status::OK);
+        let well = answer == Some(status::OK);
         let before = self.done.get(&action).copied();
         if before == Some(true) || before == Some(well) {
             return;

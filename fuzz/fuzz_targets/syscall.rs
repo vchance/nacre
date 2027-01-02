@@ -31,6 +31,7 @@
 #![no_main]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use libfuzzer_sys::arbitrary::Unstructured;
@@ -133,6 +134,10 @@ struct Driver {
     /// The second result word of every thread woken since the last check:
     /// the bits a waiter was handed are among them.
     woken_words: Cell<u64>,
+    /// The call each thread has made and has no answer to yet, by its slot.
+    unanswered: BTreeMap<usize, u64>,
+    /// A call made by `makes` since this was last cleared was refused.
+    refused: bool,
 }
 
 impl Driver {
@@ -160,6 +165,8 @@ impl Driver {
             caller: Rc::new(Cell::new(0)),
             notices: RefCell::new(Vec::new()),
             woken_words: Cell::new(0),
+            unanswered: BTreeMap::new(),
+            refused: false,
         };
         // Few mapping records a page, so that pages of them come and go and
         // a full one is common. Set before the first record is made.
@@ -246,7 +253,12 @@ impl Driver {
         };
         let faulted = matches!(event, Event::Fault(_));
         let made = match event {
-            Event::Syscall { number, .. } => Some(number),
+            Event::Syscall { number, .. } => {
+                self.unanswered.insert(p, number);
+                Some(number)
+            }
+            // The next step of the call it made before.
+            Event::Work => self.unanswered.get(&p).copied(),
             _ => None,
         };
         let mut answer = None;
@@ -279,13 +291,16 @@ impl Driver {
                 }
             }
         }
-        match made {
-            Some(number) if number <= call::TIME_SET_FROM => {
-                note(Action::Call(number), answer.map(|result| result[0]));
+        if let Some(number) = made {
+            // The two that never return have done well once the thread has gone.
+            let gone = matches!(number, call::EXIT | call::THREAD_EXIT) && !self.scheduler.alive(p);
+            let said = answer.map(|result| result[0]).or(gone.then_some(status::OK));
+            if said.is_some() {
+                self.unanswered.remove(&p);
             }
-            Some(number) => note(Action::NoCall(number), answer.map(|result| result[0])),
-            None if faulted => note(Action::Fault, None),
-            None => {}
+            note(actions::made(number), said);
+        } else if faulted {
+            note(Action::Fault, Some(status::OK));
         }
         if let (Some(slot), Some(result)) = (split_into, answer) {
             if result[0] == status::OK {
@@ -319,8 +334,24 @@ impl Driver {
         let answer = self.event(p, Event::Syscall { number, args });
         if let Some(result) = answer {
             assert!(result[0] <= status::NOT_ADMITTED, "call {number} gave status {}", result[0]);
+            self.refused |= result[0] != status::OK;
         }
         self.check();
+        answer
+    }
+
+    /// As `makes`, and takes the steps the call has left, up to a number no
+    /// call of a chain needs, with nothing in between.
+    fn finishes(&mut self, p: usize, number: u64, args: [u64; WORDS]) -> Option<[u64; WORDS]> {
+        let mut answer = self.makes(p, number, args);
+        for _ in 0..64 {
+            if answer.is_some() || !self.scheduler.alive(p) || !self.scheduler.is_working(self.scheduler.id(p)) {
+                break;
+            }
+            answer = self.event(p, Event::Work);
+            self.refused |= answer.is_some_and(|result| result[0] != status::OK);
+            self.check();
+        }
         answer
     }
 
@@ -392,7 +423,14 @@ impl Driver {
     /// Calls that each need the one before, which random ones hardly ever
     /// make in a row: `seed` says which chain, and with what. What they make
     /// stays, for other calls to use and take apart.
-    fn chain(&mut self, p: usize, seed: u64) -> Option<()> {
+    /// It did well if it came to its end and no call of it was refused.
+    fn chain(&mut self, p: usize, seed: u64) {
+        self.refused = false;
+        let whole = self.links(p, seed).is_some() && !self.refused;
+        note(Action::Chain, Some(if whole { status::OK } else { status::INVALID }));
+    }
+
+    fn links(&mut self, p: usize, seed: u64) -> Option<()> {
         const NONE: u64 = u64::MAX;
         let at = device_address(seed >> 16);
         // Any budget it holds: one it split can be destroyed under all this.
@@ -425,6 +463,10 @@ impl Driver {
                 self.makes(p, call::REGION_ATTACH, [region, MEMORY, abi::NO_SLOT, 0, 1, 0, 0, 0])?;
                 let page = (seed >> 16) % 8;
                 self.makes(p, call::REGION_MAP, [region, page, 0, seed >> 24 & 1, 1, abi::access::READ_WRITE, 0, 0])?;
+                // The same memory beside the region, and how the child is.
+                let beside = USER_BASE as u64 + (16 + (seed >> 48) % 16) * 4096;
+                self.finishes(p, call::MAP_INTO, [child, MEMORY, beside, abi::access::READ_WRITE, 0, 0, 0, 0])?;
+                self.makes(p, call::DOMAIN_INFO, [child, 0, 0, 0, 0, 0, 0, 0])?;
                 if seed & 1 << 32 != 0 {
                     self.makes(p, call::REGION_UNMAP, [region, page, 1, 0, 0, 0, 0, 0])?;
                     self.makes(p, call::FAULT_HANDLER, [child, 0, 0, 0, 0, 0, 0, 0])?;
@@ -447,12 +489,17 @@ impl Driver {
                 let entry = USER_BASE as u64 + 0x40;
                 self.makes(p, call::THREAD_START, [thread, entry, entry + 0x1000, 0, 0, 0, 0, 0])?;
             }
-            // A budget with something on it, destroyed a step at a time: the
-            // rest of its steps are taken as the thread is picked again.
+            // A budget with something on it, destroyed a step at a time: at
+            // once, or the rest of its steps as the thread is picked again.
             4 => {
                 let sub = self.makes_slot(p, call::SPLIT, [BUDGET_SLOT, 8 + (seed >> 8) % 8, 0, 0, 0, 0, 0, 0])?;
                 self.makes_slot(p, call::ALLOCATE, [sub, 1 + (seed >> 16) % 4, 0, 0, 0, 0, 0, 0])?;
-                self.makes(p, call::DESTROY, [sub, 0, 0, 0, 0, 0, 0, 0])?;
+                let destroy = [sub, 0, 0, 0, 0, 0, 0, 0];
+                if seed & 8 == 0 {
+                    self.finishes(p, call::DESTROY, destroy)?;
+                } else {
+                    self.makes(p, call::DESTROY, destroy);
+                }
             }
             // A call from another program, received and answered.
             5 => {
@@ -509,10 +556,15 @@ impl Driver {
             if !self.processes.contains(&run.thread) {
                 self.processes.push(run.thread);
             }
+            // What the last thread of this slot asked is never answered.
+            self.unanswered.remove(&run.thread);
             assert!(self.scheduler.admit(run.id(), 1).is_some());
             return;
         };
         assert!(result[0] <= status::NOT_ADMITTED, "woken with status {}", result[0]);
+        if let Some(number) = self.unanswered.remove(&run.thread) {
+            note(actions::made(number), Some(result[0]));
+        }
         if result[0] == status::OK {
             self.woken_words.set(self.woken_words.get() | result[1]);
         }
@@ -1253,7 +1305,7 @@ fuzz_target!(|data: &[u8]| {
             continue;
         }
         if action == Action::Interrupt {
-            note(action, None);
+            note(action, Some(status::OK));
             d.interrupt(LINES.start + (args[6] % 4) as u32);
             d.check();
             continue;
@@ -1297,8 +1349,7 @@ fuzz_target!(|data: &[u8]| {
                 continue;
             }
             Action::Chain => {
-                let whole = d.chain(p, args[5]).is_some();
-                note(action, Some(if whole { status::OK } else { status::INVALID }));
+                d.chain(p, args[5]);
                 d.check();
                 continue;
             }
