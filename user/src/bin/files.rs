@@ -168,6 +168,16 @@ fn beat() {
     }
 }
 
+/// The test build's wait before one request: the service hangs for much longer
+/// than the 10 s the shell of that build waits.
+#[cfg(feature = "desk-test")]
+fn stall() {
+    if let Ok(never) = user::create_notification(BUDGET) {
+        let _ = user::wait_until(never, 0, clock().saturating_add(40_000_000_000));
+        let _ = delete(never);
+    }
+}
+
 static ZEROS: [u8; BUFFER] = [0; BUFFER];
 
 /// The pool's device: memory this program allocated and mapped, which
@@ -252,8 +262,9 @@ struct DiskDevice {
     fs_blocks: u64,
     /// Copied into each transfer: the driver checks the bounds against it.
     range: Option<u64>,
-    /// The storage manager said this partition has the Nacre pool type. Set in
-    /// the first start only: the driver never says, and never formats.
+    /// The storage manager said this is the disk's one partition of the Nacre
+    /// pool type. Set in the first start only: the driver never says, and never
+    /// formats.
     nacre: bool,
     /// What the driver said of the disk, and the range of the partition.
     volatile_cache: bool,
@@ -1667,6 +1678,13 @@ fn run_service<D: Rewirable>(
         // Before another is made: a shell that is gone holds none of the places.
         if label == op::DERIVE {
             server.end_orphaned_grants();
+        }
+        // The desktop's test kernel (docs/design-ui.md stage 1): a change of
+        // the never-purge mark is answered later than the shell waits. It is
+        // made all the same, which the shell cannot know.
+        #[cfg(feature = "desk-test")]
+        if label & proto::OP_MASK == op::SET_NEVER_PURGE {
+            stall();
         }
         match server.serve(answer, slot, label, words) {
             Served::Replied => {

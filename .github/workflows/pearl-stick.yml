@@ -1,0 +1,97 @@
+name: Pearl stick
+
+# What a first real Pearl stick is made from (docs/making-a-pearl-stick.md, "The first real stick"), built on hosted runners from one revision and never
+# on a person's machine: the kernel `full-pearl`, as `scripts/laptop-stick.py --full-pearl` builds and checks it, and the host program `nacre-fs` for
+# macOS on Apple silicon, which then only runs `nacre-fs mkstick` on the person's own computer. Nothing of anybody's is here: no report, serial or drive.
+# By hand only:
+#   gh workflow run pearl-stick.yml --ref <branch>
+# Each artifact holds its files, SHA256SUMS (as `shasum -a 256 -c` reads it) and REVISION; the two belong to one run. Kept three days.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kernel:
+    name: The kernel full-pearl
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The revision built
+        run: git log -1 --format='%H %s'
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build, and check the image
+        run: |
+          set -euo pipefail
+          export NACRE_LAPTOP_OUT="$RUNNER_TEMP/pearl"
+          python3 scripts/laptop-stick.py --full-pearl HEAD | tee "$RUNNER_TEMP/pearl-build.log"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP"/pearl/fullpearl-*/EFI/BOOT/BOOTX64.EFI "$RUNNER_TEMP/out/BOOTX64.EFI"
+          git rev-parse HEAD > "$RUNNER_TEMP/out/REVISION"
+          cp "$RUNNER_TEMP/pearl-build.log" "$RUNNER_TEMP/out/BUILD.txt"
+          (cd "$RUNNER_TEMP/out" && sha256sum BOOTX64.EFI REVISION > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pearl-stick-kernel
+          path: ${{ runner.temp }}/out/*
+          retention-days: 3
+
+  tool:
+    name: The program nacre-fs for macOS on Apple silicon
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build
+        run: cargo build --locked --release -p nacre-fs --bin nacre-fs
+      - name: What was built
+        run: |
+          file target/release/nacre-fs
+          [ "$(uname -m)" = arm64 ] || { echo "::error::this runner is not Apple silicon"; exit 1; }
+          file target/release/nacre-fs | grep -q arm64
+          target/release/nacre-fs mkstick --help | head -40
+      # The released program, on an attached disk image: a virtual disk is not attached by USB, so it refuses, before it asks anything and before it
+      # writes anything, and says why. (The daily job stick-device runs the rest of the program on such a disk.)
+      - name: The released program refuses a disk that is not a USB stick, and writes nothing
+        run: |
+          set -uo pipefail
+          truncate -s 400m "$RUNNER_TEMP/disk.img"
+          dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/disk.img" | awk 'NR==1{print $1}')
+          echo "attached $dev"
+          before=$(shasum -a 256 "$RUNNER_TEMP/disk.img" | cut -d' ' -f1)
+          printf 'x' > "$RUNNER_TEMP/boot.efi"
+          set +e
+          # At a terminal (`script` makes one), as the person has it: without one the program refuses before it looks at the disk.
+          script -q "$RUNNER_TEMP/refused.txt" sudo target/release/nacre-fs mkstick "$dev" --device --boot-file "$RUNNER_TEMP/boot.efi" < /dev/null
+          code=$?
+          cat "$RUNNER_TEMP/refused.txt"
+          set -e
+          hdiutil detach "$dev" -force || true
+          after=$(shasum -a 256 "$RUNNER_TEMP/disk.img" | cut -d' ' -f1)
+          [ "$code" != 0 ] || { echo "::error::the program made a stick of a disk that is not USB"; exit 1; }
+          grep -q "removable disk attached by USB" "$RUNNER_TEMP/refused.txt" || { echo "::error::the refusal does not say why"; exit 1; }
+          [ "$before" = "$after" ] || { echo "::error::the disk image was written"; exit 1; }
+      - name: Files and sums
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp target/release/nacre-fs "$RUNNER_TEMP/out/nacre-fs"
+          git rev-parse HEAD > "$RUNNER_TEMP/out/REVISION"
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 nacre-fs REVISION > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pearl-stick-tool-macos-arm64
+          path: ${{ runner.temp }}/out/*
+          retention-days: 3

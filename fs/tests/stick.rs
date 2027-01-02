@@ -335,6 +335,7 @@ fn facts(device: bool) -> Facts {
         removable: Some(true),
         usb: Some(true),
         mounted: Some(false),
+        model: None,
         contents: Contents { lines: vec!["GPT partition 1: \"x\", 1.0 GiB".into()], efi: false, unreadable: None },
     }
 }
@@ -667,4 +668,33 @@ fn a_disk_that_cannot_be_opened_is_refused_with_words_that_are_true() {
     assert!(matches!(refused, Err(MakeError::Refused(_))), "{refused:?}");
     let text = MakeError::Refused(Refusal::Busy).to_string();
     assert!(text.contains("Nothing was written") && text.contains("Eject"), "{text}");
+}
+
+#[test]
+fn a_disk_of_a_terabyte_is_never_made_a_stick_of_and_the_question_says_what_the_system_calls_the_disk() {
+    let big = Facts { bytes: 1_000_204_886_016, ..facts(true) };
+    assert_eq!(refuse(&big, false), Err(Refusal::TooLarge(1_000_204_886_016)));
+    // An image file of that size is the person's own choice: the limit is for disks.
+    assert_eq!(refuse(&Facts { exists: false, bytes: 1_000_204_886_016, ..facts(false) }, false), Ok(()));
+    let at_most = Facts { bytes: DEVICE_MOST, ..facts(true) };
+    assert_eq!(refuse(&at_most, false), Ok(()));
+    let named = Facts { model: Some("SanDisk Cruzer".into()), ..facts(true) };
+    let plan = plan(64_000_000_000 / 512, 512, None, None).unwrap();
+    let asked = question(&named, &plan);
+    assert!(asked.contains("a removable disk attached by USB, called \"SanDisk Cruzer\" by the system"), "{asked}");
+    assert!(question(&facts(true), &plan).contains("a removable disk attached by USB.\n"), "no model is said when the system does not say one");
+}
+
+#[test]
+fn the_pearl_partition_of_a_whole_image_is_found_and_read_as_a_pool() {
+    let image = Tmp::new("whole512");
+    let o = small(image.path(), 100);
+    let done = make(&o, &mut no_question).unwrap();
+    let file = std::fs::File::open(image.path()).unwrap();
+    let (first, bytes) = pearl_partition(&file).expect("a Pearl partition");
+    assert_eq!((first, bytes), (done.plan.pearl.0 * 512, done.plan.pearl.1 * 512));
+    // An image with no table, a pool alone, has none: it is read as it is.
+    let alone = Tmp::new("alone512");
+    std::fs::write(alone.path(), vec![0u8; 1 << 20]).unwrap();
+    assert_eq!(pearl_partition(&std::fs::File::open(alone.path()).unwrap()), None);
 }

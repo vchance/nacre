@@ -2,13 +2,13 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 40] = [
+const PROGRAMS: [&str; 41] = [
     "msitest",
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
     "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound", "nvme",
     "vnet", "igb", "net", "netcheck", "xhci", "usbdisk", "usbkbd",
-    "usbread", "usbnet", "startcheck",
+    "usbread", "usbnet", "startcheck", "desk",
 ];
 
 const PIE: &str = "-Crelocation-model=pic\x1f-Clink-arg=-pie\x1f-Clink-arg=--no-dynamic-linker\x1f-Clink-arg=--apply-dynamic-relocs";
@@ -117,6 +117,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // lends the helper the console, to say its measurements: in no other build.
     if cfg!(feature = "full-tls-test") {
         features.extend(["--features", "tls-test-console"]);
+    }
+    // The desktop's test kernel (docs/design-ui.md stage 1): in no other build.
+    if cfg!(feature = "full-desk-test") {
+        features.extend(["--features", "desk-test"]);
     }
     // The test kernel whose disk driver turns down one INFO: in no other build.
     if cfg!(feature = "full-nvme-mute-test") {

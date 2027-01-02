@@ -207,6 +207,13 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         (self.oldest, self.kept, self.back) = (0, 0, 0);
     }
 
+    /// The screen no longer shows what was drawn, as after another picture
+    /// was over it: the next flush draws every cell.
+    pub fn redraw(&mut self) {
+        self.drawn.fill((0, 0));
+        self.changed.fill(true);
+    }
+
     /// The most lines of history at this width.
     pub fn capacity(&self) -> usize {
         HISTORY.checked_div(self.columns).unwrap_or(0)

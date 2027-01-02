@@ -842,7 +842,16 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                 let at = known.len() - 1;
                 let called = name(&known, at).ok_or(Failure::Said("no name"))?;
                 let default = usual.is_some_and(|chosen| chosen.identity == known[at].identity);
-                let state = "read-only: a Pearl stick is not written yet";
+                // What the stick really is: this kernel writes none, or the service opened it read only (a write protected stick, no flush).
+                let state = if volume.flags & flag::ROLLED_BACK != 0 {
+                    "read-only: its newest version does not read"
+                } else if !super::PEARL_WRITES {
+                    "read-only: this kernel writes no Pearl stick"
+                } else if volume.flags & flag::READ_ONLY != 0 {
+                    "read-only: the stick takes no writes, or does not say that it flushes"
+                } else {
+                    "read and write"
+                };
                 say(out, called, format_args!("Pearl, USB stick"), state, default)?;
                 say_label(out, &volume.label[..volume.length], &volume.named)?;
                 if twin(&known, at) {

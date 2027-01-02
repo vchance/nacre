@@ -419,9 +419,9 @@ see that what people really use runs on Nacre. Nothing of them is in the reposit
     built for size it is 6,790,344 bytes (6.48 MiB). The runs that measured it: 53149017596 and 53154418521.
     Run on a shell of 64 MiB (a machine with 512 MiB or more of memory free at start; run 53176948669, `x86-full-wasm-tools-large`), **the least `--mem` that runs jaq was 15M** (before #347, when the runner copied the file; 9M since, see design-wasm-direct.md 13.1) (measured at
     1 MiB steps: 14M, 13M and 12M fail with `memory allocation of 12288 bytes failed`). On a shell of 16 MiB it is refused with "this computer has too little memory".
-- **What is kept:** nothing. The boot reads the result from the runner's temporary folder; the tools are not a program of Nacre, are not
-  handed out, and their dependencies are not in `Cargo.lock`, `deny.toml` or `THIRD-PARTY-NOTICES`. Whoever hands such a program out needs the notices
-  of its whole tree (`scripts/rust-std.py notices` makes them for a program of `rust-std/`).
+- **What is kept:** on the boot's runner, nothing. By hand, `stick-programs.yml` (`docs/laptop-write-setup.md` section 9) builds both for the owner's stick and keeps them, with the licence texts of their crates (`NOTE-HEX.TXT`, `NOTE-JAQ.TXT`), in an artifact for three days; the repository is public, so that artifact is visible to anyone who can read it. The tools are not a program of Nacre, are not
+  part of a release, and their dependencies are not in `Cargo.lock`, `deny.toml` or `THIRD-PARTY-NOTICES`. Whoever hands such a program out needs the notices
+  of its whole tree: the notes of the artifact gather the licence files of every crate of the build (`tool_notices` in `scripts/wasm-build.sh`), and the standard library's are in `TRANSLAT-NOTICES.TXT`.
 - **The licence of jaq** (`LICENSE-MIT` at the commit above, as published; the copyright holder is named in its `Cargo.toml`: Michael Färber):
 
   > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the

@@ -19,10 +19,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bar;
 pub mod date;
+pub mod draw;
 pub mod keyboard;
 mod line;
 pub mod pace;
+pub mod picture;
 pub mod policy;
 pub mod protocol;
 pub mod render;
@@ -48,4 +51,4 @@ pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};
 pub use settle::Settle;
 pub use transmit::{Sent, Transmit};
 pub use ring::Ring;
-pub use server::{Console, Counters, Gate, Handled, Signal, Typed, gate};
+pub use server::{Console, Counters, Gate, Handled, Signal, Typed, gate, is_window};

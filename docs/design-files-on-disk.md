@@ -118,7 +118,9 @@ The service formats a partition only when all of these hold:
 
 1. **Type.** `store` handed it out as the Nacre pool type GUID (a new
    GUID, minted once, written in `nacre-store` and the test disk). A
-   partition of any other type is never offered to `files` as data.
+   partition of any other type is never offered to `files` as data. It is
+   also the only partition of that type on the disk: with two, none is
+   formatted (`docs/storage.md`, since stage S0 of `docs/design-strands.md`).
 2. **Blank, or an interrupted format of ours.** Read the two label
    blocks (0 and last) and both root-record rings (blocks 1..65 and the
    65 before the last; `fs/src/format.rs:254-258`, 520 KiB). Allowed:

@@ -153,8 +153,19 @@ pub mod console {
     pub const KEYBOARD_COMMAND: u64 = 5;
     pub const KEYBOARD_INTERRUPT: u64 = 6;
 
+    /// In a kernel with a desktop (docs/design-ui.md), with
+    /// [`Argument::desktop`]: the notification the screen program signals a
+    /// frame on, which the console waits on and signals itself to wake the
+    /// thread that copies.
+    pub const DESK_FRAMES: u64 = 7;
+    /// In the test build of such a kernel: the notification on which the
+    /// console passes the test keys on to the screen program.
+    pub const DESK_KEYS: u64 = 8;
+
     /// Set in the port if the keyboard's capabilities are there.
     const KEYBOARD: usize = 1 << 15;
+    /// Set in the port where there is a desktop.
+    const DESKTOP: usize = 1 << 14;
 
     /// What the console is started with, in one word.
     #[derive(Clone, Copy, Default)]
@@ -162,6 +173,9 @@ pub mod console {
         /// The serial port's first I/O port; 0 where it has registers.
         pub port: u16,
         pub keyboard: bool,
+        /// There is a screen program, and a screen: the console has its line,
+        /// and Ctrl-\ and Ctrl-] are its own.
+        pub desktop: bool,
         /// The screen's size in pixels and pixels per line, each under 65536
         /// and the last under 16384; a width of 0 is no screen.
         pub width: usize,
@@ -173,15 +187,18 @@ pub mod console {
 
     impl Argument {
         pub fn pack(self) -> u64 {
-            let port = usize::from(self.port) | if self.keyboard { KEYBOARD } else { 0 };
+            let port = usize::from(self.port)
+                | if self.keyboard { KEYBOARD } else { 0 }
+                | if self.desktop { DESKTOP } else { 0 };
             let line = self.stride | usize::from(self.layout) << 14;
             (port | self.width << 16 | self.height << 32 | line << 48) as u64
         }
 
         pub fn unpack(word: usize) -> Argument {
             Argument {
-                port: (word & (KEYBOARD - 1)) as u16,
+                port: (word & (DESKTOP - 1)) as u16,
                 keyboard: word & KEYBOARD != 0,
+                desktop: word & DESKTOP != 0,
                 width: word >> 16 & 0xffff,
                 height: word >> 32 & 0xffff,
                 stride: word >> 48 & 0x3fff,
@@ -191,6 +208,44 @@ pub mod console {
     }
 }
 
+/// The screen program's (`desk`, docs/design-ui.md 2.1): what root gives it,
+/// and nothing else.
+pub mod desk {
+    /// The console's endpoint, badged as the screen program's.
+    pub const CONSOLE: u64 = 0;
+    /// The notification it signals a frame on.
+    pub const FRAMES: u64 = 1;
+    /// In the test build: the notification the test keys come on.
+    pub const KEYS: u64 = 2;
+    /// The bits of [`KEYS`].
+    pub const MARK: u64 = 1;
+    pub const HANG: u64 = 2;
+    pub const END: u64 = 4;
+
+    /// What it is started with: its picture's size and how the screen keeps
+    /// colours.
+    #[derive(Clone, Copy, Default)]
+    pub struct Argument {
+        pub width: usize,
+        pub height: usize,
+        /// `font::Layout::code`.
+        pub layout: u8,
+    }
+
+    impl Argument {
+        pub fn pack(self) -> u64 {
+            self.width as u64 | (self.height as u64) << 16 | u64::from(self.layout) << 32
+        }
+
+        pub fn unpack(word: usize) -> Argument {
+            Argument {
+                width: word & 0xffff,
+                height: word >> 16 & 0xffff,
+                layout: (word >> 32) as u8,
+            }
+        }
+    }
+}
 /// The shell's and what it runs.
 pub mod shell {
     /// The shell's console, where `root` puts it: slot 1, the boot
@@ -255,6 +310,10 @@ pub mod shell {
     /// program it starts for a person a `READ` copy (`start::kind::ENTROPY`; the owner's decision of 2027-01-01), and lends `tls` one.
     pub const ENTROPY: u64 = 34;
     pub const WITH_ENTROPY: u64 = 1 << 15;
+    /// The kernel has a desktop (docs/design-ui.md): the shell tells the
+    /// console who has the terminal, and gives up on a file call that is not
+    /// answered.
+    pub const WITH_DESK: u64 = 1 << 16;
     pub const CLOCK: u64 = 35;
     const _: () = assert!(CLOCK < abi::BUDGET_SLOT as u64 + 5 && ENTROPY > OFF_ANSWER);
     /// Where a program the shell runs finds the console it was lent.

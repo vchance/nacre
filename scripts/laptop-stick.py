@@ -13,6 +13,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full [--nvme-off] REVISION
+       scripts/laptop-stick.py --full-pearl REVISION
        scripts/laptop-stick.py --full-wasm RUNNER TRANSLATOR REVISION
        scripts/laptop-stick.py --full-write --wasm RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full-write NVMEREPORT-<rev>.TXT REVISION
@@ -31,6 +32,13 @@ target/laptop/full-<rev>/EFI and target/laptop/nacre-full-<rev>.img. With
 --nvme-off the option `nvme=off` is compiled in, so that no NVMe drive is claimed
 whatever the stick's NACRE.CFG says or whether it is read (Secure Boot); it
 leaves full-nvmeoff-<rev>/EFI and nacre-full-nvmeoff-<rev>.img.
+
+With --full-pearl the kernel is REVISION's `full-pearl` (docs/design-pearl-sticks.md 7.1; docs/making-a-pearl-stick.md): `full` whose
+`usbdisk` may also write inside a Pearl pool on a USB stick, and nothing else. Its NVMe driver is read-only and it holds no serial number. It is built
+with no NACRE_* variable, and refused unless `check_pearl_image` passes (the Pearl write mark exactly once, none of the FAT writer, make program, table
+writer, NVMe write or zeroing build, test hooks or stops). Only the kernel comes out (`EFI/BOOT/BOOTX64.EFI`, with its SHA-256); no image is made:
+the stick is made by `nacre-fs mkstick --device --boot-file`, on the person's own computer, from this file. The workflow `pearl-stick.yml` does
+this on a hosted runner, and builds that tool.
 
 With --full-wasm the kernel is the same plain read-only `full`, built with the SHA-256 of two files
 (RUNNER, the WebAssembly runner, and TRANSLATOR, the translator: docs/design-wasm-direct.md section 7), which it
@@ -656,6 +664,8 @@ def check_pearl_image(image, matrix):
     problems = matrix.pearl_problems(image, True)
     if problems:
         raise Refused("; ".join(problems))
+    if image.count(NVME_OFF_OPTIONS.encode()) != 0 or image.count(NO_BUILT_IN) != 1:
+        raise Refused("the image holds boot options compiled into it (the options are the stick's file alone), or does not say that it holds none")
     for mark in (READ_ONLY_MARK, b"nacre-gate: none;", b"nacre-gate: "):
         if image.count(mark) != 1:
             raise Refused(f"{mark.decode()!r} is not in the image exactly once")
@@ -672,7 +682,7 @@ def never_in_full(matrix, wasm=False):
     # Only `--full-wasm`, which puts the two files beside the image, has the hashes (`wasm`).
     return (matrix.PEARL_WRITE_MARK, matrix.MAKE_MARK, matrix.GPT_WRITER_MARK, *matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
             matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
-            matrix.INFO_MUTE_MARK, b"NACRE TEST: the machine is stopped here", *(() if wasm else (matrix.WASM_MARK_HASHED,)))
+            matrix.INFO_MUTE_MARK, matrix.DESK_TEST_MARK, b"NACRE TEST: the machine is stopped here", *(() if wasm else (matrix.WASM_MARK_HASHED,)))
 
 
 def refuse_marks(image, marks):
@@ -914,12 +924,13 @@ def main():
     zero = arguments[:1] == ["--nvme-zero"]
     bench = arguments[:1] == ["--nvme-bench"]
     full_wasm = arguments[:1] == ["--full-wasm"]
-    full = arguments[:1] == ["--full"] or full_wasm
+    full_pearl = arguments[:1] == ["--full-pearl"]
+    full = arguments[:1] == ["--full"] or full_wasm or full_pearl
     full_write = arguments[:1] == ["--full-write"]
     window = None
     if report or nvme or usb or save or nvme_save or rt or write or full or full_write:
         del arguments[0]
-    nvme_off = full and not full_wasm and arguments[:1] == ["--nvme-off"]
+    nvme_off = full and not full_wasm and not full_pearl and arguments[:1] == ["--nvme-off"]
     if nvme_off:
         del arguments[0]
     wasm = None
@@ -973,18 +984,18 @@ def main():
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
     what = "reporting with" if report or nvme or usb or save or nvme_save or rt else "writing with" if write else \
-        "building `full` of" if full else "building the `full` that writes the drive, of" if full_write else "measuring"
+        "building `full-pearl` of" if full_pearl else "building `full` of" if full else "building the `full` that writes the drive, of" if full_write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "full" if full else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
+        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "fullpearl" if full_pearl else "full" if full else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
     build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or rt or write or full or full_write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
         ("nvme-save", "NACRE_NVME_SAVE_REV") if nvme_save else \
         ("rt-report", "NACRE_RT_REPORT_REV") if rt else \
-        ("hw-report", "NACRE_REPORT_REV") if report else ("full", "NACRE_FULL_REV") if full else ("full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
+        ("hw-report", "NACRE_REPORT_REV") if report else (("full-pearl" if full_pearl else "full"), "NACRE_FULL_REV") if full else ("full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
     environment = {k: v for k, v in os.environ.items() if not compiles(k)}
     environment[variable] = short
     # Options in the shell are not this stick's.
@@ -1034,9 +1045,14 @@ def main():
             check_full_write_image(data, matrix, window, short, wasm[2] if wasm else None)
         except Refused as why:
             sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
-    if full:
+    if full and not full_pearl:
         try:
             check_full_image(data, matrix, nvme_off, wasm[2] if full_wasm else None)
+        except Refused as why:
+            sys.exit(f"{kernel}: {why}; not a stick for the owner's PC")
+    if full_pearl:
+        try:
+            check_pearl_image(data, matrix)
         except Refused as why:
             sys.exit(f"{kernel}: {why}; not a stick for the owner's PC")
     if usb:
@@ -1057,10 +1073,14 @@ def main():
     # is left to copy to one.
     # `may_write` only for the one kernel `check_usb_save` has passed, and
     # `may_nvme` only for one `check_write_image` has.
-    matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data, may_wasm=wasm is not None)
+    if not full_pearl:
+        matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data, may_wasm=wasm is not None)
     with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
         f.write(data)
-    print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
+    if full_pearl:
+        print(f"the kernel of the Pearl stick: {os.path.join(boot, 'BOOTX64.EFI')}\n  SHA-256 {hashlib.sha256(data).hexdigest()}\n  it is not put on a stick by this program: `nacre-fs mkstick DEVICE --device --boot-file <that file>` makes the stick (docs/making-a-pearl-stick.md)")
+    else:
+        print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
     if wasm:
         # Beside EFI, as the shell looks for them; the image holds neither (it is a boot disk, and their hashes are in its kernel).
         for name, file in zip((WASM_RUNNER_FILE, WASM_TRANSLATE_FILE), wasm[:2]):
@@ -1080,7 +1100,9 @@ def main():
         print(f"copy  {program}  beside EFI: a program to start from a file (docs/design-posix.md 9.1). The image "
               f"does not hold it.\n      At the shell: `stick` lists it; `copy {PROGRAM_NAME} check`; "
               f"`run /check one two` says what it was given.")
-    if nvme_off:
+    if full_pearl:
+        print("made: `full-pearl`: it reads the Nacre pool of the PC's NVMe drive and cannot write it (no serial number, no write gate in it), and writes inside a Pearl pool on a USB stick and nothing else")
+    elif nvme_off:
         print("made: `full` with nvme=off compiled in: it claims no NVMe drive, with or without Secure Boot")
     elif full:
         print("made: plain `full`: where the PC has an NVMe drive with a Nacre pool it reads it, and cannot write it")

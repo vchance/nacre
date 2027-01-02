@@ -255,6 +255,9 @@ NVME_KERNELS = {
     # and USB programs fault when asked. Their NVMe driver only reads, and so
     # they have no gate.
     "full": ("full", {}),
+    # The first desktop (docs/design-ui.md stage 1), whose screen program changes, hangs or ends at a key and whose file service
+    # answers one marked change late (`x86-full-desk`). Never a kernel a stick is made from.
+    "fulldesk": ("full-desk-test", {}),
     "fullcrash": ("full-crash", {}),
     # `full` that saves files to a marked stick, and the same whose programs end or hang in the middle of a save when
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
@@ -770,6 +773,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
     if (WASM_MARK_HASHED in data) != (may_wasm or kernel in (in_nvme_target(X86_KERNEL, k) for k in WASM_KERNELS)):
         raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
+    # Nor is the desktop's test build, whose keys hang a program and whose file service stalls, anything but its own test's.
+    if (DESK_TEST_MARK in data) != (kernel == in_nvme_target(X86_KERNEL, "fulldesk")):
+        raise SystemExit(f"{kernel}: the desktop's test build is there where it must not be, or not where it must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -2379,6 +2385,80 @@ def persist_machine():
     again and again (docs/design-files-on-disk.md section 6)."""
     return dict(block_machine(), name="x86-virtio-blk-persist", persist=True,
                 note="one disk over several boots")
+
+
+def two_pools_machine():
+    """`block_machine` on a disk with two partitions of the Nacre type, the
+    empty one first (docs/design-strands.md, stage S0)."""
+    return dict(block_machine(), name="x86-virtio-blk-two-pools", runner=run_two_pools,
+                note="an empty Nacre partition in front of the volume")
+
+
+def run_two_pools(machine, name, log, timeout):
+    """The volume is made while its partition is the disk's only one of the
+    type. Then an empty one appears in front of it: the volume is still the one
+    that is opened. At last both are empty: neither is formatted."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    size = POOL_SECTORS * 512
+    front, volume = POOL_FIRST, POOL_FIRST + POOL_SECTORS
+    sectors = volume + POOL_SECTORS + 2048
+    texts, problems = [], []
+
+    def table(with_front):
+        parts = [(ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi")]
+        if with_front:
+            parts.append((NACRE_TYPE, bytes([0x24]) * 16, front, front + POOL_SECTORS - 1, 0, "empty"))
+        parts.append((NACRE_TYPE, bytes([0x23]) * 16, volume, volume + POOL_SECTORS - 1, 0, "data"))
+        with open(disk, "r+b") as f:
+            for at, data in gpt_blocks(sectors, parts):
+                f.seek(at)
+                f.write(data)
+
+    def content(first):
+        with open(disk, "rb") as f:
+            f.seek(first * 512)
+            return f.read(size)
+
+    def boot(step, check):
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        problems.extend(f"{step}: {p}" for p in check(text))
+        if content(front).count(0) != size:
+            problems.append(f"{step}: the empty partition was written")
+
+    def pool_check(boots):
+        # `host_check` reads the partition where the other machines have it.
+        image = disk + ".volume"
+        with open(image, "wb") as f:
+            f.write(bytes(front * 512) + content(volume))
+        found = host_check(image, boots)
+        os.remove(image)
+        return found
+
+    with open(disk, "wb") as f:
+        f.truncate(sectors * 512)
+        f.seek(34 * 512)
+        f.write(fat_esp(b"boot-a"))
+    table(False)
+    boot("the volume alone", lambda text: check_block(text, 1) + pool_check(1))
+    table(True)
+    boot("an empty partition in front", lambda text: check_block(text, 2) + pool_check(2) + expect_lines(text, (
+        "store: 2 partitions of the Nacre pool type: none of them is formatted",
+        "store: partition 2 holds no volume: left alone",
+        "store: partition 3 holds a volume: taken",
+    )))
+    with open(disk, "r+b") as f:
+        f.seek(volume * 512)
+        f.write(bytes(size))
+    boot("two empty partitions", lambda text: check_refused(text, "store: partition 2 holds no volume: taken") + expect_lines(text, (
+        "store: partition 3 holds no volume: left alone",
+        "files: refusing the data partition: it holds no pool, and it is not to be formatted this way",
+    )))
+    if content(volume).count(0) != size:
+        problems.append("two empty partitions: the second one was written")
+    os.remove(disk)
+    return "".join(texts), problems
 
 
 def crash_machine():
@@ -7229,6 +7309,233 @@ def run_clock_rate(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def desk_machine():
+    """The first desktop (docs/design-ui.md stage 1): typed at on the PS/2
+    keyboard, its screen read back from dumps and compared with the picture
+    that the same drawing code makes on the host."""
+    machine = dict(shell_files_machine(), name="x86-full-desk", kernel="fulldesk", runner=run_desk,
+                   note="a desktop: the console's line, the screen program's picture, Ctrl-\\ and Ctrl-], a program that hangs and ends")
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fulldesk")) for a in machine["command"] if a != "-nographic"]
+    return dict(machine, command=command + ["-display", "none", "-serial", "stdio"])
+
+
+def desk_rendered(name, width, height, mark):
+    """The pixels of the console's part in the space, from the host's drawing, in a file of the machine `name`'s own:
+    repeats of it run at once."""
+    out = os.path.join(OUT, f"{name}-picture{'-mark' if mark else ''}.ppm")
+    subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height), out]
+                   + (["mark"] if mark else []), cwd=ROOT, check=True)
+    with open(out, "rb") as f:
+        return ppm_pixels(f.read())[2]
+
+
+def ppm_pixels(picture):
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+    return int(header.group(1)), int(header.group(2)), picture[header.end():]
+
+
+def run_desk(machine, name, log, timeout):
+    """Two boots: in the first the screen program is made to hang while its
+    picture is shown, in the second to end."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    format_pool(disk)
+    # A file long enough that showing it is still going on when the text key is pressed.
+    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(40000))
+    host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
+    texts, problems, seen_size = [], [], {"name": name}
+    for boot, ending in enumerate(("f11", "f12"), 1):
+        deadline = time.monotonic() + timeout / 2
+        with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+            path = os.path.join(sockets, "monitor")
+            process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                       stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                monitor = Monitor(path, process)
+                desk_session(monitor, process, log, deadline, boot, ending, seen_size)
+            except OSError as error:
+                problems.append(f"boot {boot}: {error}")
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {boot} =====\n{text}")
+        if PANIC.search(text):
+            problems.append(f"boot {boot}: saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            problems.append(f"boot {boot}: saw 'WRONG'")
+    problems += [f"on the host: {p}" for p in host_check(disk)]
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
+    """One boot of `desk_machine`; raises OSError at the first thing not seen."""
+    def output():
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+    def wait(ready, what, seconds=120):
+        until = min(deadline, time.monotonic() + seconds)
+        while True:
+            found = ready()
+            if found:
+                return found
+            if PANIC.search(output()) or process.poll() is not None or time.monotonic() > until:
+                raise OSError(f"no {what}")
+            time.sleep(0.1)
+
+    def said(text, since):
+        return wait(lambda: text in output()[since:], f"'{text}' on the serial port")
+
+    def type_line(line):
+        """Types a line on the screen's keyboard; where the log stood before."""
+        mark = len(output())
+        monitor.type(line + "\r")
+        return mark
+
+    def command(line, expected):
+        mark = type_line(line)
+        said(expected, mark)
+        wait(lambda: output()[mark:].rstrip(" ").endswith(">"), f"a prompt after '{line}'")
+
+    def shot():
+        """The screen now, whole: the monitor can answer before the dump is written, and it is then read again."""
+        for _ in range(50):
+            with contextlib.suppress(FileNotFoundError):
+                picture = monitor.picture()
+                header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+                if header and len(picture) - header.end() >= int(header.group(1)) * int(header.group(2)) * 3:
+                    return picture
+            time.sleep(0.1)
+        raise OSError("no whole picture of the screen")
+
+    def text_face(line="text   keys: Nacre"):
+        """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
+        def ready():
+            picture = shot()
+            console = read_screen(picture)[0].split("\n")
+            if console[0].strip() != line or "?" * 4 in "".join(console):
+                return False
+            width, _, pixels = ppm_pixels(picture)
+            height = seen_size["height"]
+            scale = min(max(width // 960, 1), 4)
+            cells = 32 * scale + (height - 32 * scale) // (16 * scale) * 16 * scale
+            # Below the last line of text nothing is ever drawn.
+            return not any(pixels[cells * width * 3:height * width * 3])
+        wait(ready, f"the text face with the line '{line}'", 30)
+
+    def space(mark=False):
+        """The console's part is, pixel for pixel, what the host draws."""
+        want = seen_size["mark" if mark else "plain"]
+        wait(lambda: ppm_pixels(shot())[2][:len(want)] == want,
+             "the picture the host drew" + (" with the mark" if mark else ""), 30)
+
+    said("nacre shell; type help", 0)
+    wait(lambda: output().rstrip(" ").endswith(">"), "the first prompt")
+    mark = type_line("stats")
+    found = wait(lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", output()[mark:], re.S),
+                 "the screen's size in `stats`")
+    width, height = int(found.group(1)), int(found.group(2))
+    if "plain" not in seen_size:
+        plain, marked = (desk_rendered(seen_size["name"], width, height, mark) for mark in (False, True))
+        seen_size.update(height=height, plain=plain, mark=marked)
+    text_face()
+
+    # Ctrl-] at the prompt goes to the picture, below the console's line.
+    monitor.key("ctrl-bracket_right")
+    space()
+    if boot == 2:
+        # The program ends while its picture is shown: the console goes to the
+        # text by itself, says so, and the prompt works.
+        monitor.key(ending)
+        text_face("text   keys: Nacre   the screen program does not answer")
+        command("list", "running:")
+        monitor.key("ctrl-bracket_right")
+        time.sleep(1)
+        text_face("text   keys: Nacre   the screen program does not answer")
+        command("list", "running:")
+        return
+
+    # A frame of one small rectangle is copied.
+    monitor.key("f10")
+    space(mark=True)
+    # What is typed in the picture, which cannot be seen, goes nowhere.
+    before = len(output())
+    monitor.type("list\r")
+    time.sleep(2)
+    space(mark=True)
+    if "running:" in output()[before:]:
+        raise OSError("a line typed in the picture reached the shell")
+    # Ctrl-\ always ends at the text, also pressed twice.
+    monitor.key("ctrl-backslash")
+    text_face()
+    monitor.key("ctrl-backslash")
+    text_face()
+    command("stats", "picture copied whole in")
+    monitor.key("ctrl-bracket_right")
+    space(mark=True)
+    monitor.key("ctrl-backslash")
+    text_face()
+
+    # A program that has the terminal is named in the line, and either key takes it back.
+    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 1):
+        mark = type_line("run demo")
+        said("demo: type a line:", mark)
+        text_face('text   keys: program "demo"')
+        monitor.key(key)
+        # `demo` may end or not when its read fails: either way it was taken.
+        said(f"console taken back: {number} ", mark)
+        wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the take-back")
+        text_face()
+
+    # Ctrl-\ during a long command of the shell.
+    mark = type_line("show big")
+    said("line 000050 ", mark)
+    monitor.key("ctrl-backslash")
+    said("interrupted", mark)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the long command")
+    if "line 039999 " in output()[mark:]:
+        raise OSError("the long command was not interrupted")
+
+    # The file service hangs, for 40 s, under a change. The text key is pressed
+    # at once; the prompt follows within the shell's 10 s for a call (150 s in
+    # a kernel that is not a test), and says neither "done" nor "not done".
+    stalled = time.monotonic()
+    mark = type_line("keep big")
+    time.sleep(1)
+    pressed = time.monotonic()
+    monitor.key("ctrl-backslash")
+    said("the change may or may not be on the disk", mark)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the call that was given up", 30)
+    waited = time.monotonic() - pressed
+    print(f"x86-full-desk: from the text key to the prompt under a hung file service: {waited:.1f} s", flush=True)
+    if waited > 15:
+        raise OSError(f"the prompt came {waited:.1f} s after the text key, not within 15 s")
+    text_face()
+    # The next command asks with the short wait (5 s) and says so.
+    asked = time.monotonic()
+    command("files", "does not answer")
+    waited = time.monotonic() - asked
+    print(f"x86-full-desk: a command on files while the service still hangs: {waited:.1f} s", flush=True)
+    if waited > 9:
+        raise OSError(f"a command on a file service that hangs took {waited:.1f} s")
+    # The service is back: the change was made.
+    time.sleep(max(0, 45 - (time.monotonic() - stalled)))
+    command("remove big", "is kept")
+
+    # The program hangs while its picture is shown.
+    monitor.key("ctrl-bracket_right")
+    space(mark=True)
+    monitor.key(ending)
+    text_face("text   keys: Nacre   the screen program does not answer")
+    command("list", "running:")
+    monitor.key("ctrl-bracket_right")
+    time.sleep(1)
+    text_face("text   keys: Nacre   the screen program does not answer")
+
+
 def run_shell_files(machine, name, log, timeout):
     """The boots of `shell_files_machine`: the shell's commands on files, each
     boot ended by killing QEMU, and the host's own look at the disk after each."""
@@ -7586,7 +7893,7 @@ def run_pearl_read(machine, name, log, timeout):
             until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$")
             until(r"files: a block outside the stick's partition was refused$")
             time.sleep(3.5)
-            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            listed = answered("volumes", ["Pearl, USB stick", "read-only" if machine["kernel"] == "full" else "read and write"])
             volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
             if not volume:
                 raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
@@ -7601,13 +7908,15 @@ def run_pearl_read(machine, name, log, timeout):
             answered("show copied.txt", [PEARL_READ_TEXT.decode().strip()])
             answered(f"copy {volume}missing.txt other.txt", [volume.rstrip(":"), "no such file or folder"], absent=("copied ",))
             answered("files", ["copied.txt"], absent=("other.txt",))
-            answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
+            if machine["kernel"] == "full":
+                answered(f"copy copied.txt {volume}x.txt", ["a Pearl stick cannot be written to"])
             # A rename is within one volume, whatever the two names are: each refused one leaves both files under their old names. The built-in drive's own
             # name for the second name of a file of the pool is the same volume, and goes through.
             drive = next((l.split()[0].rstrip(":") for l in unmarked(listed).splitlines() if "Nacre pool" in l), None)
             if not drive:
                 raise OSError(f"no drive name in the listing: {listed[-400:]!r}")
-            for line in (f"rename copied.txt {volume}r.txt", f"rename {volume}hello.txt h2.txt", f"rename {volume}hello.txt {volume}h3.txt"):
+            # (`full-pearl` writes the stick: a rename within it goes through there, so that the boot, which leaves the image as it was, does not ask it.)
+            for line in (f"rename copied.txt {volume}r.txt", f"rename {volume}hello.txt h2.txt", *((f"rename {volume}hello.txt {volume}h3.txt",) if machine["kernel"] == "full" else ())):
                 answered(line, ["one volume"] if "h3" not in line else [])
             answered("files", ["copied.txt"], absent=("r.txt", "h2.txt"))
             answered(f"files {volume}", ["hello.txt"], absent=("r.txt", "h2.txt", "h3.txt"))
@@ -7622,7 +7931,7 @@ def run_pearl_read(machine, name, log, timeout):
             answered(f"run {volume}hello.txt", [], absent=("started hello",))
             # Folders of the stick, read only: two of them at once (each a place of its own, and the program a third), and what is refused.
             answered(f"run --read {volume}data --read {volume}more {volume}STARTCHK reading a@1 b@2 once", [f"started STARTCHK from {said}", f"/vol/{said}/data", f"/vol/{said}/more", "startcheck: reading a: ok", "startcheck: reading b: ok", "exited with code 0"])
-            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to"], absent=("started STARTCHK",))
+            answered(f"run --write {volume}data {volume}STARTCHK exit 4", ["a Pearl stick cannot be written to" if machine["kernel"] == "full" else "not yet: a program is not given a Pearl stick to write"], absent=("started STARTCHK",))
             answered(f"run --read {volume}.nacre {volume}STARTCHK exit 4", ["not handed over to a program"], absent=("started STARTCHK",))
             answered(f"run --read {volume} {volume}STARTCHK exit 4", ["take the path of a file or folder"], absent=("started STARTCHK",))
             answered(f"run --read {volume}data --read /copied.txt {volume}STARTCHK exit 4", ["one file service"], absent=("started STARTCHK",))
@@ -7670,7 +7979,7 @@ def run_pearl_read(machine, name, log, timeout):
                 raise OSError(f"the stick was not plugged in again: {said_plug!r}")
             until(r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$", 2)
             time.sleep(3.5)
-            listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+            listed = answered("volumes", ["Pearl, USB stick", "read-only" if machine["kernel"] == "full" else "read and write"])
             found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
             if not found:
                 raise OSError(f"no Pearl volume in the listing after the stick was plugged in again: {listed[-400:]!r}")
@@ -7749,10 +8058,15 @@ def pearl_eject_machine():
                      "holding a folder gets its error), of a write-protected one, refusals, and `off` with a stick in: the stick first, the pool after")
 
 
-def pearl_eject_image(kernel, path, extra=()):
+def pearl_eject_image(kernel, path, extra=(), config=None):
     with contextlib.suppress(FileNotFoundError):
         os.remove(path)
-    done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel], capture_output=True, text=True)
+    more = []
+    if config is not None:
+        with open(path + ".cfg", "wb") as f:
+            f.write(config)
+        more = ["--config-file", path + ".cfg"]
+    done = subprocess.run([NACRE_FS, "mkstick", path, "--size-mib", "160", "--boot-file", kernel, *more], capture_output=True, text=True)
     if done.returncode != 0 or "finished and read back" not in done.stdout:
         raise OSError(f"nacre-fs mkstick: {(done.stdout + done.stderr).strip()!r}")
     with open(path, "rb") as f:
@@ -8653,6 +8967,212 @@ def run_pearl_pulls(machine, name, log, timeout):
     return said, problems
 
 
+# PS4 (e), the first real stick is also the stick Nacre is started from (docs/making-a-pearl-stick.md): the stick made by `nacre-fs mkstick` (its boot
+# partition holds the `full-pearl` kernel and the options) is the only one, on the controller Nacre drives, and the computer starts from it. The Pearl
+# partition of the stick it started from is served like any other; a file is copied to it from the pool; `eject` says it is safe to remove, and the stick
+# is pulled out, the one Nacre was started from; Nacre goes on (the shell answers, the pool is there and written); the stick is plugged in again, and
+# its file is read back whole, and the host's checker finds the image clean.
+def pearl_boot_machine():
+    machine = full_stick_machine("x86-full-pearl-boot", "fullpearl", "")
+    return dict(machine, runner=run_pearl_boot, timeout=600,
+                note="`full-pearl`: started from the Pearl stick itself; a file copied to it, `eject`, the stick pulled out, Nacre goes on, the stick plugged in again and read")
+
+
+def run_pearl_boot(machine, name, log, timeout):
+    problems = []
+    kernel = in_nvme_target(X86_KERNEL, machine["kernel"])
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    one = os.path.join(OUT, name + "-one.img")
+    try:
+        partition = pearl_eject_image(kernel, one, (("big.bin", PULL_X),), config=KBD_OPTIONS)
+    except OSError as error:
+        return "", [str(error)]
+    problems += [f"before the boot: {p}" for p in made_stick_check(one, partition)]
+    deadline = time.monotonic() + timeout
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-blockdev", f"driver=file,node-name=onefile,filename={one}",
+        "-blockdev", "driver=raw,node-name=one,file=onefile",
+        # The only stick: on the controller Nacre drives, and what the firmware starts from.
+        "-device", "usb-storage,id=pearl,bus=usb.0,port=1,drive=one,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    served = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, (?:read only|writable), has a file service$"
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                said = output()
+                return said[:said.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|usbread|files|shell|console): WRONG.*$", whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = lines_found(pattern, whole())
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def answered(line, expected, absent=()):
+                mark = len(output())
+                serial(line + "\r")
+                prompt_after(output, wait, serial, mark, line)
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                found = [a for a in absent if a in said]
+                if found:
+                    raise OSError(f"'{line}' said {found}: {said[-600:]!r}")
+                return said
+
+            def volume_of():
+                listed = answered("volumes", ["Pearl, USB stick", "read and write"])
+                found = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
+                if not found:
+                    raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
+                return found.rstrip(":") + ":"
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(served)
+            time.sleep(3.5)
+            volume = volume_of()
+            # The pool is the virtio disk's (blank: the shell starts one); the stick it started from is read, and written.
+            answered(f"copy {volume}big.bin big.bin", ["copied "])
+            answered(f"copy big.bin {volume}new.bin", ["copied "], absent=("NOT written",))
+            answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
+            # `eject` has put the port off: the stick is already gone for Nacre (its "gone" line is the eject's); it is pulled out now.
+            monitor.command("device_del pearl")
+            time.sleep(4)
+            # Nacre goes on with the stick it started from pulled out: the shell answers, the pool reads and writes, the keyboard types.
+            answered("volumes", ["virtio"], absent=("Pearl, USB stick",))
+            answered("files", ["big.bin"])
+            answered("write after the pull written after", ["wrote "])
+            answered("show after", ["written after"])
+            answered(f"files {volume}", ["no volume"])
+            seen = len(lines_found(served, whole()))
+            monitor.command("device_add usb-storage,id=pearl,drive=one,bus=usb.0,port=1,removable=on")
+            until(served, seen + 1)
+            time.sleep(3.5)
+            volume = volume_of()
+            answered(f"files {volume}", ["hello.txt", "new.bin", "big.bin"])
+            answered(f"copy {volume}new.bin back.bin", ["copied "])
+            answered(f"eject {volume.rstrip(':')}", ["safe to remove"], absent=("lost",))
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    said = log_text(log)
+    if "the pool failed" in said:
+        problems.append("a file service said the pool failed")
+    if PANIC.search(said):
+        problems.append(f"saw '{PANIC.search(said).group(0)}'")
+    # What the host finds: the checker is clean, and new.bin is the file that was copied, whole.
+    found, now = pulled_look(one, partition, {"big.bin": {PULL_X}, "new.bin": {PULL_X}}, {})
+    problems += [f"after the boot: {p}" for p in found]
+    problems += [f"after the boot: {p}" for p in made_stick_check(one, partition)]
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(disk)
+    return said, problems
+
+
+# PS4 (e): what `full-pearl` does to the laptop's drive. The drive is laid out as the laptop's (`laptop_disk`), with a pool of old files in its Nacre
+# partition; the kernel is `full-pearl`, whose NVMe driver has no write command. The old files are listed and shown, every change is refused as the
+# file system taking no writes, and QEMU's trace of the drive's commands holds reads and no write and no flush, and the whole image is byte for byte as
+# it was.
+def pearl_nvme_machine():
+    machine = full_nvme_machine("x86-full-pearl-nvme", "fullpearl", "pearl-nvme", "")
+    return dict(machine, runner=run_pearl_nvme, timeout=600,
+                note="`full-pearl` on a drive laid out as the laptop's: the old files are there, every change is refused, and no write or flush reaches the drive")
+
+
+def run_pearl_nvme(machine, name, log, timeout):
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    problems = []
+    began = time.monotonic()
+    laptop_disk(disk)
+    make_old_pool(disk, dict(LAPTOP_OLD_FILES))
+    print(f"{name}: the drive and its pool were made in {time.monotonic() - began:.0f} s", flush=True)
+    def whole_disk():
+        # The drive is about a terabyte and sparse: what it holds, and where, is what is summed.
+        digest = hashlib.sha256()
+        with open(disk, "rb") as f:
+            for start, stop in data_extents(disk, 0, LAPTOP_SECTORS):
+                digest.update(f"{start}-{stop}:".encode())
+                f.seek(start)
+                left = stop - start
+                while left:
+                    chunk = f.read(min(left, 16 << 20))
+                    digest.update(chunk)
+                    left -= len(chunk)
+        return digest.hexdigest()
+
+    before = whole_disk()
+    trace = os.path.join(OUT, name + "-trace.txt")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(trace)
+
+    def started(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.until(re.escape(FULL_NVME_SAYS_READ_ONLY))
+        shell_said(b, "files: on the NVMe drive, read-only")
+        b.answered("files", "old.txt", "keep", "big.bin")
+        b.answered("show old.txt", "written before this build")
+        b.answered("show keep/notes.txt", "in a folder, from before")
+        b.answered("write old.txt changed", "takes no writes")
+        b.answered("write note hello", "takes no writes")
+        b.answered("folder late", "takes no writes")
+        b.answered("rename old.txt late", "takes no writes")
+        b.answered("remove gone0", "takes no writes")
+        b.answered("show old.txt", "written before this build")
+        b.answered("show gone0", "the old file gone0")
+
+    nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
+    began = time.monotonic()
+    try:
+        said = full_nvme_boot(machine, name, log, timeout, "fullpearl", [nvme], started, commands=trace)
+    except OSError as error:
+        problems.append(str(error))
+        said = log_text(log)
+    print(f"{name}: the boot took {time.monotonic() - began:.0f} s", flush=True)
+    wrong, seen = nvme_trace(log_text(trace) if os.path.exists(trace) else "", LAPTOP_WRITE_WINDOW)
+    problems += wrong[:8]
+    if not (seen["admin"] and seen["read"]):
+        problems.append(f"QEMU's trace holds no commands: {seen}")
+    if seen["write"] or seen["flush"]:
+        problems.append(f"THE DRIVE WAS SENT WRITES OR FLUSHES: {seen}")
+    if whole_disk() != before:
+        problems.append("THE DRIVE CHANGED")
+    print(f"{name}: the drive was sent {seen['admin']} admin commands and {seen['read']} reads, {seen['write']} writes, {seen['flush']} flushes", flush=True)
+    return said, problems
+
+
 # PS2b: one stick, plugged and pulled more than five times, says nothing against its port and leaks no place; a stick whose Pearl
 # partition is under 1 MiB is refused and says why, beside the others; and a `.nacre` on the stick (an alias file that names
 # volumes, a list of policies and a list of libraries, the last two damaged on purpose) is a folder like any other: the shell reads
@@ -8805,7 +9325,7 @@ def run_pearl_cycles(machine, name, log, timeout):
                 until(served, cycle)
                 time.sleep(3.5)
                 if cycle == 1:
-                    listed = answered("volumes", ["Pearl, USB stick", "read-only"])
+                    listed = answered("volumes", ["Pearl, USB stick", "read-only" if machine["kernel"] == "full" else "read and write"])
                     volume = next((l.split()[0] for l in unmarked(listed).splitlines() if "Pearl, USB stick" in l), None)
                     if not volume:
                         raise OSError(f"no Pearl volume in the listing: {listed[-400:]!r}")
@@ -12692,6 +13212,7 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
+DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"
@@ -16105,6 +16626,55 @@ def run_full_nvme(machine, name, log, timeout):
                 boot(case, kind, [nvme], script, more_files=on_stick)
                 if image(disk) != before:
                     problems.append("THE DRIVE CHANGED")
+        elif case == "tools":
+            # The owner's flow on the laptop with the files of `scripts/stick-programs.py` (the very function, from the very build) on the stick: `wasm setup`,
+            # `copy` of the programs and of what they read to the pool, and each run by --read, with no --mem, on a shell of 64 MiB.
+            import importlib.util as importlib_util
+            spec = importlib_util.spec_from_file_location("stick_programs", os.path.join(ROOT, "scripts", "stick-programs.py"))
+            stick_programs = importlib_util.module_from_spec(spec)
+            spec.loader.exec_module(stick_programs)
+            runner, translator = wasm_tool_files()
+            programs, texts_on_stick, left_out = stick_programs.known_tools(TOOLS_INPUT, stick_programs.limit("PROGRAM_MOST"))
+            on_stick = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, **programs, **texts_on_stick}
+            # Said in the log, to be compared with SHA256SUMS of the artifact of stick-programs.yml (same revision, same build): the files of the stick.
+            for stick_name, data in on_stick.items():
+                print(f"{name}: on the stick: {hashlib.sha256(data).hexdigest()}  {len(data):>9}  {stick_name}", flush=True)
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+            sample, orders = TOOLS_INPUT["in/sample.bin"], TOOLS_INPUT["in/data.json"]
+
+            def script(b):
+                b.until(r"files: opened a pool .* sessions at most.*$")
+                shell_said(b, "files: on the NVMe drive; files on it can be written")
+                for line in left_out:
+                    texts.append("(said by the script of the stick: " + line + ")")
+                b.answered("volumes", "VOLUME-0000")
+                b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+                # A compiled file is run by /bin/wasm-run of the pool (`wasm setup` keeps the runner for a plain .wasm, where the shell finds it by its hash).
+                b.ended(b.start("folder bin"))
+                b.answered("copy VOLUME-0000:WASMRUN.BIN bin/wasm-run", f"copied {len(runner)} bytes")
+                for stick_name, pool_name, data in (("HEXYL.CWM", "hexyl.cwm", programs["HEXYL.CWM"]), ("JAQ.CWM", "jaq.cwm", programs["JAQ.CWM"]),
+                                                    ("SAMPLE.BIN", "in/sample.bin", sample), ("ORDERS.JSN", "in/orders.json", orders),
+                                                    *((("HEXYL.WSM", "hexyl.wsm", programs["HEXYL.WSM"]),) if "HEXYL.WSM" in programs else ())):
+                    if pool_name.startswith("in/") and pool_name == "in/sample.bin":
+                        b.ended(b.start("folder in"))
+                    b.answered(f"copy VOLUME-0000:{stick_name} {pool_name}", f"copied {len(data)} bytes")
+                if "HEXYL.WSM" in programs:
+                    # The plain .wasm: translated at its first start and kept.
+                    said = b.ended(b.start("run --read /in /hexyl.wsm --plain /in/sample.bin"))
+                    for want in ("first start of this file", "and kept", "48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "exited with code 0"):
+                        if not said_in(want, said):
+                            raise OSError(f"the plain hexyl.wsm did not say {want!r}: {said[-800:]!r}")
+                b.answered("run --read /in /hexyl.cwm /in/sample.bin", "00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwm exited with code 0")
+                b.answered('run --read /in /jaq.cwm ".a + 1" /in/orders.json', "42", "jaq.cwm exited with code 0")
+                b.answered('run --read /in /jaq.cwm -M -c ".b | map(. * 2)" /in/orders.json', "[2,4,6]", "jaq.cwm exited with code 0")
+                full_nvme_works(b)
+
+            boot(case, kind, [nvme], script, more_files=on_stick)
+            problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+            problems += host_parts(disk) + host_check(disk)
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -17324,10 +17894,11 @@ def full_nvme_machines():
 
 def full_nvme_wasm_machines():
     """`wasm setup` and a `.wasm` on a pool that lies on an NVMe drive: where the driver writes (laptop `--full-write --wasm`), and where it does not (`--full-wasm`)."""
-    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True)
+    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True, tools=(case == "tools"))
             for suffix, kind, case, note in (
                 ("", "fullnvmewasm", "wasm", "a pool on an NVMe drive the driver may write: the runner and translator are copied into it, a .wasm is translated, kept and run"),
-                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"))]
+                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"),
+                ("-tools", "fullnvmewasm", "tools", "the laptop flow with the files of scripts/stick-programs.py on the stick: `wasm setup`, `copy` of hexyl (plain .wasm and compiled), jaq (compiled) and what they read, each run by --read with no --mem on a shell of 64 MiB"))]
 
 
 def host_tree(disk):
@@ -20417,7 +20988,7 @@ SCRIPT += [(["no room to start it", "> "], None)]
 
 
 KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
-        "\x08": "backspace", "-": "minus", "_": "shift-minus"}
+        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus"}
 
 
 def key_of(character):
@@ -22257,7 +22828,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), two_pools_machine(), crash_machine(), shell_files_machine(), desk_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_boot_machine(), pearl_nvme_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

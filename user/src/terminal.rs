@@ -35,8 +35,9 @@ pub const STREAMS: u64 = 4;
 /// per line and the bytes of its pixels; all 0 where there is no screen.
 pub const SCREEN: u64 = 5;
 /// In the first word of that request: the answer's words are instead the
-/// microseconds the blanking at the start took, and one copy of the whole
-/// part from memory right after it.
+/// microseconds the blanking at the start took, one copy of the whole part
+/// from memory right after it, and the last copy of the whole of the screen
+/// program's picture (0 if there was none).
 pub const SCREEN_TIMES: u64 = 6;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
@@ -173,6 +174,15 @@ impl Client {
         }
     }
 
+    /// Says the program `name` has the terminal, or with "" that none has,
+    /// for the console's line; for the lender.
+    pub fn holder(&self, name: &str) -> Result<(), Failed> {
+        match self.ask(Request::Holder(protocol::Chunk::take(name.as_bytes())), None)? {
+            Reply::Held => Ok(()),
+            _ => Err(Failed::Garbled),
+        }
+    }
+
     /// Has the console take what the rings hold: how many bytes it could not.
     /// What `then` says besides [`Then::Stay`] is the lender's.
     pub fn drain(&self, then: Then) -> Result<u32, Failed> {
@@ -217,10 +227,10 @@ impl Client {
     /// The console's part of the screen ([`SCREEN`]: width, height, pixels
     /// per line, bytes) and the microseconds its blanking and a copy of it
     /// took ([`SCREEN_TIMES`]); for the lender.
-    pub fn screen(&self) -> Result<([u64; 4], [u64; 2]), Failed> {
+    pub fn screen(&self) -> Result<([u64; 4], [u64; 3]), Failed> {
         let part = self.counters(SCREEN)?;
-        let [blank, copy, ..] = self.counters(SCREEN_TIMES)?;
-        Ok((part, [blank, copy]))
+        let [blank, copy, picture, _] = self.counters(SCREEN_TIMES)?;
+        Ok((part, [blank, copy, picture]))
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

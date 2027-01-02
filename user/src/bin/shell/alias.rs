@@ -141,7 +141,12 @@ impl Held {
                 }
             }
         };
-        writeln!(out, "not saved ({why}): {unsaved}")?;
+        // "Not saved" is not said of what may be.
+        if why == storage::UNCERTAIN {
+            writeln!(out, "{why}; if it is not, {unsaved}")?;
+        } else {
+            writeln!(out, "not saved ({why}): {unsaved}")?;
+        }
         Ok(())
     }
 }

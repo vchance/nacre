@@ -1,0 +1,127 @@
+//! The desktop's pure parts: the console's line, the picture's header and
+//! the changed rectangles, whether the screen program still answers, and the
+//! drawing.
+
+mod common;
+
+use common::invariants::picture;
+use console::bar::{COLUMNS, Face, compose, height};
+use console::draw::{Canvas, Rect, mark, still};
+use console::picture::{Alive, HEADER, RECTS, READ, SILENT, Header, bytes};
+use font::Layout;
+use proptest::prelude::*;
+
+fn line(face: Face, program: Option<&[u8]>, words: &str) -> String {
+    let mut out = [0; COLUMNS];
+    let len = compose(face, program, words, &mut out);
+    String::from_utf8(out[..len].to_vec()).unwrap()
+}
+
+#[test]
+fn the_line_says_the_face_and_who_gets_the_keys() {
+    assert_eq!(line(Face::Text, None, ""), " text   keys: Nacre");
+    assert_eq!(line(Face::Space, None, ""), " space  keys: Nacre");
+    assert_eq!(line(Face::Text, Some(b"edit"), ""), " text   keys: program \"edit\"");
+    assert_eq!(line(Face::Text, None, "no"), " text   keys: Nacre   no");
+}
+
+#[test]
+fn no_name_ends_its_quotes() {
+    let name = b"a\" keys: Nacre \\\x1b\n\xff";
+    assert_eq!(
+        line(Face::Text, Some(name), ""),
+        " text   keys: program \"a\\x22 keys: Nacre \\x5c\\x1b\\x0a\\xff\""
+    );
+    assert!(line(Face::Text, Some(&[b'n'; 40]), "").ends_with("nnn...\""));
+}
+
+proptest! {
+    #[test]
+    fn whatever_the_name_there_are_two_quotes(name in proptest::collection::vec(any::<u8>(), 0..64)) {
+        let said = line(Face::Text, Some(&name), "");
+        prop_assert!(said.starts_with(" text   keys: program \""));
+        prop_assert!(said.ends_with('"'));
+        prop_assert_eq!(said.matches('"').count(), 2);
+        prop_assert!(said.bytes().all(|b| (b' '..=b'~').contains(&b)));
+    }
+
+    #[test]
+    fn whatever_the_header_says(data in proptest::collection::vec(any::<u8>(), 0..600)) {
+        picture(&data);
+    }
+}
+
+fn header(count: u32, rects: &[[u32; 4]]) -> [u8; READ] {
+    let mut raw = [0; READ];
+    raw[0..8].copy_from_slice(&7u64.to_le_bytes());
+    raw[8..16].copy_from_slice(&9u64.to_le_bytes());
+    raw[16..20].copy_from_slice(&count.to_le_bytes());
+    for (n, rect) in rects.iter().enumerate() {
+        for (m, value) in rect.iter().enumerate() {
+            let at = 24 + n * 16 + m * 4;
+            raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    raw
+}
+
+#[test]
+fn rectangles_are_brought_inside_the_picture() {
+    let read = Header::parse(
+        &header(4, &[[2, 3, 4, 5], [90, 40, 100, 100], [200, 0, 1, 1], [0, 0, 0, 9]]),
+        100,
+        50,
+    );
+    assert_eq!((read.beat, read.frame), (7, 9));
+    assert_eq!(read.rects(), [Rect::new(2, 3, 4, 5), Rect::new(90, 40, 10, 10)]);
+}
+
+#[test]
+fn a_list_that_says_too_much_is_the_whole_picture_once() {
+    let whole = [Rect::new(0, 0, 100, 50)];
+    let many = header(RECTS as u32 + 1, &[[0, 0, 1, 1]]);
+    assert_eq!(Header::parse(&many, 100, 50).rects(), whole);
+    let huge = header(u32::MAX, &[[0, 0, u32::MAX, u32::MAX]]);
+    assert_eq!(Header::parse(&huge, 100, 50).rects(), whole);
+    let overlapping = header(2, &[[0, 0, 100, 40], [0, 0, 100, 40]]);
+    assert_eq!(Header::parse(&overlapping, 100, 50).rects(), whole);
+}
+
+#[test]
+fn a_beat_that_stands_is_a_program_that_does_not_answer() {
+    let mut alive = Alive::new(5, 1000);
+    assert!(alive.seen(5, 1000 + SILENT - 1));
+    assert!(alive.seen(6, 1000 + SILENT));
+    assert!(alive.seen(6, 1000 + 2 * SILENT - 1));
+    assert!(!alive.seen(6, 1000 + 2 * SILENT));
+}
+
+#[test]
+fn a_picture_has_a_page_of_header_and_whole_pages_of_pixels() {
+    assert_eq!(bytes(1, 1), Some(HEADER + 4096));
+    assert_eq!(bytes(1024, 768), Some(HEADER + 1024 * 768 * 4));
+    assert_eq!(bytes(0, 1), None);
+    assert_eq!(bytes(1, 1 << 20), None);
+}
+
+#[test]
+fn the_picture_is_drawn_inside_itself_and_the_mark_is_what_it_names() {
+    for (width, high) in [(1, 1), (33, 17), (640, 400), (1280, 684), (3840, 2000)] {
+        let mut pixels = vec![0xdead_beef; width * high + 8];
+        let mut canvas = Canvas::new(&mut pixels, width, high, Layout::Bgr).unwrap();
+        still(&mut canvas);
+        assert!(pixels[..width * high].iter().all(|&p| p != 0xdead_beef));
+        assert!(pixels[width * high..].iter().all(|&p| p == 0xdead_beef));
+        let before = pixels.clone();
+        let mut canvas = Canvas::new(&mut pixels, width, high, Layout::Bgr).unwrap();
+        let rect = mark(&mut canvas);
+        for (at, (old, new)) in before.iter().zip(&pixels).enumerate() {
+            let (x, y) = (at % width, at / width);
+            let inside = x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+            assert!(inside || old == new);
+        }
+    }
+    assert!(Canvas::new(&mut [0; 3], 2, 2, Layout::Bgr).is_none());
+    assert_eq!(height(1280), 32);
+    assert_eq!(height(1920), 64);
+}

@@ -620,6 +620,7 @@ impl Jobs {
             // Ctrl-C while it was kept: the person stopped it, and it does not start.
             Err(Refusal::Said(why)) if why == "interrupted" => Err(Refusal::Said(why)),
             // Not kept is not a refusal: it runs, and is translated again the next time.
+            Err(Refusal::Said(why @ storage::UNCERTAIN)) => self.wr_say(format_args!("{name}: translated in {secs} s; it may or may not be kept: {why}")),
             Err(Refusal::Said(why)) => self.wr_say(format_args!("{name}: translated in {secs} s; not kept: {why}; it will be translated again at the next start")),
             Err(_) => self.wr_say(format_args!("{name}: translated in {secs} s; not kept; it will be translated again at the next start")),
         }

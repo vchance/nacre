@@ -118,44 +118,146 @@ systems have had them for years, and it has been run on no other version. It has
 not run on any real stick or real disk, by anyone: every run so far is an image
 file, a loop device or an attached disk image on a runner.
 
-## The first real stick: a list (text only; nothing of it has been done)
+## The first real stick: the steps (text only; nothing of it has been done)
 
-Nothing here is built for or written to a real stick until the owner says so, for that stick. The list is what the run would be.
+Nothing here is built for or written to a real stick until the owner says so, for that stick. Until then this is the list, and the boots named in it are
+what has been shown on QEMU.
 
-**Which build.** `full-pearl` (`cargo build -p kernel --release --target x86_64-unknown-uefi --features full-pearl`), and no other: not `full`, not a test
-kernel (`full-pearl-crash` and the rest are refused by the image checks: `check_pearl_image` in `scripts/laptop-stick.py` asks for the write mark exactly
-once and for none of the test hooks). Its `usbdisk` may write inside an existing Pearl pool and nothing else: no FAT stick writer, no make program, no table
-writer. The image check is not yet behind a command of `laptop-stick.py`, so wiring it is a step of its own.
+### 0. What is used, and why
 
-**What the computer needs.** In `full-pearl` a file goes to a Pearl stick **only from the computer's own Nacre pool** (`copy` from one stick to another is
-refused: "a file goes to a Pearl stick from the pool: copy it to the pool first"), and `full` cannot write that pool. So the computer must have a Nacre pool
-that this build reads, with the files to copy already in it, put there on the host or by a build that writes the pool: one of about 2 MiB, and two different
-contents of one name for the replace. A computer with no such pool cannot run this list; which commands could be tried without one has not been read out
-and is not part of it.
+- **The kernel** is `full-pearl` (`docs/design-pearl-sticks.md` 7.1): `full` whose `usbdisk` may also write inside a Pearl pool on a USB stick, and nothing
+  else. It holds no serial number and no write gate of the NVMe drive: its NVMe driver has no write command. It is built on a hosted runner by
+  `scripts/laptop-stick.py --full-pearl` and refused unless `check_pearl_image` passes (the write mark exactly once, none of the FAT stick writer, the make
+  program, the table writer, the NVMe write or zeroing builds, or a test's hooks).
+- **The program** is `nacre-fs`, built on a hosted macOS runner (Apple silicon). The Mac runs nothing else of ours.
+- **The boot**: the stick is also the stick Nacre is started from (shown by `x86-full-pearl-boot`, below).
 
-**What is written where.** A spare stick with nothing on it that matters (the program erases it). `nacre-fs mkstick DEVICE --device --boot-file <the
-full-pearl kernel.efi> --pearl-dir DIR`: the boot partition (FAT32, `EFI/BOOT/BOOTX64.EFI`) and the Pearl partition with a formatted pool that holds `DIR`
-(files to read back, and the ones to be replaced by the copies). Only the stick is written; the computer's own drives are not opened. The program shows the
-device and asks for the typed line. Take a copy of the stick (`dd`, both partitions unmounted) before the first boot, and one straight after it is made.
+### 1. Get the two files from the runner
 
-**On Nacre, in this order.** Boot from the stick. `volumes` shows the Pearl partition as writable (or says why it is read only). Copy a small file and a
-folder from the pool; copy a file over one of the same name (the replace); remove one; `eject NAME` and wait for "safe to remove"; then pull. Plug it in
-again and read it. Repeat the eject and the pull a few times, and once pull it without `eject`, between two commands. The boot stick is also the stick under
-test here: that Nacre goes on after its boot stick is pulled is not shown (design 4 marks it a guess), so the first run may use a second stick for the test.
+    gh workflow run pearl-stick.yml --ref master          # builds both (about 15 minutes)
+    gh run list --workflow=pearl-stick.yml --limit 1      # the run's number, RUN
+    gh run download RUN -n pearl-stick-kernel -D pearl/kernel
+    gh run download RUN -n pearl-stick-tool-macos-arm64 -D pearl/tool
+    (cd pearl/kernel && shasum -a 256 -c SHA256SUMS)      # BOOTX64.EFI: OK, REVISION: OK
+    (cd pearl/tool && shasum -a 256 -c SHA256SUMS)        # nacre-fs: OK
+    cat pearl/kernel/REVISION pearl/tool/REVISION         # the same commit twice
+    chmod +x pearl/tool/nacre-fs
+    pearl/tool/nacre-fs mkstick --help | head
 
-**On the host afterwards.** Unmount everything, copy the stick again (`dd`) and compare with the copy taken before the first boot: outside the Pearl
-partition nothing is as it was but what the computer that looks at it wrote (a FAT volume may be mounted and written by the system that reads it: compare
-those two copies, not the stick with what `mkstick` wrote). `nacre-fs check` of the Pearl partition is clean; `nacre-fs ls` and `nacre-fs cat` show every
-file whole, the old content or the new, and every file that was said "copied" or that `eject` called safe is there, whole, the new one.
+The kernel's `BUILD.txt` says the image check passed. Both artifacts are kept three days.
 
-**What is still unproven on real hardware.** The boots show all of this on QEMU only. Not shown on any real stick:
-- **The cache flush of cheap sticks.** The file service is told a write is durable only after `SYNCHRONIZE CACHE` passed; a stick or a USB-to-SATA bridge that
-  says it did and did not is not caught by any test here (design 6, the table of what is assumed of a stick). A pull right after "safe to remove" is the best
-  that can be done, and it can only find a fault: a clean result does not show that the flush is honest.
-- **A USB3 stick coming back on the other side of the port after an eject.** After `eject` the port stays off until a new connection after it has been empty;
-  QEMU's stick comes back when it is added again, and a real one may re-enumerate at once, on another speed or port, or not at all until it is unplugged.
-- **Going on after the boot stick is pulled** (design 4): no boot in the matrix does it.
-- Timings: QEMU throttles the stick to a fixed rate and takes a copy of 2 MiB about ten seconds; a real stick is faster or slower, and the moments of a pull
-  against a checkpoint are not those of the boots.
-- What a stick does on losing power in the middle of a write (internal remapping, a write that is half done in a block): the checkpoint's order (flush, root,
-  flush) is meant for that, and is shown on the images only by pulls.
+### 2. Make the stick, and look at what is shown before anything is typed
+
+**Prepare two things first**, in the folder `pearl/`:
+
+- `pearl/NACRE.CFG`: the options file of the laptop's earlier boot stick. Copy it from that stick's `EFI/BOOT/NACRE.CFG` **before that stick is unplugged** and
+  before the spare one is put in (`cp /Volumes/STICKNAME/EFI/BOOT/NACRE.CFG pearl/NACRE.CFG`; the name is in `diskutil list`). Copy it **unchanged**: it
+  worked on the earlier stick, which is the best reason to leave every line of it alone (do not trim it; the laptop's own keyboard needs no option, and a line the
+  drive or the ports need would be lost). The program puts it where the kernel reads it (`x86-full-pearl-boot` shows that an option is read only from there).
+- `pearl/files`: a folder whose files are put into the Pearl pool of the new stick, to be read back. Make it with `mkdir pearl/files` and
+  `echo "a file of the Pearl stick" > pearl/files/hello.txt` (step 4 reads `hello.txt`), and a few small files more if wanted.
+
+**Unplug every other external disk and stick**: the boot sticks made before, and the large external drive. Plug in only the spare stick (nothing on it
+matters: it is erased). **If the Mac says "The disk you inserted was not readable by this computer" with Initialize, Ignore or Eject: choose Ignore or Eject, never
+Initialize** (Initialize erases it, and is not what this program does).
+
+**A dry run first** (nothing is written), with a spare stick that the Mac mounts when it is put in (one with a volume on it; an empty stick has nothing to
+mount, and the program then rightly asks its question). Leave it mounted and run the command below; it must refuse, saying that something of the disk is
+mounted or busy, and write nothing. That shows on the real Mac that the mounted test works (`mount` names the stick as `/dev/diskN...`). If it asks the
+question instead, type nothing and tell the maintainers. Then unmount it (`diskutil unmountDisk /dev/diskN`) and run it for real.
+
+    diskutil list external physical                       # the stick, as the system names it: /dev/diskN, its size, its partitions
+    diskutil unmountDisk /dev/diskN                        # if anything of it is mounted
+    sudo pearl/tool/nacre-fs mkstick /dev/diskN --device --boot-file pearl/kernel/BOOTX64.EFI --config-file pearl/NACRE.CFG --pearl-dir pearl/files
+
+`pearl/NACRE.CFG` is the options file the laptop's earlier sticks use (it is put at `EFI/BOOT/NACRE.CFG`, where the kernel reads it: an earlier revision of
+this program put it at the top of the boot volume, where nothing reads it). `pearl/files` is a folder of a few small files to read back.
+
+What the program refuses, before it shows a question: a disk that is not known to be removable, external and attached by USB (every internal disk, and any
+disk the system does not say so of); one of more than 256 GiB (`DEVICE_MOST`: a large drive is somebody's drive); one with anything of it mounted or in
+use; one that already holds an EFI system partition, an `EFI` folder or `NACRE.CFG` (every earlier Nacre stick); one whose table it cannot read; and
+anything but a terminal (a piped line). **Then it shows**, and asks for one typed line:
+
+    disk4: 29.8 GiB (32000000000 bytes), a removable disk attached by USB, called "SanDisk Cruzer" by the system.
+    It holds:
+      GPT partition 1: ...
+    Everything on it will be erased. It will become: a boot partition of 64 MiB and a Pearl partition of 29.7 GiB.
+    To go on, type exactly:  disk4 29.8 GiB ERASE
+
+**Compare** the name, the size and the model with the stick in the hand (and with `diskutil list`), and with what was unplugged: if any of them is not
+the spare stick, type nothing. The line has to be typed whole; anything else writes nothing. If the stick already holds a Pearl partition the program says so
+(it may be somebody's files). At its end the program reads the stick back and says "written and read back", and then ejects exactly this disk. **Do not pull the stick out before it says
+"Ejected: finished, you can pull it out."** (until then what the stick holds in its own cache may not be on it). If it says "NOT ejected", run the
+`diskutil eject /dev/diskN` it names, and pull the stick only after that.
+
+### 3. Copy the stick before anything boots from it
+
+This and step 5 each copy the whole stick: the Mac needs room for two copies of its size (the stick's size is in the question of step 2) beside what it has.
+Plug the large external drive in again only after step 2. If the Mac puts up the "not readable" dialog again, choose Ignore or Eject, never Initialize.
+
+    diskutil unmountDisk /dev/diskN                        # the system mounts the boot volume when the stick is put in again
+    sudo dd if=/dev/rdiskN of=pearl/before.img bs=1m       # reads only
+
+### 4. On the laptop
+
+The laptop's Nacre pool lies on its NVMe drive, and `full-pearl` reads it and cannot write it (shown by `x86-full-pearl-nvme`: on a drive laid out as the
+laptop's, with old files in the Nacre area, the drive is sent reads and no write and no flush, and is byte for byte as it was). **A file goes to a Pearl
+stick only from the pool** (a copy from one stick to another is refused, and this build cannot put a new file into the pool), so the files to copy are
+files the pool already has. `files` lists them with their sizes; pick one of about 2 MiB or more, and two others of different contents for the replace.
+
+Boot from the stick. At the shell:
+
+    volumes                              # the pool (read only) and the stick: "PEARL-XXXX  Pearl, USB stick  read and write"; a stick that says "read-only: ..." is not to be written to, and the reason follows
+    files PEARL-XXXX:                    # what mkstick put in: hello.txt and the others
+    show PEARL-XXXX:hello.txt            # read
+    files                                # the pool's files, and their sizes: pick BIG, and A and B
+    copy BIG PEARL-XXXX:t1.bin           # said "was last written by another start": it is written to now
+    folder PEARL-XXXX:made               # a folder
+    copy A PEARL-XXXX:t2.bin             # then the replace:
+    copy B PEARL-XXXX:t2.bin             # a file of another content over it
+    copy A PEARL-XXXX:t3.bin
+    remove PEARL-XXXX:t3.bin             # a file removed
+    files PEARL-XXXX:                    # everything that was copied is there
+    eject PEARL-XXXX                     # wait for: "safe to remove PEARL-XXXX"
+
+Then pull the stick out. **It is the stick Nacre started from**: the shell goes on (shown by `x86-full-pearl-boot`, below): `volumes` lists the pool only,
+`files` answers, `show` and `write` in the pool work (on the laptop the pool takes no writes: the answer is "takes no writes"). Wait a few seconds, plug it in
+again, and `volumes` lists it (again as a Pearl stick, with what it holds): `files PEARL-XXXX:`, `show` of what was written, the sizes
+in it. Then `off` (the stick is put away first, then "safe to power off") and
+pull the stick. Once, in a second run, pull it **without** `eject`, between two commands, with nothing being copied.
+
+### 5. On the Mac afterwards
+
+Nothing of the stick is mounted or written by these commands. Unmount the boot volume the system mounts, then read the whole stick:
+
+    diskutil unmountDisk /dev/diskN
+    sudo dd if=/dev/rdiskN of=pearl/after.img bs=1m
+    pearl/tool/nacre-fs check pearl/after.img            # the Pearl partition of a whole-disk copy is read: clean, no errors
+    pearl/tool/nacre-fs ls pearl/after.img
+    pearl/tool/nacre-fs cat pearl/after.img t1.bin | wc -c           # the size `files` showed for BIG on the laptop
+    cmp <(head -c 68157440 pearl/before.img) <(head -c 68157440 pearl/after.img)    # the table and the boot partition (1 MiB and 64 MiB: 65 MiB)
+    cmp <(tail -c 1048576 pearl/before.img) <(tail -c 1048576 pearl/after.img)    # and the last mebibyte (the second table)
+
+If the two copies differ in the first 65 MiB, that is not yet a fault of Nacre: the Mac may have written the boot volume between the stick being put
+in and the unmount, so that a difference is looked at with the files of the boot volume (`EFI/BOOT/BOOTX64.EFI` must be the kernel of step 1, by `shasum`), not taken as
+the program's. Every file that was said "copied" and the ones `eject` called safe are there, **whole**, with the content they were copied with; `t2.bin` is A's or B's
+whole (B's, if its copy said "copied"). If the Mac mounts the stick between 4 and 5 the boot volume may be written by the Mac (`.fseventsd`, `.Spotlight`):
+compare the copies taken with nothing mounted, as above.
+
+### 6. What is still unproven on real hardware
+
+The boots show all of this on QEMU only. Not shown on any real stick, and what would show it:
+- **The cache flush of cheap sticks.** The file service is told a write is durable only after `SYNCHRONIZE CACHE` passed; a stick or a USB-to-SATA bridge
+  that says it did and did not is not caught by any test here (design 6, the table of what is assumed of a stick). A pull right after "safe to remove" (step 4,
+  and the second run) is the best that can be done, and it can only find a fault: a clean result does not show that the flush is honest.
+- **A USB3 stick coming back on the other side of the port after an eject.** After `eject` the port stays off until a new connection after it has been
+  empty; QEMU's stick comes back when it is added again, and a real one may re-enumerate at once, on another speed or port, or not at all until it is
+  unplugged.
+- **The program's own probe on a real stick.** The hosted macOS runner has only a virtual disk, which is not USB: the program refuses it (the workflow checks
+  that), and the rest of it runs there with the system's answer put in by the test. `diskutil info` on a real USB stick (`Device Location: External`,
+  `Protocol: USB`, `Removable Media: Removable`) is what the refusal reads, and a stick that says `Fixed` is refused (safe, and a reason to use another).
+- **Timings.** QEMU throttles the stick to a fixed rate, and a copy of 2 MiB takes about ten seconds there.
+- **What a stick does on losing power in the middle of a write** (internal remapping, a write that is half done in a block): the checkpoint's order (flush,
+  root, flush) is meant for that, and is shown on the images only by pulls.
+- **The firmware of the laptop**: that it starts from this stick (UEFI, the boot partition's `EFI/BOOT/BOOTX64.EFI`, Secure Boot off) is the laptop's own
+  earlier sticks' way; this stick is made the same way.

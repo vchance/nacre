@@ -16,6 +16,13 @@
 //! This program changes no line setting: only interrupt enables (and, on a PC,
 //! the modem control line that lets the port's interrupt out). The kernel keeps
 //! the bottom of the screen; this program has the rest, which it never reads.
+//!
+//! Where there is a desktop (docs/design-ui.md stage 1) the top two lines of
+//! text of the console's part are its own line, and it can show the screen
+//! program's picture below that line in place of the text: a third thread
+//! copies the picture's changed rectangles. **Ctrl-\** always ends at the
+//! text, and Ctrl-] at the shell's prompt goes to the picture; the console
+//! acts on both alone and asks nobody.
 #![no_std]
 #![no_main]
 
@@ -25,10 +32,15 @@ use console::pace::Pace;
 use console::render::{Format, Surface};
 use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
+use console::bar;
 use console::keyboard::Keyboard;
+use console::picture::{self, Alive, Header};
+use console::protocol::{Chunk, DESK_BADGE, Op};
 use console::uart::{Cause, Uart};
-use console::{Console, Gate, Handled, Ring, Sent, Settle, Signal, Transmit, gate};
-use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
+use console::{Console, Gate, Handled, Ring, Sent, Settle, Signal, Transmit, gate, is_window};
+#[cfg(feature = "desk-test")]
+use user::link::console::DESK_KEYS;
+use user::link::console::{Argument, DESK_FRAMES, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 
@@ -46,6 +58,25 @@ use user::{
 /// Ctrl-], the key that asks for the terminal back. It reaches the lender only,
 /// never a program's input, so that Ctrl-C can be the programs' own.
 const ATTENTION: u8 = 0x1d;
+/// Ctrl-\, the text key, where there is a desktop: it always ends at the
+/// text, and does for the terminal what [`ATTENTION`] does. No program reads
+/// it there.
+const TEXT_KEY: u8 = 0x1c;
+/// The bits the console signals on the frames' notification to wake the
+/// thread that copies; the screen program's are its badge's.
+const SHOWN: u64 = 2;
+/// How often that thread looks at the picture's beat while it is shown.
+const LOOK: u64 = 250_000_000;
+/// The least between two frames it copies (docs/design-ui.md 2.2).
+const FRAME_GAP: u64 = 16_700_000;
+/// Pixels read from the picture and written to the screen at a time.
+const SPAN: usize = 512;
+/// Where the copying thread's stack is.
+const COPY_STACK: Spot = user::spot!(0x2300_0000, STACK_PAGES * 4096);
+/// The most of the screen program's memory that is mapped: its page of header
+/// and a picture of 64 MiB, and the page that guards it.
+const PICTURE_MOST: usize = picture::HEADER + (64 << 20) + 4096;
+const PICTURE: Spot = user::spot!(0x6000_0000, PICTURE_MOST);
 /// Output not yet in the port.
 const OUTPUT: usize = 4096;
 /// The interrupt thread's stack.
@@ -206,10 +237,10 @@ mod keyboard {
 
         /// Gives `each` what has been pressed, a bounded number of codes at a
         /// time.
-        pub fn drain(&mut self, each: &mut dyn FnMut(Keys)) {
+        pub fn drain(&mut self, each: &mut dyn FnMut(u8, Keys)) {
             for _ in 0..64 {
                 let Some(code) = read(&mut I8042) else { break };
-                each(self.0.code(code));
+                each(code, self.0.code(code));
             }
         }
     }
@@ -229,9 +260,13 @@ mod keyboard {
         pub fn open() -> Result<Ps2, Absent> {
             Err(Absent)
         }
-        pub fn drain(&mut self, _: &mut dyn FnMut(Keys)) {}
+        pub fn drain(&mut self, _: &mut dyn FnMut(u8, Keys)) {}
     }
 }
+
+#[path = "console/desktop.rs"]
+mod desktop;
+use desktop::{Desktop, Step as Copied};
 
 /// The console's part of the screen, mapped write-combining and only written.
 struct Screen {
@@ -239,21 +274,27 @@ struct Screen {
     /// The console's part in pixels.
     width: usize,
     height: usize,
+    /// The first line of pixels of the text: below the console's line where
+    /// there is a desktop, else 0.
+    top: usize,
+    /// The pixels the text's cells cover, from `top`.
+    cells: (usize, usize),
     /// Microseconds the blanking at the start took, and one copy of the whole
     /// part from memory after it (docs/design-ui.md, stage 0).
     times: [u64; 2],
 }
 
-/// One line's worth of pixels in memory, the source of the copy that is timed:
-/// all black, so that nothing is seen of it.
+/// The source of the copy that is timed: 1024 pixels in memory, repeated
+/// across a line, all black, so that nothing is seen of it.
 static SOURCE: [u32; 1024] = [0; 1024];
 
 /// The most of a screen that is mapped: a larger one is left alone.
 const SCREEN_MOST: usize = 512 << 20;
 const FRAMEBUFFER: Spot = user::spot!(0x3000_0000, SCREEN_MOST);
 
-/// The framebuffer's pixels, written 64 bits at a time where they can be.
-struct Framebuffer;
+/// The framebuffer's pixels, written 64 bits at a time where they can be,
+/// from pixel number `.0` of it.
+struct Framebuffer(usize);
 
 impl Framebuffer {
     fn pixel(at: usize, colour: u32) {
@@ -265,6 +306,7 @@ impl Framebuffer {
 
 impl Surface for Framebuffer {
     fn write(&mut self, mut at: usize, mut pixels: &[u32]) {
+        at += self.0;
         // The mapping begins on a page: an even pixel is on 8 bytes.
         if !at.is_multiple_of(2)
             && let Some((&first, rest)) = pixels.split_first()
@@ -298,18 +340,39 @@ impl Screen {
         };
         let (width, height) = (to.width.min(to.stride), to.height);
         let started = clock();
-        format.blank(&mut Framebuffer, width, height);
+        format.blank(&mut Framebuffer(0), width, height);
         let blanked = clock();
         // Once more, the pixels read from memory: what showing another
         // program's picture costs, apart from reading a picture that large.
-        format.tile(&mut Framebuffer, core::hint::black_box(&SOURCE[..]), width, height);
+        format.tile(&mut Framebuffer(0), core::hint::black_box(&SOURCE[..]), width, height);
         let times = [
             blanked.saturating_sub(started) / 1000,
             clock().saturating_sub(blanked) / 1000,
         ];
+        let top = if to.desktop { bar::height(to.width).min(height) } else { 0 };
         let columns = to.width / (font::WIDTH * format.scale);
-        let rows = to.height / (font::HEIGHT * format.scale);
-        Ok((Screen { format, width, height, times }, columns, rows))
+        let rows = (height - top) / (font::HEIGHT * format.scale);
+        let cells = (columns * font::WIDTH * format.scale, rows * font::HEIGHT * format.scale);
+        Ok((Screen { format, width, height, top, cells, times }, columns, rows))
+    }
+
+    /// Where the text is drawn.
+    fn text(&self) -> Framebuffer {
+        Framebuffer(self.top * self.format.stride)
+    }
+
+    /// Blanks what is below the console's line and beside the text's cells,
+    /// where the text never draws.
+    fn blank_margins(&self) {
+        let (wide, high) = self.cells;
+        let stride = self.format.stride;
+        let below = self.height - self.top;
+        if wide < self.width {
+            self.format.blank(&mut Framebuffer(self.top * stride + wide), self.width - wide, below);
+        }
+        if high < below {
+            self.format.blank(&mut Framebuffer((self.top + high) * stride), self.width, below - high);
+        }
     }
 }
 
@@ -344,10 +407,14 @@ fn put(output: &mut Ring<u8, OUTPUT>, serial: bool, terminal: &mut Text, bytes: 
     true
 }
 
-/// What the two threads share.
+/// What the threads share.
 struct State {
     /// The notification of the locks.
     lock: u64,
+    /// The desktop, in a kernel that has one and on a screen.
+    desktop: Option<Desktop>,
+    /// The read that waits is a lent program's, not the shell's.
+    reader_lent: bool,
     uart: Option<port::Port>,
     screen: Option<Screen>,
     keyboard: Option<keyboard::Ps2>,
@@ -463,6 +530,10 @@ fn notify(to: u64, bits: u64) {
 impl State {
     /// Draws a piece of `picture`: whether that was the last of it.
     fn draw(&mut self, picture: &mut Picture) -> bool {
+        // Nothing of the text is drawn over the screen program's picture.
+        if self.is_picture() {
+            return true;
+        }
         let Some(screen) = &self.screen else {
             return true;
         };
@@ -471,7 +542,7 @@ impl State {
             let rows = t.size().1;
             while picture.row < rows {
                 if let Some((column, cells)) = t.flush_line(picture.row) {
-                    screen.format.line(&mut Framebuffer, column, picture.row, cells);
+                    screen.format.line(&mut screen.text(), column, picture.row, cells);
                     picture.drawn += 1;
                 }
                 picture.row += 1;
@@ -492,7 +563,62 @@ impl State {
 
     /// Whether the screen has a line to draw.
     fn is_changed(&self) -> bool {
-        self.screen.is_some() && TERMINAL.with(self.lock, Terminal::is_changed)
+        self.screen.is_some() && !self.is_picture() && TERMINAL.with(self.lock, Terminal::is_changed)
+    }
+
+    /// Whether the screen shows the screen program's picture.
+    fn is_picture(&self) -> bool {
+        self.desktop.as_ref().is_some_and(Desktop::is_shown)
+    }
+
+    /// Goes to the text, from the picture or from the text: the console alone,
+    /// asking nobody. A piece of the picture is copied with the lock held, so
+    /// none is copied after the text is drawn.
+    fn to_text(&mut self) {
+        self.urgent = true;
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if !desktop.hide() {
+            return;
+        }
+        self.text_again();
+    }
+
+    /// Draws the line and blanks what the text does not cover, and has the
+    /// next picture of the text draw every cell.
+    fn text_again(&mut self) {
+        if let Some(screen) = &self.screen {
+            screen.blank_margins();
+        }
+        if let Some(desktop) = &self.desktop {
+            desktop.line();
+        }
+        TERMINAL.with(self.lock, Terminal::redraw);
+        self.urgent = true;
+    }
+
+    /// Goes to the screen program's picture, if there is one that may still
+    /// answer.
+    fn to_picture(&mut self) {
+        if let Some(desktop) = &mut self.desktop
+            && desktop.show(clock())
+        {
+            notify(DESK_FRAMES, SHOWN);
+        }
+    }
+
+    /// Copies a piece of the picture: what it came to.
+    fn copy_piece(&mut self) -> Copied {
+        let Some(desktop) = &mut self.desktop else {
+            return Copied::Idle;
+        };
+        let step = desktop.piece(PIECE);
+        if step == Copied::Gone {
+            desktop.hide();
+            self.text_again();
+        }
+        step
     }
 
     /// Moves output into the port while it takes it, asking for an interrupt
@@ -552,11 +678,35 @@ impl State {
 
     /// Shift with Page Up or Down: moves the screen's view, and is no input.
     fn scroll(&mut self, way: Scroll) {
+        if self.is_picture() {
+            return;
+        }
         TERMINAL.with(self.lock, |t| t.scroll(way));
         self.urgent = true;
     }
 
-    fn typed(&mut self, byte: u8) {
+    /// One byte typed; `keyboard`: on one of the screen's keyboards, not on
+    /// the serial port.
+    fn typed(&mut self, byte: u8, keyboard: bool) {
+        if self.desktop.is_some() {
+            if byte == TEXT_KEY {
+                self.to_text();
+                if let Some((to, bits)) = self.owner {
+                    notify(to, bits);
+                }
+                return;
+            }
+            // Nothing takes keys in the picture yet, and what cannot be seen
+            // being typed must not be typed.
+            if keyboard && self.is_picture() {
+                return;
+            }
+            // At the shell's prompt there is nothing to take back: the key
+            // goes to the picture as well as to the shell.
+            if byte == ATTENTION && keyboard && self.console.is_reading() && !self.reader_lent {
+                self.to_picture();
+            }
+        }
         // A line that waits to be written again is written at once.
         self.settle.key();
         // Whatever is typed, at either end, is typed at the bottom.
@@ -589,7 +739,7 @@ impl State {
             let keys = self.usb_keys.code(code);
             match keys.scroll() {
                 Some(way) => self.scroll(way),
-                None => keys.as_bytes().iter().for_each(|&b| self.typed(b)),
+                None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
             }
         }
         self.flush(false);
@@ -607,9 +757,13 @@ impl State {
         }
         self.drain();
         if let Some(mut keyboard) = self.keyboard.take() {
-            keyboard.drain(&mut |keys| match keys.scroll() {
-                Some(way) => self.scroll(way),
-                None => keys.as_bytes().iter().for_each(|&b| self.typed(b)),
+            keyboard.drain(&mut |_code, keys| {
+                #[cfg(feature = "desk-test")]
+                test_key(_code);
+                match keys.scroll() {
+                    Some(way) => self.scroll(way),
+                    None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
+                }
             });
             self.keyboard = Some(keyboard);
         }
@@ -622,18 +776,38 @@ impl State {
             let Some(byte) = self.uart.as_mut().and_then(Uart::receive) else {
                 break;
             };
-            self.typed(byte);
+            self.typed(byte, false);
         }
     }
 
     /// One message received through `badge`, to be answered through `from`.
     /// Returns whether `from` is now held for a read that waits.
-    fn message(&mut self, message: &Message, badge: u64, cap: Option<u64>, from: u64) -> bool {
+    fn message(&mut self, message: &Message, badge: u64, mut cap: Option<u64>, from: u64) -> bool {
         let (protocol, _) = from_message(message);
+        let failed = |op| Reply::Failed { op, error: console::protocol::Error::Malformed };
         let answer = match gate(badge, &protocol) {
             Gate::Client => None,
             Gate::Keys(codes) if cap.is_none() => Some(Reply::Keys { caps_lock: self.keys(codes.as_bytes()) }),
-            Gate::Keys(_) => Some(Reply::Failed { op: None, error: console::protocol::Error::Malformed }),
+            Gate::Keys(_) => Some(failed(None)),
+            Gate::Picture { bytes, width, height } => {
+                let taken = cap.zip(self.desktop.as_mut())
+                    .is_some_and(|(memory, desktop)| desktop.take(memory, bytes, width, height));
+                if taken {
+                    // It is the desktop's now.
+                    cap = None;
+                    notify(DESK_FRAMES, SHOWN);
+                    Some(Reply::Pictured)
+                } else {
+                    Some(failed(Some(Op::Picture)))
+                }
+            }
+            Gate::Holder(name) if cap.is_none() => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.set_holder(name);
+                }
+                Some(Reply::Held)
+            }
+            Gate::Holder(_) => Some(failed(Some(Op::Holder))),
             Gate::Refused(reply) => Some(reply),
         };
         if let Some(answer) = answer {
@@ -653,7 +827,10 @@ impl State {
                 SCREEN_PART => self.screen.as_ref().map_or([0; 4], |s| {
                     [s.width, s.height, s.format.stride, s.width * s.height * 4].map(|n| n as u64)
                 }),
-                SCREEN_TIMES => self.screen.as_ref().map_or([0; 4], |s| [s.times[0], s.times[1], 0, 0]),
+                SCREEN_TIMES => {
+                    let picture = self.desktop.as_ref().map_or(0, |d| d.took);
+                    self.screen.as_ref().map_or([0; 4], |s| [s.times[0], s.times[1], picture, 0])
+                }
                 _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
             let _ = reply(from, &Message::new(STATS, words));
@@ -691,7 +868,11 @@ impl State {
                     self.streams.drop_lent();
                     self.reap();
                 }
-                self.protocol(&protocol, cap, from)
+                let waits = self.protocol(&protocol, cap, from);
+                if waits {
+                    self.reader_lent = badge != 0;
+                }
+                waits
             }
         }
     }
@@ -858,6 +1039,69 @@ extern "C" fn interrupts(packed: usize) -> ! {
     user::thread_exit()
 }
 
+/// The thread that copies the screen program's picture, a piece at a time with
+/// the lock held, and watches its beat while it is shown.
+extern "C" fn copier(packed: usize) -> ! {
+    // The lock's notification and one nothing signals, of this thread's own.
+    let (lock, nap) = ((packed & 0xffff) as u64, (packed >> 16) as u64);
+    loop {
+        let shown = STATE.with(lock, |s| s.as_ref().is_some_and(State::is_picture));
+        // Woken by a frame and by a change of face; while the picture is
+        // shown, also to look whether its program still answers.
+        let until = if shown { clock().saturating_add(LOOK) } else { NEVER };
+        if !matches!(wait_until(DESK_FRAMES, 0, until), Ok(_) | Err(Error::TimedOut)) {
+            break;
+        }
+        let started = clock();
+        loop {
+            stand_aside(nap);
+            match STATE.with(lock, |s| s.as_mut().map_or(Copied::Idle, State::copy_piece)) {
+                Copied::More => {}
+                Copied::Idle => break,
+                Copied::Gone => {
+                    picture(lock, Some(nap));
+                    break;
+                }
+            }
+        }
+        // At most one frame in this long.
+        let _ = wait_until(nap, 0, started.saturating_add(FRAME_GAP));
+    }
+    println!("console: WRONG, the copying thread stopped");
+    user::thread_exit()
+}
+
+/// The test build's keys for the screen program, which has none of its own:
+/// F10 has it change its picture, F11 hang, F12 end.
+#[cfg(feature = "desk-test")]
+fn test_key(code: u8) {
+    use user::link::desk::{END, HANG, MARK};
+    let bits = match code {
+        0x44 => MARK,
+        0x57 => HANG,
+        0x58 => END,
+        _ => return,
+    };
+    notify(DESK_KEYS, bits);
+}
+
+/// The desktop's part of the start, where there is one: its line is drawn,
+/// the page that guards the picture's place is mapped, and the thread that
+/// copies is started.
+fn start_desktop(screen: &Screen, lock: u64) -> Result<Desktop, Error> {
+    let area = screen.height - screen.top;
+    let desktop = Desktop::new(screen.format, screen.width, area);
+    let bytes = picture::bytes(screen.width, area).filter(|&bytes| bytes < PICTURE_MOST).ok_or(Error::Invalid)?;
+    map(allocate(1)?, PICTURE.part(bytes, 4096))?;
+    desktop.line();
+    let stack = allocate(STACK_PAGES)?;
+    map(stack, COPY_STACK.at(STACK_PAGES * 4096))?;
+    let thread = thread_create(BUDGET)?;
+    let nap = create_notification(BUDGET)?;
+    thread_start(thread, copier, COPY_STACK.here() + STACK_PAGES * 4096, (lock | nap << 16) as usize)?;
+    Ok(desktop)
+}
+
 /// Two reply objects: one for the read that waits and one to receive with.
 struct Setup {
     lock: u64,
@@ -916,9 +1160,17 @@ fn setup(to: Argument) -> Result<Setup, Error> {
     let fired = create_notification(BUDGET)?;
     let replies = [create_reply(BUDGET)?, create_reply(BUDGET)?];
     let (serial, typing) = (uart.is_some(), keyboard.is_some());
+    let desktop = match &screen {
+        Some(screen) if to.desktop => start_desktop(screen, lock)
+            .inspect_err(|error| println!("console: no desktop: {error:?}"))
+            .ok(),
+        _ => None,
+    };
     STATE.with(lock, |s| {
         *s = Some(State {
             lock,
+            desktop,
+            reader_lent: false,
             uart,
             screen,
             keyboard,
@@ -1026,7 +1278,13 @@ fn main(argument: usize) {
             Ok(Request::Drain { then }) if got.badge == 0 && cap.is_none() => then,
             _ => Then::Stay,
         };
-        if got.badge != console::protocol::KEYS_BADGE && got.message.label != STATS {
+        // Nor do the screen program's requests and a window's, which have no
+        // text of their own.
+        if got.badge != console::protocol::KEYS_BADGE
+            && got.badge != DESK_BADGE
+            && !is_window(got.badge)
+            && got.message.label != STATS
+        {
             let writes = matches!(Request::decode(&protocol), Ok(Request::Write(_)));
             drain(lock, nap, then, writes.then_some(got.badge != 0));
         }
@@ -1052,7 +1310,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, FRAMEBUFFER, TEXT_AT],
+    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE],
     user::stream::SPOTS,
     #[cfg(target_arch = "aarch64")]
     port::SPOTS,

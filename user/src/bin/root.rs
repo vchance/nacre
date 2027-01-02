@@ -231,6 +231,8 @@ fn start_parent(boot: &Boot, name: &str, argument: u64, capabilities: &[Give], p
 /// before it starts the new one.
 const SHARES: &[(&str, [u8; 3])] = &[
     ("console", [1, 3, 0]),
+    // The screen program of a desktop (docs/design-ui.md 6.2).
+    ("desk", [1, 3, 0]),
     // Itself, two programs of its own and the TLS helper, each with the default share.
     ("shell", SHELL_USB),
     ("block", [1, 3, 1]),
@@ -275,6 +277,9 @@ const ROOT_OWN: [u8; 3] = [1, 3, 0];
 /// What root gives out at the top, once each: the programs it starts itself
 /// (and the shell, whose share is by case).
 const TOP: &[&str] = &["console", "files", "netroot"];
+/// The same in a desktop kernel (`full-desk`), which has no network and no
+/// USB and has the screen program (docs/design-ui.md 6.3, D13).
+const TOP_DESKTOP: &[&str] = &["console", "files", "desk"];
 /// The disk drivers root starts and restarts, of which one runs at a time.
 const DISK_DRIVERS: &[&str] = &["block", "nvme"];
 
@@ -309,7 +314,7 @@ const fn share_const(name: &str) -> [u8; 3] {
 /// thing root restarts (`files` or a disk driver) in threads and DMA spaces. None
 /// in domains: a supervisor destroys the old budget, and its domain's count goes
 /// back to root, before it starts the new one.
-const fn top_total(shell: [u8; 3], usb: bool) -> [u32; 3] {
+const fn top_total(shell: [u8; 3], usb: bool, top: &[&str]) -> [u32; 3] {
     let mut sum = [ROOT_OWN[0] as u32, ROOT_OWN[1] as u32, ROOT_OWN[2] as u32];
     let mut reserve = [0u32; 3];
     let mut lane = 0;
@@ -319,8 +324,8 @@ const fn top_total(shell: [u8; 3], usb: bool) -> [u32; 3] {
             sum[lane] += share_const("usbroot")[lane] as u32;
         }
         let mut at = 0;
-        while at < TOP.len() {
-            sum[lane] += share_const(TOP[at])[lane] as u32;
+        while at < top.len() {
+            sum[lane] += share_const(top[at])[lane] as u32;
             at += 1;
         }
         // One disk driver runs at a time: the largest.
@@ -344,8 +349,13 @@ const fn top_total(shell: [u8; 3], usb: bool) -> [u32; 3] {
 const MACHINE: [u32; 3] = [abi::limits::DOMAINS as u32, abi::limits::THREADS as u32, abi::dma::SPACES as u32];
 const _: () = {
     let mut with = 0;
-    while with < 2 {
-        let total = if with == 0 { top_total(SHELL_ALONE, false) } else { top_total(SHELL_USB, true) };
+    while with < 3 {
+        let total = match with {
+            0 => top_total(SHELL_ALONE, false, TOP),
+            1 => top_total(SHELL_USB, true, TOP),
+            // The desktop: eight programs without USB and network.
+            _ => top_total(SHELL_ALONE, false, TOP_DESKTOP),
+        };
         assert!(
             total[0] <= MACHINE[0] && total[1] <= MACHINE[1] && total[2] <= MACHINE[2],
             "root gives out more than the tables hold"
@@ -1128,6 +1138,13 @@ const SCALE_SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 95 / 100;
 /// Pages of the console. The shell's, which pays for what it runs, are
 /// `user::link::shell::PAGES`, or more ([`choose_pages`]).
 const CONSOLE_PAGES: usize = 256;
+/// What the console has beside them where there is a desktop: a thread's
+/// stack and the page tables of the screen program's picture.
+const CONSOLE_DESKTOP_PAGES: usize = 64;
+/// What the screen program has beside its picture.
+const DESK_PAGES: usize = 128;
+/// Whether there is a desktop: the shell is told.
+static DESKTOP: AtomicBool = AtomicBool::new(false);
 
 /// The serial port: its registers or ports, its interrupt line and the first
 /// port (0 for registers).
@@ -1193,7 +1210,7 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
     seeds_erased(boot);
     let (device, interrupt, port) = serial_port(boot)?;
     let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let mut capabilities = [give(service, console::SERVICE, RECEIVE, 0); 7];
+    let mut capabilities = [give(service, console::SERVICE, RECEIVE, 0); 9];
     capabilities[1] = give(device, console::DEVICE, ALL, 0);
     capabilities[2] = give(interrupt, console::INTERRUPT, CONTROL, 0);
     let mut count = 3;
@@ -1223,21 +1240,78 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
         }
         argument.keyboard = true;
     }
+    // A desktop (docs/design-ui.md), where the kernel carries the screen
+    // program and there is a screen: the console's notifications for it.
+    let mut desktop = None;
+    let mut pages = CONSOLE_PAGES;
+    if argument.width != 0 && !boot.image("desk").is_empty() {
+        let frames = create_notification(BUDGET).map_err(|_| "no notification")?;
+        capabilities[count] = give(frames, console::DESK_FRAMES, ALL, 0);
+        count += 1;
+        let keys = if cfg!(feature = "desk-test") {
+            let keys = create_notification(BUDGET).map_err(|_| "no notification")?;
+            capabilities[count] = give(keys, console::DESK_KEYS, SIGNAL, 0);
+            count += 1;
+            Some(keys)
+        } else {
+            None
+        };
+        desktop = Some((frames, keys));
+        argument.desktop = true;
+        pages += CONSOLE_DESKTOP_PAGES;
+    }
     start(
         boot,
         "console",
         argument.pack(),
         &capabilities[..count],
-        CONSOLE_PAGES,
+        pages,
     )
     .ok_or("no console")
     .and_then(|console| delete(console).map_err(|_| "could not delete"))?;
+    // Without the screen program the console is a text console as ever.
+    if let Some((frames, keys)) = desktop {
+        DESKTOP.store(true, Relaxed);
+        if let Err(what) = start_desk(boot, service, frames, keys, argument) {
+            println!("root: no screen program: {what}");
+        }
+    }
     // The console holds its own; a kernel that goes on to serve a disk needs
     // the slots.
     for held in &capabilities[1..count] {
         delete(held.from).map_err(|_| "could not delete")?;
     }
     Ok(service)
+}
+
+/// Starts the screen program (docs/design-ui.md stage 1): it is given the
+/// console's endpoint, badged so that it may hand in its picture and do
+/// nothing else there, and the notification it signals a frame on. No file,
+/// no key, no device and no screen. Its memory is its picture, the size of the
+/// console's part below the console's line, and a little for itself.
+fn start_desk(
+    boot: &Boot,
+    service: u64,
+    frames: u64,
+    keys: Option<u64>,
+    screen: user::link::console::Argument,
+) -> Result<(), &'static str> {
+    use user::link::desk;
+    let width = screen.width.min(screen.stride);
+    let height = screen.height.saturating_sub(console::bar::height(screen.width));
+    let bytes = console::picture::bytes(width, height).ok_or("no room below the console's line")?;
+    let argument = desk::Argument { width, height, layout: screen.layout };
+    let badged = derive(service, SEND | GRANT, console::protocol::DESK_BADGE).map_err(|_| "no capability")?;
+    let mut capabilities = [give(badged, desk::CONSOLE, SEND | GRANT, 0); 3];
+    capabilities[1] = give(frames, desk::FRAMES, SIGNAL, 1);
+    let mut count = 2;
+    if let Some(keys) = keys {
+        capabilities[count] = give(keys, desk::KEYS, WAIT, 0);
+        count += 1;
+    }
+    let started = start(boot, "desk", argument.pack(), &capabilities[..count], bytes / 4096 + DESK_PAGES);
+    delete(badged).map_err(|_| "could not delete")?;
+    delete(started.ok_or("could not start it")?).map_err(|_| "could not delete")
 }
 
 /// What the shell may do with files: read, write, look up, list, create and
@@ -1298,6 +1372,9 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     if terminal.tls {
         argument |= user::link::shell::WITH_TLS;
     }
+    if DESKTOP.load(Relaxed) {
+        argument |= user::link::shell::WITH_DESK;
+    }
     if let Some(stick) = terminal.stick {
         capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
         argument |= user::link::shell::WITH_STICK;
@@ -1311,7 +1388,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "desk", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);

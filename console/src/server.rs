@@ -3,7 +3,9 @@
 //! a watch, and moves bytes to and from a UART.
 
 use crate::line::{LineDiscipline, LineEvent, Read};
-use crate::protocol::{Chunk, DecodeError, Error, KEYS_BADGE, Message, Mode, Op, Reply, Request, Size};
+use crate::protocol::{
+    Chunk, DESK_BADGE, DecodeError, Error, KEYS_BADGE, Message, Mode, Op, Reply, Request, Size, WINDOW_BADGE,
+};
 
 /// What is to be done with a message before anything else is, by the badge it
 /// came through.
@@ -11,14 +13,30 @@ use crate::protocol::{Chunk, DecodeError, Error, KEYS_BADGE, Message, Mode, Op, 
 pub enum Gate {
     /// Scan codes from the USB keyboard's driver.
     Keys(Chunk),
+    /// The screen program's picture, whose memory the message carries.
+    Picture { bytes: u64, width: u32, height: u32 },
+    /// The lender says who has the terminal.
+    Holder(Chunk),
     /// Answer this and do nothing else.
     Refused(Reply),
-    /// Not the keyboard's: a client's.
+    /// Neither: a client's.
     Client,
 }
 
-/// The rule of [`Request::Keys`]: the badge [`KEYS_BADGE`] sends it and
-/// nothing else, so reads nothing, and no other badge sends it.
+/// Whether `badge` is a program's window's.
+pub fn is_window(badge: u64) -> bool {
+    badge & WINDOW_BADGE != 0
+}
+
+/// Which badge may ask what:
+///
+/// - a window's ([`WINDOW_BADGE`]): nothing yet. Every request is refused: it
+///   writes nothing on the text face, reads nothing typed, watches nothing and
+///   hands over no stream (docs/design-ui.md 2.3);
+/// - [`KEYS_BADGE`]: [`Request::Keys`] and nothing else, so it reads nothing;
+/// - [`DESK_BADGE`]: [`Request::Picture`] and nothing else;
+/// - no other badge sends either of those, and only the lender, with no badge,
+///   says who has the terminal ([`Request::Holder`]).
 pub fn gate(badge: u64, message: &Message) -> Gate {
     let refused = || {
         let op = match Request::decode(message) {
@@ -31,12 +49,19 @@ pub fn gate(badge: u64, message: &Message) -> Gate {
             error: Error::Malformed,
         })
     };
+    if is_window(badge) {
+        return refused();
+    }
     match Request::decode(message) {
         Ok(Request::Keys(codes)) if badge == KEYS_BADGE => Gate::Keys(codes),
-        _ if badge == KEYS_BADGE => refused(),
+        Ok(Request::Picture { bytes, width, height }) if badge == DESK_BADGE => {
+            Gate::Picture { bytes, width, height }
+        }
+        _ if badge == KEYS_BADGE || badge == DESK_BADGE => refused(),
         // Whatever is wrong with it, it is not another's to send.
         Err(DecodeError::Protocol) => Gate::Client,
-        _ if op_of(message) == Some(Op::Keys) => refused(),
+        Ok(Request::Holder(name)) if badge == 0 => Gate::Holder(name),
+        _ if matches!(op_of(message), Some(Op::Keys | Op::Picture | Op::Holder)) => refused(),
         _ => Gate::Client,
     }
 }
@@ -184,7 +209,7 @@ impl<W: Copy> Console<W> {
                 error: Error::Malformed,
             }),
             // The program's own to do: it never brings one here.
-            Request::Stream | Request::Drain { .. } => {
+            Request::Stream | Request::Drain { .. } | Request::Picture { .. } | Request::Holder(_) => {
                 handled.release = cap;
                 Some(Reply::Failed {
                     op: Some(request.op()),
