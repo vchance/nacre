@@ -427,6 +427,8 @@ impl Driver {
                 self.makes(p, call::REGION_MAP, [region, page, 0, seed >> 24 & 1, 1, abi::access::READ_WRITE, 0, 0])?;
                 if seed & 1 << 32 != 0 {
                     self.makes(p, call::REGION_UNMAP, [region, page, 1, 0, 0, 0, 0, 0])?;
+                    self.makes(p, call::FAULT_HANDLER, [child, 0, 0, 0, 0, 0, 0, 0])?;
+                    self.makes(p, call::DOMAIN_END, [child, 0, 0, 0, 0, 0, 0, 0])?;
                 }
             }
             // A thread on a context with a budget.
@@ -1173,6 +1175,9 @@ fn argument(u: &mut Unstructured) -> u64 {
     }
 }
 
+/// The bits of a chain's seed that say which of two ways it goes (`chain`).
+const OTHER_WAY: u64 = 1 << 32 | 1 << 3;
+
 /// The long input that eight bytes stand for: about a hundred operations with
 /// all their arguments. libFuzzer grows its inputs slowly, and the missing end
 /// of a short one reads as zeros, so without these the calls that need
@@ -1198,6 +1203,21 @@ fuzz_target!(|data: &[u8]| {
     let mut d = Driver::new();
     assert!(PROCESSES <= MAX_DOMAINS);
     d.check();
+    // Eight bytes begin with a chain, which the last byte chooses, on a system
+    // where nothing was done yet, so that the eight in the corpus between them do
+    // every chain with success whatever the night's luck; then again, going
+    // the other way where it can.
+    if let Ok(seed) = <[u8; 8]>::try_from(data) {
+        let seed = u64::from_be_bytes(seed);
+        for seed in [seed, seed ^ OTHER_WAY] {
+            let p = d.processes[0];
+            if d.ready(p) {
+                d.chain(p, seed);
+                d.collect();
+                d.check();
+            }
+        }
+    }
     while !u.is_empty() {
         let who = u.arbitrary::<u8>().unwrap_or(0) as usize % d.processes.len();
         let p = d.processes[who];
