@@ -356,8 +356,8 @@ worst hold of the kernel away.
 
 ## 10. Questions
 
-The first two were answered in review on 2027-01-02, by the session that
-coordinates the plan.
+Answered in review on 2027-01-02, by the session that coordinates the plan; the
+fourth under a condition.
 
 1. **Is a search in one hold accepted, though it grows with the count?** Yes, at
    today's sizes. The numbers at 64 / 255 go to the owner with K5, counted and
@@ -366,16 +366,19 @@ coordinates the plan.
    be held off, and that is the harder kernel to be sure of.
 2. **At which priority does the thread of section 6 settle?** At that of the most
    urgent thread whose fault is left, under the three conditions there.
-3. **Open: is the exact choice of handler worth 2D²?** Recommended: yes, keep it,
-   and look again when the time is measured before K5. Without it, a handler would
+3. **Is the exact choice of handler worth 2D²?** Yes: what a program sees goes
+   before the steps. The time measured before K5 decides whether this is looked at
+   again. Without it, a handler would
    be taken only if a receiver of it joined `good` before the fault's own domain
    did. That is always safe and costs no search, and the third row would be about
    4 200 at 64 / 255. But in rare rings a fault would go to the domain's handler
    although the thread's own could have answered, which `docs/faults.md` says it
    does not. The usual case costs nothing either way (5.2).
-4. **Open: a receiver whose reply object another domain holds** (5.2). Recommended:
-   such a handler counts only if that holder is good without the fault. It differs
-   from today in a state that only the handler's own domain can make.
+4. **A receiver whose reply object another domain holds** (5.2): does such a handler
+   count only if that holder is good without the fault? Yes, if review confirms that
+   only the domain that handles the faults can make that state; with a test of it,
+   and a line in `docs/faults.md` and the changelog. If not, it stays as today, and
+   the cost of that is worked out first.
 
 ## 11. What the first version had wrong
 
