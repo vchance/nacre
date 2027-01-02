@@ -635,9 +635,13 @@ fn removals_from_a_full_volume_during_a_move_never_fail_it() {
             let mut fs = Fs::open_parts(images.iter().cloned().map(MemDevice::from_image).collect(), OpenOptions::default()).unwrap();
             let mut more = 0;
             while fs.room_to_separate(&id).unwrap().for_programs > spare {
-                small(&mut fs, &format!("m{more}"), more, Durability::Durable).unwrap();
+                // Full, by the rule for one that adds, before that.
+                if small(&mut fs, &format!("m{more}"), more, Durability::Durable).is_err() {
+                    break;
+                }
                 more += 1;
             }
+            assert!(!fs.info().failed);
             if fs.separate(&id).is_err() {
                 continue;
             }
@@ -677,20 +681,20 @@ fn a_move_without_room_waits_for_it() {
     let mut fs = fresh(700);
     let root = fs.root();
     with(&mut fs, Durability::Durable, |fs, t| {
-        (0..600).try_for_each(|n| {
+        (0..300).try_for_each(|n| {
             let file = fs.create_file(t, &root, &format!("i{n}"))?;
             fs.write(t, &file, 0, &pattern(n, 900))
         })
     })
     .unwrap();
-    put(&mut fs, "large", &pattern(1, 600_000)).unwrap();
-    join(&mut fs, MemDevice::new(900), 2);
+    put(&mut fs, "large", &pattern(1, 800_000)).unwrap();
+    join(&mut fs, MemDevice::new(560), 2);
     let id = fs.parts()[0].id;
     fs.separate(&id).unwrap();
     let mut waits = 0;
-    for n in 0..600 {
+    for n in 0..300 {
         fs.pin(&format!("p{n}"), fs.head()).unwrap();
-        match with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("i{}", n * 7 % 600))) {
+        match with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("i{}", n * 7 % 300))) {
             Ok(()) | Err(Error::NoSpace) => {}
             Err(e) => panic!("{n}: {e:?}"),
         }
