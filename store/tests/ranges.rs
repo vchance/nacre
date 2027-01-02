@@ -93,13 +93,47 @@ fn part(type_guid: [u8; 16], start: u64, write: bool) -> Partition {
 #[test]
 fn partitions_are_chosen_by_type_and_not_by_position() {
     let found = [part([9; 16], 34, true), part(NACRE_POOL, 50, true), part(ESP, 60, true)];
-    let chosen = choose(&found);
+    let chosen = choose(&found, &mut unasked);
     assert_eq!(chosen.pool.unwrap().start, 50);
     assert_eq!(chosen.esp.unwrap().start, 60);
+    assert!(chosen.alone);
     let found = [part(NACRE_POOL, 34, false), part(ESP, 50, false), part(ESP, 60, true)];
-    let chosen = choose(&found);
+    let chosen = choose(&found, &mut unasked);
     assert_eq!(chosen.pool.unwrap(), Range { start: 34, blocks: 8, write: false });
     assert_eq!(chosen.esp.unwrap().start, 60);
+    assert!(chosen.alone);
+}
+
+/// What one partition of the type holds makes no difference, and is not read.
+fn unasked(_: Range) -> u8 {
+    panic!("a partition was read with no other to weigh it against")
+}
+
+#[test]
+fn of_two_nacre_partitions_the_one_that_holds_a_volume_is_taken() {
+    let found = [part(NACRE_POOL, 34, true), part(ESP, 50, true), part(NACRE_POOL, 60, true), part(NACRE_POOL, 70, true)];
+    // What each of the three holds, and which is taken.
+    for (held, taken) in [
+        ([0, 2, 0], 60),
+        ([0, 0, 2], 70),
+        ([2, 0, 0], 34),
+        ([1, 2, 1], 60),
+        ([0, 1, 2], 70),
+        // As much in each: the first of them.
+        ([0, 2, 2], 60),
+        ([2, 2, 2], 34),
+        ([0, 0, 0], 34),
+    ] {
+        let mut asked = Vec::new();
+        let chosen = choose(&found, &mut |range| {
+            asked.push(range.start);
+            held[asked.len() - 1]
+        });
+        assert_eq!(chosen.pool.unwrap().start, taken, "{held:?}");
+        // Whatever they hold, none of several may be formatted.
+        assert!(!chosen.alone);
+        assert_eq!(asked, [34, 60, 70]);
+    }
 }
 
 #[test]
@@ -108,5 +142,7 @@ fn a_disk_with_no_pool_type_hands_out_no_pool() {
     let mut near = NACRE_POOL;
     near[15] ^= 1;
     let found = [part(ESP, 34, true), part(ESP, 50, true), part(near, 60, true)];
-    assert_eq!(choose(&found).pool, None);
+    let chosen = choose(&found, &mut unasked);
+    assert_eq!(chosen.pool, None);
+    assert!(!chosen.alone);
 }

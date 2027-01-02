@@ -18,6 +18,8 @@ extern crate alloc;
 
 use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op, Unflushed};
+use nacre_files::open::{holds, Holds};
+use nacre_fs::device::{BlockDevice, DeviceError, DeviceInfo, BLOCK};
 use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
@@ -85,25 +87,32 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     call_ok(&open, "virtio-blk open failed")?;
 
     // Only what the table is in, a page at most at a time.
-    let per = (PAGE / logical_usize) as u64;
     let found = partitions_from(blocks, logical_usize, &mut |lba, into| {
-        for (n, page) in into.chunks_mut(PAGE).enumerate() {
-            let at = lba + n as u64 * per;
-            let count = (page.len() / logical_usize) as u64;
-            call_ok(&Message::new(op::READ, [at, count, 0, 0]), "virtio-blk read failed")
-                .map_err(|_| nacre_gpt::Error::Read)?;
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            // SAFETY: the driver just wrote `page.len()` bytes at `BUFFER_AT`, inside
-            // the `MAX_PAGES` pages mapped there, and `page` is this program's own.
-            unsafe { core::ptr::copy_nonoverlapping(BUFFER_AT.here() as *const u8, page.as_mut_ptr(), page.len()) };
-        }
-        Ok(())
+        read_disk(lba, into, logical_usize, PAGE).map_err(|_| nacre_gpt::Error::Read)
     })
     .map_err(|_| "the partition table was refused")?;
     for (n, part) in found.iter().enumerate() {
         println!("store: partition {}: LBA {} to {}, {}", n + 1, part.range.start, part.range.start + part.range.blocks - 1, part.name);
     }
-    let mut chosen = choose(&found);
+    // With two partitions of the pool type or more, their labels and root
+    // rings are read, and nothing else of them.
+    let mut dead = false;
+    let mut held = alloc::vec::Vec::new();
+    let mut chosen = choose(&found, &mut |range| {
+        let mut part = Part { range, logical: logical_usize, dead };
+        let what = holds(&mut part);
+        dead = part.dead;
+        held.push((range.start, what));
+        what
+    });
+    if let Some(pool) = chosen.pool.filter(|_| !chosen.alone) {
+        println!("store: {} partitions of the Nacre pool type: none of them is formatted", held.len());
+        for (start, what) in held {
+            let n = found.iter().position(|part| part.range.start == start).map_or(0, |at| at + 1);
+            let verdict = if start == pool.start { "taken" } else { "left alone" };
+            println!("store: partition {n} {}: {verdict}", said(what));
+        }
+    }
     if chosen.esp.is_none() {
         return Err("the disk has no writable EFI system partition");
     }
@@ -132,7 +141,76 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     }
     println!("store: its range capability is refused INFO and OPEN, so every call but RANGE");
     // Badge 1 is the EFI partition and badge 2 the pool.
-    serve(&[chosen.esp, chosen.pool], logical_usize, flags)
+    serve(&[chosen.esp, chosen.pool], chosen.alone, logical_usize, flags)
+}
+
+/// Reads whole logical blocks of the disk through this program's buffer,
+/// `step` bytes at a time. An error is the driver's answer.
+fn read_disk(lba: u64, into: &mut [u8], logical: usize, step: usize) -> Result<(), u32> {
+    let step = step.min(MAX_PAGES as usize * PAGE);
+    for (n, piece) in into.chunks_mut(step).enumerate() {
+        let at = lba + (n * (step / logical)) as u64;
+        let count = (piece.len() / logical) as u64;
+        match call(DRIVER, &Message::new(op::READ, [at, count, 0, 0]), 0, deadline()) {
+            Ok(done) if done.label == answer::OK => {}
+            Ok(failed) => return Err(failed.label),
+            Err(_) => return Err(answer::GONE),
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: the driver just wrote `piece.len()` bytes at `BUFFER_AT`, inside
+        // the `MAX_PAGES` pages mapped there (`step` is at most that), and
+        // `piece` is this program's own.
+        unsafe { core::ptr::copy_nonoverlapping(BUFFER_AT.here() as *const u8, piece.as_mut_ptr(), piece.len()) };
+    }
+    Ok(())
+}
+
+/// A partition that is looked at, to see whether it holds a volume. It takes
+/// no writes.
+struct Part {
+    range: Range,
+    logical: usize,
+    /// The driver gave no answer in time, or is gone. Nothing more is asked of
+    /// it: the root task waits for about one such call (`docs/storage-waits.md`).
+    dead: bool,
+}
+
+impl BlockDevice for Part {
+    fn info(&self) -> DeviceInfo {
+        let blocks = self.range.blocks / (BLOCK / self.logical) as u64;
+        nacre_files::open::partition_info(blocks, false, false, true)
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        if self.dead {
+            return Err(DeviceError::Gone);
+        }
+        let factor = (BLOCK / self.logical) as u64;
+        let count = (buffer.len() / self.logical) as u64;
+        let relative = block.checked_mul(factor).ok_or(DeviceError::Range)?;
+        let at = nacre_store::place(self.range, relative, count, false).map_err(|_| DeviceError::Range)?;
+        read_disk(at, buffer, self.logical, MAX_PAGES as usize * PAGE).map_err(|label| {
+            if label == answer::MEDIUM {
+                return DeviceError::Medium(block);
+            }
+            self.dead = true;
+            DeviceError::Gone
+        })
+    }
+    fn write(&mut self, _: u64, _: &[u8], _: bool) -> Result<(), DeviceError> {
+        Err(DeviceError::ReadOnly)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Err(DeviceError::ReadOnly)
+    }
+}
+
+fn said(what: Holds) -> &'static str {
+    match what {
+        Holds::Nothing => "holds no volume",
+        Holds::Unread => "does not read where a volume would begin",
+        Holds::Traces => "holds traces of a volume",
+        Holds::Volume => "holds a volume",
+    }
 }
 
 /// One client's buffer, and the partition its badge names.
@@ -145,7 +223,8 @@ struct Session {
     slot: u64,
 }
 
-fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(), &'static str> {
+/// `alone`: the pool is the disk's only partition of its type.
+fn serve(ranges: &[Option<Range>; 2], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; 2] = [None, None];
@@ -167,7 +246,7 @@ fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(),
             match incoming.message.label {
                 op::INFO => {
                     drop_slot(brought);
-                    let pool = if index == 1 { INFO_NACRE } else { 0 };
+                    let pool = if index == 1 && alone { INFO_NACRE } else { 0 };
                     let read_only = if named.write { 0 } else { info_flag::READ_ONLY };
                     let flags = device | read_only | pool;
                     (answer::OK, [named.blocks, logical as u64, named.start, flags], None)

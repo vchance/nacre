@@ -3,19 +3,20 @@
 //!
 //! A pool is never formatted over anything but a blank partition or a format
 //! of ours that was cut before its first checkpoint, on a partition the
-//! storage manager handed out as the Nacre pool type.
+//! storage manager handed out as the disk's one partition of the Nacre pool
+//! type.
 
 use alloc::vec;
 
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
-use nacre_fs::format::{Geometry, Label, SLOTS};
+use nacre_fs::format::{Geometry, Label, RootRecord, SLOTS};
 use nacre_fs::{Error, FormatOptions, Fs, OpenOptions};
 
 /// Why a partition is not formatted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// It was not handed out as the Nacre pool type, or no format is allowed
-    /// on this way to it.
+    /// It was not handed out as the disk's one partition of the Nacre pool
+    /// type, or no format is allowed on this way to it.
     NotOurs,
     /// The device takes no writes.
     ReadOnly,
@@ -143,6 +144,73 @@ pub fn may_format<D: BlockDevice>(nacre_type: bool, device: &mut D) -> Result<()
         return Err(Refusal::NotBlank);
     }
     Ok(())
+}
+
+/// How much of a volume a partition holds, the more the greater: what one of
+/// several Nacre partitions is taken by (`nacre_store::choose`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holds {
+    /// No label and no root record of ours.
+    Nothing,
+    /// The same, as far as it reads: some of where they would be does not.
+    Unread,
+    /// A label without a root record, as a format that was cut leaves it, or
+    /// a root record without its label.
+    Traces,
+    /// A label, and a root record of the same volume.
+    Volume,
+}
+
+/// Looks for a volume where one of this size has its labels and its root
+/// rings. It reads them and nothing else, decides nothing about whether the
+/// volume opens, and never writes. A label or a root of a version not known
+/// here counts too: it is somebody's volume.
+pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
+    let Some(mut geometry) = Geometry::new(device.info().blocks) else {
+        return Holds::Nothing;
+    };
+    let mut unread = false;
+    let mut label = None;
+    let mut labelled = false;
+    let mut block = vec![0u8; BLOCK];
+    for at in geometry.labels() {
+        if device.read(at, &mut block).is_err() {
+            unread = true;
+            continue;
+        }
+        match Label::decode(&block) {
+            Ok(found) if label.is_none() && found.blocks <= geometry.blocks => label = Some(found),
+            Ok(_) | Err(Error::Version(_)) => labelled = true,
+            Err(_) => {}
+        }
+    }
+    // A volume smaller than its partition has its second ring further in.
+    if let Some(found) = label {
+        labelled = true;
+        geometry = Geometry::new(found.blocks).unwrap_or(geometry);
+    }
+    let mut rooted = false;
+    let mut slots = vec![0u8; SLOTS as usize * BLOCK];
+    for ring in 0..2 {
+        if device.read(geometry.slot(ring, 0), &mut slots).is_err() {
+            unread = true;
+            continue;
+        }
+        rooted |= slots.chunks_exact(BLOCK).any(|slot| match RootRecord::decode(slot, true) {
+            Ok(Some(root)) => label.is_none_or(|label| label.pool == root.pool),
+            Err(Error::Version(_)) => true,
+            _ => false,
+        });
+        if rooted {
+            break;
+        }
+    }
+    match (labelled, rooted) {
+        (true, true) => Holds::Volume,
+        (false, false) if unread => Holds::Unread,
+        (false, false) => Holds::Nothing,
+        _ => Holds::Traces,
+    }
 }
 
 /// The most runs of blocks one commit given up may free in the service: each

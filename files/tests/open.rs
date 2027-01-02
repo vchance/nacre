@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use nacre_files::open::{Opened, Refusal, may_format, open_pool, partition_info};
+use nacre_files::open::{Holds, Opened, Refusal, holds, may_format, open_pool, partition_info};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo, MemDevice};
 use nacre_fs::format::{Geometry, Label};
 use nacre_fs::{Durability, Error, FormatOptions, Fs, OpenOptions};
@@ -167,6 +167,97 @@ fn a_damaged_or_wrong_label_is_refused() {
     let mut image = blank_with(0, &label.encode());
     image[5 * BLOCK] = 1;
     refused(image, Refusal::Checkpointed);
+}
+
+/// `image` with these blocks zeroed.
+fn without(image: &[u8], blocks: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut image = image.to_vec();
+    for block in blocks {
+        image[block as usize * BLOCK..][..BLOCK].fill(0);
+    }
+    image
+}
+
+#[test]
+fn how_much_of_a_volume_a_partition_holds() {
+    let geometry = Geometry::new(BLOCKS).unwrap();
+    let [front, back] = geometry.labels();
+    let ring = |n| geometry.slot(n, 0)..geometry.slot(n, 0) + 64;
+    let whole = formatted().image();
+    let larger = [whole.clone(), vec![0; 40 * BLOCK]].concat();
+    for (what, image, held) in [
+        ("zeros", vec![0; BLOCKS as usize * BLOCK], Holds::Nothing),
+        ("a FAT volume", fat(), Holds::Nothing),
+        ("random bytes", random(), Holds::Nothing),
+        ("too small for a volume", vec![0; 100 * BLOCK], Holds::Nothing),
+        ("a volume", whole.clone(), Holds::Volume),
+        ("its front label lost", without(&whole, [front]), Holds::Volume),
+        ("its back label lost", without(&whole, [back]), Holds::Volume),
+        ("one ring lost", without(&whole, ring(0)), Holds::Volume),
+        ("the other ring lost", without(&whole, ring(1)), Holds::Volume),
+        ("a label and a ring lost", without(&whole, ring(0).chain([front])), Holds::Volume),
+        ("in a partition that grew", larger, Holds::Volume),
+        ("both labels lost", without(&whole, [front, back]), Holds::Traces),
+        ("a format that was cut", without(&whole, ring(0).chain(ring(1))), Holds::Traces),
+    ] {
+        let mut disk = Disk::from_image(image.clone());
+        assert_eq!(holds(&mut disk), held, "{what}");
+        assert!(disk.image() == image, "{what}: it was written");
+    }
+    // Any of them is taken before an empty one, and a whole volume first.
+    assert!(Holds::Volume > Holds::Traces && Holds::Traces > Holds::Unread && Holds::Unread > Holds::Nothing);
+}
+
+#[test]
+fn the_label_and_the_root_must_be_of_one_volume() {
+    // A root of another volume in the rings is not this label's.
+    let other = Disk::blank();
+    drop(open_pool(other.clone(), Some(FormatOptions { pool: [8; 16], ..FormatOptions::default() })).unwrap());
+    let mut image = other.image();
+    let label = formatted().image()[..BLOCK].to_vec();
+    image[..BLOCK].copy_from_slice(&label);
+    image[(BLOCKS as usize - 1) * BLOCK..].copy_from_slice(&label);
+    assert_eq!(holds(&mut Disk::from_image(image)), Holds::Traces);
+}
+
+/// A partition of which these blocks do not read.
+struct Bad(Disk, Vec<u64>);
+
+impl BlockDevice for Bad {
+    fn info(&self) -> DeviceInfo {
+        self.0.info()
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let end = block + (buffer.len() / BLOCK) as u64;
+        match self.1.iter().find(|&&bad| (block..end).contains(&bad)) {
+            Some(&bad) => Err(DeviceError::Medium(bad)),
+            None => self.0.read(block, buffer),
+        }
+    }
+    fn write(&mut self, _: u64, _: &[u8], _: bool) -> Result<(), DeviceError> {
+        panic!("a partition that is looked at was written")
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        panic!("a partition that is looked at was flushed")
+    }
+}
+
+#[test]
+fn bad_blocks_do_not_hide_a_volume_nor_pass_for_an_empty_partition() {
+    let geometry = Geometry::new(BLOCKS).unwrap();
+    let [front, back] = geometry.labels();
+    let (a, b) = (geometry.slot(0, 0), geometry.slot(1, 0));
+    for (disk, bad, held) in [
+        (formatted(), vec![front, a], Holds::Volume),
+        (formatted(), vec![back, b], Holds::Volume),
+        (formatted(), vec![a, b], Holds::Traces),
+        (formatted(), vec![front, back], Holds::Traces),
+        (formatted(), vec![front, back, a, b], Holds::Unread),
+        (Disk::blank(), vec![a], Holds::Unread),
+        (Disk::blank(), vec![], Holds::Nothing),
+    ] {
+        assert_eq!(holds(&mut Bad(disk, bad.clone())), held, "{bad:?}");
+    }
 }
 
 #[test]

@@ -767,6 +767,7 @@ virtio disk beside the drive neither.
 |---|---|
 | Not the one the build names | `nvme: its serial number is not the one this build names` |
 | No partition of the pool type | `store: the disk has no partition of the Nacre pool type` |
+| Two or more of the pool type, and none holds a volume | `store: 2 partitions of the Nacre pool type: none of them is formatted`, and a line for each |
 | No partition table, or one the gate cannot check | `nvme: WRITE GATE WITHDRAWN: ...`, `store: WRONG, the partition table was refused` |
 | A pool-type partition that holds other data | `files: refusing the data partition: it holds data and no Nacre label` |
 | A blank one, under `full` | `files: refusing the data partition: it takes no writes, and holds no pool` |

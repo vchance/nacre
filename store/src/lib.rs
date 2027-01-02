@@ -26,7 +26,8 @@ pub const NACRE_POOL: [u8; 16] = [
 
 /// In the flags word of the storage manager's `INFO` answer (word 3, beside
 /// `nacre_blk::info_flag`): the range is a partition of the type
-/// [`NACRE_POOL`].
+/// [`NACRE_POOL`], and the disk has no other one ([`Chosen::alone`]). Only
+/// such a partition may be formatted.
 pub const INFO_NACRE: u64 = 1 << 32;
 
 /// Whether what the storage manager's `INFO` said of a partition (its blocks,
@@ -42,16 +43,34 @@ pub fn describes(info_blocks: u64, info_start: u64, range_blocks: u64, range_sta
 pub struct Chosen {
     /// The first writable EFI system partition.
     pub esp: Option<Range>,
-    /// The first partition of the type [`NACRE_POOL`], writable or not.
+    /// Of the partitions of the type [`NACRE_POOL`], writable or not, the one
+    /// that holds most of a volume, and the first of those that hold as much.
     pub pool: Option<Range>,
+    /// `pool` is the only partition of its type among those handed out. With
+    /// two, an empty one may be there for something else, or the volume's own
+    /// partition may be the one that did not read: neither is formatted.
+    pub alone: bool,
 }
 
-/// Chooses by type, never by position in the table.
-pub fn choose(found: &[Partition]) -> Chosen {
-    Chosen {
-        esp: found.iter().find(|p| p.type_guid == nacre_gpt::ESP && p.range.write).map(|p| p.range),
-        pool: found.iter().find(|p| p.type_guid == NACRE_POOL).map(|p| p.range),
+/// Chooses by type and by what the partitions hold, never by position in the
+/// table alone. `holds` says how much of a volume a partition holds, more
+/// being greater; it is asked only when there are two or more of the type
+/// [`NACRE_POOL`], once for each and in the order of `found`.
+pub fn choose<H: Ord>(found: &[Partition], holds: &mut dyn FnMut(Range) -> H) -> Chosen {
+    let esp = found.iter().find(|p| p.type_guid == nacre_gpt::ESP && p.range.write).map(|p| p.range);
+    let mut pools = found.iter().filter(|p| p.type_guid == NACRE_POOL).map(|p| p.range);
+    let first = pools.next();
+    let (Some(first), Some(second)) = (first, pools.next()) else {
+        return Chosen { esp, pool: first, alone: first.is_some() };
+    };
+    let mut best = (holds(first), first);
+    for range in core::iter::once(second).chain(pools) {
+        let held = holds(range);
+        if held > best.0 {
+            best = (held, range);
+        }
     }
+    Chosen { esp, pool: Some(best.1), alone: false }
 }
 
 /// Why a range was not handed out or a transfer was not admitted.
