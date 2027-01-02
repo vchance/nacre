@@ -299,7 +299,9 @@ fn guess(volumes: &[Named], typed: &str) -> Found {
         let close = near(volume.label.text().as_bytes(), typed.as_bytes()) || [short, wide].iter().any(|name| {
             let mut held = [0; LABEL_MOST + 16];
             let mut out = Fill(&mut held, 0);
-            fmt::write(&mut out, format_args!("{name}")).is_ok() && near(&held[..out.1], typed.as_bytes())
+            let written = fmt::write(&mut out, format_args!("{name}")).is_ok();
+            let length = out.1;
+            written && near(&held[..length], typed.as_bytes())
         });
         if close {
             if found.is_some_and(|other| !alike(&volumes[other], volume)) {
