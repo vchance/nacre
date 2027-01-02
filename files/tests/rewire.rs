@@ -1402,7 +1402,10 @@ fn a_block_that_does_not_read_costs_that_read_alone() {
         rig.ok(other, op::SYNC, [generation, place[2], 0, 0], &[]);
         rig.ok(other, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
         assert_eq!(rig.read(other, good, 4).unwrap(), [7; 4]);
-        // Written anew it goes to other blocks, and reads.
+        // A write over a part of a chunk needs the rest of it, and is refused.
+        // Cut to nothing first, the file takes other blocks, and reads.
+        assert_eq!(rig.call(slot, op::WRITE | DURABLE, [bad, 0, 0, 40_000], &[8; 40_000]).0, status::CORRUPT);
+        rig.ok(slot, op::TRUNCATE, [bad, 0, 0, 0], &[]);
         rig.ok(slot, op::WRITE | DURABLE, [bad, 0, 0, 40_000], &[8; 40_000]);
         assert_eq!(rig.read(slot, bad, 4).unwrap(), [8; 4]);
         assert_eq!(after_power_cut(&rig.driver, "good"), Some(vec![7; 40_000]));
