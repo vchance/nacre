@@ -1436,12 +1436,20 @@ impl Rig {
                 assert_eq!((words[0], words[1]), (out.len() as u64, 0), "the volume");
                 self.as_before("VOLUME");
             }
-            // The volume has one partition here, all of it in use, and it stays.
+            // The volume has one partition here, or two, all of them in use, and they stay.
             op::PARTS => {
-                let line = proto::PartLine::decode(out.as_slice().try_into().expect("one partition"));
-                let blocks = self.driver.drive.borrow().blocks();
+                let (lines, rest) = out.as_slice().as_chunks();
+                let lines: Vec<_> = lines.iter().map(proto::PartLine::decode).collect();
+                assert!(rest.is_empty() && !lines.is_empty(), "the partitions: {} bytes", out.len());
+                let (parts, held) = self.parts().unwrap_or((1, lines.len()));
+                assert_eq!(lines.len(), held, "the partitions");
                 let in_use = nacre_fs::format::PartState::InUse as u64;
-                assert_eq!((line.blocks, line.left, line.state), (blocks, 0, in_use), "the partition");
+                for (n, (line, blocks)) in lines.iter().zip([self.driver.blocks, SECOND_PART]).enumerate() {
+                    // One that may be a part and is none has no state.
+                    let state = if n < parts { in_use } else { 0 };
+                    assert_eq!((line.blocks, line.left, line.state), (blocks, 0, state), "partition {n}");
+                }
+                let blocks: u64 = lines.iter().map(|line| line.blocks).sum();
                 assert_eq!(words[0], out.len() as u64, "the partitions");
                 assert!(words[1] <= words[2] && words[2] < blocks, "{} blocks free, {} for data, of {blocks}", words[1], words[2]);
                 assert_eq!(words[3], self.service.generation(), "PARTS of another generation");
