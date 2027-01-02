@@ -97,6 +97,9 @@ jobs:
           else
             cargo "${words[@]}"
           fi
+      - name: diag, the shell's sizes
+        run: |
+          find target -type f -name shell -path '*x86_64*release*' | while read -r f; do echo "== $f"; size -A "$f"; done
       # What an example drew for a person to look at
       # (`-f args='run -p console --example space-picture -- 1280 720 target/pictures/space.png'`).
       - name: Pictures
