@@ -440,44 +440,54 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(Moving::More);
         };
         let at = at.max(item.at);
-        let mut count = (item.at + item.count - at).min(slice.blocks);
+        let count = (item.at + item.count - at).min(slice.blocks);
         let (mut first, mut copy) = (vec![0; count as usize * BLOCK], vec![0; count as usize * BLOCK]);
         let medium = |read: Result<(), Error>| match read {
             Ok(()) => Ok(true),
             Err(Error::Device(DeviceError::Medium(_))) => Ok(false),
             Err(error) => Err(error),
         };
-        if count > 1 && !medium(self.st.read_places(at, &mut first))? {
-            count = 1;
-            first.truncate(BLOCK);
-            copy.truncate(BLOCK);
-        }
         self.leaving.at = at;
-        // An original that no longer reads was read when it was copied.
-        if medium(self.st.read_places(at, &mut first))? {
-            let reads = medium(self.st.read_places(item.place + (at - item.at), &mut copy))?;
+        let place = item.place + (at - item.at);
+        let same = medium(self.st.read_places(at, &mut first))? && medium(self.st.read_places(place, &mut copy))? && first == copy;
+        if same {
+            self.leaving.at = at + count;
+            return Ok(Moving::More);
+        }
+        // The first block that is not the same in both, by itself: its
+        // neighbours may be of other runs, and right where it is wrong.
+        for n in 0..count {
+            let (first, copy) = (&mut first[..BLOCK], &mut copy[..BLOCK]);
+            self.leaving.at = at + n + 1;
+            // An original that no longer reads was read when it was copied.
+            if !medium(self.st.read_places(at + n, first))? {
+                continue;
+            }
+            let reads = medium(self.st.read_places(place + n, copy))?;
+            if reads && first == copy {
+                continue;
+            }
             // The original may be the one that is wrong: it may have been moved
             // long ago, before a separation that was stopped. Its hash says so.
-            if !reads || first != copy && self.original_is_right(at, count)? {
-                return match self.place_copy(at, &first, slice)? {
-                    Copied::Blocks(count) => {
-                        self.leaving.again = true;
-                        self.leaving.at = at + count;
-                        Ok(Moving::More)
+            if !reads || self.original_is_right(at + n)? {
+                match self.place_copy(at + n, first, slice)? {
+                    Copied::Blocks(_) => self.leaving.again = true,
+                    Copied::No(moving) => {
+                        self.leaving.at = at + n;
+                        return Ok(moving);
                     }
-                    Copied::No(moving) => Ok(moving),
-                };
+                }
             }
+            break;
         }
-        self.leaving.at = at + count;
         Ok(Moving::More)
     }
 
-    /// Whether what lies at the own places of some of the `count` blocks from
-    /// `at` on is what a kept commit's pointer to them says. It reads the records
-    /// of every kept commit: it is asked only where a copy differs.
-    fn original_is_right(&mut self, at: u64, count: u64) -> Result<bool, Error> {
-        for pointer in self.pointers_into(at..at + count)? {
+    /// Whether what lies at the own places of a run with the block `at` is what
+    /// a kept commit's pointer to it says. It reads the records of every kept
+    /// commit: it is asked only where a copy differs.
+    fn original_is_right(&mut self, at: u64) -> Result<bool, Error> {
+        for pointer in self.pointers_into(at..at + 1)? {
             let mut bytes = vec![0; pointer.blocks() as usize * BLOCK];
             match self.st.read_places(pointer.address, &mut bytes) {
                 Ok(()) if blake3::hash(&bytes[..pointer.length as usize]) == pointer.hash => return Ok(true),
