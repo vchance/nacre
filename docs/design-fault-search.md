@@ -1,6 +1,6 @@
 # Design: who can answer a fault, without reading every table (step K3)
 
-Status: proposed 2027-01-02, second version, no code. Step K3 of
+Status: proposed 2027-01-02, third version, no code. Step K3 of
 `docs/plan-more-programs.md`; its conditions are in section 6 there. The limits
 go up (K5, K7) only if this holds. Section 11 says what the first version had
 wrong.
@@ -51,7 +51,8 @@ does not answer that question; it makes it unnecessary.
 **Nothing is kept about threads.** A search looks at each thread once in any
 case, and there finds which domains have a thread that can answer: one that is
 `alive`, not `dying` and has no fault. One that was made and never started
-counts, as today. So does a domain with no thread that is not ending.
+counts, as today. A domain that is not ending and has no thread that is alive and
+not dying can answer too, also as today.
 
 Memory, static: with 1 024 endpoints and 64 domains 64 KiB for the counts and
 8 KiB for the masks, 1 KiB for the replies. With 16 domains 16 KiB and as
@@ -91,8 +92,9 @@ goal and not a condition (question 1).
 
 ## 5. One hold of `settle`
 
-**Only `settle` searches.** A fault that is taken, and no receiver waits for, is
-marked to be delivered. A region fault is queued at its pager if that endpoint is
+**Only `settle` searches.** A fault that is taken is handed over at once if a
+receiver waits at the first of its handlers that is open. Else it is marked to be
+delivered, also if somebody waits at the second. A region fault is queued at its pager if that endpoint is
 open, and so is each waiter of a region that gets a new pager
 (`redeliver_pager_waits`, which makes up to T searches today). Whether anybody
 can answer there is found by the `settle` that ends the same hold.
@@ -105,10 +107,12 @@ can answer there is found by the `settle` that ends the same hold.
 4. If a fault is left that nobody can answer, its domain is ended: **one**, that
    of the fault just taken if it is among them, else that of the lowest thread.
    Nothing is delivered in this hold. Else every marked fault is delivered (5.2).
+   One that finds no usable handler there ends its domain, and with that the hold.
 5. If a domain was ended and faults are left, somebody else does the next hold
    (section 6).
 
-So a hold either ends one domain or delivers, and makes one search. A call that
+So a hold makes one search and ends at most one domain, and but for that last case
+it does not deliver if it ends one. A call that
 itself ends a domain (`DOMAIN_END`, a step of `DESTROY`) may end that one and one
 more.
 
@@ -138,7 +142,9 @@ use. If it does not join, its row is built again from its threads, once, before
 the next domain is taken. So no stale row is ever tested.
 
 Today the lowest thread of all fails first. Which region fault fails first is not
-promised (`docs/faults.md`, "Chains end").
+promised (`docs/faults.md`, "Chains end"). That text names one exception to "one at
+a time", the waiters of a region that gets a new pager, which all fail together.
+They too fail one at a time now, and the third pull request changes the text.
 
 Cost: **3T + D(D - 1)/2**: a test for each fault moved, one for each failed, the
 rows built again, and the domains that join.
@@ -146,29 +152,54 @@ rows built again, and the domains that join.
 ### 5.2 Delivering
 
 Every marked fault can be answered here. *Which* of its two handlers is safe is
-another question: one whose receivers can answer only because of this very fault
-would close a ring that nobody finds. Today `deliver` avoids it by searching with
-the fault counted nowhere. The same result without a search for each fault:
+another question: one that can answer only because of this very fault would close
+a ring that nobody finds. Today `deliver` avoids it by searching with the fault
+counted nowhere. The same result without a search for each fault:
 
-- A fault helps only its own domain `d`. If `d` is `able`, or the fault has one
-  open handler that `good` receives from, there is nothing to choose: its own
-  handler if `good` receives there, else the domain's.
-- Otherwise let `A` be what joins `good` if `d` is left out altogether. Nothing in
-  `A` depends on any fault of `d`. Without thread `t`, `d` is still good exactly
-  if another faulted thread of `d` waits at a place that `A` receives from. Then
-  what is good without `t` is `good`; if not, it is `A`. The own handler is taken
-  if that receives there, else the domain's. One of the two does, as the fault
-  can be answered.
+- A fault helps only its own domain `d`. Let `A` be what joins `good` if `d` is
+  left out altogether. Nothing in `A` depends on any fault of `d`. What is good
+  **without thread `t`** is then: `good`, if `d` is `able` or another faulted
+  thread of `d` waits at a place that `A` receives from; else `A`. "Waits" is as
+  things stand after each delivery: a number kept for `d` says how many of its
+  faulted threads reach `A`, and `t` is taken off it while it is asked about.
+- A handler is **usable** if its endpoint is received by a domain that is good
+  without `t`, and, if a receiver waits there now, the domain that holds the reply
+  object it is armed with is good without `t` as well. The fault goes to the own
+  handler if that is usable, else to the domain's.
 - `A` stays right while the faults of `d` are dealt with, as it uses none of
   them. So it is one search **for each domain** and not for each thread. It uses
-  the turned square, from which a fault that is settled takes its bits away.
-- A fault delivered where somebody receives who is good without it leaves `good`
-  as it was. So what was found for the others holds, and nothing is lost after.
+  the turned square. A fault that is settled takes its bits out of it, those that
+  no other thread of `d` gives.
+- So a delivered fault waits at a domain that is good without it. That leaves
+  `good` as it was: what was found for the others holds, and nothing is lost
+  after.
 
-The choice is thus what it is today: as if the faults were delivered one by one,
-each to its own handler if that can answer without it. The order is domain by
-domain, that of the fault just taken first, and not by thread. Only that the one
-taken comes first is promised.
+`A` is seldom needed. The search knows in which order the domains joined. If `d` is
+`able`, or what receives at the own handler joined before `d`, the answer is there.
+It is also there if only one handler is open and no waiting receiver there is of
+the kind below.
+
+**A waiting receiver whose reply object another domain holds.** Another thread of
+its domain can have sent it away with `MOVE`. A fault handed to that receiver waits
+at the new holder, who may be stuck itself. Today the fault is handed over, the
+search that follows finds the ring, and a domain in it is ended. Here such a
+handler is passed over, and the domain's taken if it is usable. If neither is, the
+fault has no handler: its domain is ended, as the one of this hold, and what is
+still marked stays so.
+
+- It is better than today where the other handler is usable: nobody is ended.
+- It is worse in one state: no other handler is usable, and the holder is stuck on
+  a fault that could have moved to another handler. Today that saves both.
+- Only the domain that receives a program's faults can bring that about, by moving
+  its own reply object away. It may end the program in any case, by its answer.
+- The other way is to search again after such a delivery. An unlucky chain of
+  them has no bound below the number of receivers, and nobody to carry on, as no
+  domain was ended.
+
+Apart from that the choice is what it is today: as if the faults were delivered
+one by one, each to its own handler if that can answer without it. The order is
+domain by domain, that of the fault just taken first, and not by thread. Only that
+the one taken comes first is promised.
 
 Cost: **3T + (D/2) log2 D + 2D²**: the rows built and turned again, two tests for
 each fault, and for each domain one search and at most D bits taken away. The last
@@ -190,7 +221,7 @@ that frees it in steps (`undertake`). It carries on:
   hold of section 5, and there is no second one in the same hold. The same is true
   of whoever else takes the step: a `DESTROY` of the budget, an adopted orphan.
 - Every other call that runs `settle` also does a hold, as today.
-- `settle` clears it when a hold ends no domain.
+- `settle` clears it when a hold ends no domain, and `clear()` resets it.
 - `free_domain_now` does not look at it: it frees in one go where nothing runs
   (the end of the run) or a domain that never ran.
 
@@ -207,6 +238,11 @@ to it waits as it would have a moment before. They can save it by giving somebod
 the right to receive, which is fair, as nothing was declared yet. `THREAD_STOP`,
 `DESTROY` and the domain's own end already clear what is pending for a thread.
 
+A marked thread has a state of its own. Today it is `State::Ready`, which did no
+harm within one hold. Between two it would: binding a reservation to the thread
+(`attach`, `priority.rs`) or giving one back (`restore`, `donation.rs`) takes `Ready`
+for a thread that wants the CPU, and would count time that it cannot use.
+
 **What a program sees:**
 
 - When two or more domains are lost at the same moment, the second is ended a
@@ -214,7 +250,14 @@ the right to receive, which is fair, as nothing was declared yet. `THREAD_STOP`,
   changelog.
 - If a domain is ended for a lost fault while another has a faulted thread, the
   first is gone, and the other's fault delivered again, a step later.
+- Any other domain that ends while faults are left is also gone a step later, and
+  its end signal and its budget come then.
 - With no other fault about, nothing changes.
+
+A fault just taken may now be delivered, or lost, only in a later hold. A mark on the
+thread says that it has not been delivered yet, so that `fault_delivered` counts it
+once when it is, and so that the line for one that is lost does not say its handler
+is gone if it never had one.
 
 **Real time.** That thread runs at the best-effort priority today. A caller of
 high priority that waits at the second domain would get its `GONE` only when
@@ -263,8 +306,9 @@ made or lost. A message without a capability touches none of it.
 
 - The old search stays in the tests as the reference (`tests/fault_search.rs`)
   and is compared with the new one at every search, as it is now. After 5.1 `good`
-  is compared with a fresh search too. In 5.2 every choice is compared with the old
-  search with that fault counted nowhere.
+  is compared with a fresh search too, and again after all deliveries, where nothing
+  may be lost. In 5.2 every choice is compared with the old search with that fault
+  counted nowhere, but for receivers whose reply object another domain holds.
 - `check()` recomputes what section 3 keeps from the tables, after every call of
   every host test and in the fuzzer. This is a condition of the first two pull
   requests.
@@ -278,6 +322,10 @@ made or lost. A message without a capability touches none of it.
     from, and whose domain's handler is good: it goes to the domain's;
   - the same where the own handler is good by another way, and where it is good by
     another thread of the domain: it goes to the own;
+  - a receiver whose reply object was moved to a domain that is stuck on the fault's
+    own domain: the fault goes to the other handler and nobody is ended; with no
+    other handler its domain is ended, and the holder after it if nothing saves it;
+  - a reservation bound to a marked thread between two holds counts no time;
   - a server that has received the faults of several domains, one thread each,
     ends: one domain a hold;
   - a ring whose first domain is small enough to be freed at once, and nobody
@@ -324,7 +372,10 @@ coordinates the plan.
    did. That is always safe and costs no search, and the third row would be about
    4 200 at 64 / 255. But in rare rings a fault would go to the domain's handler
    although the thread's own could have answered, which `docs/faults.md` says it
-   does not.
+   does not. The usual case costs nothing either way (5.2).
+4. **Open: a receiver whose reply object another domain holds** (5.2). Recommended:
+   such a handler counts only if that holder is good without the fault. It differs
+   from today in a state that only the handler's own domain can make.
 
 ## 11. What the first version had wrong
 
@@ -338,3 +389,6 @@ Found in review, by reading:
   (section 6).
 - It counted a thread from its start and not from when it is made, which would
   have ended domains that stay today. No count of threads is kept now.
+
+The second version took it that a fault handed to a receiver waits at the
+receiver's own domain (5.2).
