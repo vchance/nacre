@@ -63,9 +63,15 @@ pub enum Error {
     NotFormatted,
     /// The pool has a format version this code does not know.
     Version(u32),
-    /// The pool has more parts than this one partition, or blocks that were
-    /// moved off one that left, and this code does not serve that yet.
+    /// A part of the pool is leaving it or has left, or blocks were moved off
+    /// one, and this code does not serve that yet.
     Parts,
+    /// The pool has a part, the one with this identifier, that is not here.
+    MissingPart([u8; 16]),
+    /// Two of the partitions have one part's identifier: one is a copy.
+    CopiedPart,
+    /// The partition cannot join the pool, and why. Nothing was written to it.
+    NotJoined(&'static str),
     /// The pool's rings do not say which root counts. It can be read, and is
     /// not written.
     Unsure(rings::Why),

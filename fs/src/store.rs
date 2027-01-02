@@ -10,9 +10,9 @@ use core::ops::Range;
 use crate::Error;
 use crate::blake3;
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
-use crate::rings::PartId;
+use crate::rings::Part;
 use crate::runs::Runs;
-use crate::format::{Geometry, Hash, KIND_NODE, NODE, NodeImage, Pointer};
+use crate::format::{Geometry, Hash, KIND_NODE, Label, NODE, NodeImage, Pointer};
 use crate::tree::Node;
 
 /// The most waiting runs one checkpoint frees.
