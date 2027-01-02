@@ -22,6 +22,11 @@
 //! charges and frame accounting that the unit tests' `Rig::check` makes. Every
 //! answer must carry one of the abi's statuses.
 //!
+//! **Not made yet**, for no input gives their numbers: the PCI and DMA calls (48
+//! to 55), so that the device accesses meet no DMA space, and 45 to 47, 57 to
+//! 64 and 68 to 70 (ranges, `MESSAGE`, regions, `PRINT`, `LIMITS`,
+//! `TIME_SET_FROM`). `aim` has arms for the first that wait for it.
+//!
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
 
@@ -275,6 +280,9 @@ impl Driver {
             return None;
         }
         let answer = self.event(p, Event::Syscall { number, args });
+        if let Some(result) = answer {
+            assert!(result[0] <= status::NOT_ADMITTED, "call {number} gave status {}", result[0]);
+        }
         self.check();
         answer
     }
