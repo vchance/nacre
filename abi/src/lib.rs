@@ -256,8 +256,9 @@ pub mod call {
     /// memory or already mapped; `NO_MEMORY` if its budget cannot pay for the
     /// page tables or the mapping's record (a domain holds as many mappings
     /// as its budget pays for: there is no `FULL` from version 3.0); `GONE`
-    /// if it is ending or has ended, or the capability is being deleted. Executable pages are synchronised with the instruction cache
-    /// when mapped, so write them before.
+    /// if it is ending or has ended, or the capability is being deleted, and
+    /// as `DESTROY` says. Executable pages are synchronised with the
+    /// instruction cache when mapped, so write them before.
     pub const MAP_INTO: u64 = 26;
     /// (domain): ends the domain, as `EXIT` by one of its threads would: its
     /// capabilities are of no use at once, its threads are ended, and its
@@ -322,8 +323,8 @@ pub mod call {
     /// one given, or of an ancestor, removes it, and if the endpoint closes it
     /// counts as none. `NO_CAPABILITY` if either slot holds nothing of the
     /// right kind; `NOT_PERMITTED` without the right, or for a second badge;
-    /// `GONE` if the thread or domain is ending or has ended. See
-    /// `super::fault` for the message and the answer.
+    /// `GONE` if the thread or domain is ending or has ended, and as
+    /// `DESTROY` says. See `super::fault` for the message and the answer.
     pub const FAULT_HANDLER: u64 = 34;
     /// (budget): destroys the budget in the slot and every budget split from
     /// it, and everything they paid for (`docs/teardown.md`): their domains are
@@ -569,7 +570,7 @@ pub mod call {
     /// lies on the addresses of the function's own memory BARs.
     /// `NOT_PERMITTED` also if, behind a root port, the port or the function
     /// no longer reads as at the claim: nothing behind the port is handed out
-    /// or attached again this boot.
+    /// or attached again this boot. `GONE` as `DESTROY` says.
     pub const DMA_ATTACH: u64 = 51;
     /// (space, memory, address, access): makes a window: the whole of the
     /// memory object in `memory` (RAM, of at most `dma::WINDOW_PAGES` pages)
@@ -585,7 +586,8 @@ pub mod call {
     /// the device can no longer reach the pages before they are used again.
     /// Since 4.3, `INVALID` also for a space whose function is `SHARED` and a
     /// window that lies on the addresses of that function's own memory BARs:
-    /// its transfer could end at a register instead of memory.
+    /// its transfer could end at a register instead of memory. `GONE` as
+    /// `DESTROY` says.
     pub const DMA_MAP: u64 = 52;
     /// (space, address): removes the window that begins at `address`;
     /// `INVALID` if none does.
@@ -670,6 +672,7 @@ pub mod call {
     /// The deadline is a relative interval in ns, or NEVER.
     pub const REGION_CREATE: u64 = 61;
     /// (region, source0, source1, endpoint, badge). NO_SLOT omits a source.
+    /// `GONE` if the endpoint is closed, and as `DESTROY` says.
     pub const REGION_ATTACH: u64 = 62;
     /// (region, page, source, object_page, count, access). Count is 1..=512.
     pub const REGION_MAP: u64 = 63;
