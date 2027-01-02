@@ -2,7 +2,7 @@
 
 mod common;
 
-use console::keyboard::{Absent, Controller, Keyboard, read, set_up};
+use console::keyboard::{Absent, Chord, Controller, Keyboard, read, set_up};
 use console::terminal::Scroll;
 use proptest::prelude::*;
 
@@ -251,4 +251,33 @@ proptest! {
     fn any_codes(script in proptest::collection::vec(any::<u8>(), 0..300)) {
         common::invariants::keyboard(&script);
     }
+}
+
+#[test]
+fn alt_tab_is_a_chord_and_no_bytes() {
+    let desktop = || {
+        let mut keyboard = Keyboard::new();
+        keyboard.set_chords(true);
+        keyboard
+    };
+    let chords = |codes: &[u8]| {
+        let mut keyboard = desktop();
+        codes.iter().filter_map(|&code| keyboard.code(code).chord()).collect::<Vec<_>>()
+    };
+    let bytes = |codes: &[u8]| {
+        let mut keyboard = desktop();
+        codes.iter().flat_map(|&code| keyboard.code(code).as_bytes().to_vec()).collect::<Vec<_>>()
+    };
+    // Left Alt, and the right one with Shift.
+    let next = [0x38, 0x0f, 0x8f, 0xb8];
+    let before = [0x2a, 0xe0, 0x38, 0x0f, 0x8f, 0xe0, 0xb8, 0xaa];
+    assert_eq!(chords(&next), [Chord::Next]);
+    assert_eq!(chords(&before), [Chord::Before]);
+    assert_eq!(bytes(&next), b"");
+    assert_eq!(bytes(&before), b"");
+    // Where there is no desktop, Alt-Tab is Tab as it was.
+    assert_eq!(typed(&next), b"\t");
+    // Alt released, Tab is Tab again.
+    assert_eq!(typed(&[0x38, 0xb8, 0x0f, 0x8f]), b"\t");
+    assert_eq!(chords(&[0x38, 0xb8, 0x0f]), []);
 }

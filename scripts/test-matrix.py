@@ -63,6 +63,7 @@ import threading
 import traceback
 import time
 import uuid
+import zlib
 
 # Fewest of 3003 calls that must take the same-core fast path on a one-core
 # machine; --ci (TCG on Linux) lowers it, see its use.
@@ -7371,81 +7372,280 @@ def run_desk(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
-def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
-    """One boot of `desk_machine`; raises OSError at the first thing not seen."""
-    def output():
-        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+def save_png(picture, path):
+    """A screen dump as a PNG, for a person to look at: it goes with the boot's logs."""
+    width, height, pixels = ppm_pixels(picture)
+    rows = b"".join(b"\0" + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
 
-    def wait(ready, what, seconds=120):
-        until = min(deadline, time.monotonic() + seconds)
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", binascii.crc32(kind + data))
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+class DeskScreen:
+    """One boot of a desktop as its tests see it: typed at on the screen's keyboard, read from the serial port and from
+    screen dumps. Everything raises OSError at the first thing not seen."""
+
+    def __init__(self, monitor, process, log, deadline, seen_size):
+        self.monitor, self.process, self.log, self.deadline, self.seen = monitor, process, log, deadline, seen_size
+
+    def output(self):
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+
+    def wait(self, ready, what, seconds=120):
+        until = min(self.deadline, time.monotonic() + seconds)
         while True:
             found = ready()
             if found:
                 return found
-            if PANIC.search(output()) or process.poll() is not None or time.monotonic() > until:
+            if PANIC.search(self.output()) or self.process.poll() is not None or time.monotonic() > until:
                 raise OSError(f"no {what}")
             time.sleep(0.1)
 
-    def said(text, since):
-        return wait(lambda: text in output()[since:], f"'{text}' on the serial port")
+    def said(self, text, since):
+        return self.wait(lambda: text in self.output()[since:], f"'{text}' on the serial port")
 
-    def type_line(line):
+    def prompt(self, since, what):
+        self.wait(lambda: self.output()[since:].rstrip(" ").endswith(">"), f"a prompt after {what}")
+
+    def type_line(self, line):
         """Types a line on the screen's keyboard; where the log stood before."""
-        mark = len(output())
-        monitor.type(line + "\r")
+        mark = len(self.output())
+        self.monitor.type(line + "\r")
         return mark
 
-    def command(line, expected):
-        mark = type_line(line)
-        said(expected, mark)
-        wait(lambda: output()[mark:].rstrip(" ").endswith(">"), f"a prompt after '{line}'")
+    def command(self, line, expected):
+        mark = self.type_line(line)
+        self.said(expected, mark)
+        self.prompt(mark, f"'{line}'")
 
-    def shot():
+    def shot(self):
         """The screen now, whole: the monitor can answer before the dump is written, and it is then read again."""
         for _ in range(50):
             with contextlib.suppress(FileNotFoundError):
-                picture = monitor.picture()
+                picture = self.monitor.picture()
                 header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
                 if header and len(picture) - header.end() >= int(header.group(1)) * int(header.group(2)) * 3:
                     return picture
             time.sleep(0.1)
         raise OSError("no whole picture of the screen")
 
-    def text_face(line="text   keys: Nacre"):
+    def text_face(self, line="text   keys: Nacre"):
         """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
         def ready():
-            picture = shot()
+            picture = self.shot()
             console = read_screen(picture)[0].split("\n")
             if console[0].strip() != line or "?" * 4 in "".join(console):
                 return False
             width, _, pixels = ppm_pixels(picture)
-            height = seen_size["height"]
+            height = self.seen["height"]
             scale = min(max(width // 960, 1), 4)
             cells = 32 * scale + (height - 32 * scale) // (16 * scale) * 16 * scale
             # Below the last line of text nothing is ever drawn.
             return not any(pixels[cells * width * 3:height * width * 3])
-        wait(ready, f"the text face with the line '{line}'", 30)
+        self.wait(ready, f"the text face with the line '{line}'", 30)
 
-    def space(mark=False):
-        """The console's part is, pixel for pixel, what the host draws."""
-        want = seen_size["mark" if mark else "plain"]
-        wait(lambda: ppm_pixels(shot())[2][:len(want)] == want,
-             "the picture the host drew" + (" with the mark" if mark else ""), 30)
+    def shows(self, want, what):
+        """The console's part is, pixel for pixel, `want`: the picture."""
+        def ready():
+            picture = self.shot()
+            return picture if ppm_pixels(picture)[2][:len(want)] == want else None
+        try:
+            return self.wait(ready, what, 60)
+        except OSError:
+            # What was there and what was wanted, to be looked at.
+            width = ppm_pixels(self.shot())[0]
+            stem = os.path.join(OUT, self.seen["name"])
+            save_png(self.shot(), stem + "-seen.png")
+            save_png(b"P6\n%d %d\n255\n" % (width, len(want) // (width * 3)) + want, stem + "-wanted.png")
+            raise
 
-    said("nacre shell; type help", 0)
-    wait(lambda: output().rstrip(" ").endswith(">"), "the first prompt")
-    mark = type_line("stats")
-    found = wait(lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", output()[mark:], re.S),
-                 "the screen's size in `stats`")
-    width, height = int(found.group(1)), int(found.group(2))
-    if "plain" not in seen_size:
-        plain, marked = (desk_rendered(seen_size["name"], width, height, mark) for mark in (False, True))
-        seen_size.update(height=height, plain=plain, mark=marked)
-    text_face()
+    def space(self, mark=False):
+        want = self.seen["mark" if mark else "plain"]
+        return self.shows(want, "the picture the host drew" + (" with the mark" if mark else ""))
+
+    def start(self):
+        """The first prompt, and the screen's size: the console's part's."""
+        self.said("nacre shell; type help", 0)
+        self.wait(lambda: self.output().rstrip(" ").endswith(">"), "the first prompt")
+        mark = self.type_line("stats")
+        found = self.wait(
+            lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", self.output()[mark:], re.S),
+            "the screen's size in `stats`")
+        width, height = int(found.group(1)), int(found.group(2))
+        if "plain" not in self.seen:
+            plain, marked = (desk_rendered(self.seen["name"], width, height, mark) for mark in (False, True))
+            self.seen.update(width=width, height=height, plain=plain, mark=marked)
+        self.text_face()
+
+
+def desk_windows_machine():
+    """Windows (docs/design-ui.md stage 2): two copies of a program with a window, side by side, each compared with what
+    the host draws; keys go to the one with the focus; one floods, hangs, ends and crashes, and the others and the prompt
+    are as before."""
+    machine = desk_machine()
+    return dict(machine, name="x86-full-desk-windows", runner=run_desk_windows,
+                note="windows: two programs side by side, Alt-Tab, a hung and a flooding one, one ended takes its window")
+
+
+def run_desk_windows(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    format_pool(disk)
+    problems = []
+    deadline = time.monotonic() + timeout
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            desk_windows_session(DeskScreen(Monitor(path, process), process, log, deadline, {"name": name}))
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    problems += [f"on the host: {p}" for p in host_check(disk)]
+    os.remove(disk)
+    return text, problems
+
+
+def desk_windows_session(screen):
+    monitor = screen.monitor
+    screen.start()
+    width, height = screen.seen["width"], screen.seen["height"]
+
+    def windows(focus, *each):
+        """The console's part with these windows, the keys with number `focus`. Each is (number, word, typed, probe)."""
+        specs = [f"{number}:panes:{word}:{typed}:{probe}" for number, word, typed, probe in each]
+        out = os.path.join(OUT, f"{screen.seen['name']}-picture.ppm")
+        subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height),
+                        out, "windows", str(focus), *specs], cwd=ROOT, check=True)
+        with open(out, "rb") as f:
+            want = ppm_pixels(f.read())[2]
+        return screen.shows(want, f"windows {specs} with the keys at {focus}")
+
+    def to_windows():
+        # Only at the shell's prompt does the key lead to the picture.
+        time.sleep(0.5)
+        monitor.key("ctrl-bracket_right")
+
+    def to_text():
+        monitor.key("ctrl-backslash")
+        screen.text_face()
+
+    screen.command("run --window panes left", "started 1")
+    to_windows()
+    windows(1, (1, "left", "", ""))
+    # What is typed goes into the window and nowhere else.
+    before = len(screen.output())
+    monitor.type("abc\r")
+    windows(1, (1, "left", "abc", ""))
+    if "abc" in screen.output()[before:]:
+        raise OSError("what was typed into a window reached the shell")
+
+    # A second window: the first has less room and draws itself again.
+    to_text()
+    screen.command("run --window panes right", "started 2")
+    screen.command("access", "window  one")
+    to_windows()
+    windows(2, (1, "left", "abc", ""), (2, "right", "", ""))
+    monitor.type("xy")
+    windows(2, (1, "left", "abc", ""), (2, "right", "xy", ""))
+    monitor.key("alt-tab")
+    windows(1, (1, "left", "abc", ""), (2, "right", "xy", ""))
+    monitor.type("d")
+    windows(1, (1, "left", "abcd", ""), (2, "right", "xy", ""))
+    monitor.key("alt-shift-tab")
+    windows(2, (1, "left", "abcd", ""), (2, "right", "xy", ""))
+
+    # What a window's program may not do: every request is refused, and all is as it was.
+    monitor.type("P")
+    picture = windows(2, (1, "left", "abcd", ""), (2, "right", "xy", "8/8"))
+    save_png(picture, os.path.join(OUT, screen.seen["name"] + "-stage2.png"))
+
+    # One that says without end that its window changed: the other is typed into.
+    monitor.type("F")
+    monitor.key("alt-tab")
+    monitor.type("e")
+    windows(1, (1, "left", "abcde", ""), (2, "right", "xy", "8/8"))
+    # And one that stops for ever, with keys typed at it until its ring is full.
+    monitor.key("alt-tab")
+    monitor.type("H")
+    monitor.type("z" * 70)
+    monitor.key("alt-tab")
+    monitor.type("f")
+    windows(1, (1, "left", "abcdef", ""), (2, "right", "xy", "8/8"))
+
+    # The hung one is ended from the prompt, which nothing of it keeps away.
+    to_text()
+    screen.command("list", "running:")
+    mark = screen.type_line("end 2")
+    screen.prompt(mark, "`end 2`")
+    to_windows()
+    windows(1, (1, "left", "abcdef", ""))
+
+    # A window that stays open while many programs are started keeps being itself: after 61 more, ending it takes
+    # it and no other, whatever the new one's number has in common with its own.
+    to_text()
+    for number in range(3, 64):
+        screen.command("run panes", f"started {number}")
+    screen.command("run --window panes late", "started 64")
+    to_windows()
+    windows(64, (1, "left", "abcdef", ""), (64, "late", "", ""))
+    to_text()
+    mark = screen.type_line("end 1")
+    screen.prompt(mark, "`end 1`")
+    to_windows()
+    windows(64, (64, "late", "", ""))
+
+    # A window started from the serial port, which is also the prompt, does not take the keys from the window
+    # that is typed into.
+    screen.process.stdin.write(b"run --window panes last\r")
+    screen.process.stdin.flush()
+    windows(64, (64, "late", "", ""), (65, "last", "", ""))
+    monitor.key("alt-tab")
+    windows(65, (64, "late", "", ""), (65, "last", "", ""))
+
+    # The window that is typed into crashes: nobody has the keys, and what is typed on goes nowhere, until the
+    # person chooses a window.
+    monitor.type("X")
+    windows(0, (64, "late", "", ""))
+    monitor.type("mm\r")
+    time.sleep(2)
+    windows(0, (64, "late", "", ""))
+    monitor.key("alt-tab")
+    windows(64, (64, "late", "", ""))
+    monitor.type("g")
+    windows(64, (64, "late", "g", ""))
+
+    # A program that ends takes its window with it, with nobody typing a command.
+    monitor.type("Q")
+    screen.space()
+    to_text()
+    screen.command("list", "running:")
+
+
+def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
+    """One boot of `desk_machine`."""
+    screen = DeskScreen(monitor, process, log, deadline, seen_size)
+    output, wait, said, type_line = screen.output, screen.wait, screen.said, screen.type_line
+    command, shot, text_face, space = screen.command, screen.shot, screen.text_face, screen.space
+    screen.start()
 
     # Ctrl-] at the prompt goes to the picture, below the console's line.
     monitor.key("ctrl-bracket_right")
-    space()
+    save_png(space(), os.path.join(OUT, seen_size["name"] + "-stage1.png"))
     if boot == 2:
         # The program ends while its picture is shown: the console goes to the
         # text by itself, says so, and the prompt works.
@@ -22828,7 +23028,41 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), two_pools_machine(), crash_machine(), shell_files_machine(), desk_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_boot_machine(), pearl_nvme_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(),
+        flush_doubt_machine(),
+        ramdisk_machine(),
+        persist_machine(),
+        two_pools_machine(),
+        crash_machine(),
+        shell_files_machine(),
+        desk_machine(),
+        desk_windows_machine(),
+        shell_date_machine(),
+        clock_rate_machine(),
+        made_stick_machine(),
+        pearl_read_machine(),
+        pearl_open_machine(),
+        pearl_eject_machine(),
+        pearl_write_machine(),
+        pearl_writer_machine(),
+        pearl_pulls_machine(),
+        pearl_crash_machine(),
+        pearl_boot_machine(),
+        pearl_nvme_machine(),
+        pearl_cycles_machine(),
+        wasm1_machine(),
+        wasm1_machine(smash=True),
+        wasm2_machine(),
+        wasm3_machine(),
+        wasm4_machine(),
+        policy_wasm_machine(),
+        wasm_wasi1_machine(),
+        wasm_testsuite_machine(),
+        wasm_testsuite_rust_machine(),
+        wasm_tools_machine(),
+        wasm_tools_large_machine(),
+        wasm_large_machine(),
+        posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

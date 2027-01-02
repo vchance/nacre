@@ -87,6 +87,12 @@ a compiled WebAssembly component (.cwasm, told by its content) is run by
 8 MiB unless --mem says more (less than 8M is refused)
 ";
 
+/// Where there is a desktop (docs/design-ui.md).
+const DESKTOP_HELP: &str = "run --window <program> [args]  with a window and no console; it runs beside
+                     the shell. Ctrl-] goes to the windows, Ctrl-\\ back,
+                     Alt-Tab to the next window
+";
+
 /// And with files too: the list of who may use which shared library
 /// (`docs/design-shared-libraries.md`, stage 3).
 const LIBRARY_HELP: &str = "library              the shared libraries, and the programs that may use each
@@ -350,12 +356,14 @@ pub struct Launch<'a> {
     pub input: Option<&'a str>,
     /// `--bare`: the start is as if nothing were remembered of the program's policy.
     pub bare: bool,
+    /// `--window`: one window, on a desktop (docs/design-ui.md 2.6), and no console.
+    pub window: bool,
 }
 
 impl Launch<'_> {
     /// Whether nothing is said beyond the program and its arguments: the start a remembered policy is used for.
     pub fn plain(&self) -> bool {
-        self.mem.is_none() && self.reads[0].is_none() && self.libs[0].is_none() && self.space.is_none() && self.output.is_none() && self.input.is_none() && !self.bare
+        self.mem.is_none() && self.reads[0].is_none() && self.libs[0].is_none() && self.space.is_none() && self.output.is_none() && self.input.is_none() && !self.bare && !self.window
     }
 
     pub fn is_file(&self) -> bool {
@@ -572,7 +580,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let (mut writes, mut mebibytes) = (0u8, None);
     let (mut policy, mut vars) = (None, [None; VARS]);
     let (mut output, mut input) = (None, None);
-    let mut bare = false;
+    let (mut bare, mut window) = (false, false);
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
@@ -618,6 +626,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 input = Some(path);
             }
             "--bare" if !bare => bare = true,
+            "--window" if !window => window = true,
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
@@ -658,7 +667,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     while words.name()?.is_some() {}
     if policy.is_some() || vars[0].is_some() {
         // What was accepted would not be what is in the file.
-        let alone = !bare && mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
+        let alone = !bare && !window && mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
         let policy = policy.filter(|_| alone).ok_or(ParseError::Policy)?;
         return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false, allow: false }));
     }
@@ -669,8 +678,8 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     if (output.is_some() || input.is_some()) && !is_path(program) {
         return Err(ParseError::Output);
     }
-    Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
-        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input, bare })
+    Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() || window {
+        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input, bare, window })
     } else {
         Command::Run(program)
     })
@@ -1553,6 +1562,10 @@ pub trait System: Write {
     fn has_network_time(&self) -> bool {
         false
     }
+    /// Whether there is a desktop, and so `run --window`.
+    fn has_desktop(&self) -> bool {
+        false
+    }
     /// Whether there is a network to ask.
     fn has_network(&self) -> bool {
         false
@@ -1586,6 +1599,9 @@ pub fn execute(
                 system.write_str(VOLUMES_HELP)?;
             }
             system.write_str(system.stick_help())?;
+            if system.has_desktop() {
+                system.write_str(DESKTOP_HELP)?;
+            }
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }

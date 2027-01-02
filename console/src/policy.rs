@@ -67,6 +67,8 @@ pub struct Policy<'a> {
     space: Option<u64>,
     /// `net = "linked"`, which here reaches nobody, as `deny`.
     pub linked: bool,
+    /// `[nacre] window = true`: one window (docs/design-ui.md 2.6).
+    pub window: bool,
 }
 
 impl<'a> Policy<'a> {
@@ -79,7 +81,7 @@ impl<'a> Policy<'a> {
                 _ => return Err(Refused::at(line, table, "", "unknown table")),
             }
         }
-        let mut policy = Policy { lists: [None; 3], memory: None, space: None, linked: false };
+        let mut policy = Policy { lists: [None; 3], memory: None, space: None, linked: false, window: false };
         let (mut real, mut unsigned, mut space_line) = (false, false, None);
         for entry in document.entries() {
             let refused = |why| Err(entry.refused(why));
@@ -87,6 +89,10 @@ impl<'a> Policy<'a> {
                 ("permissions", "fs.read") => policy.list(Which::Read, entry)?,
                 ("permissions", "fs.write") => policy.list(Which::Write, entry)?,
                 ("nacre", "libs") => policy.list(Which::Lib, entry)?,
+                ("nacre", "window") => match entry.value {
+                    Value::Truth(window) => policy.window = window,
+                    _ => return refused("it is true or false"),
+                },
                 ("permissions", "net") => match entry.value {
                     Value::Text("deny") => {}
                     Value::Text("linked") => policy.linked = true,
@@ -225,7 +231,7 @@ impl<'a> Policy<'a> {
                 writes |= 1 << n;
             }
         }
-        Some(Launch { program, arguments, mem: self.memory, reads, writes, space: self.space, libs, output: None, input: None, bare: false })
+        Some(Launch { program, arguments, mem: self.memory, reads, writes, space: self.space, libs, output: None, input: None, bare: false, window: self.window })
     }
 }
 
@@ -400,6 +406,8 @@ pub struct Start<'s> {
     pub memory: u64,
     pub said_memory: bool,
     pub linked: bool,
+    /// It has one window, and no console.
+    pub window: bool,
     /// Lines that go after the list, in its rows (the paging counts them): what `policy allow` says of volumes and of what a yes means.
     pub notes: &'s str,
     /// The last lines: how many things may be read and changed, and each that may be changed by name, directly above the question.
@@ -454,7 +462,12 @@ impl Start<'_> {
         };
         let usual = if self.said_memory { "" } else { ", as the policy names none" };
         writeln!(out, "  {:<17}{size} {unit}{usual}", "memory")?;
-        writeln!(out, "  {:<17}this one, to print and to read what is typed", "console")?;
+        if self.window {
+            writeln!(out, "  {:<17}one; it sees keys only while its window has the focus", "window")?;
+            writeln!(out, "  {:<17}none: it runs beside the shell", "console")?;
+        } else {
+            writeln!(out, "  {:<17}this one, to print and to read what is typed", "console")?;
+        }
         writeln!(out, "  {:<17}time since the start (every program can read it)", "clock")?;
         writeln!(out, "  {:<17}real ones, read only (every program has them)", "random numbers")?;
         writeln!(out, "  {:<17}date and time, network", "not")?;

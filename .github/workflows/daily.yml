@@ -157,7 +157,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: matrix-logs-small-${{ strategy.job-index }}
-          path: target/matrix/*.log
+          # The desktop's boots leave a picture of the screen beside their log.
+          path: |
+            target/matrix/*.log
+            target/matrix/*.png
           retention-days: 7
 
   matrix-large:

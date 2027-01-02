@@ -217,6 +217,8 @@ pub mod desk {
     pub const FRAMES: u64 = 1;
     /// In the test build: the notification the test keys come on.
     pub const KEYS: u64 = 2;
+    /// Its endpoint, which the shell and the programs with windows call.
+    pub const SERVICE: u64 = 3;
     /// The bits of [`KEYS`].
     pub const MARK: u64 = 1;
     pub const HANG: u64 = 2;
@@ -314,6 +316,9 @@ pub mod shell {
     /// console who has the terminal, and gives up on a file call that is not
     /// answered.
     pub const WITH_DESK: u64 = 1 << 16;
+    /// The screen program's endpoint, unbadged, with [`WITH_DESK`]: the shell
+    /// says which windows there are, and derives each program's badge.
+    pub const DESK: u64 = 36;
     pub const CLOCK: u64 = 35;
     const _: () = assert!(CLOCK < abi::BUDGET_SLOT as u64 + 5 && ENTROPY > OFF_ANSWER);
     /// Where a program the shell runs finds the console it was lent.

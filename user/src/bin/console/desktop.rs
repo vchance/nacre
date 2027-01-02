@@ -5,12 +5,16 @@
 //! `console::picture`, and nothing is decided from a pixel.
 
 use console::bar::{self, COLUMNS, Face};
-use console::draw::Rect;
+use console::keyboard::Chord;
+use console::draw::{Rect, screen_colour};
 use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
 use console::protocol::Chunk;
 use console::render::{Format, Surface};
+use console::scene;
+use console::window::{self, Event};
 use user::{clock, delete, guarded, map};
 
+use super::windows::Manager;
 use super::{Framebuffer, PICTURE, SPAN};
 
 /// The least between two pictures that are taken on.
@@ -71,6 +75,7 @@ pub struct Desktop {
     whole: Option<u64>,
     /// Microseconds the last copy of the whole picture took.
     pub took: u64,
+    windows: Manager,
 }
 
 impl Desktop {
@@ -89,6 +94,7 @@ impl Desktop {
             work: Work::default(),
             whole: None,
             took: 0,
+            windows: Manager::default(),
         }
     }
 
@@ -97,15 +103,97 @@ impl Desktop {
         self.shown
     }
 
+    /// Whether the screen shows windows, whose keys are theirs.
+    pub fn is_work(&self) -> bool {
+        self.shown && !self.windows.is_empty()
+    }
+
     /// Draws the console's line.
     pub fn line(&self) {
         let mut text = [0; COLUMNS];
-        let face = if self.shown { Face::Space } else { Face::Text };
-        // In the space no program has the keys.
-        let holder = (!self.shown && !self.holder.is_empty()).then(|| self.holder.as_bytes());
+        let focused = self.windows.focused();
+        let face = match (self.shown, self.windows.is_empty()) {
+            (false, _) => Face::Text,
+            (true, true) => Face::Space,
+            (true, false) => Face::Work,
+        };
+        // With no window in the picture no program has the keys.
+        let holder = match (self.shown, &focused) {
+            (true, Some((_, _, name, number))) => Some((name.as_bytes(), Some(*number))),
+            (false, _) if !self.holder.is_empty() => Some((self.holder.as_bytes(), None)),
+            _ => None,
+        };
         let words = if self.silent { bar::NO_ANSWER } else { "" };
         let len = bar::compose(face, holder, words, &mut text);
         bar::draw(&self.format, &mut Framebuffer(0), self.width, &text[..len]);
+    }
+
+    /// The list of windows or the focus changed: the line says so, a window
+    /// whose size changed is told, and the picture is copied whole again, so
+    /// that the focus frame is where it belongs.
+    fn changed(&mut self) {
+        self.windows.laid_out(self.width, self.area);
+        self.line();
+        if self.shown {
+            self.work = Work::of(&[Rect::new(0, 0, self.width, self.area)]);
+            self.whole = None;
+        }
+    }
+
+    pub fn add_window(&mut self, number: u32, focus: bool, name: Chunk) -> bool {
+        // A new window takes the keys only while the text is shown: whoever
+        // types into a window keeps them, whatever the serial port starts.
+        let added = self.windows.add(number, focus && !self.shown, name);
+        if added {
+            self.changed();
+        }
+        added
+    }
+
+    pub fn remove_window(&mut self, number: u32) -> bool {
+        let removed = self.windows.remove(number);
+        if removed {
+            self.changed();
+        }
+        removed
+    }
+
+    pub fn attach_window(&mut self, number: u32, memory: u64, note: u64) -> bool {
+        let size = self.windows.size_of(number, self.width, self.area);
+        size.is_some_and(|size| self.windows.attach(number, memory, note, size))
+    }
+
+    /// The chord for the next window: whether the picture is to be copied.
+    pub fn cycle(&mut self, chord: Chord) -> bool {
+        let moved = self.windows.cycle(chord);
+        if moved {
+            self.changed();
+        }
+        moved
+    }
+
+    /// Writes `event` for the window with the keys.
+    pub fn send(&mut self, event: Event) {
+        self.windows.send(event);
+    }
+
+    /// Draws the frame that says which window has the keys, over the one the
+    /// screen program drew.
+    fn frame_focus(&self) {
+        let Some((index, count, ..)) = self.windows.focused() else {
+            return;
+        };
+        let tile = window::outer(self.width, self.area, count, index);
+        let pixels = [screen_colour(self.format.layout, scene::FOCUS); SPAN];
+        let top = bar::height(self.width);
+        for side in scene::focus(tile, font::scale(self.width)) {
+            for y in side.y..side.y + side.height {
+                for x in (side.x..side.x + side.width).step_by(SPAN) {
+                    let count = SPAN.min(side.x + side.width - x);
+                    Framebuffer(0).write((top + y) * self.format.stride + x, &pixels[..count]);
+                }
+            }
+        }
     }
 
     pub fn set_holder(&mut self, name: Chunk) {
@@ -255,6 +343,7 @@ impl Desktop {
         if !self.work.is_done() {
             return Step::More;
         }
+        self.frame_focus();
         if let Some(spent) = self.whole.take() {
             self.took = (spent / 1000).max(1);
         }

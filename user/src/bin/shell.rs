@@ -65,6 +65,8 @@ mod translation;
 mod wasm_run;
 #[path = "shell/waiting.rs"]
 mod waiting;
+#[path = "shell/desktop.rs"]
+mod desktop;
 #[path = "shell/undo.rs"]
 mod undo;
 use volumes::Place;
@@ -299,6 +301,8 @@ struct Job {
     asked: usize,
     /// The console was taken back from it (Ctrl-]) before it ended: what it said after that was not shown.
     away: bool,
+    /// It has a window, and no console.
+    window: Option<desktop::Made>,
 }
 
 /// The page a program that may write notes its hidden files in, and what
@@ -389,6 +393,8 @@ struct Start<'a> {
     /// Whether it is lent the console and told of it. The translator is not: it parses what a stranger wrote, and its words come back in
     /// its output, which the shell cleans before it says them (`wasm_run.rs`).
     console: bool,
+    /// It is given a window (`--window`), and then no console.
+    window: bool,
 }
 
 /// Whether `--write` works in the laptop's writing build. The owner decided
@@ -587,6 +593,9 @@ struct Jobs {
     /// Whether the last start was refused for what is kept for `--mem`.
     kept_back: bool,
     taken_back: u64,
+    /// The capabilities of the window of the program being started, for its
+    /// job.
+    new_window: Option<desktop::Made>,
     /// Whether `FILES` holds a grant.
     files: bool,
     /// Where `off` is.
@@ -1079,6 +1088,10 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
+                // The window itself goes by what heard of the end.
+                if let Some(window) = job.window {
+                    drop_window(window);
+                }
                 let before = self.runs.ended(job.number);
                 self.stale_on_stick.extend(job.on_stick);
                 // Gone from the jobs before its run is looked at, which takes
@@ -1231,6 +1244,12 @@ impl Jobs {
         Err(Refusal::Said("the end was NOT confirmed"))
     }
 
+    /// The pages of a picture of the console's part of the screen, which a
+    /// window is at most.
+    fn picture_pages(&self) -> usize {
+        self.console.screen().map_or(0, |(part, _)| (part[3] as usize).div_ceil(4096))
+    }
+
     /// Takes back what was lent, if anything is, and returns the console to
     /// its defaults.
     fn take_back(&mut self, interrupted: bool) {
@@ -1325,6 +1344,26 @@ impl Jobs {
         if entropy {
             capabilities.push(Give { from: ENTROPY, to: granted + 4, rights: rights::READ, badge: 0 });
         }
+        // Its window is there, at the console and in the picture, before it runs.
+        let window = match start.window {
+            true => {
+                let Some(window) = desktop::add(self.number + 1, name) else {
+                    // The number is used up: a removal of it may still be
+                    // under way, which must not meet another program's window.
+                    self.number += 1;
+                    let _ = writeln!(self, "{ERROR}no window for it: eight are open, or the screen program does not take it{PLAIN}");
+                    let _ = destroy(budget);
+                    let _ = delete(budget);
+                    let _ = delete(lent);
+                    return Err(RunError::Failed);
+                };
+                for (n, &from) in window.caps.iter().enumerate() {
+                    capabilities.push(Give { from, to: granted + 5 + n as u64, rights: SEND | GRANT, badge: 0 });
+                }
+                Some(window)
+            }
+            false => None,
+        };
         let program = Program {
             name,
             image: start.image,
@@ -1387,6 +1426,11 @@ impl Jobs {
                 }
                 if entropy {
                     handles.push(start::Handle { name: "entropy", kind: start::kind::ENTROPY, slot: granted + 4, rights: rights::READ as u32 });
+                }
+                if window.is_some() {
+                    let calls = (SEND | GRANT) as u32;
+                    handles.push(start::Handle { name: "window", kind: start::kind::WINDOW, slot: granted + 5, rights: calls });
+                    handles.push(start::Handle { name: "events", kind: start::kind::EVENTS, slot: granted + 6, rights: calls });
                 }
                 for path in start.on_stick.iter().flat_map(|s| &s.paths) {
                     let kind = start::kind::STICK_PATH;
@@ -1468,9 +1512,22 @@ impl Jobs {
                     let _ = revoke(lent);
                     let _ = delete(lent);
                 }
+                if window.is_some() {
+                    let _ = writeln!(console, "started {number}");
+                    if let Some(line) = start.said {
+                        let _ = writeln!(console, "{line}");
+                    }
+                }
+                self.new_window = window;
                 Ok((spawned.child, budget, status))
             }
             Err(failure) => {
+                if let Some(window) = window {
+                    // As above: the removal is another thread's, and later.
+                    self.number += 1;
+                    desktop::give_up(window);
+                    drop_window(window);
+                }
                 if named {
                     let _ = self.console.holder("");
                 }
@@ -1535,6 +1592,10 @@ impl Jobs {
         {
             self.runs.going.push((self.number, before));
         }
+        let window = self.new_window.take();
+        if let Some(window) = window {
+            desktop::watch(domain, window);
+        }
         // What it was handed, for `access`; those of ended jobs go.
         let jobs = &self.jobs;
         self.handed.retain(|(number, _)| jobs.iter().flatten().any(|job| job.number == *number));
@@ -1551,7 +1612,7 @@ impl Jobs {
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
         let remembered = core::mem::take(&mut self.from_remembered);
-        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() || remembered {
+        if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() || remembered || window.is_some() {
             self.handed.push((self.number, Handed { input, output, paths: handed, libraries, remembered }));
         }
         self.jobs[start.place] = Some(Job {
@@ -1567,6 +1628,7 @@ impl Jobs {
             component: start.component,
             asked: start.asked,
             away: false,
+            window,
         });
         Ok(self.number)
     }
@@ -2309,7 +2371,8 @@ impl Jobs {
             asked: if console::shell::counts_as_asked(component, launch.mem.is_some(), by_policy, confirmed) { pages } else { 0 },
             component,
             output,
-            console: true,
+            console: !launch.window,
+            window: launch.window,
         };
         self.kept_back = false;
         self.take_on(&start).map_err(|error| match error {
@@ -2318,6 +2381,14 @@ impl Jobs {
             RunError::NoRoom => Refusal::Said(NO_ROOM),
             other => run_said(other),
         })
+    }
+}
+
+/// Takes back the capabilities of a window.
+fn drop_window(window: desktop::Made) {
+    for slot in window.caps {
+        let _ = revoke(slot);
+        let _ = delete(slot);
     }
 }
 
@@ -2831,7 +2902,7 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None, console: true })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[], libraries: &[], library_paths: &[], needing: None, folders: None, on_stick: None, asked: 0, component: false, output: None, console: true, window: false })
     }
 
     fn free_mib(&mut self) -> Option<(usize, usize)> {
@@ -2872,7 +2943,19 @@ impl System for Jobs {
         arguments.push(launch.program.as_bytes());
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let mut pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
-        let asked = launch.mem.filter(|_| self.showing.is_none()).map_or(0, |_| pages);
+        let mut asked = launch.mem.filter(|_| self.showing.is_none()).map_or(0, |_| pages);
+        if launch.window {
+            if !self.desktop {
+                return Err(Refusal::Said("--window: there is no screen program here"));
+            }
+            // Where the person named no memory, a window's picture has its
+            // own beside the usual: as large as the screen's, which the
+            // window of a program that is alone is nearly.
+            if launch.mem.is_none() {
+                pages += self.picture_pages();
+                asked = pages;
+            }
+        }
         let mut files = alloc::vec::Vec::new();
         let mut folders = None;
         let mut on_stick = None;
@@ -2880,6 +2963,9 @@ impl System for Jobs {
         let is_file = embedded.is_none();
         if !is_file && launch.libs[0].is_some() {
             return Err(Refusal::Said("only a program from a file takes libraries"));
+        }
+        if launch.window && launch.output.is_some() {
+            return Err(Refusal::Said("--output is not with --window: such a program is not waited for"));
         }
         // Said where the program is not from the usual volume.
         let mut elsewhere = None;
@@ -3066,6 +3152,9 @@ impl System for Jobs {
             self.next_io = (None, None);
         }
         let started = read.and_then(|()| {
+            if launch.window && runner.is_some() {
+                return Err(Refusal::Said("--window: a WebAssembly program has no windows"));
+            }
             // Said before the program can write: what it opens a volume's
             // file as.
             let handed = folders.iter().flat_map(|f: &Folders| f.paths.iter().map(|(path, write)| (path.as_str(), *write)));
@@ -3078,7 +3167,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None, console: true };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[], library_paths: &[], needing: None, folders: folders.as_ref(), on_stick: on_stick.as_ref(), asked, component: false, output: None, console: !launch.window, window: launch.window };
                 self.kept_back = false;
                 return self.take_on(&start).map_err(|error| match error {
                     RunError::NoRoom if self.kept_back => Refusal::Said(NOT_ASKED),
@@ -3217,6 +3306,11 @@ impl System for Jobs {
         let Some(job) = self.find(number) else {
             return Ok(());
         };
+        // A program with a window runs beside the shell: it was lent no
+        // console and there is nothing to wait for.
+        if job.window.is_some() {
+            return Ok(());
+        }
         let interrupted = loop {
             if ended(job.domain) {
                 break false;
@@ -3295,6 +3389,9 @@ impl System for Jobs {
                 if handed.remembered {
                     writeln!(self, "  from a remembered policy (policy list)")?;
                 }
+                if job.window.is_some() {
+                    writeln!(self, "  window  one; it sees keys only while its window has the focus")?;
+                }
                 if let Some(path) = &handed.input {
                     write!(self, "  input (read)  ")?;
                     print_bytes(self, path.as_bytes(), false)?;
@@ -3321,6 +3418,10 @@ impl System for Jobs {
             writeln!(self, "no running program was given any file").map_err(|_| Refusal::Print)?;
         }
         Ok(())
+    }
+
+    fn has_desktop(&self) -> bool {
+        self.desktop
     }
 
     fn has_stick(&self) -> bool {
@@ -3560,7 +3661,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -3579,6 +3680,9 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     let console = Client { endpoint: CONSOLE };
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
     let faults = hear_crashes(&boot)?;
+    if argument & user::link::shell::WITH_DESK != 0 && desktop::start().is_err() {
+        println!("shell: no program gets a window");
+    }
     if waiting::start().is_err() {
         println!("shell: a long wait for a stick will not be said");
     }
@@ -3600,6 +3704,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         number: 0,
         faults,
         lent: None,
+        new_window: None,
         started: 0,
         ended: 0,
         failed: 0,
@@ -3706,6 +3811,8 @@ const _: () = assert!(user::mapping::apart(&[
     &[STACK, STATUSES, IMAGE, RUNNER, TOOL, INPUT_AT, OUTPUT_AT, NOTED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
+    desktop::SPOTS,
+    user::gui::SPOTS,
     user::boot::SPOTS,
     user::files::SPOTS,
     user::net::SPOTS,

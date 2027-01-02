@@ -179,7 +179,7 @@ impl Chunk {
         self.len == 0
     }
 
-    fn encode(&self, words: &mut [u64; MESSAGE_WORDS]) {
+    pub(crate) fn encode(&self, words: &mut [u64; MESSAGE_WORDS]) {
         for (word, bytes) in words[1..].iter_mut().zip(self.bytes.chunks_exact(8)) {
             let mut le = [0; 8];
             le.copy_from_slice(bytes);
@@ -187,7 +187,7 @@ impl Chunk {
         }
     }
 
-    fn decode(len: u64, words: &[u64; MESSAGE_WORDS]) -> Result<Chunk, DecodeError> {
+    pub(crate) fn decode(len: u64, words: &[u64; MESSAGE_WORDS]) -> Result<Chunk, DecodeError> {
         if len > DATA as u64 {
             return Err(DecodeError::Value);
         }
