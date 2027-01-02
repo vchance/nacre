@@ -1646,20 +1646,28 @@ impl<H: Host> Scheduler<H> {
 
     /// Gives domain `to` a capability derived from the one in slot `slot` of
     /// domain `from`, with the rights in `keep`, as `DERIVE` and a `SEND` would,
-    /// in the lowest free slot of its table; returns that slot. For the model
-    /// checks, which have no use for choosing one.
+    /// in the lowest free slot of its table; returns that slot. A reply object
+    /// is moved there, as it cannot be derived. For the model checks, which
+    /// have no use for choosing a slot.
     #[cfg(test)]
     pub fn give(&self, from: usize, slot: u64, to: usize, keep: Rights) -> u64 {
         let mut slow = self.lock_slow(None);
         let mut locked = slow.view();
         let source = locked.tables[from].get(slot).expect("a capability to give");
-        let capability = source.derive(self.next_id(), keep);
-        locked.g.objects.hold(source.object);
-        locked.note_received(&capability);
         let parent = slot_place(from, slot as usize);
         let there = (0..cap::SLOTS as u64)
             .find(|&s| locked.tables[to].peek(s as usize).is_none())
             .expect("room");
+        if source.kind == Kind::Reply {
+            locked.tables[from].remove(slot as usize);
+            locked.tables[to].insert_at(there as usize, source).expect("room");
+            locked.g.pass_capability(from, to, &source);
+            locked.g.tree.relocate(parent, slot_place(to, there as usize));
+            return there;
+        }
+        let capability = source.derive(self.next_id(), keep);
+        locked.g.objects.hold(source.object);
+        locked.note_received(&capability);
         locked
             .install_at(to, there as usize, capability, Some(parent))
             .expect("room");

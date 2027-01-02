@@ -229,10 +229,9 @@ fn a_servers_callers_are_told_at_once_however_much_it_held() {
                 let reply = w.rig.ok(w.p, call::CREATE, [w.sub, 2, 0, 0])[1];
                 w.fill(0, fillers);
                 w.give(EP, 28);
-                // `DOMAIN_GIVE` passes no reply object: as a message would.
+                // `DOMAIN_GIVE` passes no reply object: moved, as by a message.
                 let at = w.rig.scheduler.give(w.rig.domain(w.p), reply, w.e, 0);
                 w.rig.ok(w.p, call::DELETE, [EP, 0, 0, 0]);
-                w.rig.ok(w.p, call::DELETE, [reply, 0, 0, 0]);
                 let server = w.thread(w.child, 2);
                 let mut caller = None;
                 if receiving {
