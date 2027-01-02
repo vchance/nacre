@@ -1122,7 +1122,7 @@ listed in the order taken; "then" means nested.
 | `MAP` | own table, then holders, then own domain, then its budget | 512 pages |
 | `MAP_INTO` | own table, then holders, then the target's domain, then its budget | 512 pages |
 | `DERIVE` | own table, then holders | constant |
-| `DELETE` | own table, then holders, then own domain (unmap, shootdown); the last reference: the owner's budget | children relinked; 512 pages |
+| `DELETE` | own table, then holders, then own domain (unmap, shootdown); the last reference: the owner's budget | 128 children relinked; 512 pages |
 | `REVOKE`, per leaf | holders; then the leaf's table, holders, its domain | 512 pages, a shootdown |
 | `DESTROY`, per step | budget; then as `REVOKE` for a node, or a domain's end | as today's step, for one domain |
 | `EXIT`, `DOMAIN_END`, a fault that ends a domain | thread locks; the domain's table, then holders a capability, then its domain | as today (docs/realtime.md, "remains") |

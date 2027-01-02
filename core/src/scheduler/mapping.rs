@@ -27,9 +27,11 @@
 //! `DELETE` marks the capability **being deleted** (`cap::Table`): from then
 //! on every call but `DELETE` answers `GONE` for it, and nothing can be
 //! mapped through it or derived from it. Then mappings are removed, at most
-//! an [`Allowance`] a hold, and when none stands in the way the capability is
-//! removed as it always was (`delete_finish`), in one hold whose cost does
-//! not depend on what it had mapped.
+//! an [`Allowance`] a hold; when none stands in the way, what was derived from
+//! it is handed to its parent, `DROP_STEP` of it a hold; and then the
+//! capability is removed as it always was (`delete_finish`), in one hold whose
+//! cost depends on neither. Whoever waits for what only this capability lets
+//! its domain have is told in that last hold.
 //!
 //! What stands in the way (`blocking`): the mappings made through it, and,
 //! for the last capability to device memory that can be used, every mapping

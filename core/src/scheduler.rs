@@ -969,8 +969,9 @@ pub struct Global<H: Host> {
     /// before it begins no further mapping: `(UNMAP_BATCH, UNMAP_PAGES)`. A
     /// test or a fuzzer may make it small.
     pub unmap_step: (usize, usize),
-    /// How much one hold removes of an ending domain's capabilities:
-    /// `DROP_STEP`, which a test makes less.
+    /// How much one hold removes of an ending domain's capabilities, and how
+    /// many children of a deleted one it hands up: `DROP_STEP`, which a test
+    /// makes less.
     pub drop_step: (usize, usize),
     /// How many domains, and how many threads, one hold of a `DESTROY` looks
     /// at: `SWEEP_STEP`, which a test or a fuzzer makes less.
