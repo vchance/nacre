@@ -280,8 +280,13 @@ impl Asking {
                 continue;
             }
             let current = served(world, kind);
-            let candidates =
-                || world.seen.iter().filter(|s| s.mouse == (kind == MOUSE) && !s.bound && !kept.passed.contains(&s.place));
+            // One that another was used instead of is left alone only while one
+            // is served: the named one leaves without its port being taken back.
+            let candidates = || {
+                world.seen.iter().filter(|s| {
+                    s.mouse == (kind == MOUSE) && !s.bound && (current.is_none() || !kept.passed.contains(&s.place))
+                })
+            };
             let best = |list: &mut dyn Iterator<Item = &Seen>| {
                 list.max_by_key(|s| (!combined(world, s), s.generation)).copied()
             };

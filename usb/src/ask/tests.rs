@@ -377,7 +377,14 @@ impl Model {
                 m.plug(i, kind);
             }
             m.settle();
-            assert!(there.is_empty() || m.served_keyboard().is_some(), "locked out");
+            assert!(
+                there.is_empty() || m.served_keyboard().is_some(),
+                "locked out: {:?} {:?} {:?}\n{:?}",
+                m.slots,
+                m.seen(),
+                m.asking,
+                m.history
+            );
         }
     }
 }
