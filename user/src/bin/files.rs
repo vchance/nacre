@@ -256,8 +256,33 @@ const DISK_PAGES: u64 = nacre_blk::SESSION_PAGES;
 /// than the driver's longest (`nacre_blk::STORE_CALL_WAIT_NS`).
 const DISK_WAIT: u64 = nacre_blk::STORE_CALL_WAIT_NS;
 
+/// Something was written since the last flush that was done, or may have been. A
+/// flush covers the whole drive, so of the parts of one volume the first that is
+/// asked does it for all (`docs/design-strands.md` 7.1). One thread, no races.
+static UNFLUSHED: AtomicBool = AtomicBool::new(true);
+
+/// From one part's session buffer to the next. Between them nothing is mapped.
+const PART_SPAN: usize = 2 << 20;
+const _: () = assert!(DISK_PAGES as usize * PAGE <= PART_SPAN / 2 && nacre_fs::format::PARTS_MOST * PART_SPAN <= 64 << 20);
+const _: () = assert!(RANGE == STORE && wiring::PARTS_MOST == nacre_fs::format::PARTS_MOST);
+
+/// Part `part`'s two slots: its own capability for the driver, and its range or,
+/// in the first start, its endpoint at the storage manager.
+fn part_slots(part: usize) -> (u64, u64) {
+    match part {
+        0 => (DISK, RANGE),
+        n => wiring::part_slots(n),
+    }
+}
+
+/// One part of the volume: a partition of the drive, with a session of its own at
+/// the driver that is bound to it alone.
 #[derive(Clone, Copy)]
 struct DiskDevice {
+    /// The slot of its own capability for the driver.
+    driver: u64,
+    /// Where its session buffer is mapped.
+    at: usize,
     factor: u64,
     fs_blocks: u64,
     /// Copied into each transfer: the driver checks the bounds against it.
@@ -295,15 +320,16 @@ impl DiskDevice {
     /// (`INFO`, which is where the Nacre pool type is known: before the
     /// handoff), then hands its range over, and the driver serves the data.
     /// The storage manager is not called again.
-    fn open_first() -> Result<Self, Error> {
+    fn open_first(part: usize) -> Result<Self, Error> {
+        let (_, store) = part_slots(part);
         let wait = clock().saturating_add(DISK_WAIT);
-        let info = match call(STORE, &Message::new(nacre_blk::op::INFO, [0; 4]), 0, wait) {
+        let info = match call(store, &Message::new(nacre_blk::op::INFO, [0; 4]), 0, wait) {
             Ok(answer) if answer.label == nacre_blk::answer::OK => answer,
             Ok(_) => return Err(Error::Invalid),
             Err(error) => return Err(error),
         };
         let nacre = info.words[3] & nacre_store::INFO_NACRE != 0;
-        let handed = match call(STORE, &Message::new(nacre_blk::op::HANDOFF, [0; 4]), 1, wait) {
+        let handed = match call(store, &Message::new(nacre_blk::op::HANDOFF, [0; 4]), 1, wait) {
             Ok(answer) if answer.label == nacre_blk::answer::OK && answer.slots[0] != user::NO_SLOT => answer,
             Ok(_) => return Err(Error::Invalid),
             Err(error) => return Err(error),
@@ -317,7 +343,7 @@ impl DiskDevice {
             let _ = delete(range);
             return Err(Error::Invalid);
         }
-        let mut device = match Self::open_on(range) {
+        let mut device = match Self::open_on(part, range) {
             Ok(device) => device,
             Err(error) => {
                 let _ = delete(range);
@@ -329,33 +355,34 @@ impl DiskDevice {
     }
 
     /// The storage manager has ended. The driver serves this partition's range.
-    fn open_range() -> Result<Self, Error> {
-        let mut device = Self::open_on(RANGE)?;
+    fn open_range(part: usize) -> Result<Self, Error> {
+        let mut device = Self::open_on(part, part_slots(part).1)?;
         // Only a supervised instance can be put on a new driver.
         device.rewirable = true;
         Ok(device)
     }
 
-    /// The driver serves the partition's range, which is in slot `range`.
-    fn open_on(range: u64) -> Result<Self, Error> {
+    /// The driver serves the range of part `part`, which is in slot `range`.
+    fn open_on(part: usize, range: u64) -> Result<Self, Error> {
+        let (driver, _) = part_slots(part);
         let view = user::range_info(range)?;
         if view.blocks == 0 {
             return Err(Error::Invalid);
         }
-        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
+        let info = disk_call(driver, &Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[0] & 0xffff_ffff;
-        let mut device = Self::opened(logical, view.blocks, Some(range), info.words[3])?;
+        let mut device = Self::opened(part, logical, view.blocks, Some(range), info.words[3])?;
         device.start = view.start;
         device.read_only |= !view.write;
         // The first block the range does not cover. The driver refuses it.
-        match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
+        match disk_call(driver, &Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
             Err(Error::Invalid) => {}
             _ => {
                 println!("files: WRONG, a block past the data partition was served");
                 return Err(Error::Invalid);
             }
         }
-        if !check_bound(info.words[1], view.start, view.blocks, "") {
+        if !check_bound(driver, info.words[1], view.start, view.blocks, "") {
             return Err(Error::Invalid);
         }
         println!("files: a block past the data partition was refused");
@@ -363,7 +390,7 @@ impl DiskDevice {
     }
 
     /// `flags` is word 3 of the `INFO` answer (`nacre_blk::info_flag`).
-    fn opened(logical: u64, blocks: u64, range: Option<u64>, flags: u64) -> Result<Self, Error> {
+    fn opened(part: usize, logical: u64, blocks: u64, range: Option<u64>, flags: u64) -> Result<Self, Error> {
         if logical == 0 || (BLOCK as u64) % logical != 0 || blocks == 0 || blocks % ((BLOCK as u64) / logical) != 0 {
             return Err(Error::Invalid);
         }
@@ -374,7 +401,8 @@ impl DiskDevice {
             let _ = delete(buffer);
             return Err(Error::Invalid);
         };
-        if let Err(error) = map(buffer, DISK_AT.at(DISK_PAGES as usize * PAGE)) {
+        let (driver, _) = part_slots(part);
+        if let Err(error) = map(buffer, DISK_AT.part(part * PART_SPAN, DISK_PAGES as usize * PAGE)) {
             let _ = delete(buffer);
             return Err(error);
         }
@@ -382,12 +410,14 @@ impl DiskDevice {
         // The buffer is the one capability. The range rides on the transfers.
         // A refused open gives it back (the driver deletes what it was sent;
         // this deletes what stays here, and a deleted slot is not an error).
-        if let Err(error) = disk_call(&open, None) {
+        if let Err(error) = disk_call(driver, &open, None) {
             let _ = delete(buffer);
             return Err(error);
         }
         use nacre_blk::info_flag;
         Ok(Self {
+            driver,
+            at: DISK_AT.here() + part * PART_SPAN,
             factor,
             fs_blocks,
             range,
@@ -417,7 +447,10 @@ impl DiskDevice {
         beat();
         let label = if write { nacre_blk::op::WRITE } else { nacre_blk::op::READ };
         let started = clock();
-        let answer = disk_raw(&Message::new(label, [relative, count, 0, 0]), self.range);
+        if write {
+            UNFLUSHED.store(true, Ordering::Relaxed);
+        }
+        let answer = disk_raw(self.driver, &Message::new(label, [relative, count, 0, 0]), self.range);
         user::storetime::disk(label, count, started, clock());
         answer.map(drop).map_err(|ended| self.failed(ended))
     }
@@ -445,7 +478,7 @@ impl DiskDevice {
         if !self.rewirable {
             return Probe::Answers;
         }
-        match disk_raw(&Message::new(nacre_blk::op::READ, [0, self.factor, 0, 0]), self.range) {
+        match disk_raw(self.driver, &Message::new(nacre_blk::op::READ, [0, self.factor, 0, 0]), self.range) {
             Ok(_) => Probe::Answers,
             Err(ended) => {
                 let _ = self.failed(ended);
@@ -466,7 +499,7 @@ impl DiskDevice {
     /// pool will read from it is then on the platter.
     fn join(&self, range: u64, view: user::RangeInfo, read_only: bool) -> Result<(Self, bool), u32> {
         use nacre_blk::info_flag;
-        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None).map_err(|_| status::FAILED)?;
+        let info = disk_call(self.driver, &Message::new(nacre_blk::op::INFO, [0; 4]), None).map_err(|_| status::FAILED)?;
         if info.words[0] & 0xffff_ffff != BLOCK as u64 / self.factor {
             return Err(status::INVALID);
         }
@@ -486,21 +519,22 @@ impl DiskDevice {
         };
         // The same buffer, offered to the new driver: it holds no session of ours.
         let open = Message::new(nacre_blk::op::OPEN, [DISK_PAGES, 0, 0, 0]).with_capabilities(&[self.buffer], false);
-        disk_call(&open, None).map_err(|_| status::FAILED)?;
+        disk_call(self.driver, &open, None).map_err(|_| status::FAILED)?;
         // The first block the range does not cover is refused, as at the start.
-        match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
+        match disk_call(self.driver, &Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
             Err(Error::Invalid) => {}
             _ => {
                 println!("files: WRONG, a block past the data partition was served by the new driver");
                 return Err(status::INVALID);
             }
         }
-        if !check_bound(info.words[1], view.start, view.blocks, " by the new driver") {
+        if !check_bound(self.driver, info.words[1], view.start, view.blocks, " by the new driver") {
             return Err(status::INVALID);
         }
         // Whatever the last driver left in the drive's cache is unknown, in
         // either direction: stable first, as an instance that starts after a
         // crash does (`docs/design-restart.md` 5.4).
+        UNFLUSHED.store(true, Ordering::Relaxed);
         let mut flushing = new;
         let mut settled = !new.volatile_cache;
         if flushing.flush && !flushing.read_only {
@@ -529,14 +563,14 @@ enum Probe {
 /// The session is bound to the partition (`nacre_blk::op::PIN`): the block before it, the one after it and block 0, read
 /// with no range, are refused, where they exist (`total` is the disk's blocks). Reads only. `false`, after a line, if one
 /// was served. A service on a whole-disk session on purpose (`wiring::WHOLE_DISK`) is not looked at.
-fn check_bound(total: u64, start: u64, blocks: u64, whose: &str) -> bool {
+fn check_bound(driver: u64, total: u64, start: u64, blocks: u64, whose: &str) -> bool {
     if WHOLE_DISK.load(Ordering::Relaxed) {
         return true;
     }
     let end = start.saturating_add(blocks);
     let around = [(start > 0).then_some(0), start.checked_sub(1), (end < total).then_some(end)];
     for block in around.into_iter().flatten() {
-        match disk_call(&Message::new(nacre_blk::op::READ, [block, 1, 0, 0]), None) {
+        match disk_call(driver, &Message::new(nacre_blk::op::READ, [block, 1, 0, 0]), None) {
             Err(Error::Invalid) => {}
             Ok(_) => {
                 println!("files: WRONG, block {block} outside the data partition was served{whose}");
@@ -552,17 +586,18 @@ fn check_bound(total: u64, start: u64, blocks: u64, whose: &str) -> bool {
     true
 }
 
-/// A call to the disk, counted and timed (`user::storetime`).
-fn disk_call(message: &Message, range: Option<u64>) -> Result<Message, Error> {
+/// A call to the disk through `driver`, one part's capability for it, counted and
+/// timed (`user::storetime`).
+fn disk_call(driver: u64, message: &Message, range: Option<u64>) -> Result<Message, Error> {
     let started = clock();
-    let answer = disk_call_untimed(message, range);
+    let answer = disk_call_untimed(driver, message, range);
     user::storetime::disk(message.label, message.words[1], started, clock());
     answer
 }
 
-fn disk_call_untimed(message: &Message, range: Option<u64>) -> Result<Message, Error> {
+fn disk_call_untimed(driver: u64, message: &Message, range: Option<u64>) -> Result<Message, Error> {
     use nacre_blk::{Ended, answer};
-    match disk_raw(message, range) {
+    match disk_raw(driver, message, range) {
         Ok(answer) => Ok(answer),
         Err(Ended::Answered(label)) if label == answer::TIMEOUT => Err(Error::TimedOut),
         Err(Ended::Answered(_)) => Err(Error::Invalid),
@@ -574,9 +609,9 @@ fn disk_call_untimed(message: &Message, range: Option<u64>) -> Result<Message, E
 
 /// A call to the disk and how it ended. During a `REWIRE` it gives up at the
 /// moment the supervisor's own wait leaves room for the answer.
-fn disk_raw(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
+fn disk_raw(driver: u64, message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
     use nacre_blk::{Ended, answer};
-    match disk_any(message, range) {
+    match disk_any(driver, message, range) {
         Ok(a) if a.label == answer::OK => Ok(a),
         Ok(a) => Err(Ended::Answered(a.label)),
         Err(ended) => Err(ended),
@@ -585,7 +620,7 @@ fn disk_raw(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk:
 
 /// As [`disk_raw`], but every answer is `Ok`: the caller reads its label and
 /// words (a vectored call's `AGAIN` names the extent to resume at).
-fn disk_any(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
+fn disk_any(driver: u64, message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
     use nacre_blk::Ended;
     let message = match range {
         Some(range) => message.with_capabilities(&[range as u16], false),
@@ -596,7 +631,7 @@ fn disk_any(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk:
         0 => {}
         work => until = until.min(work),
     }
-    match call(DISK, &message, 0, until) {
+    match call(driver, &message, 0, until) {
         Ok(a) => Ok(a),
         Err(Error::Gone | Error::NoCapability) => Err(Ended::Gone),
         Err(Error::TimedOut) => Err(Ended::TimedOut),
@@ -615,9 +650,9 @@ impl BlockDevice for DiskDevice {
             let at = block + n as u64 * DISK_PAGES;
             self.exchange(at * self.factor, (part.len() / BLOCK) as u64 * self.factor, false)?;
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            // SAFETY: `DISK_AT` holds `DISK_PAGES` pages, and the part just
+            // SAFETY: `self.at` holds `DISK_PAGES` pages, and the part just
             // read is no longer. `part` is the caller's.
-            unsafe { core::ptr::copy_nonoverlapping(DISK_AT.here() as *const u8, part.as_mut_ptr(), part.len()) };
+            unsafe { core::ptr::copy_nonoverlapping(self.at as *const u8, part.as_mut_ptr(), part.len()) };
         }
         Ok(())
     }
@@ -626,10 +661,10 @@ impl BlockDevice for DiskDevice {
         self.whole(block, data.len())?;
         for (n, part) in data.chunks(DISK_PAGES as usize * BLOCK).enumerate() {
             let at = block + n as u64 * DISK_PAGES;
-            // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this
+            // SAFETY: `self.at` is the `DISK_PAGES` pages mapped for this
             // device, and `part` is no longer. `part` is the caller's, so the two
             // do not overlap. The fence and the call that follow publish the copy.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), DISK_AT.here() as *mut u8, part.len()) };
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), self.at as *mut u8, part.len()) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             self.exchange(at * self.factor, (part.len() / BLOCK) as u64 * self.factor, true)?;
         }
@@ -656,7 +691,7 @@ impl BlockDevice for DiskDevice {
                 &sizes[..chunk.len()],
                 self.factor,
                 DISK_DATA,
-                |index, within, offset, bytes| buffer_put(offset, &chunk[index].1[within..within + bytes]),
+                |index, within, offset, bytes| buffer_put(self.at, offset,&chunk[index].1[within..within + bytes]),
                 |pack| self.send(nacre_blk::op::WRITEV, pack),
             )?;
         }
@@ -682,7 +717,7 @@ impl BlockDevice for DiskDevice {
                     self.send(nacre_blk::op::READV, pack)?;
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
                     for &(index, within, offset, bytes) in pack.parts() {
-                        buffer_get(offset, &mut chunk[index].1[within..within + bytes]);
+                        buffer_get(self.at, offset,&mut chunk[index].1[within..within + bytes]);
                     }
                     Ok(())
                 },
@@ -699,13 +734,17 @@ impl BlockDevice for DiskDevice {
 
     fn flush(&mut self) -> Result<(), DeviceError> {
         // A device that takes none is not asked: the driver would refuse.
-        if !self.flush {
+        // Nor is it where another part of the volume was, and nothing was
+        // written since.
+        if !self.flush || !UNFLUSHED.load(Ordering::Relaxed) {
             return Ok(());
         }
         let started = clock();
-        let answer = disk_raw(&Message::new(nacre_blk::op::FLUSH, [0; 4]), self.range);
+        let answer = disk_raw(self.driver, &Message::new(nacre_blk::op::FLUSH, [0; 4]), self.range);
         user::storetime::disk(nacre_blk::op::FLUSH, 0, started, clock());
-        answer.map(drop).map_err(|ended| self.failed(ended))
+        answer.map_err(|ended| self.failed(ended))?;
+        UNFLUSHED.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn lost(&self) -> bool {
@@ -719,21 +758,21 @@ const _: () = assert!(nacre_fs::device::BATCH_EXTENTS == nacre_blk::MAX_EXTENTS)
 const _: () = assert!(nacre_blk::LIST_BYTES as usize % BLOCK == 0);
 const _: () = assert!(BLOCK == 4096);
 
-/// Copies `bytes` into the session buffer at `offset`.
-fn buffer_put(offset: usize, bytes: &[u8]) {
+/// Copies `bytes` into the session buffer of a part, mapped `at`, at `offset`.
+fn buffer_put(at: usize, offset: usize, bytes: &[u8]) {
     debug_assert!(offset + bytes.len() <= DISK_PAGES as usize * BLOCK);
-    // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this device and
+    // SAFETY: `at` is a `DiskDevice`'s: the `DISK_PAGES` pages mapped for this device and
     // the callers keep `offset + bytes.len()` inside them (`DISK_DATA` and the
     // list page); `bytes` is the caller's, so the two do not overlap. The
     // fence and the call that follow publish the copy.
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (DISK_AT.here() + offset) as *mut u8, bytes.len()) };
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (at + offset) as *mut u8, bytes.len()) };
 }
 
-/// Copies from the session buffer at `offset` into `into`.
-fn buffer_get(offset: usize, into: &mut [u8]) {
+/// Copies from the session buffer mapped `at`, from `offset` on, into `into`.
+fn buffer_get(at: usize, offset: usize, into: &mut [u8]) {
     debug_assert!(offset + into.len() <= DISK_PAGES as usize * BLOCK);
     // SAFETY: as `buffer_put`; the driver has answered, so it does not write it.
-    unsafe { core::ptr::copy_nonoverlapping((DISK_AT.here() + offset) as *const u8, into.as_mut_ptr(), into.len()) };
+    unsafe { core::ptr::copy_nonoverlapping((at + offset) as *const u8, into.as_mut_ptr(), into.len()) };
 }
 
 impl DiskDevice {
@@ -741,15 +780,18 @@ impl DiskDevice {
     /// budget stop (`nacre_blk::send`); the data of the pack is in the buffer
     /// already. An answer other than `OK` fails the write as a failed `WRITE`.
     fn send(&mut self, label: u32, pack: &nacre_blk::Pack) -> Result<(), DeviceError> {
-        let range = self.range;
+        let (range, driver, at) = (self.range, self.driver, self.at);
+        if label == nacre_blk::op::WRITEV {
+            UNFLUSHED.store(true, Ordering::Relaxed);
+        }
         let started = clock();
         let mut ended = None;
         let sent = nacre_blk::send(pack, |rest| {
             for (i, entry) in rest.iter().enumerate() {
-                buffer_put(i * nacre_blk::EXTENT_BYTES, entry);
+                buffer_put(at, i * nacre_blk::EXTENT_BYTES, entry);
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            match disk_any(&Message::new(label, [rest.len() as u64, 0, 0, 0]), range) {
+            match disk_any(driver, &Message::new(label, [rest.len() as u64, 0, 0, 0]), range) {
                 Ok(answer) => (answer.label, answer.words[1]),
                 // The call itself failed (the driver went, or the wait ended):
                 // kept as it was, for `failed`.
@@ -962,7 +1004,7 @@ fn serve_disk_range(instance: u32) -> Error {
 /// alone, and the pool is opened on it and never formatted. Its opening is as long as the pool is large, and beats.
 #[allow(unused_mut)]
 fn serve_stick(instance: u32) -> Error {
-    let mut device = match DiskDevice::open_on(RANGE) {
+    let mut device = match DiskDevice::open_on(0, RANGE) {
         Ok(device) => device,
         Err(error) => return error,
     };
@@ -975,7 +1017,7 @@ fn serve_stick(instance: u32) -> Error {
     }
     // The driver binds this session to the partition (`nacre_blk::op::PIN`): a read of block 0, which no partition of a GPT
     // disk holds, with no range presented, must be refused. If it is not, nothing is served.
-    match disk_call(&Message::new(nacre_blk::op::READ, [0, 1, 0, 0]), None) {
+    match disk_call(DISK, &Message::new(nacre_blk::op::READ, [0, 1, 0, 0]), None) {
         Err(Error::Invalid) => println!("files: a block outside the stick's partition was refused"),
         _ => {
             println!("files: WRONG, a block outside the stick's partition was served");
@@ -990,7 +1032,7 @@ fn serve_stick(instance: u32) -> Error {
             println!("files: the stick has no flush: read only");
             device.read_only = true;
         } else {
-            match disk_raw(&Message::new(nacre_blk::op::FLUSH, [0; 4]), Some(RANGE)) {
+            match disk_raw(DISK, &Message::new(nacre_blk::op::FLUSH, [0; 4]), Some(RANGE)) {
                 Ok(_) => println!("files: the stick flushed: the pool is opened for writing"),
                 // A driver that is gone is not "read only": nothing is served.
                 Err(nacre_blk::Ended::Gone) => return Error::Gone,
