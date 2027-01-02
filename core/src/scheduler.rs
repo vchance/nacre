@@ -1421,6 +1421,7 @@ impl<H: Host> Scheduler<H> {
             _work: tally::Hold::begin(kind),
             machine: PhantomData,
         };
+        PROBE_LOGGED_AT.store(PROBE_LOGGED.load(Relaxed), Relaxed);
         // Counted with the lock held, which is what makes one writer at a time.
         self.metrics.slow_call();
         let tables = core::array::from_fn(|d| self.table(d));
@@ -2392,10 +2393,12 @@ impl<H: Host> Scheduler<H> {
     /// A line of the kernel's log, kept whole.
     pub fn log(&self, message: fmt::Arguments) {
         self.console_write();
+        let from = H::now();
         let mut console = self.console.lock();
         H::serial_break(console.kernel().bytes());
         H::screen_break();
         H::log(message);
+        PROBE_LOGGED.fetch_add(H::now().saturating_sub(from), Relaxed);
     }
 
     /// Gives thread `i` the results of a call that has them, or notes that it
@@ -3347,6 +3350,13 @@ struct SlowLock<'a, H: Host> {
     _timed: Timed<'a, H>,
 }
 
+/// PROBE: the last exclusive hold of over 2 ms: since when, how long, how much
+/// of it was spent writing lines of the log, on which core, and for what.
+pub static PROBE_HELD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// PROBE: the time spent writing lines, in all and when the hold began.
+static PROBE_LOGGED: AtomicU64 = AtomicU64::new(0);
+static PROBE_LOGGED_AT: AtomicU64 = AtomicU64::new(0);
+
 /// A hold of the global lock being timed: counted when it is dropped.
 struct Timed<'a, H: Host> {
     metrics: &'a Metrics,
@@ -3362,6 +3372,12 @@ struct Timed<'a, H: Host> {
 impl<H: Host> Drop for Timed<'_, H> {
     fn drop(&mut self) {
         let held = H::now().saturating_sub(self.since);
+        if held > 2_000_000 {
+            let logged = PROBE_LOGGED.load(Relaxed).wrapping_sub(PROBE_LOGGED_AT.load(Relaxed));
+            for (to, value) in PROBE_HELD.iter().zip([self.since, held, logged, self.core as u64, self.kind as u64]) {
+                to.store(value, Relaxed);
+            }
+        }
         self.metrics.global_lock(self.core, self.kind, self.waited, held);
     }
 }

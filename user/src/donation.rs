@@ -353,7 +353,7 @@ fn taken_back(servers: u64, runs_on: bool, wanted: u32) -> Result<bool, Error> {
 fn test() -> Result<(), Error> {
     use abi::reply::WITHDRAWN;
     // PROBE: both rounds, many times.
-    for n in 0..20 {
+    for n in 0..40 {
         let [lent, after, used, _] = round(CALLER_NS, LARGE_NS, false)?;
         println!("donation: PROBE {n}: lent {lent}, said {after}, the caller used {} us", used / 1000);
         let [lent, after, _, used] = round(LARGE_NS, SMALL_NS, true)?;
