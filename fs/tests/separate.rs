@@ -268,7 +268,7 @@ fn programs_go_on_and_cannot_take_the_room() {
     let (mut refused, mut expected) = (0, std::collections::BTreeMap::new());
     for n in 0..40_000u64 {
         if n % 2 == 0 {
-            let (name, data) = (format!("p{}", n % 46), pattern(n, 20_000));
+            let (name, data) = (format!("p{}", n % 46), pattern(n, 60_000));
             fs.pin(&format!("pin{n}"), fs.head()).unwrap();
             match put(&mut fs, &name, &data) {
                 Ok(()) => drop(expected.insert(name, data)),
@@ -276,7 +276,7 @@ fn programs_go_on_and_cannot_take_the_room() {
                 Err(e) => panic!("{n}: {e:?}"),
             }
         }
-        match fs.move_some(Slice { blocks: 8, pieces: 8 }).unwrap() {
+        match fs.move_some(Slice { blocks: 2, pieces: 2 }).unwrap() {
             Moving::More => {}
             Moving::Done => break,
             other => panic!("{n}: {other:?}, {:?}", fs.separation()),

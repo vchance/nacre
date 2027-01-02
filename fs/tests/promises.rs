@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Durability, Error, FileFlags, FormatOptions, Fs, MemDevice, OpenOptions};
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Durability, Error, FileFlags, FormatOptions, Fs, MemDevice, Moving, OpenOptions, Slice};
 
 const BLOCK: usize = 4096;
 const SECTOR: usize = 512;
@@ -203,15 +203,22 @@ impl BlockDevice for Part<'_> {
     }
 }
 
-/// Opens the volume with every partition there is. The last may have nothing to
-/// do with it, and then it is opened without that one.
+/// Opens the volume with every partition there is. One of them may have nothing
+/// to do with it, and then it is opened without that one.
 fn open(drive: &RefCell<Drive>) -> Result<Fs<Part<'_>>, Error> {
-    let with = |count: usize| Fs::open_parts((0..count).map(|n| Part { drive, n }).collect(), OpenOptions::default());
     let all = drive.borrow().disks.len();
-    match with(all) {
-        Err(Error::NotFormatted) if all > 1 => with(all - 1),
-        opened => opened,
+    let without = |one: usize| {
+        let parts = (0..all).filter(|&n| n != one).map(|n| Part { drive, n }).collect();
+        Fs::open_parts(parts, OpenOptions::default())
+    };
+    let mut opened = without(all);
+    for one in (0..if all > 1 { all } else { 0 }).rev() {
+        if !matches!(opened, Err(Error::NotFormatted)) {
+            break;
+        }
+        opened = without(one);
     }
+    opened
 }
 
 /// The partitions of a volume, by their blocks, and whether they lie on one
@@ -286,8 +293,11 @@ struct Kept {
     drive: Drive,
     /// What was last answered as durable, and whatever was tried since.
     allowed: BTreeSet<State>,
-    /// How many partitions the volume was last answered to have.
+    /// How many partitions the volume was last answered to have; fewer are
+    /// allowed by one while one is leaving.
     parts: usize,
+    /// The one that is to leave.
+    leaves: Option<[u8; 16]>,
     byte: u8,
 }
 
@@ -315,7 +325,7 @@ impl Kept {
         }
         let drive = Drive { fua, ..drive.into_inner() };
         assert!(drive.disks.iter().all(|disk| disk.cache.is_empty()));
-        Self { drive, allowed: BTreeSet::from([[13; FILES]]), parts: shape.sizes.len(), byte: 13 }
+        Self { drive, allowed: BTreeSet::from([[13; FILES]]), parts: shape.sizes.len(), leaves: None, byte: 13 }
     }
 
     /// Opens the volume and looks at it: everything that was answered is there.
@@ -325,8 +335,10 @@ impl Kept {
         if !self.allowed.contains(&found) {
             return Err(format!("found {found:?}, allowed {:?}", self.allowed));
         }
-        if fs.parts().len() < self.parts {
-            return Err(format!("{} partitions of {}", fs.parts().len(), self.parts));
+        let parts = fs.parts().len();
+        let left = self.leaves.is_some_and(|id| fs.parts().iter().all(|part| part.id != id));
+        if parts + usize::from(left) < self.parts {
+            return Err(format!("{parts} partitions of {}", self.parts));
         }
         sound(&mut fs)?;
         Ok((fs, found))
@@ -366,6 +378,59 @@ impl Kept {
     fn after_power(&self, dice: u64) -> Result<(), String> {
         let drive = RefCell::new(self.drive.after_power(dice));
         self.look(&drive).map(drop).map_err(|e| format!("after the power went ({dice:#x}): {e}"))
+    }
+
+    /// An instance in which the partition [`Self::leaves`] leaves, from wherever
+    /// that has come to, and a program writes a file every few steps. It is
+    /// given up after `stay` steps, if that is set: then the partition stays,
+    /// if it still can. Whether nothing went wrong.
+    fn moving(&mut self, fault: Option<Fault>, stay: Option<u64>) -> Result<bool, String> {
+        self.run(fault, |kept, drive| {
+            let (mut fs, mut found) = kept.look(drive)?;
+            let id = kept.leaves.unwrap();
+            let went = |e: Error| if drive.borrow().gone { Ok(false) } else { Err(format!("{e:?}")) };
+            if fs.parts().iter().all(|part| part.id != id) {
+                return Ok(true);
+            }
+            if fs.separation().is_none() {
+                if let Err(e) = fs.separate(&id) {
+                    return went(e);
+                }
+            }
+            for n in 0u64.. {
+                if stay == Some(n) {
+                    match fs.stop_separating() {
+                        Ok(()) => return Ok(true),
+                        // Too late.
+                        Err(Error::NotSeparated(_) | Error::NotFound) => {}
+                        Err(e) => return went(e),
+                    }
+                }
+                match fs.move_some(Slice { blocks: 16, pieces: 4 }) {
+                    Ok(Moving::More) => {}
+                    Ok(Moving::Done) => break,
+                    Ok(other) => return Err(format!("{other:?}")),
+                    Err(e) => return went(e),
+                }
+                if n % 7 == 3 {
+                    kept.byte = kept.byte % 250 + 1;
+                    let files = 1 << (n / 7 % FILES as u64);
+                    let new = rewritten(found, files, kept.byte);
+                    kept.allowed.insert(new);
+                    match write(&mut fs, files, kept.byte) {
+                        Ok(()) => (found, kept.allowed) = (new, BTreeSet::from([new])),
+                        Err(e) => return went(e),
+                    }
+                }
+            }
+            if fs.parts().iter().any(|part| part.id == id) {
+                return Err("it is done, and the partition is still a part".into());
+            }
+            kept.parts = fs.parts().len();
+            // From here on it does not come back.
+            kept.leaves = None;
+            Ok(true)
+        })
     }
 
     /// A partition beside the volume, with something else in it.
@@ -655,6 +720,89 @@ two_openings_of_several_parts! {
     sync_write: [0, 3];
     write_sync: [9, 0];
     write_write: [3, 31];
+}
+
+/// A partition leaves the volume while a program writes. The machine stops at
+/// each write and flush of that, each partition losing its own writes or all on
+/// one drive. Every file is there; then the move goes on to its end, or is
+/// stopped a second time and then goes on, or the partition stays.
+///
+/// As [`two_openings`], it takes each `n`-th place from `k` on.
+fn a_partition_leaves(shape: Shape, which: usize, fua: bool) {
+    let part = std::env::var("NACRE_FS_PART").ok().map(|part| {
+        let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
+        (k.parse().unwrap(), n.parse().unwrap())
+    });
+    let (k, n): (u64, u64) = part.unwrap_or((0, if short() { 41 } else { 7 }));
+    let mut base = Kept::new(shape, fua);
+    base.leaves = Some({
+        let drive = RefCell::new(base.drive.clone());
+        open(&drive).unwrap().parts()[which].id
+    });
+    let (mut cuts, mut ops) = (0, 0);
+    let mut done = base.clone();
+    assert!(done.moving(None, None).unwrap());
+    let all = done.drive.ops;
+    for at in (k..all).step_by(n as usize) {
+        for (written, mask) in [(true, u64::MAX), (false, 0), (true, mix(at))] {
+            let context = |e: String| format!("{shape:?}, {which} leaves, FUA {fua}, stopped at {at} of {all} ({written}, {mask:#x}): {e}");
+            let mut run = base.clone();
+            assert!(!run.moving(Some(Fault::Stop { at, done: written, mask }), None).map_err(context).unwrap());
+            let goes_on = |mut from: Kept, what: &str| {
+                let context = |e: String| context(format!("{what}: {e}"));
+                assert!(from.moving(None, None).map_err(context).unwrap());
+                from.after_power(0).map_err(context).unwrap();
+                assert!(from.instance(31, None).map_err(context).unwrap());
+                from.after_power(0).map_err(context).unwrap();
+                from.drive.ops
+            };
+            ops += goes_on(run.clone(), "started again");
+            for dice in [0, mix(at) | 1] {
+                let cut = Kept { drive: run.drive.after_power(dice), ..run.clone() };
+                goes_on(cut.clone(), "after the power went");
+                // Stopped again on the way, and then it goes on.
+                let second = mix(at ^ dice ^ 5) % (all - at + 60);
+                let mut two = cut.clone();
+                let stop = Fault::Stop { at: second, done: mix(second) & 1 == 1, mask: mix(second ^ 9) };
+                let complete = two.moving(Some(stop), None).map_err(|e| context(format!("and again at {second}: {e}"))).unwrap();
+                two.after_power(mix(second) | 1).map_err(context).unwrap();
+                if !complete {
+                    goes_on(two, "stopped twice");
+                }
+                // Or the partition stays, if it is not too late.
+                let mut stays = cut;
+                stays.moving(None, Some(mix(at) % 20)).map_err(context).unwrap();
+                stays.after_power(0).map_err(context).unwrap();
+                goes_on(stays, "after it stayed");
+                cuts += 6;
+            }
+        }
+    }
+    println!("{cuts} cuts in a move of {all} writes and flushes, {ops} after them: {shape:?}, {which} leaves, FUA {fua}, part {k}/{n}");
+    assert!(cuts > 100, "{cuts}");
+}
+
+mod a_partition_leaves_wherever_it_is_cut {
+    use super::*;
+    const FIRST: Shape = Shape { sizes: &[300, 1500], together: false };
+    const SECOND: Shape = Shape { sizes: &[1500, 300], together: false };
+
+    #[test]
+    fn the_first() {
+        a_partition_leaves(FIRST, 0, false);
+    }
+    #[test]
+    fn the_first_of_one_drive() {
+        a_partition_leaves(Shape { together: true, ..FIRST }, 0, false);
+    }
+    #[test]
+    fn the_second_fua() {
+        a_partition_leaves(SECOND, 1, true);
+    }
+    #[test]
+    fn one_of_three() {
+        a_partition_leaves(Shape { sizes: &[500, 300, 1200], together: false }, 1, false);
+    }
 }
 
 /// The names there are, and the first byte of each file.
