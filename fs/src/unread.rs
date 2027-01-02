@@ -79,7 +79,13 @@ pub struct Naming {
     last: Option<(u64, u64, bool)>,
     records: u64,
     found: Vec<Found>,
+    /// How often the steps were doubled: where versions go faster than one is
+    /// read, it would begin again for ever.
+    grown: u32,
 }
+
+/// A step is at most 2 to this many times what was asked for.
+const GROWN_MOST: u32 = 4;
 
 impl Naming {
     /// The page, once [`Fs::name_unread`] has said that it is whole.
@@ -201,6 +207,7 @@ impl<D: BlockDevice> Fs<D> {
         if naming.bad != bad {
             *naming = Naming { bad, ..Naming::default() };
         }
+        let nodes = nodes << naming.grown;
         match naming.stage {
             Stage::Blocks => self.find_unread(naming, nodes)?,
             Stage::Names(commit) => self.name_found(naming, commit, nodes)?,
@@ -217,6 +224,10 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(());
         };
         if commit != naming.at {
+            if naming.at > naming.done {
+                // The one that was being read is gone. What it had is looked for in the next, from the start.
+                naming.grown = (naming.grown + 1).min(GROWN_MOST);
+            }
             (naming.at, naming.last) = (commit, None);
             naming.key.clear();
         }
