@@ -14,6 +14,8 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
 
   mkfs <image> <MiB> [name]    make a new pool in a new file
   info <image>                 the pool, its space and its commits
+                               (a copy of a whole stick, made by `dd`, is read at
+                               its Pearl partition, by the commands that only read)
   boots <image>                each commit's boot identifier and note
   check <image>                verify every invariant of the format
   scrub <image>                read and hash every block in use
@@ -43,6 +45,14 @@ fn fail<T>(what: impl std::fmt::Display) -> Result<T, String> {
 }
 
 fn open(image: &str) -> Result<Fs<FileDevice>, String> {
+    // A copy of a whole stick (`dd`): its Pearl partition is the pool.
+    if let Ok(file) = std::fs::File::open(image)
+        && let Some((first, bytes)) = nacre_fs::stick::pearl_partition(&file)
+    {
+        eprintln!("{image}: a disk: its Pearl partition is read ({bytes} bytes from byte {first})");
+        let device = FileDevice::window(file, first, bytes / nacre_fs::device::BLOCK as u64, true);
+        return open_searching(image, device, OpenOptions { read_only: true, ..OpenOptions::default() });
+    }
     let device = FileDevice::open(Path::new(image), true).map_err(|e| format!("{image}: {e}"))?;
     open_searching(image, device, OpenOptions { read_only: true, ..OpenOptions::default() })
 }
