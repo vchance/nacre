@@ -3687,7 +3687,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Takes the slot of an IPC object that is gone, or never was, back.
     fn free_slot(&mut self, (kind, slot): (Kind, Slot)) {
         match kind {
-            Kind::Endpoint | Kind::Notification | Kind::Reply => self.s.free_ipc_slot(kind, slot),
+            Kind::Endpoint | Kind::Notification | Kind::Reply => self.s.free_ipc_slot(self.g, kind, slot),
             Kind::DeviceMemory | Kind::Interrupt | Kind::Ports => self.free_device(kind, slot),
             Kind::Function => {
                 self.free_function(slot);

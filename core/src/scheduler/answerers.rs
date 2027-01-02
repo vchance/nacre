@@ -83,6 +83,17 @@ impl Answerers {
         }
     }
 
+    /// The slot of an IPC object goes back to its pool: nobody may be left who
+    /// counts for the object that gets it next.
+    pub(super) fn check_unused(&self, kind: Kind, slot: Slot) {
+        let slot = usize::from(slot);
+        match kind {
+            Kind::Endpoint => debug_assert_eq!(self.receive[slot].load(Relaxed), 0, "endpoint {slot} is received from"),
+            Kind::Reply => debug_assert_eq!(self.holder[slot].load(Relaxed), NOBODY, "reply object {slot} is held"),
+            _ => {}
+        }
+    }
+
     /// Forgets everything: every table is emptied.
     pub(super) fn clear(&self) {
         for mask in &self.receive {

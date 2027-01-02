@@ -1,7 +1,8 @@
 # Design: who can answer a fault, without reading every table (step K3)
 
-Status: reviewed 2027-01-02, third version, no code; the priority rules of section 6
-are still open. Step K3 of
+Status: reviewed 2027-01-02, third version. The first of the pull requests of section
+9 is built (`core/src/scheduler/answerers.rs`). The priority rules of section 6 are
+still open. Step K3 of
 `docs/plan-more-programs.md`; its conditions are in section 6 there. The limits
 go up (K5, K7) only if this holds. Section 11 says what the first version had
 wrong.
@@ -39,7 +40,7 @@ does not answer that question; it makes it unnecessary.
 
 | | What | Changes where |
 |---|---|---|
-| `receive[e]` | The domains with a usable capability to receive at endpoint `e` | `note_received`, and where one is marked as being deleted, narrowed, moved or made dead |
+| `receive[e]` | The domains with a usable capability to receive at endpoint `e` | Where one is put in a table (`count_capability`), can no longer be used, as it is marked as being deleted or made dead (`uncount_capability`), or is moved (`pass_capability`) |
 | `receive_count[e][d]` | How many `d` has, a byte (a table has 64 places), so that a loss reads no table | The same |
 | `holder[r]` | The domain with the usable capability to reply object `r`, if any. One is enough: a reply capability cannot be derived, only moved | Where one is made, moved, marked, made dead (a `DESTROY` of the object) or removed |
 
@@ -346,7 +347,7 @@ made or lost. A message without a capability touches none of it.
 - Loom: the last receiver goes while a fault is queued; a `CREATE` in a shared
   section against a search; a pager's fault in one against a domain's end.
 - Counts at 16 and at 64 domains; the fuzzer; the boots of faults and pagers.
-- `bench-compare` for a message, as `note_received` is on the path of one that
+- `bench-compare` for a message, as `pass_capability` is on the path of one that
   moves a capability.
 
 ## 9. In which order
