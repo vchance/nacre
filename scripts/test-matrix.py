@@ -2472,7 +2472,14 @@ def run_two_pools(machine, name, log, timeout):
 STRAND_SECTORS = 80 * 1024 * 1024 // 512
 STRAND_FIRST = POOL_FIRST + POOL_SECTORS
 # What the first is filled with, so that what a boot writes goes on the second.
-STRAND_FILL = 26 << 20
+# In several files: a file is one change, for which the pool wants about twice
+# the room while it is made.
+STRAND_FILL = 3 << 20
+STRAND_FILES = [f"fill{n}" for n in range(8)]
+
+
+def strand_fill(name):
+    return random.Random(name).randbytes(STRAND_FILL)
 
 
 def strand_table(disk, order=(0, 1), here=(True, True)):
@@ -2518,29 +2525,35 @@ def strand_check(disk, boot):
     count = strand_host(disk, "cat", "boots")
     if count.returncode != 0 or count.stdout != struct.pack("<Q", boot):
         problems.append(f"nacre-fs reads a boot counter of {count.stdout!r}, not {boot}")
-    fill = strand_host(disk, "cat", "fill")
-    if fill.returncode != 0 or fill.stdout != random.Random(3).randbytes(STRAND_FILL):
-        problems.append("the file that fills the first partition is not as it was")
+    for name in STRAND_FILES:
+        fill = strand_host(disk, "cat", name)
+        if fill.returncode != 0 or fill.stdout != strand_fill(name):
+            problems.append(f"{name}, which helps to fill the first partition, is not as it was")
     return problems
 
 
 def make_strand(disk):
     """A disk with a volume of two partitions, made on the host: the first is
-    filled with a file, and then the second joins."""
+    filled with files, and then the second joins."""
     images = [disk + ".one", disk + ".two"]
     fill = disk + ".fill"
     for path in images:
         if os.path.exists(path):
             os.remove(path)
-    with open(fill, "wb") as f:
-        f.write(random.Random(3).randbytes(STRAND_FILL))
-    with open(images[1], "wb") as f:
-        f.truncate(STRAND_SECTORS * 512)
-    for step in (("mkfs", images[0], str(POOL_SECTORS * 512 >> 20)), ("put", images[0], "fill", fill),
-                 ("join", images[0], images[1], "--erase")):
+
+    def host(*step):
         done = subprocess.run([NACRE_FS, *step], capture_output=True, text=True)
         if done.returncode != 0:
             raise OSError(f"nacre-fs {step[0]}: {(done.stdout + done.stderr).strip()!r}")
+
+    host("mkfs", images[0], str(POOL_SECTORS * 512 >> 20))
+    for name in STRAND_FILES:
+        with open(fill, "wb") as f:
+            f.write(strand_fill(name))
+        host("put", images[0], name, fill)
+    with open(images[1], "wb") as f:
+        f.truncate(STRAND_SECTORS * 512)
+    host("join", images[0], images[1], "--erase")
     with open(disk, "wb") as f:
         f.truncate((STRAND_FIRST + STRAND_SECTORS + 2048) * 512)
         for at, path in ((POOL_FIRST, images[0]), (STRAND_FIRST, images[1])):
@@ -8758,7 +8771,7 @@ STRAND_SCRIPTS = [
     [
         (["nacre shell; type help", "> "], "parts\r"),
         ([" free", *STRAND_PARTS, "> "], "files\r"),
-        (["  fill  27262976 bytes", "> "], "write letter on both\r"),
+        (["  fill0  3145728 bytes", "  fill7  3145728 bytes", "> "], "write letter on both\r"),
         (["wrote 8 bytes"], None),
     ],
     [
