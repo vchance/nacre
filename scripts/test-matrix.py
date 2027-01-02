@@ -7992,6 +7992,10 @@ def desk_windows_session(screen):
     windows(64, (64, "late", "", ""))
     monitor.type("g")
     windows(64, (64, "late", "g", ""))
+    to_text()
+    screen.command("stats", "picture copied whole in")
+    to_windows()
+    windows(64, (64, "late", "g", ""))
 
     # A program that ends takes its window with it, with nobody typing a command; the space comes in the last one's place.
     monitor.type("Q")
@@ -8643,7 +8647,7 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     text_face()
 
     # A program that has the terminal is named in the line, and either key takes it back.
-    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 1):
+    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 2):
         mark = type_line("run demo")
         said("demo: type a line:", mark)
         text_face('text   keys: program "demo"')
@@ -22454,7 +22458,7 @@ SCRIPT += [(["no room to start it", "> "], None)]
 
 
 KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
-        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus", "/": "slash"}
+        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus", "/": "slash", ".": "dot"}
 
 
 def key_of(character):

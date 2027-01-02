@@ -1145,9 +1145,10 @@ has the keys. A hang of `desk` does not stop the pointer, and a press then still
 ## 9e. Stage 6: the space, to look at
 
 Approved by the owner in the emulator. It shows and changes nothing; acting in it is stage 7, which is not approved. It is built in four
-parts. **Built so far: the first two**, `console/src/space.rs` (pure, host-tested): what is known of folders, runs and programs, where each
-lies, how the arrows go, and the drawing. Nothing on the screen has changed yet. `console/examples/space-picture.rs` draws it with made-up folders,
-for a person to look at.
+parts. **Built so far: the first three.** `console/src/space.rs` (pure, host-tested) is what is known of folders, runs and programs, where each
+lies, how the arrows go, and the drawing; `user/src/bin/shell/space.rs` is the shell's two threads; `user/src/bin/console/desktop.rs` shows
+their picture. `console/examples/space-picture.rs` draws it on the host, with made-up folders or with those a file tells of: the boot
+`x86-full-desk-space`, in the daily run, compares the screen with that, pixel for pixel.
 
 | Part | What |
 |---|---|
@@ -1156,7 +1157,7 @@ for a person to look at.
 | 3 | On the screen, in the desktop kernels: the console takes the shell's picture and gives it the keys; Ctrl-]; the line's words; the shell's two threads; drawing only what changed, if the measured time asks for it. The first boot, in the daily run |
 | 4 | Lift; the mouse in the space; the boots with a hung file service and with a long `undo` |
 
-**Changed from the design, and why** (decided before the building; parts 2 to 4 are still to be built):
+**Changed from the design, and why** (decided before the building; part 4 is still to be built):
 
 | What the text said | What is decided | Why |
 |---|---|---|
@@ -1182,11 +1183,22 @@ slab it is known to have changed, and the pane shows what it did in that folder 
 pane; the command `changes` lists it. What a run changed is kept from the look the shell already
 takes when it ends, so panes cost no request.
 
-**Memory.** The picture comes out of the shell's budget, which also pays for the programs it starts
+**When the last window goes** while the windows are shown, the space comes in its place, and not the text, where what is still being typed would
+be a command. If the screen program stops answering, the key leads to the space all the same.
+
+**What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
+2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. While it is not shown nothing is read and nothing
+is drawn. Runs and programs are told by the shell's first thread, so a run's pane appears when the shell has taken its look at the end of the
+run, which is at its next prompt. A program that ended is no longer shown from the next redraw on.
+
+**The line's right end** names the keys of the face that is shown. Where the line is too long, a program's name and then the words are cut, and
+not the keys. After a second of a command's own work it says "working: Ctrl-C stops it".
+
+**Memory.** The picture is there only while the space is shown. It comes out of the shell's budget, which also pays for the programs it starts
 (`filesystem-service.md`, "The shell's memory"). On a machine with 256 MiB that budget is 16 MiB, and the picture of a 1280x800 screen takes
 3.7 MiB of it: about two programs of 2 MiB fewer. Where the picture would take more than half of the budget, it is to be made with one pixel a
 dot of the font: 2 MiB for 1920x1080, 3.9 MiB for 2560x1600. Where that is still more than half (a screen just under 1920 wide, whose font has
-one pixel a dot already), there is no space, and the line says that the memory does not suffice. (Part 3; not built yet.)
+one pixel a dot already), there is no space, and the line says that the memory does not suffice.
 
 **Threads.** The shell's two come out of the kernel's 64: the shares, with what is kept for a restart, go from 58 to 60 in `full-desk` and from
 61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up

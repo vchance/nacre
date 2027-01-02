@@ -411,8 +411,11 @@ impl Picture {
         [enlarged(width), scale].into_iter().find_map(|by| {
             let (wide, high) = (width / by, height / by);
             let bytes = picture::bytes(wide, high).filter(|&bytes| bytes <= PICTURE.size().min(super::pool() * 4096 / 2))?;
-            let memory = allocate(bytes / 4096).ok()?;
-            if map(memory, PICTURE.at(bytes)).is_err() {
+            // Said where a person who looks into it finds it: the console's
+            // line says only that the memory does not suffice.
+            let why = |error| user::println!("shell: no picture of the space, {} pages: {error:?}", bytes / 4096);
+            let memory = allocate(bytes / 4096).inspect_err(why).ok()?;
+            if map(memory, PICTURE.at(bytes)).inspect_err(why).is_err() {
                 let _ = delete(memory);
                 return None;
             }
