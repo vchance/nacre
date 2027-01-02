@@ -340,8 +340,12 @@ impl<H: Host> Locked<'_, '_, H> {
         // A domain that is going must not give a device that was just
         // blocked for its end a way to master the bus again.
         self.refuse_going(d)?;
+        let named = [space, device];
         let space = self.space_named(d, space)?;
         let (slot, held) = self.function_named(d, device)?;
+        for place in named {
+            self.refuse_doomed(self.tables[d].get(place).map_err(status_of)?.object)?;
+        }
         if held.quality & quality::CONFINED == 0 {
             // A trusted function has no IOMMU to attach it through.
             return Err(status::REFUSED);
@@ -396,6 +400,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // RAM only: a window on a device's registers would let one device
         // drive another.
         let capability = self.capability(d, memory, needed, is_ram::<H>)?;
+        self.refuse_doomed(capability.object)?;
         let g = &mut *self.g;
         let object = g.objects.get(capability.object).expect("checked above");
         let pages = object.page_count();
