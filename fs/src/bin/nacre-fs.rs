@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use nacre_fs::device::{BLOCK, BlockDevice, FileDevice};
 use nacre_fs::format::Label;
-use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, Handle, Kind, OpenOptions, Retention, Stamp};
+use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, Handle, Kind, Moving, OpenOptions, Retention, Stamp};
 
 const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
 
@@ -35,6 +35,11 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
   join <image> <new> --erase   make the file <new> a part of the pool, which then
                                has its space too. All that <new> holds is lost,
                                and from then on the pool needs both
+  separate <image> <part> [--give-up]    move all that <part>, one of the pool's
+                               files, holds to the others, and take it out. It can
+                               be stopped and started again at any time. What does
+                               not read is listed, and with the flag given up
+  stay <image>                 end a separation that has begun: the part stays
   parts <image>                the parts of the pool
   mkstick <target> --boot-file F [flags]   make a stick: a GPT, a boot partition
                                and a Pearl partition. A disk is named and listed
@@ -364,7 +369,7 @@ fn run(arguments: &[String]) -> Result<bool, String> {
     let rest = &others[..];
     let open = |image: &str| open_read(image, &with);
     let plain: Vec<&String> = rest.iter().filter(|a| !a.starts_with('@') && !a.starts_with("--")).collect();
-    let known = |flag: &str| matches!((command.as_str(), flag), ("rollback", "--allow-rollback") | ("join", "--erase"));
+    let known = |flag: &str| matches!((command.as_str(), flag), ("rollback", "--allow-rollback") | ("join", "--erase") | ("separate", "--give-up"));
     if let Some(flag) = rest.iter().find(|a| a.starts_with("--") && !known(a)) {
         return fail(format!("{flag}: not a flag of {command}\n\n{USAGE}"));
     }
@@ -421,6 +426,66 @@ fn run(arguments: &[String]) -> Result<bool, String> {
             for commit in fs.commits().map_err(|e| e.to_string())? {
                 println!("commit {} boot {} note {}", commit.sequence, hex(&commit.stamp.boot), commit.note.escape_debug());
             }
+            Ok(true)
+        }
+        "separate" => {
+            let [leaves] = plain[..] else { return fail(USAGE) };
+            let mut block = vec![0; BLOCK];
+            let mut device = FileDevice::open(Path::new(leaves), true).map_err(|e| format!("{leaves}: {e}"))?;
+            let last = device.info().blocks.saturating_sub(1);
+            let label = [0, last].into_iter().find_map(|at| device.read(at, &mut block).ok().and_then(|()| Label::decode(&block).ok()));
+            let id = label.ok_or(format!("{leaves}: is no part of a pool"))?.part;
+            let mut fs = open_parts(image, &with, OpenOptions::default())?;
+            fs.set_time(now());
+            if fs.separation().is_none_or(|separation| separation.part != id) {
+                let report = fs.check().map_err(|e| e.to_string())?;
+                if !report.ok() {
+                    return fail(format!("{image}: the pool does not pass `check`; nothing was written"));
+                }
+                if let Ok(room) = fs.room_to_separate(&id) {
+                    println!(
+                        "{leaves}: {} blocks to move, and {} left for others meanwhile: if those are filled, old versions go sooner",
+                        room.holds, room.for_programs
+                    );
+                }
+                fs.separate(&id).map_err(|e| match e {
+                    Error::NotFound => format!("{leaves}: is no part of this pool"),
+                    Error::NotSeparated(why) => format!("{leaves}: {why}. Nothing was changed"),
+                    Error::RoomMissing(blocks) => {
+                        format!("{leaves}: the other parts have {blocks} free blocks too few for what it holds. Nothing was changed")
+                    }
+                    e => format!("{leaves}: {e}"),
+                })?;
+            }
+            loop {
+                match fs.move_some(nacre_fs::Slice { blocks: 256, pieces: 64 }).map_err(|e| format!("{leaves}: {e}"))? {
+                    Moving::More => {}
+                    Moving::Done => break,
+                    Moving::NoRoom => return fail(format!("{leaves}: no free blocks are left to move to. Remove files or join a part, and say it again")),
+                    Moving::Unread => {
+                        for unread in fs.unread_files().map_err(|e| e.to_string())? {
+                            println!("does not read: commit {}: {}", unread.commit, unread.path.as_deref().unwrap_or("records of files, not known which"));
+                        }
+                        if !rest.iter().any(|a| a == "--give-up") {
+                            println!("{leaves}: everything else is moved. Remove these files, or say it again with --give-up: they then stay as files that do not read");
+                            return Ok(false);
+                        }
+                        fs.give_up_unread().map_err(|e| format!("{leaves}: {e}"))?;
+                    }
+                }
+            }
+            println!("{leaves}: no part of the pool any more, and free");
+            print_parts(&fs);
+            Ok(true)
+        }
+        "stay" => {
+            let mut fs = open_parts(image, &with, OpenOptions::default())?;
+            fs.stop_separating().map_err(|e| match e {
+                Error::NotFound => format!("{image}: no part is leaving"),
+                Error::NotSeparated(why) => format!("{image}: {why}"),
+                e => format!("{image}: {e}"),
+            })?;
+            print_parts(&fs);
             Ok(true)
         }
         "parts" => {

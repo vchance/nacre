@@ -949,3 +949,32 @@ fn a_manager_of_a_region_cannot_keep_a_destroy_going_with_its_memory() {
     assert!(!c.rig.exists(object));
     c.rig.check();
 }
+
+/// Neither memory nor an endpoint that a `REVOKE` has reached is attached to a
+/// region, and what was attached before stays.
+#[test]
+fn a_region_is_not_attached_to_what_a_revoke_has_reached() {
+    for memory in [true, false] {
+        let mut c = Client::new();
+        c.attach();
+        let budget = c.rig.budget(300);
+        let boss = c.rig.spawn(&[], budget);
+        let given = if memory {
+            c.rig.ok(boss, call::ALLOCATE, [B, 2, 0, 0])[1]
+        } else {
+            c.rig.ok(boss, call::CREATE, [B, crate::scheduler::kind::ENDPOINT, 0, 0])[1]
+        };
+        let lent = super::revoke::reached(&mut c.rig, boss, given, c.p);
+        let args = if memory {
+            [c.region, lent, c.b, EP, 1, 0, 0, 0]
+        } else {
+            [c.region, c.a, c.b, lent, 1, 0, 0, 0]
+        };
+        assert_eq!(c.rig.call8(c.p, call::REGION_ATTACH, args), failed(status::GONE));
+        // The one before is whole. Its page goes again, as a region with one
+        // keeps its sources.
+        assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+        assert!(matches!(c.rig.call(c.p, call::REGION_UNMAP, [c.region, 0, 1, 0]), Outcome::Reply([status::OK, ..])));
+        super::revoke::refused_until_broken_off(&mut c.rig, boss, c.p, &[(call::REGION_ATTACH, args)]);
+    }
+}

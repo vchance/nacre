@@ -1,7 +1,7 @@
 # The file system's on-disk format, version 3
 
 Status: accepted by the owner, and **built for volumes of one to four parts, and
-for joining** (stages S1 and S2 of `docs/design-strands.md`; the file service still
+for joining and separating** (stages S1 to S3 of `docs/design-strands.md`; the file service still
 takes one part). The text of version 1 is
 `git show 2002ee88:docs/filesystem-format.md`.
 
@@ -25,9 +25,8 @@ migration until the owner declares a version stable.
 The trees, the versions, the dead list and the marks are version 1's.
 
 **What is built when.** S1 writes and opens volumes of one part, S2 those of
-several, and joins. A volume with moved blocks, or with a part that is not in use,
-is refused as *not served*, never as damage, until S3 adds the moved table and
-separating. S7 adds `accept`. The bytes are fixed here for all of them.
+several, and joins. S3 added the moved table and separating. S7 adds `accept`. The
+bytes are fixed here for all of them.
 
 **Words.** The code calls a whole volume a **pool**, and so does this document;
 on the screen and in the design it is a volume, or a strand. A **part** is one
@@ -972,9 +971,11 @@ checkpoint needs before it begins, and where they are not there it refuses the
 change (`NO_SPACE`) and does not fail the pool.
 
 *(All of this is calculated. "Half full" is what a split leaves; merging stops
-while the tables settle, so leaves can be emptier for a while. S3 has to show, on
-full and scattered pools, that a removal of moved blocks and the four checkpoints
-after it go through.)*
+while the tables settle, so leaves can be emptier for a while. One pool has been
+tried, of 2,200 blocks: a part moved into free space that lies apart, the pool then
+filled, and every one of its files removed, each durably; all went through
+(`into_single_blocks_and_out_of_a_full_volume`, `fs/tests/separate.rs`). A large
+one has not.)*
 
 **What separating must find free** (14.2), beyond the blocks to be moved, is then
 the reserve the pool will have afterwards, and the moved table itself. For at most
@@ -1329,8 +1330,9 @@ code.
 - Sums in the root record and in the table of parts that are not those of the
   tables.
 
-What needs a whole table to be seen (the sums of table 7, its overlaps) is the
-checker's to find. A reader that meets one item checks that item.
+What needs more of the table to be seen (the sums of table 7, its overlaps, a new
+place that is itself moved) is the checker's to find. A reader that meets one item
+checks that item. Nothing is misread for it: what is read still has to have its hash.
 
 A reader that refuses says so with an error. It does not guess, repair, or
 fall back to a different interpretation; opening falls back only to an older
@@ -1400,7 +1402,29 @@ that the rest is given up is a person's word, asked for before.
   nothing on a leaving part is given out. So root `n - 1` finds the original, root
   `n` the copy, and both are whole.
 - **No note of the progress is needed.** What is used at its own place on the part
-  has still to be moved. An opening goes on from the state in root `h`.
+  has still to be moved. An opening goes on from the state in root `h`, compares
+  every copy of the part's own blocks once more, and counts the three checkpoints
+  after "out" from itself.
+- **When the copies are compared.** Those of the part's own blocks after all are made
+  and a checkpoint has put them on the medium: the table says where both are. Where
+  a block differs, the original is copied again only if it is right by the hash that
+  a kept commit's pointer says, of the run at its own places or of the run as the
+  table has it with this one block from its own place: after a separation that was
+  stopped the original may have decayed since, and the copy is then the good one. A
+  block that an earlier part had left on this one is compared in the step after its
+  copy, since nothing says later where it was; a cut just there leaves that one copy
+  uncompared, and its hash still tells.
+- **What the comparison does not find.** Where three blocks of one run are bad, the
+  original of one and the copies of two others, neither hash can be met, so no copy
+  is made again: the run reads as an error, though its content could be put together.
+  The comparison is against a write that went wrong, not in place of a second copy.
+- **Before used blocks are looked for, what programs changed is in a checkpoint.** A
+  node of the pool tree that a change has replaced is in no table until then, and
+  would be taken for one that is used: it would be given an item, and be waiting too.
+- **Older versions.** The move gives none up. What it has still to move is kept back
+  from transactions that add, so these find the pool full sooner, and then the rule
+  of 8.2 drops the oldest commits for them. Whoever begins a separation is told
+  before how much is left for programs (`Fs::room_to_separate`).
 - **Stopping:** from leaving back to in use, in one checkpoint. The items stay, and
   the held addresses stay held. From emptied there is no way back.
 - **The step to "out" by section 7.** Record `n - 1` names the part and is on it.

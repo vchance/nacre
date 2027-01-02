@@ -27,15 +27,21 @@
 //!
 //! # Why it gets to the end
 //!
-//! Nothing stops a holder of a descendant deriving more, or mapping again, while
-//! the walk runs. The lock is taken in turn, so while a batch waits for it each
-//! other core gets one call in: fewer than `BATCH`.
+//! A `REVOKE` that its first hold does not finish *closes* what is below the
+//! root before it takes any more of it (`tree::closing`): nothing can be
+//! derived from a closed capability, mapped or attached through it, or passed on
+//! with it (`refuse_closed`). That pass unmaps and frees nothing, and does
+//! more in a hold than all other cores can add between two. Then the walk
+//! above has a fixed amount to do. It looks at each capability on its way
+//! down; if one is open, because another `REVOKE` that had closed it was broken
+//! off, the first pass runs again. If this one is broken off, all it closed
+//! is open in that moment.
 
 use super::*;
+use crate::tree::Steps;
 
-/// How many actions one hold of the lock does. More than there are cores, so
-/// that the walk gains on whoever adds to what it walks. One under loom, so
-/// that the models interleave calls between actions.
+/// How many actions one hold of the lock does. One under loom, so that the
+/// models interleave calls between actions.
 const BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
 /// Where a thread's `REVOKE` is.
@@ -67,7 +73,8 @@ impl<H: Host> Locked<'_, '_, H> {
             cursor: None,
             deleted: 0,
         };
-        match self.revoke_batch(d, &mut revocation) {
+        // Most are done in this hold, and close nothing.
+        match self.revoke_batch(d, &mut revocation, None) {
             Some(reply) => Ok(reply),
             None => {
                 self.s.working.fetch_or(1 << t, Relaxed);
@@ -76,10 +83,11 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// The next batch of thread `t`'s `REVOKE`.
+    /// The next hold of thread `t`'s `REVOKE`, which is not dying (`advance`):
+    /// more of the first pass and, once that is over, the next batch.
     pub(super) fn continue_revoke(&mut self, t: usize, mut revocation: Revocation) -> Flow {
         let d = self.s.domain_of(t);
-        match self.revoke_batch(d, &mut revocation) {
+        match self.revoke_batch(d, &mut revocation, Some(t)) {
             Some(reply) => {
                 self.clear_work(t);
                 self.s.complete(t, reply)
@@ -96,9 +104,32 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// At most `BATCH` actions of `revocation`, by a thread of domain `d`. The
     /// call's reply when there is nothing left to do, and `None` until then.
-    fn revoke_batch(&mut self, d: usize, revocation: &mut Revocation) -> Option<Reply> {
+    ///
+    /// From the second hold on `closer` is the thread: nothing is then
+    /// taken before all of it is closed.
+    fn revoke_batch(
+        &mut self,
+        d: usize,
+        revocation: &mut Revocation,
+        closer: Option<usize>,
+    ) -> Option<Reply> {
         // The pages one hold unmaps; how many things it does, `BATCH` says.
         let mut allowance = Allowance::new((usize::MAX, self.g.unmap_step.1));
+        let mut steps = Steps::new(self.g.cores);
+        if let Some(t) = closer {
+            if self.tables[d].get(revocation.slot).map(|c| c.id) != Ok(revocation.root) {
+                return Some(Err(status::GONE));
+            }
+            let place = slot_place(d, revocation.slot as usize);
+            let root = self.g.tree.node(place).expect("a capability has a node");
+            if !self.g.tree.closes(t) {
+                self.g.tree.begin_closing(t, root);
+            }
+            self.g.tree.resume_closing(t);
+            if !self.g.tree.close_some(t, &mut steps) {
+                return None;
+            }
+        }
         for _ in 0..BATCH {
             // The capability revoked through is no longer where it was named:
             // deleted, moved away, or revoked by another. What was derived
@@ -118,7 +149,22 @@ impl<H: Host> Locked<'_, '_, H> {
                     at.and_then(|at| self.capability_at(at)).map(|c| c.id) == Some(id)
                 })
                 .map_or(root, |(node, _)| node);
-            let leaf = self.g.tree.leaf_below(from);
+            let leaf = match closer {
+                None => self.g.tree.leaf_below(from),
+                Some(t) => match self.g.tree.closed_leaf_below(from, root) {
+                    Some(leaf) => leaf,
+                    // One is open. All are closed again first, from the root:
+                    // while only some were, its holder could open another.
+                    None => {
+                        revocation.cursor = None;
+                        self.g.tree.close_again(t);
+                        if !self.g.tree.close_some(t, &mut steps) {
+                            return None;
+                        }
+                        continue;
+                    }
+                },
+            };
             let place = self.g.tree.at(leaf).expect("a node in the tree is somewhere");
             let id = self.capability_at(place).expect("a node has a capability").id;
             revocation.cursor = Some((leaf, id));

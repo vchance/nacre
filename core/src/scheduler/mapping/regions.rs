@@ -195,6 +195,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 matches!(o, Object::Memory { .. })
             })?;
             self.refuse_doomed(cap.object)?;
+            self.refuse_closed(d, slot)?;
             sources[i] = Some(Source {
                 object: cap.object,
                 rights: cap.rights,

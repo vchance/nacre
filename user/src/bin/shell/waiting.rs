@@ -1,9 +1,11 @@
 //! Says what is waited for where an answer is long in coming: a call on a
 //! stick may take 100 s, and nothing else would be seen of it. A thread of its
-//! own says it, as the shell's other one is in the call.
+//! own says it, as the shell's other one is in the call. The two write to one
+//! console, so the other one writes nothing of the answer while that thread is
+//! in its line: [`for_answer`] returns only when the line is whole.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use user::link::shell::CONSOLE;
 use user::mapping::Spot;
@@ -23,6 +25,10 @@ static NOTE: AtomicU64 = AtomicU64::new(0);
 /// Odd while something is waited for, and another number for each wait.
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static FOR: AtomicU32 = AtomicU32::new(0);
+/// The thread may be writing its line.
+static SAYING: AtomicBool = AtomicBool::new(false);
+/// How long between two looks at whether the line is written.
+const LOOK_NS: u64 = 1_000_000;
 
 /// What is waited for.
 #[derive(Clone, Copy)]
@@ -50,7 +56,12 @@ extern "C" fn teller(note: usize) -> ! {
                     1 => "the stick",
                     _ => "the stick: it is started anew around a save",
                 };
-                let _ = writeln!(console, "waiting for {what}");
+                // Said first, then looked at again: with the answer here nothing is written, and without it [`for_answer`] sees this.
+                SAYING.store(true, SeqCst);
+                if still(seq) {
+                    let _ = writeln!(console, "waiting for {what}");
+                }
+                SAYING.store(false, SeqCst);
                 while still(seq) && wait_until(note, 0, NEVER).is_ok() {}
             }
             seq = SEQ.load(SeqCst);
@@ -84,5 +95,13 @@ pub fn for_answer<T>(what: What, ask: impl FnOnce() -> T) -> T {
     tell();
     let answer = ask();
     tell();
+    // A line that is being written is written out before anything of the answer is. Rare, and short: a notification is made for
+    // the wait, so that no slot is held for it.
+    while SAYING.load(SeqCst) {
+        if let Ok(never) = create_notification(BUDGET) {
+            let _ = wait_until(never, u64::MAX, clock().saturating_add(LOOK_NS));
+            let _ = delete(never);
+        }
+    }
     answer
 }

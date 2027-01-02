@@ -406,9 +406,11 @@ impl<H: Host> Locked<'_, '_, H> {
         if mapping.failed == status::OK {
             let record = *self.g.records.get(mapping.record);
             let e = usize::from(record.domain);
-            // The capability it maps through is where it was, and neither
-            // the domain mapped into nor a budget that pays is going.
-            let held = self.tables[d].get(mapping.slot).map(|c| c.id) == Ok(mapping.id);
+            // The capability it maps through is where it was, no `REVOKE` has
+            // reached it, and neither the domain mapped into nor a budget
+            // that pays is going.
+            let held = self.tables[d].get(mapping.slot).map(|c| c.id) == Ok(mapping.id)
+                && self.refuse_closed(d, mapping.slot).is_ok();
             let going = self.g.domains[e].as_ref().is_none_or(|domain| domain.ending)
                 || self.refuse_dying(e).is_err()
                 || self.refuse_doomed(record.object).is_err();
