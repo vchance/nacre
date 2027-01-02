@@ -6241,7 +6241,8 @@ def run_usb(machine, name, log, timeout):
                 problems.append(f"the adapter pulled was {net}, the list lost {left}")
             # A boot mouse is something that is served, on a named port: this
             # kernel names none, so it is listed as the keyboard is.
-            if not any(d[5] == "port not named, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
+            # Not on the keyboard's port, 6: it has the same ids and words.
+            if not any(d[5] == "port not named, listed only" and d[3] == "0627:0001" and d[0] not in (stick[0][0], "6")
                        for d in every[4:]):
                 problems.append("the mouse plugged in is not listed")
             settled = until(idle, 3)
@@ -11643,13 +11644,16 @@ def std_hello_case(elf):
         (["hello from std: 3 arguments", "argument 0: [/bin/hello]", "argument 1: [7]", "argument 2: [two words]",
           "exiting with 7", posix_said(1, "hello", 7), "> "], "run /bin/hello\r"),
         (["hello from std: 1 arguments", 'counted: [("one", 1), ("three", 3), ("two", 2)]',
-          "on the error stream: nacre", "10 ms passed, never backwards: true", "a file: Err(Unsupported)", "a thread: Err(Unsupported)",
-          "a connection: Err(Unsupported)", "input: Err(Unsupported)", "the last line has no end of its own",
-          posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
+          "on the error stream: nacre", "10 ms passed, never backwards: true", "a file: Err(NotFound)", "a thread: Err(Unsupported)",
+          "a connection: Err(Unsupported)"], "typed\r"),
+        # Standard input is the console: the program waits there for a line.
+        (["input: Ok(6)", "the last line has no end of its own", posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
         (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
-        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
-        (["filled: 1273080", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
+        (["grown: 29360128", "a connection: Err(Unsupported)"], "typed\r"),
+        (["input: Ok(6)", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
+        (["filled: 1273080", "a connection: Err(Unsupported)"], "typed\r"),
+        (["input: Ok(6)", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
         (["asked to panic", "hello crashed", "> "], None),
     ]
     return {"bin/hello": elf}, script
