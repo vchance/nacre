@@ -569,41 +569,46 @@ formatted. The tool's `rollback --allow-rollback` does search, and so writes to
 such a pool.)
 
 **Then all slots of both rings of every part.** A slot holds a record if magic,
-hash, version, pool identifier and position (`sequence mod 64`) are right. A ring
-that does not read as a whole is read slot by slot. A slot number of a part is
-**unknown** if one of its two slots does not read and the other holds neither a
-record nor zeros.
+hash, version and pool identifier are right, and record `s` lies in slot `s mod 64`,
+its **own slot**, or in one of the slots `s + 2` to `s + 8` (mod 64), where a
+take-over may put a **spare copy** of it (7.3). A ring that does not read as a
+whole is read slot by slot. A slot number of a part is **unknown** if one of its
+two slots does not read and the other holds neither a record nor zeros.
 
-**Then, in this order:**
+**A part is missing** if a record with the highest sequence number of all that were
+found names it and it is not here, whatever older records say. (A root from before a
+joining does not name the part that joined, and would otherwise pass for a whole
+pool.)
 
-1. **Is a part missing?** Take the highest sequence number of any record found. If
-   a record with that number names a part that is not here, that part is missing,
-   whatever older records say. This comes first: a root from before a joining does
-   not name the part that joined, and would otherwise pass for a whole pool.
-2. **Which root counts?** A record is **complete** if each part that it names has
-   it, byte for byte the same, in at least one ring. `h` is the highest sequence
-   number that has a complete record.
+**A record is complete** if each part that it names has it, byte for byte the same,
+in at least one slot. `h` is the highest sequence number that has a complete record.
 
-| Found | How it came about | What opens |
-|---|---|---|
-| `h`, and nothing newer | Normal | The pool at `h` |
-| `h`, and records `h + 1`, one or different ones, none complete | Cuts during step 4. `h + 1` was never confirmed to anybody | The pool at `h` |
-| A record newer than `h + 1` on a part of this pool | A part is an old copy, or two copies were both written on, or the drive said "flushed" and did not | Read-only |
-| Records, and none complete | A part is a copy more than 64 roots old | Read-only, if the trees of some record read. Never "no pool" |
-| `h`, and its trees do not read | Damage | Read-only (below) |
-| A slot number of some part is unknown | The drive | Read-only, and the error is said |
-| A part is missing | Deleted, or not on this drive | Nothing |
-| A part is missing, but a complete record names only parts that are here, and its number is one below the highest found | A joining that was cut, or only just done, and then the new part was deleted. The two look the same | Read-only, at that record |
-| Labels, and every slot of every part is zero | A format that was cut | No pool; 7.5 |
-| Labels, no record, and a slot that is not zero | Damage | Refused |
+**The first line that fits decides:**
+
+| | Found | How it came about | What opens |
+|---|---|---|---|
+| 1 | A label or a record of a version not known | A newer Nacre | Refused. An older record does not say what the pool is now |
+| 2 | Two parts with one identifier | A copy | Refused |
+| 3 | Every slot of every part is zero | A format that was cut | No pool; 7.6 |
+| 4 | No record in any slot | Damage | Refused |
+| 5 | A part is missing, but a complete record names only parts that are here, and its number is one below the highest found | A joining that was cut, or only just done, and then the new part was deleted. The two look the same | Read-only, at that record |
+| 6 | A part is missing | Deleted, or not on this drive | Nothing |
+| 7 | A slot number of some part is unknown | The drive | Read-only, and the error is said |
+| 8 | No record is complete | A part is a copy more than 64 roots old | Read-only, if the trees of some record read |
+| 9 | Two different complete records `h` | Two copies of the drive, each written on, and their parts mixed | Read-only |
+| 10 | A record newer than `h + 1` | A part is an old copy, or the drive said "flushed" and did not | Read-only |
+| 11 | The trees of `h` do not read | Damage | Read-only (below) |
+| 12 | Records `h + 1`, one or different ones, none complete | Cuts during step 4 of 7.1. `h + 1` was never confirmed to anybody | **The pool at `h`** |
+| 13 | Nothing of that | Normal | **The pool at `h`** |
+
+A record that only some of its places hold is no error. A power cut leaves that, and
+so does a take-over or damage to one copy. The checker notes it where neither ring
+has the newest record in its own slot, and the checkpoints that follow write over it.
 
 A pool **reads** at a record if the pool tree's root node reads and verifies, and
 its volume, commit, free, waiting and moved tables load. "Read-only" shows the
 record with the highest number that reads **and names no missing part**. It may be
 newer than `h`, and need not be complete.
-
-A record of an unknown version ends the opening with a refusal, and so does a
-label of one: an older record does not say what the pool is now.
 
 **An older root is used for reading only, unless someone says otherwise**
 (owner's decision, `docs/review-2026-12-15.md` 12o.1). When `h` does not read:
@@ -617,8 +622,8 @@ label of one: an older record does not say what the pool is now.
 - an open for writing with the override (`OpenOptions::allow_rollback`; the
   host tool's `rollback <image> --allow-rollback`; `accept` at Nacre's prompt,
   S7) goes on from the older root `r`. Before it returns it **writes zeros over
-  the slot, in both rings of every part, of every record newer than `r`, and
-  flushes.** This is the one write an opening makes. Without it a record of the
+  every slot, in both rings of every part that is here, that holds a record newer
+  than `r`, and flushes.** This is the one write an opening makes. Without it a record of the
   history given up could later be the newest again, over blocks used again since.
   After a cut part of the way, some of those records are left. None of them read,
   so the next opening finds the same older root and asks the same question, or
@@ -635,22 +640,36 @@ write of any other kind** it does this, for the record `h` it opened at:
 | Step | On every part that `h` names |
 |---|---|
 | 1 | `FLUSH` |
-| 2 | Ring A: record `h`, the same bytes, in its slot, and zeros in slot `(h + 1) mod 64`. `FLUSH` |
-| 3 | Ring B: the same. `FLUSH` |
+| 2 | A spare copy of record `h`, the same bytes, in slot `S` of both rings. `FLUSH` |
+| 3 | Zeros in the slots `h + 1` to `h + 9` of both rings, but for slot `S`. `FLUSH` |
+
+`S` is the first of the slots `h + 2` to `h + 8` that reads in both rings of every
+part that `h` names, and shows neither record `h` nor record `h - 1` in any of them.
 
 Then `h` is on the medium of every part, and no record `h + 1` is on any of them.
 Until then nothing is said to be durable (`Fs::durable_pending`), and nothing that
 waits is made free. After it a `SYNC` with nothing changed has nothing more to do:
 `h` is durable, and no new root is needed.
 
+- **The rule behind it: no place that shows `h` or `h - 1` is written before a fresh
+  copy of `h` is known to be on the medium.** One of those places may be the only
+  good copy of what was last confirmed, and nobody can tell which: a copy may be
+  shown from the cache and not be on the medium. And a cut may spoil what is in
+  flight, also when the same bytes are written.
+- *`h` in its own slot is never written again*, by any take-over.
 - *Step 1*, because an instance before this one may have written the same blocks
   and never flushed them.
-- *Ring A before ring B*, because `h` may already be on the medium, and confirmed
-  to someone long ago. A cut may spoil the sectors in flight, also when the bytes
-  are the same. So one whole copy is left on each part at every moment.
-- *The zeros* remove what a cut left of `h + 1`, whether the opening saw it or not.
-  The slot otherwise holds record `h - 63`, which nobody needs.
+- *Slot `h + 1` is not used for the copy*, so that the next root, which goes there,
+  does not write over it.
+- *Step 3* removes what was left of a record `h + 1`, whether the opening saw it or
+  not: in its own slot, and where a take-over at `h + 1` put a spare (`h + 3` to
+  `h + 9`). It also removes the spares of earlier take-overs, so that there is a
+  free slot for the next one. The slots otherwise hold records `h - 63` to
+  `h - 55`, which nobody needs.
 - It takes no block of the data area, so a full pool can always do it.
+- If none of the seven slots will do, `S` is `h + 2`. Of the seven one at most shows
+  `h - 1`, so at least six take-overs in a row must have failed on the way, or that
+  many slots do not read. See the end of 7.4.
 
 An opening that is only read from writes nothing at all. A boot of the system does
 write: the root task sends `SYNC` to the file service's first start before ending
@@ -678,27 +697,33 @@ root in doubt, and those rules go.
 Each part may lose its own subset. Nothing below uses that two parts are on one
 drive.
 
-**Claim 1. Record `n + 1` is written nowhere before record `n` is on the medium,
-whole, in both rings of every part that `n` names.** For a record that the instance
-wrote itself, step 4's flush shows it: nothing failed before in this instance, or
-it would have stopped (D2). For the one it opened at, the take-over does: those
-are fresh writes, and the flushes after them succeeded.
+A root is **confirmed** when a flush after its writes has succeeded: by step 4 of its
+checkpoint, or by step 2 of a take-over at it. Where those writes went is its
+**place**: its own slot, or slot `S`. At that moment it is whole there, on the
+medium, in both rings of every part that it names (D2: nothing had failed before in
+that instance, or it would have stopped).
 
-**Claim 2. At every opening `h` is at least the last root that was ever confirmed,
-and no record is newer than `h + 1`.** Let `m` be the highest number ever written
-since the format, or since a roll-back, which erases all above it. By claim 1,
-when `m` was first written a record `m - 1` was whole on the medium, in both rings
-of all its parts. What can have touched its slots since?
+**Claim 1. Record `n + 1` is written nowhere before `n` is confirmed.** It is written
+by an instance that made `n` itself (step 4), or that took over at `n` (7.3).
 
-- Record `m + 63`: not written, `m` being the highest.
-- A take-over at `m - 1`: the same bytes, one ring at a time, so one is whole.
-- The zeros of a take-over at `m - 2`, or another record `m - 1`: only by an
-  instance that opened at `m - 2`. But that opening would have found `m - 1`
-  complete.
+**Claim 2. At every moment the last confirmed root `c` is whole on the medium at its
+place, on every part it names, and nothing has been written there since it was
+confirmed. Every opening finds `h = c` or `h = c + 1`, and no record newer than
+`h + 1`.** By induction over the writes to the rings. There are only these:
 
-So record `m - 1` is complete at every opening, and `h` is `m - 1` or `m`. If `m`
-was confirmed it is on all its parts (step 4), and by the same three lines, one
-number higher, nothing has touched it but take-overs at `m`. Then `h = m`.
+- *A checkpoint writes record `n` into slot `n`.* Then `c = n - 1` (claim 1), whose
+  place is its own slot, or an `S` that is not `n`. That place is not touched. When
+  the flush succeeds, `c` is `n`, in both rings.
+- *Step 2 writes slot `S`.* The opening found `h = c` or `c + 1`. So `c` is `h` or
+  `h - 1`. Nothing was written to its place since it was confirmed, so the place
+  reads as `c`, if it reads at all; and then `S` is another slot, by the rule for
+  `S`. When the flush succeeds, `c` is `h`, and its place is `S`.
+- *Step 3 writes zeros* after that, and not into `S`.
+- A format and a roll-back begin anew, by a person's word. Rings are zeroed
+  otherwise only on a part that no root which may open names (14).
+
+So `c` is complete at every opening, and `h ≥ c`. By claim 1 nothing above `c + 1`
+was ever written. So `h` is `c` or `c + 1`, and nothing is newer than `h + 1`.
 
 This needs every part that the record names to be here and to read. Where one is
 missing, old or damaged, the table of 7.2 says read-only, or nothing.
@@ -706,10 +731,10 @@ missing, old or damaged, the table of 7.2 says read-only, or nothing.
 **Claim 3. A record `h + 1` that an opening for writing did not find complete never
 counts later.** Every part that `h + 1` names is named by `h` too, but for one that
 was just joining; and at least one is (section 14: one step at a time). The
-take-over erases it there, in both rings, before any other block is written, and
-nothing writes that record again. A cut before the take-over has ended may leave
-it, even complete. Then nothing that it names has been written over, and it is a
-good root.
+take-over erases it there, in every slot where it can be, before any block of the
+data area is written, and nothing writes that record again. A cut before the
+take-over has ended may leave it, even complete. Then nothing that it names has been
+written over, and it is a good root.
 
 **Claim 4. Nothing that an opening could use is written over.** Let `k` be the last
 root the instance knows to be on the medium: the one it took over, or its own. In
@@ -732,21 +757,86 @@ This uses only *when* a block was freed, not where it lies or what named it. So 
 holds for a chunk, for a node, for a new place that is left, and for a moved
 address that is given back (5.4).
 
-**Claim 5. Root `n` lists nothing that waits under `s < n - 3`.** When `n` is made,
-root `n - 1` is on the medium, and all that waited under `s ≤ n - 4` has been made
-free. Unlike in version 1 there is no exception, and the checker asks it of every
-root.
+**Claim 5. Root `n` lists a run that waits under `s < n - 3` only as a leftover.** When
+`n` is made, root `n - 1` is on the medium, and what waited under `s ≤ n - 4` was due.
+At most 16,384 runs are made free for one checkpoint (`MATURE_RUNS`), the oldest
+first, to bound the service's memory. The rest wait for the next. Waiting longer harms
+nothing. So on a pool of at most 16,384 data blocks an older run is a fault, for
+every root, a first one too. On a larger one the checker notes it: the tables alone
+do not say how many were due.
+
+**If all seven slots are refused** (7.3), step 2 may write over the place of `c`. What
+then still holds:
+
+- *Power cuts alone never lose a confirmed root, however many there are.* If no write
+  and no flush has failed, step 1 puts on the medium all that is shown, and with it `h`
+  in its own slot, which no take-over writes.
+- A confirmed root can be lost only if at least six take-overs in a row, with no
+  completed one between them, have each failed or been cut, a write or a flush among
+  them failed, and then the power goes during step 2 of the next.
 
 **What cannot be told from a cut,** and therefore opens writable: a part put back
-to exactly one checkpoint earlier, and the newest record lost from both rings of a
+to exactly one checkpoint earlier, and the newest record lost from every place of a
 part. The pool opens one checkpoint back. It is whole, by claim 4; what was in that
 last checkpoint is lost.
 
-**Nothing in this section has been run.** The tests that have to show it (section
-11): power cuts at every write, where each part loses a subset of its own; flushes
-that fail; roots lost one after another. For one part in S1, for several in S2.
+### 7.5 Every cut, over two openings
 
-### 7.5 Formatting
+This is claim 2 written out, and it is **the list of the tests**. Two parts, `P` and
+`Q`, each losing what it likes. Root `h` is confirmed in its own slot, and a cut may
+have left an incomplete `h + 1` in slot `h + 1`. "Any" means each block by itself, on
+each ring of each part: old, new, or torn.
+
+**A. The first opening, cut once.**
+
+| The cut is in | What is uncertain | What is whole on both parts | Then opens |
+|---|---|---|---|
+| Step 1 | Nothing was written by this instance | `h` in slot `h` | `h` |
+| Step 2 | Any of the 4 blocks of slot `S = h + 2` | `h` in slot `h` | `h` |
+| Step 3 | Any of the 32 zero blocks; so `h + 1` may be there in part | `h` in `h` and in `S` | `h` |
+| Writes to the data area, and their flush | Blocks that no root from `h - 3` to `h` names | `h` in `h` and in `S` | `h` |
+| The root `h + 1` | Any of the 4 blocks of slot `h + 1` | `h` in `h` and in `S`; the trees of `h + 1` | `h + 1` if it is complete, else `h` |
+| After its flush | Nothing | `h + 1` in slot `h + 1` | `h + 1` |
+
+**B. The second opening, after each of these, cut again.**
+
+| Left by the first cut | Opens at | Its `S` | Cut in step 2 | In step 3, or in the data | In the next root |
+|---|---|---|---|---|---|
+| In step 2, `S` whole nowhere | `h` | `h + 2` again: it shows no `h` | `h`, from slot `h` | `h` | `h` or `h + 1` |
+| In step 2, `S` whole in some ring of `P` or `Q` | `h` | `h + 3` | `h`, from slot `h` | `h` | `h` or `h + 1` |
+| In step 3, any zeros, any leftover of `h + 1` | `h` | `h + 3` | `h`, from `h` and `h + 2` | `h`. The leftover is not complete | `h` or the new `h + 1` |
+| In the data | `h` | `h + 3` | the same | the same | the same |
+| In root `h + 1`, not complete | `h` | `h + 3` | the same | the same: what is left of `h + 1` is erased before any data | `h` or the new `h + 1`, never a mixture: they differ in bytes |
+| In root `h + 1`, complete; or after its flush | `h + 1` | `h + 3`, or `h + 4` if that shows `h` | `h + 1`, from slot `h + 1` | `h + 1` | `h + 1` or `h + 2` |
+
+The third opening, and every later one, begins in one of the states of the left
+column.
+
+**C. A flush fails, the service starts again with no power cut, and then the power
+goes.** After the failure the cache may show what is not on the medium, and the
+medium may hold what is not shown. "Place" is that of claim 2.
+
+| What failed in the first instance | The confirmed root and its place | What the second may find | A cut in its step 2 or 3 leaves |
+|---|---|---|---|
+| The flush of step 1 | `c`, wherever it was | The same as the first | `c` or more |
+| A write, or the flush, of step 2 | `c`, unchanged | `S` shows `h`, or not | `S` is taken only if it shows neither `h` nor `h - 1`. `c` is untouched |
+| Of step 3 | `h`, at `S` | `h + 1` erased, or there in part, or complete | Slot `S` shows `h`, so another is taken: `h`. Or `h + 1`, complete, and nothing it names written over |
+| Of the data area | `h`, at `S` | `h` | `h` |
+| Of the root `h + 1`, and the second finds it complete | `h`, at `S` or in slot `h` | `h + 1`, perhaps from the cache only | The new `S` shows neither `h + 1` nor `h`: the place of `h` is untouched. `h + 1`, or `h` |
+| The same, and it finds it not complete | The same | `h` | `h`; or `h + 1`, if it was on the medium after all: nothing it names is written over |
+
+The fifth line is why `S` must not show `h - 1` either. With the rule "not `h`" alone,
+the second instance, at `h + 1`, could put its spare over the spare of `h`. If that
+was the only good copy of a confirmed `h`, one cut lost both.
+
+**The tests** (section 11) run these tables: each line of A with every state of its
+blocks, each of them followed by every line of B, the same after each failure of C,
+and then seeded runs of many openings with cuts and failures mixed. They ask two things:
+what opens is `c` or newer, and it opens writable. One part in S1, two and three in S2.
+
+**Nothing of 7.3 to 7.5 has been run yet.** It is worked out on paper.
+
+### 7.6 Formatting
 
 Three steps, each flushed before the next: write zeros over both labels; write
 zeros over both rings; write the labels. Then the first checkpoint, number 1, with
@@ -766,7 +856,10 @@ if
   does, and all 128 slots are zero. That can hold no file: a file needs a
   checkpoint, and a checkpoint writes slots before anyone is told of it.
 
-Anything else is refused and left as it is.
+Anything else is refused and left as it is. That includes a power cut inside the
+very first checkpoint that tears its record in both rings: slot 1 is then neither a
+record nor zeros. Such a partition holds no file, and has to be zeroed by hand, as
+in version 1.
 
 ## 8. Free space, and blocks waiting for reuse
 
@@ -776,7 +869,8 @@ checkpoint `s` and may not be reused yet. A run in either lies on one part.
 
 - A block freed while making checkpoint `s` enters table 6 under `s`.
 - Once the instance knows root `k` to be on the medium (its own, or the one it
-  took over), the runs of table 6 with `s ≤ k - 3` are free. Opening a pool frees
+  took over), the runs of table 6 with `s ≤ k - 3` are free, the oldest first and
+  at most 16,384 of them for one checkpoint (7.4, claim 5). Opening a pool frees
   none. The tables on disk say so from the next root on. So a block freed at `s`
   is first written again after root `s + 3` is on the medium of every part (7.4,
   claim 4).
@@ -816,8 +910,9 @@ can always run (note 13). It is a rule of the writer, not of the format:
 
 `max(64, D / 64) + ceil(3 M / 64)` blocks
 
-`D` is the number of data blocks of the parts in use, and `M` the number of entries
-of table 7, which the root record holds.
+`D` is the number of data blocks of all parts that are not out, since table 5 has the
+free runs of a leaving part too. `M` is the number of entries of table 7, which the
+root record holds.
 
 **The first term** is version 1's. The largest thing that a checkpoint which only
 frees may have to write anew is the free table. It has at most `D / 2` runs of 21
@@ -843,9 +938,19 @@ are counted with that transaction's nodes.
 The term shrinks with the table. For 20 GiB moved in chunks of 128 KiB it is
 30 MiB; in the worst case, all of it in single blocks, 960 MiB.
 
+**These bounds are for one checkpoint, and the nodes it replaces wait for three
+more.** If four checkpoints in a row each wrote the whole free table anew, as they
+might on a pool scattered to the last block, they would hold four times `D / 195`,
+which is more than `D / 64`. The moved runs also come back to table 5 three
+checkpoints later, and are then a second change of it. Nothing bounds that sum, in
+version 1 either. What guards it is the writer's rule of 8.2: it counts the places a
+checkpoint needs before it begins, and where they are not there it refuses the
+change (`NO_SPACE`) and does not fail the pool.
+
 *(All of this is calculated. "Half full" is what a split leaves; merging stops
-while the tables settle, so leaves can be emptier for a while. S3 has to show it,
-on full and scattered pools.)*
+while the tables settle, so leaves can be emptier for a while. S3 has to show, on
+full and scattered pools, that a removal of moved blocks and the four checkpoints
+after it go through.)*
 
 **What separating must find free** (14.2), beyond the blocks to be moved, is then
 the reserve the pool will have afterwards, and the moved table itself. For at most
@@ -1055,7 +1160,7 @@ The file service over a damaged drive is fuzzed by `files_damage`
   scrub both report nothing, everything reads (the checker reads no file
   content; the scrub does).
 
-**Both copies of a root record lost** in a pool of one part cannot be told from a
+**Every copy of a root record lost** (both rings, and a spare if there is one) cannot be told from a
 power cut (7.4). A new instance takes the older pool, writable, and says nothing.
 Then what still holds is: no panic, no unbounded run, no bytes that fail
 their hash answered, and the pool it shows is a whole earlier checkpoint.
@@ -1068,7 +1173,7 @@ higher sequence number and be taken for the pool: it then shows as that
 checkpoint was, with `CORRUPT` for what has been written over since. And a
 pool **every** one of whose written root slots reads as zeros is taken for a
 format cut before its first checkpoint, and formatted again where the caller
-allows a format (7.5); for a pool only a few checkpoints old that is a few
+allows a format (7.6); for a pool only a few checkpoints old that is a few
 blocks in each ring.
 
 ## 12. Where this document changes the note
@@ -1225,12 +1330,21 @@ writable, without the new part. If it is, the part has joined. Nothing in betwee
 is possible. The new part may hold nodes of checkpoint `n` itself, since nothing
 counts before the root does.
 
+**Checkpoint `n` holds the joining and no change of a program.** What programs have
+changed goes into a checkpoint of its own before it. So no file depends on a part
+that only ever got record `n`.
+
 **May a partition be taken** that has a label of this pool, and no entry in root `h`?
 
 | Its slots | Meaning | `join` |
 |---|---|---|
 | At most one slot number that is not zero | At most one root was ever written there. A second one is written only when the first counts, and then `h` would name the part. So it never counted | Takes it, from step 2 |
 | Two or more, or one that does not read | It was a part, and may hold files | Refuses it |
+
+(A take-over at `n` adds a spare, a second slot number. That happens only where an
+instance found `n` complete. If a failed flush then takes `n` from the other parts
+after all, the partition is refused although it holds no file. That is the safe
+side: it can be zeroed by hand and joined.)
 
 A block with the label's magic and a wrong hash, with both rings zero, is a cut in
 step 3. It is taken, from step 1.
