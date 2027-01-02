@@ -1,10 +1,21 @@
 //! Draws the space (docs/design-ui.md 9e) as the console's part of a screen
-//! would show it, with made-up folders, runs and programs: for a person to look
-//! at, before there is a boot that shows it.
+//! shows it, with made-up folders, runs and programs for a person to look at,
+//! or with those a file names: the test matrix compares a screen dump with
+//! that, pixel for pixel (`scripts/test-matrix.py`).
 //!
-//!     cargo run -p console --example space-picture -- WIDTH HEIGHT OUT.png [few | many] [ARROWS]
+//!     cargo run -p console --example space-picture -- WIDTH HEIGHT OUT [few | many | FILE] [ARROWS]
 //!
-//! `ARROWS` are the letters `l`, `r`, `u` and `d`: what was pressed.
+//! `OUT` is a PNG picture, or a PPM one if it ends in `.ppm`. `ARROWS` are the
+//! letters `l`, `r`, `u` and `d`: what was pressed. The lines of `FILE`, in
+//! this order, a name that ends in `/` being a folder's:
+//!
+//!     line|WORDS|windows             what the console's line says; there are windows
+//!     slab|PATH                      a folder
+//!     name|NAME[|DID|RUN]            a name in it, and what which run did to it
+//!     run|NUMBER|PROGRAM             a run that is remembered
+//!     change|PATH|NAME|DID           what it did to a name in the folder PATH
+//!     program|NUMBER|NAME            a program that runs
+//!     holds|PATH|read or change|IN   what it holds, in the folder IN's slab
 
 use console::bar::{self, COLUMNS, Face};
 use console::draw::Canvas;
@@ -103,6 +114,68 @@ fn many() -> Space {
     space
 }
 
+fn did(word: &str) -> Did {
+    match word {
+        "changed" => Did::Changed,
+        "made" => Did::Made,
+        "removed" => Did::Removed,
+        "renamed" => Did::Renamed,
+        "inside" => Did::Inside,
+        _ => panic!("no such change: {word}"),
+    }
+}
+
+/// The name, and whether it is a folder's.
+fn kind(name: &str) -> (&[u8], bool) {
+    name.strip_suffix('/').map_or((name.as_bytes(), false), |name| (name.as_bytes(), true))
+}
+
+/// What the lines of a file name, with what the console's line says and
+/// whether there are windows.
+fn told(text: &str) -> (Space, String, bool) {
+    let (mut space, mut words, mut windows) = (Space::new(), String::new(), false);
+    let mut slabs: Vec<(&str, Names)> = Vec::new();
+    let id = |slabs: &[(&str, Names)], path: &str| {
+        slabs.iter().position(|(slab, _)| *slab == path).expect("a slab's path") as u64
+    };
+    for line in text.lines() {
+        match line.split('|').collect::<Vec<_>>()[..] {
+            ["line", said, there] => (words, windows) = (said.into(), there == "windows"),
+            ["slab", path] => {
+                space.slab(slabs.len() as u64, path);
+                slabs.push((path, Names::new()));
+            }
+            ["name", name, ref mark @ ..] => {
+                let (name, folder) = kind(name);
+                let mark = match mark {
+                    [word, run] => Some((did(word), run.parse().expect("a run's number"))),
+                    _ => None,
+                };
+                slabs.last_mut().expect("a slab first").1.add(name, folder, mark);
+            }
+            ["run", number, program] => {
+                space.run(number.parse().expect("a run's number"), program.as_bytes(), false);
+            }
+            ["change", path, name, word] => {
+                let (name, folder) = kind(name);
+                space.changed(id(&slabs, path), name, folder, did(word));
+            }
+            ["program", number, name] => {
+                space.program(number.parse().expect("a program's number"), name.as_bytes());
+            }
+            ["holds", path, how, slab] => {
+                let how = if how == "change" { How::Change } else { How::Read };
+                space.holds(path, how, id(&slabs, slab));
+            }
+            _ => panic!("not a line of a space: {line}"),
+        }
+    }
+    for (id, (_, names)) in (0..).zip(slabs) {
+        space.listing(id, Listing::There(names));
+    }
+    (space, words, windows)
+}
+
 fn crc(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0, |crc, &byte| {
         (0..8).fold(crc ^ u32::from(byte), |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 })
@@ -148,12 +221,16 @@ fn png(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [width, height, out, rest @ ..] = &args[..] else {
-        eprintln!("space-picture WIDTH HEIGHT OUT.png [few | many] [ARROWS]");
+        eprintln!("space-picture WIDTH HEIGHT OUT [few | many | FILE] [ARROWS]");
         std::process::exit(2);
     };
     let width: usize = width.parse().expect("a width");
     let height: usize = height.parse().expect("a height");
-    let space = if rest.first().is_some_and(|word| word == "many") { many() } else { few() };
+    let (space, words, windows) = match rest.first().map_or("few", |word| word) {
+        "few" => (few(), String::new(), false),
+        "many" => (many(), String::new(), false),
+        file => told(&std::fs::read_to_string(file).expect("the file that says what there is")),
+    };
     let (scale, above) = (font::scale(width), bar::height(width));
     let (by, dot) = (enlarged(width), text_scale(width));
     let (wide, high) = (width / by, (height - above) / by);
@@ -174,8 +251,8 @@ fn main() {
 
     let mut memory = Memory(vec![0; width * height]);
     let mut text = [0; COLUMNS];
-    let keys = bar::keys(Face::Space, false, true, false);
-    let len = bar::compose(Face::Space, None, "", keys, bar::columns(width), &mut text);
+    let keys = bar::keys(Face::Space, windows, true, false);
+    let len = bar::compose(Face::Space, None, &words, keys, bar::columns(width), &mut text);
     bar::draw(&Format { stride: width, scale, layout: Layout::Bgr }, &mut memory, width, &text[..len]);
     for y in 0..high * by {
         for x in 0..wide * by {
@@ -185,5 +262,12 @@ fn main() {
     if let Some(folder) = std::path::Path::new(out).parent() {
         std::fs::create_dir_all(folder).expect("the folder");
     }
-    std::fs::write(out, png(width, height, &memory.0)).expect("the file is written");
+    let picture = if out.ends_with(".ppm") {
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+        ppm.extend(memory.0.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        ppm
+    } else {
+        png(width, height, &memory.0)
+    };
+    std::fs::write(out, picture).expect("the file is written");
 }
