@@ -94,6 +94,13 @@ pub fn same<D: BlockDevice>(fs: &mut Fs<D>, model: &Model) -> Result<(), String>
     Ok(())
 }
 
+/// Every block is exactly one thing (format note, section 8), with what is not
+/// written yet.
+pub fn adds_up<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
+    let wrong = fs.blocks_add_up().map_err(|e| format!("blocks_add_up: {e:?}"))?;
+    if wrong.is_empty() { Ok(()) } else { Err(format!("blocks_add_up: {wrong:#?}")) }
+}
+
 /// The checker passes.
 pub fn sound<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
     let report = fs.check().map_err(|e| format!("check: {e:?}"))?;

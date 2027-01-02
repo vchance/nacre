@@ -8,7 +8,8 @@ use proptest::prelude::*;
 
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::{self, Kind, rights};
-use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, NONE, call, status};
+use crate::mm::PAGE;
+use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, NONE, UNMAP_PAGES, call, status};
 use crate::timer::NEVER;
 
 const B: u64 = BUDGET_SLOT as u64;
@@ -512,5 +513,208 @@ fn a_queued_capability_revoked_is_not_mistaken_for_what_takes_its_slot() {
         failed(status::TIMED_OUT)
     );
     assert_eq!(rig.woken(p[0]), Some([status::GONE, 0, 0]));
+    rig.check();
+}
+
+/// A program that revokes memory of `UNMAP_PAGES` pages, as much as one hold
+/// unmaps, and another that was given it and mapped it twice: the rig, the
+/// two, the revoker's capability and the other's.
+fn lent_memory() -> (Rig, usize, usize, u64, u64) {
+    let mut rig = Rig::large(8192);
+    let budgets = [rig.budget(1000), rig.budget(1000)];
+    let (p, x) = (rig.spawn(&[], budgets[0]), rig.spawn(&[], budgets[1]));
+    let memory = rig.ok(p, call::ALLOCATE, [B, UNMAP_PAGES as u64, 0, 0])[1];
+    let lent = rig.scheduler.give(rig.domain(p), memory, rig.domain(x), rights::ALL);
+    for k in 0..2 {
+        rig.ok(x, call::MAP, [lent, window(k), 0, 0]);
+    }
+    rig.paused = true;
+    (rig, p, x, memory, lent)
+}
+
+/// The `k`th place for a mapping of it.
+fn window(k: u64) -> u64 {
+    AT + k * (UNMAP_PAGES * PAGE) as u64
+}
+
+/// The steps of `p`'s `REVOKE` of `memory`, with what `between` does in each
+/// gap, up to a hundred.
+fn revoke_against(rig: &mut Rig, p: usize, memory: u64, mut between: impl FnMut(&mut Rig, u64)) {
+    let mut outcome = rig.call(p, call::REVOKE, [memory, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(steps < 100, "the REVOKE does not end");
+        between(rig, steps);
+        outcome = rig.step(p);
+        steps += 1;
+    }
+    assert!(matches!(outcome, Outcome::Reply([status::OK, ..])), "{outcome:?}");
+    rig.check();
+}
+
+/// Who was given memory maps it again, one call for each step of the `REVOKE`:
+/// a step unmaps as many pages as the call maps.
+#[test]
+fn a_holder_cannot_keep_a_revoke_going_by_mapping_again() {
+    let (mut rig, p, x, memory, lent) = lent_memory();
+    revoke_against(&mut rig, p, memory, |rig, step| {
+        let again = rig.call(x, call::MAP, [lent, window(2 + step), 0, 0]);
+        assert!(matches!(again, Outcome::Reply([status::OK | status::GONE | status::NO_CAPABILITY, ..])), "{again:?}");
+    });
+}
+
+/// The same with a new capability for each new mapping: two calls a step, as
+/// two other cores make.
+#[test]
+fn a_holder_cannot_keep_a_revoke_going_by_deriving_and_mapping() {
+    let (mut rig, p, x, memory, lent) = lent_memory();
+    let mut newest = lent;
+    revoke_against(&mut rig, p, memory, |rig, step| {
+        for source in [newest, lent] {
+            let made = rig.call(x, call::DERIVE, [source, rights::ALL, 0, 0]);
+            if let Outcome::Reply([status::OK, slot, _]) = made {
+                newest = slot;
+                break;
+            }
+        }
+        rig.call(x, call::MAP, [newest, window(2 + step), 0, 0]);
+    });
+}
+
+/// A program `x` holds a capability lent from the one in `slot` of `p`, and
+/// others have more below it than one hold closes. `p` revokes its own and has
+/// done two holds of it: what is lent is reached, and not yet taken. The slot
+/// of what is lent.
+pub(super) fn reached(rig: &mut Rig, p: usize, slot: u64, x: usize) -> u64 {
+    let lent = rig.scheduler.give(rig.domain(p), slot, rig.domain(x), rights::ALL);
+    let (mut from, mut at) = (rig.domain(x), lent);
+    for _ in 0..2 {
+        let budget = rig.budget(100);
+        let keeper = rig.spawn(&[], budget);
+        let keeper = rig.domain(keeper);
+        for _ in 0..60 {
+            at = rig.scheduler.give(from, at, keeper, rights::ALL);
+            from = keeper;
+        }
+    }
+    rig.paused = true;
+    assert_eq!(rig.call(p, call::REVOKE, [slot, 0, 0, 0]), Outcome::Blocked);
+    assert_eq!(rig.step(p), Outcome::Blocked);
+    rig.paused = false;
+    lent
+}
+
+/// What `call` with `args` by `x` answers while what it names is reached, and
+/// then, once the revoker has ended: `GONE`, and success.
+pub(super) fn refused_until_broken_off(rig: &mut Rig, p: usize, x: usize, calls: &[(u64, [u64; 8])]) {
+    for &(number, args) in calls {
+        assert_eq!(rig.call8(x, number, args), failed(status::GONE), "call {number}");
+        rig.check();
+    }
+    let revoker = rig.scheduler.id(p);
+    rig.scheduler.end(p, format_args!("ended"));
+    // At once: its core has not even let it go yet.
+    for &(number, args) in calls {
+        let done = rig.call8(x, number, args);
+        assert!(ok(done), "call {number}: {done:?}");
+    }
+    assert!(!rig.scheduler.interrupted(revoker));
+    rig.collect();
+    assert!(!rig.scheduler.alive(p));
+    rig.check();
+}
+
+#[test]
+fn a_reached_endpoint_is_used_and_deleted_but_not_added_to_or_passed_on() {
+    let (mut rig, p) = programs(3);
+    let (x, y) = (p[1], p[2]);
+    let budget = rig.ok(x, call::SPLIT, [B, 40, 0, 0])[1];
+    let child = rig.ok(x, call::DOMAIN_CREATE, [budget, 0, 0, 0])[1];
+    let lent = reached(&mut rig, p[0], EP, x);
+    let target = EP | REPLY << 16 | 1 << 32;
+    // Passed on, as a copy or itself: the sender hears that it is gone, and
+    // still has it.
+    for flag in [0, abi::info::MOVE] {
+        let sent = rig.call8(x, call::SEND, [EP, flag, lent | !0xffff, NEVER, 0, 0, 0, 0]);
+        assert_eq!(sent, Outcome::Blocked);
+        assert_eq!(rig.call(y, call::RECEIVE, [target, 0, NONE, 0]), failed(status::TIMED_OUT));
+        assert_eq!(rig.woken(x), Some([status::GONE, 0, 0]));
+        assert!(id_in(&rig, x, lent).is_some());
+        rig.check();
+    }
+    // Used: a message through it arrives.
+    assert_eq!(rig.call8(x, call::SEND, [lent, 0, NONE, NEVER, 0, 0, 0, 0]), Outcome::Blocked);
+    assert!(ok(rig.call(y, call::RECEIVE, [target, 0, NONE, 0])));
+    assert_eq!(rig.woken(x), Some([status::OK, 0, 0]));
+    let calls = [
+        (call::DERIVE, [lent, rights::ALL, 0, 0, 0, 0, 0, 0]),
+        (call::DOMAIN_GIVE, [child, lent, 5, rights::ALL, 0, 0, 0, 0]),
+        (call::FAULT_HANDLER, [child, lent, 0, 0, 0, 0, 0, 0]),
+    ];
+    refused_until_broken_off(&mut rig, p[0], x, &calls);
+}
+
+#[test]
+fn a_reached_capability_can_be_deleted() {
+    let (mut rig, p) = programs(2);
+    let lent = reached(&mut rig, p[0], NOTIFY, p[1]);
+    assert_eq!(signals(&mut rig, p[1], lent), Outcome::Reply([status::OK, 0, 0]));
+    rig.ok(p[1], call::DELETE, [lent, 0, 0, 0]);
+    rig.check();
+    // 121 were lent, and the holder took one.
+    assert_eq!(rig.finish_work(p[0]), Outcome::Reply([status::OK, 120, 0]));
+    rig.check();
+}
+
+#[test]
+fn reached_memory_stays_mapped_and_is_mapped_no_more() {
+    let (mut rig, p) = programs(2);
+    let x = p[1];
+    let budget = rig.ok(x, call::SPLIT, [B, 40, 0, 0])[1];
+    let child = rig.ok(x, call::DOMAIN_CREATE, [budget, 0, 0, 0])[1];
+    let memory = rig.ok(p[0], call::ALLOCATE, [B, 1, 0, 0])[1];
+    let lent = reached(&mut rig, p[0], memory, x);
+    let calls = [
+        (call::MAP, [lent, AT, 0, 0, 0, 0, 0, 0]),
+        (call::MAP_INTO, [child, lent, AT, abi::access::READ_ONLY, 0, 0, 0, 0]),
+    ];
+    refused_until_broken_off(&mut rig, p[0], x, &calls);
+    assert!(rig.can_read(x, AT as usize));
+}
+
+/// A `REVOKE` that answers `GONE` leaves what it had closed open.
+#[test]
+fn a_revoke_whose_capability_goes_opens_what_it_closed() {
+    let (mut rig, p) = programs(2);
+    // Another thread of the revoker's domain, on a core of its own.
+    let cap = rig.ok(p[0], call::THREAD_CREATE, [B, abi::NO_SLOT, 0, 0])[1];
+    let object = rig.object_in(p[0], cap).expect("a thread");
+    let other = match rig.scheduler.global().objects.get(object) {
+        Some(&crate::object::Object::Thread { slot, .. }) => slot,
+        _ => panic!("not a thread"),
+    };
+    let base = crate::space::USER_BASE as u64;
+    rig.ok(p[0], call::THREAD_START, [cap, base + 0x40, base + 0x10_0000, 0]);
+    assert!(rig.world.take_run(rig.scheduler.id(other)).is_some(), "queued");
+
+    let lent = reached(&mut rig, p[0], NOTIFY, p[1]);
+    assert_eq!(rig.call(p[1], call::DERIVE, [lent, rights::ALL, 0, 0]), failed(status::GONE));
+    rig.ok(other, call::DELETE, [NOTIFY, 0, 0, 0]);
+    assert_eq!(rig.step(p[0]), failed(status::GONE));
+    rig.ok(p[1], call::DERIVE, [lent, rights::ALL, 0, 0]);
+    rig.check();
+}
+
+/// What is made from the revoked capability itself meanwhile goes too, and
+/// cannot be added to from birth.
+#[test]
+fn what_is_made_from_the_revoked_meanwhile_is_reached_from_birth() {
+    let (mut rig, p) = programs(2);
+    reached(&mut rig, p[0], NOTIFY, p[1]);
+    let late = rig.scheduler.give(rig.domain(p[0]), NOTIFY, rig.domain(p[1]), rights::ALL);
+    assert_eq!(signals(&mut rig, p[1], late), Outcome::Reply([status::OK, 0, 0]));
+    assert_eq!(rig.call(p[1], call::DERIVE, [late, rights::ALL, 0, 0]), failed(status::GONE));
+    assert_eq!(rig.finish_work(p[0]), Outcome::Reply([status::OK, 122, 0]));
+    assert!(descendants(&nodes(&rig), id_in(&rig, p[0], NOTIFY).unwrap()).is_empty());
     rig.check();
 }

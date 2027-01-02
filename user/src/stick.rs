@@ -20,11 +20,28 @@ use crate::{allocate, call, clock, delete, map, revoke, Message, NO_SLOT};
 /// No grant is held.
 const NO_GRANT: u64 = u64::MAX;
 /// The one grant the shell holds on a Pearl stick's file service (`docs/design-pearl-sticks.md` 5): the root task
-/// answers `OPEN` with it while the stick is served as a Pearl volume, and revokes what it derived when the stick or
+/// answers `TAKE` with it while the stick is served as a Pearl volume, and revokes what it derived when the stick or
 /// its service goes. A newer one replaces the older.
 static GRANT: AtomicU64 = AtomicU64::new(NO_GRANT);
 
-/// The slot of the grant on a Pearl stick's file service, if the last `OPEN` brought one.
+/// The capability to call the reader of the stick that is served, as the USB supervisor last gave it. The supervisor takes it back when that
+/// reader ends.
+static READER: AtomicU64 = AtomicU64::new(NO_GRANT);
+
+/// The slot of the capability to call the stick's reader, if one is held: what the grants for programs are made from and taken back on.
+pub fn reader() -> Option<u64> {
+    Some(READER.load(Ordering::SeqCst)).filter(|&slot| slot != NO_GRANT)
+}
+
+/// Gives the reader's capability up.
+pub fn drop_reader() {
+    let held = READER.swap(NO_GRANT, Ordering::SeqCst);
+    if held != NO_GRANT {
+        let _ = delete(held);
+    }
+}
+
+/// The slot of the grant on a Pearl stick's file service, if the last `TAKE` brought one.
 pub fn grant() -> Option<u64> {
     Some(GRANT.load(Ordering::SeqCst)).filter(|&slot| slot != NO_GRANT)
 }
@@ -49,8 +66,8 @@ pub mod wiring {
     /// `usbread`'s block session on its `usbdisk`, to send and to give, with
     /// the badge of a client that reads.
     pub const DRIVER: u64 = 0;
-    /// The stick endpoint, which `usbread` receives on. `usbput` has the save
-    /// endpoint here instead, and nothing of this one.
+    /// This reader's own endpoint, which `usbread` receives on. `usbput` has
+    /// the save endpoint here instead.
     pub const STICK: u64 = 1;
     /// What `usbread` signals between requests to say that it is alive.
     pub const ALIVE: u64 = 2;
@@ -72,8 +89,10 @@ pub mod wiring {
     /// A page of memory, to read and write, for the Pearl partition's place
     /// (`nacre_stick::pearl`).
     pub const REPORT: u64 = 9;
-    /// The shell's capability to call the stick endpoint: to send, and to
-    /// give, for `OPEN` carries the buffer's capability.
+    /// The shell's capability to call the stick endpoint, on which the USB
+    /// supervisor alone receives (`docs/plan-more-programs.md` 5.2): which
+    /// sticks are there, the way to the one that is served, and an eject. The
+    /// reader's own endpoint and a Pearl volume's grant come from `TAKE`.
     pub const SHELL: u64 = 4;
     /// In a kernel that saves to sticks, the shell's capability to call the
     /// save endpoint, on which only `usbput` and the USB supervisor receive:
@@ -81,9 +100,6 @@ pub mod wiring {
     /// not see the file (`docs/design-stick-write.md` 1).
     pub const SHELL_SAVE: u64 = 5;
     const _: () = assert!((SHELL_SAVE as usize) < abi::boot::IMAGE_SLOTS);
-    /// The shell's capability to ask the USB supervisor which sticks are there (`nacre_stick::list`), to send only; no program is given one.
-    pub const SHELL_LIST: u64 = 38;
-    const _: () = assert!(SHELL_LIST as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES);
 }
 
 /// Where the buffer is mapped: a program has one session at a time.
@@ -143,23 +159,51 @@ impl Link for Bare {
     fn take(&mut self, _: &mut [u8]) {}
 }
 
-/// `OPEN`: the answer may carry the grant of a Pearl stick's file service, which is kept, and nothing else.
-fn opened(endpoint: u64, message: &Message) -> Result<(u32, [u64; 4]), Failed> {
-    match call(endpoint, message, 1, clock().saturating_add(answer_wait_ns(op::OPEN))) {
-        Ok(answer) => {
-            let brought = answer.slots[0];
-            if brought != NO_SLOT {
-                if Status::of(answer.label) == Some(Status::Pearl) {
-                    keep_grant(u64::from(brought));
-                } else {
-                    let _ = delete(u64::from(brought));
-                }
-            }
-            Ok((answer.label, answer.words))
+/// Asks the USB supervisor on `endpoint` for the way to the stick (`op::TAKE`) and keeps what comes: the capability to call its reader, which
+/// is returned, or the grant on a Pearl volume's file service, with the answer `Pearl`. Nothing else that is brought is kept.
+fn take(endpoint: u64) -> Result<u64, (Error, u32)> {
+    let asked = Message::new(op::TAKE, [0; 4]);
+    let until = clock().saturating_add(answer_wait_ns(op::OPEN));
+    let answer = loop {
+        let answer = call(endpoint, &asked, 1, until).map_err(|error| {
+            let failed = match error {
+                crate::Error::Gone | crate::Error::NoCapability => Failed::Gone,
+                crate::Error::TimedOut => Failed::TimedOut,
+                _ => Failed::Other,
+            };
+            (Error::Call(failed), 0)
+        })?;
+        // The stick's reader has not said yet what it reads: asked again, for as long as one call would be waited for.
+        if Status::of(answer.label) != Some(Status::Later) || clock() >= until {
+            break answer;
         }
-        Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
-        Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
-        Err(_) => Err(Failed::Other),
+        ask_again_soon();
+    };
+    let brought = Some(answer.slots[0]).filter(|&slot| slot != NO_SLOT).map(u64::from);
+    let port = u32::try_from(answer.words[3]).unwrap_or(0);
+    match (Status::of(answer.label), brought) {
+        (Some(Status::Ok), Some(reader)) => {
+            drop_grant();
+            drop_reader();
+            READER.store(reader, Ordering::SeqCst);
+            Ok(reader)
+        }
+        (Some(Status::Pearl), Some(grant)) => {
+            drop_reader();
+            keep_grant(grant);
+            Err((Error::Status(Status::Pearl), port))
+        }
+        (status, brought) => {
+            if let Some(slot) = brought {
+                let _ = delete(slot);
+            }
+            // `Ok` or `Pearl` with nothing brought is no answer.
+            let error = match status {
+                Some(Status::Ok | Status::Pearl) | None => Error::Answer,
+                Some(status) => Error::Status(status),
+            };
+            Err((error, port))
+        }
     }
 }
 
@@ -172,9 +216,26 @@ fn answered(endpoint: u64, message: &Message, within: u64) -> Result<(u32, [u64;
     }
 }
 
-/// One round of an eject of the Pearl stick served behind `endpoint`.
+/// The wait before the supervisor is asked again after `Later`: its answer comes at its next look, so this only keeps the asks apart.
+fn ask_again_soon() {
+    let then = clock().saturating_add(100_000_000);
+    if let Ok(never) = crate::create_notification(crate::BUDGET) {
+        let _ = crate::wait_until(never, u64::MAX, then);
+        let _ = delete(never);
+    }
+}
+
+/// One round of an eject of the Pearl stick served behind `endpoint`. While the stick's reader has not said what it reads, the same ask is
+/// made again, for as long as one call would be waited for.
 pub fn eject(endpoint: u64, repeat: bool) -> Result<nacre_stick::client::Ejecting, Error> {
-    nacre_stick::client::eject(&mut Bare(endpoint), repeat)
+    let until = clock().saturating_add(UNGRANT_WAIT_NS);
+    loop {
+        let answer = nacre_stick::client::eject(&mut Bare(endpoint), repeat);
+        if answer != Err(Error::Status(Status::Later)) || clock() >= until {
+            return answer;
+        }
+        ask_again_soon();
+    }
 }
 
 /// Takes the grant `number` back.
@@ -201,9 +262,17 @@ pub fn open(endpoint: u64) -> Result<Session, Error> {
     look(endpoint).map_err(|(error, _)| error)
 }
 
-/// The same, and with a refusal the USB port it was said of (0: none).
+/// The same, and with a refusal the USB port it was said of (0: none). `endpoint` is the USB supervisor's: the reader's own, once given, is
+/// asked first, and its end (the stick pulled, ejected or switched) has the supervisor asked again.
 pub fn look(endpoint: u64) -> Result<Session, (Error, u32)> {
-    Client::look(shared(endpoint).map_err(|_| (Error::Call(Failed::Other), 0))?)
+    let session = |reader| Client::look(shared(reader).map_err(|_| (Error::Call(Failed::Other), 0))?);
+    if let Some(held) = reader() {
+        match session(held) {
+            Err((Error::Call(Failed::Gone), _)) => drop_reader(),
+            other => return other,
+        }
+    }
+    session(take(endpoint)?)
 }
 
 impl Link for Shared {
@@ -215,9 +284,6 @@ impl Link for Shared {
         }
         // What was put in the buffer is there before the call says so.
         fence(Ordering::Release);
-        if label == op::OPEN {
-            return opened(self.endpoint, &message);
-        }
         answered(self.endpoint, &message, answer_wait_ns(label))
     }
 

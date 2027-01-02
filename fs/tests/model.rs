@@ -6,12 +6,13 @@
 
 mod common;
 
-use common::world::{BLOCKS, Step, World, fail, step, step_or_join};
+use common::world::{BLOCKS, Step, World, fail, step, step_or_parts};
 use common::{fresh, pattern, same, sound, stamp};
 use nacre_fs::model::Op;
 use nacre_fs::*;
 use proptest::prelude::*;
-use proptest::test_runner::TestCaseError;
+use proptest::test_runner::{TestCaseError, TestRunner};
+use std::cell::Cell;
 
 /// A volume with enough in it that its tree has interior nodes, the pool
 /// tree has a dead list of several nodes, and there are a dozen commits.
@@ -93,15 +94,34 @@ proptest! {
     }
 }
 
-proptest! {
-    /// Partitions join among everything else, and the files know nothing of it.
-    /// The first is so small that it is full before the next one comes.
-    #[test]
-    fn a_volume_that_grows_by_partitions_is_the_model(steps in prop::collection::vec(step_or_join(), 1..60)) {
+/// Partitions join and leave among everything else, and the files know nothing
+/// of it. The first is so small that it is full before the next one comes.
+#[test]
+fn a_volume_whose_partitions_come_and_go_is_the_model() {
+    let (left, joined) = (Cell::new(0), Cell::new(0));
+    let mut runner = TestRunner::new(ProptestConfig { source_file: Some(file!()), ..ProptestConfig::default() });
+    let done = runner.run(&(0usize..160, prop::collection::vec(step_or_parts(), 1..120)), |(pins, steps)| {
         let mut world = World::new(fresh(700));
-        world.spare = [3000, 256, 1500].map(MemDevice::new).into();
-        finish(world, &steps)?;
-    }
+        world.spare = [2000, 256, 3000, 1500].map(MemDevice::new).into();
+        // So that the pool's tree has one leaf or several, and a change leaves
+        // none of them as it is, or one, or most.
+        let head = world.fs().head();
+        for n in 0..pins {
+            let name = format!("{n:0200}");
+            world.fs().pin(&name, head).unwrap();
+            world.model.pins.insert(name, head);
+        }
+        world.run(&Step::Checkpoint)?;
+        for step in &steps {
+            world.run(step)?;
+        }
+        left.set(left.get() + world.left);
+        joined.set(joined.get() + u32::from(world.joined));
+        finish(world, &[])
+    });
+    done.unwrap_or_else(|e| panic!("{e}"));
+    println!("{} joinings, {} separations", joined.get(), left.get());
+    assert!(left.get() > 20, "{} separations came to their end", left.get());
 }
 
 proptest! {

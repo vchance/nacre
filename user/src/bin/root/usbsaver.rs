@@ -21,7 +21,7 @@ use user::{
 };
 
 use super::disk::{Clients, Running};
-use super::Boot;
+use super::{Boot, Served};
 use super::super::{give, start_on_kept};
 
 /// What a supervised driver's capabilities are made for.
@@ -81,6 +81,11 @@ impl Saver {
 
     pub(super) fn domain(&self) -> u64 {
         self.domain
+    }
+
+    /// The shell has no way to it (`usbreader.rs` has).
+    pub(super) fn calls(&self) -> Option<u64> {
+        None
     }
 
     pub(super) fn ended(&self) -> bool {
@@ -189,25 +194,20 @@ impl Reports {
         Ok(false)
     }
 
-    pub(super) fn answer_pearl(&mut self, _: u64) {}
-
     pub(super) fn eject(&mut self, _: &mut Running) -> bool {
         false
     }
 
-    pub(super) fn answer_refused(&mut self, _: nacre_stick::Status) {}
-
-    /// Nothing is asked of this program about which sticks are there: the shell's question is the reader's (`usbreader.rs`), and this kernel
-    /// has no shell that asks it.
-    pub(super) fn answer_list(&mut self, _: &[nacre_stick::list::Listed], _: bool) {}
-
-    /// And so it is not looked at.
-    pub(super) fn list_wake(&self) -> u64 {
-        NEVER
+    /// Nothing is asked of this program on a stick endpoint (`usbreader.rs`): this kernel has no shell that asks. What is looked at here is
+    /// `REPORT`, whose senders are answered while there is no stick.
+    pub(super) fn answer_stick(&mut self, served: Served, _: &[nacre_stick::list::Listed], _: bool) {
+        if matches!(served, Served::None) {
+            self.refuse();
+        }
     }
 
     /// Answers the senders that are waiting, while no `usbfat` runs.
-    pub(super) fn refuse(&mut self) {
+    fn refuse(&mut self) {
         for _ in 0..LOOKS {
             let Ok(got) = receive(self.endpoint, self.answer, 0, clock()) else {
                 break;
