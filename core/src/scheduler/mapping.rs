@@ -38,8 +38,9 @@
 //! for the last capability to device memory that can be used, every mapping
 //! of that memory anywhere.
 //!
-//! No cursor is kept. A step looks at what is left, so anyone may take the
-//! next: the caller's own thread between its interrupts (`Work::Delete`),
+//! No cursor is kept, but for memory that a hold let go of: only the call that
+//! did waits for its pages (`Deletion::owed`). A step looks at what is left, so
+//! anyone may take the next: the caller's own thread between its interrupts (`Work::Delete`),
 //! another thread of the domain that calls `DELETE` on the slot, a `REVOKE`
 //! that reaches the capability, the end of the domain, a `DESTROY`. A thread
 //! that is stopped in the middle leaves a capability that is being deleted,
@@ -566,6 +567,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // Before the pages can be freed, or the addresses used again, no
             // core may still reach them: owed until `flush_shootdowns`.
             g.unflushed[d] += take as u32;
+            g.owing |= 1 << d;
         }
         if take < mapped {
             return false;
@@ -727,8 +729,8 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         // A later hold may never come: the thread may be stopped (`THREAD_STOP`,
         // or a `DESTROY` of what pays for it alone). So a hold that leaves
-        // work leaves nobody waiting for the next, and no right but to what
-        // is still mapped, as a window for a device too.
+        // work leaves nobody waiting for the next, and no right, except to
+        // what is still mapped, for the domain or for a device.
         if !self.unblock_within(d, slot, allowance) {
             self.tell_deleted(d, slot);
             return false;
