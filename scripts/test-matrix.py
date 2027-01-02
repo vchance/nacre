@@ -20261,9 +20261,14 @@ def joins(b, name):
     return b.ended(b.start("80.0 MiB JOIN"))
 
 
-def join_boot(machine, name, log, timeout, disk, step, kind, script, texts, more_files=None, options=b""):
-    """One boot on `disk`; the problems."""
-    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+def join_boot(machine, name, log, timeout, disk, step, kind, script, texts, more_files=None, options=b"", unread=None):
+    """One boot on `disk`; the problems. `unread`: a sector of it that does not read."""
+    file = disk
+    if unread is not None:
+        with open(f"{disk}.rules", "w") as f:
+            f.write(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{unread}"\nonce = "off"\n')
+        file = f"blkdebug:{disk}.rules:{disk}"
+    virtio = ("disk", file,"virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
     problems = []
     try:
         said = full_nvme_boot(machine, name, log, timeout, kind, [virtio], script, options=options, more_files=more_files)
@@ -20421,6 +20426,10 @@ def full_separate_machines():
                                "the file service, the disk's driver and the machine ended while a partition leaves, and `off`: the move goes "
                                "on by itself, and every file is whole without the partition"),
              runner=run_full_separate_kill, timeout=900),
+        dict(full_nvme_machine("x86-full-shell-separate-unread", "full", "separate-unread",
+                               "a block of a partition that leaves does not read: it waits, the file that has the block is named before the "
+                               "person is asked to give it up, and then it leaves"),
+             runner=run_full_separate_unread, timeout=900),
     ]
 
 
@@ -20602,8 +20611,65 @@ def run_full_separate_kill(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def run_full_separate_unread(machine, name, log, timeout):
+    """A boot that writes the files, and one in which a sector of one of them does not read."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    fill = random.Random(20270105).randbytes(1 << 20)
+    texts = []
+    give_up = "Type GIVE UP: "
+
+    def first(b):
+        b.answered("write keep held", "wrote 5 bytes")
+        b.answered("folder in", "made the folder in")
+        long_line(b, "copy VOLUME-0000:FILL.BIN in/lost", "copied ")
+        b.answered("off", OFF_SAFE)
+
+    def asked(b, called):
+        mark = len(b.output())
+        b.serial(f"separate {called} 2 give-up\r")
+        b.wait(lambda: give_up in b.output()[mark:], "the question of `separate ... give-up`")
+        says(b.output()[mark:], "give-up", "1 blocks of partition 2 do not read. They are in:", "\n  in/lost", "These stay, and give an error where such a block was.")
+
+    def second(b):
+        called = pool_called(b)
+        says(joins(b, called), "join", "partition 3 is part of")
+        b.answered(f"separate {called} 2 give-up", "no block was found that does not read")
+        leaves(b, called)
+        b.until(r"files: a partition that is leaving waits: some of its blocks do not read$")
+        b.answered("parts", "  partition 2   32.0 MiB   leaving: ", "1 blocks do not read")
+        asked(b, called)
+        says(b.ended(b.start("yes")), "a refused give-up", "nothing was changed")
+        b.answered("parts", "  partition 2   32.0 MiB   leaving: ", "1 blocks do not read")
+        asked(b, called)
+        says(b.ended(b.start("GIVE UP")), "give-up", "they are given up, and partition 2 goes on leaving")
+        b.until(HAS_LEFT)
+        b.until(r"root: partition 2 is in no volume any more$")
+        b.answered("show keep", "\nheld")
+        b.answered("write later too", "wrote 4 bytes")
+
+    make_leaving_disk(disk)
+    problems = join_boot(machine, name, log, timeout, disk, "the files", "full", first, texts, more_files={"FILL.BIN": fill})
+    if not problems:
+        with open(disk, "rb") as f:
+            at = f.read().find(fill[8192:12288])
+        first_sector, count = LEAVING_PARTS[2]
+        if at % 512 or not first_sector <= at // 512 < first_sector + count:
+            problems = [f"the file is not in partition 2, but at {at}"]
+    if not problems:
+        problems = join_boot(machine, name, log, timeout, disk, "it does not read", "full", second, texts, unread=at // 512)
+    if not problems:
+        problems = [f"on the host {path} is not what was written" for path, data in {"keep": b"held\n", "later": b"too\n"}.items()
+                    if leaving_host(disk, (3,), "cat", path).stdout != data]
+        if leaving_host(disk, (3,), "cat", "in/lost").returncode == 0:
+            problems.append("on the host in/lost reads, with a block that was given up")
+    if not problems:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
 # A pool with room for thousands of files and the history of them.
-UNDO_POOL = 256 * 1024 * 1024 // 512
+UNDO_POOL =256 * 1024 * 1024 // 512
 
 
 def full_undo_machines():
