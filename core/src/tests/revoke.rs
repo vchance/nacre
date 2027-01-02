@@ -161,6 +161,8 @@ fn ok(outcome: Outcome) -> bool {
 
 fn run(ops: Vec<Op>) {
     let (mut rig, p) = programs(3);
+    // So that a `DELETE` takes several holds to hand up what was derived.
+    rig.scheduler.global().drop_step.1 = 2;
     let mut children: [Option<Child>; 3] = [None; 3];
     let mut revoking: Option<Revoking> = None;
     for op in ops {
@@ -367,6 +369,37 @@ fn chain(rig: &mut Rig, p: usize, slot: u64, n: usize) -> Vec<u64> {
 
 fn signals(rig: &mut Rig, p: usize, slot: u64) -> Outcome {
     rig.call(p, call::SIGNAL, [slot, 0, 0, 0])
+}
+
+/// A `DELETE` hands what was derived from the capability to its parent a
+/// number a hold. Between two holds what was derived works, handed up or not,
+/// and one of each is deleted; at the end the parent has the rest.
+#[test]
+fn a_delete_hands_up_what_was_derived_in_steps() {
+    let (mut rig, p) = programs(2);
+    let middle = chain(&mut rig, p[0], NOTIFY, 1)[0];
+    let (mine, theirs) = (rig.domain(p[0]), rig.domain(p[1]));
+    let derived: Vec<u64> = (0..10).map(|_| rig.scheduler.give(mine, middle, theirs, rights::ALL)).collect();
+    rig.scheduler.global().drop_step = (16, 4);
+    rig.paused = true;
+    assert_eq!(rig.call(p[0], call::DELETE, [middle, 0, 0, 0]), Outcome::Blocked);
+    rig.check();
+    for &slot in &derived {
+        rig.ok(p[1], call::SIGNAL, [slot, 1, 0, 0]);
+    }
+    for slot in [derived[0], derived[9]] {
+        rig.ok(p[1], call::DELETE, [slot, 0, 0, 0]);
+        rig.check();
+    }
+    // Five are left to hand up: four, and the last with the capability itself.
+    assert_eq!(rig.step(p[0]), Outcome::Blocked);
+    rig.check();
+    assert!(rig.object_in(p[0], middle).is_some(), "there until the last hold");
+    assert_eq!(rig.step(p[0]), Outcome::Reply([status::OK, 0, 0]));
+    rig.check();
+    assert!(rig.object_in(p[0], middle).is_none());
+    rig.paused = false;
+    assert_eq!(rig.call(p[0], call::REVOKE, [NOTIFY, 0, 0, 0]), Outcome::Reply([status::OK, 8, 0]));
 }
 
 #[test]

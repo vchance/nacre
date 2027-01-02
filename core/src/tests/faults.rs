@@ -211,6 +211,21 @@ fn a_fault_queues_until_the_handler_receives() {
     s.rig.check();
 }
 
+/// A fault that the handler has taken waits for its reply object, not for the
+/// endpoint: the last capability to that goes, and it is answered all the same.
+#[test]
+fn a_fault_already_taken_is_answered_after_the_endpoint_has_gone() {
+    let mut s = sup();
+    let (_, thread) = s.handled();
+    s.write_fault(thread.t, 0x10);
+    s.receive();
+    s.rig.ok(s.s, call::DELETE, [EP, 0, 0, 0]);
+    s.rig.check();
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    s.rig.check();
+}
+
 #[test]
 fn resume_runs_again_where_the_answer_says_and_only_in_program_memory() {
     let mut s = sup();
