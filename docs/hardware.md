@@ -235,7 +235,10 @@ The kernel `full-desk` is the first desktop (`docs/design-ui.md` 9a to 9c): the 
 partition, **read only**. It writes nothing: no drive, no stick, no firmware variable. Booted in QEMU only (`x86-full-desk-laptop*`, on an emulated
 copy of the laptop's drive layout, at 1280x800, 1920x1080 and 2560x1600), never yet on a real machine. The emulated firmware did not offer 3840x2400, so that size has no boot.
 
-**What does not work:** no USB keyboard (the built-in PS/2 one only), no mouse or touchpad, no network, no USB sticks once it has started, and no
+A second kernel, `full-desk-usb`, adds a USB keyboard and mouse on named ports (`usb-keyboard=`, `usb-mouse=` in `NACRE.CFG`; `docs/design-ui.md`
+9d). It has been booted in QEMU only, and no stick is made of it yet.
+
+**What does not work** in `full-desk`: no USB keyboard (the built-in PS/2 one only), no mouse or touchpad, no network, no USB sticks once it has started, and no
 change to any file. A program starts from the drive only if its file was put there earlier, by a stick that writes the drive: `files` lists what is
 there. A `.wasm` does not start; a compiled `.cwasm` only if `/bin/wasm-run` is on the drive too. "It writes nothing" is meant of a PC: the image
 also holds the virtio disk driver, for a virtual machine's disk. Switching off by the power button may add one to the drive's count of unsafe

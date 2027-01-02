@@ -1093,6 +1093,42 @@ keep their places until the next start: the shell cannot tell a `term` that ende
 What does not fit is the eighth program without `--mem`, and, near 512 MiB free, drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
 shown in a tile. Giving it the tile's size, and more when the tile grows, is the cure; it is not built.
 
+## 9d. Stage 5 as built: a USB mouse
+
+The kernel is `full-desk-usb` (6.2, kernel B): `full-desk` with `xhci`, `usbkbd`, `usbmouse` and their supervisor. The mouse is on the port the options
+name (`usb-mouse=PORT`), the keyboard likewise (`usb-keyboard=`); the built-in PS/2 keyboard works beside them. The code: `user/src/bin/usbmouse.rs`;
+`console/src/pointer.rs` (pure, host-tested and fuzzed: where the pointer is, who hears of it, the arrow); the console's drawing and its `POINTER`
+request, which the mouse's badge alone may send. No kernel ABI, kernel limit or disk format changed, and no rule was loosened. The boot is
+`x86-full-desk-mouse`, in the daily run.
+
+**What the person does and sees.** An arrow appears when the mouse first moves, on the windows' face only. A **press** on a window or on the shell's
+pane gives it the keys. **Dragging a window's title onto another window** swaps the two. **Dragging in a text window or in the pane** marks text,
+which Alt-C copies. A drawn window's program is told of the pointer, in its own pixels, only while it is over its content or held from there. Alt-Tab
+and the keyboard do all they did.
+
+**Count** (6.2, kernel B with `term`): domains root, console, shell, disk driver, files, `desk`, `term`, `usbroot`, `xhci`, `usbkbd`, `usbmouse` and
+five programs: **16 of 16**. Threads (the shares): root 3, console 3, driver 3, files 4, `desk` 3, `term` 2, shell 24, `usbroot` 15, and 4 kept for a
+restart: 61 of 64. So **five programs**, and none of them may start a program of its own. DMA spaces 3 of 8. No fourth `xhci` session (D10) was
+needed: this kernel has no stick and no network adapter, and uses two of the three.
+
+**Changed from the design, and what is left out:**
+
+| What the text said | What is built | Why |
+|---|---|---|
+| `desk` draws the arrow from a page (2.4) | **The console draws it**, over every write of its own, and puts back what it covered from the picture, its own line and the pane's cells | The arrow says where a press goes: the program that decides that is the one that should draw it |
+| The console tells the shell of focus, moves go through it (2.4) | The console decides, as for Alt-Tab (9b) | The shell waits in a read at its prompt |
+| Moving and resizing (stage 4's words) | Moving is swapping two tiles; **there is no resizing** | Windows are tiles, and their sizes follow from their number alone |
+| The order of windows comes from the shell (2.3) | After a swap the console sends `desk` the order, without waiting: a send whose deadline has passed, tried again if `desk` was busy | The console never waits for `desk`, and the shell hears nothing of a drag |
+| The wheel | **None** | The boot protocol has three bytes. Report descriptors are later (9) |
+| A pointer on the text face | None; no marking there | The text face is the way out, and stays the keyboard's |
+| Close by pointer | None | A window goes with its program (9b); ending one stays a typed command |
+| Double press, right button menus | None; the right and middle buttons reach a drawn window's program and do nothing else | |
+| The hand-over and question rules (2.6) | Not built | Stages 6 and 7 |
+
+**Limits.** One mouse. **A receiver that carries both a wireless keyboard and mouse serves only one of the two**: `xhci` opens one session of a
+device at a time. A program that ends as the person presses can leave the press to land on whatever is tiled there then; the line at the top says who
+has the keys. A hang of `desk` does not stop the pointer, and a press then still chooses what the console's own layout says.
+
 ## 10. Questions for the owner
 
 **Answered: the owner accepted the recommended answer to all five on 2027-01-01**, and approved building stages 0 and
