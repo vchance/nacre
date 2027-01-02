@@ -398,8 +398,9 @@ owner runs `nacre-fs` in a Terminal window of their own: it asks for the Mac's p
        diskutil list external physical
        diskutil info /dev/diskN
 
-   Go on only if **all** of these hold: the first command lists exactly one disk, and it is `diskN`; it has two partitions, an EFI one of about 64 MiB named
-   `EFI system partition` or `PEARLBOOT` and one the Mac does not know; and the second says `Whole: Yes`, `Device Location: External`, `Protocol: USB`,
+   Go on only if **all** of these hold: the first command lists exactly one disk, and it is `diskN`; it has two partitions, one of type
+   `EFI` of about 67 MB (its name is `NACRE` on a stick made before 2027-01-02, `PEARLBOOT` on a later one) and one of a type the Mac does not know. The everyday
+   stick is called `NACRE` too, but has no second partition; and the second says `Whole: Yes`, `Device Location: External`, `Protocol: USB`,
    `Removable Media: Removable`, `Virtual: No`. No disk, two disks, or one line different: stop.
 3. Helper: `diskutil unmountDisk /dev/diskN`. Owner: `sudo pearl/tool/nacre-fs mkstick /dev/diskN --device --boot-file pearl/kernel/BOOTX64.EFI`. It must
    **refuse**, with `it holds something a computer boots from (...)`, and name in the brackets `an EFI system partition` and `a Pearl partition`: this is a Pearl stick.
