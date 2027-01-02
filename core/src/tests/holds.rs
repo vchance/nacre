@@ -7,7 +7,7 @@
 //! the hold grows with them (docs/plan-more-programs.md 2.3: no hold may, by
 //! the time the tables grow). The same tests with other sizes:
 //!
-//!     cargo test -p nacre-core --lib holds --features domains-64
+//!     cargo test -p nacre-core --lib tests::holds --features domains-64
 //!
 //! A number is an upper bound and a close one: a count under seven eighths of
 //! it fails too, as a bound nobody reaches says nothing.
@@ -99,6 +99,20 @@ fn destroyed(rig: &mut Rig, p: usize, slot: u64) -> Tally {
     longest(|| assert_eq!(rig.call(p, call::DESTROY, [slot, 0, 0, 0]), Outcome::Reply(OK)))
 }
 
+/// Each test on a thread with a stack large enough to build a scheduler of any
+/// size on, as a debug build does: a test's own thread has 2 MiB.
+macro_rules! on_a_large_stack {
+    ($($(#[$about:meta])* fn $name:ident() $body:block)*) => {$(
+        $(#[$about])*
+        fn $name() {
+            let thread = std::thread::Builder::new().stack_size(64 << 20);
+            let ended = thread.spawn(|| $body).expect("a thread").join();
+            ended.unwrap_or_else(|why| std::panic::resume_unwind(why));
+        }
+    )*};
+}
+
+on_a_large_stack! {
 /// Every call that is not plain IPC takes the lock of every capability table,
 /// each of which may have to wait for a message in progress; and looks at
 /// every thread for what is pending and at every domain for what is unmapped.
@@ -221,7 +235,9 @@ fn a_call_while_a_fault_waits() {
     row("a fault waits: threads", did.threads, (D - 2) * S * T + 24 * T);
 }
 
-/// The end of a domain that has every thread there is, each of them waiting.
+/// The end of a domain that has every thread there is, each of them waiting:
+/// each that goes looks at every other three times, for whose calls it took,
+/// who owes its account time, and who waits for it to stop.
 #[test]
 fn the_end_of_a_domain_of_many_threads() {
     let (mut rig, p) = one();
@@ -234,7 +250,7 @@ fn the_end_of_a_domain_of_many_threads() {
         assert_eq!(rig.call(t, call::WAIT, [9, 0, 0, NEVER]), Outcome::Blocked);
     }
     let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_END, [child, 0, 0, 0]), Outcome::Reply(OK)));
-    row("a domain's end: threads", did.threads, T * T);
+    row("a domain's end: threads", did.threads, 3 * T * T + 40 * T);
 }
 
 /// Everybody who waits on a notification is woken in the hold that destroys it.
@@ -373,4 +389,5 @@ fn a_queue_of_every_thread() {
     }
     let (did, _) = watch(|| queue.insert(entry(T - 2, 1)));
     row("a timer queue: entries", did.links, 2 * T);
+}
 }

@@ -379,6 +379,21 @@ impl fmt::Display for ExitDetail<'_> {
     }
 }
 
+/// Whose use of the tables a `slots:` line says: the first program on the
+/// budget, or the budget's number.
+#[cfg(feature = "slots-report")]
+struct Whose(Option<Name>, usize);
+
+#[cfg(feature = "slots-report")]
+impl fmt::Display for Whose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(name) => write!(f, "{name}"),
+            None => write!(f, "budget {}", self.1),
+        }
+    }
+}
+
 // The system-call interface: numbers, status codes and message encoding,
 // shared with the `user` library through the `abi` crate.
 pub use abi::{MAX_ACCEPT, NO_SLOT, NO_SLOTS, NONE, call, domain, info, kind, status};
@@ -3725,18 +3740,13 @@ impl<H: Host> Locked<'_, '_, H> {
     fn say_slots(&self) {
         use crate::object::slots;
         self.g.objects.report_slots(|name, index, most, total| {
-            let one = |t| (slots::of(most, t), slots::of(total, t));
+            let one = |t| (slots::of(most.tables, t), slots::of(total, t));
             let (d, th, dma) = (one(Table::Domains), one(Table::Threads), one(Table::Dma));
-            match name {
-                Some(name) => self.s.log(format_args!(
-                    "slots: {name}: at most domains {}/{}, threads {}/{}, dma {}/{}",
-                    d.0, d.1, th.0, th.1, dma.0, dma.1
-                )),
-                None => self.s.log(format_args!(
-                    "slots: budget {index}: at most domains {}/{}, threads {}/{}, dma {}/{}",
-                    d.0, d.1, th.0, th.1, dma.0, dma.1
-                )),
-            }
+            let [endpoints, notifications, replies, pagers] = most.pools;
+            self.s.log(format_args!(
+                "slots: {}: at most domains {}/{}, threads {}/{}, dma {}/{}, endpoints {endpoints}, notifications {notifications}, replies {replies}, pagers {pagers}",
+                Whose(name, index), d.0, d.1, th.0, th.1, dma.0, dma.1
+            ));
         });
     }
 

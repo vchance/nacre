@@ -633,16 +633,34 @@ struct Entry<A: Arch> {
     lock: SpinLock<()>,
 }
 
-/// A budget's use of the fixed tables, at most: lane by lane, of its `total`.
+/// What a budget uses of what it does not pay for in pages.
+#[cfg(feature = "slots-report")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Use {
+    /// Of the scheduler's fixed tables: a word of counts (`slots`).
+    pub tables: u32,
+    /// Endpoints, notifications, reply objects and pager places.
+    pub pools: [u16; 4],
+}
+
+/// Which of `Use::pools` a pager place is in.
+#[cfg(feature = "slots-report")]
+pub const PAGER_POOL: usize = 3;
+
+/// A budget's use of the fixed tables and pools, at most.
 #[cfg(feature = "slots-report")]
 #[derive(Clone, Copy)]
 struct Peak {
     id: ObjectId,
     name: Option<crate::name::Name>,
     total: u32,
-    most: u32,
+    /// What it has of the pools now.
+    pools: [u16; 4],
+    most: Use,
     /// What `most` was when the row was last said.
-    said: u32,
+    said: Option<Use>,
+    /// The budget is gone: once said, the row is another's.
+    gone: bool,
 }
 
 /// `default_share` that copies the parent's counts and takes none.
@@ -1121,6 +1139,16 @@ impl<A: Arch> Objects<A> {
                 // else reads or writes the place; it is not filled again until
                 // the lock is let go.
                 let entry = unsafe { (*chunk.places[slot].get()).assume_init_read() };
+                #[cfg(feature = "slots-report")]
+                {
+                    self.note_object(owner, entry.object.ipc().0, false);
+                    if matches!(entry.object, Object::Budget { .. }) {
+                        let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
+                        for row in rows.iter_mut().flatten().filter(|row| row.id == id) {
+                            row.gone = true;
+                        }
+                    }
+                }
                 let emptied = chunk.occupied.load(Acquire) == 0;
                 if emptied {
                     if let Some(budget) = owner {
@@ -1739,33 +1767,75 @@ impl<A: Arch> Objects<A> {
             return;
         };
         let used = (account.slots_total & slots::MASK) - (account.slots_left & slots::MASK);
+        self.with_peak(budget, |row| {
+            row.total = account.slots_total & slots::MASK;
+            row.name = row.name.or(name);
+            let most = row.most.tables;
+            for lane in 0..3 {
+                let (a, b) = (most >> (8 * lane) & 0xff, used >> (8 * lane) & 0xff);
+                row.most.tables = row.most.tables & !(0xff << (8 * lane)) | a.max(b) << (8 * lane);
+            }
+        });
+    }
+
+    /// `budget`'s row, or a new one; nothing if every row is in use.
+    #[cfg(feature = "slots-report")]
+    fn with_peak(&self, budget: ObjectId, change: impl FnOnce(&mut Peak)) {
         let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
         let at = rows
             .iter()
             .position(|r| r.is_some_and(|r| r.id == budget))
-            .or_else(|| rows.iter().position(Option::is_none));
+            .or_else(|| rows.iter().position(|r| r.is_none_or(|r| r.gone && r.said == Some(r.most))));
         let Some(at) = at else { return };
-        let mut row = rows[at].unwrap_or(Peak { id: budget, name: None, total: 0, most: 0, said: u32::MAX });
-        row.total = account.slots_total & slots::MASK;
-        row.name = row.name.or(name);
-        for lane in 0..3 {
-            let (a, b) = (row.most >> (8 * lane) & 0xff, used >> (8 * lane) & 0xff);
-            row.most = row.most & !(0xff << (8 * lane)) | a.max(b) << (8 * lane);
-        }
+        let mut row = rows[at].filter(|r| r.id == budget).unwrap_or(Peak {
+            id: budget,
+            name: None,
+            total: 0,
+            pools: [0; 4],
+            most: Use::default(),
+            said: None,
+            gone: false,
+        });
+        change(&mut row);
         rows[at] = Some(row);
     }
 
-    /// Calls `say` for each budget whose use of the fixed tables at most has
-    /// changed since it was last said: its name, and `most` and `total` as
-    /// words of counts (`slots`).
+    /// Notes that `budget` has one more (`made`) or one fewer of pool `pool`
+    /// of `Use::pools`.
     #[cfg(feature = "slots-report")]
-    pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, u32, u32)) {
+    pub fn note_pool(&self, budget: ObjectId, pool: usize, made: bool) {
+        self.with_peak(budget, |row| {
+            let now = &mut row.pools[pool];
+            *now = if made { *now + 1 } else { now.saturating_sub(1) };
+            row.most.pools[pool] = row.most.pools[pool].max(*now);
+        });
+    }
+
+    /// Notes that `object` was made or is gone, if its kind is in a pool.
+    #[cfg(feature = "slots-report")]
+    fn note_object(&self, owner: Option<ObjectId>, kind: Kind, made: bool) {
+        let pool = match kind {
+            Kind::Endpoint => 0,
+            Kind::Notification => 1,
+            Kind::Reply => 2,
+            _ => return,
+        };
+        if let Some(budget) = owner {
+            self.note_pool(budget, pool, made);
+        }
+    }
+
+    /// Calls `say` for each budget whose use of the fixed tables and pools at
+    /// most has changed since it was last said: its name, what it used, and
+    /// its share of the tables as a word of counts (`slots`).
+    #[cfg(feature = "slots-report")]
+    pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, Use, u32)) {
         // Said with the lock let go: saying takes locks of lower rank.
         let mut changed = [None; 32];
         {
             let mut rows = self.peaks.lock_rank(rank::BUDGET | 1);
-            for (row, slot) in rows.iter_mut().flatten().filter(|row| row.said != row.most).zip(changed.iter_mut()) {
-                row.said = row.most;
+            for (row, slot) in rows.iter_mut().flatten().filter(|row| row.said != Some(row.most)).zip(changed.iter_mut()) {
+                row.said = Some(row.most);
                 *slot = Some((row.name, row.id.index(), row.most, row.total));
             }
         }
@@ -1819,6 +1889,8 @@ impl<A: Arch> Objects<A> {
         let chunk = self.chunk(number).expect("chunk just found");
         let slot = chunk.occupied.load(Acquire).trailing_ones() as usize;
         assert!(slot < PER_CHUNK, "a chunk with room is full");
+        #[cfg(feature = "slots-report")]
+        self.note_object(owner, object.ipc().0, true);
         let generation = self.new_generation();
         let entry = Entry {
             object,
