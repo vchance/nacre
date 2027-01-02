@@ -4,8 +4,8 @@
 
 use console::draw::{Canvas, Rect};
 use console::space::{
-    Arrow, At, Did, FAINTEST, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, child, draw, enlarged,
-    text_scale,
+    Arrow, At, Did, FAINTEST, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, changed, child, draw,
+    enlarged, redraw, text_scale,
 };
 use font::Layout;
 use proptest::prelude::*;
@@ -365,6 +365,20 @@ fn words_on_glass_can_be_read_whatever_lies_under_it() {
 }
 
 #[test]
+fn an_arrow_draws_little() {
+    let space = made(6, &[vec![0], vec![0, 1]], 2);
+    let size = (1280, 684);
+    let places = Places::of(&space, size.0, size.1, 1);
+    let same = changed((&space, Some(At::Slab(0))), (&space, Some(At::Slab(0))), size, 1);
+    assert!(same.is_none());
+    for arrow in [Arrow::Right, Arrow::Up, Arrow::Down] {
+        let at = space.moved(Some(At::Slab(0)), arrow, &places);
+        let pixels = changed((&space, Some(At::Slab(0))), (&space, at), size, 1).pixels();
+        assert!(pixels > 0 && pixels * 3 < size.0 * size.1, "{arrow:?}: {pixels}");
+    }
+}
+
+#[test]
 fn glass_lets_what_is_under_it_through() {
     let mut pixels = vec![0x0020_4060; 100 * 3];
     let mut canvas = Canvas::new(&mut pixels, 100, 3, Layout::Bgr).unwrap();
@@ -412,6 +426,61 @@ proptest! {
             next += 1;
         }
         prop_assert_eq!(seen.len(), want.len());
+    }
+
+    /// Drawing only what changed gives the picture that drawing all of it
+    /// does, whatever changed: where the person is, the names, a pane that is
+    /// lifted, runs and programs that come and go.
+    #[test]
+    fn only_what_changed_is_drawn_and_nothing_is_missed(
+        sizes in sizes(),
+        steps in proptest::collection::vec(
+            (
+                (1usize..14, proptest::collection::vec(proptest::collection::vec(0u64..6, 1..4), 0..5), 0usize..5),
+                // What is another than in the step before.
+                0usize..6,
+                0usize..4,
+                0u64..6,
+            ),
+            1..6,
+        ),
+    ) {
+        let (width, height, dot) = sizes;
+        let layout = Layout::Bgr;
+        let mut pixels = vec![0; width * height];
+        let mut parts = steps[0].0.clone();
+        let mut named: Vec<(u64, usize)> = Vec::new();
+        let (mut before, mut was) = (Space::new(), None);
+        draw(&mut Canvas::new(&mut pixels, width, height, layout).unwrap(), &before, was, dot);
+        for (other, what, arrow, slab) in steps {
+            match what {
+                0 => parts = other,
+                1 => parts.1 = other.1,
+                2 => named.push((slab, arrow + 1)),
+                _ => {}
+            }
+            let mut space = made(parts.0, &parts.1, parts.2);
+            for &(slab, count) in &named {
+                let mut names = Names::new();
+                (0..count).for_each(|n| names.add(&[b'a' + n as u8; 5], n == 1, (n == 2).then_some((Did::Made, 1))));
+                space.listing(slab, if count == 4 { Listing::Silent } else { Listing::There(names) });
+            }
+            let places = Places::of(&space, width, height, dot);
+            let mut at = space.settle(was, &places);
+            if what > 2 {
+                at = space.moved(at, ARROWS[arrow], &places);
+            }
+            if what == 5 && let Some(At::Pane { slab, run }) = at {
+                space.lift(slab, run, if arrow == 0 { Listing::Waiting } else { Listing::WasNot });
+            }
+            let damage = changed((&before, was), (&space, at), (width, height), dot);
+            redraw(&mut Canvas::new(&mut pixels, width, height, layout).unwrap(), &space, at, dot, &damage);
+            let mut wanted = vec![0; width * height];
+            draw(&mut Canvas::new(&mut wanted, width, height, layout).unwrap(), &space, at, dot);
+            let wrong = pixels.iter().zip(&wanted).position(|(one, other)| one != other);
+            prop_assert_eq!(wrong.map(|n| (n % width, n / width)), None, "{:?}", damage.rects());
+            (before, was) = (space, at);
+        }
     }
 
     #[test]

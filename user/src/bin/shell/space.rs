@@ -18,9 +18,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, Release, SeqCst}, fence};
 
-use console::draw::{Canvas, Rect};
-use console::picture::{self, BEAT_AT, COUNT_AT, FRAME_AT, HEADER, RECTS_AT};
-use console::space::{Arrow, At, Did, How, Listing, Names, Places, SLABS, Space, child, draw, enlarged};
+use console::draw::Canvas;
+use console::picture::{self, BEAT_AT, COUNT_AT, Damage, FRAME_AT, HEADER, RECTS, RECTS_AT};
+use console::space::{Arrow, At, Did, How, Listing, Names, Places, SLABS, Space, changed, child, enlarged, redraw};
 use console::window::{Event, PAGE, Receiver, Reply, Request};
 use nacre_files::proto::{ROOT_HANDLE, kind, status};
 use nacre_files::undo::{Line, What};
@@ -92,6 +92,7 @@ static WANTED: AtomicU32 = AtomicU32::new(0);
 static SEEN: AtomicU32 = AtomicU32::new(0);
 /// Microseconds the last drawing took, and the pixels it blended.
 static TOOK: AtomicU64 = AtomicU64::new(0);
+static DREW: AtomicU64 = AtomicU64::new(0);
 static MIXED: AtomicU64 = AtomicU64::new(0);
 
 /// The state of the pool before a run: a commit's number, which means that
@@ -186,7 +187,7 @@ impl Shared {
 }
 
 /// The drawing thread's alone; some tens of KiB, so not on its stack.
-static SPACE: Mutex<Space> = Mutex::new(Space::new());
+static SPACES: Mutex<[Space; 2]> = Mutex::new([const { Space::new() }; 2]);
 
 /// Runs `f` with what the threads share, and has both look at it again; not at
 /// all where there is no space.
@@ -271,11 +272,11 @@ pub fn remembered(
     });
 }
 
-/// For `stats`: microseconds of the last drawing and the pixels it blended,
-/// if there was one.
-pub fn drawn() -> Option<(u64, u64)> {
+/// For `stats`: microseconds of the last drawing, the pixels it drew and those
+/// it blended, if there was one.
+pub fn drawn() -> Option<[u64; 3]> {
     let took = TOOK.load(Relaxed);
-    (took != 0).then(|| (took, MIXED.load(Relaxed)))
+    (took != 0).then(|| [took, DREW.load(Relaxed), MIXED.load(Relaxed)])
 }
 
 // The reading thread.
@@ -558,8 +559,8 @@ impl Picture {
         let _ = delete(self.memory);
     }
 
-    /// Draws `space` and says so in the header.
-    fn draw(&mut self, space: &Space, at: Option<At>, layout: font::Layout, dot: usize) {
+    /// Draws `damage` of `space`, and says in the header what it is.
+    fn draw(&mut self, space: &Space, at: Option<At>, layout: font::Layout, dot: usize, damage: &Damage) {
         let started = clock();
         // SAFETY: the pixels after the header's page, mapped writable and
         // this thread's alone to write, as long as there is a `Picture`.
@@ -569,15 +570,22 @@ impl Picture {
         let Some(mut canvas) = Canvas::new(pixels, self.width, self.height, layout) else {
             return;
         };
-        draw(&mut canvas, space, at, dot);
+        redraw(&mut canvas, space, at, dot, damage);
         MIXED.store(canvas.blended() as u64, Relaxed);
-        let whole = Rect::new(0, 0, self.width, self.height);
-        for (n, value) in [whole.x, whole.y, whole.width, whole.height].into_iter().enumerate() {
-            word(RECTS_AT + n * 4, value as u32);
+        DREW.store(damage.pixels() as u64, Relaxed);
+        // The console may be reading the rectangles of the frame before: it
+        // sees by this number that they change (`picture::is_settled`).
+        word(COUNT_AT, RECTS as u32 + 1);
+        fence(SeqCst);
+        for (n, rect) in damage.rects().iter().enumerate() {
+            for (m, value) in [rect.x, rect.y, rect.width, rect.height].into_iter().enumerate() {
+                word(RECTS_AT + n * 16 + m * 4, value as u32);
+            }
         }
-        word(COUNT_AT, 1);
+        fence(SeqCst);
+        word(COUNT_AT, damage.rects().len() as u32);
         self.frame += 1;
-        // The pixels and the rectangle are there before the number says so.
+        // The pixels and the rectangles are there before the number says so.
         fence(SeqCst);
         counter(FRAME_AT).store(self.frame, Release);
         TOOK.store((clock().saturating_sub(started) / 1000).max(1), Relaxed);
@@ -716,12 +724,18 @@ enum Act {
     /// Leaves the space, which puts the pane back, also where they are here
     /// again before that was seen.
     Leave,
+    /// The test build's: from now on everything is drawn each time, as it was
+    /// before only changes were, or no longer. For comparing the two.
+    #[cfg(feature = "desk-test")]
+    Whole,
 }
 
 /// What a key does, if it does anything.
 fn act(key: &[u8]) -> Option<Act> {
     Some(match key {
         b"\r" | b"\n" => Act::Lift,
+        #[cfg(feature = "desk-test")]
+        b"w" => Act::Whole,
         [0x1b, b'[' | b'O', b'A'] => Act::Go(Arrow::Up),
         [0x1b, b'[' | b'O', b'B'] => Act::Go(Arrow::Down),
         [0x1b, b'[' | b'O', b'C'] => Act::Go(Arrow::Right),
@@ -773,6 +787,11 @@ extern "C" fn drawer(packed: usize) -> ! {
     let mut at = None;
     // The pane that is lifted: always the one the person is at.
     let mut lifted = None;
+    // Which of the two spaces was drawn last, and whether all of it is drawn
+    // each time, as the test build can be told to.
+    let mut last = 0;
+    #[cfg_attr(not(feature = "desk-test"), allow(unused_mut))]
+    let mut whole = false;
     let (mut shown, mut beat, mut again) = (false, 0, false);
     loop {
         let until = if shown { beat } else { NEVER };
@@ -864,11 +883,16 @@ extern "C" fn drawer(packed: usize) -> ! {
             SEEN.store(0, SeqCst);
             continue;
         };
-        let drawn = SPACE.with_first_bit(note, |space| {
+        let drawn = SPACES.with_first_bit(note, |spaces| {
             let other = FRESH.swap(0, SeqCst) != 0 || fresh;
+            // What is put together anew is so beside what was drawn last, to
+            // be compared with it.
+            let mut next = last;
             if other {
-                SHARED.with_first_bit(note, |shared| build(space, shared, &mut numbers));
+                next = 1 - last;
+                SHARED.with_first_bit(note, |shared| build(&mut spaces[next], shared, &mut numbers));
             }
+            let space = &spaces[next];
             let places = Places::of(space, picture.width, picture.height, *dot);
             let (was, was_lifted) = (at, lifted);
             at = space.settle(at, &places);
@@ -881,6 +905,11 @@ extern "C" fn drawer(packed: usize) -> ! {
                     Act::Lift => true,
                     Act::Leave => {
                         lifted = None;
+                        false
+                    }
+                    #[cfg(feature = "desk-test")]
+                    Act::Whole => {
+                        whole = !whole;
                         false
                     }
                     Act::Press(x, y) => {
@@ -900,24 +929,28 @@ extern "C" fn drawer(packed: usize) -> ! {
             lifted = lifted.filter(|_| lifted == at);
             if lifted != was_lifted {
                 let lift = match lifted {
-                    Some(At::Pane { slab, run }) => numbers.path(slab).map(|folder| (slab, Lift { folder, run, found: Found::Waiting })),
+                    Some(At::Pane { slab, run }) => numbers.path(slab).map(|folder| Lift { folder, run, found: Found::Waiting }),
                     _ => None,
                 };
-                match &lift {
-                    Some((slab, lift)) => {
-                        space.lift(*slab, lift.run, Listing::Waiting);
-                    }
-                    None => space.put_back(),
-                }
-                SHARED.with_first_bit(note, |shared| shared.lift = lift.map(|(_, lift)| lift));
+                next = 1 - last;
+                SHARED.with_first_bit(note, |shared| {
+                    shared.lift = lift;
+                    build(&mut spaces[next], shared, &mut numbers);
+                });
                 WANTED.store(1, SeqCst);
                 let _ = signal(TELLS.load(SeqCst));
             }
-            let draw = other || at != was || lifted != was_lifted;
-            if draw {
-                picture.draw(space, at, layout, *dot);
+            let size = (picture.width, picture.height);
+            let damage = match fresh || whole {
+                true if fresh || next != last || at != was => Damage::whole(size.0, size.1),
+                true => Damage::NONE,
+                false => changed((&spaces[last], was), (&spaces[next], at), size, *dot),
+            };
+            last = next;
+            if !damage.is_none() {
+                picture.draw(&spaces[next], at, layout, *dot, &damage);
             }
-            draw
+            !damage.is_none()
         });
         let now = clock();
         if now >= beat {

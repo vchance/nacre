@@ -8,7 +8,7 @@ use common::invariants::picture;
 use console::bar::{COLUMNS, COPIED, Face, NO_ANSWER, compose, height, keys};
 use console::clipboard::{ANSWER, Clipboard, KEPT, MOST};
 use console::draw::{Canvas, Rect, mark, still};
-use console::picture::{Alive, HEADER, RECTS, READ, SILENT, Header, bytes, is_recent};
+use console::picture::{Alive, Damage, HEADER, RECTS, RECTS_AT, READ, SILENT, Header, bytes, is_recent, is_settled};
 use font::Layout;
 use proptest::prelude::*;
 
@@ -170,6 +170,57 @@ fn a_list_that_says_too_much_is_the_whole_picture_once() {
     assert_eq!(Header::parse(&huge, 100, 50).rects(), whole);
     let overlapping = header(2, &[[0, 0, 100, 40], [0, 0, 100, 40]]);
     assert_eq!(Header::parse(&overlapping, 100, 50).rects(), whole);
+}
+
+#[test]
+fn a_frame_that_was_missed_is_the_whole_picture() {
+    let (small, whole) = (Rect::new(2, 3, 4, 5), Rect::new(0, 0, 100, 50));
+    let newest = Header::parse(&header(1, &[[2, 3, 4, 5]]), 100, 50);
+    let after = |seen| {
+        let mut damage = Damage::NONE;
+        damage.add(Rect::new(60, 20, 1, 1));
+        damage.follow(&newest, seen, 100, 50);
+        damage.rects().to_vec()
+    };
+    // The newest is frame 9: seen already, the next one, and one missed.
+    assert_eq!(after(9), [Rect::new(60, 20, 1, 1)]);
+    assert_eq!(after(8), [Rect::new(60, 20, 1, 1), small]);
+    assert_eq!(after(7), [whole]);
+    assert_eq!(after(10), [whole]);
+}
+
+#[test]
+fn rectangles_that_are_being_written_are_not_taken() {
+    let before = header(1, &[[2, 3, 4, 5]]);
+    let again = |raw: &[u8; READ]| <[u8; RECTS_AT]>::try_from(&raw[..RECTS_AT]).unwrap();
+    assert!(is_settled(&before, &again(&before)));
+    // The program has begun the next frame, and then is done with it.
+    assert!(!is_settled(&before, &again(&header(RECTS as u32 + 1, &[]))));
+    let mut next = before;
+    next[8] += 1;
+    assert!(!is_settled(&before, &again(&next)));
+    // That the beat moved says nothing.
+    let mut alive = before;
+    alive[0] += 1;
+    assert!(is_settled(&before, &again(&alive)));
+}
+
+proptest! {
+    #[test]
+    fn what_changed_holds_all_of_it(
+        rects in proptest::collection::vec((0usize..60, 0usize..60, 0usize..9, 0usize..9), 0..120),
+    ) {
+        let mut damage = Damage::NONE;
+        for &(x, y, width, height) in &rects {
+            damage.add(Rect::new(x, y, width, height));
+        }
+        prop_assert!(damage.rects().len() <= RECTS);
+        for (x, y) in (0..70).flat_map(|x| (0..70).map(move |y| (x, y))) {
+            let holds = |r: Rect| r.intersection(Rect::new(x, y, 1, 1)).is_some();
+            let wanted = rects.iter().any(|&(x, y, width, height)| holds(Rect::new(x, y, width, height)));
+            prop_assert!(!wanted || damage.rects().iter().any(|&r| holds(r)), "{x} {y}");
+        }
+    }
 }
 
 #[test]

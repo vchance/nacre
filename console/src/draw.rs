@@ -121,6 +121,11 @@ impl<'a> Canvas<'a> {
         self.clip = Rect::new(0, 0, self.width, self.height);
     }
 
+    /// Whether any of `rect` would be drawn.
+    pub fn sees(&self, rect: Rect) -> bool {
+        rect.intersection(self.clip).is_some()
+    }
+
     /// Writes pixels that are already as the screen keeps them, along a line
     /// from `x`, `y`.
     pub fn blit(&mut self, x: usize, y: usize, pixels: &[u32]) {
@@ -163,6 +168,9 @@ impl<'a> Canvas<'a> {
     pub fn text(&mut self, x: usize, y: usize, text: &str, scale: usize, rgb: u32) {
         for (n, byte) in text.bytes().enumerate() {
             let left = x + n * font::WIDTH * scale;
+            if !self.sees(Rect::new(left, y, font::WIDTH * scale, font::HEIGHT * scale)) {
+                continue;
+            }
             for dot_row in 0..font::HEIGHT {
                 let dots = font::row(byte, dot_row);
                 for dot in 0..font::WIDTH {

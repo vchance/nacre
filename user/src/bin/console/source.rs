@@ -4,9 +4,11 @@
 //! reached only by guarded copies, its header is checked by
 //! `console::picture`, and nothing is decided from a pixel.
 
+use core::sync::atomic::{Ordering::SeqCst, fence};
+
 use console::bar;
 use console::draw::Rect;
-use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
+use console::picture::{self, Alive, COUNT_AT, Damage, HEADER, Header, READ, RECTS, RECTS_AT};
 use console::render::{Format, Surface};
 use console::space::read_enlarged;
 use user::mapping::Spot;
@@ -63,6 +65,14 @@ pub struct Source {
     alive: Alive,
     frame: u64,
     work: Work,
+    /// What changed in frames that came while `work` was copied: copied after
+    /// it, and never in its place, so that a program that changes its picture
+    /// all the time does not keep the copy at the top of it.
+    pending: Damage,
+    /// Nanoseconds spent on `work` and the pixels of the screen written.
+    spent: [u64; 2],
+    /// The same of the last that was done, in microseconds.
+    pub last: [u64; 2],
     /// The copy under way is of the whole picture, and the time spent on it.
     whole: Option<u64>,
     /// Microseconds the last copy of the whole picture took.
@@ -80,6 +90,9 @@ impl Source {
             alive: Alive::new(0, 0),
             frame: 0,
             work: Work::default(),
+            pending: Damage::NONE,
+            spent: [0; 2],
+            last: [0; 2],
             whole: None,
             took: 0,
         }
@@ -127,15 +140,29 @@ impl Source {
     /// Stops the copy under way.
     pub fn rest(&mut self) {
         self.work = Work::default();
+        self.pending = Damage::NONE;
         self.whole = None;
     }
 
     fn header(&self) -> Option<Header> {
         self.memory?;
         let mut raw = [0; READ];
-        // SAFETY: the picture is mapped there, longer than the header is
-        // read, or gone, which the copy answers; `raw` is this program's own.
-        unsafe { guarded::copy_in(self.at.here() as *const u8, &mut raw) }.ok()?;
+        // The program may be writing it. One that always is has all of its
+        // picture copied.
+        for _ in 0..3 {
+            let mut again = [0; RECTS_AT];
+            // SAFETY: the picture is mapped there, longer than the header is
+            // read, or gone, which the copy answers; `raw` is this program's
+            // own.
+            unsafe { guarded::copy_in(self.at.here() as *const u8, &mut raw) }.ok()?;
+            fence(SeqCst);
+            // SAFETY: the same, and less of it, into `again`.
+            unsafe { guarded::copy_in(self.at.here() as *const u8, &mut again) }.ok()?;
+            if picture::is_settled(&raw, &again) {
+                return Some(Header::parse(&raw, self.width, self.height));
+            }
+        }
+        raw[COUNT_AT..COUNT_AT + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         Some(Header::parse(&raw, self.width, self.height))
     }
 
@@ -147,6 +174,7 @@ impl Source {
         };
         self.alive = Alive::new(header.beat, now);
         self.frame = header.frame;
+        self.pending = Damage::NONE;
         self.again(self.height);
         self.whole = Some(0);
         true
@@ -155,6 +183,7 @@ impl Source {
     /// Has the first `height` lines copied again.
     pub fn again(&mut self, height: usize) {
         self.work = Work::of(&[Rect::new(0, 0, self.width, height)]);
+        self.spent = [0; 2];
         self.whole = None;
     }
 
@@ -182,25 +211,19 @@ impl Source {
     /// nanoseconds.
     pub fn piece(&mut self, format: &Format, width: usize, limit: usize, most: u64) -> Step {
         let started = clock();
+        // Also while a frame is copied, so that none is missed for that.
+        let Some(header) = self.header() else {
+            return Step::Gone;
+        };
+        let alive = self.alive.seen(header.beat, started);
+        self.pending.follow(&header, self.frame, self.width, self.height);
+        self.frame = header.frame;
         if self.work.is_done() {
-            let Some(header) = self.header() else {
-                return Step::Gone;
-            };
-            if !self.alive.seen(header.beat, started) {
+            if !alive {
                 return Step::Gone;
             }
-            if header.frame == self.frame {
-                return Step::Idle;
-            }
-            // The header names the newest frame's rectangles only: after a
-            // frame that was missed the whole picture is copied.
-            let next = header.frame == self.frame.wrapping_add(1);
-            self.frame = header.frame;
-            self.work = if next {
-                Work::of(header.rects())
-            } else {
-                Work::of(&[Rect::new(0, 0, self.width, self.height)])
-            };
+            self.work = Work::of(core::mem::replace(&mut self.pending, Damage::NONE).rects());
+            self.spent = [0; 2];
             if self.work.is_done() {
                 return Step::Idle;
             }
@@ -232,18 +255,22 @@ impl Source {
                     Framebuffer(0).write(at, &pixels[..count * by]);
                 }
             }
+            self.spent[1] += (rect.width * by * by) as u64;
             self.work.line += 1;
             if self.work.line >= rect.height {
                 self.work.next += 1;
                 self.work.line = 0;
             }
         }
+        let took = clock().saturating_sub(started);
+        self.spent[0] += took;
         if let Some(spent) = &mut self.whole {
-            *spent += clock().saturating_sub(started);
+            *spent += took;
         }
         if !self.work.is_done() {
             return Step::More;
         }
+        self.last = [(self.spent[0] / 1000).max(1), self.spent[1]];
         if let Some(spent) = self.whole.take() {
             self.took = (spent / 1000).max(1);
         }

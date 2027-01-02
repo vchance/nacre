@@ -167,6 +167,10 @@ impl Desk {
         let damage = if self.marked { damage.union(mark(&mut canvas)) } else { damage };
         // The still picture is drawn whole.
         let damage = if count == 0 { Rect::new(0, 0, self.width, self.height) } else { damage };
+        // Whoever reads the rectangle while it is written sees that
+        // (`picture::is_settled`).
+        word(COUNT_AT, picture::RECTS + 1);
+        fence(SeqCst);
         for (n, value) in [damage.x, damage.y, damage.width, damage.height].into_iter().enumerate() {
             word(RECTS_AT + n * 4, value);
         }

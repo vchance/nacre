@@ -8,6 +8,7 @@ use core::fmt::Write;
 
 use super::{At, How, Line, List, Listing, More, PROGRAMS, Program, Row, SLABS, Slab, Space};
 use crate::draw::{Canvas, Rect};
+use crate::picture::Damage;
 
 // The sizes below are in dots of the font.
 
@@ -37,6 +38,10 @@ const EDGE: usize = 7;
 /// The slab's own side, seen under its face.
 const SIDE: usize = 4;
 const ROUND: usize = 7;
+/// How round a thread's corners are.
+const BEND: usize = 6;
+/// Where the line over the slabs is.
+const HEADLINE: usize = 8;
 /// How far a shadow falls.
 const SHADOW: usize = 10;
 /// The height of a title in large letters, and of one in small.
@@ -218,6 +223,17 @@ impl Places {
             wide.saturating_sub((GAP + MARGIN) * self.dot),
             high.copied().unwrap_or(0),
         )
+    }
+
+    /// The same with what falls beside it.
+    fn slab_with_shadow(&self, index: usize) -> Rect {
+        let (slab, far) = (self.slab(index), SHADOW * self.dot);
+        Rect { width: slab.width + far, height: slab.height + far, ..slab }
+    }
+
+    /// Where the line under everything is.
+    fn foot(&self) -> usize {
+        self.height.saturating_sub((FOOT - 4) * self.dot)
     }
 
     /// Slab `index` with `panes` of them on it.
@@ -518,7 +534,7 @@ impl Pen<'_, '_> {
     /// A line `thick` wide along `points`, each level with or under the one
     /// before, with its corners round.
     fn path(&mut self, points: &[Point], thick: usize, colour: u32) {
-        let (thick, most) = (thick as isize, (6 * self.dot) as isize);
+        let (thick, most) = (thick as isize, (BEND * self.dot) as isize);
         let way = |a: Point, b: Point| ((b.0 - a.0).signum(), (b.1 - a.1).signum());
         let long = |a: Point, b: Point| (b.0 - a.0).abs() + (b.1 - a.1).abs();
         let round = |n: usize| match (n.checked_sub(1).map(|before| points[before]), points.get(n + 1)) {
@@ -565,13 +581,93 @@ impl Pen<'_, '_> {
 /// frame round `at`.
 pub fn draw(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, dot: usize) {
     let (width, height) = canvas.size();
+    redraw(canvas, space, at, dot, &Damage::whole(width, height));
+}
+
+/// As [`draw`], but for what is outside `damage`, which is left as it is.
+/// Each of its rectangles is drawn from the ground up, so that glass never
+/// lies on what was there before.
+pub fn redraw(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, dot: usize, damage: &Damage) {
+    let (width, height) = canvas.size();
     let places = Places::of(space, width, height, dot);
-    let dot = places.dot;
     let at = space.settle(at, &places);
-    for y in 0..height {
-        canvas.fill(Rect::new(0, y, width, 1), mix(GROUND.0, GROUND.1, y, height));
+    for &rect in damage.rects() {
+        canvas.clip(rect);
+        paint(canvas, space, at, &places);
     }
-    let pen = &mut Pen { canvas, dot };
+    canvas.unclip();
+}
+
+/// What is not as it was where `new` is drawn, with the person at `at`, over a
+/// whole picture of `old` with the person at `was`: of `size` (width, height)
+/// and with text of `dot` both times. All of it where anything lies at another
+/// place. **What the drawing of a thing depends on is compared here**, and
+/// what is added there is to be added here.
+pub fn changed((old, was): (&Space, Option<At>), (new, at): (&Space, Option<At>), size: (usize, usize), dot: usize) -> Damage {
+    let (width, height) = size;
+    let places = Places::of(new, width, height, dot);
+    if places != Places::of(old, width, height, dot) {
+        return Damage::whole(width, height);
+    }
+    let dot = places.dot;
+    let (was, at) = (old.settle(was, &places), new.settle(at, &places));
+    let mut damage = Damage::NONE;
+    let mut add = |rect: Rect| damage.add(rect.clip(width, height));
+
+    let mut words = |before: Line, now: Line, y: usize| {
+        if before.as_str() != now.as_str() {
+            add(Rect::new(MARGIN * dot, y, before.len.max(now.len) * font::WIDTH * dot, font::HEIGHT * dot));
+        }
+    };
+    words(headline(old, &places), headline(new, &places), HEADLINE * dot);
+    words(footline(old, was), footline(new, at), places.foot());
+
+    for index in 0..places.shown {
+        let same = match (old.slab_at(index), new.slab_at(index)) {
+            (Some(before), Some(now)) => same_slab((old, before, was), (new, now, at), index),
+            _ => false,
+        };
+        if !same {
+            add(places.slab_with_shadow(index));
+        }
+    }
+    for (index, (before, now)) in old.programs.iter().zip(&new.programs).enumerate() {
+        let (Some(before), Some(now)) = (before, now) else {
+            continue;
+        };
+        let chosen = |program: &Program, at| at == Some(At::Program(program.number));
+        if before != now || chosen(before, was) != chosen(now, at) {
+            add(places.program(index));
+        }
+        for slab in 0..places.shown {
+            let before = Thread::of(old, before, &places, (index, slab), was);
+            let now = Thread::of(new, now, &places, (index, slab), at);
+            if before != now {
+                before.iter().chain(&now).flat_map(|thread| thread.covers(dot)).for_each(&mut add);
+            }
+        }
+    }
+    damage
+}
+
+/// Whether the slab at `index` and all that lies on it look the same in both.
+fn same_slab(before: (&Space, &Slab, Option<At>), now: (&Space, &Slab, Option<At>), index: usize) -> bool {
+    // How the person is at it: at the slab, or at which run's pane.
+    let here = |(_, slab, at): (&Space, &Slab, Option<At>)| match at {
+        Some(At::Slab(id)) if id == slab.id => Some(None),
+        Some(At::Pane { slab: id, run }) if id == slab.id => Some(Some(run)),
+        _ => None,
+    };
+    let panes = |(space, slab, _): (&Space, &Slab, Option<At>)| space.panes(slab.id).count();
+    let mut both = before.0.panes(before.1.id).zip(now.0.panes(now.1.id));
+    (before.1.path, here(before), panes(before)) == (now.1.path, here(now), panes(now))
+        && before.1.listing == now.1.listing
+        && before.0.was(before.1.id, before.2) == now.0.was(now.1.id, now.2)
+        && both.all(|(one, other)| one.number == other.number && one.list(index) == other.list(index))
+}
+
+/// The line over the slabs: how many there are.
+fn headline(space: &Space, places: &Places) -> Line {
     let mut line = Line::new();
     let _ = match places.shown {
         0 => write!(line, "no folder to show"),
@@ -584,26 +680,54 @@ pub fn draw(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, dot: usize) 
         more.write(&mut line);
         let _ = write!(line, " not shown");
     }
+    line
+}
+
+/// The line under everything: what the person is at.
+fn footline(space: &Space, at: Option<At>) -> Line {
+    let mut line = Line::new();
+    space.say(at, &mut line);
+    line
+}
+
+/// Draws what the canvas lets through of it, the person at `at`, which is
+/// shown.
+fn paint(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, places: &Places) {
+    let (width, height) = canvas.size();
+    let dot = places.dot;
+    for y in 0..height {
+        canvas.fill(Rect::new(0, y, width, 1), mix(GROUND.0, GROUND.1, y, height));
+    }
+    let pen = &mut Pen { canvas, dot };
     let wide = width.saturating_sub(2 * MARGIN * dot);
-    pen.write((MARGIN * dot, 8 * dot), wide, &line, 1);
+    pen.write((MARGIN * dot, HEADLINE * dot), wide, &headline(space, places), 1);
 
     for index in 0..places.shown {
-        if let Some(slab) = space.slab_at(index) {
-            draw_slab(pen, space, slab, &places, index, at);
+        if let Some(slab) = space.slab_at(index)
+            && pen.canvas.sees(places.slab_with_shadow(index))
+        {
+            draw_slab(pen, space, slab, places, index, at);
         }
     }
     // Those of what the person is at lie over the others.
     for strong in [false, true] {
         for (index, program) in space.programs.iter().flatten().enumerate() {
-            draw_threads(pen, space, program, &places, index, at, strong);
+            for slab in 0..places.shown {
+                if let Some(thread) = Thread::of(space, program, places, (index, slab), at)
+                    && thread.strong == strong
+                    && thread.covers(dot).iter().any(|&rect| pen.canvas.sees(rect))
+                {
+                    thread.draw(pen);
+                }
+            }
         }
     }
     for (index, program) in space.programs.iter().flatten().enumerate() {
-        draw_program(pen, program, places.program(index), at == Some(At::Program(program.number)));
+        if pen.canvas.sees(places.program(index)) {
+            draw_program(pen, program, places.program(index), at == Some(At::Program(program.number)));
+        }
     }
-    let mut line = Line::new();
-    space.say(at, &mut line);
-    pen.write((MARGIN * dot, height.saturating_sub((FOOT - 4) * dot)), wide, &line, 1);
+    pen.write((MARGIN * dot, places.foot()), wide, &footline(space, at), 1);
 }
 
 fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places, index: usize, at: Option<At>) {
@@ -724,29 +848,36 @@ fn draw_tabs(pen: &mut Pen<'_, '_>, space: &Space, slab: u64, stack: &Stack, cho
     }
 }
 
-/// From the program's block to each slab it holds something of, in a lane of
-/// the program's own, and no further than the slab's edge: thin to read, thick
-/// to change. `strong` are those of what the person is at, the others faint.
-fn draw_threads(pen: &mut Pen<'_, '_>, space: &Space, program: &Program, places: &Places, index: usize, at: Option<At>, strong: bool) {
-    let dot = pen.dot;
-    let block = places.program(index);
-    let lane = block.y.saturating_sub((GAP - 6 - index * LANE) * dot);
-    let from = block.x + 14 * dot;
-    for (slab, how) in program.threads.iter().enumerate().take(places.shown) {
+/// From a program's block to a slab it holds something of, in a lane of the
+/// program's own, and no further than the slab's edge: thin to read, thick to
+/// change. `strong` are those of what the person is at, the others faint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Thread {
+    points: [Point; 5],
+    thick: usize,
+    strong: bool,
+}
+
+impl Thread {
+    /// Half the side of the square where it is fastened, in dots.
+    const KNOT: usize = 3;
+
+    /// That of `program`, the one at `index`, to the slab at `slab`, if it
+    /// holds anything there.
+    fn of(space: &Space, program: &Program, places: &Places, (index, slab): (usize, usize), at: Option<At>) -> Option<Thread> {
+        let dot = places.dot;
         // A thing handed over twice, or two things in one folder, are one
         // thread: thick if any of them may be changed.
-        let (Some(how), Some(held)) = (how, space.slab_at(slab).map(|slab| slab.id)) else {
-            continue;
-        };
-        let chosen = match at {
+        let (how, held) = ((*program.threads.get(slab)?)?, space.slab_at(slab)?.id);
+        let strong = match at {
             Some(At::Program(number)) => number == program.number,
             Some(At::Slab(id) | At::Pane { slab: id, .. }) => id == held,
             None => false,
         };
-        if chosen != strong {
-            continue;
-        }
-        let thick = if *how == How::Change { 3 * dot } else { dot };
+        let block = places.program(index);
+        let lane = block.y.saturating_sub((GAP - 6 - index * LANE) * dot);
+        let from = block.x + 14 * dot;
+        let thick = if how == How::Change { 3 * dot } else { dot };
         let panes = space.panes(held).count();
         let stack = places.stack(slab, panes);
         // The sheet on top is the one that reaches furthest left.
@@ -754,11 +885,28 @@ fn draw_threads(pen: &mut Pen<'_, '_>, space: &Space, program: &Program, places:
         let across = places.slab(slab).x.saturating_sub((GAP - 4 - index * LANE) * dot);
         let to = (end.y + end.height).saturating_sub((ROUND + 4 + index * LANE) * dot).max(end.y);
         let points = [(from, block.y), (from, lane), (across, lane), (across, to), (end.x, to)];
-        let colour = if strong { THREAD } else { THREAD_FAINT };
-        pen.path(&points.map(|(x, y)| (x as isize, y as isize)), thick, colour);
+        Some(Thread { points: points.map(|(x, y)| (x as isize, y as isize)), thick, strong })
+    }
+
+    fn draw(&self, pen: &mut Pen<'_, '_>) {
+        let colour = if self.strong { THREAD } else { THREAD_FAINT };
+        pen.path(&self.points, self.thick, colour);
         // Where it is fastened.
-        let half = 3 * dot;
-        pen.canvas.fill(Rect::new(end.x.saturating_sub(half), to.saturating_sub(half), 2 * half, 2 * half), colour);
+        let (half, end) = (Thread::KNOT * pen.dot, self.points[4]);
+        let from = |c: isize| (c as usize).saturating_sub(half);
+        pen.canvas.fill(Rect::new(from(end.0), from(end.1), 2 * half, 2 * half), colour);
+    }
+
+    /// What it may cover: each of its four parts, with room for the round
+    /// corners and for its end.
+    fn covers(&self, dot: usize) -> [Rect; 4] {
+        let room = (BEND.max(Thread::KNOT) * dot + self.thick) as isize;
+        core::array::from_fn(|n| {
+            let (a, b) = (self.points[n], self.points[n + 1]);
+            let (x, y) = ((a.0.min(b.0) - room).max(0), (a.1.min(b.1) - room).max(0));
+            let (right, low) = (a.0.max(b.0) + room, a.1.max(b.1) + room);
+            Rect::new(x as usize, y as usize, (right - x) as usize, (low - y) as usize)
+        })
     }
 }
 

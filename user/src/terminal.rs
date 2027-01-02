@@ -40,6 +40,10 @@ pub const SCREEN: u64 = 5;
 /// from memory right after it, and the last copies of the whole of the screen
 /// program's picture and of the space's (0 where there was none).
 pub const SCREEN_TIMES: u64 = 6;
+/// In the first word of that request: the answer's words are instead the
+/// microseconds the copy of the space's last frame took, whole or not, and
+/// the pixels of the screen it wrote.
+pub const SPACE_FRAME: u64 = 7;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -230,6 +234,13 @@ impl Client {
     /// took ([`SCREEN_TIMES`]); for the lender.
     pub fn screen(&self) -> Result<([u64; 4], [u64; 4]), Failed> {
         Ok((self.counters(SCREEN)?, self.counters(SCREEN_TIMES)?))
+    }
+
+    /// Microseconds the copy of the space's last frame took, and its pixels;
+    /// for the lender.
+    pub fn space_frame(&self) -> Result<[u64; 2], Failed> {
+        let [took, pixels, ..] = self.counters(SPACE_FRAME)?;
+        Ok([took, pixels])
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

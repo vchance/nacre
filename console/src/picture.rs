@@ -41,6 +41,85 @@ pub const fn bytes(width: usize, height: usize) -> Option<usize> {
     Some(HEADER + (width * height * 4).next_multiple_of(4096))
 }
 
+/// What changed of a picture: at most [`RECTS`] rectangles that hold all of it,
+/// and more where they do not suffice.
+#[derive(Clone, Copy, Debug)]
+pub struct Damage {
+    rects: [Rect; RECTS],
+    count: usize,
+}
+
+fn area(rect: Rect) -> usize {
+    rect.width.saturating_mul(rect.height)
+}
+
+impl Damage {
+    pub const NONE: Damage = Damage { rects: [Rect::new(0, 0, 0, 0); RECTS], count: 0 };
+
+    /// A whole picture of that size.
+    pub fn whole(width: usize, height: usize) -> Damage {
+        let mut damage = Damage::NONE;
+        damage.add(Rect::new(0, 0, width, height));
+        damage
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn rects(&self) -> &[Rect] {
+        &self.rects[..self.count]
+    }
+
+    /// The pixels of them all, one in two of them twice.
+    pub fn pixels(&self) -> usize {
+        self.rects().iter().fold(0, |all: usize, &rect| all.saturating_add(area(rect)))
+    }
+
+    /// `rect` changed too. Two are made one that holds both where that is no
+    /// more to copy, and where there is no room for another the two that cost
+    /// least that way.
+    pub fn add(&mut self, mut rect: Rect) {
+        if area(rect) == 0 {
+            return;
+        }
+        loop {
+            let more = |one: &Rect| area(one.union(rect)).saturating_sub(area(*one).saturating_add(area(rect)));
+            let Some((n, cost)) = self.rects().iter().map(more).enumerate().min_by_key(|(_, cost)| *cost) else {
+                break;
+            };
+            if cost != 0 && self.count < RECTS {
+                break;
+            }
+            rect = rect.union(self.rects[n]);
+            self.count -= 1;
+            self.rects[n] = self.rects[self.count];
+        }
+        self.rects[self.count] = rect;
+        self.count += 1;
+    }
+
+    /// Takes in what `header` says of a picture of `width` by `height` whose
+    /// frame `seen` was the last one looked at. It names what the newest frame
+    /// changed only: where one between was missed, all of it may have.
+    pub fn follow(&mut self, header: &Header, seen: u64, width: usize, height: usize) {
+        if header.frame == seen.wrapping_add(1) {
+            header.rects().iter().for_each(|&rect| self.add(rect));
+        } else if header.frame != seen {
+            *self = Damage::whole(width, height);
+        }
+    }
+}
+
+/// Whether the frame and the number of rectangles are in `again` as they were
+/// in `raw`, read before it: if not, the rectangles in `raw` may be of two
+/// frames. This holds for a program that, before it writes rectangles, writes
+/// a number of them that is more than [`RECTS`], and after them the right one
+/// and then the frame.
+pub fn is_settled(raw: &[u8; READ], again: &[u8; RECTS_AT]) -> bool {
+    raw[FRAME_AT..COUNT_AT + 4] == again[FRAME_AT..COUNT_AT + 4]
+}
+
 /// What one look at the header says.
 #[derive(Clone, Copy, Debug)]
 pub struct Header {

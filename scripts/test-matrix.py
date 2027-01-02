@@ -8002,10 +8002,130 @@ def desk_space_machine():
                 note="the space: folders, what runs changed and what a program holds, by keys alone, also while a command works")
 
 
-def run_desk_space(machine, name, log, timeout):
+def desk_space_fast_machine(suffix, width, height):
+    """Only what changed in the space is drawn and copied (docs/design-ui.md 9e): every picture is compared, pixel for pixel, after the
+    text, windows and a screen program that hangs were on the screen; and one arrow is timed, with only the changes and with all of it
+    drawn and copied as before, in turns in one boot."""
+    machine = desk_machine()
+    command = machine["command"] + ["-vga", "none", "-device", f"VGA,edid=on,xres={width},yres={height},vgamem_mb=64"]
+    # The space's picture is at most half of what the shell has.
+    command[command.index("-m") + 1] = "1G"
+    return dict(machine, command=command, ram=1024, name="x86-full-desk-space-fast" + suffix, timeout=900,
+                runner=functools.partial(run_desk_space, session=functools.partial(desk_space_fast_session, size=(width, height))),
+                note=f"the space at {width}x{height}: only changes are drawn and copied, nothing old stays, and how long an arrow takes")
+
+
+def desk_space_fast_session(screen, size):
+    name, key, arrows = screen.seen["name"], screen.monitor.key, {"right": "r", "left": "l", "up": "u", "down": "d"}
+    screen.start()
+    if (screen.seen["width"], screen.seen["height"]) != (size[0], screen.seen["height"]) or not size[1] * 0.8 < screen.seen["height"] < size[1]:
+        raise OSError(f"the screen is {screen.seen['width']}x{screen.seen['height']}, not a part of {size}")
+    for number, run in enumerate(("garden.txt", "gone"), 1):
+        screen.command(f"run --write /notes /check change 0 {run}", f"(run {number};")
+    folders = ["slab|notes", "name|garden.txt|changed|1", "name|ideas.txt", "slab|", "name|big", "name|check", "name|letters/", "name|notes/",
+               "name|reports/", "name|work/", "slab|letters", "name|bank.txt", "slab|reports", "name|2026.csv", "slab|work", "name|invoices/",
+               "run|1|check", "change|notes|garden.txt|changed", "run|2|check", "change|notes|gone|removed"]
+    lifted = ["was|notes|2", "then|garden.txt", "then|gone", "then|ideas.txt"]
+
+    def walk(there, at, keys, line=""):
+        """Each of `keys` in turn from `at`, each picture compared; where the person is then."""
+        for one in keys:
+            key(one)
+            at += arrows[one]
+            screen.space(there, at, line)
+        return at
+
+    def back(at):
+        for letter in reversed(at):
+            key({"r": "left", "l": "right", "u": "down", "d": "up"}[letter])
+
+    # Every kind of change, from the text; then a lift, and many keys faster than they are drawn.
+    key("ctrl-bracket_right")
+    screen.space(folders)
+    walk(folders, "", ["right", "right", "left", "left", "up", "left", "right"])
+    key("ret")
+    screen.space([*folders, *lifted], "u")
+    key("ret")
+    screen.space(folders, "u")
+    key("down")
+    for _ in range(6):
+        for one in ("right", "right", "left", "right", "left", "left"):
+            key(one)
+    key("right")
+    screen.space(folders, "r")
+    key("left")
+    screen.space(folders)
+
+    # The text covers it, full of words, and nothing of that stays.
+    screen.to_text()
+    screen.command("help", "undo")
+    key("ctrl-bracket_right")
+    screen.space(folders)
+    back(walk(folders, "", ["right"]))
+    screen.space(folders)
+    screen.to_text()
+
+    # One arrow, timed: with changes only and with all of it, in turns.
+    times = {False: [], True: []}
+    for _ in range(10):
+        for whole in (False, True):
+            key("ctrl-bracket_right")
+            screen.space(folders)
+            if whole:
+                key("w")
+            walk(folders, "", ["right"])
+            screen.to_text()
+            mark = len(screen.output())
+            screen.command("stats", "last frame copied in")
+            said = screen.output()[mark:]
+            numbers = [re.search(pattern, said) for pattern in (
+                r"last key was on the screen after (\d+) us", r"the space drawn in (\d+) us, (\d+) pixels", r"last frame copied in (\d+) us, (\d+) pixels")]
+            if None in numbers:
+                raise OSError("`stats` does not say how long the space took")
+            (total,), (drawn, _), (copied, pixels) = [[int(n) for n in found.groups()] for found in numbers]
+            times[whole].append((total, drawn, copied, pixels))
+            key("ctrl-bracket_right")
+            screen.space(folders, "r")
+            if whole:
+                key("w")
+            key("left")
+            screen.space(folders)
+            screen.to_text()
+    for whole, label in ((True, "all of it, as before"), (False, "only what changed")):
+        for what, values in zip(("key to screen", "drawing", "copying"), zip(*times[whole])):
+            values = sorted(values)
+            print(f"{name}: one arrow, {label}: {what}: median {values[len(values) // 2] / 1000:.1f} ms, "
+                  f"{values[0] / 1000:.1f} to {values[-1] / 1000:.1f} ms, {len(values)} times", flush=True)
+        print(f"{name}: one arrow, {label}: {times[whole][0][3]} pixels copied", flush=True)
+    if any(part[3] * 3 > all_of_it[3] for part, all_of_it in zip(times[False], times[True])):
+        raise OSError("an arrow copied more than a third of the picture")
+
+    # A window covers it; then the program whose window it is has a block, and the screen program hangs.
+    screen.command("run --window panes left", "started 3")
+    there = [*folders, "program|3|panes"]
+    key("ctrl-bracket_right")
+    screen.windows(3, ["3:panes:left::"])
+    key("ctrl-bracket_right")
+    screen.space(there, "", "|windows")
+    back(walk(there, "", ["right", "down"], "|windows"))
+    screen.space(there, "", "|windows")
+    key("ctrl-bracket_right")
+    screen.windows(3, ["3:panes:left::"])
+    key("f11")
+    silent = "the screen program does not answer"
+    screen.text_face(f"text   keys: Nacre   {silent}")
+    key("ctrl-bracket_right")
+    screen.space(there, "", f"{silent}|")
+    at = walk(there, "", ["right", "left", "up"], f"{silent}|")
+    key("ret")
+    screen.space([*there, *lifted], at, f"{silent}|")
+    screen.to_text(f"text   keys: Nacre   {silent}")
+
+
+def run_desk_space(machine, name, log, timeout, session=None):
     files = {"check": startcheck_elf(), "letters/bank.txt": b"a letter\n", "notes/garden.txt": b"beans\n", "notes/gone": b"an old list\n",
              "notes/ideas.txt": b"none\n", "reports/2026.csv": b"1,2\n", "work/invoices/001.txt": b"12.00\n", "work/invoices/002.txt": b"7.50\n"}
-    return run_desk_windows(machine, name, log, timeout, session=desk_space_session, files=files, lines=40000)
+    return run_desk_windows(machine, name, log, timeout, session=session or desk_space_session, files=files, lines=40000)
 
 
 def desk_space_session(screen):
@@ -24881,6 +25001,8 @@ def main():
         desk_machine(),
         desk_windows_machine(),
         desk_space_machine(),
+        desk_space_fast_machine("", 1280, 800),
+        desk_space_fast_machine("-1080", 1920, 1080),
         desk_text_machine(),
         desk_mouse_machine(),
         desk_laptop_machine("", 1280, 800),

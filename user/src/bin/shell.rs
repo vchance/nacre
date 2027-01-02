@@ -3759,8 +3759,13 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         if let Ok(([width, height, stride, bytes], [blank, copy, picture, space])) = self.console.screen()
             && bytes != 0
         {
-            if let Some((us, blended)) = space::drawn() {
-                writeln!(self, "console: the space drawn in {us} us, {blended} pixels blended; copied whole in {space} us")?;
+            if let Some([us, drawn, blended]) = space::drawn() {
+                writeln!(self, "console: the space drawn in {us} us, {drawn} pixels, {blended} blended; copied whole in {space} us")?;
+            }
+            if let Ok([us, copied]) = self.console.space_frame()
+                && copied != 0
+            {
+                writeln!(self, "console: the space's last frame copied in {us} us, {copied} pixels")?;
             }
             if let Some([draws, reads]) = space::stacks_free() {
                 writeln!(self, "console: the space's stacks: {draws} bytes of the drawing one never used, {reads} of the reading one")?;

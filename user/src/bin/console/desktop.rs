@@ -110,6 +110,11 @@ impl Desktop {
         [self.desk.took, self.space.took]
     }
 
+    /// Microseconds the copy of the space's last frame took, and its pixels.
+    pub fn space_frame(&self) -> [u64; 2] {
+        self.space.last
+    }
+
     /// The size of what is below the line, and how the screen keeps a colour.
     pub fn size(&self) -> window::Reply {
         window::Reply::Size {

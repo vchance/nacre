@@ -18,7 +18,7 @@ use crate::pointer::ARROW_SPAN;
 
 mod look;
 
-pub use look::{FAINTEST, Places, Stack, draw};
+pub use look::{FAINTEST, Places, Stack, changed, draw, redraw};
 
 /// The most slabs.
 pub const SLABS: usize = 12;
@@ -269,7 +269,7 @@ impl Did {
 }
 
 /// A name of a list, and what was done to it by which run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
     label: Label,
     folder: bool,
@@ -281,7 +281,7 @@ impl Row {
 }
 
 /// The first names of a folder, and how many more.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Names {
     rows: [Row; ROWS],
     count: usize,
@@ -345,6 +345,13 @@ impl<'a> List<'a> {
     }
 }
 
+/// Whether they look the same.
+impl PartialEq for List<'_> {
+    fn eq(&self, other: &List<'_>) -> bool {
+        (self.count, self.more) == (other.count, other.more) && self.iter().eq(other.iter())
+    }
+}
+
 impl Default for Names {
     fn default() -> Self {
         Self::new()
@@ -354,7 +361,7 @@ impl Default for Names {
 /// What is known of a folder's names.
 // The names are in it and not behind a pointer: this crate has no heap.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
     /// They have been asked for.
     Waiting,
@@ -412,13 +419,13 @@ pub enum How {
     Change,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hold {
     path: Label,
     how: How,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Program {
     number: u32,
     name: Label,

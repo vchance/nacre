@@ -56,7 +56,9 @@ use ring::Guarded;
 use user::guarded;
 use user::stream::Mapped;
 use user::sync::Mutex;
-use user::terminal::{INTERRUPTS, PICTURES, SCREEN as SCREEN_PART, SCREEN_TIMES, STATS, STREAMS, TEXT, from_message, to_message};
+use user::terminal::{
+    INTERRUPTS, PICTURES, SCREEN as SCREEN_PART, SCREEN_TIMES, SPACE_FRAME, STATS, STREAMS, TEXT, from_message, to_message,
+};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, clock, console_write, create_notification, create_reply, delete,
     derive, interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
@@ -1513,6 +1515,10 @@ impl State {
                 SCREEN_TIMES => {
                     let [picture, space] = self.desktop.as_ref().map_or([0; 2], Desktop::took);
                     self.screen.as_ref().map_or([0; 4], |s| [s.times[0], s.times[1], picture, space])
+                }
+                SPACE_FRAME => {
+                    let [took, pixels] = self.desktop.as_ref().map_or([0; 2], Desktop::space_frame);
+                    [took, pixels, 0, 0]
                 }
                 _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
