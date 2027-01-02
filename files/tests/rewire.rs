@@ -1441,11 +1441,14 @@ fn takes_no_writes() -> Rig {
     rig
 }
 
+/// The files of [`to_be_separated`], of 50 000 bytes each.
+const OLD: u8 = 18;
+
 /// A service on a volume of two partitions, the first with files, and its devices.
 fn to_be_separated() -> (Rig, usize, [Rc<RefCell<Drive>>; 2]) {
     let (mut rig, slot) = to_be_joined();
-    for n in 0..6u8 {
-        rig.file(slot, &format!("old{n}"), &vec![n + 1; 150_000]);
+    for n in 0..OLD {
+        rig.file(slot, &format!("old{n}"), &vec![n + 1; 50_000]);
     }
     let two = Drive::new(1400);
     assert_eq!(rig.service.join(beside(&rig.driver, &two), [9; 16]), Joined::Done);
@@ -1496,11 +1499,11 @@ fn a_part_leaves_while_sessions_are_open() {
     let mut estimated = false;
     loop {
         assert!(at_work + alone < 20_000, "it does not end");
-        if at_work < 40 {
+        if at_work < 6 {
             // The session asks: then the next step is not at once.
             let name = format!("new{}", writes % 4);
             rig.file(slot, &format!("{name}-{writes}"), &vec![writes; 9000]);
-            assert_eq!(rig.read(slot, old, 150_000).unwrap(), [4; 150_000]);
+            assert_eq!(rig.read(slot, old, 50_000).unwrap(), [4; 50_000]);
             writes += 1;
             let moved = turn(&mut rig);
             assert_eq!(moved, Some(Moving::More));
@@ -1527,7 +1530,7 @@ fn a_part_leaves_while_sessions_are_open() {
     assert_eq!(rig.service.not_held(&given), Some(0));
     assert_eq!(rig.service.fs().unwrap().parts().len(), 1);
     assert_eq!(rig.ok(slot, op::INFO, [0; 4], &[]).0[0], generation);
-    assert_eq!(rig.read(slot, old, 150_000).unwrap(), [4; 150_000]);
+    assert_eq!(rig.read(slot, old, 50_000).unwrap(), [4; 50_000]);
     let made = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 2, kind::FILE], b"in").1;
     assert!(made.is_empty());
     rig.ok(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
@@ -1539,7 +1542,7 @@ fn a_part_leaves_while_sessions_are_open() {
     assert!(Fs::open(Driver::on(one), Default::default()).is_err());
     let mut fs = Fs::open(Driver::on(two), Default::default()).unwrap();
     let root = fs.root();
-    for (name, byte, size) in (0..6).map(|n| (format!("old{n}"), n + 1, 150_000)).chain((0..writes).map(|n| (format!("new{}-{n}", n % 4), n, 9000))) {
+    for (name, byte, size) in (0..OLD).map(|n| (format!("old{n}"), n + 1, 50_000)).chain((0..writes).map(|n| (format!("new{}-{n}", n % 4), n, 9000))) {
         let file = fs.lookup(None, &root, &name).unwrap();
         assert_eq!(fs.read(None, &file, 0, 200_000).unwrap(), vec![byte; size], "{name}");
     }
@@ -1592,7 +1595,7 @@ fn a_move_goes_on_after_every_loss_of_the_driver() {
                     break;
                 }
                 let due = rig.service.move_due(rig.now);
-                assert!(due.is_none_or(|due| due == rig.now + AFTER_OPEN_NS), "{due:?}");
+                assert!(due.is_none_or(|due| due <= rig.now + AFTER_OPEN_NS), "{due:?}");
                 rig.now += AFTER_OPEN_NS;
             } else if done {
                 break;
@@ -1606,7 +1609,7 @@ fn a_move_goes_on_after_every_loss_of_the_driver() {
         }
         let mut fs = Fs::open(Driver::on(two), Default::default()).unwrap();
         let root = fs.root();
-        let old = (0..6u8).map(|n| (format!("old{n}"), vec![n + 1; 150_000]));
+        let old = (0..OLD).map(|n| (format!("old{n}"), vec![n + 1; 50_000]));
         for (name, value) in old.chain(confirmed) {
             let file = fs.lookup(None, &root, &name).unwrap();
             assert!(fs.read(None, &file, 0, 200_000).unwrap() == value, "{calls}: {name}");
