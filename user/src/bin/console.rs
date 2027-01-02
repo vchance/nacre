@@ -1220,6 +1220,9 @@ impl State {
                 if let (true, Focus::Window(_)) = (work, focus) {
                     held[..len].chunks(window::KEY).for_each(|piece| desktop.send(Event::key(piece)));
                 } else if text {
+                    // Pasted onto the line as if typed: a question waits for
+                    // its end too.
+                    self.question.line(&held[..len]);
                     held[..len].iter().for_each(|&b| self.typed(b, true));
                 }
             }
@@ -1547,6 +1550,13 @@ impl State {
                 if matches!(decoded, Ok(Request::Reset)) {
                     self.streams.drop_lent();
                     self.reap();
+                }
+                // A program that changes how lines are read, or has ended,
+                // leaves no half-typed line that would hold a question back:
+                // the keys a raw program read were not one.
+                if matches!(decoded, Ok(Request::Mode(_) | Request::Reset)) {
+                    self.question.line_over();
+                    self.ask_tick();
                 }
                 let waits = self.protocol(&protocol, cap, from);
                 if waits {

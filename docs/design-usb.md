@@ -431,8 +431,9 @@ above for these two kinds; never for sticks or network adapters). In a kernel wi
 - Where one is in use, the console asks, and only a whole typed line `yes` from a keyboard already in use means
   yes: anything else, and Esc, mean no. Never from the serial port, a program or the device asked about (a device
   that is a keyboard already in use and also a mouse can answer for its own mouse: it is trusted to type). The
-  question is shown, and answered, on the text face only, and not before a line that is being typed on the text has ended (one left half typed before going to the
-  windows too). For a keyboard it says that it can type anything the
+  question is shown, and answered, on the text face only, and not before a line that is being typed on the text has
+  ended (one left half typed before going to the windows too): Enter, Ctrl-C, Ctrl-D and Ctrl-U end it, and so does
+  the end of a program. For a keyboard it says that it can type anything the
   person can. One USB keyboard and one USB mouse are served at a time, so a yes puts the new one in place of the
   one served.
 - One question at a time; a port that was said no to is not asked about again until the next start; at most four
@@ -443,7 +444,8 @@ above for these two kinds; never for sticks or network adapters). In a kernel wi
 - **A keyboard plugged in beside one in use is never taken without a yes while it stays plugged in**, asked about
   or not: also when the one in use drops, or `xhci` restarts. Plugging it in again makes it new. After a restart
   the keyboard that was in use (and the mouse) is given back first, and for ten seconds nothing else of its kind
-  is looked at.
+  is looked at. A yes lasts over that with the one it chose; a keyboard given a yes and never typed on was not in
+  use, and is asked about again.
 - **A mouse is in use** while one is served. **A keyboard is in use** if the built-in one is there, or a key has
   come from the USB keyboard that is served. The built-in one is there if a key has come from it, or it answers
   an echo the console sends after `xhci` has taken the controller over from the firmware; nothing is decided
