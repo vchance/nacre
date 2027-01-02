@@ -1328,6 +1328,7 @@ impl Jobs {
     fn start(&mut self, start: &Start<'_>, notes: Option<Notes>) -> Result<(u64, u64, Option<u64>), RunError> {
         let _ = self.out.flush();
         let name = start.name.text();
+        user::println!("diag: {} of {} pages free, {} asked", free_pages(), pool(), start.pages);
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
         // What a shell with more has beyond [`shell::PAGES`] is kept for
         // programs that were asked for: those are paid from it first, and the
