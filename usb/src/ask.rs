@@ -353,12 +353,15 @@ impl Asking {
         }
         let kept = &mut self.kept[kind];
         kept.needs_yes.iter_mut().filter(|e| e.0 == about.place).for_each(|e| *e = (0, None));
-        kept.chosen = true;
-        self.give(world, kind, about.place, Some(about.connection), false)
+        let action = self.give(world, kind, about.place, Some(about.connection), false);
+        self.kept[kind].chosen = true;
+        action
     }
 
     fn give(&mut self, world: &World<'_>, kind: usize, place: u32, connection: Option<u32>, say: bool) -> Action {
         let old = world.slots[kind].port;
+        // A yes given before is not a yes for this one.
+        self.kept[kind].chosen = false;
         if old != place && served(world, kind).is_some() {
             keep(&mut self.kept[kind].passed, old);
         }
