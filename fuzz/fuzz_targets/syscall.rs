@@ -25,6 +25,7 @@
 //! Every call of the ABI is made: `actions` says what each number of the input
 //! does, fails at the start if a call is missing, and prints what was done.
 //! `MESSAGE` is always refused, as the fake machine remaps no interrupts.
+//! An input of exactly eight bytes stands for a long one made from them (`long`).
 //!
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
@@ -1040,8 +1041,26 @@ fn argument(u: &mut Unstructured) -> u64 {
     }
 }
 
+/// The long input that eight bytes stand for: about a hundred operations with
+/// all their arguments. libFuzzer grows its inputs slowly, and the missing end
+/// of a short one reads as zeros, so without these the calls that need
+/// others made first (a claim, a space, an attachment, a window) hardly succeed.
+fn long(seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut next = || {
+        // SplitMix64.
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    (0..512).flat_map(|_| next().to_le_bytes()).collect()
+}
+
 fuzz_target!(|data: &[u8]| {
-    let mut u = Unstructured::new(data);
+    let longer = <[u8; 8]>::try_from(data).ok().map(|seed| long(u64::from_le_bytes(seed)));
+    let mut u = Unstructured::new(longer.as_deref().unwrap_or(data));
     static CHECKED: std::sync::Once = std::sync::Once::new();
     CHECKED.call_once(actions::check);
     let mut d = Driver::new();
