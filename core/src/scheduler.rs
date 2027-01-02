@@ -1049,11 +1049,11 @@ impl<H: Host> Global<H> {
             return;
         }
         let slot = usize::from(capability.slot);
+        let before = self.receivers[slot].fetch_add(1, Relaxed);
         assert!(
-            !self.closed[slot].load(Relaxed),
+            before > 0 || !self.closed[slot].load(Relaxed),
             "an endpoint without receivers cannot open again"
         );
-        self.receivers[slot].fetch_add(1, Relaxed);
     }
 }
 
@@ -5142,8 +5142,12 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Counts `capability`, about to be put in a table, if it lets its holder
     /// receive from an endpoint.
     ///
-    /// An endpoint that is closed has no capability with `RECEIVE`, and
-    /// cannot get one: the only ways to make a capability are `CREATE` (a new
+    /// A `DESTROY` closes an endpoint in its first step and may take more to
+    /// come to its capabilities: those that receive can be copied until then,
+    /// and the copies are made dead with them. The endpoint stays closed.
+    ///
+    /// Otherwise an endpoint that is closed has no capability with `RECEIVE`,
+    /// and cannot get one: the only ways to make a capability are `CREATE` (a new
     /// object, never closed), `DERIVE` and transfer (a child has at most its
     /// parent's rights, and every ancestor of a capability with `RECEIVE` has
     /// it too, so some capability with it must exist), and boot code, which
