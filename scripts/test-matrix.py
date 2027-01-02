@@ -24277,6 +24277,8 @@ def main():
         if m.get("crash"):
             m.update(kills=args.kills, seed=seed, note=f"{args.kills} kills, --seed {seed}")
         if m.get("restart"):
+            # Throwaway branch: the seeds of the daily run 53298309327.
+            seed = {"x86-virtio-blk-stuck": 2188566288, "x86-files-rewire": 297864424, "x86-files-rewire-ungrouped": 1895305926}.get(m["name"], seed)
             m.update(kills=args.service_kills, seed=seed,
                      note=f"{1 if m['stale'] else args.service_kills} service kills, --seed {seed}")
         if m.get("what") == "kill":
