@@ -51,6 +51,8 @@ enum Stage {
     /// The trees are read for pointers to what does not read.
     #[default]
     Blocks,
+    /// The pool's own tree is read, where everything is ([`Naming::of_all`]).
+    Pool,
     /// The tree of this commit is read for the names of what was found.
     Names(u64),
     /// The folders above.
