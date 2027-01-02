@@ -394,7 +394,7 @@ fn every_request_under_every_badge() {
             _ => assert_eq!(got, Gate::Client),
         }
         // A lent program, and any other badge.
-        for badge in [1, 5, 99] {
+        for badge in [1, 6, 99] {
             let got = gate(badge, &sent);
             if keys || picture || holder || pointer || device {
                 assert!(is_refused(got), "badge {badge} {request:?}");
