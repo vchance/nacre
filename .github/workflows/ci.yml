@@ -106,9 +106,9 @@ jobs:
   # In parts at once: together they took a quarter of an hour. What is in which
   # part, and that nothing is left out, is scripts/ci-parts.py.
   #
-  # The file system's part has its model-based tests, its power-cut tests over
-  # every prefix of the write log (bounded here; NACRE_FS_CRASH=full removes the
-  # bounds), its damage tests and its golden image (docs/filesystem-format.md
+  # The file system's two parts have its power-cut tests over every prefix of
+  # the write log (`fs-cuts`; bounded here, NACRE_FS_CRASH=full removes the
+  # bounds), and its model-based tests, its damage tests and its golden image (`fs`; docs/filesystem-format.md
   # section 11), and the file service's engine (docs/filesystem-service.md
   # section 12).
   host-tests:
