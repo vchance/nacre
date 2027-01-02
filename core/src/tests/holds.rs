@@ -19,7 +19,7 @@
 use super::harness::{OK, Outcome, Rig};
 use crate::cap::{self, ObjectId, rights};
 use crate::object::Object;
-use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, MAX_THREADS, NO_SLOT, NONE, call, kind, status};
+use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, MAX_THREADS, NO_SLOT, NONE, SWEEP_STEP, call, kind, status};
 use crate::space::USER_BASE;
 use crate::tally::{Tally, watch};
 use crate::timer::NEVER;
@@ -51,6 +51,8 @@ fn row(what: &str, counted: usize, bound: usize) {
 fn one() -> (Rig, usize) {
     let mut rig = Rig::new(8192);
     rig.scheduler.set_cores(2);
+    // As a kernel has it: the rig makes it less.
+    rig.scheduler.global().sweep_step = SWEEP_STEP;
     let budget = rig.budget(4000);
     let p = rig.spawn(&[], budget);
     (rig, p)

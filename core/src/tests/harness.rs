@@ -187,10 +187,14 @@ impl Rig {
         let world = World::with_pool(frames, pool);
         let before = world.free_count();
         let kernel_before = world.kernel_free_count();
+        let scheduler = Rc::new(Scheduler::new());
+        // So that a `DESTROY` leaves its pass over them part way, and other
+        // calls come in between.
+        scheduler.global().sweep_step = (3, 7);
         Rig {
             world,
             kernel_before,
-            scheduler: Rc::new(Scheduler::new()),
+            scheduler,
             before,
             budgets: Vec::new(),
             kernel_frames: 0,

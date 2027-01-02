@@ -69,9 +69,10 @@ const PORTS_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
 /// How many domains one hold of a `DESTROY` looks at, each with the budgets
 /// above its own; and how many threads, and as many again for what they are
-/// allocating.
-const DOMAINS_BATCH: usize = 16;
-const THREADS_BATCH: usize = 64;
+/// allocating. Less under loom, for the same reason, and in the tests' own rig
+/// and the fuzzer (`Global::sweep_step`): with the tables they have, a pass
+/// would otherwise be one batch.
+pub const SWEEP_STEP: (usize, usize) = if cfg!(loom) { (1, 1) } else { (16, 64) };
 
 /// How far a `DESTROY` has come with looking for the domains, threads and
 /// allocations its budget pays for. One pass finds them all: nothing that a
@@ -424,7 +425,8 @@ impl<H: Host> Locked<'_, '_, H> {
         // Domains first, so that nothing of them runs while the rest goes.
         // One that is ending is freed a step at a time, once no core holds a
         // thread that ran its program.
-        let mut looks = DOMAINS_BATCH;
+        let (domains_batch, threads_batch) = self.g.sweep_step;
+        let mut looks = domains_batch;
         while usize::from(sweep.at) < Sweep::THREADS {
             if looks == 0 {
                 return Some(Step::More);
@@ -462,7 +464,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // Then threads paid for, in domains that stay; and the other threads of
         // the worker's domain, if it is to go.
         let own_doomed = own.is_some_and(|d| self.paid_within(d, root));
-        let mut looks = THREADS_BATCH;
+        let mut looks = threads_batch;
         while usize::from(sweep.at) < Sweep::ALLOCATIONS {
             if looks == 0 {
                 return Some(Step::More);
@@ -495,7 +497,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // their next step finds nothing, and they are answered `GONE`. One
         // whose core is zeroing more frames cannot go until that core has
         // taken the lock again, which it does after at most one chunk.
-        let mut looks = THREADS_BATCH;
+        let mut looks = threads_batch;
         while usize::from(sweep.at) < Sweep::END {
             if looks == 0 {
                 return Some(Step::More);
@@ -543,7 +545,7 @@ impl<H: Host> Locked<'_, '_, H> {
             *sweep = Sweep::START;
             return Step::Wait;
         }
-        #[cfg(all(test, not(loom)))]
+        #[cfg(any(test, feature = "fake"))]
         self.check_sweep(worker, root);
         // Then the objects, the deepest budget's first; and what memory a
         // budget has being freed, a step of it (`Objects::free_step`): its
@@ -605,9 +607,10 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// The look at every domain, thread and device that each step took before
     /// `Sweep`, as the reference: a pass that is through has left nothing but
-    /// what the worker needs.
-    #[cfg(all(test, not(loom)))]
+    /// what the worker needs. For tests and the fuzzer.
+    #[cfg(any(test, feature = "fake"))]
     fn check_sweep(&self, worker: Option<usize>, root: ObjectId) {
+        #[cfg(all(test, not(loom)))]
         let _aside = crate::tally::Aside::new();
         let own = worker.map(|w| self.s.domain_of(w));
         let objects = &self.g.objects;

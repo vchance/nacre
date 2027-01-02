@@ -47,7 +47,7 @@ use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 mod dma;
 
 mod teardown;
-pub use teardown::DEAD_BATCH;
+pub use teardown::{DEAD_BATCH, SWEEP_STEP};
 use teardown::{End, Work};
 
 mod allocate;
@@ -972,6 +972,9 @@ pub struct Global<H: Host> {
     /// How much one hold removes of an ending domain's capabilities:
     /// `DROP_STEP`, which a test makes less.
     pub drop_step: (usize, usize),
+    /// How many domains, and how many threads, one hold of a `DESTROY` looks
+    /// at: `SWEEP_STEP`, which a test or a fuzzer makes less.
+    pub sweep_step: (usize, usize),
     /// How many pages one hold of a `MAP` maps: `MAP_PAGES`, or fewer for a
     /// test.
     pub map_step: usize,
@@ -1223,6 +1226,7 @@ macro_rules! scheduler_body {
                 table_step: TABLE_STEP,
                 unmap_step: (UNMAP_BATCH, UNMAP_PAGES),
                 drop_step: DROP_STEP,
+                sweep_step: SWEEP_STEP,
                 kept: [None; priority::KEPT],
                 map_step: MAP_PAGES,
                 tree_fan: PageTree::<H>::FAN_LOG,

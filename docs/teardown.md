@@ -154,8 +154,10 @@ for it, goes only after later steps have freed the list. Finding the object
 descends at most 16 budgets.
 
 What runs on the budget is found by **one pass** over the domains, then the
-threads, then what each thread allocates: at most 16 domains and 64 threads a
-hold, and the thread that does the `DESTROY` remembers how far it is. One pass
+threads, then what each thread allocates: at most 16 domains, 64 threads and
+what 64 threads allocate in a hold (the last hold of a pass goes on to the
+devices and one object), and the thread that does the `DESTROY` remembers how
+far it is (`SWEEP_STEP`; less in tests, so that they split a pass). One pass
 is enough, as nothing a dying budget would pay for is made any more. If another
 core has to let one of them go first, the pass is made again after that, and
 the objects wait for it. Only then do the objects go, and of what is left only
