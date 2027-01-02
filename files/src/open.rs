@@ -164,7 +164,9 @@ pub enum Holds {
 /// Looks for a volume where one of this size has its labels and its root
 /// rings. It reads them and nothing else, decides nothing about whether the
 /// volume opens, and never writes. A label or a root of a version not known
-/// here counts too: it is somebody's volume.
+/// here counts too: it is somebody's volume. A ring with one block that does
+/// not read counts as unread, so a volume with one in each ring shows only
+/// [`Holds::Traces`].
 pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
     let Some(mut geometry) = Geometry::new(device.info().blocks) else {
         return Holds::Nothing;

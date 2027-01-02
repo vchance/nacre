@@ -1,7 +1,7 @@
 //! Ranges from a table built the same way as `gpt/tests/read.rs`.
 
 use nacre_gpt::{crc32, ESP};
-use nacre_store::{admit, choose, derive, partitions, place, Error, Partition, Range, NACRE_POOL};
+use nacre_store::{admit, choose, derive, may_look, partitions, place, Error, Partition, Range, LOOK_MOST_NS, LOOK_NS, NACRE_POOL};
 
 #[test]
 fn a_table_hands_out_one_writable_range_and_skips_a_hidden_one() {
@@ -134,6 +134,27 @@ fn of_two_nacre_partitions_the_one_that_holds_a_volume_is_taken() {
         assert!(!chosen.alone);
         assert_eq!(asked, [34, 60, 70]);
     }
+}
+
+#[test]
+fn a_slow_partition_does_not_use_up_the_time_of_the_next() {
+    const S: u64 = 1_000_000_000;
+    // Each read of the first takes 4 s and fails. It has half of the time.
+    let (start, mut now, mut reads) = (100 * S, 100 * S, 0);
+    while may_look(start, start, now, 2) {
+        now += 4 * S;
+        reads += 1;
+    }
+    assert_eq!((reads, now), (3, start + 12 * S));
+    // The second has its own half all the same, counted from its own start.
+    let own = now;
+    assert!(may_look(start, own, own, 2) && may_look(start, own, own + 9 * S, 2));
+    assert!(!may_look(start, own, own + 10 * S, 2));
+    // Nothing begins after the whole time, and one call at its longest then
+    // still ends before the root task gives up.
+    assert!(!may_look(start, start + LOOK_MOST_NS, start + LOOK_MOST_NS, 2));
+    assert!(LOOK_MOST_NS + 45 * S < 90 * S && LOOK_NS < LOOK_MOST_NS);
+    assert!(!may_look(0, 0, 0, 0));
 }
 
 #[test]

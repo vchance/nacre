@@ -20,7 +20,7 @@ use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op, Unflushed};
 use nacre_files::open::{holds, Holds};
 use nacre_fs::device::{BlockDevice, DeviceError, DeviceInfo, BLOCK};
-use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
+use nacre_store::{choose, may_look, partitions_from, Range, INFO_NACRE, NACRE_POOL};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
     BUDGET, NEVER, NO_SLOT,
@@ -98,18 +98,23 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     // rings are read, and nothing else of them.
     let mut dead = false;
     let mut held = alloc::vec::Vec::new();
+    let several = found.iter().filter(|part| part.type_guid == NACRE_POOL).count() as u64;
+    let first = clock();
     let mut chosen = choose(&found, &mut |range| {
-        let mut part = Part { range, logical: logical_usize, dead };
+        let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false };
         let what = holds(&mut part);
         dead = part.dead;
-        held.push((range.start, what));
+        held.push((range.start, what, part.late));
         what
     });
     if let Some(pool) = chosen.pool.filter(|_| !chosen.alone) {
         println!("store: {} partitions of the Nacre pool type: none of them is formatted", held.len());
-        for (start, what) in held {
+        for (start, what, late) in held {
             let n = found.iter().position(|part| part.range.start == start).map_or(0, |at| at + 1);
             let verdict = if start == pool.start { "taken" } else { "left alone" };
+            if late {
+                println!("store: partition {n} is slow to read, and was looked at only in part");
+            }
             println!("store: partition {n} {}: {verdict}", said(what));
         }
     }
@@ -170,6 +175,14 @@ fn read_disk(lba: u64, into: &mut [u8], logical: usize, step: usize) -> Result<(
 struct Part {
     range: Range,
     logical: usize,
+    /// How many such partitions there are, when the first of them was looked
+    /// at, and when this one was (`nacre_store::may_look`).
+    several: u64,
+    first: u64,
+    own: u64,
+    /// A read was not begun, its time being over. What was found before it
+    /// counts.
+    late: bool,
     /// The driver gave no answer in time, or is gone. Nothing more is asked of
     /// it: the root task waits for about one such call (`docs/storage-waits.md`).
     dead: bool,
@@ -183,6 +196,12 @@ impl BlockDevice for Part {
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         if self.dead {
             return Err(DeviceError::Gone);
+        }
+        // Never given up on inside a call: the driver would still be using
+        // the buffer.
+        if !may_look(self.first, self.own, clock(), self.several) {
+            self.late = true;
+            return Err(DeviceError::Timeout);
         }
         let factor = (BLOCK / self.logical) as u64;
         let count = (buffer.len() / self.logical) as u64;
@@ -207,7 +226,7 @@ impl BlockDevice for Part {
 fn said(what: Holds) -> &'static str {
     match what {
         Holds::Nothing => "holds no volume",
-        Holds::Unread => "does not read where a volume would begin",
+        Holds::Unread => "shows no volume, as far as it was read",
         Holds::Traces => "holds traces of a volume",
         Holds::Volume => "holds a volume",
     }

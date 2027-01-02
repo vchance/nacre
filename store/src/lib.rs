@@ -73,6 +73,25 @@ pub fn choose<H: Ord>(found: &[Partition], holds: &mut dyn FnMut(Range) -> H) ->
     Chosen { esp, pool: Some(best.1), alone: false }
 }
 
+/// What looking at all partitions of the type [`NACRE_POOL`] may take, shared
+/// equally between them: some milliseconds do, but a drive may take seconds
+/// over each bad block.
+pub const LOOK_NS: u64 = 20_000_000_000;
+/// After this, counted from the first look, no read is begun for any of them,
+/// however late the earlier ones ended. With one call to the driver at its
+/// longest (45 s) it stays within what the root task waits for the storage
+/// manager (90 s, `docs/storage-waits.md`).
+pub const LOOK_MOST_NS: u64 = 40_000_000_000;
+
+/// Whether another read of a partition may begin at `now`: `first` is when the
+/// first of `partitions` was looked at, `own` when this one was. Each has a
+/// share of its own, so that a slow one in front does not use up the time of
+/// the one that holds the volume.
+pub const fn may_look(first: u64, own: u64, now: u64, partitions: u64) -> bool {
+    let share = if partitions == 0 { 0 } else { LOOK_NS / partitions };
+    now.saturating_sub(own) < share && now.saturating_sub(first) < LOOK_MOST_NS
+}
+
 /// Why a range was not handed out or a transfer was not admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
