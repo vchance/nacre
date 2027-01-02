@@ -1414,6 +1414,10 @@ that the rest is given up is a person's word, asked for before.
   block that an earlier part had left on this one is compared in the step after its
   copy, since nothing says later where it was; a cut just there leaves that one copy
   uncompared, and its hash still tells.
+- **What the comparison does not find.** Where three blocks of one run are bad, the
+  original of one and the copies of two others, neither hash can be met, so no copy
+  is made again: the run reads as an error, though its content could be put together.
+  The comparison is against a write that went wrong, not in place of a second copy.
 - **Before used blocks are looked for, what programs changed is in a checkpoint.** A
   node of the pool tree that a change has replaced is in no table until then, and
   would be taken for one that is used: it would be given an item, and be waiting too.

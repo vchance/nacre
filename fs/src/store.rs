@@ -123,6 +123,11 @@ impl Space {
         next(&self.free).into_iter().chain(self.waiting.values().filter_map(next)).min()
     }
 
+    /// The addresses of the closed part, if there is one.
+    pub fn closed_part(&self) -> Option<Range<u64>> {
+        self.closed.clone()
+    }
+
     /// Every free run, and every waiting one.
     #[allow(clippy::type_complexity)]
     pub fn every_run(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {

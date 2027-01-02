@@ -837,8 +837,10 @@ impl<D: BlockDevice> Fs<D> {
     /// The table of the format note's section 8 as it is in memory, with what no
     /// checkpoint has written yet: that every address of a part is exactly one of
     /// free, waiting, a node of the pool's tree, used at its own place by a kept
-    /// commit or the head, held, or a new place; and that every moved address is
-    /// used. Answers what is not so. [`Fs::check`] asks the same of the medium,
+    /// commit or the head, held, or a new place; that every moved address is used;
+    /// and that the counters say the same. Nothing of when a block may be used
+    /// again, nor of what lies at a new place: the power cuts and [`Fs::scrub`]
+    /// are for those. Answers what is not so. [`Fs::check`] asks the same of the medium,
     /// and only when everything is written. It walks every kept commit: for
     /// tests, after each step they take.
     #[doc(hidden)]
@@ -893,10 +895,20 @@ impl<D: BlockDevice> Fs<D> {
 
         let table = self.st.table;
         let state = |at: u64| table.iter().find(|part| part.addresses().contains(&at)).map(|part| part.state);
+        let shut = table.iter().find(|part| matches!(part.state, PartState::Leaving | PartState::Emptied)).map(|part| part.addresses());
+        if self.st.space.closed_part() != shut {
+            report.fault(format!("{:?} is closed, and {shut:?} is leaving or emptied", self.st.space.closed_part()));
+        }
         let mut items: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut held = alloc::vec![0u64; owner.parts.len()];
+        let mut moved = (0, 0);
         let mut from = 0;
         while let Some(item) = self.st.next_item(from)? {
             from = item.at + item.count;
+            moved = (moved.0 + item.count, moved.1 + 1);
+            if let Some(part) = table.iter().position(|part| part.addresses().contains(&item.at)) {
+                held[part] += item.count;
+            }
             claim(&mut owner, &mut report, item.place, item.count, 5, "a new place");
             if !matches!(state(item.place), Some(PartState::InUse | PartState::Leaving)) {
                 report.fault(format!("the new place {} of {} is on no part that may have one", item.place, item.at));
@@ -905,6 +917,9 @@ impl<D: BlockDevice> Fs<D> {
                 claim(&mut owner, &mut report, item.at, item.count, 6, "a moved address");
             }
             items.insert(item.at, item.count);
+        }
+        if moved != (self.st.moved.blocks, self.st.moved.entries) || !table.iter().map(|part| part.held).eq(held.iter().copied()) {
+            report.fault(format!("the items say {moved:?} blocks and entries, and {held:?} held: the counters do not"));
         }
         for (&address, &blocks) in &used {
             for (at, count, place) in self.st.split(address, blocks)? {
@@ -929,6 +944,10 @@ impl<D: BlockDevice> Fs<D> {
             }
             if part.state == PartState::Emptied && who.iter().any(|who| matches!(who, 2..=5)) {
                 report.fault("a part that is emptied has more than free and moved addresses".into());
+            }
+            // Its moved addresses are not claimed above.
+            if part.state == PartState::Out && who.iter().any(|&who| who != 0) {
+                report.fault("a part that is out has an address that is not moved".into());
             }
         }
         Ok(report.errors)

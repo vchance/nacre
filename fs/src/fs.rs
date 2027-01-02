@@ -2519,6 +2519,7 @@ impl<D: BlockDevice> Fs<D> {
         self.write_root(&record)?;
         self.st.moved.settled(root);
         self.leaving.nodes = 0;
+        self.leaving.given_back = 0;
         self.leaving.pieces = 0;
         self.leaving.blocks = 0;
 
