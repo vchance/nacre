@@ -267,9 +267,22 @@ impl<D: BlockDevice> Fs<D> {
     /// checkpoint changes does, as in every checkpoint.
     pub fn move_some(&mut self, slice: Slice) -> Result<Moving, Error> {
         self.writable()?;
-        let Some(part) = self.departing() else { return Ok(Moving::Done) };
         self.take_over()?;
         let slice = Slice { blocks: slice.blocks.max(1), pieces: slice.pieces.max(1) };
+        let moving = self.one_step(slice)?;
+        if moving != Moving::NoRoom || !self.unsaved() {
+            return Ok(moving);
+        }
+        // What a program changed was let in only because its checkpoint fits,
+        // whatever that takes. Asked again when some of it is placed, the
+        // estimate may say no: so that checkpoint is made, and the step is
+        // judged by itself.
+        self.checkpoint()?;
+        self.one_step(slice)
+    }
+
+    fn one_step(&mut self, slice: Slice) -> Result<Moving, Error> {
+        let Some(part) = self.departing() else { return Ok(Moving::Done) };
         match part.state {
             PartState::InUse => Ok(Moving::Done),
             PartState::Leaving => self.leave(&part, slice),
