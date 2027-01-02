@@ -1328,6 +1328,9 @@ impl Jobs {
         let window = match start.window {
             true => {
                 let Some(window) = desktop::add(self.number + 1, name) else {
+                    // The number is used up: a removal of it may still be
+                    // under way, which must not meet another program's window.
+                    self.number += 1;
                     let _ = writeln!(self, "{ERROR}no window for it: eight are open, or the screen program does not take it{PLAIN}");
                     let _ = destroy(budget);
                     let _ = delete(budget);
@@ -1500,6 +1503,8 @@ impl Jobs {
             }
             Err(failure) => {
                 if let Some(window) = window {
+                    // As above: the removal is another thread's, and later.
+                    self.number += 1;
                     desktop::give_up(window);
                     drop_window(window);
                 }

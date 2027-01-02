@@ -96,6 +96,9 @@ pub struct Made {
     /// The capability of it at the screen program and the one at the console,
     /// which the program is given.
     pub caps: [u64; 2],
+    /// What says the window is to go, if its program is never started. Made
+    /// before the window is, so that giving up cannot fail for want of a slot.
+    gone: u64,
 }
 
 /// A new window `number` called `name`, which takes the keys while the text
@@ -106,40 +109,42 @@ pub fn add(number: u32, name: &str) -> Option<Made> {
         return None;
     }
     let place = PLACES.take(number)?;
+    let Ok(gone) = derive(NOTE.load(SeqCst), rights::SIGNAL, 1 << place) else {
+        PLACES.free(place);
+        return None;
+    };
     let request = Request::Add { number, focus: true, name: Chunk::take(name.as_bytes()) };
     let deadline = clock().saturating_add(PATIENCE);
     // The picture first: the console names only what is there to be seen.
     let both = [DESK, CONSOLE].into_iter().all(|to| ask(to, request, [None, None], deadline) == Some(Reply::Done));
     let badged = |from| derive(from, rights::SEND | rights::GRANT, window::badge(number)).ok();
     match (both, badged(DESK), badged(CONSOLE)) {
-        (true, Some(desk), Some(console)) => Some(Made { place, caps: [desk, console] }),
+        (true, Some(desk), Some(console)) => Some(Made { place, caps: [desk, console], gone }),
         (_, desk, console) => {
             for slot in [desk, console].into_iter().flatten() {
                 let _ = delete(slot);
             }
-            abandon(place);
+            abandon(gone);
             None
         }
     }
 }
 
-/// Has the window of `made` taken away by the watching thread: at once for a
-/// program that was never started.
-fn abandon(place: usize) {
-    let note = NOTE.load(SeqCst);
-    if let Ok(badged) = derive(note, rights::SIGNAL, 1 << place) {
-        let _ = user::signal(badged);
-        let _ = delete(badged);
-    }
+/// Has a window whose program was never started taken away by the watching
+/// thread.
+fn abandon(gone: u64) {
+    let _ = user::signal(gone);
+    let _ = delete(gone);
 }
 
 /// The program was not started: its window goes.
 pub fn give_up(made: Made) {
-    abandon(made.place);
+    abandon(made.gone);
 }
 
 /// Has the window taken away when the program in `domain` ends.
 pub fn watch(domain: u64, made: Made) {
+    let _ = delete(made.gone);
     // A domain that has ended already signals at once. Where the kernel will
     // not register it the window stays until the next start: it cannot be
     // taken away while its program may still run.
