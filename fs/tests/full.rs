@@ -290,19 +290,35 @@ fn held(fs: &mut Fs<MemDevice>, names: &[String]) -> u64 {
         .sum()
 }
 
-/// Fills a pool and removes every file again. Answers what was refused.
-fn fill_and_empty(blocks: u64, way: usize, then: Then) -> Option<String> {
+/// Fills a pool and removes every file again. Answers what was refused, and
+/// whether a pin was made.
+fn fill_and_empty(blocks: u64, way: usize, then: Then) -> (Option<String>, bool) {
     let context = format!("{blocks} blocks, way {way}, {then:?}");
     let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
-    let names = fill(&mut fs, way);
+    let mut names = fill(&mut fs, way);
     let went_in = held(&mut fs, &names);
     let mut pinned = false;
     if then == Then::Pinned {
-        let head = fs.commits().unwrap().last().unwrap().sequence;
-        // A pool filled to the last block may refuse a pin.
-        pinned = fs.pin("all", head).and_then(|()| fs.checkpoint()).is_ok();
+        // A pool filled to the last block may refuse a pin: then with as few
+        // files less as it takes.
+        for _ in 0..=names.len() / 2 {
+            let head = fs.commits().unwrap().last().unwrap().sequence;
+            match fs.pin("all", head) {
+                Ok(()) => {
+                    fs.checkpoint().unwrap_or_else(|e| panic!("{context}: after the pin: {e:?}"));
+                    pinned = true;
+                    break;
+                }
+                Err(Error::NoSpace) => {}
+                Err(error) => panic!("{context}: the pin: {error:?}"),
+            }
+            let name = names.pop().unwrap();
+            remove(&mut fs, &name).unwrap_or_else(|e| panic!("{context}: {name} removed for a pin: {e:?}"));
+            fs.checkpoint().unwrap();
+        }
         assert!(!fs.info().failed, "{context}");
     }
+    let made = pinned;
     if then == Then::Damaged {
         fs = damage_content(&fs, 3);
     }
@@ -347,17 +363,22 @@ fn fill_and_empty(blocks: u64, way: usize, then: Then) -> Option<String> {
         let now = held(&mut fs, &again);
         assert!(now * 4 >= went_in * 3, "{context}: {went_in} blocks went in, then {now}");
     }
-    (refused > 0).then(|| format!("{context}: {refused} of {} removals refused, the first is number {first:?}; {:?}", names.len(), fs.info()))
+    ((refused > 0).then(|| format!("{context}: {refused} of {} removals refused, the first is number {first:?}; {:?}", names.len(), fs.info())), made)
 }
 
 fn empties(sizes: &[u64]) {
     let mut worst = Vec::new();
     for &blocks in sizes {
+        let mut pins = 0;
         for way in 0..7 {
             for then in [Then::Remove, Then::Reopen, Then::Damaged, Then::Pinned] {
-                worst.extend(fill_and_empty(blocks, way, then));
+                let (refused, pinned) = fill_and_empty(blocks, way, then);
+                worst.extend(refused);
+                pins += u64::from(pinned);
             }
         }
+        println!("{blocks} blocks: {pins} of 7 were pinned");
+        assert!(pins >= 6, "{blocks} blocks: {pins} of 7 were pinned, the others are no case with a pin");
     }
     assert!(worst.is_empty(), "{:#?}", worst);
 }
@@ -620,4 +641,274 @@ fn check_after_the_commits_between_versions_are_dropped() {
         fs.checkpoint().unwrap();
         sound(&mut fs).unwrap_or_else(|e| panic!("after drop of {c} (pin {head}) {done:?}: {e}"));
     }
+}
+
+/// A full pool whose free space is to be places of 4 blocks with something
+/// between them: `gaps` files of 4 blocks, one block after each, `small` files of
+/// 3 blocks, no older version, and the rest filled. Each gap that is removed is
+/// such a place.
+fn gaps_in_a_full_pool(blocks: u64, gaps: u64, small: u64) -> Fs<MemDevice> {
+    gaps_beside_a_long_file(blocks, gaps, small, 0)
+}
+
+/// The same with a file `long` of so many chunks of 4 KiB, written from its
+/// start to its end, which leaves the leaves that name them half full.
+fn gaps_beside_a_long_file(blocks: u64, gaps: u64, small: u64, long: u64) -> Fs<MemDevice> {
+    let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
+    let root = fs.root();
+    if long != 0 {
+        let mut txn = fs.begin();
+        let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        for from in (0..long).step_by(100) {
+            let mut txn = fs.begin();
+            let count = (long - from).min(100) as usize;
+            fs.write(&mut txn, &file, from * BLOCK as u64, &pattern(from, count * BLOCK)).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+    }
+    let mut make = |names: &mut dyn Iterator<Item = (String, usize)>| {
+        let mut txn = fs.begin();
+        for (name, size) in names {
+            let file = fs.create_file(&mut txn, &root, &name).unwrap();
+            fs.write(&mut txn, &file, 0, &pattern(size as u64, size)).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+    };
+    make(&mut (0..small).map(|n| (format!("small{n}"), 3 * BLOCK)));
+    for from in (0..gaps).step_by(20) {
+        make(&mut (from..gaps.min(from + 20)).flat_map(|n| [(format!("gap{n}"), 4 * BLOCK), (format!("sep{n}"), BLOCK)]));
+    }
+    let (mut n, mut size) = (0, 64 * BLOCK);
+    while size >= BLOCK {
+        match put(&mut fs, &format!("fill{n}"), size) {
+            Ok(()) => n += 1,
+            // What was held by older versions, and what waits, is filled too.
+            Err(Error::NoSpace) => {
+                let old: Vec<u64> = fs.commits().unwrap().iter().map(|commit| commit.sequence).filter(|&commit| commit != fs.head()).collect();
+                for commit in old {
+                    fs.drop_commit(commit).unwrap();
+                }
+                size /= 2;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    fs
+}
+
+/// Files of 3 blocks written over, each in a commit that is not durable, where
+/// the free space is places of 4 blocks: the block that is left of each is of no
+/// use to the next, nor to a node.
+#[test]
+fn small_runs_in_small_places_leave_room_for_their_checkpoint() {
+    const SMALL: u64 = 128;
+    let full = gaps_in_a_full_pool(4200, 400, SMALL);
+    let (mut all, mut refused, mut early) = (0, 0, 0);
+    for gone in (20..=400).step_by(if common::short() { 20 } else { 4 }) {
+        let mut fs = again(&full);
+        for n in 0..gone {
+            remove(&mut fs, &format!("gap{n}")).unwrap();
+        }
+        let old: Vec<u64> = fs.commits().unwrap().iter().map(|commit| commit.sequence).filter(|&commit| commit != fs.head()).collect();
+        for commit in old {
+            fs.drop_commit(commit).unwrap();
+        }
+        fs.checkpoint().unwrap();
+        let context = format!("{gone} gaps, {} free", fs.info().free_blocks);
+        let root = fs.root();
+        let before = fs.info().sequence;
+        let mut done = 0;
+        for n in 0..SMALL {
+            let mut txn = fs.begin();
+            let file = fs.lookup(None, &root, &format!("small{n}")).unwrap();
+            fs.write(&mut txn, &file, 0, &pattern(n + 7, 3 * BLOCK)).unwrap();
+            match fs.commit(txn, Durability::Atomic) {
+                Ok(_) => done += 1,
+                Err(Error::NoSpace) => break,
+                Err(error) => panic!("{context}: after {done}: {error:?}"),
+            }
+        }
+        early += u64::from(fs.info().sequence != before);
+        fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint of {done} changes: {e:?}"));
+        let mut fs = again(&fs);
+        let root = fs.root();
+        for n in 0..done {
+            let file = fs.lookup(None, &root, &format!("small{n}")).unwrap();
+            assert!(fs.read(None, &file, 0, 3 * BLOCK).unwrap() == pattern(n + 7, 3 * BLOCK), "{context}: small{n} of {done}");
+        }
+        sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+        all += u64::from(done == SMALL);
+        refused += u64::from(done < SMALL);
+    }
+    // Where the room does not hold them all, a checkpoint between two of them
+    // makes what the first ones replaced free, or one is refused.
+    println!("{all} took all changes, {refused} refused one, {early} made a checkpoint before the last");
+    assert!(all > early && early + refused > 0, "{all} took all changes, {refused} refused one, {early} early");
+}
+
+/// A chunk of 4 KiB written over in leaf after leaf of a large file, each in a
+/// commit that is not durable, where the free space is places of 4 blocks. Each
+/// takes a leaf along. Were a place taken for a chunk, then for its leaf, then for
+/// the next chunk, each would begin a place of its own, and what is left of a
+/// chunk's would be of no use to a leaf.
+#[test]
+fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
+    const LEAVES: u64 = 150;
+    // About what a leaf names that was filled from one side.
+    const APART: u64 = 70;
+    let full = gaps_beside_a_long_file(15_500, 360, 0, LEAVES * APART);
+    let (mut all, mut refused, mut early) = (0, 0, 0);
+    for gone in (40..=360).step_by(if common::short() { 10 } else { 2 }) {
+        let mut fs = again(&full);
+        for n in 0..gone {
+            remove(&mut fs, &format!("gap{n}")).unwrap();
+        }
+        let old: Vec<u64> = fs.commits().unwrap().iter().map(|commit| commit.sequence).filter(|&commit| commit != fs.head()).collect();
+        for commit in old {
+            fs.drop_commit(commit).unwrap();
+        }
+        fs.checkpoint().unwrap();
+        let context = format!("{gone} gaps, {} free", fs.info().free_blocks);
+        let root = fs.root();
+        let file = fs.lookup(None, &root, "long").unwrap();
+        let before = fs.info().sequence;
+        let mut done = 0;
+        for n in 0..LEAVES {
+            let mut txn = fs.begin();
+            fs.write(&mut txn, &file, n * APART * BLOCK as u64, &pattern(n + 7, BLOCK)).unwrap();
+            match fs.commit(txn, Durability::Atomic) {
+                Ok(_) => done += 1,
+                Err(Error::NoSpace) => break,
+                Err(error) => panic!("{context}: after {done}: {error:?}"),
+            }
+        }
+        early += u64::from(fs.info().sequence != before);
+        fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint of {done} changes: {e:?}"));
+        let mut fs = again(&fs);
+        let root = fs.root();
+        let file = fs.lookup(None, &root, "long").unwrap();
+        for n in 0..done {
+            assert!(fs.read(None, &file, n * APART * BLOCK as u64, BLOCK).unwrap() == pattern(n + 7, BLOCK), "{context}: {n} of {done}");
+        }
+        sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+        all += u64::from(done == LEAVES);
+        refused += u64::from(done < LEAVES);
+    }
+    println!("{all} took all changes, {refused} refused one, {early} made a checkpoint before the last");
+    assert!(all > early && early + refused > 0, "{all} took all changes, {refused} refused one, {early} early");
+}
+
+/// Pins, pins removed and the retention set, on a pool with hardly any room and
+/// with changes that wait: done or refused, and the next checkpoint has its room.
+/// Once made one by one between checkpoints, and once all before one.
+#[test]
+fn pins_in_a_full_pool_leave_room_for_the_checkpoint() {
+    let full = gaps_in_a_full_pool(4200, 100, 20);
+    let (mut made, mut refused) = (0, 0);
+    for gone in [0, 1, 5, 20, 60] {
+        for each in [1, 7, usize::MAX] {
+            let mut fs = again(&full);
+            for n in 0..gone {
+                remove(&mut fs, &format!("gap{n}")).unwrap();
+            }
+            let context = format!("{gone} gaps, {each} to a checkpoint, {} free", fs.info().free_blocks);
+            // What waits is let in up to the edge.
+            let root = fs.root();
+            for n in 0..20 {
+                let mut txn = fs.begin();
+                let file = fs.lookup(None, &root, &format!("small{n}")).unwrap();
+                fs.write(&mut txn, &file, 0, &pattern(n + 7, 3 * BLOCK)).unwrap();
+                match fs.commit(txn, Durability::Atomic) {
+                    Ok(_) => {}
+                    Err(Error::NoSpace) => break,
+                    Err(error) => panic!("{context}: {error:?}"),
+                }
+            }
+            let head = fs.head();
+            // Names all over the table, and long, so that it grows.
+            let name = |n: usize| format!("{:03}{}", n * 389 % 1000, "x".repeat(200));
+            let mut pins = 0;
+            for n in 0..1000 {
+                match fs.pin(&name(n), head) {
+                    Ok(()) => pins += 1,
+                    Err(Error::NoSpace) => {
+                        refused += 1;
+                        break;
+                    }
+                    Err(error) => panic!("{context}: pin {n}: {error:?}"),
+                }
+                if n % each == each - 1 {
+                    fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint after pin {n}: {e:?}"));
+                }
+            }
+            fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint after {pins} pins: {e:?}"));
+            sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {pins} pins: {e}"));
+            // What takes away is never refused for room.
+            for n in 0..pins {
+                fs.unpin(&name(n)).unwrap_or_else(|e| panic!("{context}: unpin {n} of {pins}: {e:?}"));
+                fs.set_retention(Retention::DEFAULT).unwrap_or_else(|e| panic!("{context}: the retention after unpin {n}: {e:?}"));
+                if n % each == each - 1 {
+                    fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint after unpin {n} of {pins}: {e:?}"));
+                }
+            }
+            fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the last checkpoint: {e:?}"));
+            assert_eq!(fs.pins().unwrap().len(), 0);
+            sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+            made += pins;
+        }
+    }
+    println!("{made} pins made, {refused} times one was refused");
+    assert!(made > 0);
+}
+
+/// Old versions fill a volume that is in use, up to what is kept back. A pin finds
+/// room in it as a write does, by giving up the oldest of them, and never the one
+/// that it names.
+#[test]
+fn a_pin_finds_room_where_old_versions_fill_the_volume() {
+    let mut fs = Fs::format(MemDevice::new(2048), options()).unwrap();
+    let root = fs.root();
+    put(&mut fs, "f", 20 * BLOCK).unwrap();
+    let write = |fs: &mut Fs<MemDevice>, n: u64| {
+        let mut txn = fs.begin();
+        let file = fs.lookup(Some(&mut txn), &root, "f").unwrap();
+        fs.write(&mut txn, &file, 0, &pattern(n, 20 * BLOCK)).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+    };
+    let mut n = 0;
+    for round in 0..4 {
+        // Until a write has given versions up, and a little further each time.
+        let before = fs.info().given_up_for_room;
+        while fs.info().given_up_for_room == before {
+            write(&mut fs, n);
+            n += 1;
+        }
+        for _ in 0..round {
+            write(&mut fs, n);
+            n += 1;
+        }
+        // The oldest, which is the next that would be given up.
+        let pinned: Vec<u64> = fs.pins().unwrap().into_iter().map(|(_, sequence)| sequence).collect();
+        let oldest = fs.commits().unwrap().iter().map(|c| c.sequence).find(|c| !pinned.contains(c)).unwrap();
+        // Its names, long ones, take what is left, until one of them has to find room.
+        let before = fs.info().given_up_for_room;
+        let mut pins = 0;
+        while fs.info().given_up_for_room == before {
+            assert!(pins < 20_000, "round {round}: no pin had to find room: {:?}", fs.info());
+            fs.pin(&format!("{round}-{pins}{}", "x".repeat(200)), oldest).unwrap_or_else(|e| panic!("round {round}, pin {pins}: {e:?}, {:?}", fs.info()));
+            pins += 1;
+            if pins % 50 == 0 {
+                fs.checkpoint().unwrap();
+            }
+        }
+        fs.checkpoint().unwrap();
+        assert!(fs.commits().unwrap().iter().any(|c| c.sequence == oldest), "round {round}: the pinned one was given up");
+        sound(&mut fs).unwrap();
+        // The next round has the room again.
+        for pin in 1..pins {
+            fs.unpin(&format!("{round}-{pin}{}", "x".repeat(200))).unwrap();
+        }
+    }
+    assert_eq!(fs.pins().unwrap().len(), 4);
 }
