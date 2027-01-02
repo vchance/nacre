@@ -1611,3 +1611,38 @@ fn a_window_that_fails_half_way_is_invalidated_when_a_device_is_attached() {
         drop(space);
     }
 }
+
+/// A live program that holds a space and a function attaches the device again
+/// between any two steps of the `DESTROY` of the budget that pays for the
+/// space: refused, or every step would only detach it, for ever.
+#[test]
+fn a_holder_of_a_space_cannot_keep_its_destroy_going() {
+    let mut w = world();
+    let sub = w.ok(call::SPLIT, [B, 400, 0, 0])[1];
+    let space = w.ok(call::DMA_CREATE, [sub, 0, 0, 0])[1];
+    let object = w.rig.object_in(w.p, space).expect("made");
+    let (function, _) = w.claim(EDU);
+    w.ok(call::DMA_ATTACH, [space, function, 0, 0]);
+    let budget = w.rig.budget(300);
+    let x = w.rig.spawn(&[], budget);
+    let (from, to) = (w.rig.domain(w.p), w.rig.domain(x));
+    let theirs = w.rig.scheduler.give(from, space, to, rights::CONTROL);
+    let device = w.rig.scheduler.give(from, function, to, rights::CONTROL);
+    w.rig.paused = true;
+    let p = w.p;
+    let mut outcome = w.rig.call(p, call::DESTROY, [sub, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(steps < 60, "the DESTROY does not end");
+        let again = w.rig.call(x, call::DMA_ATTACH, [theirs, device, 0, 0]);
+        assert!(matches!(again, Outcome::Reply([status::OK | status::GONE | status::OCCUPIED, ..])), "{again:?}");
+        outcome = w.rig.step(p);
+        steps += 1;
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+    assert!(!w.rig.exists(object));
+    w.rig.check();
+    // The function is free for another space.
+    let other = w.ok(call::DMA_CREATE, [B, 0, 0, 0])[1];
+    w.ok(call::DMA_ATTACH, [other, function, 0, 0]);
+}
