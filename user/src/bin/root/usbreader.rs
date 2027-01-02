@@ -24,7 +24,7 @@
 use nacre_stick::Status;
 #[cfg(feature = "stick-save")]
 use user::link::usb::SUPERVISOR_SAVE;
-use user::link::usb::{SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE};
+use user::link::usb::{SUPERVISOR_LIST, SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE};
 use user::rights::{ALL, GRANT, READ, RECEIVE, SEND, SIGNAL, WRITE};
 use user::spawn::{Give, DEEP_STACK_PAGES};
 use user::{
@@ -70,6 +70,10 @@ const _: () = assert!(SILENT_NS <= nacre_stick::SAVE_SILENT_NS);
 /// one look.
 const LOOK_NS: u64 = 500_000_000;
 const LOOKS: usize = 8;
+/// How often the list endpoint is looked at while nothing else wakes the supervisor.
+const LIST_LOOK_NS: u64 = 500_000_000;
+/// How long the next question of the shell is waited for after an answer that was not the last: it asks at once.
+const LIST_FOLLOW_NS: u64 = 60_000_000;
 /// The rules by which `xhci` turns off a port that lists its stick too often,
 /// and resets no stick for now that it has reset often.
 #[cfg(feature = "stick-save")]
@@ -701,6 +705,48 @@ impl Reports {
                 let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
             }
         }
+    }
+
+    /// Answers the calls on the list endpoint (`nacre_stick::list`): which sticks are there, from `sticks`, the shell's question and nobody's
+    /// else. It holds nothing, asks nothing of any device and changes nothing; at most [`LOOKS`] calls a time, and a call that is not the one
+    /// question with badge 0 is answered that there is none.
+    pub(super) fn answer_list(&mut self, sticks: &[nacre_stick::list::Listed], more: bool) {
+        use nacre_stick::list;
+        if !super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // The first question is taken if it is there; after an answer that is not the last the next is waited for a moment, for the shell asks at
+        // once, and a pass that found it gone would answer it only a pass later.
+        let mut next = clock();
+        for _ in 0..LOOKS {
+            let Ok(got) = receive(SUPERVISOR_LIST, self.answer, 1, next) else {
+                break;
+            };
+            next = clock();
+            if got.message.slots[0] != NO_SLOT {
+                let _ = delete(u64::from(got.message.slots[0]));
+            }
+            if !got.message.called() {
+                continue;
+            }
+            let asked = if got.badge == 0 && got.message.label == list::WHICH { usize::try_from(got.message.words[0]).ok() } else { None };
+            let answer = match asked.and_then(|at| sticks.get(at).map(|one| (at, one))) {
+                Some((at, one)) => {
+                    if at + 1 < sticks.len().min(list::MOST) {
+                        next = clock().saturating_add(LIST_FOLLOW_NS);
+                    }
+                    Message::new(list::OK, list::encode(sticks.len().min(list::MOST), at, one, more))
+                }
+                None => Message::new(list::NONE, [0; 4]),
+            };
+            // A caller that has ended is not there to hear it.
+            let _ = reply(self.answer, &answer);
+        }
+    }
+
+    /// When the list endpoint is looked at again: it is asked rarely, and by one program.
+    pub(super) fn list_wake(&self) -> u64 {
+        if super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) { clock().saturating_add(LIST_LOOK_NS) } else { NEVER }
     }
 
     /// When the root task has to look again. `reader`: whether one runs.
