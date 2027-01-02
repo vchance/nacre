@@ -389,18 +389,37 @@ screen. Settings, aliases, allowed policies and `wasm setup` were files of the o
 On the Mac. `docs/making-a-pearl-stick.md`, "The first real stick", steps 1 and 2, with one thing before it: the program refuses a stick that a computer can
 start from, **its own among them**, and nothing switches that off. So the stick is emptied first, and the refusal is used to be sure which disk it is:
 
-1. Unplug every other stick and external drive. Plug in the Pearl stick. If the Mac says it is not readable: Ignore, never Initialize.
-2. `diskutil list external physical` must list **exactly one** disk. Note its name, `diskN`, and its size. Then `diskutil unmountDisk /dev/diskN`.
-3. Run the program: `sudo pearl/tool/nacre-fs mkstick /dev/diskN --device --boot-file pearl/kernel/BOOTX64.EFI`. It must **refuse**, with
-   `it holds something a computer boots from (...)`, and list in the brackets what the disk holds. That list must show two partitions, `an EFI system partition` and `a Pearl partition`: this is the Pearl stick. If it
-   shows anything else, or asks a question, type nothing and stop: it is another disk.
-4. Only then, with the same `diskN` and the stick not touched in between: `diskutil eraseDisk MS-DOS EMPTY MBR /dev/diskN`. **This erases at once and does not
-   ask.** From here the old files of the stick are gone. (`diskutil` refuses the disk the Mac is running from.)
-5. `diskutil unmountDisk /dev/diskN`, then the command of step 3 again, with `--config-file pearl/NACRE.CFG` and `--pearl-dir pearl/files` if wanted. Now it
-   asks: the stick's name, model and size, one FAT32 volume `EMPTY`. Type the line it shows (`diskN <size> ERASE`).
-6. Wait for `Ejected: finished, you can pull it out`.
+Two people do this: the **helper** (an assistant at the Mac's command line) runs the `diskutil` commands, and the **owner** holds the stick and says yes. The
+owner runs `nacre-fs` in a Terminal window of their own: it asks for the Mac's password and takes its line from a terminal only.
 
-If step 5 shows a Pearl partition and the warning `It already holds a Pearl partition: that may be somebody's files`, step 4 did not reach this disk: type
+1. Owner: unplug every other stick and external drive, and plug in the Pearl stick. If the Mac says it is not readable: Ignore, never Initialize.
+2. Helper, reading only:
+
+       diskutil list external physical
+       diskutil info /dev/diskN
+
+   Go on only if **all** of these hold: the first command lists exactly one disk, and it is `diskN`; it has two partitions, an EFI one of about 64 MiB named
+   `EFI system partition` or `PEARLBOOT` and one the Mac does not know; and the second says `Whole: Yes`, `Device Location: External`, `Protocol: USB`,
+   `Removable Media: Removable`, `Virtual: No`. No disk, two disks, or one line different: stop.
+3. Helper: `diskutil unmountDisk /dev/diskN`. Owner: `sudo pearl/tool/nacre-fs mkstick /dev/diskN --device --boot-file pearl/kernel/BOOTX64.EFI`. It must
+   **refuse**, with `it holds something a computer boots from (...)`, and name in the brackets `an EFI system partition` and `a Pearl partition`: this is a Pearl stick.
+   If it names anything else, or asks a question, type nothing and stop.
+4. Helper: show the owner the disk's name, its model (`Device / Media Name`) and its size (`Disk Size`, GB and bytes) as `diskutil info` gave them, and ask:
+   *"`diskutil` will erase this disk at once, without asking again. Is this the stick in your hand, and may I?"* **The owner compares** the size with the one
+   printed on the stick (32 GB printed is about 32 GB here), the model with its maker, and that nothing else is plugged in. Only a yes to this question counts,
+   not an earlier one.
+5. Helper, after the yes: the two commands of step 2 **again**. Still exactly one external disk, the same `diskN`, the same model, the same size **in bytes**. If the
+   stick was unplugged since step 2, or anything differs, begin at 2. Then, with that name and by itself, not in a script or with another command:
+
+       diskutil eraseDisk MS-DOS EMPTY MBR /dev/diskN
+
+   **From here the stick's old files are gone.** It must end with `Finished erase on diskN`. If it ends with an error, do not try another disk or another command: stop.
+6. Helper: `diskutil list /dev/diskN` must show one partition, `EMPTY`; then `diskutil unmountDisk /dev/diskN`. Owner: the command of step 3 again, with
+   `--config-file pearl/NACRE.CFG` and `--pearl-dir pearl/files` if wanted. Now it asks. It must show the same name, model and size, and a FAT32 volume with the
+   label `EMPTY`. The owner types the line it shows (`diskN <size> ERASE`).
+7. Wait for `Ejected: finished, you can pull it out`. If it says `NOT ejected`, the helper runs the `diskutil eject` it names before the stick is pulled.
+
+If step 6 shows a Pearl partition and the warning `It already holds a Pearl partition: that may be somebody's files`, step 5 did not reach this disk: type
 nothing, and begin at 2.
 
 Then on the laptop, with the everyday version running (its own stick may be pulled once the shell is up): put the Pearl stick in, wait a few seconds,
@@ -411,7 +430,7 @@ Then on the laptop, with the everyday version running (its own stick may be pull
 
 The boots do all of A and B, and the Pearl stick of C, on QEMU with a drive laid out as the laptop's (`x86-everyday-laptop`, `x86-clear-stick`,
 `x86-nvme-zero`). They do not show: the laptop's own drive taking 20 GiB of writes at once, and how long that takes; a drive whose cache loses what it said
-was flushed; the question on the laptop's own screen; the Pearl stick's making on a real stick with the step 4 before it. **No report compares the drive before and after**
+was flushed; the question on the laptop's own screen; the Pearl stick's making on a real stick with the erasing of step 5 before it. **No report compares the drive before and after**
 unless the owner wants one: it is one start of the report stick before A and one after B, before Windows starts (section 7), and it is the only way to see
 on the real drive that nothing else changed.
 
