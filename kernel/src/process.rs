@@ -320,8 +320,25 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         match cpu.run(scheduler) {
             Some(Trap::Interrupt) => cpu.interrupted(scheduler),
             trap => {
+                let number = match &trap {
+                    Some(Trap::Syscall { number, .. }) => *number as i64,
+                    Some(_) => -2,
+                    None => -1,
+                };
+                let (from, budget) = (arch::now_ns(), cpu.probe[2]);
                 let handled = cpu.call_scheduler(scheduler, trap);
+                let (slot, to) = (handled.id.slot, arch::now_ns());
                 cpu.handle(scheduler, handled);
+                if number >= 0 && budget != NEVER && to - from > 3_000_000 {
+                    use nacre_core::scheduler::PROBE_HELD;
+                    let [since, held, logged, by, kind] = core::array::from_fn(|n| PROBE_HELD[n].load(Relaxed));
+                    scheduler.log(format_args!(
+                        "PROBE CALL core {core}: thread {slot} with a budget was {} us in call {number}; the last long hold of the world lock: core {by}, kind {kind}, {} us, {} of it writing lines, from {} us to {} us after the call began",
+                        (to - from) / 1000, held / 1000, logged / 1000,
+                        (since as i64 - from as i64) / 1000,
+                        ((since + held) as i64 - from as i64) / 1000,
+                    ));
+                }
             }
         }
     }
