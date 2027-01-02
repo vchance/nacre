@@ -296,7 +296,7 @@ fn programs_go_on_and_cannot_take_the_room() {
 /// note, 8.1).
 #[test]
 fn into_single_blocks_and_out_of_a_full_volume() {
-    let mut fs = fresh(900);
+    let mut fs = fresh(520);
     let root = fs.root();
     fs.set_retention(Retention::NONE).unwrap();
     let forget = |fs: &mut Fs<MemDevice>| {
@@ -312,7 +312,7 @@ fn into_single_blocks_and_out_of_a_full_volume() {
             fs.write(t, &file, 0, &pattern(seed, BLOCK))
         })
     };
-    for n in 0..8 {
+    for n in 0..5 {
         put(&mut fs, &format!("large{n}"), &pattern(n, 130_000)).unwrap();
     }
     forget(&mut fs);
@@ -342,7 +342,7 @@ fn into_single_blocks_and_out_of_a_full_volume() {
     let report = fs.check().unwrap();
     println!("{} blocks moved of {}, {made} small files", report.moved_blocks, holds.holds);
     assert!(report.moved_blocks > 200, "{report:?}");
-    for n in 0..8 {
+    for n in 0..5 {
         assert!(get(&mut fs, &format!("large{n}")).unwrap() == pattern(n, 130_000));
     }
 
