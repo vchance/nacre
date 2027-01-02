@@ -193,8 +193,8 @@ impl OneStick {
 
     /// A new `xhci` counts its connections anew, and nothing of the last one's driver is left.
     fn new_instance(&mut self) {
-        one.stick.new_instance();
-        (self.bind_at, self.again,self.seen, self.told, self.unreadable) = (0, AGAIN_NS, None, None, false);
+        self.stick.new_instance();
+        (self.bind_at, self.again, self.seen, self.told, self.unreadable) = (0, AGAIN_NS, None, None, false);
     }
 }
 
