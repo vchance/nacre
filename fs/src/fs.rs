@@ -153,6 +153,9 @@ pub struct PoolInfo {
     pub rolled_back_from: Option<u64>,
     /// Why the rings did not say which root counts: the pool is read-only.
     pub unsure: Option<Why>,
+    /// A part that the newest root names and that is not here: the pool is
+    /// shown, for reading only, as it was just before that part joined.
+    pub missing_part: Option<rings::PartId>,
     /// A write failed; the pool must be reopened.
     pub failed: bool,
     /// The format may still change and may lose data.
@@ -453,6 +456,8 @@ pub struct Fs<D: BlockDevice> {
     rolled_back_from: Option<u64>,
     /// [`PoolInfo::unsure`].
     unsure: Option<Why>,
+    /// [`PoolInfo::missing_part`].
+    missing_part: Option<rings::PartId>,
     pub(crate) failed: bool,
     /// [`Fs::set_give_up_runs`], and the commits found to hold more.
     pub(crate) give_up_runs: u64,
@@ -742,6 +747,7 @@ impl<D: BlockDevice> Fs<D> {
             read_only: false,
             rolled_back_from: None,
             unsure: None,
+            missing_part: None,
             failed: false,
             give_up_runs: u64::MAX,
             too_many: BTreeSet::new(),
@@ -872,6 +878,11 @@ impl<D: BlockDevice> Fs<D> {
             _ => Slot::Other,
         };
         let found = rings::look(&mut ringed(&mut all), &mut decode);
+        let absent = || {
+            let here: Vec<_> = all.iter().map(|part| part.label.part).collect();
+            missing(found.records(), &here)
+        };
+        let mut missing_part = None;
         let (counts, unsure) = match found.verdict() {
             Verdict::Version(version) => return Err(Error::Version(version)),
             Verdict::Refused => return Err(Error::Corrupt("a root record that this version does not allow")),
@@ -880,11 +891,11 @@ impl<D: BlockDevice> Fs<D> {
             }
             Verdict::Copies => return Err(Error::CopiedPart),
             // For reading, as it was before the part that is missing joined.
-            Verdict::BeforeJoining(at) if read_only => (Some(at), None),
-            Verdict::BeforeJoining(_) | Verdict::Missing => {
-                let here: Vec<_> = all.iter().map(|part| part.label.part).collect();
-                return Err(Error::MissingPart(missing(found.records(), &here)));
+            Verdict::BeforeJoining(at) if read_only => {
+                missing_part = Some(absent());
+                (Some(at), None)
             }
+            Verdict::BeforeJoining(_) | Verdict::Missing => return Err(Error::MissingPart(absent())),
             Verdict::ReadOnly(why) => (None, Some(why)),
             Verdict::Opens(at) => (Some(at), None),
         };
@@ -958,6 +969,7 @@ impl<D: BlockDevice> Fs<D> {
                         read_only,
                         rolled_back_from,
                         unsure: unsure.filter(|_| read_only),
+                        missing_part,
                         failed: false,
                         give_up_runs: u64::MAX,
                         too_many: BTreeSet::new(),
@@ -1118,6 +1130,12 @@ impl<D: BlockDevice> Fs<D> {
         self.aside.iter().map(|part| part.label.part).collect()
     }
 
+    /// Gives back the device of one of them, before it is joined, or closed.
+    pub fn take_aside(&mut self, id: &rings::PartId) -> Option<D> {
+        let at = self.aside.iter().position(|part| part.label.part == *id)?;
+        Some(self.aside.remove(at).dev)
+    }
+
     /// The first address of a part that joins now.
     pub(crate) fn next_first(&self) -> u64 {
         self.next_first
@@ -1209,6 +1227,7 @@ impl<D: BlockDevice> Fs<D> {
             read_only: self.read_only,
             rolled_back_from: self.rolled_back_from,
             unsure: self.unsure,
+            missing_part: self.missing_part,
             failed: self.failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
             given_up_for_room: self.given_up_for_room,
@@ -2248,7 +2267,7 @@ impl<D: BlockDevice> Fs<D> {
             // The spare, and zeros in eight slots, in both rings of each part.
             // Counted first: if it fails, some of it may have been written.
             fs.st.written.root_bytes += (18 * BLOCK * fs.st.parts.len()) as u64;
-            rings::take_over(&mut ringed(&mut fs.st.parts),&record, &record.encode(), spare).map_err(Error::Device)?;
+            rings::take_over(&mut ringed(&mut fs.st.parts), &record,&record.encode(), spare).map_err(Error::Device)?;
             fs.st.written.flushes += if fua { 1 } else { 3 };
             fs.doubt = None;
             fs.durable(record.sequence)

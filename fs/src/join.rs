@@ -5,7 +5,7 @@ use alloc::vec;
 
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice, DeviceError};
-use crate::format::{ADDRESS_END, Geometry, Label, PARTS_MOST, PartEntry, PartState, PartTable, SLOTS, UNIT};
+use crate::format::{ADDRESS_END, Geometry, LABEL_MAGIC, Label, PARTS_MOST, PartEntry, PartState, PartTable, ROOT_MAGIC, SLOTS, UNIT};
 use crate::fs::Fs;
 use crate::rings::PartId;
 use crate::store::PartHere;
@@ -13,6 +13,11 @@ use crate::store::PartHere;
 const FULL: Error = Error::NotJoined("the volume has as many partitions as it can have");
 const SMALL: Error = Error::NotJoined("the partition is too small");
 const WAS: Error = Error::NotJoined("the partition was a part of this volume and may hold files of it");
+const HOLDS: Error = Error::NotJoined("the partition holds a volume, or what is left of one");
+const UNREAD: Error = Error::NotJoined("a block of the partition that every part needs does not read");
+
+/// Blocks of zeros written at once, and of a ring read at once.
+const PIECE: u64 = 16;
 
 impl<D: BlockDevice> Fs<D> {
     /// Makes the partition `dev` a part of the pool, and answers the part's
@@ -20,8 +25,9 @@ impl<D: BlockDevice> Fs<D> {
     /// try gave it that was cut.
     ///
     /// **What the partition held is gone.** Whoever calls this has asked a
-    /// person. Only a partition that was a part of this very pool, and may hold
-    /// files of it, is refused whatever was said.
+    /// person. Refused whatever was said, and left as it is: one that holds a
+    /// volume or the remains of one, and one that was a part of this very pool
+    /// and may hold files of it ([`Error::NotJoined`]).
     ///
     /// What programs have changed is made durable first, in a checkpoint of its
     /// own. Until the last one is on the medium the pool is what it was, and a
@@ -43,9 +49,9 @@ impl<D: BlockDevice> Fs<D> {
         if first.saturating_add(info.blocks) > ADDRESS_END - 2 * UNIT {
             return Err(Error::NotJoined("the volume has given out all its addresses"));
         }
-        let earlier = self.earlier_try(&mut dev, &geo)?;
+        let earlier = self.examine(&mut dev, &geo)?;
         let id = earlier.unwrap_or(id);
-        if id == [0; 16] || self.parts().iter().any(|part| part.id == id) {
+        if id == [0; 16] || self.parts().iter().any(|part| part.id == id) || self.aside().contains(&id) {
             return Err(Error::InvalidArgument);
         }
         let entry = PartEntry { id, first, blocks: geo.data_blocks(), held: 0, state: PartState::InUse };
@@ -60,39 +66,55 @@ impl<D: BlockDevice> Fs<D> {
         Ok(id)
     }
 
-    /// Whether the partition has a label of this pool, and the identifier in
-    /// it. Refused if it was ever a part: then it has records of two roots at
-    /// least, or a slot that does not read.
-    fn earlier_try(&self, dev: &mut D, geo: &Geometry) -> Result<Option<PartId>, Error> {
+    /// Whether the partition may be taken (format note, 14.1): the identifier
+    /// in its label, if an earlier try that was cut gave it one.
+    fn examine(&self, dev: &mut D, geo: &Geometry) -> Result<Option<PartId>, Error> {
+        let failed = |error| if matches!(error, DeviceError::Medium(_)) { UNREAD } else { Error::Device(error) };
         let mut block = vec![0; BLOCK];
-        let mut label = None;
+        let mut earlier = None;
+        let mut torn = false;
         for at in geo.labels() {
-            match dev.read(at, &mut block) {
-                Ok(()) => label = label.or(Label::decode(&block).ok().filter(|label| label.pool == self.label.pool)),
-                Err(DeviceError::Medium(_)) => {}
-                Err(error) => return Err(Error::Device(error)),
+            dev.read(at, &mut block).map_err(failed)?;
+            match Label::decode(&block) {
+                Ok(label) if label.pool != self.label.pool => return Err(HOLDS),
+                Ok(label) => {
+                    if self.parts().iter().any(|part| part.id == label.part) {
+                        return Err(Error::NotJoined("the partition is a part of this volume already, or a copy of one"));
+                    }
+                    if label.blocks != geo.blocks || earlier.is_some_and(|id| id != label.part) {
+                        return Err(WAS);
+                    }
+                    earlier = Some(label.part);
+                }
+                Err(Error::NotFormatted) => torn |= block.starts_with(&LABEL_MAGIC),
+                // Another version, or one that says what this does not allow.
+                Err(_) => return Err(HOLDS),
             }
         }
-        let Some(label) = label else { return Ok(None) };
-        if self.parts().iter().any(|part| part.id == label.part) {
-            return Err(Error::NotJoined("the partition is a part of this volume already, or a copy of one"));
-        }
-        if label.blocks != geo.blocks {
-            return Err(WAS);
-        }
-        let mut used = 0;
-        for slot in 0..SLOTS {
-            let mut zero = true;
-            for ring in 0..2 {
-                match dev.read(geo.slot(ring, slot), &mut block) {
-                    Ok(()) => zero &= block.iter().all(|&byte| byte == 0),
-                    Err(DeviceError::Medium(_)) => return Err(WAS),
-                    Err(error) => return Err(Error::Device(error)),
+        // The slots that are not zero in both rings, a bit for each, and
+        // whether one of them begins as something of ours.
+        let (mut used, mut ours) = (0u64, false);
+        let mut slots = vec![0; PIECE as usize * BLOCK];
+        for ring in 0..2 {
+            for from in (0..SLOTS).step_by(PIECE as usize) {
+                dev.read(geo.slot(ring, from), &mut slots).map_err(failed)?;
+                for (slot, block) in (from..).zip(slots.chunks_exact(BLOCK)) {
+                    used |= u64::from(block.iter().any(|&byte| byte != 0)) << slot;
+                    ours |= block.starts_with(&ROOT_MAGIC) || block.starts_with(&LABEL_MAGIC);
                 }
             }
-            used += u32::from(!zero);
         }
-        if used > 1 { Err(WAS) } else { Ok(Some(label.part)) }
+        match earlier {
+            // A second root is written to a part only when the first counts,
+            // and then the pool's root names it.
+            Some(_) if used.count_ones() > 1 => Err(WAS),
+            Some(id) => Ok(Some(id)),
+            // A label that was being written when the power went, over rings
+            // that were zeroed before.
+            None if torn && used == 0 => Ok(None),
+            None if torn || ours => Err(HOLDS),
+            None => Ok(None),
+        }
     }
 }
 
@@ -101,7 +123,7 @@ impl<D: BlockDevice> Fs<D> {
 fn prepare<D: BlockDevice>(dev: &mut D, geo: &Geometry, label: &Label, labelled: bool) -> Result<(), DeviceError> {
     // An earlier try may have written the same blocks and never flushed them.
     dev.flush()?;
-    let zeros = vec![0; SLOTS as usize * BLOCK];
+    let zeros = vec![0; PIECE as usize * BLOCK];
     if !labelled {
         for at in geo.labels() {
             dev.write(at, &zeros[..BLOCK], false)?;
@@ -109,7 +131,9 @@ fn prepare<D: BlockDevice>(dev: &mut D, geo: &Geometry, label: &Label, labelled:
         dev.flush()?;
     }
     for ring in 0..2 {
-        dev.write(geo.slot(ring, 0), &zeros, false)?;
+        for from in (0..SLOTS).step_by(PIECE as usize) {
+            dev.write(geo.slot(ring, from), &zeros, false)?;
+        }
     }
     dev.flush()?;
     let block = label.encode();

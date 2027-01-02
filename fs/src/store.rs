@@ -926,9 +926,9 @@ mod tests {
         // Next to it, either side.
         st.write_run(UNIT + 12, &[3; 4096]).unwrap();
         st.write_run(UNIT + 9, &[3; 4096]).unwrap();
-        assert_eq!(st.dev.batches, (0, 0), "nothing has gone out");
+        assert_eq!(dev(&st).batches, (0, 0), "nothing has gone out");
         st.drain().unwrap();
-        assert_eq!(st.dev.batches, (1, 3));
+        assert_eq!(dev(&st).batches, (1, 3));
         // After a drain the block may be written again (the device was asked).
         st.write_run(UNIT + 10, &[4; 4096]).unwrap();
     }
@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn what_lies_outside_the_part_is_refused() {
         let mut st = store();
-        let end = st.geo.addresses().end;
+        let end = st.parts[0].geo.addresses().end;
         for (address, blocks) in [(0, 1), (UNIT - 1, 1), (UNIT - 1, 2), (end - 1, 2), (end, 1), (u64::MAX, 1)] {
             let wrote = st.write_run(address, &vec![1; blocks * BLOCK]);
             assert!(matches!(wrote, Err(Error::Corrupt(_))), "{address}: {wrote:?}");
@@ -955,7 +955,7 @@ mod tests {
         let hash = st.write_run(UNIT + 20, &[7; 4096]).unwrap();
         let pointer = Pointer { address: UNIT + 20, length: 4096, hash, birth: 1, kind: crate::format::KIND_CHUNK, level: 0 };
         assert_eq!(st.read_run(&pointer).unwrap(), vec![7; 4096]);
-        assert_eq!(st.dev.batches.0, 1);
+        assert_eq!(dev(&st).batches.0, 1);
     }
 
     #[test]
@@ -963,25 +963,25 @@ mod tests {
         let mut st = store();
         st.write_run(UNIT + 30, &[1; 4096]).unwrap();
         st.sync().unwrap();
-        let log = st.dev.log().to_vec();
+        let log = dev(&st).log().to_vec();
         assert!(matches!(log[0], crate::device::Event::Write { .. }) && log[1] == crate::device::Event::Flush);
         st.write_run(UNIT + 40, &[1; 4096]).unwrap();
         st.discard();
         st.sync().unwrap();
-        assert_eq!(st.dev.log().len(), 3, "only the flush");
+        assert_eq!(dev(&st).log().len(), 3, "only the flush");
     }
 
     #[test]
     fn the_batch_limits_drain() {
         let mut st = store();
         for i in 0..BATCH_EXTENTS as u64 {
-            st.write_run(UNIT + 100 + 2 * i,&[1; 4096]).unwrap();
+            st.write_run(UNIT + 100 + 2 * i, &[1; 4096]).unwrap();
         }
-        assert_eq!(st.dev.batches, (1, BATCH_EXTENTS as u64), "the 64th extent sends the batch");
-        let big = vec![1; st.dev.batch_bytes() / 2 + 4096];
+        assert_eq!(dev(&st).batches, (1, BATCH_EXTENTS as u64), "the 64th extent sends the batch");
+        let big = vec![1; dev(&st).batch_bytes() / 2 + 4096];
         st.write_run(UNIT + 300, &big).unwrap();
         st.write_run(UNIT + 500, &big).unwrap();
-        assert_eq!(st.dev.batches.0, 2, "a write that would overfill sends what is queued first");
+        assert_eq!(dev(&st).batches.0, 2, "a write that would overfill sends what is queued first");
     }
 }
 
@@ -991,7 +991,7 @@ mod space_tests {
 
     #[test]
     fn runs_of_one_checkpoint_that_adjoin_become_one() {
-        let mut space = Space::new(0..100);
+        let mut space = Space::new(vec![0..100]);
         for (start, count) in [(10, 2), (14, 2), (12, 2), (20, 1), (19, 1)] {
             space.defer(5, start, count).unwrap();
         }
