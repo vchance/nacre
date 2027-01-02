@@ -41,7 +41,7 @@ use nacre_xhci::{
 };
 use user::link::usb::{
     doorbell_bit, unmapped_bit, verdict, At, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
-    FUNCTION, GIVE_UP, KEYBOARD_PATH_SHIFT, LIST, MOUSE_FOLLOWS, NAME_MOUSE, NAME_NET, NAME_NET_NS, NET_FOLLOWS, OK,
+    FUNCTION, GIVE_UP, GRANT_HID, KEYBOARD_PATH_SHIFT, LIST, MOUSE_FOLLOWS, NAME_MOUSE, NAME_NET, NAME_NET_NS, NET_FOLLOWS, OK,
     PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
@@ -848,6 +848,13 @@ fn answer_calls(
                     _ => Message::new(BAD, [0; 4]),
                 }
             }
+            (0, GRANT_HID) => match grant(bus, m.words) {
+                Some(()) => {
+                    asked.named = true;
+                    Message::new(OK, [0; 4])
+                }
+                None => Message::new(BAD, [0; 4]),
+            },
             (0, BIND) => sessions.bind(bus, m.words),
             (0, UNBIND) => sessions.unbind(bus, m.words[0]),
             (badge, ATTACH) if badge != 0 => match sessions.place_of(badge) {
@@ -881,6 +888,29 @@ fn answer_calls(
         }
     }
     true
+}
+
+/// `GRANT_HID`: the port of the keyboard or of the mouse is another from now
+/// on, and the devices that this changes something for are enumerated anew.
+fn grant(bus: &mut Bus<'_>, words: [u64; 4]) -> Option<()> {
+    let path = |word: u64| {
+        let word = u32::try_from(word).ok()?;
+        let path = PortPath::from_word(word);
+        (word == 0 || path.is_some()).then_some((word, path))
+    };
+    let ((new, named), (old, _)) = (path(words[1])?, path(words[2])?);
+    match words[0] {
+        0 => bus.name_keyboard(named),
+        1 => bus.name_mouse(named),
+        _ => return None,
+    }
+    if old != 0 && old != new {
+        bus.look_again_at(old);
+    }
+    if new != 0 {
+        bus.look_again_at(new);
+    }
+    Some(())
 }
 
 /// The `wanted`-th record of the list: one for each interface of each device,
@@ -935,7 +965,11 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
                 },
                 Outcome::PartOf(_) => verdict::PART,
                 Outcome::Listed(Why::NotServed) => verdict::NOT_SERVED,
-                Outcome::Listed(Why::PortNotNamed) => verdict::PORT_NOT_NAMED,
+                Outcome::Listed(Why::PortNotNamed) => match info.bindings.and_then(|b| b.unnamed(interface)) {
+                    Some(Kind::Keyboard) => verdict::UNNAMED_KEYBOARD,
+                    Some(Kind::Mouse) => verdict::UNNAMED_MOUSE,
+                    _ => verdict::PORT_NOT_NAMED,
+                },
                 Outcome::Listed(Why::Second) => verdict::SECOND,
                 Outcome::Listed(Why::AdaptersPort) => verdict::ADAPTERS_PORT,
             };
