@@ -507,7 +507,8 @@ impl Pending {
     /// Badges kept. A client is one instance at a time, with a session for each
     /// partition of its volume, four at most, so a handful is plenty;
     /// when full the oldest is dropped (its session is replaced by the next
-    /// release of the same driver, or dies with the driver).
+    /// release of the same driver, or dies with the driver). A badge is put
+    /// here before its release is asked for: that too may drop the oldest.
     pub const MOST: usize = 16;
 
     /// None kept.

@@ -342,6 +342,7 @@ fn start_files_instance(
     boot: &Boot,
     files_ep: u64,
     driver_ep: u64,
+    driver: Option<&Driver>,
     ranges: &Ranges,
     events: u64,
     instance: u32,
@@ -388,7 +389,7 @@ fn start_files_instance(
     let running = FilesInstance { domain, budget, node, driver_node, instance, parts };
     if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
         println!("root: could not ask to be told of the end of the file service");
-        end_and_reap(running, Some(driver_ep), pending);
+        end_and_reap(running, running_driver(driver, driver_ep), pending);
         return None;
     }
     Some(running)
@@ -920,7 +921,7 @@ fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
     // The partitions it may read and write, whichever is less of the partition's and what the driver and the boot allow.
     let client = nacre_blk::client_badge(instance);
     let started = if pin_parts(st, client) {
-        start_files_instance(st.boot, st.files_ep, st.driver_ep, &st.ranges, st.events, instance, &mut st.pending)
+        start_files_instance(st.boot, st.files_ep, st.driver_ep, st.driver.as_ref(), &st.ranges, st.events, instance, &mut st.pending)
     } else {
         None
     };
