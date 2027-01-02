@@ -46,7 +46,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use nacre_files::open::{open_pool, open_volume};
@@ -873,6 +873,14 @@ impl Rig {
         let said = self.service.join(self.driver.beside(), [9; 16]);
         let hit = self.hit(faults);
         self.driver.plan.fail_flush.set(None);
+        met(match said {
+            Joined::Done if hit => "a join done after a failure",
+            Joined::Done => "a join done",
+            Joined::Unknown => "a join in doubt",
+            Joined::Failed => "a join that failed",
+            Joined::Refused(_) => "a join refused",
+            Joined::ReadOnly => "a join of a read-only pool",
+        });
         match said {
             Joined::Done => {
                 assert!(!info.read_only && !self.beside, "a partition joined a pool that takes none");
@@ -2226,6 +2234,18 @@ impl Rig {
     }
 }
 
+/// Says in the log, when it is the first and then at each power of two, how often
+/// a run came by `what`: a green run that never met a case shows nothing of it.
+fn met(what: &'static str) {
+    static MET: Mutex<BTreeMap<&str, u64>> = Mutex::new(BTreeMap::new());
+    let mut met = MET.lock().unwrap();
+    let count = met.entry(what).or_default();
+    *count += 1;
+    if count.is_power_of_two() {
+        eprintln!("met: {what}: {count}");
+    }
+}
+
 fn write_back(map: &Map, offset: u64, length: u64) -> Vec<Change> {
     let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
     let from = map.start.saturating_add(offset);
@@ -2568,6 +2588,10 @@ fuzz_target!(|data: &[u8]| {
     rig.open(second, 0);
     if first & 2 == 0 {
         rig.prologue(&mut input);
+    }
+    // Early in every other run, or a short input would hardly ever have one.
+    if !DAMAGE && first & 4 == 0 {
+        rig.join(&mut input);
     }
     let mut steps = 0;
     while !input.0.is_empty() && steps < STEPS && !rig.blind {
