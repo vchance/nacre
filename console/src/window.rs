@@ -226,6 +226,48 @@ impl Reply {
     }
 }
 
+/// What the console keeps of the person's last line, to say whether what it
+/// starts was asked for in the shell's pane, and may take the keys.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LastLine {
+    from_pane: bool,
+    acted: bool,
+}
+
+impl LastLine {
+    pub const fn new() -> LastLine {
+        LastLine { from_pane: false, acted: false }
+    }
+
+    /// A byte of input from either end. `keyboard`: typed on the screen's
+    /// keyboard; `in_pane`: into the shell's pane. Both line ends end a line,
+    /// as the line discipline has it.
+    pub fn typed(&mut self, byte: u8, keyboard: bool, in_pane: bool) {
+        if byte == b'\r' || byte == b'\n' {
+            *self = LastLine { from_pane: keyboard && in_pane, acted: false };
+        } else if keyboard {
+            self.acted = true;
+        }
+    }
+
+    /// The person did something else at the keyboard: a chord, a key for a
+    /// window.
+    pub fn acted(&mut self) {
+        self.acted = true;
+    }
+
+    /// Whether the last line was typed in the shell's pane.
+    pub fn from_pane(&self) -> bool {
+        self.from_pane
+    }
+
+    /// Whether a window that appears now was just asked for there, with
+    /// nothing done at the keyboard since: then it may take the keys.
+    pub fn asks(&self) -> bool {
+        self.from_pane && !self.acted
+    }
+}
+
 /// Which of the servers is asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Server {

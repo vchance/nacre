@@ -138,6 +138,11 @@ fn main() {
         Some(focus) => (focus, bar::COPIED),
         None => (focus, ""),
     };
+    // `shell:NAME`: the shell's pane, and program NAME has the terminal.
+    let (focus, lent) = match focus.split_once(':') {
+        Some((focus, name)) => (focus, Some((name.as_bytes(), None))),
+        None => (focus, None),
+    };
     let focused = windows.iter().position(|w| focus.parse() == Ok(w.number));
     let mut text = [0; COLUMNS];
     let len = match focused {
@@ -146,7 +151,7 @@ fn main() {
             bar::compose(Face::Work, Some(holder), copied, &mut text)
         }
         None if windows.is_empty() => bar::compose(Face::Space, None, "", &mut text),
-        None if focus == "shell" => bar::compose(Face::Work, None, copied, &mut text),
+        None if focus == "shell" => bar::compose(Face::Work, lent, copied, &mut text),
         // Nobody has the keys.
         None => bar::compose(Face::Work, None, bar::NOBODY, &mut text),
     };

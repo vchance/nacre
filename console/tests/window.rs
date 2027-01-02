@@ -10,7 +10,7 @@ use console::protocol::{Chunk, DESK_BADGE, KEYS_BADGE, Message, WINDOW_BADGE};
 use console::scene::{Title, compose, focus};
 use console::stream::{Lost, Shared, TAIL};
 use console::window::{
-    Event, Focus, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
+    Event, Focus, LastLine, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
     gate, number_of, outer,
 };
 use font::Layout;
@@ -247,6 +247,29 @@ fn a_place_is_one_windows_until_it_is_off_the_screen() {
         assert!(places.take(number).is_some());
     }
     assert_eq!(places.take(600), None, "all taken");
+}
+
+#[test]
+fn a_window_takes_the_keys_only_if_it_was_just_asked_for_in_the_pane() {
+    let pane_line = || {
+        let mut line = LastLine::new();
+        line.typed(b'x', true, true);
+        line.typed(b'\r', true, true);
+        line
+    };
+    assert!(pane_line().from_pane() && pane_line().asks());
+    // A chord, or a key for a window, and the person has chosen since.
+    let mut line = pane_line();
+    line.acted();
+    assert!(line.from_pane() && !line.asks());
+    // A line from the serial port ends with either byte, and is not the pane's.
+    for end in [b'\r', b'\n'] {
+        let mut line = pane_line();
+        line.typed(b'y', false, false);
+        assert!(line.asks(), "typing there is not the person at the keyboard");
+        line.typed(end, false, false);
+        assert!(!line.from_pane() && !line.asks());
+    }
 }
 
 #[test]

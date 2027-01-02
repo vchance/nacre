@@ -223,6 +223,7 @@ pub mod desk {
     pub const MARK: u64 = 1;
     pub const HANG: u64 = 2;
     pub const END: u64 = 4;
+    pub const REFUSE: u64 = 8;
 
     /// What it is started with: its picture's size and how the screen keeps
     /// colours.

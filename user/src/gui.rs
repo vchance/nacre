@@ -129,10 +129,15 @@ impl Window {
             page: None,
             events: Receiver::default(),
         };
-        window.ring()?;
-        let size = window.size()?;
-        window.picture(size)?;
-        Ok(window)
+        let made = window.ring().and_then(|()| window.size()).and_then(|size| window.picture(size));
+        match made {
+            Ok(()) => Ok(window),
+            // Nothing of it stays mapped where the next one will be.
+            Err(why) => {
+                window.discard();
+                Err(why)
+            }
+        }
     }
 
     /// Hands the console the page of events.

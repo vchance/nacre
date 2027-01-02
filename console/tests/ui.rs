@@ -86,6 +86,10 @@ fn what_is_pasted_cannot_run_a_command() {
     assert!(!held.answers(3, 12), "once");
     held.ask(3, 10);
     assert!(!held.answers(3, 11 + ANSWER));
+    // A copy taken since from the console's own text is not replaced.
+    held.ask(3, 10);
+    held.hold(b"mine", 11);
+    assert!(!held.answers(3, 12));
 }
 
 proptest! {

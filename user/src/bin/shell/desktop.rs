@@ -27,6 +27,9 @@ use user::{
 /// How long the screen program and the console are waited for: they answer
 /// at once, and a prompt must not wait on them.
 const PATIENCE: u64 = 500_000_000;
+/// How long `term` is waited for to open a window: longer than it may itself
+/// wait, three times two seconds, for the console and the screen program.
+const OPENING: u64 = 10_000_000_000;
 
 const STACK: Spot = user::spot!(0x8003_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
@@ -182,17 +185,17 @@ pub fn add_text(number: u32, name: &str) -> Option<Made> {
         return None;
     };
     let lent = derive(TERM, rights::SEND | rights::GRANT, u64::from(number)).ok();
-    let deadline = clock().saturating_add(PATIENCE);
+    // Before `term` is asked: a window it took on after the shell gave up is
+    // then still asked about, and goes.
+    TEXT.fetch_or(1 << made.place, SeqCst);
+    let deadline = clock().saturating_add(OPENING);
     let shown = ask(TERM, Request::Open { number }, [Some(desk), Some(console)], deadline) == Some(Reply::Done);
     // `term` has its own: these are not revoked, only forgotten.
     for slot in [desk, console] {
         let _ = delete(slot);
     }
     match (shown, lent) {
-        (true, Some(lent)) => {
-            TEXT.fetch_or(1 << made.place, SeqCst);
-            Some(Made { caps: [Some(lent), None], text: true, ..made })
-        }
+        (true, Some(lent)) => Some(Made { caps: [Some(lent), None], text: true, ..made }),
         (_, lent) => {
             if let Some(lent) = lent {
                 let _ = delete(lent);

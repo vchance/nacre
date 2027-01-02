@@ -66,6 +66,8 @@ impl Clipboard {
             self.len += 1;
         }
         self.taken_at = now;
+        // What was asked for before is not to replace it.
+        self.asked = None;
     }
 
     /// What a paste at `now` types.

@@ -152,6 +152,10 @@ fn talk() -> Result<u32, &'static str> {
                 if said == b"q" {
                     return Ok(0);
                 }
+                // Output without end, until it is ended.
+                while said == b"flood" {
+                    console.write(b"flood\n").map_err(|_| lost)?;
+                }
                 console.write(b"heard [").map_err(|_| lost)?;
                 console.write(said).map_err(|_| lost)?;
                 console.write(b"]\n").map_err(|_| lost)?;

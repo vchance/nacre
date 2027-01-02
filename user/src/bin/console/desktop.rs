@@ -123,10 +123,13 @@ impl Desktop {
             (true, true) => Face::Space,
             (true, false) => Face::Work,
         };
-        // With no window in the picture no program has the keys.
+        // With no window in the picture no program has the keys. In the
+        // shell's pane they go where the text face's go: to a program, if
+        // one has the terminal, which the line then names.
+        let terminal = !self.shown || self.is_work() && self.windows.focus() == Focus::Shell;
         let holder = match (self.shown, &focused) {
             (true, Some((_, _, name, number))) => Some((name.as_bytes(), Some(*number))),
-            (false, _) if !self.holder.is_empty() => Some((self.holder.as_bytes(), None)),
+            _ if terminal && self.is_lent() => Some((self.holder.as_bytes(), None)),
             _ => None,
         };
         let words = if self.silent {
@@ -257,6 +260,11 @@ impl Desktop {
                 self.fill(side, scene::FOCUS);
             }
         }
+    }
+
+    /// Whether a program has the terminal.
+    pub fn is_lent(&self) -> bool {
+        !self.holder.is_empty()
     }
 
     pub fn set_holder(&mut self, name: Chunk) {

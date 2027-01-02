@@ -35,7 +35,7 @@ use console::terminal::{Scroll, Terminal};
 use console::bar;
 use console::clipboard::{self, Clipboard};
 use console::keyboard::{Chord, Keyboard, Keys};
-use console::window::{self, Event, Focus, Reply as WindowReply, Request as WindowRequest, Server};
+use console::window::{self, Event, Focus, LastLine, Reply as WindowReply, Request as WindowRequest, Server};
 use user::gui::{from_message as from_window, to_message as window_message};
 use console::picture::{self, Alive, Header};
 use console::protocol::{Chunk, DESK_BADGE, Op};
@@ -433,10 +433,8 @@ struct State {
     usb_keys: Keyboard,
     /// The copied text (docs/design-ui.md 2.6).
     clipboard: Clipboard,
-    /// The last line was typed in the shell's pane, and whether anything was
-    /// typed at this keyboard since.
-    pane_line: bool,
-    typed_since: bool,
+    /// Where the last line was typed, and whether anything was done since.
+    last_line: LastLine,
     /// The first line of the terminal the pane shows.
     pane_first: usize,
     console: Console<u64>,
@@ -762,10 +760,8 @@ impl State {
             }
             // Where the last line came from: what it starts may then take
             // the keys (`Desktop::add_window`).
-            if byte == b'\r' {
-                self.pane_line = keyboard && self.in_pane();
-                self.typed_since = false;
-            }
+            let in_pane = self.in_pane();
+            self.last_line.typed(byte, keyboard, in_pane);
             // At the shell's prompt there is nothing to take back: the key
             // goes to the picture as well as to the shell.
             if byte == ATTENTION && keyboard && self.console.is_reading() && !self.reader_lent {
@@ -802,11 +798,9 @@ impl State {
     /// the shell or to a program that has the terminal.
     fn pressed(&mut self, keys: Keys) {
         if let Some(chord) = keys.chord() {
+            self.last_line.acted();
             self.chord(chord);
             return;
-        }
-        if !keys.as_bytes().is_empty() && keys.as_bytes() != b"\r" {
-            self.typed_since = true;
         }
         if let Some(desktop) = &mut self.desktop
             && desktop.is_work()
@@ -814,6 +808,9 @@ impl State {
         {
             // A window has the keys, or nobody: then only the text key does
             // anything.
+            if keys.scroll().is_some() || !keys.as_bytes().is_empty() {
+                self.last_line.acted();
+            }
             if let Some(way) = keys.scroll() {
                 desktop.send(Event::Scroll { up: way == Scroll::Up });
             } else {
@@ -829,8 +826,11 @@ impl State {
         }
         match keys.scroll() {
             Some(way) => self.scroll(way),
-            // The Nacre key, among the windows: kept for the space.
-            None if self.in_pane() && keys.as_bytes() == [ATTENTION] => {}
+            // The Nacre key, among the windows: kept for the space. While a
+            // program has the terminal it takes it back, as on the text face.
+            None if self.in_pane()
+                && keys.as_bytes() == [ATTENTION]
+                && !self.desktop.as_ref().is_some_and(Desktop::is_lent) => {}
             None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
         }
     }
@@ -925,13 +925,13 @@ impl State {
     fn window(&mut self, message: &Message, badge: u64, caps: [Option<u64>; 2], from: u64) {
         let (request, mut caps) = (window::gate(Server::Console, badge, &from_window(message)), caps);
         // The person asked for this window in the shell's pane, and has
-        // typed nothing since.
-        let asked = self.pane_line && !self.typed_since;
+        // done nothing since.
+        let asked = self.last_line.asks();
         let done = match (request, &mut self.desktop) {
             (Some(WindowRequest::Add { number, focus, name }), Some(desktop)) => {
                 desktop.add_window(number, focus, asked, name)
             }
-            (Some(WindowRequest::Where), Some(_)) => self.pane_line,
+            (Some(WindowRequest::Where), Some(_)) => self.last_line.from_pane(),
             (Some(WindowRequest::Copied { len }), Some(desktop)) => match (window::number_of(badge), caps[0]) {
                 (Some(number), Some(memory)) if self.clipboard.answers(number, clock()) => {
                     let mut text = [0; clipboard::MOST];
@@ -1262,11 +1262,13 @@ extern "C" fn copier(packed: usize) -> ! {
 }
 
 /// The test build's keys for the screen program, which has none of its own:
-/// F10 has it change its picture, F11 hang, F12 end.
+/// F9 has it refuse the next picture a window hands in, F10 change its
+/// picture, F11 hang, F12 end.
 #[cfg(feature = "desk-test")]
 fn test_key(code: u8) {
-    use user::link::desk::{END, HANG, MARK};
+    use user::link::desk::{END, HANG, MARK, REFUSE};
     let bits = match code {
+        0x43 => REFUSE,
         0x44 => MARK,
         0x57 => HANG,
         0x58 => END,
@@ -1377,8 +1379,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             keyboard,
             usb_keys,
             clipboard: Clipboard::new(),
-            pane_line: false,
-            typed_since: false,
+            last_line: LastLine::new(),
             pane_first: 0,
             console: Console::new(size),
             output: Ring::new_with(0),

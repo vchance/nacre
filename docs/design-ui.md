@@ -1084,6 +1084,11 @@ pane back. A window that changes size lays its text out again. When a text progr
 | The shell's memory: drawn windows | 2 MiB and a picture of the screen each | 64 MiB | 1280x800: eight. 1920x1080: six. 2560x1600: three. **3840x2400: one** |
 | `term`'s memory | its windows' pictures, together at most a screen's, and 4 MiB | root's | Yes |
 
+**When something is not well.** With `desk` hung, `term` waits up to two seconds for each window it draws, and all
+text windows wait with it; the text console and the shell are not held. With `term` gone its windows stay, empty, and
+keep their places until the next start: the shell cannot tell a `term` that ended from one that is slow. The word
+`copied` in the line goes only at the next chord after the text's ten minutes are over.
+
 What does not fit is drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
 shown in a tile. Giving it the tile's size, and more when the tile grows, is the cure; it is not built.
 
