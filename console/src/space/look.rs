@@ -67,6 +67,9 @@ pub struct Places {
     tops: [usize; SLABS],
     /// The height of each slab with its panes and tabs.
     highs: [usize; SLABS],
+    /// The folders' names are in large letters: all of them or none, as one
+    /// that differs would seem to mean something.
+    large: bool,
 }
 
 /// A slab and the sheets on it.
@@ -181,7 +184,21 @@ impl Places {
         for (n, slab) in highs.iter_mut().enumerate().take(shown) {
             *slab = (*slab).min(high[n / columns]).saturating_sub(UNDER * dot);
         }
-        Places { width, height, dot, columns, shown, programs: space.program_count, tops, highs }
+        let places = Places { width, height, dot, columns, shown, programs: space.program_count, tops, highs, large: false };
+        let large = (0..shown).all(|n| space.slab_at(n).is_some_and(|slab| places.fits_large(space, n, slab)));
+        Places { large, ..places }
+    }
+
+    /// Whether the name of the slab at `index` fits in large letters, whole,
+    /// and pushes no name out of the slab, or leaves eight of them.
+    fn fits_large(&self, space: &Space, index: usize, slab: &Slab) -> bool {
+        let mut title = Line::new();
+        slab.path.write(&mut title, usize::MAX);
+        let panes = space.panes(slab.id).count();
+        let inner = self.stack(index, panes).words();
+        let most = (need(space, index, slab, 0) - need_empty(panes)) / font::HEIGHT;
+        title.len * 2 * font::WIDTH * self.dot <= inner.width
+            && inner.height >= (TITLE.0 + most.clamp(1, 8) * font::HEIGHT) * self.dot
     }
 
     /// All that belongs to slab `index`: itself, its panes and their tabs, but
@@ -578,18 +595,9 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     }
 
     let inner = stack.words();
-    // The title in large letters, where it fits whole and pushes no name out of
-    // the slab, or leaves eight of them.
+    let (size, under) = if places.large { (2, TITLE.0 * dot) } else { (1, TITLE.1 * dot) };
     let mut title = Line::new();
-    slab.path.write(&mut title, usize::MAX);
-    let most = (need(space, index, slab, 0) - need_empty(count)) / font::HEIGHT;
-    let large = title.len <= pen.columns(inner.width, 2)
-        && inner.height >= TITLE.0 * dot + most.clamp(1, 8) * pen.high();
-    let (size, under) = if large { (2, TITLE.0 * dot) } else { (1, TITLE.1 * dot) };
-    if !large {
-        title = Line::new();
-        slab.path.write(&mut title, pen.columns(inner.width, 1));
-    }
+    slab.path.write(&mut title, pen.columns(inner.width, size));
     if inner.height >= pen.high() {
         pen.write((inner.x, inner.y), inner.width, &title, size);
     }
