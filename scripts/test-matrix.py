@@ -7484,9 +7484,9 @@ class DeskScreen:
         time.sleep(0.5)
         self.monitor.key("ctrl-bracket_right")
 
-    def to_text(self):
+    def to_text(self, line="text   keys: Nacre"):
         self.monitor.key("ctrl-backslash")
-        self.text_face()
+        self.text_face(line)
 
     def space(self, mark=False):
         want = self.seen["mark" if mark else "plain"]
@@ -7823,8 +7823,10 @@ def desk_text_session(screen):
     monitor.type("q\r")
     screen.said("panes exited", mark)
 
-    # The ended windows are closed one at a time, and with the last there is nothing left.
-    screen.to_text()
+    # The ended windows are closed one at a time, and with the last there is nothing left. The console still holds
+    # what was copied, and its line says so.
+    held = "text   keys: Nacre   copied"
+    screen.to_text(held)
     for number in (4, 6, 7):
         mark = screen.type_line(f"end {number}")
         screen.prompt(mark, f"`end {number}`")
@@ -7833,17 +7835,17 @@ def desk_text_session(screen):
     for _ in range(2):
         keys("alt-tab")
         enter_closes()
-    screen.space()
+    screen.windows("0+copied", [])
 
     # Eight programs, each in a window, and no ninth.
-    screen.to_text()
+    screen.to_text(held)
     for number in range(8, 16):
         screen.command("run --term panes talk", f"started {number}")
     screen.command("run --term panes talk", "8 programs run already")
     screen.command("list", "running:")
     screen.command("access", "window  one, as its console")
     screen.to_windows()
-    screen.windows(15, [text(number, said) for number in range(8, 16)])
+    screen.windows("15+copied", [text(number, said) for number in range(8, 16)])
 
 
 def desk_session(monitor, process, log, deadline, boot, ending, seen_size):

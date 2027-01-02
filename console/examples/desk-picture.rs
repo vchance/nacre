@@ -150,7 +150,7 @@ fn main() {
             let holder = (windows[at].name.as_bytes(), Some(windows[at].number));
             bar::compose(Face::Work, Some(holder), copied, &mut text)
         }
-        None if windows.is_empty() => bar::compose(Face::Space, None, "", &mut text),
+        None if windows.is_empty() => bar::compose(Face::Space, None, copied, &mut text),
         None if focus == "shell" => bar::compose(Face::Work, lent, copied, &mut text),
         // Nobody has the keys.
         None => bar::compose(Face::Work, None, bar::NOBODY, &mut text),
