@@ -186,6 +186,8 @@ struct Model {
     /// and the wait lasts.
     awaited: Option<(u32, u64)>,
     chosen: bool,
+    /// What was done, for a failure to say: the choice and the place drawn.
+    history: Vec<(u64, usize, u64)>,
 }
 
 impl Model {
@@ -202,6 +204,7 @@ impl Model {
             in_use: None,
             awaited: None,
             chosen: false,
+            history: Vec::new(),
         }
     }
 
@@ -288,7 +291,14 @@ impl Model {
         }
         match action {
             Action::Ask { kind, place, .. } => {
-                assert!(built_in || self.in_use.is_some(), "a question nobody can answer");
+                assert!(
+                    built_in || self.in_use.is_some(),
+                    "a question nobody can answer: {action:?} {slots:?} {seen:?} typed {} awaited {:?} {:?}\n{:?}",
+                    self.typed,
+                    self.awaited,
+                    self.asking,
+                    self.history
+                );
                 self.asking.put(&w, kind, place);
             }
             Action::Back { kind, named, .. } => {
@@ -386,9 +396,11 @@ fn whatever_is_plugged_pulled_restarted_and_answered() {
     for run in 0..4000u64 {
         let mut m = Model::new(run % 4 == 0, run % 3 == 0);
         for _ in 0..80 {
-            match random(16) {
+            let choice = random(16);
+            let (at, kind) = (random(PLUGS.len() as u64) as usize, random(3));
+            m.history.push((choice, at, kind));
+            match choice {
                 0..=2 => {
-                    let (at, kind) = (random(PLUGS.len() as u64) as usize, random(3));
                     if !m.plugs[at].there {
                         m.plug(at, kind);
                         // The list is read on every change.
@@ -396,7 +408,7 @@ fn whatever_is_plugged_pulled_restarted_and_answered() {
                     }
                 }
                 3 | 4 => {
-                    m.pull(random(PLUGS.len() as u64) as usize);
+                    m.pull(at);
                     drop(m.step(None));
                 }
                 5 => m.restart(),
