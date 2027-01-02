@@ -7385,6 +7385,12 @@ def save_png(picture, path):
                 + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
 
 
+def expected_aside(text, seen):
+    """`text` without the shell's words for the `refused` starts that a desktop's test made fail on purpose, which
+    `PANIC` takes for a machine that did not come up. A start that fails beyond those is still seen."""
+    return text.replace("could not start it", "", seen.get("refused", 0))
+
+
 class DeskScreen:
     """One boot of a desktop as its tests see it: typed at on the screen's keyboard, read from the serial port and from
     screen dumps. Everything raises OSError at the first thing not seen."""
@@ -7401,7 +7407,7 @@ class DeskScreen:
             found = ready()
             if found:
                 return found
-            if PANIC.search(self.output()) or self.process.poll() is not None or time.monotonic() > until:
+            if PANIC.search(expected_aside(self.output(), self.seen)) or self.process.poll() is not None or time.monotonic() > until:
                 raise OSError(f"no {what}")
             time.sleep(0.1)
 
@@ -7463,6 +7469,25 @@ class DeskScreen:
             save_png(b"P6\n%d %d\n255\n" % (width, len(want) // (width * 3)) + want, stem + "-wanted.png")
             raise
 
+    def windows(self, focus, specs):
+        """The console's part above the shell's pane is what the host draws with these windows (`desk-picture`'s
+        `WINDOW`s), the keys with `focus`."""
+        out = os.path.join(OUT, f"{self.seen['name']}-picture.ppm")
+        subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(self.seen["width"]),
+                        str(self.seen["height"]), out, "windows", str(focus), *specs], cwd=ROOT, check=True)
+        with open(out, "rb") as f:
+            want = ppm_pixels(f.read())[2]
+        return self.shows(want, f"windows {specs} with the keys at {focus}")
+
+    def to_windows(self):
+        # Only at the shell's prompt does the key lead to the picture.
+        time.sleep(0.5)
+        self.monitor.key("ctrl-bracket_right")
+
+    def to_text(self, line="text   keys: Nacre"):
+        self.monitor.key("ctrl-backslash")
+        self.text_face(line)
+
     def space(self, mark=False):
         want = self.seen["mark" if mark else "plain"]
         return self.shows(want, "the picture the host drew" + (" with the mark" if mark else ""))
@@ -7491,28 +7516,32 @@ def desk_windows_machine():
                 note="windows: two programs side by side, Alt-Tab, a hung and a flooding one, one ended takes its window")
 
 
-def run_desk_windows(machine, name, log, timeout):
+def run_desk_windows(machine, name, log, timeout, session=None):
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     format_pool(disk)
+    # A file that takes the shell some seconds to show.
+    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(8000))
+    host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
     problems = []
+    seen = {"name": name}
     deadline = time.monotonic() + timeout
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            desk_windows_session(DeskScreen(Monitor(path, process), process, log, deadline, {"name": name}))
+            (session or desk_windows_session)(DeskScreen(Monitor(path, process), process, log, deadline, seen))
         except OSError as error:
             problems.append(str(error))
         finally:
             process.kill()
             process.wait()
     text = log_text(log)
-    if PANIC.search(text):
-        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if PANIC.search(expected_aside(text, seen)):
+        problems.append(f"saw '{PANIC.search(expected_aside(text, seen)).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
     problems += [f"on the host: {p}" for p in host_check(disk)]
@@ -7523,26 +7552,15 @@ def run_desk_windows(machine, name, log, timeout):
 def desk_windows_session(screen):
     monitor = screen.monitor
     screen.start()
-    width, height = screen.seen["width"], screen.seen["height"]
+    to_windows, to_text = screen.to_windows, screen.to_text
 
     def windows(focus, *each):
-        """The console's part with these windows, the keys with number `focus`. Each is (number, word, typed, probe)."""
-        specs = [f"{number}:panes:{word}:{typed}:{probe}" for number, word, typed, probe in each]
-        out = os.path.join(OUT, f"{screen.seen['name']}-picture.ppm")
-        subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height),
-                        out, "windows", str(focus), *specs], cwd=ROOT, check=True)
-        with open(out, "rb") as f:
-            want = ppm_pixels(f.read())[2]
-        return screen.shows(want, f"windows {specs} with the keys at {focus}")
+        """The windows of `panes`, each (number, word, typed, probe)."""
+        return screen.windows(focus, [f"{number}:panes:{word}:{typed}:{probe}" for number, word, typed, probe in each])
 
-    def to_windows():
-        # Only at the shell's prompt does the key lead to the picture.
-        time.sleep(0.5)
-        monitor.key("ctrl-bracket_right")
-
-    def to_text():
-        monitor.key("ctrl-backslash")
-        screen.text_face()
+    def alt_tab(times=1, key="alt-tab"):
+        for _ in range(times):
+            monitor.key(key)
 
     screen.command("run --window panes left", "started 1")
     to_windows()
@@ -7562,11 +7580,14 @@ def desk_windows_session(screen):
     windows(2, (1, "left", "abc", ""), (2, "right", "", ""))
     monitor.type("xy")
     windows(2, (1, "left", "abc", ""), (2, "right", "xy", ""))
-    monitor.key("alt-tab")
+    # Alt-Tab goes round the windows and the shell's pane.
+    alt_tab()
+    windows("shell", (1, "left", "abc", ""), (2, "right", "xy", ""))
+    alt_tab()
     windows(1, (1, "left", "abc", ""), (2, "right", "xy", ""))
     monitor.type("d")
     windows(1, (1, "left", "abcd", ""), (2, "right", "xy", ""))
-    monitor.key("alt-shift-tab")
+    alt_tab(2, "alt-shift-tab")
     windows(2, (1, "left", "abcd", ""), (2, "right", "xy", ""))
 
     # What a window's program may not do: every request is refused, and all is as it was.
@@ -7576,14 +7597,14 @@ def desk_windows_session(screen):
 
     # One that says without end that its window changed: the other is typed into.
     monitor.type("F")
-    monitor.key("alt-tab")
+    alt_tab(2)
     monitor.type("e")
     windows(1, (1, "left", "abcde", ""), (2, "right", "xy", "8/8"))
     # And one that stops for ever, with keys typed at it until its ring is full.
-    monitor.key("alt-tab")
+    alt_tab()
     monitor.type("H")
     monitor.type("z" * 70)
-    monitor.key("alt-tab")
+    alt_tab(2)
     monitor.type("f")
     windows(1, (1, "left", "abcdef", ""), (2, "right", "xy", "8/8"))
 
@@ -7634,6 +7655,206 @@ def desk_windows_session(screen):
     screen.space()
     to_text()
     screen.command("list", "running:")
+
+
+def desk_text_machine():
+    """Text windows (docs/design-ui.md stage 3): text programs in windows of `term`, started with `--term` and from the
+    shell's pane, typed into, resized, scrolled back and ended; a paste of what a hostile program copied; and eight
+    programs at once."""
+    machine = desk_windows_machine()
+    # With less than 512 MiB free the shell has 16 MiB, which eight programs do not fit in (docs/design-ui.md 9c).
+    command = list(machine["command"])
+    command[command.index("-m") + 1] = "1G"
+    return dict(machine, command=command, name="x86-full-desk-text",
+                runner=functools.partial(run_desk_windows, session=desk_text_session),
+                note="text windows: two text programs beside the shell's pane, colours, scroll-back, a hostile paste, eight programs")
+
+
+def desk_text_session(screen):
+    monitor = screen.monitor
+    screen.start()
+    # What `panes talk` writes, as the terminal is given it.
+    said = b"\x1b[31mred\x1b[0m and \x1b[1;32mgreen\x1b[0m\r\n" + b"".join(b"line %d\r\n" % n for n in range(1, 41))
+    texts = {}
+
+    def text(number, data, pages=0):
+        """The window of a text program that was given `data`, scrolled back `pages`."""
+        texts[number] = os.path.join(OUT, f"{screen.seen['name']}-text{number}")
+        with open(texts[number], "wb") as f:
+            f.write(data)
+        return f"{number}:panes:@{texts[number]}:{pages}"
+
+    def heard(data, line):
+        return data + line + b"\r\nheard [" + line + b"]\r\n"
+
+    def keys(name, times=1):
+        for _ in range(times):
+            monitor.key(name)
+
+    def in_pane(words):
+        """`words` are somewhere on the screen in the console's own cells."""
+        screen.wait(lambda: words in read_screen(screen.shot())[0], f"'{words}' in the shell's pane", 30)
+
+    def untyped(line):
+        """`line` stands at the shell's prompt, not run: it is then rubbed out."""
+        screen.wait(lambda: screen.output().endswith(line), f"'{line}' at the prompt", 30)
+        keys("backspace", len(line))
+
+    def serial(data):
+        screen.process.stdin.write(data)
+        screen.process.stdin.flush()
+
+    def enter_closes():
+        """Enter on an ended window, and the moment the shell takes to hear of it."""
+        monitor.type("\r")
+        time.sleep(2)
+
+    one, two = said, said
+    # A window that cannot be opened: nothing of it stays, and the next one opens. (Its number, 1, is used up.)
+    screen.seen["refused"] = 1
+    keys("f9")
+    time.sleep(1)
+    screen.command("run --term panes talk", "no window for it")
+    screen.command("run --term panes talk", "started 2")
+    screen.to_windows()
+    screen.windows(2, [text(2, one)])
+    # Scroll-back, and down again.
+    keys("shift-pgup")
+    screen.windows(2, [text(2, one, 1)])
+    keys("shift-pgdn")
+    screen.windows(2, [text(2, one)])
+    before = len(screen.output())
+    monitor.type("hi\r")
+    one = heard(one, b"hi")
+    screen.windows(2, [text(2, one)])
+    if "heard" in screen.output()[before:]:
+        raise OSError("what a window's program wrote reached the shell's console")
+
+    # The shell takes keys while the program runs: what is typed in its pane starts in a window of its own, which has
+    # the keys, and the first is laid out anew for its half.
+    keys("alt-tab")
+    screen.windows("shell", [text(2, one)])
+    mark = screen.type_line("run panes talk")
+    screen.said("started 3", mark)
+    screen.windows(3, [text(2, one), text(3, two)])
+    monitor.type("two\r")
+    two = heard(two, b"two")
+    screen.windows(3, [text(2, one), text(3, two)])
+    keys("alt-tab", 2)
+    monitor.type("one\r")
+    one = heard(one, b"one")
+    screen.windows(2, [text(2, one), text(3, two)])
+
+    # A drawn window answers a copy with Enter, Esc and control bytes; what is pasted is one harmless line.
+    keys("alt-tab", 2)
+    mark = screen.type_line("run --window panes evil")
+    screen.said("started 4", mark)
+    evil = "4:panes:evil::"
+    screen.windows(4, [text(2, one), text(3, two), evil])
+    keys("alt-c")
+    screen.windows("4+copied", [text(2, one), text(3, two), evil])
+    keys("alt-tab", 2)
+    keys("alt-v")
+    screen.windows("2+copied", [text(2, one + b"a bc d"), text(3, two), evil])
+    monitor.type("\r")
+    one = heard(one, b"a bc d")
+    picture = screen.windows("2+copied", [text(2, one), text(3, two), evil])
+    save_png(picture, os.path.join(OUT, screen.seen["name"] + "-stage3.png"))
+    # Pasted at the shell's prompt, it stays there.
+    keys("alt-tab", 3)
+    screen.windows("shell+copied", [text(2, one), text(3, two), evil])
+    keys("alt-v")
+    untyped("a bc d")
+    # A text window's copy is the line above its cursor.
+    keys("alt-tab")
+    keys("alt-c")
+    keys("alt-shift-tab")
+    keys("alt-v")
+    untyped("heard [a bc d]")
+    mark = screen.type_line("list")
+    screen.said("running:", mark)
+    in_pane("running:")
+
+    # A program that ends leaves what it wrote until Enter closes the window, and then nobody has the keys.
+    keys("alt-tab", 2)
+    monitor.type("q\r")
+    ended = b"q\r\n\r\n\x1b[0m[ended: press Enter to close]"
+    screen.windows("3+copied", [text(2, one), text(3, two + ended), evil])
+    monitor.type("\r")
+    screen.windows("0", [text(2, one), evil])
+    before = len(screen.output())
+    monitor.type("mm\r")
+    time.sleep(2)
+    screen.windows("0", [text(2, one), evil])
+    if "mm" in screen.output()[before:]:
+        raise OSError("keys of a window that closed reached the shell")
+
+    # A program started from the serial port while the pane has the keys is lent the shell's console: the line says
+    # whose the keys are, and Ctrl-] in the pane takes them back.
+    keys("alt-tab", 3)
+    screen.windows("shell+copied", [text(2, one), evil])
+    mark = len(screen.output())
+    serial(b"run demo\r")
+    screen.said("demo: type a line:", mark)
+    screen.windows("shell:demo+copied", [text(2, one), evil])
+    keys("ctrl-bracket_right")
+    screen.said("console taken back: 5 ", mark)
+    screen.windows("shell+copied", [text(2, one), evil])
+
+    # A line from the serial port that ends in a newline is not the pane's: what it starts does not take the keys.
+    mark = screen.type_line("list")
+    screen.said("running:", mark)
+    mark = len(screen.output())
+    serial(b"run --term panes talk\n")
+    screen.said("started 6", mark)
+    six = said
+    screen.windows("shell+copied", [text(2, one), evil, text(6, six)])
+
+    # Nor does a window take them from one the person has chosen since asking for it: the shell is busy while the line
+    # is typed in the pane and Alt-Tab pressed after it.
+    mark = len(screen.output())
+    serial(b"show big\r")
+    screen.said("line 000050 ", mark)
+    monitor.type("run panes talk\r")
+    keys("alt-tab")
+    screen.said("started 7", mark)
+    seven = said
+    screen.windows("2+copied", [text(2, one), evil, text(6, six), text(7, seven)])
+
+    # A program that writes without end keeps no key from the window typed into.
+    keys("alt-tab", 3)
+    monitor.type("flood\r")
+    keys("alt-tab", 2)
+    mark = len(screen.output())
+    monitor.type("q\r")
+    screen.said("panes exited", mark)
+
+    # The ended windows are closed one at a time, and with the last there is nothing left. The console still holds
+    # what was copied, and its line says so.
+    held = "text   keys: Nacre   copied"
+    screen.to_text(held)
+    for number in (4, 6, 7):
+        mark = screen.type_line(f"end {number}")
+        screen.prompt(mark, f"`end {number}`")
+    screen.to_windows()
+    enter_closes()
+    for _ in range(2):
+        keys("alt-tab")
+        enter_closes()
+    screen.windows("0+copied", [])
+
+    # Eight programs, each in a window, and no ninth.
+    screen.to_text(held)
+    for number in range(8, 15):
+        screen.command("run --term panes talk", f"started {number}")
+    # Programs not asked for with `--mem` share the shell's first 16 MiB, which seven of 2 MiB fill.
+    screen.command("run --term panes talk", "not asked for with --mem")
+    screen.command("run --mem 2M --term panes talk", "started 15")
+    screen.command("run --mem 2M --term panes talk", "8 programs run already")
+    screen.command("list", "running:")
+    screen.command("access", "window  one, as its console")
+    screen.to_windows()
+    screen.windows("15+copied", [text(number, said) for number in range(8, 16)])
 
 
 def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
@@ -23045,6 +23266,7 @@ def main():
         shell_files_machine(),
         desk_machine(),
         desk_windows_machine(),
+        desk_text_machine(),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),

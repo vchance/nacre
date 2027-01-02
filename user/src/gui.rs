@@ -18,6 +18,7 @@ pub fn to_message(m: &protocol::Message, caps: [Option<u64>; 2]) -> Message {
     let message = Message::new(m.info as u32, m.words);
     match caps {
         [Some(a), Some(b)] if m.caps == 2 => message.with_capabilities(&[a as u16, b as u16], false),
+        [Some(a), None] if m.caps == 1 => message.with_capabilities(&[a as u16], false),
         _ => message,
     }
 }
@@ -44,14 +45,40 @@ pub fn ask(endpoint: u64, request: Request, caps: [Option<u64>; 2], deadline: u6
     Reply::decode(&from_message(&answer))
 }
 
+/// Answers a copy the person asked a window for, with `text`, through the
+/// window's capability at the console. Whether the console took it.
+pub fn copied(console: u64, text: &[u8]) -> bool {
+    let Ok(memory) = allocate(1) else {
+        return false;
+    };
+    let len = text.len().min(PAGE);
+    let mut taken = false;
+    if map(memory, COPY_AT.at(PAGE)).is_ok() {
+        // SAFETY: the page mapped there, this program's own, which holds
+        // `len` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), COPY_AT.here() as *mut u8, len) };
+        if let Ok(shared) = derive(memory, READ, 0) {
+            let request = Request::Copied { len: len as u32 };
+            let deadline = clock().saturating_add(PATIENCE);
+            taken = ask(console, request, [Some(shared), None], deadline) == Some(Reply::Done);
+            let _ = delete(shared);
+        }
+    }
+    // Deleting what it was mapped through takes the mapping.
+    let _ = delete(memory);
+    taken
+}
+
 /// The most windows one program has.
 pub const PLACES: usize = 8;
 /// The most bytes of one window's picture.
 const PICTURE_MOST: usize = 64 << 20;
 const EVENTS_AT: Spot = crate::spot!(0x2_0000_0000, PLACES * PAGE);
 const PICTURES_AT: Spot = crate::spot!(0x3_0000_0000, PLACES * PICTURE_MOST);
+/// Where a copy's page is while it is written.
+const COPY_AT: Spot = crate::spot!(0x2_1000_0000, PAGE);
 /// Where this module maps (`mapping::apart`).
-pub const SPOTS: &[Spot] = &[EVENTS_AT, PICTURES_AT];
+pub const SPOTS: &[Spot] = &[EVENTS_AT, PICTURES_AT, COPY_AT];
 /// How long an answer of the screen program or the console is waited for.
 const PATIENCE: u64 = 2_000_000_000;
 
@@ -67,8 +94,9 @@ pub struct Window {
     width: usize,
     height: usize,
     layout: Layout,
-    /// The picture's memory.
+    /// The picture's memory, and the page of events'.
     picture: Option<u64>,
+    page: Option<u64>,
     events: Receiver,
 }
 
@@ -98,17 +126,24 @@ impl Window {
             height: 0,
             layout: Layout::Bgr,
             picture: None,
+            page: None,
             events: Receiver::default(),
         };
-        window.ring()?;
-        let size = window.size()?;
-        window.picture(size)?;
-        Ok(window)
+        let made = window.ring().and_then(|()| window.size()).and_then(|size| window.picture(size));
+        match made {
+            Ok(()) => Ok(window),
+            // Nothing of it stays mapped where the next one will be.
+            Err(why) => {
+                window.discard();
+                Err(why)
+            }
+        }
     }
 
     /// Hands the console the page of events.
     fn ring(&mut self) -> Result<(), &'static str> {
         let memory = allocate(1).map_err(|_| "no memory for the events")?;
+        self.page = Some(memory);
         let mapped = map(memory, EVENTS_AT.part(self.place * PAGE, PAGE)).is_ok();
         let page = derive(memory, READ | WRITE, 0);
         let note = derive(self.note, SIGNAL, events_bit(self.place));
@@ -194,6 +229,29 @@ impl Window {
     pub fn canvas(&mut self) -> Option<Canvas<'_>> {
         let (width, height, layout) = (self.width, self.height, self.layout);
         Canvas::new(self.pixels(), width, height, layout)
+    }
+
+    /// The picture's pixels, its width and height, and how the screen keeps a
+    /// colour.
+    pub fn surface(&mut self) -> (&mut [u32], usize, usize, Layout) {
+        let (width, height, layout) = (self.width, self.height, self.layout);
+        (self.pixels(), width, height, layout)
+    }
+
+    /// Says `rect` changed, and does not wait for it to be on the screen:
+    /// false if the screen program does not answer.
+    pub fn post(&mut self, rect: Rect) -> bool {
+        ask(self.desk, Request::Show(rect), [None, None], clock().saturating_add(PATIENCE)) == Some(Reply::Done)
+    }
+
+    /// Lets go of the window's memory. The window itself stays on the screen
+    /// until the shell takes it off.
+    pub fn discard(mut self) {
+        let _ = ask(self.desk, Request::Bare, [None, None], clock().saturating_add(PATIENCE));
+        // Deleting what memory was mapped through takes the mapping.
+        for memory in [self.picture.take(), self.page.take()].into_iter().flatten() {
+            let _ = delete(memory);
+        }
     }
 
     /// Says `rect` changed, and waits until that is on the screen, or a

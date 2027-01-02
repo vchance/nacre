@@ -33,8 +33,9 @@ use console::render::{Format, Surface};
 use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
 use console::bar;
-use console::keyboard::{Keyboard, Keys};
-use console::window::{self, Event, Reply as WindowReply, Request as WindowRequest, Server};
+use console::clipboard::{self, Clipboard};
+use console::keyboard::{Chord, Keyboard, Keys};
+use console::window::{self, Event, Focus, LastLine, Reply as WindowReply, Request as WindowRequest, Server};
 use user::gui::{from_message as from_window, to_message as window_message};
 use console::picture::{self, Alive, Header};
 use console::protocol::{Chunk, DESK_BADGE, Op};
@@ -430,6 +431,12 @@ struct State {
     keyboard: Option<keyboard::Ps2>,
     /// The decoder of the USB keyboard's codes.
     usb_keys: Keyboard,
+    /// The copied text (docs/design-ui.md 2.6).
+    clipboard: Clipboard,
+    /// Where the last line was typed, and whether anything was done since.
+    last_line: LastLine,
+    /// The first line of the terminal the pane shows.
+    pane_first: usize,
     console: Console<u64>,
     output: Ring<u8, OUTPUT>,
     transmit: Transmit,
@@ -540,19 +547,46 @@ fn notify(to: u64, bits: u64) {
 impl State {
     /// Draws a piece of `picture`: whether that was the last of it.
     fn draw(&mut self, picture: &mut Picture) -> bool {
-        // Nothing of the text is drawn over the screen program's picture.
-        if self.is_picture() {
+        // Nothing of the text is drawn over the screen program's picture, but
+        // in the shell's pane, where the console draws the foot of its text.
+        let pane = self.pane();
+        if self.is_picture() && pane.is_none() {
             return true;
         }
+        let fresh = self.desktop.as_mut().is_some_and(Desktop::take_pane_fresh);
         let Some(screen) = &self.screen else {
             return true;
         };
         let started = clock();
+        let pane_first = &mut self.pane_first;
         let (done, rows) = TERMINAL.with(self.lock, |t| {
             let rows = t.size().1;
+            // The first pixel row drawn on, the first line shown and how many.
+            let (top, first, shown) = match pane {
+                None => (screen.top, 0, rows),
+                Some((top, lines)) => {
+                    let shown = lines.min(rows);
+                    let first = match t.scrolled() {
+                        0 => (t.cursor().1 + 1).saturating_sub(shown),
+                        _ => rows - shown,
+                    };
+                    if fresh {
+                        let below = &mut Framebuffer(top * screen.format.stride);
+                        screen.format.blank(below, screen.width, screen.height - top);
+                    }
+                    if fresh || first != *pane_first {
+                        t.redraw();
+                        *pane_first = first;
+                    }
+                    (top, first, shown)
+                }
+            };
             while picture.row < rows {
-                if let Some((column, cells)) = t.flush_line(picture.row) {
-                    screen.format.line(&mut screen.text(), column, picture.row, cells);
+                if let Some((column, cells)) = t.flush_line(picture.row)
+                    && (first..first + shown).contains(&picture.row)
+                {
+                    let surface = &mut Framebuffer(top * screen.format.stride);
+                    screen.format.line(surface, column, picture.row - first, cells);
                     picture.drawn += 1;
                 }
                 picture.row += 1;
@@ -573,7 +607,18 @@ impl State {
 
     /// Whether the screen has a line to draw.
     fn is_changed(&self) -> bool {
-        self.screen.is_some() && !self.is_picture() && TERMINAL.with(self.lock, Terminal::is_changed)
+        let seen = !self.is_picture() || self.pane().is_some();
+        self.screen.is_some() && seen && TERMINAL.with(self.lock, Terminal::is_changed)
+    }
+
+    /// The shell's pane, while it is on the screen.
+    fn pane(&self) -> Option<(usize, usize)> {
+        self.desktop.as_ref().and_then(Desktop::pane)
+    }
+
+    /// Whether the keys are the shell's among the windows.
+    fn in_pane(&self) -> bool {
+        self.desktop.as_ref().is_some_and(|d| d.is_work() && d.focus() == Focus::Shell)
     }
 
     /// Whether the screen shows the screen program's picture.
@@ -688,10 +733,11 @@ impl State {
 
     /// Shift with Page Up or Down: moves the screen's view, and is no input.
     fn scroll(&mut self, way: Scroll) {
-        if self.is_picture() {
-            return;
+        match self.pane() {
+            Some((_, lines)) => TERMINAL.with(self.lock, |t| t.scroll_of(way, lines)),
+            None if self.is_picture() => return,
+            None => TERMINAL.with(self.lock, |t| t.scroll(way)),
         }
-        TERMINAL.with(self.lock, |t| t.scroll(way));
         self.urgent = true;
     }
 
@@ -706,11 +752,16 @@ impl State {
                 }
                 return;
             }
-            // Nothing takes keys in the picture yet, and what cannot be seen
-            // being typed must not be typed.
-            if keyboard && self.is_picture() {
+            // In the picture only the shell's pane shows what is typed at
+            // the shell, and what cannot be seen being typed must not be
+            // typed.
+            if keyboard && self.is_picture() && !self.in_pane() {
                 return;
             }
+            // Where the last line came from: what it starts may then take
+            // the keys (`Desktop::add_window`).
+            let in_pane = self.in_pane();
+            self.last_line.typed(byte, keyboard, in_pane);
             // At the shell's prompt there is nothing to take back: the key
             // goes to the picture as well as to the shell.
             if byte == ATTENTION && keyboard && self.console.is_reading() && !self.reader_lent {
@@ -746,14 +797,21 @@ impl State {
     /// the screen it goes to the one that has the keys, and nothing of it to
     /// the shell or to a program that has the terminal.
     fn pressed(&mut self, keys: Keys) {
+        if let Some(chord) = keys.chord() {
+            self.last_line.acted();
+            self.chord(chord);
+            return;
+        }
         if let Some(desktop) = &mut self.desktop
             && desktop.is_work()
+            && desktop.focus() != Focus::Shell
         {
-            if let Some(chord) = keys.chord() {
-                if desktop.cycle(chord) {
-                    notify(DESK_FRAMES, SHOWN);
-                }
-            } else if let Some(way) = keys.scroll() {
+            // A window has the keys, or nobody: then only the text key does
+            // anything.
+            if keys.scroll().is_some() || !keys.as_bytes().is_empty() {
+                self.last_line.acted();
+            }
+            if let Some(way) = keys.scroll() {
                 desktop.send(Event::Scroll { up: way == Scroll::Up });
             } else {
                 match keys.as_bytes() {
@@ -768,7 +826,54 @@ impl State {
         }
         match keys.scroll() {
             Some(way) => self.scroll(way),
+            // The Nacre key, among the windows: kept for the space. While a
+            // program has the terminal it takes it back, as on the text face.
+            None if self.in_pane()
+                && keys.as_bytes() == [ATTENTION]
+                && !self.desktop.as_ref().is_some_and(Desktop::is_lent) => {}
             None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
+        }
+    }
+
+    /// A chord for the windows: the next, copy or paste. It is the console's
+    /// alone, and no program is told of it but as it says.
+    fn chord(&mut self, chord: Chord) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        let (work, shown, focus) = (desktop.is_work(), desktop.is_shown(), desktop.focus());
+        // The console's own text, on the text face or in the pane.
+        let text = !shown || work && focus == Focus::Shell;
+        match chord {
+            Chord::Next | Chord::Before => {
+                if work && desktop.cycle(chord) {
+                    notify(DESK_FRAMES, SHOWN);
+                    self.urgent = true;
+                }
+            }
+            Chord::Copy => {
+                if let (true, Focus::Window(number)) = (work, focus) {
+                    // The window is asked, and answers if it will.
+                    self.clipboard.ask(number, clock());
+                    desktop.send(Event::Copy);
+                } else if text {
+                    let now = clock();
+                    TERMINAL.with(self.lock, |t| self.clipboard.hold(t.last_line(), now));
+                    desktop.set_copied(self.clipboard.is_held());
+                }
+            }
+            Chord::Paste => {
+                let mut held = [0; clipboard::MOST];
+                let pasted = self.clipboard.text(clock());
+                let len = pasted.len();
+                held[..len].copy_from_slice(pasted);
+                desktop.set_copied(len != 0);
+                if let (true, Focus::Window(_)) = (work, focus) {
+                    held[..len].chunks(window::KEY).for_each(|piece| desktop.send(Event::key(piece)));
+                } else if text {
+                    held[..len].iter().for_each(|&b| self.typed(b, true));
+                }
+            }
         }
     }
 
@@ -819,10 +924,29 @@ impl State {
     /// the page of its events. Every capability that is not kept is deleted.
     fn window(&mut self, message: &Message, badge: u64, caps: [Option<u64>; 2], from: u64) {
         let (request, mut caps) = (window::gate(Server::Console, badge, &from_window(message)), caps);
+        // The person asked for this window in the shell's pane, and has
+        // done nothing since.
+        let asked = self.last_line.asks();
         let done = match (request, &mut self.desktop) {
             (Some(WindowRequest::Add { number, focus, name }), Some(desktop)) => {
-                desktop.add_window(number, focus, name)
+                desktop.add_window(number, focus, asked, name)
             }
+            (Some(WindowRequest::Where), Some(_)) => self.last_line.from_pane(),
+            (Some(WindowRequest::Copied { len }), Some(desktop)) => match (window::number_of(badge), caps[0]) {
+                (Some(number), Some(memory)) if self.clipboard.answers(number, clock()) => {
+                    let mut text = [0; clipboard::MOST];
+                    let len = (len as usize).min(text.len());
+                    // The memory is gone either way.
+                    caps[0] = None;
+                    let read = windows::copied(memory, &mut text[..len]);
+                    if read {
+                        self.clipboard.hold(&text[..len], clock());
+                        desktop.set_copied(self.clipboard.is_held());
+                    }
+                    read
+                }
+                _ => false,
+            },
             (Some(WindowRequest::Remove { number }), Some(desktop)) => desktop.remove_window(number),
             (Some(WindowRequest::Ring), Some(desktop)) => match (window::number_of(badge), caps) {
                 (Some(number), [Some(memory), Some(note)]) if desktop.attach_window(number, memory, note) => {
@@ -1138,11 +1262,13 @@ extern "C" fn copier(packed: usize) -> ! {
 }
 
 /// The test build's keys for the screen program, which has none of its own:
-/// F10 has it change its picture, F11 hang, F12 end.
+/// F9 has it refuse the next picture a window hands in, F10 change its
+/// picture, F11 hang, F12 end.
 #[cfg(feature = "desk-test")]
 fn test_key(code: u8) {
-    use user::link::desk::{END, HANG, MARK};
+    use user::link::desk::{END, HANG, MARK, REFUSE};
     let bits = match code {
+        0x43 => REFUSE,
         0x44 => MARK,
         0x57 => HANG,
         0x58 => END,
@@ -1252,6 +1378,9 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             screen,
             keyboard,
             usb_keys,
+            clipboard: Clipboard::new(),
+            last_line: LastLine::new(),
+            pane_first: 0,
             console: Console::new(size),
             output: Ring::new_with(0),
             transmit: {

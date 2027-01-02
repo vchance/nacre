@@ -624,7 +624,7 @@ fn a_folders_ending_slash_is_not_a_files() {
 
 #[test]
 fn run_of_a_file_takes_arguments_and_memory() {
-    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output: None, input: None, bare: false, window: false }));
+    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output: None, input: None, bare: false, window: false, term: false }));
     assert_eq!(parse(b"run /bin/x"), launch("/bin/x", "", None));
     assert_eq!(parse(b"run /bin/x a \"b c\"  d"), launch("/bin/x", "a \"b c\"  d", None));
     assert_eq!(parse(b"run --mem 8M /x"), launch("/x", "", Some(8 << 20)));
@@ -650,7 +650,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run --wrote /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run --write /x"), Err(ParseError::Missing));
     assert_eq!(parse(b"run --read /x"), Err(ParseError::Missing));
-    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, writes: 0, space: None, libs: [None; 4], output: None, input: None, bare: false, window: false }));
+    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads, writes: 0, space: None, libs: [None; 4], output: None, input: None, bare: false, window: false, term: false }));
     assert_eq!(parse(b"run --read \"a b\" /x"), read("/x", [Some("a b"), None, None, None]));
     assert_eq!(parse(b"run --read /1 --read 2 demo"), read("demo", [Some("/1"), Some("2"), None, None]));
     assert_eq!(parse(b"run --read /words/ /x"), Err(ParseError::Read));
@@ -661,7 +661,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
     // `--lib`, as often as `--read` and as strict.
     let lib = |program, libs| {
-        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs, output: None, input: None, bare: false, window: false }))
+        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs, output: None, input: None, bare: false, window: false, term: false }))
     };
     assert_eq!(parse(b"run --lib /lib/v.so /x"), lib("/x", [Some("/lib/v.so"), None, None, None]));
     assert_eq!(parse(b"run --lib 1 --lib 2 demo"), lib("demo", [Some("1"), Some("2"), None, None]));
@@ -676,7 +676,7 @@ fn run_of_a_file_takes_arguments_and_memory() {
 #[test]
 fn run_output_names_a_file_of_the_pool() {
     let launch = |program, output| {
-        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output, input: None, bare: false, window: false }))
+        Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output, input: None, bare: false, window: false, term: false }))
     };
     assert_eq!(parse(b"run --output /out.bin /x"), launch("/x", Some("/out.bin")));
     assert_eq!(parse(b"run --output out.bin /x"), launch("/x", Some("out.bin")));
@@ -701,7 +701,11 @@ fn run_output_names_a_file_of_the_pool() {
         input: Some("/a"),
         bare: false,
         window: false,
+        term: false,
     }));
+    assert!(matches!(parse(b"run --term demo"), Ok(Command::Launch(Launch { term: true, program: "demo", .. }))));
+    assert_eq!(parse(b"run --term --window /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --term --policy /p.toml /x"), Err(ParseError::Policy));
     assert!(matches!(parse(b"run --window panes"), Ok(Command::Launch(Launch { window: true, program: "panes", .. }))));
     assert!(matches!(parse(b"run --mem 4M --window /x a"), Ok(Command::Launch(Launch { window: true, arguments: "a", .. }))));
     assert_eq!(parse(b"run --window --window /x"), Err(ParseError::Option));
@@ -716,7 +720,7 @@ fn run_output_names_a_file_of_the_pool() {
 fn policy_commands_and_bare() {
     use console::policy::Asked;
     use console::shell::RememberedCommand;
-    let launch = |bare| Ok(Command::Launch(Launch { program: "/x", arguments: "a b", mem: None, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output: None, input: None, bare, window: false }));
+    let launch = |bare| Ok(Command::Launch(Launch { program: "/x", arguments: "a b", mem: None, reads: [None; 4], writes: 0, space: None, libs: [None; 4], output: None, input: None, bare, window: false, term: false }));
     assert_eq!(parse(b"run /x a b"), launch(false));
     assert_eq!(parse(b"run --bare /x a b"), launch(true));
     assert_eq!(parse(b"run --bare --bare /x"), Err(ParseError::Option));
@@ -743,7 +747,7 @@ fn policy_commands_and_bare() {
 fn run_hands_over_what_may_be_written() {
     use console::shell::write_refusal;
     let launch = |reads, writes, space| {
-        Ok(Command::Launch(Launch { program: "/x", arguments: "", mem: None, reads, writes, space, libs: [None; 4], output: None, input: None, bare: false, window: false }))
+        Ok(Command::Launch(Launch { program: "/x", arguments: "", mem: None, reads, writes, space, libs: [None; 4], output: None, input: None, bare: false, window: false, term: false }))
     };
     let all = [Some("/a"), Some("/b"), Some("c"), Some("d")];
     assert_eq!(parse(b"run --read /a --write /b --read c --write d /x"), launch(all, 0b1010, None));

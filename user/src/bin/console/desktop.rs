@@ -11,7 +11,7 @@ use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
 use console::protocol::Chunk;
 use console::render::{Format, Surface};
 use console::scene;
-use console::window::{self, Event};
+use console::window::{self, Event, Focus};
 use user::{clock, delete, guarded, map};
 
 use super::windows::Manager;
@@ -76,6 +76,10 @@ pub struct Desktop {
     /// Microseconds the last copy of the whole picture took.
     pub took: u64,
     windows: Manager,
+    /// The pane is to be drawn anew.
+    pane_fresh: bool,
+    /// Copied text is held: said in the line.
+    copied: bool,
 }
 
 impl Desktop {
@@ -95,6 +99,8 @@ impl Desktop {
             whole: None,
             took: 0,
             windows: Manager::default(),
+            pane_fresh: false,
+            copied: false,
         }
     }
 
@@ -117,13 +123,24 @@ impl Desktop {
             (true, true) => Face::Space,
             (true, false) => Face::Work,
         };
-        // With no window in the picture no program has the keys.
+        // With no window in the picture no program has the keys. In the
+        // shell's pane they go where the text face's go: to a program, if
+        // one has the terminal, which the line then names.
+        let terminal = !self.shown || self.is_work() && self.windows.focus() == Focus::Shell;
         let holder = match (self.shown, &focused) {
             (true, Some((_, _, name, number))) => Some((name.as_bytes(), Some(*number))),
-            (false, _) if !self.holder.is_empty() => Some((self.holder.as_bytes(), None)),
+            _ if terminal && self.is_lent() => Some((self.holder.as_bytes(), None)),
             _ => None,
         };
-        let words = if self.silent { bar::NO_ANSWER } else { "" };
+        let words = if self.silent {
+            bar::NO_ANSWER
+        } else if self.is_work() && self.windows.focus() == Focus::Nobody {
+            bar::NOBODY
+        } else if self.copied {
+            bar::COPIED
+        } else {
+            ""
+        };
         let len = bar::compose(face, holder, words, &mut text);
         bar::draw(&self.format, &mut Framebuffer(0), self.width, &text[..len]);
     }
@@ -132,18 +149,57 @@ impl Desktop {
     /// whose size changed is told, and the picture is copied whole again, so
     /// that the focus frame is where it belongs.
     fn changed(&mut self) {
-        self.windows.laid_out(self.width, self.area);
+        self.windows.laid_out(self.width, self.tiles());
         self.line();
         if self.shown {
-            self.work = Work::of(&[Rect::new(0, 0, self.width, self.area)]);
+            self.work = Work::of(&[Rect::new(0, 0, self.width, self.copied_height())]);
             self.whole = None;
+            self.pane_fresh = true;
         }
     }
 
-    pub fn add_window(&mut self, number: u32, focus: bool, name: Chunk) -> bool {
-        // A new window takes the keys only while the text is shown: whoever
-        // types into a window keeps them, whatever the serial port starts.
-        let added = self.windows.add(number, focus && !self.shown, name);
+    /// The height of the part of the picture the tiles are in.
+    fn tiles(&self) -> usize {
+        window::tiles_height(self.width, self.area, bar::height(self.width))
+    }
+
+    /// The lines of the picture that are copied: with windows the shell's
+    /// pane lies over the rest.
+    fn copied_height(&self) -> usize {
+        if self.windows.is_empty() { self.area } else { self.tiles() }
+    }
+
+    /// The shell's pane, while it is on the screen: its first line of pixels
+    /// and its lines of text.
+    pub fn pane(&self) -> Option<(usize, usize)> {
+        let above = bar::height(self.width);
+        let top = above + self.tiles() + window::edge(font::scale(self.width));
+        self.is_work().then(|| (top, window::pane_rows(self.width, self.area)))
+    }
+
+    /// Whether the pane is to be drawn anew, once.
+    pub fn take_pane_fresh(&mut self) -> bool {
+        core::mem::take(&mut self.pane_fresh)
+    }
+
+    pub fn focus(&self) -> Focus {
+        self.windows.focus()
+    }
+
+    pub fn set_copied(&mut self, copied: bool) {
+        if self.copied != copied {
+            self.copied = copied;
+            self.line();
+        }
+    }
+
+    /// With `asked` the window was asked for by the person at this keyboard,
+    /// who has typed nothing since.
+    pub fn add_window(&mut self, number: u32, focus: bool, asked: bool, name: Chunk) -> bool {
+        // A new window takes the keys only while the text is shown, or when
+        // it was just asked for in the shell's pane: whoever types into a
+        // window keeps them, whatever the serial port starts.
+        let added = self.windows.add(number, focus && (!self.shown || asked), name);
         if added {
             self.changed();
         }
@@ -159,7 +215,7 @@ impl Desktop {
     }
 
     pub fn attach_window(&mut self, number: u32, memory: u64, note: u64) -> bool {
-        let size = self.windows.size_of(number, self.width, self.area);
+        let size = self.windows.size_of(number, self.width, self.tiles());
         size.is_some_and(|size| self.windows.attach(number, memory, note, size))
     }
 
@@ -177,23 +233,38 @@ impl Desktop {
         self.windows.send(event);
     }
 
-    /// Draws the frame that says which window has the keys, over the one the
-    /// screen program drew.
-    fn frame_focus(&self) {
-        let Some((index, count, ..)) = self.windows.focused() else {
-            return;
-        };
-        let tile = window::outer(self.width, self.area, count, index);
-        let pixels = [screen_colour(self.format.layout, scene::FOCUS); SPAN];
+    /// Fills `rect` of the picture's part of the screen with `colour`.
+    fn fill(&self, rect: Rect, colour: u32) {
+        let pixels = [screen_colour(self.format.layout, colour); SPAN];
         let top = bar::height(self.width);
-        for side in scene::focus(tile, font::scale(self.width)) {
-            for y in side.y..side.y + side.height {
-                for x in (side.x..side.x + side.width).step_by(SPAN) {
-                    let count = SPAN.min(side.x + side.width - x);
-                    Framebuffer(0).write((top + y) * self.format.stride + x, &pixels[..count]);
-                }
+        for y in rect.y..rect.y + rect.height {
+            for x in (rect.x..rect.x + rect.width).step_by(SPAN) {
+                let count = SPAN.min(rect.x + rect.width - x);
+                Framebuffer(0).write((top + y) * self.format.stride + x, &pixels[..count]);
             }
         }
+    }
+
+    /// Draws what says which has the keys: the frame of a window, over the
+    /// one the screen program drew, and the strip over the shell's pane.
+    fn frame_focus(&self) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let scale = font::scale(self.width);
+        let strip = if self.windows.focus() == Focus::Shell { scene::FOCUS } else { scene::FRAME };
+        self.fill(Rect::new(0, self.tiles(), self.width, window::edge(scale)), strip);
+        if let Some((index, count, ..)) = self.windows.focused() {
+            let tile = window::outer(self.width, self.tiles(), count, index);
+            for side in scene::focus(tile, scale) {
+                self.fill(side, scene::FOCUS);
+            }
+        }
+    }
+
+    /// Whether a program has the terminal.
+    pub fn is_lent(&self) -> bool {
+        !self.holder.is_empty()
     }
 
     pub fn set_holder(&mut self, name: Chunk) {
@@ -254,6 +325,7 @@ impl Desktop {
         self.frame = header.frame;
         self.work = Work::of(&[Rect::new(0, 0, self.width, self.area)]);
         self.whole = Some(0);
+        self.pane_fresh = true;
         true
     }
 
@@ -315,9 +387,17 @@ impl Desktop {
             }
         }
         let mut pixels = [0u32; SPAN];
+        let limit = self.copied_height();
         while !self.work.is_done() && clock().saturating_sub(started) < most {
-            let rect = self.work.rects[self.work.next];
+            // The shell's pane is the console's own text: nothing of the
+            // picture is copied over it.
+            let rect = self.work.rects[self.work.next].clip(self.width, limit);
             let y = rect.y + self.work.line;
+            if self.work.line >= rect.height {
+                self.work.next += 1;
+                self.work.line = 0;
+                continue;
+            }
             for x in (rect.x..rect.x + rect.width).step_by(SPAN) {
                 let count = SPAN.min(rect.x + rect.width - x);
                 // SAFETY: the pixels' bytes, of this program's own.

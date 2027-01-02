@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bar;
+pub mod clipboard;
 pub mod date;
 pub mod draw;
 pub mod panes;

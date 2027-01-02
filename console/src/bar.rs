@@ -15,6 +15,10 @@ pub const COLUMNS: usize = 240;
 /// request carries, so that a name that was cut there shows "...".
 const NAME: usize = 23;
 
+/// What it says among the windows while nobody has the keys.
+pub const NOBODY: &str = "typing is dropped: Alt-Tab chooses";
+/// And while copied text is held.
+pub const COPIED: &str = "copied";
 /// What the line says when the screen program has stopped answering.
 pub const NO_ANSWER: &str = "the screen program does not answer";
 

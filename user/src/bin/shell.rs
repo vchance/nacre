@@ -596,6 +596,8 @@ struct Jobs {
     /// The capabilities of the window of the program being started, for its
     /// job.
     new_window: Option<desktop::Made>,
+    /// The start being made has `--term`.
+    term_asked: bool,
     /// Whether `FILES` holds a grant.
     files: bool,
     /// Where `off` is.
@@ -1315,11 +1317,35 @@ impl Jobs {
                 return Err(why(error));
             }
         };
+        // A text program's console is a window of its own where `--term`
+        // asked for one, or where the command was typed in the shell's pane.
+        let text = start.console
+            && self.argument & user::link::shell::WITH_TERM != 0
+            && (self.term_asked || desktop::from_pane());
+        // Its window is there, at the console and in the picture, before it runs.
+        let window = match (start.window, text) {
+            (false, false) => None,
+            (drawn, _) => {
+                let add = if drawn { desktop::add } else { desktop::add_text };
+                let Some(window) = add(self.number + 1, name) else {
+                    // The number is used up: a removal of it may still be
+                    // under way, which must not meet another program's window.
+                    self.number += 1;
+                    let _ = writeln!(self, "{ERROR}no window for it: eight are open (Enter closes an ended one), or it is not taken{PLAIN}");
+                    let _ = destroy(budget);
+                    let _ = delete(budget);
+                    let _ = delete(lent);
+                    return Err(RunError::Failed);
+                };
+                Some(window)
+            }
+        };
         // The console, the budget and the files of the command line, and
         // nothing else.
         let mut capabilities = alloc::vec![Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 }];
         if start.console {
-            capabilities.push(Give { from: lent, to: LENT_CONSOLE, rights: SEND | GRANT, badge: 0 });
+            let from = window.filter(|w| w.text).and_then(|w| w.caps[0]).unwrap_or(lent);
+            capabilities.push(Give { from, to: LENT_CONSOLE, rights: SEND | GRANT, badge: 0 });
         }
         for (i, &(_, memory)) in start.files.iter().enumerate() {
             capabilities.push(Give { from: memory, to: FIRST_FILE + i as u64, rights: rights::READ, badge: 0 });
@@ -1344,26 +1370,13 @@ impl Jobs {
         if entropy {
             capabilities.push(Give { from: ENTROPY, to: granted + 4, rights: rights::READ, badge: 0 });
         }
-        // Its window is there, at the console and in the picture, before it runs.
-        let window = match start.window {
-            true => {
-                let Some(window) = desktop::add(self.number + 1, name) else {
-                    // The number is used up: a removal of it may still be
-                    // under way, which must not meet another program's window.
-                    self.number += 1;
-                    let _ = writeln!(self, "{ERROR}no window for it: eight are open, or the screen program does not take it{PLAIN}");
-                    let _ = destroy(budget);
-                    let _ = delete(budget);
-                    let _ = delete(lent);
-                    return Err(RunError::Failed);
-                };
-                for (n, &from) in window.caps.iter().enumerate() {
-                    capabilities.push(Give { from, to: granted + 5 + n as u64, rights: SEND | GRANT, badge: 0 });
-                }
-                Some(window)
+        // A drawn window's two capabilities.
+        let drawn = window.filter(|w| !w.text);
+        for (n, from) in drawn.iter().flat_map(|w| w.caps).enumerate() {
+            if let Some(from) = from {
+                capabilities.push(Give { from, to: granted + 5 + n as u64, rights: SEND | GRANT, badge: 0 });
             }
-            false => None,
-        };
+        }
         let program = Program {
             name,
             image: start.image,
@@ -1374,7 +1387,7 @@ impl Jobs {
         // Typed before the program had the console: not for it to act on. The
         // reset forgets an interrupt key the console kept for the next read.
         // A helper with no console leaves the watch as it is: a Ctrl-C typed during its work is for the person's wait.
-        if start.console {
+        if start.console && !text {
             let _ = wait_until(self.interrupt, 0, 0);
             let _ = self.console.reset();
         }
@@ -1427,7 +1440,7 @@ impl Jobs {
                 if entropy {
                     handles.push(start::Handle { name: "entropy", kind: start::kind::ENTROPY, slot: granted + 4, rights: rights::READ as u32 });
                 }
-                if window.is_some() {
+                if drawn.is_some() {
                     let calls = (SEND | GRANT) as u32;
                     handles.push(start::Handle { name: "window", kind: start::kind::WINDOW, slot: granted + 5, rights: calls });
                     handles.push(start::Handle { name: "events", kind: start::kind::EVENTS, slot: granted + 6, rights: calls });
@@ -1481,7 +1494,7 @@ impl Jobs {
         // Set by `link`, which cannot write while `ready` holds the console.
         let no_place = core::cell::Cell::new(false);
         // The console's line names the program before it can read or write.
-        let named = start.console && self.desktop;
+        let named = start.console && self.desktop && !text;
         if named {
             let _ = self.console.holder(name);
         }
@@ -1505,14 +1518,14 @@ impl Jobs {
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
-                if start.console {
+                if start.console && !text {
                     self.lent = Some(lent);
                 } else {
                     // Nobody was lent it: a slot of the shell's own table is not kept for each helper.
                     let _ = revoke(lent);
                     let _ = delete(lent);
                 }
-                if window.is_some() {
+                if drawn.is_some() {
                     let _ = writeln!(console, "started {number}");
                     if let Some(line) = start.said {
                         let _ = writeln!(console, "{line}");
@@ -2386,7 +2399,7 @@ impl Jobs {
 
 /// Takes back the capabilities of a window.
 fn drop_window(window: desktop::Made) {
-    for slot in window.caps {
+    for slot in window.caps.into_iter().flatten() {
         let _ = revoke(slot);
         let _ = delete(slot);
     }
@@ -2894,6 +2907,7 @@ impl System for Jobs {
     fn run(&mut self, name: &str) -> Result<u32, RunError> {
         self.next_io = (None, None);
         self.from_remembered = false;
+        self.term_asked = false;
         self.reap();
         let Some((image, index)) = self.embedded(name) else {
             return Err(RunError::NoSuchProgram);
@@ -2922,6 +2936,10 @@ impl System for Jobs {
         // What an earlier run read for its `--input` and `--output` and did not start with is of no other: every start begins with none
         // (`take_on`, which takes it, is reached from here and from `run` alone).
         self.next_io = (None, None);
+        if launch.term && self.argument & user::link::shell::WITH_TERM == 0 {
+            return Err(Refusal::Said("--term: there is no program for text windows here"));
+        }
+        self.term_asked = launch.term;
         self.reap();
         let embedded = if launch.is_file() {
             None
@@ -3389,8 +3407,9 @@ impl System for Jobs {
                 if handed.remembered {
                     writeln!(self, "  from a remembered policy (policy list)")?;
                 }
-                if job.window.is_some() {
-                    writeln!(self, "  window  one; it sees keys only while its window has the focus")?;
+                if let Some(window) = job.window {
+                    let how = if window.text { ", as its console" } else { "" };
+                    writeln!(self, "  window  one{how}; it sees keys only while its window has the focus")?;
                 }
                 if let Some(path) = &handed.input {
                     write!(self, "  input (read)  ")?;
@@ -3661,7 +3680,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -3705,6 +3724,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         faults,
         lent: None,
         new_window: None,
+        term_asked: false,
         started: 0,
         ended: 0,
         failed: 0,
