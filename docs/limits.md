@@ -699,9 +699,12 @@ calls. Built so:
   another `DELETE` of the slot, a `REVOKE` that reaches it, the domain's end
   or a `DESTROY` takes the next. The owner's text allows `DELETE` to answer
   "in progress"; as built it does not return until the capability is gone,
-  which keeps `user::delete` as it was. A thread stopped in the middle leaves
-  the capability being deleted, for the next `DELETE` of the slot or the
-  domain's end.
+  which keeps `user::delete` as it was. A thread stopped in the middle
+  (`THREAD_STOP`, or a `DESTROY` of the budget that pays for the thread alone)
+  leaves the capability being deleted, for the next `DELETE` of the slot or the
+  domain's end. Nobody waits for that: a hold that leaves work first wakes the
+  threads that wait for what only this capability let the domain do, and closes
+  an endpoint that nobody else receives from (`tell_deleted`).
 - **Who else changed.** A domain's end marks all its capabilities being
   deleted, removes at once those with nothing mapped, and leaves the rest to
   `free_domain_step`, which unmaps along the domain's ring within the same

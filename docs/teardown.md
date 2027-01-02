@@ -219,3 +219,15 @@ deleting thread or its domain ends them as any other, and the domain's end
 finishes the deletion. Model:
 `loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget`; test:
 `tests/mapping.rs` `a_destroy_overtakes_a_delete_in_progress`.
+
+If the deleting thread alone is stopped (`THREAD_STOP`, or a `DESTROY` of the
+budget that pays for it while its domain stays), nobody carries on until the
+next `DELETE` of the slot or the domain's end. So nobody may be left waiting
+for the last hold: the first one that leaves work closes an endpoint that only
+this capability received from, and answers `GONE` to everybody queued there and
+to the domain's own receivers (`tell_deleted`, as `close_ending` does for a
+domain). A page fault queued there fails as its pager's end would fail it. A
+call or a page fault that a receiver has already taken waits for its reply
+object, which the `DELETE` does not touch: it can still be answered. Tests:
+`tests/regions.rs`, the four named `…_is_never_finished`; model:
+`loom_a_delete_of_the_last_receiver_in_steps_racing_a_send`.
