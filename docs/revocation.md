@@ -215,10 +215,9 @@ A hold is at most 16 of the middle two rows, so at worst 16 shootdowns, and
 step 3; before it, under 1 024, or a device mapping of 16 384). No time
 bound is measured.
 
-A holder of a descendant may go on deriving, or mapping, while the walk runs, on
-other cores, and it works until reached. The lock is taken in turn, so each other
-core gets about one call in while a hold waits, fewer than the 16 actions of one,
-and the walk gains on them. That is an argument, not a proof.
+A holder of a descendant may go on deriving, or mapping, on other cores, until the
+`REVOKE` reaches what it holds. That it still ends is section 9. (Until 2027-01-02 this
+said that the walk gains on them with 16 actions a hold, which was wrong.)
 
 ### Metrics
 
@@ -249,9 +248,12 @@ about, 20 times each, on a loaded machine): 390.1 ns and 390.4 ns.
 
 Revocation still takes every table (section 4).
 
-## 9. A walk that always ends (proposed 2027-01-02, not built)
+## 9. A walk that always ends (built 2027-01-02)
 
-**What is wrong.** Section 8 argues that the walk gains because a hold does 16
+In `core/src/tree/closing.rs`; what refuses is `refuse_closed` in
+`core/src/scheduler.rs`.
+
+**What was wrong.** Section 8 argued that the walk gains because a hold does 16
 actions and each other core gets one call in. It need not. A hold also ends after
 512 unmapped pages, and one `MAP` adds 512, so one call undoes one hold. A message
 copies up to four capabilities, so a few cores can derive more than 16 in a gap.
@@ -286,8 +288,10 @@ nothing and is as today.
 - **Wrapping:** 2^48 numbers at one a microsecond last about nine years. With a word of 32
   bits (23 for the number) an old mark could come alive again after 8 million
   `REVOKE`s, minutes of work for a program that wants it. Hence 64.
-- **Memory:** 8 bytes a node, now 2 128 nodes, so 17 KB, and 16 bytes a thread
-  slot. It grows with the places for capabilities, as the tree does.
+- **Memory:** a node was 14 bytes and is 32: the mark (8), how often the node has been
+  used (8, below) and the word of a root (2). Now 2 128 nodes, so 38 KB more, and
+  about 56 bytes a thread slot with the place, 4 KB. It grows with the places for
+  capabilities, as the tree does.
 
 ### What a closed capability refuses
 
@@ -345,10 +349,12 @@ may be there, and only that one is looked at. A repair writes the whole place an
 the sibling before can have another's mark.
 
 A place can also be on a node with *another's* live mark: one this pass left alone,
-or one written over later. Then no repair finds it. So a place also keeps the capability's
-id and the mark the node had. If either has changed, the pass begins again at its
-root. **Only if the mark it saw is not its own**, it keeps the id of the node's first
-child too, and begins again if that has changed, since `shed_children` changes neither of
+or one written over later. Then no repair finds it. So a place also keeps which use of the
+node it saw (a count that goes up each time the node is claimed, which tells two
+capabilities apart as their ids would, and needs no lock to read) and the mark the node
+had. If either has changed, the pass begins again at its
+root. **Only if the mark it saw is not its own**, it looks at the node's first
+child in the same way too, and begins again if that has changed, since `shed_children` changes neither of
 the others. On its own mark it must not look at the first child: a holder could
 delete first children, one in each gap, and make it begin again for ever, where
 nothing needs repair.
@@ -424,29 +430,31 @@ point 1 is as the owner changed it on 2027-01-02. "Reaches" is when the first pa
 comes by. If the revoker then stops half way, adding and passing on work again: a
 program can see `GONE` from a capability that is good afterwards.
 
-### Tests to come with the code
+### Tests
 
-- The two above, and the same with copies in messages, from as many callers as a gap
-  allows.
-- A revoker ended, one answered `GONE`, and one stopped while it waits for its first
-  hold, in each pass: deriving and mapping work afterwards.
-- Three nested `REVOKE`s in each order, each of them broken off; among them: two above Y,
-  the outer one broken off after it wrote over Y's mark, and Y deriving in every gap.
-- Two `REVOKE`s of one root in a tree of more than one hold.
+`core/src/tests/closing.rs` (the tree alone), `core/src/tests/revoke.rs`, one each in
+`regions.rs` and `dma.rs`, and three loom models:
+
+- The two above, which failed before.
+- Each call that refuses, with a capability that is reached: `GONE`, nothing changed, and
+  success as soon as the revoker is ended. Use, `DELETE` and mappings go on.
+- A revoker ended and one answered `GONE`: what it had closed is open.
+- Three nested `REVOKE`s in each order, each of them broken off at each point, a holder
+  below deriving in every gap.
 - A closed node behind more than K others, with a chain below it: in every gap its first
   child is deleted and one more derived at the end of the chain.
 - A child made from the root in every gap of both passes.
-- Two `REVOKE`s of one root, the one its word names broken off, and then done, and a child
-  made from the root in every gap of the other.
+- Two `REVOKE`s of one root, the one its word names broken off, and a child made from the
+  root in every gap of the other.
 - The root deleted and its node used again for another capability before the revoker's
   next hold: what is derived from that one is born open.
 - The bound: fewer than 40 holds of the first pass with a full tree, and two calls that
   add what they can from each other core in every gap.
-- `remove` and `shed_children` under a place, one repaired and one with another's mark;
-  the order of children against a plain list.
-- After every random call: what is before a first pass's place is closed.
-- Loom: a `REVOKE` against `MAP`, `DERIVE`, a second `REVOKE` and the end of its
-  thread. The fuzzer as now.
+- Random derives, moves, deletes, `shed_children`, and up to three `REVOKE`s with holds of
+  a few steps: the order of children against a plain list after each; with one
+  `REVOKE` at a time, that all before its place is closed; and that each ends.
+- Loom: a `REVOKE` against `DERIVE`, a second `REVOKE` and the end of its
+  thread; against `MAP` the models that were there. The fuzzer as now.
 
 ### Not shown
 
