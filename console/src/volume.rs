@@ -224,7 +224,7 @@ pub enum Found {
     /// digits that look alike: 0 D O, 8 B, 5 S, 1 I, 2 Z). The answer names it.
     Meant(usize),
     /// The label alone of the one volume that is there with it, and no other volume's label begins so: the short form
-    /// (`docs/design-volumes.md` 4.5). It is resolved anew at each command, and **for reading and ejecting only**: a command that changes
+    /// (`docs/design-volumes.md` 4.6). It is resolved anew at each command, and **for reading and ejecting only**: a command that changes
     /// something or starts a program wants the name with its digits.
     Short(usize),
     /// Two volumes would have it: each is asked for by eight digits.
@@ -274,6 +274,14 @@ fn by_label_or_guess(volumes: &[Named], typed: &str) -> Found {
         return Found::Unknown;
     }
     let mut labelled = volumes.iter().enumerate().filter(|(_, v)| v.label.text().as_bytes().eq_ignore_ascii_case(text));
+    // What has the form of a made name (`LABEL-88D0`, with four or eight digits, and a mark) is a whole name that is not there, never a label:
+    // a stick's label may be `PEARL-88D0`, and whoever types that means the volume of that name.
+    if made_form(text) {
+        return match (labelled.next(), labelled.next()) {
+            (Some((one, _)), None) => Found::Meant(one),
+            _ => guess(volumes, typed),
+        };
+    }
     match (labelled.next(), labelled.next()) {
         (Some((one, _)), None) => {
             let begins = volumes.iter().enumerate().find(|(at, v)| {
@@ -288,6 +296,19 @@ fn by_label_or_guess(volumes: &[Named], typed: &str) -> Found {
         (Some((one, _)), Some((other, _))) => Found::Clash(one, other),
         (None, _) => guess(volumes, typed),
     }
+}
+
+/// Whether `text` ends as a made name does: `-` and four or eight hexadecimal digits, and a mark (`+1`) after them or not.
+fn made_form(text: &[u8]) -> bool {
+    let text = match text.iter().rposition(|&byte| byte == b'+') {
+        Some(at) if text[at + 1..].iter().all(u8::is_ascii_digit) && at + 1 < text.len() => &text[..at],
+        _ => text,
+    };
+    let Some(dash) = text.iter().rposition(|&byte| byte == b'-') else {
+        return false;
+    };
+    let digits = &text[dash + 1..];
+    matches!(digits.len(), 4 | 8) && digits.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// The one volume whose label or name (four digits or eight) `typed` is a near miss of; none, or two, is no guess.

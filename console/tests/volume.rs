@@ -237,3 +237,20 @@ fn a_volume_with_the_identifier_of_another_is_its_twin_in_either_order() {
     // A stick's pool has the name the same pool had before sticks had a kind of their own.
     assert_eq!(said(&[named(stick, b"")]), said(&[named(pool, b"")]));
 }
+
+#[test]
+fn a_name_with_its_digits_is_never_the_short_form_of_a_label_that_looks_like_it() {
+    // A stick whose LABEL is another volume's made name.
+    let real = called("pearl", fat(7, None));
+    let whole = name(&[real], 0).unwrap().to_string();
+    let evil = called(&whole, fat(99, None));
+    // The real one is out: what was typed is a guess at most, never the evil stick taken for it.
+    assert_eq!(find(&[evil], &whole), Found::Meant(0));
+    assert_eq!(find(&[evil], &whole.to_lowercase()), Found::Meant(0));
+    // It is there: its name is its name.
+    assert_eq!(find(&[real, evil], &whole), Found::One(0));
+    // Nor a name with its mark.
+    assert_eq!(find(&[evil], &format!("{whole}+1")), Found::Meant(0));
+    // A label that is not of that form is still the short form.
+    assert_eq!(find(&[called("trip-2024x", fat(5, None))], "trip-2024x"), Found::Short(0));
+}

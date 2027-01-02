@@ -19374,7 +19374,7 @@ def run_full_volumes_paths(machine, name, log, timeout):
         # The label alone of the one stick that is there: read, with the whole name said; a command that changes something wants the whole name.
         b.answered("files MY-STICK:", f"MY-STICK: is {called}:", "  B.TXT  15 bytes")
         b.answered("show my-stick:B.TXT", f"my-stick: is {called}:", "from the stick")
-        b.answered("write my-stick:x y", f"this is {called}, but a command that changes something or starts a program wants the whole name: type {called}:")
+        b.answered("write my-stick:x y", f"this is {called}: to change something on it, or to start a program from it, type {called}:")
         b.answered("remove MY-STICK:B.TXT", f"type {called}:")
         # A mistyping is a guess that is never acted on; the look-alike letters and digits are one.
         b.answered("files MY-STIK:", f"MY-STIK: did you mean {called}:?")

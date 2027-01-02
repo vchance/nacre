@@ -150,8 +150,9 @@ no alias is called so (names and aliases go first, as before), and no other volu
   `run` (`--read` and `--write` too), `policy`, `alias`, `default`, `fetch`** refuse it, and the answer gives the whole name to type
   (`pearl: this is PEARL-88D0, but a command that changes something or starts a program wants the whole name: type PEARL-88D0:`).
 
-**What a swapped or evil stick with the same label gains.** The digits come from the identity, which a stick cannot be made to give up without copying it
-all (and a full copy is then "two of the same", 4.4). A stick with the *label* of another and a different identity, put in **in place of** the real one
+**What a swapped or evil stick with the same label gains.** The digits stop a *mix-up*, not a forger: they are made from the identity, and a forger who
+copies the whole identity (for a FAT stick the serial, the sizes and the partition's GUID, not the files) has the exact name already (4.2, and a copy
+that is there with the real one is "two of the same", 4.4). What the short form adds is for a stick that has only the *label*, and not the identity. A stick with the *label* of another and a different identity, put in **in place of** the real one
 (which is pulled), is what `pearl:` then names. With the short form refused for everything that changes or starts, what it gets is that a person who typed
 the label **reads** its files instead of the real stick's, and is told at once the whole name it took, which is not the one they know. That is a reading of
 a stranger's files by someone who looks at the screen; it cannot write to it, make a program of it run, or leave its name in a policy, an alias or the default.

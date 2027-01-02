@@ -2449,7 +2449,7 @@ impl Jobs {
         self.with_names(|shell, names| volumes::place(sources, names, typed, path, false, interrupt, shell))
     }
 
-    /// The same for a command that only reads: the label alone of the one volume that has it is enough (`docs/design-volumes.md` 4.5), and the
+    /// The same for a command that only reads: the label alone of the one volume that has it is enough (`docs/design-volumes.md` 4.6), and the
     /// answer says the whole name. Never for one that changes something or starts a program, and nothing that is kept holds what was typed.
     fn place_reading(&mut self, typed: &str, path: &str) -> Result<Place, Refusal> {
         let (sources, interrupt) = (self.sources(), self.interrupt);

@@ -278,7 +278,7 @@ fn say_unread(out: &mut impl Write, typed: &str, why: &str, port: u32) -> core::
 /// Which of the volumes `typed` means, by alias or by made name, **and may be
 /// used**; it says what is wrong itself. `path` is what came after the name.
 ///
-/// `short`: the label alone of the one volume that has it may be used (`Found::Short`, `docs/design-volumes.md` 4.5): only by a command that
+/// `short`: the label alone of the one volume that has it may be used (`Found::Short`, `docs/design-volumes.md` 4.6): only by a command that
 /// changes nothing and starts nothing, and it says the whole name it took. Where it may not be, the answer gives the whole name to type.
 fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, short: bool, out: &mut impl Write) -> Result<usize, Failure> {
     let mut meant = None;
@@ -318,17 +318,17 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
         match find(known, typed) {
             Found::One(at) => Some(at),
             // The short form: resolved now, to this volume; where it may be used the answer says which.
-            Found::Short(at) if short => {
+            Found::Short(at) if short && there.unread.is_none() => {
                 meant = Some(called(at));
                 Some(at)
             }
-            Found::Short(at) => {
-                writeln!(out, "{typed}: this is {}, but a command that changes something or starts a program wants the whole name: type {}: (or give it an alias){PLAIN}", called(at), called(at))?;
+            Found::Short(at) if there.unread.is_none() => {
+                writeln!(out, "{typed}: this is {0}: to change something on it, or to start a program from it, type {0}: (or give it an alias){PLAIN}", called(at))?;
                 None
             }
             // A stick that cannot be read may be what was meant: its reason,
             // not that there is no such volume.
-            Found::Unknown if there.unread.is_some() => {
+            Found::Unknown | Found::Short(_) | Found::Meant(_) if there.unread.is_some() => {
                 let (why, port) = there.unread.unwrap_or_default();
                 say_unread(out, typed, why, port)?;
                 None
@@ -398,13 +398,14 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
     let at = match which(sources, held, &there, typed, "", true, out) {
         Ok(at) => at,
         Err(failure) => {
-            if held.interrupted_eject.take().is_some_and(|was| was.eq_ignore_ascii_case(typed)) {
+            if held.interrupted_eject.take().is_some_and(|(asked, whole)| asked.eq_ignore_ascii_case(typed) || whole.eq_ignore_ascii_case(typed)) {
                 writeln!(out, "{typed}: the eject that Ctrl-C interrupted went on: a stick that is not listed any more was put away by it (or was pulled out); one that could not be made safe stays listed")?;
             }
             return Err(failure);
         }
     };
     held.interrupted_eject = None;
+    let asked = typed;
     // What is said from here on is said of the whole name when the label alone was typed (the short form): the stick that was put away is named.
     let shown = name(&there.known, at).map(|name| name.to_string()).unwrap_or_default();
     let typed = if held.called(typed).is_none() && !typed.eq_ignore_ascii_case(&shown) && !shown.is_empty() { shown.as_str() } else { typed };
@@ -450,22 +451,23 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
         }
         repeat = true;
         if stopped(interrupt).is_err() {
-            return Err(interrupted_eject(held, out, typed));
+            return Err(interrupted_eject(held, out, asked, typed));
         }
         if user::clock() >= until {
             writeln!(out, "{typed}: NOT safe to remove yet: it takes too long; type eject {typed} to ask again")?;
             return Err(Failure::Reported);
         }
         if wait_until(interrupt, 0, user::clock().saturating_add(EJECT_ROUND_NS)).is_ok() {
-            return Err(interrupted_eject(held, out, typed));
+            return Err(interrupted_eject(held, out, asked, typed));
         }
     }
 }
 
 /// What is said when Ctrl-C stops the wait of `eject`: root goes on with the eject by itself, so the stick may be ended and gone from `volumes` by
 /// the time the person types `eject` again (which then says there is no such volume, and not that it is safe).
-fn interrupted_eject(held: &mut Held, out: &mut impl Write, typed: &str) -> Failure {
-    held.interrupted_eject = Some(typed.into());
+fn interrupted_eject(held: &mut Held, out: &mut impl Write, asked: &str, typed: &str) -> Failure {
+    // What was typed and the whole name it meant: either typed again is the same eject.
+    held.interrupted_eject = Some((asked.into(), typed.into()));
     match writeln!(out, "interrupted: the eject of {typed} goes on; when volumes does not list {typed} any more, it can be removed") {
         Ok(()) => Failure::Reported,
         Err(error) => error.into(),
