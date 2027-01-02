@@ -100,6 +100,9 @@ pub enum Outcome {
     Ok,
     /// The medium failed it.
     Medium,
+    /// A read was not done, and it is not said that the medium is why
+    /// (`nacre_blk::answer::FAILED`).
+    Failed,
     Unsupported,
     /// The device, or the driver's own gate, does not take writes there.
     ReadOnly,
@@ -1192,6 +1195,7 @@ fn vector(
         Batch::Stopped(index) => (index, (answer::AGAIN, [0; 4])),
         Batch::Failed(index, outcome) => (index, match outcome {
             Outcome::Medium => reply_of(Status::Medium(plan.list().get(index).map_or(0, |e| e.block))),
+            Outcome::Failed => reply_of(Status::Failed),
             Outcome::Unsupported => reply_of(Status::Unsupported),
             Outcome::ReadOnly => reply_of(Status::ReadOnly),
             Outcome::Ok | Outcome::Invalid => reply_of(Status::Invalid),
@@ -1218,6 +1222,7 @@ fn transfer(gone: &mut bool, left: &mut bool, block: u64, post: impl FnOnce() ->
     match post() {
         Outcome::Ok => reply_of(Status::Ok),
         Outcome::Medium => reply_of(Status::Medium(block)),
+        Outcome::Failed => reply_of(Status::Failed),
         Outcome::Unsupported => reply_of(Status::Unsupported),
         Outcome::ReadOnly => reply_of(Status::ReadOnly),
         Outcome::Invalid => reply_of(Status::Invalid),

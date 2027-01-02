@@ -291,7 +291,7 @@ impl<D: BlockDevice> Fs<D> {
     /// if there are changes that are in no checkpoint yet. Reads every node
     /// of every kept commit; does not read file content (`scrub` does).
     pub fn check(&mut self) -> Result<CheckReport, Error> {
-        if self.unsaved() || self.failed {
+        if self.unsaved() || self.failed || self.st.write_failed {
             return Err(Error::Busy);
         }
         self.st.forget_nodes();

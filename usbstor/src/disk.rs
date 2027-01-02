@@ -56,6 +56,14 @@ pub enum Error {
     WritesLost,
 }
 
+impl Error {
+    /// Of a read: whether the stick said that the medium does not read there.
+    /// Any other error may be gone the next time.
+    pub const fn unread(self) -> bool {
+        matches!(self, Error::Medium(_))
+    }
+}
+
 /// What a unit turned out to be at the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Unit {

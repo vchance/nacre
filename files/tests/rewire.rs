@@ -78,8 +78,12 @@ struct Driver {
     /// extents whose bit is set had landed in the drive's cache when the driver
     /// went in the middle of it (`BlockDevice::write_many`).
     subset: Option<u64>,
-    /// Reads that fail with a medium error.
+    /// Reads that the drive does not answer in time.
     fail_reads: Rc<Cell<usize>>,
+    /// Blocks that do not read until they are written again: a medium error each.
+    bad_reads: Rc<RefCell<BTreeSet<u64>>>,
+    /// Reads that succeed before one that meets such a block.
+    bad_read_after: Rc<Cell<Option<u32>>>,
     /// Every write to the data area fails with a medium error; the labels and
     /// the root slots take theirs.
     bad_data: Rc<Cell<bool>>,
@@ -105,6 +109,8 @@ impl Driver {
             subset: None,
             forget_after: Rc::default(),
             fail_reads: Rc::default(),
+            bad_reads: Rc::default(),
+            bad_read_after: Rc::default(),
             bad_data: Rc::default(),
             bad_blocks: Rc::default(),
         }
@@ -148,9 +154,19 @@ impl BlockDevice for Driver {
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         if self.fail_reads.get() > 0 && !self.lost.get() {
             self.fail_reads.set(self.fail_reads.get() - 1);
-            return Err(DeviceError::Medium(block));
+            return Err(DeviceError::Timeout);
         }
         self.step()?;
+        let end = block + buffer.len().div_ceil(BLOCK) as u64;
+        if let Some(&bad) = self.bad_reads.borrow().range(block..end).next() {
+            return Err(DeviceError::Medium(bad));
+        }
+        if let Some(n) = self.bad_read_after.get() {
+            self.bad_read_after.set(n.checked_sub(1));
+            if n == 0 {
+                return Err(DeviceError::Medium(block));
+            }
+        }
         let mut drive = self.disk.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
@@ -183,6 +199,7 @@ impl BlockDevice for Driver {
         {
             let mut drive = self.disk.borrow_mut();
             for (n, part) in data.chunks(BLOCK).enumerate() {
+                self.bad_reads.borrow_mut().remove(&(block + n as u64));
                 drive.given_up.remove(&(block + n as u64));
                 drive.cache.insert(block + n as u64, part.to_vec());
             }
@@ -1341,4 +1358,147 @@ fn a_partition_left_over_judges_nothing_when_the_driver_is_replaced() {
     assert!(round(&mut rig, true));
     // And it stays so on a driver that takes writes again.
     assert!(round(&mut rig, false));
+}
+
+/// The blocks of the drive that hold nothing but `byte`, as the drive shows
+/// them: they do not read from now on.
+fn spoil(driver: &Driver, byte: u8) {
+    let mut drive = driver.disk.borrow_mut();
+    let mut block = vec![0u8; BLOCK];
+    for at in 0..drive.stable.info().blocks {
+        match drive.cache.get(&at) {
+            Some(held) => block.copy_from_slice(held),
+            None => drive.stable.read(at, &mut block).unwrap(),
+        }
+        if block.iter().all(|&b| b == byte) {
+            driver.bad_reads.borrow_mut().insert(at);
+        }
+    }
+    assert!(!driver.bad_reads.borrow().is_empty(), "no block of {byte:#x}");
+}
+
+/// A block that does not read is that file's damage, as one that reads wrong
+/// is: whoever asks for it is told so, as often as they ask, and nobody else
+/// loses anything by it. The pool is not opened again and takes changes.
+#[test]
+fn a_block_that_does_not_read_costs_that_read_alone() {
+    for times in [1, 5] {
+        let mut rig = Rig::new();
+        let (slot, other) = (rig.open(), rig.open());
+        let bad = rig.file(slot, "bad", &[0xb5; 40_000]);
+        rig.file(slot, "good", &[6; 40_000]);
+        // Another client's: a transaction that is open, and a change that is
+        // answered and not durable.
+        let txn = rig.ok(other, op::BEGIN, [0; 4], &[]).0[0];
+        rig.ok(other, op::CREATE, [ROOT_HANDLE, txn, 6, kind::FILE], b"theirs");
+        let good = rig.ok(other, op::LOOKUP, [ROOT_HANDLE, 0, 4, 0], b"good").0[0];
+        spoil(&rig.driver, 0xb5);
+        let generation = rig.service.generation();
+        let place = rig.ok(other, op::WRITE, [good, 0, 0, 40_000], &[7; 40_000]).0;
+        for _ in 0..times {
+            assert_eq!(rig.read(slot, bad, 4096), Err(status::CORRUPT));
+        }
+        assert_eq!(rig.service.generation(), generation, "the pool was opened again");
+        rig.ok(other, op::SYNC, [generation, place[2], 0, 0], &[]);
+        rig.ok(other, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+        assert_eq!(rig.read(other, good, 4).unwrap(), [7; 4]);
+        // A write over a part of a chunk needs the rest of it, and is refused.
+        // Cut to nothing first, the file takes other blocks, and reads.
+        assert_eq!(rig.call(slot, op::WRITE | DURABLE, [bad, 0, 0, 40_000], &[8; 40_000]).0, status::CORRUPT);
+        rig.ok(slot, op::TRUNCATE, [bad, 0, 0, 0], &[]);
+        rig.ok(slot, op::WRITE | DURABLE, [bad, 0, 0, 40_000], &[8; 40_000]);
+        assert_eq!(rig.read(slot, bad, 4).unwrap(), [8; 4]);
+        assert_eq!(after_power_cut(&rig.driver, "good"), Some(vec![7; 40_000]));
+        assert_eq!(after_power_cut(&rig.driver, "bad"), Some(vec![8; 40_000]));
+        assert_eq!(after_power_cut(&rig.driver, "theirs"), Some(vec![]));
+    }
+}
+
+/// A change that needs what does not read is refused, and its transaction
+/// given up, as for damage; the pool goes on.
+#[test]
+fn a_change_over_a_block_that_does_not_read_is_refused_alone() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let bad = rig.file(slot, "bad", &[0xb5; 40_000]);
+    let good = rig.file(slot, "good", &[6; 40_000]);
+    spoil(&rig.driver, 0xb5);
+    let generation = rig.service.generation();
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    assert_eq!(rig.call(slot, op::WRITE, [bad, txn, 10, 4], b"part").0, status::CORRUPT);
+    assert_eq!(rig.call(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0, status::ABORTED);
+    assert_eq!(rig.call(slot, op::WRITE | DURABLE, [bad, 0, 10, 4], b"part").0, status::CORRUPT);
+    assert_eq!(rig.service.generation(), generation, "the pool was opened again");
+    rig.ok(slot, op::WRITE | DURABLE, [good, 0, 0, 4], b"more");
+    assert_eq!(after_power_cut(&rig.driver, "good").unwrap()[..5], *b"more\x06");
+}
+
+/// A read may first hand the drive writes that wait for it. If the drive does
+/// not take those, it is a failed write, whatever asked for it: the pool is
+/// failed, and what was not durable is never said to be.
+#[test]
+fn a_write_that_a_read_hands_over_and_fails_is_no_block_that_does_not_read() {
+    let mut rig = Rig::of(4096);
+    let slot = rig.open();
+    let file = rig.file(slot, "f", b"");
+    let generation = rig.service.generation();
+    let now = rig.now;
+    let (mut at, mut held, mut place) = (0, 0, [0; 4]);
+    // Until the content is handed on, ahead of a checkpoint: the last of it
+    // waits to fill a request to the drive.
+    loop {
+        rig.now = now;
+        place = rig.ok(slot, op::WRITE, [file, 0, at, BUFFER as u64], &[9; BUFFER]).0;
+        at += BUFFER as u64;
+        let holds = rig.service.fs().unwrap().dirty_held();
+        if holds < held {
+            break;
+        }
+        held = holds;
+    }
+    rig.driver.bad_data.set(true);
+    let mut failed = false;
+    for offset in (0..at).step_by(BUFFER) {
+        rig.now = now;
+        let read = rig.call(slot, op::READ, [file, 0, offset, BUFFER as u64], &[]).0;
+        if read != status::OK {
+            assert_eq!(read, status::FAILED, "at {offset}");
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "no write waited for the drive");
+    assert_eq!(rig.service.generation(), generation + 1);
+    rig.driver.bad_data.set(false);
+    assert_eq!(rig.call(slot, op::SYNC, [generation, place[2], 0, 0], &[]).0, status::LOST);
+}
+
+/// A checkpoint that does not read a block it needs fails the pool, as any
+/// failed checkpoint does: what was durable is whole, and nothing that waited
+/// for it is answered `OK`.
+#[test]
+fn a_checkpoint_that_meets_a_block_that_does_not_read_is_answered_failed() {
+    let mut met = 0;
+    for skip in 0..40 {
+        let mut rig = Rig::new();
+        let slot = rig.open();
+        let file = rig.file(slot, "f", &[1; 40_000]);
+        // A pool that has nothing of its trees in memory yet.
+        rig.rewire().unwrap();
+        rig.driver.bad_read_after.set(Some(skip));
+        let answer = rig.call(slot, op::WRITE | DURABLE, [file, 0, 0, 40_000], &[2; 40_000]).0;
+        let hit = rig.driver.bad_read_after.replace(None).is_none();
+        let after = after_power_cut(&rig.driver, "f").unwrap();
+        assert!(after == [1; 40_000] || after == [2; 40_000], "read {skip}");
+        if answer == status::OK {
+            assert_eq!(after, [2; 40_000], "read {skip}");
+        } else {
+            assert!(hit && matches!(answer, status::FAILED | status::CORRUPT), "read {skip}: {answer}");
+        }
+        met += u32::from(hit);
+        if !hit {
+            break;
+        }
+    }
+    assert!(met > 2, "{met} reads");
 }

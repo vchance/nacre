@@ -20607,6 +20607,78 @@ def run_undo_cases(machine, name, log, timeout):
                       {"LUA": lua_elf(), "CHECK": startcheck_elf(), "ONE": one, "OTHER": other})
 
 
+def full_bad_block_machine():
+    return dict(full_nvme_machine("x86-full-shell-bad-block", "full", "bad-block",
+                                  "one sector of one file does not read: that file says so each time it is asked for, and "
+                                  "the volume goes on, takes changes and keeps them"), runner=run_bad_block)
+
+
+def run_bad_block(machine, name, log, timeout):
+    """A boot that writes the files, one in which a sector of one of them does not read, and one on the whole disk."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    fill = random.Random(20270106).randbytes(1 << 20)
+    opened = r"files: opened a pool .* sessions at most.*$"
+    damaged = "what is on the disk is damaged"
+    texts, problems = [], []
+
+    def files(b):
+        b.until(opened)
+        b.answered("write keep held", "wrote 5 bytes")
+        long_line(b, "copy VOLUME-0000:FILL.BIN lost", "copied ")
+        b.answered("off", OFF_SAFE)
+
+    def unread(b):
+        b.until(opened)
+        # No change between them: a pool that is opened again twice before a checkpoint takes no writes from then on.
+        for _ in range(3):
+            b.answered("copy lost again", damaged)
+        b.answered("show keep", "\nheld")
+        b.answered("write later too", "wrote 4 bytes")
+        b.answered("copy lost again", damaged)
+        b.answered("show later", "\ntoo")
+        b.answered("remove lost", "removed")
+        b.answered("write last one", "wrote 4 bytes")
+        b.answered("off", OFF_SAFE)
+
+    def after(b):
+        b.until(opened)
+        b.answered("show keep", "\nheld")
+        b.answered("show later", "\ntoo")
+        b.answered("show last", "\none")
+        b.answered("show lost", "no such file or folder")
+
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    for step, script in (("the files", files), ("a sector does not read", unread), ("afterwards", after)):
+        file = disk
+        if script is unread:
+            with open(disk, "rb") as f:
+                at = f.read().find(fill[8192:12288])
+            if at < 0 or at % 512:
+                problems.append(f"the file is not found on the disk: {at}")
+                break
+            with open(f"{disk}.rules", "w") as f:
+                f.write(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{at // 512}"\nonce = "off"\n')
+            file = f"blkdebug:{disk}.rules:{disk}"
+        virtio = ("disk", file, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script, more_files={"FILL.BIN": fill})
+        except OSError as error:
+            problems.append(f"{step}: {error}")
+            said = log_text(log)
+        texts.append(f"===== {step} =====\n{said}")
+        if PANIC.search(said):
+            problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+        problems += [f"{step}: {p}" for p in host_check(disk)]
+        if problems:
+            break
+    if not problems:
+        os.remove(disk)
+        os.remove(f"{disk}.rules")
+    return "\n".join(texts), problems
+
+
 def volume_name(label, volume, guid=None):
     """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
     (`docs/design-volumes.md` 4), worked out here apart from its code."""
@@ -21985,6 +22057,7 @@ def full_machines():
         full_versions_machine(),
         full_undo_machine(),
         *full_undo_machines(),
+        full_bad_block_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
