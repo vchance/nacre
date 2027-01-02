@@ -771,6 +771,8 @@ impl BlockDevice for DiskDevice {
 /// Bytes of data a vectored call holds: the session buffer less its list page.
 const DISK_DATA: usize = DISK_PAGES as usize * BLOCK - nacre_blk::LIST_BYTES as usize;
 const _: () = assert!(nacre_fs::device::BATCH_EXTENTS == nacre_blk::MAX_EXTENTS);
+// A session at the driver for each part that a volume may have.
+const _: () = assert!(nacre_fs::format::PARTS_MOST == nacre_blk::PARTS_MOST as usize);
 const _: () = assert!(nacre_blk::LIST_BYTES as usize % BLOCK == 0);
 const _: () = assert!(BLOCK == 4096);
 

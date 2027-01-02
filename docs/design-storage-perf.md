@@ -668,7 +668,8 @@ What changed, against section 4.2:
   window for the driver's life), by the bench path as by the supervised one;
   the supervisor releases them again at its start and retries what failed
   through `pending`. With a supervised instance starting while its predecessor
-  is not yet released, that is one place free at most; a fifth badge is `FULL`.
+  is not yet released, each with four parts at most, all eight places can be
+  taken; one badge more is `FULL`.
 - **An open is checked against its object.** The driver maps the buffer
   and reads the last claimed byte (guarded) before it makes the DMA window; an
   object with fewer pages than claimed is refused `INVALID`, so a bad client

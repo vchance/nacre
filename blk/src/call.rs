@@ -82,7 +82,7 @@ pub const fn client_badge(instance: u32) -> u64 {
 }
 
 /// The most parts a volume has, and so the most sessions one instance of the
-/// file service holds (`nacre_fs`'s `PARTS_MOST`; `files` asserts they agree).
+/// file service holds (`nacre_fs`'s `PARTS_MOST`; the program `files` does not build unless they agree).
 pub const PARTS_MOST: u32 = 4;
 /// Where a badge says which part its session is for.
 const PART_SHIFT: u32 = 8;
@@ -100,6 +100,11 @@ pub const fn part_badge(client: u64, part: u32) -> u64 {
 /// Whose session it is: the [`client_badge`] of which `badge` is a part's, or
 /// the badge itself. What a client is to be told of a failed flush is told once,
 /// on whichever of its sessions it asks first.
+///
+/// A write that fails is answered on its own session only, and the client's
+/// other sessions are owed nothing. That is right because the file service
+/// fails the whole volume on an error of any part (`docs/design-strands.md` 6,
+/// "While running"), and a client with several sessions has to.
 pub const fn client_of(badge: u64) -> u64 {
     if (badge & 0xffff_ffff) & !PART_BITS == CLIENT_BADGE { badge & !PART_BITS } else { badge }
 }
@@ -242,7 +247,7 @@ pub const fn range_allowed(badge: u64) -> bool {
 /// [`RANGE_BADGE`] makes [`op::RANGE`] and nothing else: it cannot shut the
 /// driver down, release a session, or open one.
 pub const fn badge_allows(badge: u64, label: u32) -> bool {
-    if badge == PINNED_BADGE {
+    if client_of(badge) == PINNED_BADGE {
         // A bound session reads, or writes where its bound says so; it mints no range, releases nothing, pins nothing.
         return matches!(label, op::OPEN | op::INFO | op::READ | op::WRITE | op::FLUSH | op::DERIVE | op::READV | op::WRITEV);
     }
@@ -1272,6 +1277,7 @@ mod badge_tests {
         // It asks for no range, releases nothing, shuts nothing down, pins nothing, and is not the supervisor's.
         for label in [op::RANGE, op::HANDOFF, op::SHUTDOWN, op::RELEASE, op::PIN, op::DISCARD] {
             assert!(!badge_allows(PINNED_BADGE, label), "{label}");
+            assert!(!badge_allows(part_badge(PINNED_BADGE, 1), label), "a part of it: {label}");
         }
         assert!(!range_allowed(PINNED_BADGE) && !supervisor_only(PINNED_BADGE));
         // Only the supervisor's badge may pin, and the pinned badge is no other's.
