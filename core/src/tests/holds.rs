@@ -315,7 +315,8 @@ fn a_step_of_a_destroy() {
 }
 
 /// The same where nothing runs on the budget: the pass over the domains, then
-/// its objects.
+/// its objects. The last reference to one and the end of the hold each look at
+/// every domain for what is unmapped.
 #[test]
 fn a_step_of_a_destroy_that_ends_nothing() {
     let (mut rig, p) = one();
@@ -323,7 +324,7 @@ fn a_step_of_a_destroy_that_ends_nothing() {
     made(&mut rig, p, sub, kind::REPLY, 0);
     others_deep_down(&mut rig, p, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY that ends nothing: domains", did.domains, D + 16);
+    row("a step of a DESTROY that ends nothing: domains", did.domains, 2 * D + 16);
     row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 8);
 }
 
