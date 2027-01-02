@@ -231,6 +231,48 @@ fn deleting_a_capability_with_many_children() {
     row("deleting a capability: links", did.links, children + 24);
 }
 
+/// A `REVOKE` of one branch through every other table, each derived from the
+/// one before: what a hold that only closes looks at is the same however many
+/// there are. The hold that ends the first pass goes on to the leaf, which is
+/// as many links away as the branch is long, as the first hold always was.
+#[test]
+fn a_revoke_of_a_long_branch() {
+    const CORES: usize = 6;
+    let (mut rig, p) = one();
+    rig.scheduler.set_cores(CORES);
+    let others = domains(&mut rig, p, B, 0);
+    let root = made(&mut rig, p, B, kind::NOTIFICATION, 0);
+    let (mut from, mut at) = (rig.domain(p), root);
+    for &d in &others {
+        for _ in 0..S {
+            at = rig.scheduler.give(from, at, d, rights::ALL);
+            from = d;
+        }
+    }
+    let branch = (D - 1) * S;
+    rig.paused = true;
+    let (mut closing, mut taking) = (Tally::default(), Tally::default());
+    let (mut outcome, mut holds) = (Outcome::Blocked, 0);
+    while outcome == Outcome::Blocked {
+        let taken = rig.scheduler.metrics().capabilities_revoked();
+        let hold = longest(|| {
+            outcome = if holds == 0 { rig.call(p, call::REVOKE, [root, 0, 0, 0]) } else { rig.step(p) };
+        });
+        holds += 1;
+        if rig.scheduler.metrics().capabilities_revoked() == taken {
+            closing = closing.most(hold);
+        } else {
+            taking = taking.most(hold);
+        }
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, branch as u64, 0]));
+    let marks = 32 * CORES + 64;
+    // Four links for each mark it may make, and the mark.
+    row("a REVOKE that closes: links", closing.links, 5 * marks + 16);
+    println!("hold: a REVOKE that takes: links: {}, at most {}", taking.links, branch + 5 * marks + 200);
+    assert!(taking.links <= branch + 5 * marks + 200, "{} links", taking.links);
+}
+
 /// The contexts a domain paid for are looked for in every table when it ends.
 #[test]
 fn the_end_of_a_domain_that_pays_for_a_context() {

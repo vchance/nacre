@@ -920,6 +920,7 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.dying = true;
             thread.running
         };
+        self.g.tree.stop_closing(t);
         if held {
             H::kick(s.thread(t).last_core);
         } else {

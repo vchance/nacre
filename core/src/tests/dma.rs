@@ -1675,3 +1675,16 @@ fn a_holder_of_memory_cannot_keep_its_destroy_going_with_windows() {
     assert!(!w.rig.exists(object));
     w.rig.check();
 }
+
+/// No window is made of memory that a `REVOKE` has reached.
+#[test]
+fn no_window_is_made_of_what_a_revoke_has_reached() {
+    let mut w = world();
+    let memory = w.ok(call::ALLOCATE, [B, 1, 0, 0])[1];
+    let budget = w.rig.budget(300);
+    let x = w.rig.spawn(&[], budget);
+    let space = w.rig.ok(x, call::DMA_CREATE, [B, 0, 0, 0])[1];
+    let lent = super::revoke::reached(&mut w.rig, w.p, memory, x);
+    let calls = [(call::DMA_MAP, [space, lent, 0x3000, WRITE, 0, 0, 0, 0])];
+    super::revoke::refused_until_broken_off(&mut w.rig, w.p, x, &calls);
+}

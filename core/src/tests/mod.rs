@@ -11,6 +11,7 @@ mod cap;
 mod devices;
 mod dma;
 mod closed;
+mod closing;
 mod cores;
 mod deadline;
 mod domains;
