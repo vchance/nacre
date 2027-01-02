@@ -477,7 +477,9 @@ fn records_that_do_not_read() {
             .filter(|run| run.what == "volume node" && run.commit != head)
             .find(|run| fs.places(run.address, run.blocks).unwrap()[0].0 == 1 && !runs.iter().any(|other| other.commit == run.commit && other.what == "volume node" && other.address != run.address))
             .unwrap();
-        let place = fs.places(node.address, node.blocks).unwrap()[0].1 + 2;
+        // Its first block: the last ones may be empty, and zeros in their place
+        // are then what they held.
+        let place = fs.places(node.address, node.blocks).unwrap()[0].1;
         let bad = |inner| Bad { inner, bad: Default::default() };
         let mut devices: Vec<Bad> = fs.into_devices().into_iter().map(bad).collect();
         devices[1].bad.insert(place);
