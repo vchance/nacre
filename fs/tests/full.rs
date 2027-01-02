@@ -290,19 +290,35 @@ fn held(fs: &mut Fs<MemDevice>, names: &[String]) -> u64 {
         .sum()
 }
 
-/// Fills a pool and removes every file again. Answers what was refused.
-fn fill_and_empty(blocks: u64, way: usize, then: Then) -> Option<String> {
+/// Fills a pool and removes every file again. Answers what was refused, and
+/// whether a pin was made.
+fn fill_and_empty(blocks: u64, way: usize, then: Then) -> (Option<String>, bool) {
     let context = format!("{blocks} blocks, way {way}, {then:?}");
     let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
-    let names = fill(&mut fs, way);
+    let mut names = fill(&mut fs, way);
     let went_in = held(&mut fs, &names);
     let mut pinned = false;
     if then == Then::Pinned {
-        let head = fs.commits().unwrap().last().unwrap().sequence;
-        // A pool filled to the last block may refuse a pin.
-        pinned = fs.pin("all", head).and_then(|()| fs.checkpoint()).is_ok();
+        // A pool filled to the last block may refuse a pin: then with as few
+        // files less as it takes.
+        for _ in 0..=names.len() / 2 {
+            let head = fs.commits().unwrap().last().unwrap().sequence;
+            match fs.pin("all", head) {
+                Ok(()) => {
+                    fs.checkpoint().unwrap_or_else(|e| panic!("{context}: after the pin: {e:?}"));
+                    pinned = true;
+                    break;
+                }
+                Err(Error::NoSpace) => {}
+                Err(error) => panic!("{context}: the pin: {error:?}"),
+            }
+            let name = names.pop().unwrap();
+            remove(&mut fs, &name).unwrap_or_else(|e| panic!("{context}: {name} removed for a pin: {e:?}"));
+            fs.checkpoint().unwrap();
+        }
         assert!(!fs.info().failed, "{context}");
     }
+    let made = pinned;
     if then == Then::Damaged {
         fs = damage_content(&fs, 3);
     }
@@ -347,17 +363,22 @@ fn fill_and_empty(blocks: u64, way: usize, then: Then) -> Option<String> {
         let now = held(&mut fs, &again);
         assert!(now * 4 >= went_in * 3, "{context}: {went_in} blocks went in, then {now}");
     }
-    (refused > 0).then(|| format!("{context}: {refused} of {} removals refused, the first is number {first:?}; {:?}", names.len(), fs.info()))
+    ((refused > 0).then(|| format!("{context}: {refused} of {} removals refused, the first is number {first:?}; {:?}", names.len(), fs.info())), made)
 }
 
 fn empties(sizes: &[u64]) {
     let mut worst = Vec::new();
     for &blocks in sizes {
+        let mut pins = 0;
         for way in 0..7 {
             for then in [Then::Remove, Then::Reopen, Then::Damaged, Then::Pinned] {
-                worst.extend(fill_and_empty(blocks, way, then));
+                let (refused, pinned) = fill_and_empty(blocks, way, then);
+                worst.extend(refused);
+                pins += u64::from(pinned);
             }
         }
+        println!("{blocks} blocks: {pins} of 7 were pinned");
+        assert!(pins >= 6, "{blocks} blocks: {pins} of 7 were pinned, the others are no case with a pin");
     }
     assert!(worst.is_empty(), "{:#?}", worst);
 }

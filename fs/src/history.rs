@@ -545,7 +545,8 @@ impl<D: BlockDevice> Fs<D> {
         self.vol.retention
     }
 
-    /// Sets the volume's retention policy. Durable at the next checkpoint.
+    /// Sets the volume's retention policy. Durable at the next checkpoint. Refused
+    /// where a full volume has no room for that checkpoint, as a removal is.
     pub fn set_retention(&mut self, policy: Retention) -> Result<(), Error> {
         self.writable()?;
         self.room_for_item(None)?;

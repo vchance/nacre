@@ -44,16 +44,22 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
         fs.commit(txn, Durability::Durable).unwrap();
     }
     let mut failed = Vec::new();
-    let (mut made, mut refused) = (0, 0);
+    let (mut made, mut refused, mut pinned, mut unpinned) = (0, 0, 0, 0);
     // The cases lie where the last of the small files fill the rest.
     for files in 0..=400 {
         let sizes: &[usize] = if common::short() { &[120] } else { &[20, 120] };
         for &more in sizes.iter().filter(|_| files >= 60) {
             let mut fs = again(&fs);
             let head = fs.head();
-            if fs.pin("all", head).and_then(|()| fs.checkpoint()).is_err() {
-                continue;
+            match fs.pin("all", head) {
+                Ok(()) => pinned += 1,
+                Err(Error::NoSpace) => {
+                    unpinned += 1;
+                    continue;
+                }
+                Err(error) => panic!("{files}, {more}: the pin: {error:?}"),
             }
+            fs.checkpoint().unwrap_or_else(|e| panic!("{files}, {more}: after the pin: {e:?}"));
             let mut at = fs.stat(None, &file).unwrap().size;
             let mut how = String::new();
             let before = fs.info().sequence;
@@ -81,8 +87,9 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
         }
     }
     assert!(failed.is_empty(), "{} cases, among them {:#?}", failed.len(), &failed[..failed.len().min(4)]);
-    println!("room was made {made} times, {refused} refused");
+    println!("room was made {made} times, {refused} refused; {pinned} pinned, {unpinned} without room for the pin");
     assert!(made > 0, "room was never made: the case was not met");
+    assert!(pinned > 4 * unpinned, "{pinned} pinned, {unpinned} without room for the pin");
 }
 
 /// The oldest commit may be one that cannot be given up for want of room while
@@ -141,19 +148,18 @@ fn a_large_commit_given_up_does_not_fail_a_full_pool() {
         while put(&mut fs, &format!("s{}", names.len()), BLOCK, None).is_ok() {
             names.push(format!("s{}", names.len()));
         }
-        let head = fs.head();
-        if fs.pin("all", head).and_then(|()| fs.checkpoint()).is_err() {
-            assert!(!fs.info().failed, "ballast {ballast}: the pin");
-            continue;
+        // Filled to the last block it may refuse the pin: then with as few files
+        // less as it takes.
+        while let Err(error) = fs.pin("all", fs.head()) {
+            assert!(error == Error::NoSpace && names.len() > 100, "ballast {ballast}: the pin: {error:?}, {} names", names.len());
+            remove(&mut fs, &names.pop().unwrap(), Durability::Durable).unwrap();
         }
+        fs.checkpoint().unwrap_or_else(|e| panic!("ballast {ballast}: after the pin: {e:?}"));
         for name in names.iter().step_by(2) {
             let _ = remove(&mut fs, name, Durability::Atomic);
         }
         let checkpointed = fs.checkpoint();
-        if fs.unpin("all").is_err() {
-            assert!(!fs.info().failed, "ballast {ballast}: the unpin, after {checkpointed:?}");
-            continue;
-        }
+        fs.unpin("all").unwrap_or_else(|e| panic!("ballast {ballast}: the unpin, after {checkpointed:?}: {e:?}"));
         for commit in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
             let done = fs.drop_commit(commit);
             dropped += u64::from(done.is_ok());
@@ -241,7 +247,10 @@ fn cut(context: &str, image: &[u8], ops: &[Op], pinned: bool) {
                 Op::Pin => {
                     let head = fs.head();
                     match fs.pin("all", head) {
-                        Ok(()) => made = true,
+                        Ok(()) => {
+                            made = true;
+                            println!("{context}: pinned once {} requests were made of the device", fs.device().log().len());
+                        }
                         // Full still: once more has been removed it is made.
                         Err(Error::NoSpace) => {}
                         Err(Error::Exists) if made => {}
