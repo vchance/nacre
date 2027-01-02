@@ -141,8 +141,14 @@ impl Asking {
         let (list, count) = seen(words);
         let slots = [slot(keyboard), slot(mouse)];
         // Nothing to look at: the console, and through it the built-in
-        // keyboard, is left alone.
-        if !self.rule.watches() && !list[..count].iter().any(|s| !s.bound) && slots.iter().all(|s| s.given.is_none()) {
+        // keyboard, is left alone. A named keyboard that has left is looked
+        // at: what it had typed is forgotten.
+        let named_left = keyboard.as_ref().is_some_and(|k| k.port() != 0 && k.wanted(words).is_none());
+        if !self.rule.watches()
+            && !named_left
+            && !list[..count].iter().any(|s| !s.bound)
+            && slots.iter().all(|s| s.given.is_none())
+        {
             return Ok(());
         }
         let Some((built_in, typed)) = console(device::KEYBOARDS, false, false, 0) else {

@@ -209,6 +209,11 @@ impl Asking {
     /// The one thing to do now.
     pub fn step(&mut self, world: &World<'_>) -> Action {
         self.forget_the_left(world);
+        // With none served, what has typed is gone: also a named one, whose
+        // port is never taken back.
+        if served(world, KEYBOARD).is_none() {
+            (self.typed_at, self.trusted) = (world.typed, false);
+        }
         // A port that was given and whose device has left is taken back.
         for kind in [KEYBOARD, MOUSE] {
             let slot = world.slots[kind];

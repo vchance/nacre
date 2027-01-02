@@ -236,9 +236,8 @@ impl Model {
         if self.in_use.is_some_and(|(place, _)| place == PLUGS[at]) {
             self.in_use = None;
         }
-        if self.awaited.is_some_and(|(place, _)| place == PLUGS[at]) {
-            self.awaited = None;
-        }
+        // The wait after a restart stays: a port is all that is known of the
+        // device then (the gap `docs/design-usb.md` 5.2 names).
     }
 
     fn served_keyboard(&self) -> Option<(u32, u32)> {
@@ -392,9 +391,14 @@ fn whatever_is_plugged_pulled_restarted_and_answered() {
                     let (at, kind) = (random(PLUGS.len() as u64) as usize, random(3));
                     if !m.plugs[at].there {
                         m.plug(at, kind);
+                        // The list is read on every change.
+                        drop(m.step(None));
                     }
                 }
-                3 | 4 => m.pull(random(PLUGS.len() as u64) as usize),
+                3 | 4 => {
+                    m.pull(random(PLUGS.len() as u64) as usize);
+                    drop(m.step(None));
+                }
                 5 => m.restart(),
                 6 | 7 => m.type_a_key(),
                 8 => drop(m.step(Some(true))),
