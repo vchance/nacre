@@ -65,7 +65,7 @@ const RING_AT: Spot = user::spot!(0x5000_0000, 16 << 20);
 const IN_AT: Spot = user::spot!(0x5100_0000, 16 << 20);
 const OUT_AT: Spot = user::spot!(0x5200_0000, 16 << 20);
 const BOUNCE_AT: Spot = user::spot!(0x5300_0000, 16 << 20);
-const CLIENT_AT: Spot = user::spot!(0xc000_0000, 16 << 20);
+const CLIENT_AT: Spot = user::spot!(0xc000_0000, nacre_blk::MAX_SESSIONS * 2 * nacre_blk::STRIDE);
 /// The longest bulk transfer. A client's request may be far longer
 /// (`MAX_TRANSFER`, which is what the service says it takes: not every client
 /// asks): it is read in pieces of this.

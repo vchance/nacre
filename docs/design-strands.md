@@ -366,7 +366,7 @@ widened. A new area gets a new session, and only the root task can allow it.
 | | Today *(read)* | Needed |
 |---|---|---|
 | Badge | One for each instance of the service | Instance and part. `needs_pin` must cover them all, and a badge with no bound must still be refused |
-| `MAX_SESSIONS`, `PINS_MAX` | 4, 2 | At least 8 each: four parts, for an instance and its successor. Other clients of the driver (the storage manager, test clients) use places only in the first start, before the file service's supervised instance; if that is not so in some build, more are needed *(to be checked)* |
+| `MAX_SESSIONS`, `PINS_MAX` | 4, 2 | At least 8 each: four parts, for an instance and its successor. Other clients of the driver (the storage manager, test clients) use places only in the first start, before the file service's supervised instance, and are released before it starts: seven at most with the first file service's four *(read, counted by hand)* |
 | Who is told of a failed flush (`Unflushed`) | By badge. `RELEASE` of a badge ends its record | By instance, or one failure would be told once more by each other session. **Releasing one part's badge must keep the instance's record;** only the release of the whole instance ends it. Otherwise a failure not yet told would be forgotten, and a commit called durable that is not |
 | Capabilities with one call to the service | It takes 1 | 4, so that `REWIRE` can bring all ranges of a new driver at once |
 
