@@ -50,7 +50,7 @@ fn base(two: bool) -> &'static Base {
         for round in 0..4u8 {
             if two && round == 1 {
                 fs.set_smallest_part(256);
-                fs.join(MemDevice::new(400), [7; 16]).unwrap();
+                fs.join(MemDevice::new(1000), [7; 16]).unwrap();
             }
             let mut t = fs.begin();
             if two && round > 0 {
