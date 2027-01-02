@@ -333,7 +333,8 @@ impl State {
                 pane.marking = down.then(|| from.unwrap_or(cell));
                 TEXTS.with(texts, |t| match from {
                     None if down => t.terminals[slot].unselect(),
-                    Some(from) if from != cell => t.terminals[slot].select(from, cell),
+                    // Only while the button is down: one let go while the text was shown is never told of.
+                    Some(from) if down && from != cell => t.terminals[slot].select(from, cell),
                     _ => {}
                 });
             }

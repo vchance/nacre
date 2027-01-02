@@ -12,6 +12,7 @@ use core::fmt::Write;
 
 use user::link::shell::LENT_CONSOLE;
 use user::terminal::{Client, Input};
+use console::draw::Rect;
 use console::panes::{self, Panes, TYPED};
 use console::protocol::{self, Chunk};
 use console::window::{Event, Reply, Request};
@@ -113,6 +114,13 @@ fn run(start: &start::Start<'_>) -> Result<u32, &'static str> {
                     let _ = wait_until(nap, 0, NEVER);
                 }
                 b'P' => shown.probe = Some(probe(desk, console)),
+                // For ten seconds says without pause that all of it changed, and waits for no frame: the screen program then
+                // has a caller whenever it looks.
+                b'Z' => {
+                    let until = clock().saturating_add(10_000_000_000);
+                    let (width, height) = window.size_of_picture();
+                    while clock() < until && window.post(Rect::new(0, 0, width, height)) {}
+                }
                 byte @ b' '..=b'~' => {
                     if shown.len == TYPED {
                         shown.typed.rotate_left(1);

@@ -433,11 +433,19 @@ A restart of `desk` loses nothing the person made: places and focus are the shel
 
 ### 3.2 The cost, worked out
 
-**What is measured: nothing on a real screen.** The one figure in the repository is 13 to 27 ms for a picture of the
-kernel's five lines, on a runner, emulated, "which does not show a real screen's cost; not yet measured on a machine"
-(`docs/realtime.md:263`) **[M]**. The console already times its pictures of half a screen or more
-(`user/src/bin/console.rs:296-303`) and `stats` prints them (`docs/terminal.md:528-530`). **Stage 0 is to read those
-numbers on the laptop.** The laptop's resolution is not written down anywhere in the repository either.
+**Measured on the laptop** (`full-desk`, 2027-01-01, `stats`) **[M]**. The console's part of the screen is
+**3840 by 1836** pixels, 26.9 MiB.
+
+| What | Time for the whole part | Rate |
+|---|---|---|
+| Blanking it at the start | 16 ms | 1.6 GiB/s |
+| Writing it whole from one row of pixels in memory | **5.2 ms** | 5205 MiB/s |
+| Copying `desk`'s picture to it whole | **8.6 ms** | 3.1 GiB/s |
+
+**So movement of the whole screen at 60 frames a second fits, as far as copying goes**: 8.6 ms of each 16.7 ms, on
+one core, on the console's thread. **Blending is still not measured**: `stats` now times laying one window-sized
+picture on another with transparency, memory to memory, and the rows of the tables below that blend, scale or map
+remain guesses until that figure, and one for each of the others, is read.
 
 **As built (stage 0).** `stats` gives one line: the console's part of the screen (the kernel's strip is not in it), its
 pixels per line and bytes, the microseconds of the blanking at the start and of one more write of the whole part with
@@ -455,12 +463,13 @@ Sizes, which are arithmetic:
 | 3840 by 2160 | 31.6 MiB | 1.9 GiB/s |
 | 3840 by 2400 | 35.2 MiB | 2.1 GiB/s |
 
-Rates, all **[G]**, from general knowledge of such processors and not from any run of ours:
+Rates as first guessed, **[G]**, from general knowledge of such processors. The first two are now measured above and
+were too low: the copy to the screen is about three times the guess.
 
 | Work | Assumed rate, one core, no vector code | A frame of 1920 by 1080 | Of 3840 by 2400 |
 |---|---|---|---|
-| Copy rows from memory to the screen | 1 GiB/s (0.5 to 3) | 8 ms | 35 ms |
-| Copy rows within memory | 2 GiB/s | 4 ms | 18 ms |
+| Copy rows from memory to the screen | **3.1 GiB/s [M]** (guessed 1) | 2.5 ms | 11 ms |
+| Copy rows within memory | 2 GiB/s, likely low too | 4 ms | 18 ms |
 | Blend one picture over another with transparency | 150 million pixels/s | 14 ms | 61 ms |
 | Scale a picture down by a whole number | 200 million pixels/s read | 10 ms | 46 ms |
 | Map a picture onto a tilted rectangle | 40 million pixels/s | 52 ms | 230 ms |
@@ -483,12 +492,11 @@ take 40 to 70 ms, and 70 to 110 ms take 200 to 300 ms. The small changes in the 
 period. So the budget is chosen after stage 0, and may be larger while a face is changed.
 
 **The work is in two programs** (2.2): `desk` blends into its picture, and the console copies the changed rectangles
-to the screen. The copy is the first row of the rates table, 8 ms for a whole screen of 1920 by 1080 and under 1 ms
-for the small changes, and it is the console's time on a thread and budget of its own.
+to the screen. The copy is 8.6 ms for the laptop's whole part [M] and well under 1 ms for the small changes, and it
+is the console's time on a thread and budget of its own.
 
-On a 3840-wide screen everything is drawn at twice the size, as the console does its font
-(`docs/terminal.md:546-548`), so a window has four times the pixels. That is where it is tightest, and stage 0
-decides whether such a screen gets 60 or 30 frames a second for moving things.
+The laptop's screen is 3840 wide, so everything is drawn at four times the size of a dot, as the console does its font
+(`docs/terminal.md:546-548`). Copying is not what is tight there: `desk`'s own drawing is, and blending most of all.
 
 **Memory.**
 

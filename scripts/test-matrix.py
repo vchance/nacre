@@ -7476,12 +7476,15 @@ class DeskScreen:
     def windows(self, focus, specs):
         """The console's part above the shell's pane is what the host draws with these windows (`desk-picture`'s
         `WINDOW`s), the keys with `focus`."""
+        return self.shows(self.rendered(focus, specs), f"windows {specs} with the keys at {focus}")
+
+    def rendered(self, focus, specs):
+        """The pixels the host draws of that."""
         out = os.path.join(OUT, f"{self.seen['name']}-picture.ppm")
         subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(self.seen["width"]),
                         str(self.seen["height"]), out, "windows", str(focus), *specs], cwd=ROOT, check=True)
         with open(out, "rb") as f:
-            want = ppm_pixels(f.read())[2]
-        return self.shows(want, f"windows {specs} with the keys at {focus}")
+            return ppm_pixels(f.read())[2]
 
     def to_windows(self):
         # Only at the shell's prompt does the key lead to the picture.
@@ -7978,11 +7981,31 @@ def desk_mouse_session(screen):
     screen.command("run --window panes two", "started 4")
     screen.to_windows()
     windows(4, [panes(3, "one"), panes(4, "two")])
-    # The title of the first dragged onto the second: they change places, and no program is told.
+    # The title of the first dragged onto the second: they change places, and no program is told. Both programs meanwhile call the screen
+    # program without pause (`Z`, ten seconds), so that it may not be waiting when the console has the new order for it: the console then
+    # keeps its own as the picture is. Whatever is on the screen, its picture and its frame agree.
     mouse.to(x + 300, line + 10 * scale)
+    monitor.type("Z")
+    monitor.key("alt-tab")
+    monitor.key("alt-tab")
+    monitor.type("Z")
     mouse.button(True)
     mouse.to(other_x + 300, line + 10 * scale)
     mouse.button(False)
+    time.sleep(1)
+    before = screen.rendered(f"3{mouse.at()}", [panes(3, "one"), panes(4, "two")])
+    after = screen.rendered(f"3{mouse.at()}", [panes(4, "two"), panes(3, "one")])
+
+    def agrees():
+        shown = ppm_pixels(screen.shot())[2]
+        return "before" if shown[:len(before)] == before else "after" if shown[:len(after)] == after else None
+
+    # Twice, a while apart: one look could fall between the screen program's frame and the console's copy of it.
+    for _ in range(2):
+        seen = screen.wait(agrees, "a picture whose windows are where the console has them", 5)
+        print(f"{screen.seen['name']}: under two callers that do not stop, the order is as {seen} the drag", flush=True)
+        time.sleep(1)
+    # And once they stop the swap is made.
     windows(3, [panes(4, "two"), panes(3, "one")])
 
     # A press on the shell's pane gives the keys to the shell.

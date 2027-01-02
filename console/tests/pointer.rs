@@ -174,3 +174,15 @@ fn a_patch_keeps_its_part_of_what_is_written() {
     assert_eq!(arrow.at(7, 9), Some(0x00ff_ffff));
     assert_eq!(arrow.at(9, 9), Some(0));
 }
+
+#[test]
+fn one_picture_is_laid_on_another_colour_by_colour() {
+    let mut under = [0x0000_0000, 0x00ff_ffff, 0x0010_2030];
+    console::draw::blend(&mut under, &[0x00ff_ffff, 0x0000_0000, 0x0030_4050], 128);
+    assert_eq!(under, [0x007f_7f7f, 0x007f_7f7f, 0x0020_3040]);
+    // Nothing of it, and all of it.
+    console::draw::blend(&mut under, &[0x0011_2233; 3], 0);
+    assert_eq!(under[2], 0x0020_3040);
+    console::draw::blend(&mut under, &[0x0011_2233; 3], 999);
+    assert_eq!(under, [0x0011_2233; 3]);
+}

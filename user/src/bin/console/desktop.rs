@@ -83,8 +83,9 @@ pub struct Desktop {
     pane_fresh: bool,
     /// Copied text is held: said in the line.
     copied: bool,
-    /// The screen program has not yet been told the tiles' new order.
-    order_owed: bool,
+    /// Two windows that are to change places once the screen program takes
+    /// the order.
+    swap_asked: Option<(u32, u32)>,
 }
 
 impl Desktop {
@@ -106,7 +107,7 @@ impl Desktop {
             windows: Manager::default(),
             pane_fresh: false,
             copied: false,
-            order_owed: false,
+            swap_asked: None,
         }
     }
 
@@ -181,27 +182,37 @@ impl Desktop {
 
     /// Two windows change places, here and then in the screen program.
     pub fn swap(&mut self, a: u32, b: u32) -> bool {
-        let swapped = self.windows.swap(a, b);
-        if swapped {
-            self.order_owed = true;
-            self.order();
-            self.changed();
-        }
-        swapped
+        self.swap_asked = Some((a, b));
+        self.try_swap()
     }
 
-    /// Tells the screen program the tiles' order. **It is not waited for**: the
-    /// send's deadline has passed, so that it goes only if the program is
-    /// waiting to receive, and is tried again at the next turn if it was not.
-    fn order(&mut self) {
-        if !self.order_owed {
-            return;
-        }
-        let (numbers, _) = self.windows.numbers();
+    /// Makes the swap the person asked for, once the screen program has taken
+    /// the new order, and not before: **until then this list is as the picture
+    /// is**, so that a press and the keys go to what is seen. It is not waited
+    /// for: the send's deadline has passed, so that it goes only if the program
+    /// is waiting to receive, and is tried again at the next turn if not. A
+    /// program that keeps it busy can make the swap late, and nothing else.
+    /// Whether it was made now.
+    fn try_swap(&mut self) -> bool {
+        let Some((a, b)) = self.swap_asked else {
+            return false;
+        };
+        let (mut numbers, count) = self.windows.numbers();
+        let at = |number| numbers[..count].iter().position(|&n| n == number);
+        let (Some(first), Some(second)) = (at(a), at(b)) else {
+            // One of the two has gone.
+            self.swap_asked = None;
+            return false;
+        };
+        numbers.swap(first, second);
         let message = window_message(&window::Request::Order { numbers }.encode(), [None, None]);
-        if send(DESK_ORDER, &message, 0).is_ok() {
-            self.order_owed = false;
+        if send(DESK_ORDER, &message, 0).is_err() {
+            return false;
         }
+        self.swap_asked = None;
+        self.windows.swap(a, b);
+        self.changed();
+        true
     }
 
     /// Draws `rect` of the console's part as it is with the picture shown, but
@@ -444,7 +455,7 @@ impl Desktop {
         if !self.shown {
             return Step::Idle;
         }
-        self.order();
+        self.try_swap();
         let started = clock();
         if self.work.is_done() {
             let Some(header) = self.header() else {

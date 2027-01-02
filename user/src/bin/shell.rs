@@ -92,6 +92,8 @@ const RUNNING_WITH_USB: usize = 2;
 /// The most in a desktop with a USB keyboard and mouse, which has no network
 /// and no stick (docs/design-ui.md 6.2, kernel B).
 const RUNNING_DESK_USB: usize = 5;
+/// Said when a window is opened while the screen shows the text.
+const WINDOW_UNSEEN: &str = "its window: Ctrl-] shows it, Alt-Tab goes to the next, Ctrl-\\ comes back here";
 /// What became of a file of settings that was to be saved.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kept {
@@ -167,6 +169,32 @@ const _: () = assert!(COMPONENT_MOST == storage::PROGRAM_MOST as usize);
 const COMPONENT_FIXED: usize = 4 << 20;
 /// The runner's own file and its start, read out of the shell's memory, beside the file and `--mem`.
 const RUNNER_START: usize = 2 << 20;
+/// Where the two pictures are while `stats` times a blending.
+const BLENDED: Spot = user::spot!(0x6000_0000, 2 * BLENDED_MOST);
+const BLENDED_MOST: usize = 16 << 20;
+
+/// Microseconds that laying one picture of `wide` by `high` pixels on another
+/// with transparency takes, both in memory of this program's. The memory is
+/// taken for the measurement and given back. `None` if there is none for it.
+fn blend_time(wide: usize, high: usize) -> Option<u64> {
+    let pixels = wide.checked_mul(high).filter(|&n| n > 0 && n <= BLENDED_MOST / 4)?;
+    let pages = (2 * pixels * 4).div_ceil(4096);
+    let memory = allocate(pages).ok()?;
+    let taken = map(memory, BLENDED.at(pages * 4096)).is_ok().then(|| {
+        // SAFETY: the pages just mapped, writable, this program's alone, and not used after `memory` is deleted below.
+        let both = unsafe { core::slice::from_raw_parts_mut(BLENDED.here() as *mut u32, 2 * pixels) };
+        let (under, over) = both.split_at_mut(pixels);
+        under.fill(0x0020_4060);
+        over.fill(0x00c0_a080);
+        let started = clock();
+        console::draw::blend(under, core::hint::black_box(over), 128);
+        core::hint::black_box(under);
+        clock().saturating_sub(started) / 1000
+    });
+    let _ = delete(memory);
+    taken
+}
+
 /// What `--mem` a compiled file of `bytes` needs at least, in whole MiB.
 fn component_least(bytes: usize) -> usize {
     (COMPONENT_LEAST.max(COMPONENT_FIXED + bytes / 10 * 9)).div_ceil(1 << 20) << 20
@@ -1491,6 +1519,9 @@ impl Jobs {
                 if let Some(line) = start.said {
                     let _ = writeln!(console, "{line}");
                 }
+                if window.is_some_and(|w| w.unseen) {
+                    let _ = writeln!(console, "{WINDOW_UNSEEN}");
+                }
             }
             Ok(argument)
         };
@@ -1528,10 +1559,13 @@ impl Jobs {
                     let _ = revoke(lent);
                     let _ = delete(lent);
                 }
-                if drawn.is_some() {
+                if let Some(drawn) = drawn {
                     let _ = writeln!(console, "started {number}");
                     if let Some(line) = start.said {
                         let _ = writeln!(console, "{line}");
+                    }
+                    if drawn.unseen {
+                        let _ = writeln!(console, "{WINDOW_UNSEEN}");
                     }
                 }
                 self.new_window = window;
@@ -3663,6 +3697,11 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
                 self,
                 "console: screen {width}x{height} (stride {stride}, {bytes} bytes): blank {blank} us, copy {copy} us, {rate} MiB/s"
             )?;
+            // A window of two side by side above the pane, laid half-transparent on another (docs/design-ui.md 3.2).
+            let (wide, high) = (width as usize / 2, height as usize * 2 / 3);
+            if self.desktop && let Some(us) = blend_time(wide, high) {
+                writeln!(self, "console: blending {wide}x{high} pixels with transparency, memory to memory: {us} us")?;
+            }
         }
         // Where each Ctrl-C went: one that is kept came between a program's
         // prompt and its read.
@@ -3835,7 +3874,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, STATUSES, IMAGE, RUNNER, TOOL, INPUT_AT, OUTPUT_AT, NOTED],
+    &[STACK, STATUSES, IMAGE, RUNNER, TOOL, INPUT_AT, OUTPUT_AT, NOTED, BLENDED],
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     desktop::SPOTS,

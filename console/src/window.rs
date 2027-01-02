@@ -95,6 +95,9 @@ pub enum Reply {
     /// (`font::Layout::code`), which the picture has to be made in.
     Size { width: u32, height: u32, layout: u8 },
     Refused,
+    /// `Done`, for a window added while the screen shows the text: the person
+    /// does not see it, and the shell says how to get to it.
+    Unseen,
 }
 
 fn label(op: u64, error: u64) -> u64 {
@@ -229,8 +232,13 @@ impl Reply {
                 0
             }
             Reply::Refused => 1,
+            Reply::Unseen => 0,
         };
-        let op = if matches!(self, Reply::Size { .. }) { 4 } else { 0 };
+        let op = match self {
+            Reply::Size { .. } => 4,
+            Reply::Unseen => 2,
+            _ => 0,
+        };
         Message { info: label(REPLY | op, error), words, caps: 0 }
     }
 
@@ -242,6 +250,7 @@ impl Reply {
         match (tag >> 8 & 0xff, tag & 0x7f) {
             (1, _) => Some(Reply::Refused),
             (0, 0) => Some(Reply::Done),
+            (0, 2) => Some(Reply::Unseen),
             (0, 4) => Some(Reply::Size {
                 width: message.words[0] as u32,
                 height: (message.words[0] >> 32) as u32,

@@ -308,6 +308,10 @@ pub fn serve(
             println!("root: usb: {}", refused.sentence());
             None
         }
+        (Ok(Some(_)), None) if typing => {
+            println!("root: usb: usb-mouse= is given, but this kernel has no USB mouse");
+            None
+        }
         _ => None,
     };
     let adapter = match options.net {

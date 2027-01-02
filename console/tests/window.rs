@@ -38,7 +38,7 @@ fn every_request_and_reply_comes_back() {
     for request in all() {
         assert_eq!(Request::decode(&request.encode()), Some(request));
     }
-    for reply in [Reply::Done, Reply::Size { width: 3, height: 4, layout: 1 }, Reply::Refused] {
+    for reply in [Reply::Done, Reply::Size { width: 3, height: 4, layout: 1 }, Reply::Refused, Reply::Unseen] {
         assert_eq!(Reply::decode(&reply.encode()), Some(reply));
     }
 }

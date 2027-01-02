@@ -1171,7 +1171,13 @@ impl State {
             notify(DESK_FRAMES, SHOWN);
             self.urgent = true;
         }
-        let answer = if done { WindowReply::Done } else { WindowReply::Refused };
+        // A window added while the text is shown is not seen: the shell says so.
+        let unseen = matches!(request, Some(WindowRequest::Add { .. })) && !self.is_picture();
+        let answer = match done {
+            true if unseen => WindowReply::Unseen,
+            true => WindowReply::Done,
+            false => WindowReply::Refused,
+        };
         let _ = reply(from, &window_message(&answer.encode(), [None, None]));
     }
 

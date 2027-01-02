@@ -233,7 +233,8 @@ To measure the kernel on such a machine, see `docs/laptop-measurements.md`.
 
 The kernel `full-desk` is the first desktop (`docs/design-ui.md` 9a to 9c): the shell, windows for text programs, and the files of the drive's Nacre
 partition, **read only**. It writes nothing: no drive, no stick, no firmware variable. Booted in QEMU only (`x86-full-desk-laptop*`, on an emulated
-copy of the laptop's drive layout, at 1280x800, 1920x1080 and 2560x1600), never yet on a real machine. The emulated firmware did not offer 3840x2400, so that size has no boot.
+copy of the laptop's drive layout, at 1280x800, 1920x1080 and 2560x1600), and **started on the laptop** on 2027-01-01, where it worked as the owner reports (`docs/design-ui.md` 3.2 has its times). The emulated firmware did
+not offer 3840x2400, so that size has no boot. A window opened from the text is not on the screen until Ctrl-]; the shell says so when it opens one.
 
 A second kernel, `full-desk-usb`, adds a USB keyboard and mouse on named ports (`usb-keyboard=`, `usb-mouse=` in `NACRE.CFG`; `docs/design-ui.md`
 9d). It has been booted in QEMU only, and no stick is made of it yet.

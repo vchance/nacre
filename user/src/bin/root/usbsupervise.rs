@@ -1037,7 +1037,7 @@ impl Held<'_> {
                     }
                     self.badge += 0x1000;
                     // What the test did was not watched.
-                    let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
+                    let _ = wait_until(self.alive, OF_DISKS, clock());
                     beat_at = clock().saturating_add(BEAT_NS);
                 } else {
                     self.badge += 1;
