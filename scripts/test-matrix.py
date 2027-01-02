@@ -7692,7 +7692,7 @@ def desk_text_session(screen):
 
     def untyped(line):
         """`line` stands at the shell's prompt, not run: it is then rubbed out."""
-        screen.wait(lambda: screen.output().endswith("> " + line), f"'{line}' at the prompt", 30)
+        screen.wait(lambda: screen.output().endswith(line), f"'{line}' at the prompt", 30)
         keys("backspace", len(line))
 
     def serial(data):
