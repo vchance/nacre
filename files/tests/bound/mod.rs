@@ -176,8 +176,11 @@ pub fn run(full: bool) {
         assert!(changed(&mut rig) < CHANGED_LIMIT / 4, "no checkpoint was made");
         let mut more = 0;
         while changed(&mut rig) + (128 << 10) < CHANGED_LIMIT {
-            let made = rig.create(0, ROOT_HANDLE, 0, &format!("{more:0>240}"), kind::FILE);
-            rig.ok(0, op::RELEASE, [made, 0, 0, 0], &[]);
+            // By all in turn: where one has its share of the conflict log and no
+            // transaction is open, the whole log is emptied.
+            let slot = more % SESSIONS;
+            let made = rig.create(slot, ROOT_HANDLE, 0, &format!("{more:0>240}"), kind::FILE);
+            rig.ok(slot, op::RELEASE, [made, 0, 0, 0], &[]);
             more += 1;
             assert!(more < 20_000, "changed nodes stay at {} KiB", changed(&mut rig) >> 10);
         }
