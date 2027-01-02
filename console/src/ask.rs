@@ -47,6 +47,9 @@ pub struct Question {
     /// Of what was typed; past the line's room it only counts.
     len: usize,
     built: Built,
+    /// The person is in the middle of a line: a question that appeared now
+    /// would take the rest of it for its answer.
+    mid_line: bool,
 }
 
 impl Question {
@@ -94,9 +97,10 @@ impl Question {
     }
 
     /// The question that is to be written on the screen now, once: the program
-    /// calls this while the text face is shown.
+    /// calls this while the text face is shown. Not before a line that is
+    /// being typed has ended.
     pub fn to_show(&mut self) -> Option<Device> {
-        let open = self.open.as_mut()?;
+        let open = self.open.as_mut().filter(|_| !self.mid_line)?;
         (!core::mem::replace(&mut open.shown, true)).then_some(open.device)
     }
 
@@ -113,6 +117,8 @@ impl Question {
     /// One byte typed on a screen's keyboard.
     pub fn typed(&mut self, byte: u8) -> Fed {
         if !self.open.is_some_and(|o| o.shown) {
+            // Enter, Ctrl-C and Ctrl-U leave no line behind them.
+            self.mid_line = !matches!(byte, b'\r' | b'\n' | 0x03 | 0x15);
             return Fed::Not;
         }
         let answered = |this: &mut Question, yes: bool| {
@@ -203,6 +209,17 @@ mod tests {
         q.withdraw();
         assert_eq!(q.typed(b'y'), Fed::Not);
         assert_eq!(q.poll(), device::NONE);
+    }
+
+    #[test]
+    fn a_question_waits_for_the_line_that_is_being_typed() {
+        let mut q = Question::default();
+        q.typed(b'l');
+        q.put(Device::default());
+        assert_eq!(q.to_show(), None);
+        assert_eq!(q.typed(b's'), Fed::Not);
+        assert_eq!(q.typed(b'\r'), Fed::Not);
+        assert_eq!(q.to_show(), Some(Device::default()));
     }
 
     #[test]

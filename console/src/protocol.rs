@@ -82,7 +82,7 @@ pub struct Pointer {
 
 /// What the root task asks and says of a keyboard or a mouse on a port the
 /// boot options do not name (docs/design-usb.md 5.2; [`ask`](crate::ask)). It
-/// is sent with the keys' badge. `what` is one of the numbers of [`device`].
+/// is sent with [`DEVICE_BADGE`]. `what` is one of the numbers of [`device`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Device {
     pub what: u8,

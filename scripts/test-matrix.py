@@ -5598,6 +5598,12 @@ def run_usb_keyboard(machine, name, log, timeout):
                 until(r"xhci idle: .*$")
                 # The address comes from DHCP, a moment after the prompt.
                 time.sleep(2)
+                if not crash:
+                    # Once the named keyboard has typed, the other is asked about.
+                    type_text("\n")
+                    seen("type yes and Enter: ")
+                    type_text("no\n")
+                    seen("console: not used")
                 disk_and_network(type_text, "typed")
                 demo()
                 type_text("Hello, World!\n")
@@ -5898,6 +5904,11 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             until(r"xhci idle: .*$")
             # The address comes from DHCP, a moment after the prompt.
             time.sleep(2)
+            # Once the named keyboard has typed, the other is asked about.
+            type_text("\n")
+            wait(lambda: "type yes and Enter: " in output(), "the question about the other keyboard")
+            type_text("no\n")
+            wait(lambda: "console: not used" in output(), "the other keyboard's no")
             typed("behind a hub")
             # Out of the hub's port and into it again.
             monitor.command("device_del k1")
