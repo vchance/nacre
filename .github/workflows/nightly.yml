@@ -131,6 +131,9 @@ jobs:
       # The same for a volume of two parts takes a day of a runner: nine nights together are all.
       - if: ${{ !cancelled() }}
         run: NACRE_FS_PART=$(( ${{ github.run_number }} % 9 * 8 + ${{ matrix.part }} ))/72 cargo test --locked --release -p nacre-fs --test promises -- --nocapture two_openings_of_several_parts
+      # A part that leaves, cut at each write and flush, with a program writing (14.2).
+      - if: ${{ !cancelled() }}
+        run: NACRE_FS_PART=$(( ${{ github.run_number }} % 4 * 8 + ${{ matrix.part }} ))/32 cargo test --locked --release -p nacre-fs --test promises -- --nocapture a_partition_leaves_wherever_it_is_cut
 
   # TCP over the seeded lossy link (docs/design-network.md 8.2, stage N5): our
   # TCP against itself for 100 000 seeds, and against smoltcp (a host-only

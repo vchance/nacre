@@ -1,7 +1,7 @@
 # The file system's on-disk format, version 3
 
 Status: accepted by the owner, and **built for volumes of one to four parts, and
-for joining** (stages S1 and S2 of `docs/design-strands.md`; the file service still
+for joining and separating** (stages S1 to S3 of `docs/design-strands.md`; the file service still
 takes one part). The text of version 1 is
 `git show 2002ee88:docs/filesystem-format.md`.
 
@@ -25,9 +25,8 @@ migration until the owner declares a version stable.
 The trees, the versions, the dead list and the marks are version 1's.
 
 **What is built when.** S1 writes and opens volumes of one part, S2 those of
-several, and joins. A volume with moved blocks, or with a part that is not in use,
-is refused as *not served*, never as damage, until S3 adds the moved table and
-separating. S7 adds `accept`. The bytes are fixed here for all of them.
+several, and joins. S3 added the moved table and separating. S7 adds `accept`. The
+bytes are fixed here for all of them.
 
 **Words.** The code calls a whole volume a **pool**, and so does this document;
 on the screen and in the design it is a volume, or a strand. A **part** is one
@@ -1329,8 +1328,9 @@ code.
 - Sums in the root record and in the table of parts that are not those of the
   tables.
 
-What needs a whole table to be seen (the sums of table 7, its overlaps) is the
-checker's to find. A reader that meets one item checks that item.
+What needs more of the table to be seen (the sums of table 7, its overlaps, a new
+place that is itself moved) is the checker's to find. A reader that meets one item
+checks that item. Nothing is misread for it: what is read still has to have its hash.
 
 A reader that refuses says so with an error. It does not guess, repair, or
 fall back to a different interpretation; opening falls back only to an older
@@ -1400,7 +1400,14 @@ that the rest is given up is a person's word, asked for before.
   nothing on a leaving part is given out. So root `n - 1` finds the original, root
   `n` the copy, and both are whole.
 - **No note of the progress is needed.** What is used at its own place on the part
-  has still to be moved. An opening goes on from the state in root `h`.
+  has still to be moved. An opening goes on from the state in root `h`, compares
+  every copy of the part's own blocks once more, and counts the three checkpoints
+  after "out" from itself.
+- **When the copies are compared.** Those of the part's own blocks after all are made
+  and a checkpoint has put them on the medium: the table says where both are. A
+  block that an earlier part had left on this one is compared in the step after its
+  copy, since nothing says later where it was; a cut just there leaves that one copy
+  uncompared, and its hash still tells.
 - **Stopping:** from leaving back to in use, in one checkpoint. The items stay, and
   the held addresses stay held. From emptied there is no way back.
 - **The step to "out" by section 7.** Record `n - 1` names the part and is on it.
