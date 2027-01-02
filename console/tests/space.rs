@@ -4,7 +4,7 @@
 
 use console::draw::{Canvas, Rect};
 use console::space::{
-    Arrow, At, Did, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, child, draw, enlarged,
+    Arrow, At, Did, FAINTEST, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, child, draw, enlarged,
     text_scale,
 };
 use font::Layout;
@@ -156,7 +156,7 @@ fn up_from_a_slab_is_its_newest_pane() {
 #[test]
 fn a_run_lies_on_every_folder_it_changed() {
     let all: Vec<u64> = (0..SLABS as u64).collect();
-    let space = made(SLABS, &[all.clone()], 0);
+    let space = made(SLABS, std::slice::from_ref(&all), 0);
     for id in all {
         assert!(said(&space, At::Slab(id)).ends_with(": one remembered run changed it"), "{id}");
     }
@@ -169,6 +169,24 @@ fn a_run_lies_on_every_folder_it_changed() {
     let mut space = made(2, &[vec![0]], 0);
     space.run_unfinished();
     assert!(said(&space, At::Slab(1)).ends_with(": no change is known; of some runs not all changes are"));
+    assert!(said(&space, At::Slab(0)).ends_with(": one remembered run changed it"));
+    space.run(2, b"edit", false);
+    space.changed(1, b"b", false, Did::Made);
+    assert!(said(&space, At::Slab(1)).ends_with(": at least one remembered run changed it"));
+}
+
+#[test]
+fn what_is_past_a_limit_is_not_laid_to_another() {
+    let mut space = made(2, &vec![vec![0]; RUNS], PROGRAMS);
+    assert!(!space.run(99, b"late", false));
+    space.changed(1, b"b", false, Did::Removed);
+    space.run_unfinished();
+    assert!(said(&space, At::Slab(1)).ends_with(": no remembered run changed it"));
+    let last = At::Program(99 + PROGRAMS as u32);
+    let before = said(&space, last);
+    assert!(!space.program(999, b"late"));
+    space.holds("folder-1", How::Change, 1);
+    assert_eq!(said(&space, last), before);
 }
 
 /// The picture of `space` with the person at `at`, and that of one slab in it.
@@ -215,6 +233,51 @@ fn what_a_program_may_change_is_known_past_what_is_kept() {
     let mut space = of(How::Read);
     space.holds("far", How::Read, 99);
     assert!(said(&space, At::Program(7)).ends_with("holds 14 things; the command access lists them; 1 in folders not shown"));
+}
+
+/// How much lighter one colour is than another, as WCAG 2 has it: 1 to 21.
+fn contrast(a: u32, b: u32) -> f64 {
+    let light = |colour: u32| {
+        let part = |shift: u32| {
+            let c = f64::from(colour >> shift & 0xff) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    if a > b { a / b } else { b / a }
+}
+
+#[test]
+fn words_on_glass_can_be_read_whatever_lies_under_it() {
+    assert!((contrast(0xff_ffff, 0) - 21.0).abs() < 0.001);
+    assert!(contrast(FAINTEST.0, FAINTEST.1) >= 3.0, "{}", contrast(FAINTEST.0, FAINTEST.1));
+    // What words are written in: the lightest there is in a slab's words.
+    const WORDS: u32 = 0xf0_f8f6;
+    for (width, height, dot) in [(1280, 768, 1), (1920, 854, 2)] {
+        for panes in 0..=RUNS {
+            let runs = vec![vec![0]; panes];
+            let mut space = made(3, &runs, 2);
+            let mut names = Names::new();
+            (0..20).for_each(|_| names.add(b"name", false, None));
+            space.listing(0, Listing::There(names));
+            let places = Places::of(&space, width, height, dot);
+            let mut pixels = vec![0; width * height];
+            draw(&mut Canvas::new(&mut pixels, width, height, Layout::Bgr).unwrap(), &space, None, dot);
+            let inner = places.stack(0, panes).words();
+            let mut written = 0;
+            // And the lines at the top and at the foot, which are on the ground.
+            let lines = [Rect::new(0, 8 * dot, width, 16 * dot), Rect::new(0, height - 18 * dot, width, 16 * dot)];
+            for part in [inner].into_iter().chain(lines) {
+                for at in (part.y..part.y + part.height).flat_map(|y| (part.x..part.x + part.width).map(move |x| y * width + x)) {
+                    let ratio = contrast(WORDS, pixels[at]);
+                    written += usize::from(pixels[at] == WORDS);
+                    assert!(pixels[at] == WORDS || ratio >= 7.0, "{panes} panes: {:06x}, {ratio}", pixels[at]);
+                }
+            }
+            assert!(written > 100);
+        }
+    }
 }
 
 #[test]
