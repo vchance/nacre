@@ -27,6 +27,12 @@ pub const OP_MESSAGE: u32 = 1;
 /// No more messages follow.
 pub const OP_END: u32 = 2;
 
+/// What the NVMe driver of the clearing stick is lent beside the device control:
+/// the console it asks at, and the generator, read only
+/// (`docs/design-nvme.md` section 15).
+pub const CLEAR_CONSOLE: u64 = 6;
+pub const CLEAR_ENTROPY: u64 = 7;
+
 const PAGE: usize = 4096;
 /// Where the pool starts: after the header and the two rings, which take
 /// 7 + 4 + 8 lines of 64 bytes.
