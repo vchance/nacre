@@ -971,9 +971,11 @@ checkpoint needs before it begins, and where they are not there it refuses the
 change (`NO_SPACE`) and does not fail the pool.
 
 *(All of this is calculated. "Half full" is what a split leaves; merging stops
-while the tables settle, so leaves can be emptier for a while. S3 has to show, on
-full and scattered pools, that a removal of moved blocks and the four checkpoints
-after it go through.)*
+while the tables settle, so leaves can be emptier for a while. One pool has been
+tried, of 2,200 blocks: a part moved into free space that lies apart, the pool then
+filled, and every one of its files removed, each durably; all went through
+(`into_single_blocks_and_out_of_a_full_volume`, `fs/tests/separate.rs`). A large
+one has not.)*
 
 **What separating must find free** (14.2), beyond the blocks to be moved, is then
 the reserve the pool will have afterwards, and the moved table itself. For at most
@@ -1404,8 +1406,10 @@ that the rest is given up is a person's word, asked for before.
   every copy of the part's own blocks once more, and counts the three checkpoints
   after "out" from itself.
 - **When the copies are compared.** Those of the part's own blocks after all are made
-  and a checkpoint has put them on the medium: the table says where both are. A
-  block that an earlier part had left on this one is compared in the step after its
+  and a checkpoint has put them on the medium: the table says where both are. Where
+  the two differ, the original is copied again only if it has the hash that a kept
+  commit's pointer says: after a separation that was stopped it may have decayed
+  since, and the copy is then the good one. A block that an earlier part had left on this one is compared in the step after its
   copy, since nothing says later where it was; a cut just there leaves that one copy
   uncompared, and its hash still tells.
 - **Stopping:** from leaving back to in use, in one checkpoint. The items stay, and

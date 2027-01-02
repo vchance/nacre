@@ -462,6 +462,32 @@ fn blocks_that_do_not_read() {
     }
 }
 
+/// Moved, then stopped, and much later the part leaves after all. What lay at the
+/// old places has decayed meanwhile: it does not take the place of good copies.
+#[test]
+fn an_original_that_decayed_does_not_replace_its_copy() {
+    let mut fs = two();
+    let before = all(&mut fs);
+    let id = fs.parts()[0].id;
+    let old: Vec<(u64, u64)> = {
+        let runs = fs.live_runs().unwrap();
+        runs.iter().filter(|run| run.what != "pool node" && run.address < 2 * UNIT).map(|run| (run.address, run.blocks)).collect()
+    };
+    let here: Vec<u64> = old.iter().map(|&(address, blocks)| fs.places(address, blocks).unwrap()[0].1).collect();
+    fs.separate(&id).unwrap();
+    while fs.separation().unwrap().left > 0 || fs.unsaved() {
+        fs.move_some(Slice::default()).unwrap();
+    }
+    fs.stop_separating().unwrap();
+    for place in here.iter().step_by(2) {
+        fs.device_mut().image_mut()[*place as usize * BLOCK + 33] ^= 1;
+    }
+    assert!(here.len() > 5 && fs.scrub().unwrap().errors.is_empty(), "{}", here.len());
+    fs.separate(&id).unwrap();
+    assert_eq!(run(&mut fs, Slice::default()).0, Moving::Done);
+    assert!(all(&mut fs) == before && fs.scrub().unwrap().errors.is_empty());
+}
+
 /// A node of an older version's records that does not read: the version is named
 /// as a whole. Dropped, the move ends and all is sound; given up, that version
 /// reads as an error and every other one as it was.

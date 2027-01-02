@@ -793,6 +793,37 @@ impl<D: BlockDevice> Fs<D> {
         Ok(report)
     }
 
+    /// The different pointers of kept commits to runs with one of `places`.
+    pub(crate) fn pointers_into(&mut self, places: core::ops::Range<u64>) -> Result<Vec<Pointer>, Error> {
+        let mut found: Vec<Pointer> = Vec::new();
+        let mut done: BTreeSet<u64> = BTreeSet::new();
+        for commit in self.commits.clone() {
+            let tree = self.commit_record(commit)?.tree;
+            let mut fresh = Vec::new();
+            let mut take = |pointer: Pointer| {
+                let hit = pointer.address < places.end && places.start < pointer.address + pointer.blocks();
+                if hit && !found.contains(&pointer) {
+                    found.push(pointer);
+                }
+            };
+            walk(&mut self.st, TREE_VOLUME, &tree, None, None, &mut |pointer| done.contains(&pointer.address), &mut |seen| match seen {
+                Seen::Node(pointer) => {
+                    fresh.push(pointer.address);
+                    take(*pointer);
+                }
+                // It may be the one that is asked about.
+                Seen::Bad(pointer, _) => take(*pointer),
+                Seen::Item(k, v) => {
+                    if let (Ok((_, item::CHUNK, _)), Ok(pointer)) = (object_key_parts(k), Pointer::decode(v)) {
+                        take(pointer);
+                    }
+                }
+            });
+            done.extend(fresh);
+        }
+        Ok(found)
+    }
+
     /// The files and versions that have one of the blocks which the move of a
     /// part found not to read, for the person who is asked to give them up. It
     /// reads the records of every kept commit.

@@ -10,6 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::blake3;
 use crate::device::{BLOCK, BlockDevice, DeviceError};
 use crate::format::{Geometry, PartEntry, PartState, PartTable, REUSE_DELAY, SLOTS};
 use crate::fs::Fs;
@@ -455,7 +456,9 @@ impl<D: BlockDevice> Fs<D> {
         // An original that no longer reads was read when it was copied.
         if medium(self.st.read_places(at, &mut first))? {
             let reads = medium(self.st.read_places(item.place + (at - item.at), &mut copy))?;
-            if !reads || first != copy {
+            // The original may be the one that is wrong: it may have been moved
+            // long ago, before a separation that was stopped. Its hash says so.
+            if !reads || first != copy && self.original_is_right(at, count)? {
                 return match self.place_copy(at, &first, slice)? {
                     Copied::Blocks(count) => {
                         self.leaving.again = true;
@@ -468,6 +471,21 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.leaving.at = at + count;
         Ok(Moving::More)
+    }
+
+    /// Whether what lies at the own places of some of the `count` blocks from
+    /// `at` on is what a kept commit's pointer to them says. It reads the records
+    /// of every kept commit: it is asked only where a copy differs.
+    fn original_is_right(&mut self, at: u64, count: u64) -> Result<bool, Error> {
+        for pointer in self.pointers_into(at..at + count)? {
+            let mut bytes = vec![0; pointer.blocks() as usize * BLOCK];
+            match self.st.read_places(pointer.address, &mut bytes) {
+                Ok(()) if blake3::hash(&bytes[..pointer.length as usize]) == pointer.hash => return Ok(true),
+                Ok(()) | Err(Error::Device(DeviceError::Medium(_)) | Error::Corrupt(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
 
     /// Copies the blocks from place `from` on, which `at` and the addresses
