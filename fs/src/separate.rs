@@ -1,0 +1,652 @@
+//! Separating: a part leaves an open pool, and everything it holds moves to the
+//! others first (`docs/filesystem-format.md` 14.2, `docs/design-strands.md` 5).
+//!
+//! It is done in steps, each short, between which the pool is used as ever:
+//! [`Fs::separate`] begins it and [`Fs::move_some`] does the next. Nothing of how
+//! far it came is kept on the disk: what is not in the moved table has still to
+//! be moved.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::Error;
+use crate::device::{BLOCK, BlockDevice, DeviceError};
+use crate::format::{Geometry, PartEntry, PartState, PartTable, REUSE_DELAY, SLOTS};
+use crate::fs::Fs;
+use crate::rings::PartId;
+
+/// Nodes of the pool's tree written anew in one step.
+const NODES: u64 = 32;
+/// Blocks moved, pieces they were cut into, and changed items of the moved
+/// table, after which a checkpoint writes what the move changed.
+const BLOCKS_BETWEEN: u64 = 16384;
+const PIECES_BETWEEN: u64 = 4096;
+/// Items and runs passed over in one step.
+const LOOKS: usize = 256;
+/// Free runs taken out of the table in one checkpoint.
+const RUNS_OUT: usize = 4096;
+
+/// How much one step of a move may do ([`Fs::move_some`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slice {
+    /// Blocks read and written.
+    pub blocks: u64,
+    /// Pieces that the free space cuts them into.
+    pub pieces: usize,
+}
+
+impl Default for Slice {
+    fn default() -> Self {
+        Self { blocks: 64, pieces: 16 }
+    }
+}
+
+/// What a step of a move found ([`Fs::move_some`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moving {
+    /// There is more to do.
+    More,
+    /// There are no free blocks to move to. It goes on once files or versions
+    /// are removed, or another partition has joined.
+    NoRoom,
+    /// Only blocks that do not read are left. It goes on once what uses them is
+    /// removed ([`Fs::unread_files`]) or given up ([`Fs::give_up_unread`]).
+    Unread,
+    /// No part is leaving. If one just has, [`Fs::take_separated`] has its
+    /// partition.
+    Done,
+}
+
+/// A part that is not in use ([`Fs::separation`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Separation {
+    /// Which.
+    pub part: PartId,
+    /// How far it is.
+    pub state: PartState,
+    /// The blocks it holds still.
+    pub left: u64,
+    /// How many of them were found not to read.
+    pub unread: u64,
+}
+
+/// What separating a part takes ([`Fs::room_to_separate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// The blocks to be moved, older versions included.
+    pub holds: u64,
+    /// The blocks that are free on the other parts.
+    pub free: u64,
+    /// How many free blocks are missing. 0: it can begin.
+    pub missing: u64,
+}
+
+/// What a step of the state "leaving" looks at, in this order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    /// Nodes of the pool's tree: written anew, as by any change.
+    #[default]
+    Nodes,
+    /// New places on the part, of blocks that an earlier part left there.
+    Places,
+    /// Everything else, in the order of its addresses.
+    Runs,
+    /// Every copy, against the original.
+    Compare,
+    /// What waits for reuse.
+    Drain,
+}
+
+/// How far a move has come, as far as this opening knows.
+#[derive(Default)]
+pub(crate) struct Leaving {
+    stage: Stage,
+    /// The address the stage goes on from.
+    at: u64,
+    /// A copy was not what it should be: everything is compared once more.
+    again: bool,
+    /// Checkpoints in a row made only to find room.
+    dry: u64,
+    /// Pieces and blocks written since the last root.
+    pub pieces: u64,
+    pub blocks: u64,
+    /// Blocks of the part that do not read: each moved address, and the place.
+    unread: Vec<(u64, u64)>,
+    /// The blocks that just got another new place, not compared yet: the first
+    /// moved address, the place they were at, and how many.
+    fresh: Option<(u64, u64, u64)>,
+    /// The oldest root that is known not to need the part that is out.
+    since: u64,
+}
+
+impl Leaving {
+    /// At an opening: of a part that is out nobody knows since when.
+    pub fn found(sequence: u64) -> Self {
+        Self { since: sequence, ..Self::default() }
+    }
+
+    fn enter(&mut self, stage: Stage, at: u64) {
+        (self.stage, self.at) = (stage, at);
+    }
+}
+
+/// What [`Fs::place_copy`] did.
+enum Copied {
+    Blocks(u64),
+    /// A checkpoint instead, or nothing: there was no room.
+    No(Moving),
+}
+
+impl<D: BlockDevice> Fs<D> {
+    fn departing(&self) -> Option<PartEntry> {
+        self.parts().iter().find(|part| part.state != PartState::InUse).copied()
+    }
+
+    /// The blocks that a part which is leaving still holds.
+    pub(crate) fn to_move(&self) -> u64 {
+        let part = self.departing().filter(|part| matches!(part.state, PartState::Leaving | PartState::Emptied));
+        let (free, waiting) = self.st.space.closed_blocks();
+        part.filter(|part| part.state == PartState::Leaving).map_or(0, |part| part.blocks.saturating_sub(part.held + free + waiting))
+    }
+
+    /// What is kept back from programs for them: the blocks, and the items of
+    /// the moved table, at most one a block (format note, 8.1).
+    pub(crate) fn room_for_move(&self) -> u64 {
+        let blocks = self.to_move();
+        blocks + blocks.div_ceil(16)
+    }
+
+    /// The part that is leaving, emptied or out, if there is one.
+    pub fn separation(&self) -> Option<Separation> {
+        let part = self.departing()?;
+        Some(Separation { part: part.id, state: part.state, left: self.to_move(), unread: self.leaving.unread.len() as u64 })
+    }
+
+    /// The partition that has left, once [`Fs::move_some`] is done.
+    pub fn take_separated(&mut self) -> Option<D> {
+        self.separated.take()
+    }
+
+    /// Whether the other parts have room for what the part with this identifier
+    /// holds, as the free space is now. Nothing is given up for it.
+    pub fn room_to_separate(&self, id: &PartId) -> Result<Room, Error> {
+        let part = self.parts().iter().find(|part| part.id == *id).ok_or(Error::NotFound)?;
+        let (free_here, waiting_here, runs) = self.st.space.inside(&part.addresses());
+        let holds = part.blocks.saturating_sub(part.held + free_here + waiting_here);
+        let free = self.st.space.open_free().saturating_sub(free_here);
+        // An item for each run that is used, for each free one that it may be
+        // cut for, and where a slice ends.
+        let entries = self.st.moved.entries;
+        let items = holds.min(runs + 1 + entries + self.st.space.pieces() + holds / 64);
+        let after = self.st.data_blocks().saturating_sub(part.blocks);
+        let reserve = (after / 64).max(64) + entries.saturating_mul(3).div_ceil(64);
+        let missing = (holds + items.div_ceil(16) + reserve).saturating_sub(free);
+        Ok(Room { holds, free, missing })
+    }
+
+    /// Begins to take the part with this identifier out of the pool: from now on
+    /// nothing new is written to it, and [`Fs::move_some`] moves what it holds.
+    /// Refused if another is not in use, if it is the last, or if the others do
+    /// not have the room ([`Error::RoomMissing`]).
+    pub fn separate(&mut self, id: &PartId) -> Result<(), Error> {
+        self.writable()?;
+        let part = *self.parts().iter().find(|part| part.id == *id).ok_or(Error::NotFound)?;
+        if self.departing().is_some() {
+            return Err(Error::NotSeparated("a partition is leaving already"));
+        }
+        if self.parts().len() < 2 {
+            return Err(Error::NotSeparated("it is the only partition of the volume"));
+        }
+        // Nothing in memory lies on the part after this, and what waited is
+        // free where it can be.
+        self.checkpoint()?;
+        self.mature()?;
+        let room = self.room_to_separate(id)?;
+        if room.missing != 0 {
+            return Err(Error::RoomMissing(room.missing));
+        }
+        if !self.room_for_checkpoint(0)? {
+            return Err(Error::NoSpace);
+        }
+        *self.leaving = Leaving::default();
+        self.change_part(&part, PartState::Leaving)
+    }
+
+    /// The part that is leaving stays. What was moved lies where it was moved
+    /// to, and its addresses stay taken for as long as anything names them.
+    pub fn stop_separating(&mut self) -> Result<(), Error> {
+        self.writable()?;
+        let part = self.departing().ok_or(Error::NotFound)?;
+        if part.state != PartState::Leaving {
+            return Err(Error::NotSeparated("the partition is empty already, and leaves"));
+        }
+        self.checkpoint()?;
+        if !self.room_for_checkpoint(0)? {
+            return Err(Error::NoSpace);
+        }
+        *self.leaving = Leaving::default();
+        self.change_part(&part, PartState::InUse)
+    }
+
+    /// The checkpoint that changes the state of one part, and nothing else of
+    /// the table of parts.
+    fn change_part(&mut self, part: &PartEntry, state: PartState) -> Result<(), Error> {
+        self.run_change(|fs| {
+            fs.st.table.iter_mut().filter(|entry| entry.id == part.id).for_each(|entry| entry.state = state);
+            match state {
+                PartState::InUse => fs.st.space.close(None),
+                PartState::Leaving => fs.st.space.close(Some(part.addresses())),
+                PartState::Emptied => {}
+                PartState::Out => {
+                    fs.st.space.forget_closed();
+                    let at = fs.st.parts.iter().position(|here| here.label.part == part.id);
+                    fs.out = at.map(|at| fs.st.parts.remove(at));
+                }
+            }
+            fs.pool_dirty = true;
+            fs.leaving.since = fs.checkpoint_now()?;
+            Ok(())
+        })
+    }
+
+    /// The next step of a separation, about as long as `slice` says. An error of
+    /// the device on reading, or on clearing the partition that is out, does not
+    /// fail the pool.
+    pub fn move_some(&mut self, slice: Slice) -> Result<Moving, Error> {
+        self.writable()?;
+        let Some(part) = self.departing() else { return Ok(Moving::Done) };
+        self.take_over()?;
+        let slice = Slice { blocks: slice.blocks.max(1), pieces: slice.pieces.max(1) };
+        match part.state {
+            PartState::InUse => Ok(Moving::Done),
+            PartState::Leaving => self.leave(&part, slice),
+            PartState::Emptied => self.empty(&part),
+            PartState::Out => self.clear(&part),
+        }
+    }
+
+    /// A checkpoint that the move needs, if there is room for one: that it makes
+    /// what waits free is often why.
+    fn step_on(&mut self) -> Result<Moving, Error> {
+        if !self.room_for_checkpoint(0)? {
+            return Ok(Moving::NoRoom);
+        }
+        self.pool_dirty = true;
+        self.checkpoint()?;
+        Ok(Moving::More)
+    }
+
+    /// There was no room for a step. What waits may make some.
+    fn no_room(&mut self) -> Result<Moving, Error> {
+        if self.leaving.dry > REUSE_DELAY + 1 {
+            // Asked again, it looks again.
+            self.leaving.dry = REUSE_DELAY;
+            return Ok(Moving::NoRoom);
+        }
+        self.leaving.dry += 1;
+        self.step_on()
+    }
+
+    fn leave(&mut self, part: &PartEntry, slice: Slice) -> Result<Moving, Error> {
+        let leaving = &self.leaving;
+        if leaving.blocks >= BLOCKS_BETWEEN || leaving.pieces >= PIECES_BETWEEN || self.st.moved.changes() as u64 >= PIECES_BETWEEN {
+            return self.step_on();
+        }
+        let places = part.addresses();
+        match self.leaving.stage {
+            Stage::Nodes => {
+                let above = self.pool.height();
+                let mut most = NODES;
+                while !self.room_for_checkpoint(most + above)? {
+                    most /= 4;
+                    if most == 0 {
+                        return self.no_room();
+                    }
+                }
+                let any = self.run_change(|fs| {
+                    let any = fs.pool.move_off(&mut fs.st, &places, most)?;
+                    if any {
+                        fs.pool_dirty = true;
+                        fs.checkpoint_now()?;
+                    }
+                    Ok(any)
+                })?;
+                if !any {
+                    self.leaving.enter(Stage::Places, 0);
+                }
+                self.leaving.dry = 0;
+                Ok(Moving::More)
+            }
+            Stage::Places => self.move_places(&places, slice),
+            Stage::Runs => self.move_runs(&places, slice),
+            Stage::Compare => self.compare(&places, slice),
+            Stage::Drain => {
+                if self.st.space.closed_blocks().1 != 0 || self.unsaved() {
+                    return self.step_on();
+                }
+                let left = self.to_move();
+                if left != 0 {
+                    if left == self.leaving.unread.len() as u64 {
+                        return Ok(Moving::Unread);
+                    }
+                    // Some of it went meanwhile, or came to be seen.
+                    self.leaving.unread.clear();
+                    self.leaving.enter(Stage::Nodes, 0);
+                    return Ok(Moving::More);
+                }
+                if !self.room_for_checkpoint(0)? {
+                    return self.no_room();
+                }
+                self.change_part(part, PartState::Emptied)?;
+                Ok(Moving::More)
+            }
+        }
+    }
+
+    /// Items whose new place is on the part get another.
+    /// Each is compared in the step after: once it is done nothing says any more
+    /// where it was before.
+    fn move_places(&mut self, places: &core::ops::Range<u64>, slice: Slice) -> Result<Moving, Error> {
+        if let Some((at, from, count)) = self.leaving.fresh {
+            let (mut first, mut copy) = (vec![0; BLOCK], vec![0; BLOCK]);
+            for n in 0..count {
+                // It may have been freed since.
+                let Some(item) = self.st.covering(at + n)? else { continue };
+                // Nothing was written over it: nothing is given out on the part.
+                self.st.read_places(from + n, &mut first)?;
+                let read = self.st.read_places(item.place + (at + n - item.at), &mut copy);
+                if let Err(error) = read.as_ref()
+                    && !matches!(error, Error::Device(DeviceError::Medium(_)))
+                {
+                    return Err(*error);
+                }
+                if read.is_err() || first != copy {
+                    return Ok(match self.place_copy(at + n, &first, slice)? {
+                        Copied::Blocks(_) => Moving::More,
+                        Copied::No(moving) => moving,
+                    });
+                }
+            }
+            self.leaving.fresh = None;
+        }
+        for _ in 0..LOOKS {
+            let at = self.leaving.at;
+            let item = match self.st.covering(at)? {
+                Some(item) => Some(item),
+                None => self.st.next_item(at)?,
+            };
+            let Some(item) = item else {
+                self.leaving.enter(Stage::Runs, places.start);
+                return Ok(Moving::More);
+            };
+            let at = at.max(item.at);
+            let from = item.place + (at - item.at);
+            let count = (item.at + item.count - at).min(slice.blocks);
+            if !places.contains(&from) {
+                self.leaving.at = item.at + item.count;
+                continue;
+            }
+            self.leaving.at = at;
+            return self.relocate(at, from, count, slice);
+        }
+        Ok(Moving::More)
+    }
+
+    /// Runs that are used at their own places are copied, and get an item.
+    fn move_runs(&mut self, places: &core::ops::Range<u64>, slice: Slice) -> Result<Moving, Error> {
+        for _ in 0..LOOKS {
+            let at = self.leaving.at;
+            if at >= places.end {
+                // What is compared next is on the medium.
+                let moving = self.step_on()?;
+                if moving == Moving::More {
+                    self.leaving.enter(Stage::Compare, places.start);
+                }
+                return Ok(moving);
+            }
+            if let Some(end) = self.st.space.idle_until(at) {
+                self.leaving.at = end;
+            } else if let Some(item) = self.st.covering(at)? {
+                self.leaving.at = item.at + item.count;
+            } else if self.leaving.unread.iter().any(|&(_, place)| place == at) {
+                self.leaving.at += 1;
+            } else {
+                let item = self.st.next_item(at)?.map(|item| item.at);
+                let unread = self.leaving.unread.iter().map(|&(_, place)| place).filter(|&place| place > at);
+                let next = unread.chain(item).chain(self.st.space.next_idle(at)).min().unwrap_or(places.end);
+                let count = next.min(places.end).min(at + slice.blocks) - at;
+                return self.relocate(at, at, count, slice);
+            }
+        }
+        Ok(Moving::More)
+    }
+
+    /// Copies are compared with their originals, which nothing has written over.
+    fn compare(&mut self, places: &core::ops::Range<u64>, slice: Slice) -> Result<Moving, Error> {
+        let at = self.leaving.at;
+        let item = match self.st.covering(at)? {
+            Some(item) => Some(item),
+            None => self.st.next_item(at)?,
+        };
+        let Some(item) = item.filter(|item| item.at < places.end) else {
+            if core::mem::take(&mut self.leaving.again) {
+                let moving = self.step_on()?;
+                self.leaving.again = moving != Moving::More;
+                self.leaving.at = if moving == Moving::More { places.start } else { at };
+                return Ok(moving);
+            }
+            self.leaving.enter(Stage::Drain, 0);
+            return Ok(Moving::More);
+        };
+        let at = at.max(item.at);
+        let mut count = (item.at + item.count - at).min(slice.blocks);
+        let (mut first, mut copy) = (vec![0; count as usize * BLOCK], vec![0; count as usize * BLOCK]);
+        let medium = |read: Result<(), Error>| match read {
+            Ok(()) => Ok(true),
+            Err(Error::Device(DeviceError::Medium(_))) => Ok(false),
+            Err(error) => Err(error),
+        };
+        if count > 1 && !medium(self.st.read_places(at, &mut first))? {
+            count = 1;
+            first.truncate(BLOCK);
+            copy.truncate(BLOCK);
+        }
+        self.leaving.at = at;
+        // An original that no longer reads was read when it was copied.
+        if medium(self.st.read_places(at, &mut first))? {
+            let reads = medium(self.st.read_places(item.place + (at - item.at), &mut copy))?;
+            if !reads || first != copy {
+                return match self.place_copy(at, &first, slice)? {
+                    Copied::Blocks(count) => {
+                        self.leaving.again = true;
+                        self.leaving.at = at + count;
+                        Ok(Moving::More)
+                    }
+                    Copied::No(moving) => Ok(moving),
+                };
+            }
+        }
+        self.leaving.at = at + count;
+        Ok(Moving::More)
+    }
+
+    /// Copies the blocks from place `from` on, which `at` and the addresses
+    /// after it name, to other parts. The stage goes on behind them.
+    fn relocate(&mut self, at: u64, from: u64, count: u64, slice: Slice) -> Result<Moving, Error> {
+        let mut bytes = vec![0; count as usize * BLOCK];
+        match self.st.read_places(from, &mut bytes) {
+            Ok(()) => {}
+            Err(Error::Device(DeviceError::Medium(_))) => {
+                // As far as it reads.
+                let mut good = 0;
+                for (place, block) in (from..).zip(bytes.chunks_exact_mut(BLOCK)) {
+                    match self.st.read_places(place, block) {
+                        Ok(()) => good += 1,
+                        Err(Error::Device(DeviceError::Medium(_))) => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if good == 0 {
+                    self.leaving.unread.push((at, from));
+                    self.leaving.at = at + 1;
+                    return Ok(Moving::More);
+                }
+                bytes.truncate(good * BLOCK);
+            }
+            Err(error) => return Err(error),
+        }
+        match self.place_copy(at, &bytes, slice)? {
+            Copied::Blocks(count) => {
+                self.leaving.at = at + count;
+                self.leaving.fresh = (at != from).then_some((at, from, count));
+                Ok(Moving::More)
+            }
+            Copied::No(moving) => Ok(moving),
+        }
+    }
+
+    /// Writes `bytes`, which `at` and the addresses after it name, to free
+    /// blocks, and puts that into the moved table. Where they were moved to
+    /// before is given up. How many blocks went.
+    fn place_copy(&mut self, at: u64, bytes: &[u8], slice: Slice) -> Result<Copied, Error> {
+        let count = (bytes.len() / BLOCK) as u64;
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        let mut taken = 0;
+        while taken < count && pieces.len() < slice.pieces {
+            let Some(piece) = self.st.space.alloc_piece(count - taken) else { break };
+            taken += piece.1;
+            pieces.push(piece);
+        }
+        // The nodes that the next checkpoint writes for what the move took and
+        // named: no more than have those tables, and two at most for each piece.
+        let all = 2 * (self.leaving.pieces + pieces.len() as u64);
+        let nodes = all.min(self.space_leaves()? + 2) + (2 * pieces.len() as u64).min(self.moved_leaves()? + 1) + 1;
+        if taken == 0 || !self.room_for_checkpoint(nodes)? {
+            // Nothing was written there.
+            pieces.into_iter().try_for_each(|(place, count)| self.st.space.release(place, count))?;
+            return self.no_room().map(Copied::No);
+        }
+        self.run_change(|fs| {
+            let k = fs.next();
+            let mut at = at;
+            let mut rest = bytes;
+            for (place, count) in pieces.iter().copied() {
+                let (piece, after) = rest.split_at(count as usize * BLOCK);
+                fs.st.write_blocks(place, piece)?;
+                let (mut old, end) = (at, at + count);
+                while old < end {
+                    let Some(item) = fs.st.covering(old)? else { break };
+                    let blocks = (item.at + item.count).min(end) - old;
+                    fs.st.unset_moved(old, blocks)?;
+                    fs.st.space.defer(k, item.place + (old - item.at), blocks)?;
+                    old += blocks;
+                }
+                fs.st.set_moved(at, place, count)?;
+                at = end;
+                rest = after;
+            }
+            fs.st.written.data_bytes += taken * BLOCK as u64;
+            fs.leaving.pieces += pieces.len() as u64;
+            fs.leaving.blocks += taken;
+            fs.leaving.dry = 0;
+            fs.pool_dirty = true;
+            Ok(Copied::Blocks(taken))
+        })
+    }
+
+    /// The blocks that do not read are given up: a block of zeros takes the place
+    /// of each. Whatever has one of them fails its hash and reads as an error, as
+    /// it did, and the move can end. A person has said so, who was shown
+    /// [`Fs::unread_files`]. `NoSpace` if there is no room for the zeros.
+    pub fn give_up_unread(&mut self) -> Result<(), Error> {
+        self.writable()?;
+        self.take_over()?;
+        while let Some(&(at, place)) = self.leaving.unread.last() {
+            // It may have been freed since, or moved after all.
+            let there = match self.st.covering(at)? {
+                Some(item) => item.place + (at - item.at) == place,
+                None => at == place && self.st.space.idle_until(at).is_none(),
+            };
+            if there {
+                match self.place_copy(at, &[0; BLOCK], Slice::default())? {
+                    Copied::Blocks(_) => {}
+                    Copied::No(Moving::More) => continue,
+                    Copied::No(_) => return Err(Error::NoSpace),
+                }
+            }
+            self.leaving.unread.pop();
+        }
+        self.checkpoint().map(drop)
+    }
+
+    /// The blocks of the part that were found not to read: the address that names
+    /// each.
+    pub(crate) fn unread(&self) -> Vec<u64> {
+        self.leaving.unread.iter().map(|&(at, _)| at).collect()
+    }
+
+    /// The part is empty: its free runs leave the table, and then it is not
+    /// needed any more.
+    fn empty(&mut self, part: &PartEntry) -> Result<Moving, Error> {
+        let leaves = self.space_leaves()?;
+        if !self.room_for_checkpoint(leaves.min(2 * RUNS_OUT as u64))? {
+            return self.no_room();
+        }
+        self.leaving.dry = 0;
+        if self.st.space.closed_blocks().0 != 0 {
+            return self.run_change(|fs| {
+                fs.st.space.take_out(RUNS_OUT);
+                fs.pool_dirty = true;
+                fs.checkpoint_now()?;
+                Ok(Moving::More)
+            });
+        }
+        // What programs changed goes into a checkpoint of its own, as before a
+        // joining.
+        self.checkpoint()?;
+        self.change_part(part, PartState::Out)?;
+        Ok(Moving::More)
+    }
+
+    /// The part is out. Once no root that an opening could step back to needs
+    /// it, its rings are erased, and then its labels, by which the next opening
+    /// finds it; and then its entry goes.
+    fn clear(&mut self, part: &PartEntry) -> Result<Moving, Error> {
+        if self.seq < self.leaving.since + REUSE_DELAY {
+            return self.step_on();
+        }
+        if let Some(out) = &mut self.out {
+            erase(&mut out.dev, &out.geo).map_err(Error::Device)?;
+        }
+        let rest: Vec<PartEntry> = self.parts().iter().filter(|other| other.id != part.id).copied().collect();
+        let table = PartTable::of(&rest).ok_or(Error::Internal("the table of parts"))?;
+        self.checkpoint()?;
+        if !self.room_for_checkpoint(0)? {
+            return Ok(Moving::NoRoom);
+        }
+        self.run_change(|fs| {
+            fs.st.table = table;
+            fs.pool_dirty = true;
+            fs.checkpoint_now()
+        })?;
+        self.separated = self.out.take().map(|out| out.dev);
+        *self.leaving = Leaving::default();
+        Ok(Moving::Done)
+    }
+}
+
+/// Zeros over the rings, and after them over the labels.
+fn erase<D: BlockDevice>(dev: &mut D, geo: &Geometry) -> Result<(), DeviceError> {
+    const PIECE: u64 = 16;
+    let zeros = vec![0; PIECE as usize * BLOCK];
+    for ring in 0..2 {
+        for from in (0..SLOTS).step_by(PIECE as usize) {
+            dev.write(geo.slot(ring, from), &zeros, false)?;
+        }
+    }
+    dev.flush()?;
+    for at in geo.labels() {
+        dev.write(at, &zeros[..BLOCK], false)?;
+    }
+    dev.flush()
+}

@@ -29,22 +29,25 @@ mod fs;
 mod history;
 mod join;
 pub mod model;
+mod moved;
 mod ops;
 mod paged;
 pub mod rings;
 mod runs;
+mod separate;
 mod store;
 #[cfg(feature = "stick")]
 pub mod stick;
 mod tree;
 
-pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
+pub use check::{CheckReport, Unread,ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
 pub use conflict::{LOG_BYTES, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince};
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
 pub use fs::{CHANGED_LIMIT, DIRTY_LIMIT, Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn, Writer};
 pub use history::{Change, CommitInfo, Listed, RetentionPass, Usage, Version, WallClock, retention_drops};
 pub use ops::{DirEntry, FileFlags, Handle, READ_MAX, Rights, Stat};
+pub use separate::{Moving, Room, Separation, Slice};
 pub use store::{CACHE_BYTES, STREAM_BYTES_MOST, Written};
 
 /// Why an operation was refused or failed.
@@ -64,15 +67,17 @@ pub enum Error {
     NotFormatted,
     /// The pool has a format version this code does not know.
     Version(u32),
-    /// A part of the pool is leaving it or has left, or blocks were moved off
-    /// one, and this code does not serve that yet.
-    Parts,
     /// The pool has a part, the one with this identifier, that is not here.
     MissingPart([u8; 16]),
     /// Two of the partitions have one part's identifier: one is a copy.
     CopiedPart,
     /// The partition cannot join the pool, and why. Nothing was written to it.
     NotJoined(&'static str),
+    /// The part cannot leave the pool, or not stay, and why.
+    NotSeparated(&'static str),
+    /// The other parts have this many free blocks too few for what the part
+    /// holds.
+    RoomMissing(u64),
     /// The pool's rings do not say which root counts. It can be read, and is
     /// not written.
     Unsure(rings::Why),

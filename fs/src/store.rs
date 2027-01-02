@@ -123,12 +123,17 @@ impl Space {
         next(&self.free).into_iter().chain(self.waiting.values().filter_map(next)).min()
     }
 
-    /// The free and waiting runs of the closed part, and the free ones that
-    /// can be given out.
-    pub fn run_counts(&self) -> (u64, u64) {
-        let inside = |&(at, _): &(u64, u64)| self.is_closed(at);
-        let here = self.free.iter().filter(inside).count() + self.waiting.values().flat_map(Runs::iter).filter(inside).count();
-        (here as u64, self.from_cursor().count() as u64)
+    /// The free and the waiting blocks among the addresses of a part, and how
+    /// many runs they are.
+    pub fn inside(&self, part: &Range<u64>) -> (u64, u64, u64) {
+        let sum = |runs: &Runs| runs.from(part.start).take_while(|&(at, _)| at < part.end).fold((0, 0), |(blocks, n), (_, count)| (blocks + count, n + 1));
+        let (free, mut runs) = sum(&self.free);
+        let mut waiting = 0;
+        for (blocks, n) in self.waiting.values().map(sum) {
+            waiting += blocks;
+            runs += n;
+        }
+        (free, waiting, runs)
     }
 
     fn in_range(&self, start: u64, count: u64) -> Result<u64, Error> {

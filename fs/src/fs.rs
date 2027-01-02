@@ -1381,7 +1381,7 @@ impl<D: BlockDevice> Fs<D> {
         self.run_change(change)
     }
 
-    fn run_change<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+    pub(crate) fn run_change<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         let result = change(self);
         if result.is_err() {
             self.failed = true;
@@ -2591,7 +2591,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Makes the checkpoints after which what waits is free. False where
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
-    fn mature(&mut self) -> Result<bool, Error> {
+    pub(crate) fn mature(&mut self) -> Result<bool, Error> {
         for round in 0.. {
             if self.st.space.waiting_blocks == 0 {
                 break;
@@ -2602,7 +2602,7 @@ impl<D: BlockDevice> Fs<D> {
             if round > REUSE_DELAY + 1 && !due.is_some_and(|upto| self.st.space.has_due(upto)) {
                 break;
             }
-            let runs = self.pool_runs()?;
+            let runs = self.pool_runs()? + self.st.moved.nodes();
             if !self.st.space.slots(NODE_BLOCKS, runs) {
                 return Ok(false);
             }
@@ -2630,19 +2630,20 @@ impl<D: BlockDevice> Fs<D> {
         // It aims for room to spare, in blocks and in runs, so that a pool
         // that lives at its limit does not come back here at every commit.
         let spare = self.st.data_blocks() / 16;
-        let blocks = needs.blocks + self.dirty_blocks + extra + spare;
+        let blocks = needs.blocks + self.dirty_blocks + extra + spare + needs.kept_back;
         let roomy = Needs {
             blocks: needs.blocks,
             long: needs.long,
             biggest: needs.biggest,
             short_blocks: needs.short_blocks + spare,
             pool_runs: needs.pool_runs,
+            kept_back: needs.kept_back,
         };
         // More commits each round: the free space may have the blocks and
         // not the runs, and only freeing more can join its pieces.
         let mut batch = 8usize;
         loop {
-            if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
+            if self.enough(&roomy, extra) && self.st.space.open_free() >= blocks {
                 return Ok(());
             }
             // What waits already is made free before anything more is given
@@ -2651,14 +2652,14 @@ impl<D: BlockDevice> Fs<D> {
             if !self.mature()? {
                 return Ok(());
             }
-            if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
+            if self.enough(&roomy, extra) && self.st.space.open_free() >= blocks {
                 return Ok(());
             }
             let mut dropped = 0;
             // Commits there is no room to give up now: a later one may hold
             // less, and giving it up takes fewer nodes.
             let mut refused: BTreeSet<u64> = BTreeSet::new();
-            while dropped < batch || self.st.space.free_blocks + self.st.space.waiting_blocks < blocks {
+            while dropped < batch || self.st.space.open_free() + self.st.space.open_waiting() < blocks {
                 if refused.len() >= REFUSALS {
                     break;
                 }
@@ -2678,7 +2679,7 @@ impl<D: BlockDevice> Fs<D> {
                 // Each commit given up writes the pool's tables. What is
                 // dropped already is made free before they take what a
                 // checkpoint needs.
-                if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
+                if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS + self.st.moved.nodes()) {
                     break;
                 }
                 if dropped > 0 && !self.write_runs()? {
