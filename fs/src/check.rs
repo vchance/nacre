@@ -151,8 +151,11 @@ enum Seen<'a> {
 }
 
 fn claim(owners: &mut Owners, report: &mut CheckReport, start: u64, count: u64, who: u8, what: &str) {
-    let from = start.checked_sub(owners.first).and_then(|from| usize::try_from(from).ok());
-    let run = from.zip(usize::try_from(count).ok()).and_then(|(from, count)| owners.who.get_mut(from..from.checked_add(count)?));
+    // On one part as a whole.
+    let run = owners.parts.iter_mut().find_map(|(first, who)| {
+        let from = usize::try_from(start.checked_sub(*first)?).ok()?;
+        who.get_mut(from..from.checked_add(usize::try_from(count).ok()?)?)
+    });
     match run.filter(|run| !run.is_empty()) {
         Some(run) => {
             for (block, slot) in (start..).zip(run) {
@@ -167,10 +170,10 @@ fn claim(owners: &mut Owners, report: &mut CheckReport, start: u64, count: u64, 
     }
 }
 
-/// Who owns each address of the data area, from the first: 0 nobody yet.
+/// Who owns each address: for each part its first, and from there on who, 0
+/// nobody yet.
 struct Owners {
-    first: u64,
-    who: Vec<u8>,
+    parts: Vec<(u64, Vec<u8>)>,
 }
 
 /// Visits every node and item below `pointer`, going on past what cannot be
@@ -251,36 +254,44 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.st.forget_nodes();
         let mut report = CheckReport::default();
-        let total = self.st.geo.data_blocks();
-        let mut owner = Owners { first: self.st.geo.first, who: alloc::vec![0u8; total as usize] };
+        let mut owner = Owners {
+            parts: self.st.parts.iter().map(|part| (part.geo.first, alloc::vec![0u8; part.geo.data_blocks() as usize])).collect(),
+        };
 
-        // The labels. The pool opens by either.
+        // The labels (a part is found by either), and the rings of each part.
         let mut block = alloc::vec![0u8; BLOCK];
-        for at in self.st.geo.labels() {
-            let read = self.st.dev.read(at, &mut block);
-            if read.is_err() || Label::decode(&block).ok() != Some(self.label) {
-                report.notes.push(format!("the label at block {at} is damaged"));
-            }
-        }
-
-        // The root in use, and the rings.
         let mut slots = alloc::vec![0u8; SLOTS as usize * BLOCK];
-        let mut rings: [Vec<Option<RootRecord>>; 2] = [Vec::new(), Vec::new()];
-        for (ring, found) in rings.iter_mut().enumerate() {
-            match self.st.dev.read(self.st.geo.slot(ring, 0), &mut slots) {
-                Ok(()) => {
-                    for slot in 0..SLOTS as usize {
-                        let record = RootRecord::decode(&slots[slot * BLOCK..(slot + 1) * BLOCK], self.st.verify);
-                        found.push(record.ok().flatten().filter(|r| r.pool == self.label.pool));
-                    }
+        let several = self.st.parts.len() > 1;
+        // What a ring is called, and its records by slot.
+        let mut rings: Vec<(String, Vec<Option<RootRecord>>)> = Vec::new();
+        for (number, part) in self.st.parts.iter_mut().enumerate() {
+            let on = if several { format!("part {}: ", number + 1) } else { String::new() };
+            for at in part.geo.labels() {
+                let read = part.dev.read(at, &mut block);
+                if read.is_err() || Label::decode(&block).ok() != Some(part.label) {
+                    report.notes.push(format!("{on}the label at block {at} is damaged"));
                 }
-                Err(error) => report.fault(format!("ring {ring} cannot be read: {error:?}")),
+            }
+            for ring in 0..2 {
+                let name = format!("{on}ring {ring}");
+                let mut found = Vec::new();
+                match part.dev.read(part.geo.slot(ring, 0), &mut slots) {
+                    Ok(()) => {
+                        for slot in slots.chunks_exact(BLOCK) {
+                            let record = RootRecord::decode(slot, self.st.verify);
+                            found.push(record.ok().flatten().filter(|r| r.pool == self.label.pool));
+                        }
+                    }
+                    Err(error) => report.fault(format!("{name} cannot be read: {error:?}")),
+                }
+                rings.push((name, found));
             }
         }
+        // The root in use.
         let mut root = None;
         // The different records, by number: a spare copy is the same one.
         let mut known: BTreeMap<u64, RootRecord> = BTreeMap::new();
-        for (slot, record) in rings.iter().flat_map(|ring| ring.iter().enumerate()) {
+        for (slot, record) in rings.iter().flat_map(|(_, ring)| ring.iter().enumerate()) {
             let Some(record) = *record else { continue };
             // In its own slot, or where a take-over puts the spare copy.
             let on = (slot as u64 + SLOTS - record.sequence % SLOTS) % SLOTS;
@@ -297,16 +308,26 @@ impl<D: BlockDevice> Fs<D> {
                 root = Some(record);
             }
         }
-        for (ring, found) in rings.iter().enumerate() {
+        for (name, found) in &rings {
             let held = found.get((self.seq % SLOTS) as usize).copied().flatten();
             if !found.is_empty() && held.is_none_or(|r| r.sequence != self.seq) {
-                report.notes.push(format!("ring {ring} does not hold root {}", self.seq));
+                report.notes.push(format!("{name} does not hold root {}", self.seq));
             }
         }
         let Some(root) = root else {
             report.fault(format!("no root record for sequence {}", self.seq));
             return Ok(report);
         };
+        // It is on every part that it names, in one place at least.
+        for (number, both) in rings.chunks(2).enumerate() {
+            if several && !both.iter().flat_map(|(_, ring)| ring).flatten().any(|record| *record == root) {
+                report.fault(format!("part {} does not have root {}", number + 1, self.seq));
+            }
+        }
+        let parts: Vec<_> = self.st.parts.iter().map(|part| (part.label.part, part.geo.first, part.geo.data_blocks())).collect();
+        if !root.parts.iter().map(|part| (part.id, part.first, part.blocks)).eq(parts) || *root.parts != *self.parts() {
+            report.fault("the root's table of parts is not that of the parts in use".into());
+        }
 
         // The pool tree.
         let mut last: Option<Vec<u8>> = None;
@@ -427,7 +448,7 @@ impl<D: BlockDevice> Fs<D> {
             // A checkpoint frees only so many. A pool too small to have more
             // runs than that leaves none; on a larger one the tables alone
             // cannot say whether these are what was left over.
-            if self.st.geo.data_blocks() <= MATURE_RUNS as u64 {
+            if self.st.data_blocks() <= MATURE_RUNS as u64 {
                 report.fault(words);
             } else {
                 report.notes.push(words);
@@ -662,9 +683,9 @@ impl<D: BlockDevice> Fs<D> {
                 volume.head_blocks, volume.dead_blocks, head_blocks, dead_blocks
             ));
         }
-        let unowned = owner.who.iter().filter(|&&who| who == 0).count();
-        if unowned != 0 {
-            let first = owner.first + owner.who.iter().position(|&who| who == 0).unwrap_or(0) as u64;
+        let mut lone = owner.parts.iter().flat_map(|(first, who)| (*first..).zip(who)).filter(|(_, who)| **who == 0);
+        if let Some((first, _)) = lone.next() {
+            let unowned = 1 + lone.count();
             report.fault(format!("{unowned} blocks have no owner, the first at {first}"));
         }
         Ok(report)

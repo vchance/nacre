@@ -27,6 +27,7 @@ pub mod device;
 pub mod format;
 mod fs;
 mod history;
+mod join;
 pub mod model;
 mod ops;
 mod paged;

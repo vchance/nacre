@@ -861,6 +861,13 @@ impl<D: BlockDevice> Store<D> {
     }
 }
 
+/// The one part of a store that a test makes.
+#[cfg(test)]
+pub(crate) fn one_part<D>(dev: D, geo: Geometry) -> PartHere<D> {
+    let label = Label { version: crate::format::VERSION, pool: [1; 16], part: [1; 16], blocks: geo.blocks, flags: 0 };
+    PartHere { dev, label, geo, seat: 0 }
+}
+
 #[cfg(test)]
 mod plain;
 
@@ -872,7 +879,39 @@ mod tests {
 
     fn store() -> Store<FaultDevice> {
         let geo = Geometry::new(1024).unwrap();
-        Store::new(FaultDevice::new(1024), geo)
+        Store::new(vec![one_part(FaultDevice::new(1024), geo)])
+    }
+
+    fn dev(st: &Store<FaultDevice>) -> &FaultDevice {
+        &st.parts[0].dev
+    }
+
+    /// What is queued goes to the part it lies on, and a run over the end of
+    /// one is on none.
+    #[test]
+    fn writes_and_reads_find_their_part() {
+        let near = Geometry::new(1024).unwrap();
+        let far = Geometry { first: near.next_first(), ..Geometry::new(512).unwrap() };
+        let mut st = Store::new(vec![one_part(FaultDevice::new(1024), near), one_part(FaultDevice::new(512), far)]);
+        let mut pointers = Vec::new();
+        for (address, fill) in [(UNIT, 1), (far.first, 2), (UNIT + 1, 3), (far.first + 1, 4)] {
+            let hash = st.write_run(address, &[fill; 4096]).unwrap();
+            pointers.push((fill, Pointer { address, length: 4096, hash, birth: 1, kind: crate::format::KIND_CHUNK, level: 0 }));
+        }
+        assert!(st.write_run(near.addresses().end - 1, &[0; 8192]).is_err());
+        st.drain().unwrap();
+        assert_eq!((st.parts[0].dev.batches, st.parts[1].dev.batches), ((1, 2), (1, 2)));
+        assert_eq!(st.parts[1].dev.image()[65 * BLOCK], 2);
+        for (fill, pointer) in &pointers {
+            assert_eq!(st.read_run(pointer).unwrap(), vec![*fill; 4096]);
+        }
+        // Read ahead takes what lies on the same part, and leaves the rest.
+        let next: Vec<(u64, Pointer)> = (1..).map(|n| n * 4096).zip(pointers[1..].iter().map(|(_, pointer)| *pointer)).collect();
+        let spot = Spot { object: 1, offset: 0, chunk: 4096 };
+        assert!(st.kept_chunk(spot, &pointers[0].1, 4 * 4096).is_err());
+        assert_eq!(&st.read_chunk(spot, &pointers[0].1, &next).unwrap()[..], &[1; 4096]);
+        st.sync().unwrap();
+        assert_eq!((st.parts[0].dev.counts.flushes, st.parts[1].dev.counts.flushes), (1, 1));
     }
 
     #[test]
