@@ -8352,6 +8352,13 @@ def desk_usb_ask_machine(suffix, devices, options="", note=""):
                 runner=functools.partial(run_desk_laptop, size=(1280, 800), usb=True, options=None, session=session))
 
 
+def start_after_usb(screen):
+    """`DeskScreen.start` once the USB lines are out: they may come after the first prompt, which then ends nothing."""
+    screen.said("xhci idle:", 0)
+    screen.monitor.type("\r")
+    screen.start()
+
+
 def desk_usb_ask_session(screen, size, usb):
     """No port named, the built-in keyboard there: the only mouse is used unasked, another is asked about (no, then yes at
     another port), and a USB keyboard is asked about, which cannot answer for itself."""
@@ -8359,7 +8366,7 @@ def desk_usb_ask_session(screen, size, usb):
     monitor.gap = 0.12
     screen.said("console: the mouse on port 7 is used: no other mouse is in use", 0)
     screen.said("root: usb: port 7: the mouse moves the pointer", 0)
-    screen.start()
+    start_after_usb(screen)
 
     def plug(device, question):
         mark = len(screen.output())
@@ -8384,6 +8391,8 @@ def desk_usb_ask_session(screen, size, usb):
         raise OSError("a keyboard that was asked about answered for itself")
     monitor.command("device_del k2")
     screen.said("console: the question is withdrawn: its device has left", mark)
+    # The lines of the devices that left come first.
+    time.sleep(3)
     screen.command("files", "old.txt")
     mark = screen.type_line("off")
     screen.said("safe to power off", mark)
@@ -8397,7 +8406,7 @@ def desk_usb_nokbd_session(screen, size, usb):
     screen.said("console: the mouse on port 7 is used: no other mouse is in use", 0)
     screen.said("root: usb: port 6: the keyboard types", 0)
     screen.said("root: usb: port 7: the mouse moves the pointer", 0)
-    screen.start()
+    start_after_usb(screen)
     screen.command("files", "old.txt")
     if "type yes" in screen.output():
         raise OSError("a question with no keyboard to answer it")
