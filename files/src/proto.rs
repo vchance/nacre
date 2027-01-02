@@ -521,7 +521,8 @@ pub mod status {
     pub const NEVER_PURGE: u32 = 18;
     /// The pool takes no writes.
     pub const READ_ONLY: u32 = 19;
-    /// What was read failed its hash, for this request alone.
+    /// What was to be read failed its hash, or a block of it does not read,
+    /// for this request alone.
     pub const CORRUPT: u32 = 20;
     /// The pool failed and could not be opened again.
     pub const FAILED: u32 = 21;

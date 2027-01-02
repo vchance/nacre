@@ -1409,7 +1409,7 @@ impl<D: BlockDevice> Fs<D> {
             rolled_back_from: self.rolled_back_from,
             unsure: self.unsure,
             missing_part: self.missing_part,
-            failed: self.failed,
+            failed: self.failed || self.st.write_failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
             given_up_for_room: self.given_up_for_room,
             oldest_commit: self.commits.first().copied().unwrap_or(self.vol.head),
@@ -1502,13 +1502,19 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     pub(crate) fn writable(&self) -> Result<(), Error> {
-        if self.failed {
+        if self.failed || self.st.write_failed {
             Err(Error::Failed)
         } else if self.read_only {
             Err(Error::ReadOnly)
         } else {
             Ok(())
         }
+    }
+
+    /// No root names what was queued and never landed, whoever met the failed
+    /// write and took it for something else.
+    fn all_written(&self) -> Result<(), Error> {
+        if self.st.write_failed { Err(Error::Failed) } else { Ok(()) }
     }
 
     /// Runs a change to the head. If it fails the pool is failed: what is in
@@ -2506,9 +2512,10 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
-    /// The device failed a request that was not a change to the head. The
-    /// pool is failed, as a failed write is (`docs/filesystem.md` 10.4):
-    /// nothing more is written until it is opened again.
+    /// The device failed a request that was not a change to the head, and for
+    /// more than a block that does not read. The pool is failed, as a failed
+    /// write is (`docs/filesystem.md` 10.4): nothing more is written until it
+    /// is opened again.
     pub fn fail(&mut self) {
         self.failed = true;
     }
@@ -2631,6 +2638,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     pub(crate) fn checkpoint_now(&mut self) -> Result<u64, Error> {
+        self.all_written()?;
         let k = self.next();
         if self.vol_dirty {
             self.write_chunks()?;
@@ -2724,6 +2732,7 @@ impl<D: BlockDevice> Fs<D> {
             stamp: self.stamp,
             parts: self.st.table,
         };
+        self.all_written()?;
         self.write_root(&record)?;
         self.st.moved.settled(root);
         self.leaving.nodes = 0;
@@ -3264,7 +3273,34 @@ mod places_tests {
 #[cfg(test)]
 mod stored_tests {
     use super::*;
-    use crate::device::MemDevice;
+    use crate::device::{FaultDevice, MemDevice};
+
+    /// A queued write that the device did not take, met outside any change: the
+    /// pool is failed for it. Nothing is checked as if it were whole, and no
+    /// root is written over it.
+    #[test]
+    fn no_root_is_written_over_a_queued_write_that_failed() {
+        let mut fs = Fs::format(FaultDevice::new(1024), FormatOptions::default()).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        fs.create_file(&mut txn, &root, "f").unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        assert!(fs.check().unwrap().ok());
+        let address = fs.st.alloc(1).unwrap();
+        fs.st.write_run(address, &[7; BLOCK]).unwrap();
+        fs.device_mut().fail_writes_after = Some(0);
+        assert!(matches!(fs.st.drain(), Err(Error::Device(_))));
+        // The device takes writes again, which mends nothing.
+        fs.device_mut().fail_writes_after = None;
+        let writes = fs.device_mut().counts.writes;
+        assert!(fs.info().failed);
+        assert_eq!(fs.check().map(drop), Err(Error::Busy));
+        assert_eq!(fs.checkpoint_now(), Err(Error::Failed));
+        let mut txn = fs.begin();
+        let made = fs.create_file(&mut txn, &root, "g").and_then(|_| fs.commit(txn, Durability::Durable));
+        assert_eq!(made.map(drop), Err(Error::Failed));
+        assert_eq!(fs.device_mut().counts.writes, writes, "something was written after it");
+    }
 
     /// A chunk that is not there is a hole only where the file's record leaves
     /// room for one: in a file without holes it is damage, and said.

@@ -420,6 +420,8 @@ fn a_read_that_keeps_failing_is_tried_three_times() {
             d.pipe().fault(opcode::READ_10, fault);
         }
         assert_eq!(fails(&mut d, 3), error, "{fault:?}");
+        // Only the medium's own word is one that the data is damaged.
+        assert_eq!(error.unread(), matches!(fault, Fault::Sense(3, ..)), "{fault:?}");
         assert_eq!(count(&mut d, opcode::READ_10), 3, "{fault:?}");
         d.pipe().faults.clear();
         reads(&mut d, 3, 1);

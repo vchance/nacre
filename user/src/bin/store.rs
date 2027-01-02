@@ -256,7 +256,9 @@ impl BlockDevice for Part {
         let relative = block.checked_mul(factor).ok_or(DeviceError::Range)?;
         let at = nacre_store::place(self.range, relative, count, false).map_err(|_| DeviceError::Range)?;
         read_disk(at, buffer, self.logical, MAX_PAGES as usize * PAGE).map_err(|label| {
-            if label == answer::MEDIUM {
+            // Not done this time is as good as not readable here: the search goes
+            // on, and nothing is made where something was not read.
+            if matches!(label, answer::MEDIUM | answer::FAILED) {
                 self.unread = true;
                 return DeviceError::Medium(block);
             }
