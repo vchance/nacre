@@ -883,8 +883,6 @@ impl<D: BlockDevice> Fs<D> {
         let mut read_only = options.read_only;
         let mut all = Vec::with_capacity(devices.len());
         for (seat, dev) in devices.into_iter().enumerate() {
-            let info = dev.info();
-            read_only |= info.read_only || (info.volatile_cache && !info.flush);
             all.push(Self::part_on(dev, seat, &options, verify)?);
         }
         let label = all.first().ok_or(Error::InvalidArgument)?.label;
@@ -900,6 +898,13 @@ impl<D: BlockDevice> Fs<D> {
             _ => Slot::Other,
         };
         let found = rings::look(&mut ringed(&mut all), &mut decode);
+        // One part that takes no writes is enough; a partition that no record
+        // names is none, and nothing is written to it.
+        read_only |= all.iter().any(|part| {
+            let info = part.dev.info();
+            let named = |record: &RootRecord| record.parts.iter().any(|entry| entry.id == part.label.part);
+            (info.read_only || (info.volatile_cache && !info.flush)) && (found.records().is_empty() || found.records().iter().any(named))
+        });
         let absent = || {
             let here: Vec<_> = all.iter().map(|part| part.label.part).collect();
             missing(found.records(), &here)
@@ -1154,6 +1159,15 @@ impl<D: BlockDevice> Fs<D> {
     /// What the root says of each part.
     pub fn parts(&self) -> &[PartEntry] {
         &self.st.table
+    }
+
+    /// Every partition that was given with the pool and is here: its
+    /// identifier, its device, and what the root says of it; `None` for one
+    /// that is no part ([`Fs::aside`]).
+    pub fn partitions(&self) -> impl Iterator<Item = (rings::PartId, &D, Option<PartState>)> {
+        let state = |id: &rings::PartId| self.st.table.iter().find(|entry| entry.id == *id).map(|entry| entry.state);
+        let parts = self.st.parts.iter().chain(&self.out).map(move |part| (part, state(&part.label.part)));
+        parts.chain(self.aside.iter().map(|part| (part, None))).map(|(part, state)| (part.label.part, &part.dev, state))
     }
 
     /// For a test: where the run that a pointer names lies, each piece as the

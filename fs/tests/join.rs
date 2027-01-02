@@ -273,6 +273,16 @@ fn a_joining_that_was_cut_is_done_again() {
         ("a torn one and a good one", torn(labelled(&[0, 1])), true),
         ("a root that never counted", rooted, true),
     ] {
+        // One that takes no writes keeps the volume from none, unless a record
+        // says that it is a part.
+        if kept {
+            let devices = vec![MemDevice::from_image(image.clone()).read_only(), MemDevice::from_image(only.clone())];
+            let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+            assert_eq!(fs.info().read_only, what == "a root that never counted", "{what}");
+            if !fs.info().read_only {
+                put(&mut fs, "g", b"without it").unwrap();
+            }
+        }
         // Found by the opening, if it has a label.
         if kept {
             let mut fs = open(&[&image, &only], false).unwrap();

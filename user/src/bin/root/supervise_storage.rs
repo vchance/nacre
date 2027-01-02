@@ -22,6 +22,7 @@ use nacre_supervise::netkill::Rewire;
 use nacre_supervise::off::{Asked, Disk, Files, Report};
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
 use user::boot::Boot;
+use user::files::wiring::PARTS_MOST;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT};
 use user::spawn::{DEEP_STACK_PAGES, Give};
 use user::{
@@ -328,42 +329,54 @@ pub struct FilesInstance {
     /// back, so a dead instance holds nothing of the driver.
     driver_node: u64,
     instance: u32,
+    /// The partitions of its volume: it has a session at the driver for each.
+    parts: usize,
 }
 
-/// Starts instance `instance` of the file service on the partition's range,
+/// Starts instance `instance` of the file service on the partitions' ranges,
 /// through the driver. Its endpoint capability is derived from a node of its
 /// own, which derives from the endpoint the root task keeps with `RECEIVE`;
-/// the driver capability likewise, badged with `nacre_blk::client_badge`.
+/// the driver capabilities likewise, one for each partition, badged with
+/// `nacre_blk::part_badge`.
 fn start_files_instance(
     boot: &Boot,
     files_ep: u64,
     driver_ep: u64,
-    range: u64,
+    ranges: &Ranges,
     events: u64,
     instance: u32,
     pending: &mut Pending,
 ) -> Option<FilesInstance> {
     use user::files::wiring;
     let node = derive(files_ep, ALL, 0).ok()?;
-    let Ok(driver_node) = derive(driver_ep, SEND | GRANT, nacre_blk::client_badge(instance)) else {
+    // Without a badge: the instance's own copies have one each.
+    let Ok(driver_node) = derive(driver_ep, SEND | GRANT, 0) else {
         let _ = delete(node);
         return None;
     };
-    let mut gives = [
-        give(node, wiring::SERVICE, ALL, 0),
-        give(driver_node, 2, SEND | GRANT, 0),
-        give(range, 3, READ, 0),
-        give(events, wiring::SERVING, SIGNAL, ev::SERVING),
-        #[cfg(feature = "usb-crash-test")]
-        give(events, wiring::END_DRIVER, SIGNAL, ev::END_DRIVER),
-        give(node, 0, 0, 0),
-        give(node, 0, 0, 0),
-    ];
-    // The places before the last two are what every instance has; the clock and the boot identifier go into those.
-    let fixed = gives.len() - 2;
-    let count = super::disktime::give_to(&mut gives, fixed);
+    let client = nacre_blk::client_badge(instance);
+    let parts = ranges.all().len();
+    let mut gives = [give(node, 0, 0, 0); 6 + 2 * PARTS_MOST];
+    gives[0] = give(node, wiring::SERVICE, ALL, 0);
+    gives[1] = give(events, wiring::SERVING, SIGNAL, ev::SERVING);
+    let mut count = 2;
+    #[cfg(feature = "usb-crash-test")]
+    {
+        gives[count] = give(events, wiring::END_DRIVER, SIGNAL, ev::END_DRIVER);
+        count += 1;
+    }
+    for (part, &range) in ranges.all().iter().enumerate() {
+        let (driver, place) = if part == 0 { (2, 3) } else { wiring::part_slots(part) };
+        gives[count] = give(driver_node, driver, SEND | GRANT, nacre_blk::part_badge(client, part as u32));
+        gives[count + 1] = give(range, place, READ, 0);
+        count += 2;
+    }
+    // The clock and the boot identifier.
+    let count = super::disktime::give_to(&mut gives, count);
     let ungrouped = !kills::parse_files_group(test_options(boot)).unwrap_or(true);
-    let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance) | if ungrouped { wiring::UNGROUPED } else { 0 };
+    let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance)
+        | if ungrouped { wiring::UNGROUPED } else { 0 }
+        | (parts as u64 - 1) << wiring::OTHERS_SHIFT;
     let Some((domain, budget)) =
         start_on_kept(boot, "files", argument, &gives[..count], files_pages(), DEEP_STACK_PAGES, &mut |_| {})
     else {
@@ -372,7 +385,7 @@ fn start_files_instance(
         return None;
     };
     println!("root: the file service (instance {instance}) has {} MiB", files_pages() / 256);
-    let running = FilesInstance { domain, budget, node, driver_node, instance };
+    let running = FilesInstance { domain, budget, node, driver_node, instance, parts };
     if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
         println!("root: could not ask to be told of the end of the file service");
         end_and_reap(running, Some(driver_ep), pending);
@@ -411,6 +424,30 @@ pub fn release_session(driver_ep: u64, badge: u64) -> bool {
     supervisor_call(driver_ep, op::RELEASE, [badge, 0, 0, 0])
 }
 
+/// Binds the sessions of the file service `client`, one for each partition of its
+/// volume, to those partitions' blocks. Writes only where the partition, the
+/// driver and the boot all take them.
+fn pin_parts(st: &State<'_>, client: u64) -> bool {
+    st.extents().enumerate().all(|(part, extent)| {
+        let badge = nacre_blk::part_badge(client, part as u32);
+        pin_session(st.driver_ep, badge, extent.start, extent.blocks, st.latch.write_right(extent.write))
+    })
+}
+
+/// Releases the sessions, and the bindings, of the file service `client` with
+/// `parts` partitions. What cannot be released now is kept in `pending`, and tried
+/// again before the next start. Whether all were.
+fn release_parts(driver_ep: u64, client: u64, parts: usize, pending: &mut Pending) -> bool {
+    let mut all = true;
+    for badge in (0..parts as u32).map(|part| nacre_blk::part_badge(client, part)) {
+        if !release_session(driver_ep, badge) {
+            pending.push(badge);
+            all = false;
+        }
+    }
+    all
+}
+
 /// Steps 3 and 4 of a restart, for an instance that has ended. With the driver
 /// alive (`driver_ep`): its session is released first, which also means no
 /// request of the dead instance is in flight, then its budget is destroyed (its
@@ -419,12 +456,10 @@ pub fn release_session(driver_ep: u64, badge: u64) -> bool {
 /// capabilities of clients). The file service owns no DMA space of its own.
 fn reap_files_instance(dead: FilesInstance, driver_ep: Option<u64>, pending: &mut Pending) {
     if let Some(driver_ep) = driver_ep {
-        let badge = nacre_blk::client_badge(dead.instance);
-        if !release_session(driver_ep, badge) {
+        if !release_parts(driver_ep, nacre_blk::client_badge(dead.instance), dead.parts, pending) {
             // Kept, and tried again before the next start: the session is still
             // the dead instance's, and would answer its successor's `OPEN` `FULL`.
             println!("root: the driver did not release the dead file service's session; it is tried again before the next start");
-            pending.push(badge);
         }
     }
     let _ = destroy(dead.budget);
@@ -483,6 +518,30 @@ fn fresh_range(sender: Option<u64>, extent: Extent, write: bool) -> Result<u64, 
     }
 }
 
+/// The kernel ranges of the partitions of one volume, in the order the storage
+/// manager handed them out: one at least.
+#[derive(Clone, Copy)]
+pub struct Ranges {
+    slots: [u64; PARTS_MOST],
+    count: usize,
+}
+
+impl Ranges {
+    pub const fn one(range: u64) -> Self {
+        Self { slots: [range, 0, 0, 0], count: 1 }
+    }
+    /// Another, if there is room for it.
+    pub fn push(&mut self, range: u64) -> bool {
+        let Some(place) = self.slots.get_mut(self.count) else { return false };
+        *place = range;
+        self.count += 1;
+        true
+    }
+    pub fn all(&self) -> &[u64] {
+        &self.slots[..self.count]
+    }
+}
+
 /// Everything the supervisor holds beyond the policy.
 struct State<'a> {
     boot: &'a Boot,
@@ -494,9 +553,10 @@ struct State<'a> {
     range_sender: Option<u64>,
     function: Option<u64>,
     events: u64,
-    extent: Extent,
-    /// The range slot given to the current files instance.
-    range: u64,
+    /// Of each partition of the volume; as many are used as there are ranges.
+    extents: [Extent; PARTS_MOST],
+    /// The ranges given to the current files instance.
+    ranges: Ranges,
     latch: Latch,
     /// Whether the disk has a flush, as its driver says (`nacre_supervise::off::flushes`).
     flushes: Option<bool>,
@@ -517,6 +577,10 @@ struct State<'a> {
 }
 
 impl State<'_> {
+    fn extents(&self) -> impl Iterator<Item = Extent> + '_ {
+        self.extents.iter().copied().take(self.ranges.count)
+    }
+
     /// What a driver that has just started says of the disk.
     fn observe(&mut self, info: Option<[u64; 4]>) {
         let has = |flag| info.map(|words| words[3] & flag != 0);
@@ -529,8 +593,8 @@ impl State<'_> {
 pub struct Outcome {
     /// The driver instance that is running, if any (the caller shuts it down).
     pub driver: Option<Driver>,
-    /// The partition's range from the last instance, for the caller to delete.
-    pub range: u64,
+    /// The partitions' ranges from the last instance, for the caller to delete.
+    pub ranges: Ranges,
     /// The driver's endpoint was deleted: nothing can be sent through it.
     pub closed: bool,
 }
@@ -552,12 +616,12 @@ pub fn run(
     driver_ep: u64,
     function: Option<u64>,
     first: Driver,
-    range: u64,
+    ranges: Ranges,
     terminal: &Cell<Option<Terminal>>,
 ) -> (Result<(), &'static str>, Outcome) {
     let events = match create_notification(BUDGET) {
         Ok(events) => events,
-        Err(_) => return (Err("could not make a notification"), Outcome { driver: Some(first), range, closed: false }),
+        Err(_) => return (Err("could not make a notification"), Outcome { driver: Some(first), ranges, closed: false }),
     };
     let mut st = State {
         boot,
@@ -567,8 +631,8 @@ pub fn run(
         range_sender: derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).ok(),
         function,
         events,
-        extent: Extent { start: 0, blocks: 0, write: false },
-        range,
+        extents: [Extent { start: 0, blocks: 0, write: false }; PARTS_MOST],
+        ranges,
         latch: Latch::new(),
         flushes: None,
         pending: Pending::new(),
@@ -596,7 +660,7 @@ pub fn run(
     if let Some(cap) = st.rewire_cap.take() {
         let _ = delete(cap);
     }
-    (result, Outcome { driver: st.driver.take(), range: st.range, closed: st.closed })
+    (result, Outcome { driver: st.driver.take(), ranges: st.ranges, closed: st.closed })
 }
 
 /// Waits for the instance of the driver in `st` to say it serves, or end.
@@ -627,14 +691,13 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // the file service under its own and `bound` a second under another. Root
     // released them when `bound` ended; whatever it could not is let go again
     // here. The file service's instances are clients of their own badges.
-    for badge in nacre_blk::FIRST_START_BADGES {
+    let first_parts = (1..st.ranges.count as u32).map(|part| nacre_blk::part_badge(nacre_blk::FIRST_FILES_BADGE, part));
+    for badge in nacre_blk::FIRST_START_BADGES.into_iter().chain(first_parts) {
         if !release_session(driver_ep, badge) {
             println!("root: the driver did not release the first start's session; it is tried again before each start");
             st.pending.push(badge);
         }
     }
-    let info = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
-    st.extent = Extent { start: info.start, blocks: info.blocks, write: info.write };
     // Whether the first instance takes writes: a refusal is sticky for the
     // boot, and no answer counts as a refusal (the latch fails closed).
     st.observe(driver_info(driver_ep));
@@ -643,21 +706,29 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // goes by, and not a right of the capability: a copy with fewer rights is
     // the same range. So a range of its own is derived, and if that fails none
     // is handed out.
-    if info.write && !st.latch.write_right(info.write) {
-        println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
-        let read = user::range_derive(st.range, info.start, info.blocks, 0)
-            .map_err(|_| "could not make a range that takes no writes")?;
-        let _ = delete(st.range);
-        st.range = read;
+    let (mut writes, mut told) = (true, false);
+    for (slot, extent) in st.ranges.slots.iter_mut().zip(&mut st.extents).take(st.ranges.count) {
+        let info = user::range_info(*slot).map_err(|_| "could not look at the partition's range")?;
+        if info.write && !st.latch.write_right(info.write) {
+            if !told {
+                println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
+                told = true;
+            }
+            let read = user::range_derive(*slot, info.start, info.blocks, 0)
+                .map_err(|_| "could not make a range that takes no writes")?;
+            let _ = delete(*slot);
+            *slot = read;
+        }
+        // What the kernel says of the range that is handed out, which is what the
+        // shell and every later range go by.
+        let handed = user::range_info(*slot).map_err(|_| "could not look at the partition's range")?;
+        if handed.write && !st.latch.write_right(info.write) {
+            return Err("the partition's range still takes writes");
+        }
+        *extent = Extent { start: info.start, blocks: info.blocks, write: handed.write };
+        writes &= handed.write;
     }
-    // What the kernel says of the range that is handed out, which is what the
-    // shell and every later range go by.
-    let handed = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
-    if handed.write && !st.latch.write_right(info.write) {
-        return Err("the partition's range still takes writes");
-    }
-    st.extent.write = handed.write;
-    if super::SHELL_SAYS.load(Relaxed) != 0 && !handed.write {
+    if super::SHELL_SAYS.load(Relaxed) != 0 && !writes {
         super::SHELL_SAYS.fetch_or(user::link::shell::READ_ONLY, Relaxed);
     }
     let driver_domain = st.driver.as_ref().map(|d| d.domain).ok_or("no driver")?;
@@ -831,18 +902,17 @@ fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
             println!("root: {left} sessions at the driver are still not released");
         }
     }
-    // The partition it may read and write, whichever is less of the partition's and what the driver and the boot allow.
-    let badge = nacre_blk::client_badge(instance);
-    let bound = pin_session(driver_ep, badge, st.extent.start, st.extent.blocks, st.latch.write_right(st.extent.write));
-    let started = if bound {
-        start_files_instance(st.boot, st.files_ep, st.driver_ep, st.range, st.events, instance, &mut st.pending)
+    // The partitions it may read and write, whichever is less of the partition's and what the driver and the boot allow.
+    let client = nacre_blk::client_badge(instance);
+    let started = if pin_parts(st, client) {
+        start_files_instance(st.boot, st.files_ep, st.driver_ep, &st.ranges, st.events, instance, &mut st.pending)
     } else {
         None
     };
     // A pin whose start did not happen (or whose answer was late) is taken back, so that failed starts do not fill the
     // driver's table; what cannot be released now is tried again before the next start.
-    if started.is_none() && !release_session(driver_ep, badge) {
-        st.pending.push(badge);
+    if started.is_none() {
+        release_parts(driver_ep, client, st.ranges.count, &mut st.pending);
     }
     started
 }
@@ -1035,13 +1105,25 @@ fn rewire_files(st: &State<'_>, driver_instance: u32) -> bool {
     if st.files.as_ref().is_none_or(|f| ended(f.domain)) {
         return false;
     }
-    // The service's capability may be read, nothing more. Whether the range
+    // The service's capabilities may be read, nothing more. Whether a range
     // takes writes is the range's own field (`fresh_range`).
-    let Ok(range) = derive(st.range, READ, 0) else { return false };
+    let mut given = [0u16; PARTS_MOST];
+    let mut count = 0;
+    for &range in st.ranges.all() {
+        let Ok(range) = derive(range, READ, 0) else { break };
+        given[count] = range as u16;
+        count += 1;
+    }
     let words = [u64::from(st.latch.is_set()), u64::from(driver_instance), 0, 0];
-    let message = Message::new(nacre_files::proto::op::REWIRE, words).with_capabilities(&[range as u16], false);
-    let answer = call(cap, &message, 0, clock().saturating_add(nacre_files::attach::REWIRE_ANSWER_NS));
-    let _ = delete(range);
+    let answer = if count == st.ranges.count {
+        let message = Message::new(nacre_files::proto::op::REWIRE, words).with_capabilities(&given[..count], false);
+        call(cap, &message, 0, clock().saturating_add(nacre_files::attach::REWIRE_ANSWER_NS))
+    } else {
+        Err(user::Error::Full)
+    };
+    for &range in &given[..count] {
+        let _ = delete(u64::from(range));
+    }
     matches!(answer, Ok(a) if a.label == nacre_files::proto::status::OK)
 }
 
@@ -1149,10 +1231,18 @@ fn driver_died(
                 if st.latch.is_set() && !before {
                     println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
                 }
-                // A range from the new instance: the old one went with the old budget.
-                let _ = delete(st.range);
-                match fresh_range(st.range_sender, st.extent, st.latch.write_right(st.extent.write)) {
-                    Ok(range) => st.range = range,
+                // Ranges from the new instance: the old ones went with the old budget.
+                let mut fresh = Ok(());
+                for (slot, extent) in st.ranges.slots.iter_mut().zip(&st.extents).take(st.ranges.count) {
+                    let _ = delete(*slot);
+                    *slot = u64::from(user::NO_SLOT);
+                    match fresh_range(st.range_sender, *extent, st.latch.write_right(extent.write)) {
+                        Ok(range) => *slot = range,
+                        Err(why) => fresh = Err(why),
+                    }
+                }
+                match fresh {
+                    Ok(()) => {}
                     Err(why) => {
                         println!("root: {why}");
                         // Nothing for the file service to run on: the pair is
@@ -1188,7 +1278,7 @@ fn driver_died(
                         restart_files(st, policy, action, Cause::Driver, restarts, given_up);
                         return;
                     }
-                    if st.rewire == Rewire::On && st.files.as_ref().is_some_and(|f| pin_session(st.driver_ep, nacre_blk::client_badge(f.instance), st.extent.start, st.extent.blocks, st.latch.write_right(st.extent.write))) && rewire_files(st, instance) {
+                    if st.rewire == Rewire::On && st.files.as_ref().is_some_and(|f| pin_parts(st, nacre_blk::client_badge(f.instance))) && rewire_files(st, instance) {
                         policy.rewired(FILES);
                         println!("root: files rewired (driver instance {instance})");
                         return;

@@ -15,7 +15,10 @@ off, tables freed, the function checked detached with no windows, as in R5)
 **while `files` runs**, starts the new instance, takes its `INFO` into the
 write latch, asks it for a fresh range, and sends `files` `REWIRE` (op 33, only
 on the badge `proto::REWIRE_BADGE`, which only root holds) with a copy of that
-range. `files` keeps its process, its sessions, its handles, its derived
+range. A volume of several partitions (`docs/design-strands.md`) has a session and a range for
+each: the one `REWIRE` brings all the ranges, in the order of the first start, and `files` takes
+all or none. Steps 1 to 4 are done for each, 5 once for the drive.
+`files` keeps its process, its sessions, its handles, its derived
 grants and its clients; it:
 
 1. checks the range (`range_info`: the same block count as the pool's; no write
