@@ -1,7 +1,8 @@
 //! Ranges from a table built the same way as `gpt/tests/read.rs`.
 
 use nacre_gpt::{crc32, ESP};
-use nacre_store::{admit, choose, derive, may_look, partitions, place, Error, Partition, Range, LOOK_MOST_NS, LOOK_NS, NACRE_POOL};
+use nacre_store::{admit, choose, derive, may_look, others_of, partitions, place, same_volume, Error, Partition, Range};
+use nacre_store::{INFO_NACRE, INFO_OTHERS_SHIFT, LOOK_MOST_NS, LOOK_NS, NACRE_POOL, PARTS_MOST};
 
 #[test]
 fn a_table_hands_out_one_writable_range_and_skips_a_hidden_one() {
@@ -166,4 +167,43 @@ fn a_disk_with_no_pool_type_hands_out_no_pool() {
     let chosen = choose(&found, &mut unasked);
     assert_eq!(chosen.pool, None);
     assert!(!chosen.alone);
+}
+
+/// The partitions of one volume are handed out together, the one that was taken
+/// first; another volume's, one without a label and another type's never are, and
+/// of more than a volume may have the last are left out and counted.
+#[test]
+fn every_partition_of_the_volume_that_was_taken_is_handed_out_and_no_other() {
+    let found = [
+        part(NACRE_POOL, 10, true),
+        part(NACRE_POOL, 20, true),
+        part(ESP, 30, true),
+        part(NACRE_POOL, 40, true),
+        part(NACRE_POOL, 50, false),
+        part([9; 16], 60, true),
+    ];
+    let starts = |ranges: &[Range]| ranges.iter().map(|range| range.start).collect::<Vec<_>>();
+    let volume = |range: Range| match range.start {
+        10 | 40 | 50 => Some(1),
+        20 => Some(2),
+        30 | 60 => panic!("a partition of another type was read"),
+        _ => None,
+    };
+    let of = |start: usize| same_volume(&found, found[start].range, &mut { volume });
+    let (parts, left_out) = of(3);
+    assert_eq!((starts(&parts), left_out), (vec![40, 10, 50], 0));
+    assert!(!parts[2].write);
+    let (parts, left_out) = of(1);
+    assert_eq!((starts(&parts), left_out), (vec![20], 0));
+    // One that is alone is not read, and one without a label has no others.
+    let (parts, _) = same_volume(&found[1..3], found[1].range, &mut |_| -> Option<u8> { panic!("read") });
+    assert_eq!(starts(&parts), [20]);
+    let (parts, _) = same_volume(&found, found[0].range, &mut |_| None::<u8>);
+    assert_eq!(starts(&parts), [10]);
+    let many: Vec<Partition> = (0..PARTS_MOST as u64 + 2).map(|n| part(NACRE_POOL, 10 * n, true)).collect();
+    let (parts, left_out) = same_volume(&many, many[5].range, &mut |_| Some(1));
+    assert_eq!((starts(&parts), left_out), (vec![50, 0, 10, 20], 2));
+    for others in 0..PARTS_MOST {
+        assert_eq!(others_of((others as u64) << INFO_OTHERS_SHIFT | INFO_NACRE), others);
+    }
 }

@@ -73,6 +73,41 @@ pub fn choose<H: Ord>(found: &[Partition], holds: &mut dyn FnMut(Range) -> H) ->
     Chosen { esp, pool: Some(best.1), alone: false }
 }
 
+/// The most partitions of one volume that are handed out (`nacre_fs`'s
+/// `PARTS_MOST`; `store` asserts they agree).
+pub const PARTS_MOST: usize = 4;
+
+/// Where the flags word of the storage manager's `INFO` answer has how many
+/// partitions of the volume there are beside the one that was asked about.
+pub const INFO_OTHERS_SHIFT: u32 = 33;
+
+/// How many others the flags word of an `INFO` answer says there are.
+pub const fn others_of(flags: u64) -> usize {
+    (flags >> INFO_OTHERS_SHIFT & 7) as usize
+}
+
+/// The partitions that say they are of the same volume as `pool`, that one
+/// first and the others as the table has them. Only those of the type
+/// [`NACRE_POOL`] are looked at, and only where there are two or more. `volume`
+/// says which volume's label a partition has; one without is nobody's. Whether
+/// they fit together is not decided here. Of more than [`PARTS_MOST`] the last
+/// are left out, and the second answer is how many.
+pub fn same_volume<V: PartialEq>(found: &[Partition], pool: Range, volume: &mut dyn FnMut(Range) -> Option<V>) -> (Vec<Range>, usize) {
+    let mut parts = alloc::vec![pool];
+    let mut left_out = 0;
+    let others: Vec<Range> = found.iter().filter(|p| p.type_guid == NACRE_POOL && p.range != pool).map(|p| p.range).collect();
+    if others.is_empty() {
+        return (parts, 0);
+    }
+    let Some(own) = volume(pool) else { return (parts, 0) };
+    for other in others {
+        if volume(other).is_some_and(|its| its == own) {
+            if parts.len() < PARTS_MOST { parts.push(other) } else { left_out += 1 }
+        }
+    }
+    (parts, left_out)
+}
+
 /// What looking at all partitions of the type [`NACRE_POOL`] may take, shared
 /// equally between them: some milliseconds do, but a drive may take seconds
 /// over each bad block.
