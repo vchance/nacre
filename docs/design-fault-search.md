@@ -1,6 +1,7 @@
 # Design: who can answer a fault, without reading every table (step K3)
 
-Status: proposed 2027-01-02, third version, no code. Step K3 of
+Status: reviewed 2027-01-02, third version, no code; the priority rules of section 6
+are still open. Step K3 of
 `docs/plan-more-programs.md`; its conditions are in section 6 there. The limits
 go up (K5, K7) only if this holds. Section 11 says what the first version had
 wrong.
@@ -118,7 +119,9 @@ more.
 
 Ending comes before delivering because what a lost domain had received ends with
 it. A fault handed to one of its threads and then lost would end the faulting
-thread; today that depends on the numbers of the threads.
+thread; today that depends on the numbers of the threads. One way to it is left: a
+domain that is ended for want of a usable handler (5.2) may have been handed a fault
+earlier in the same hold.
 
 ### 5.1 Moving lost faults
 
@@ -175,7 +178,8 @@ counted nowhere. The same result without a search for each fault:
   after.
 
 `A` is seldom needed. The search knows in which order the domains joined. If `d` is
-`able`, or what receives at the own handler joined before `d`, the answer is there.
+`able`, or what receives at the own handler joined before `d`, and where a receiver
+waits the holder of its reply object did too, the answer is there.
 It is also there if only one handler is open and no waiting receiver there is of
 the kind below.
 
@@ -190,8 +194,11 @@ still marked stays so.
 - It is better than today where the other handler is usable: nobody is ended.
 - It is worse in one state: no other handler is usable, and the holder is stuck on
   a fault that could have moved to another handler. Today that saves both.
-- Only the domain that receives a program's faults can bring that about, by moving
-  its own reply object away. It may end the program in any case, by its answer.
+- Only a domain that may receive at that handler's endpoint can bring that about, by
+  moving its own reply object away: `RECEIVE` takes both from the caller's table, and
+  nothing but a `MOVE` from there takes the reply object out. Each such domain may
+  take the fault and end the program in any case, by its answer. Region faults do
+  not come this way, so a pager gains nothing by it.
 - The other way is to search again after such a delivery. An unlucky chain of
   them has no bound below the number of receivers, and nobody to carry on, as no
   domain was ended.
@@ -201,8 +208,8 @@ one by one, each to its own handler if that can answer without it. The order is
 domain by domain, that of the fault just taken first, and not by thread. Only that
 the one taken comes first is promised.
 
-Cost: **3T + (D/2) log2 D + 2D²**: the rows built and turned again, two tests for
-each fault, and for each domain one search and at most D bits taken away. The last
+Cost: **5T + (D/2) log2 D + 2D²**: the rows built and turned again, four tests for
+each fault (who receives and who holds, for two handlers), and for each domain one search and at most D bits taken away. The last
 part is for a state where every domain is stuck and its threads have two handlers.
 
 ## 6. Who does the next hold
@@ -278,7 +285,7 @@ Steps of `settle` alone, at most:
 |---|---|---|---|---|
 | A call while a fault waits at a handler that does not receive | S | 112 | 320 | 511 |
 | One that ends a domain | S + 3T + D(D - 1)/2 | 424 | 2 528 | 3 292 |
-| One that delivers, at worst | 7T + D log2 D + D + D(D - 1)/2 + 2D² | 1 160 | 11 104 | 12 441 |
+| One that delivers, at worst | 9T + D log2 D + D + D(D - 1)/2 + 2D² | 1 288 | 11 232 | 12 951 |
 
 | | Now, 16 / 64 | After |
 |---|---|---|
@@ -356,8 +363,7 @@ worst hold of the kernel away.
 
 ## 10. Questions
 
-Answered in review on 2027-01-02, by the session that coordinates the plan; the
-fourth under a condition.
+Answered in review on 2027-01-02, by the session that coordinates the plan.
 
 1. **Is a search in one hold accepted, though it grows with the count?** Yes, at
    today's sizes. The numbers at 64 / 255 go to the owner with K5, counted and
@@ -371,14 +377,13 @@ fourth under a condition.
    again. Without it, a handler would
    be taken only if a receiver of it joined `good` before the fault's own domain
    did. That is always safe and costs no search, and the third row would be about
-   4 200 at 64 / 255. But in rare rings a fault would go to the domain's handler
+   4 800 at 64 / 255. But in rare rings a fault would go to the domain's handler
    although the thread's own could have answered, which `docs/faults.md` says it
    does not. The usual case costs nothing either way (5.2).
 4. **A receiver whose reply object another domain holds** (5.2): does such a handler
-   count only if that holder is good without the fault? Yes, if review confirms that
-   only the domain that handles the faults can make that state; with a test of it,
-   and a line in `docs/faults.md` and the changelog. If not, it stays as today, and
-   the cost of that is worked out first.
+   count only if that holder is good without the fault? Yes, as only a domain that may
+   receive the fault can make that state, which review confirmed. The third pull
+   request brings a test of it, and a line in `docs/faults.md` and the changelog.
 
 ## 11. What the first version had wrong
 
