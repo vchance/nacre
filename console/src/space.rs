@@ -24,7 +24,7 @@ pub const RUNS: usize = 8;
 pub const PROGRAMS: usize = 8;
 /// The names kept of a folder, and the changes kept of a run.
 pub const ROWS: usize = 32;
-/// The things kept of what a program holds, and the folders of a run.
+/// The things kept of what a program holds.
 pub const HOLDS: usize = 8;
 /// The bytes kept of a name as it is shown, without its quotes.
 pub const LABEL: usize = 56;
@@ -243,7 +243,11 @@ struct Row {
     mark: Option<(Did, u32)>,
 }
 
-/// The first names of a folder or of a run's changes, and how many more.
+impl Row {
+    const NONE: Row = Row { label: Label::EMPTY, folder: false, mark: None };
+}
+
+/// The first names of a folder, and how many more.
 #[derive(Clone, Copy, Debug)]
 pub struct Names {
     rows: [Row; ROWS],
@@ -253,8 +257,7 @@ pub struct Names {
 
 impl Names {
     pub const fn new() -> Names {
-        const ROW: Row = Row { label: Label::EMPTY, folder: false, mark: None };
-        Names { rows: [ROW; ROWS], count: 0, more: More::NONE }
+        Names { rows: [Row::NONE; ROWS], count: 0, more: More::NONE }
     }
 
     /// The next name; after [`ROWS`] of them they are only counted.
@@ -280,6 +283,27 @@ impl Names {
 
     fn is_empty(&self) -> bool {
         self.count == 0 && self.more.is_none()
+    }
+
+    fn list(&self) -> List<'_> {
+        List { rows: &self.rows[..self.count], of: None, count: self.count, more: self.more }
+    }
+}
+
+/// The names to write down one slab: `count` of `rows`, and how many more.
+struct List<'a> {
+    rows: &'a [Row],
+    /// Only those that are of this slab, and which each row is of.
+    of: Option<(u8, &'a [u8])>,
+    count: usize,
+    more: More,
+}
+
+impl<'a> List<'a> {
+    fn iter(&self) -> impl Iterator<Item = &'a Row> + use<'a> {
+        let of = self.of;
+        let here = move |n: usize| of.is_none_or(|(slab, all)| all.get(n) == Some(&slab));
+        self.rows.iter().enumerate().filter(move |(n, _)| here(*n)).map(|(_, row)| row)
     }
 }
 
@@ -314,12 +338,29 @@ struct Slab {
 struct Run {
     number: u32,
     program: Label,
-    /// The slabs it lies on, the first `lies` of them.
-    on: [u64; HOLDS],
-    lies: usize,
-    changes: Names,
+    /// The first changes, `kept` of them, and by its place the slab that each
+    /// is in.
+    rows: [Row; ROWS],
+    of: [u8; ROWS],
+    kept: usize,
+    /// All its changes in each slab, kept or not. It lies on those where there
+    /// are any.
+    total: [usize; SLABS],
+    /// There are changes that were not looked at, in whatever folder.
+    unfinished: bool,
     /// Something else may have written there too.
     others: bool,
+}
+
+impl Run {
+    /// What it changed in the slab at `index`, and nothing of another slab's.
+    fn list(&self, index: usize) -> List<'_> {
+        let (slab, of) = (index as u8, &self.of[..self.kept]);
+        let count = of.iter().filter(|&&one| one == slab).count();
+        let total = self.total.get(index).copied().unwrap_or(0);
+        let more = More { least: total.saturating_sub(count), exact: !self.unfinished };
+        List { rows: &self.rows[..self.kept], of: Some((slab, of)), count, more }
+    }
 }
 
 /// How a program holds a thing.
@@ -333,8 +374,6 @@ pub enum How {
 struct Hold {
     path: Label,
     how: How,
-    /// The slab it is, or is in.
-    slab: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -344,6 +383,10 @@ struct Program {
     holds: [Option<Hold>; HOLDS],
     count: usize,
     more: usize,
+    /// The most it may do in each slab, by all it holds there, kept or not.
+    threads: [Option<How>; SLABS],
+    /// The things it holds that are in no slab.
+    elsewhere: usize,
 }
 
 /// All that is shown. Some tens of KiB: kept in a static or on the heap, not
@@ -413,7 +456,11 @@ impl Space {
 
     /// A folder, as the slab `id`, which is always the same for one path. One
     /// that is there already is not added again; after [`SLABS`] of them they
-    /// are only counted. Whether it is there now.
+    /// are only counted, and which they were is not kept: the caller names
+    /// each of those once. Whether it is there now.
+    ///
+    /// All slabs come before the runs and the programs, which are kept by
+    /// where they lie.
     pub fn slab(&mut self, id: u64, path: &str) -> bool {
         if self.index_of(id).is_some() {
             return true;
@@ -443,18 +490,49 @@ impl Space {
         }
     }
 
-    /// A run that has ended, the oldest first. It lies on the slabs `on`, of
-    /// which [`HOLDS`] are kept. False if there are [`RUNS`] already.
-    pub fn run(&mut self, number: u32, program: &[u8], on: &[u64], changes: Names, others: bool) -> bool {
+    /// A run that has ended, the oldest first; `others` if something else may
+    /// have written there too. False if there are [`RUNS`] already.
+    pub fn run(&mut self, number: u32, program: &[u8], others: bool) -> bool {
         let Some(run) = self.runs.get_mut(self.run_count) else {
             return false;
         };
-        let lies = on.len().min(HOLDS);
-        let mut slabs = [0; HOLDS];
-        slabs[..lies].copy_from_slice(&on[..lies]);
-        *run = Some(Run { number, program: Label::name(program), on: slabs, lies, changes, others });
+        *run = Some(Run {
+            number,
+            program: Label::name(program),
+            rows: [Row::NONE; ROWS],
+            of: [0; ROWS],
+            kept: 0,
+            total: [0; SLABS],
+            unfinished: false,
+            others,
+        });
         self.run_count += 1;
         true
+    }
+
+    /// The run added last changed `name` in the slab `slab`, and so lies on
+    /// it. The first [`ROWS`] of a run are kept, the others counted for each
+    /// slab. What is in no slab is not shown.
+    pub fn changed(&mut self, slab: u64, name: &[u8], folder: bool, did: Did) {
+        let Some(index) = self.index_of(slab) else {
+            return;
+        };
+        let Some(run) = self.run_count.checked_sub(1).and_then(|last| self.runs[last].as_mut()) else {
+            return;
+        };
+        run.total[index] = run.total[index].saturating_add(1);
+        if let Some(row) = run.rows.get_mut(run.kept) {
+            *row = Row { label: Label::name(name), folder, mark: Some((did, run.number)) };
+            run.of[run.kept] = index as u8;
+            run.kept += 1;
+        }
+    }
+
+    /// The run added last made changes that were not looked at.
+    pub fn run_unfinished(&mut self) {
+        if let Some(run) = self.run_count.checked_sub(1).and_then(|last| self.runs[last].as_mut()) {
+            run.unfinished = true;
+        }
     }
 
     /// A running program. False if there are [`PROGRAMS`] already.
@@ -462,20 +540,35 @@ impl Space {
         let Some(program) = self.programs.get_mut(self.program_count) else {
             return false;
         };
-        *program = Some(Program { number, name: Label::name(name), holds: [None; HOLDS], count: 0, more: 0 });
+        *program = Some(Program {
+            number,
+            name: Label::name(name),
+            holds: [None; HOLDS],
+            count: 0,
+            more: 0,
+            threads: [None; SLABS],
+            elsewhere: 0,
+        });
         self.program_count += 1;
         true
     }
 
     /// The program added last holds `path`, which is the slab `slab` or is in
-    /// it; what is past [`HOLDS`] is counted.
+    /// it. What is past [`HOLDS`] is counted, and has its thread all the same;
+    /// what is in no slab has none, and is counted too.
     pub fn holds(&mut self, path: &str, how: How, slab: u64) {
+        let index = self.index_of(slab);
         let Some(program) = self.program_count.checked_sub(1).and_then(|last| self.programs[last].as_mut()) else {
             return;
         };
+        match index {
+            Some(index) if how == How::Change => program.threads[index] = Some(How::Change),
+            Some(index) => program.threads[index] = program.threads[index].or(Some(How::Read)),
+            None => program.elsewhere += 1,
+        }
         match program.holds.get_mut(program.count) {
             Some(hold) => {
-                *hold = Some(Hold { path: Label::path(path.as_bytes()), how, slab });
+                *hold = Some(Hold { path: Label::path(path.as_bytes()), how });
                 program.count += 1;
             }
             None => program.more += 1,
@@ -492,7 +585,8 @@ impl Space {
 
     /// The runs that lie on slab `id`, the oldest first.
     fn panes(&self, id: u64) -> impl DoubleEndedIterator<Item = &Run> {
-        self.runs.iter().flatten().filter(move |run| run.on[..run.lies].contains(&id))
+        let index = self.index_of(id);
+        self.runs.iter().flatten().filter(move |run| index.is_some_and(|index| run.total[index] != 0))
     }
 
     /// Where the arrows start.
@@ -585,6 +679,9 @@ impl Space {
                 let _ = write!(out, "folder ");
                 slab.path.write(out, NAME);
                 match self.panes(id).count() {
+                    0 if self.runs.iter().flatten().any(|run| run.unfinished) => {
+                        write!(out, ": no change is known; of some runs not all changes are")
+                    }
                     0 => write!(out, ": no remembered run changed it"),
                     1 => write!(out, ": one remembered run changed it"),
                     runs => write!(out, ": {runs} remembered runs changed it"),
@@ -597,7 +694,7 @@ impl Space {
                 let _ = write!(out, "run {} of program ", run.number);
                 run.program.write(out, NAME);
                 let others = if run.others { "; something else may have written there too" } else { "" };
-                write!(out, "{others}; the command changes {} lists all", run.number)
+                write!(out, "{others}; the command changes {} lists more", run.number)
             }
             Some(At::Program(number)) => {
                 let Some(program) = self.programs.iter().flatten().find(|p| p.number == number) else {
@@ -605,10 +702,14 @@ impl Space {
                 };
                 let _ = write!(out, "program {} ", program.number);
                 program.name.write(out, NAME);
-                match program.count + program.more {
+                let _ = match program.count + program.more {
                     0 => write!(out, " runs and was handed no folder"),
                     1 => write!(out, " runs and holds one thing; the command access lists it"),
                     n => write!(out, " runs and holds {n} things; the command access lists them"),
+                };
+                match program.elsewhere {
+                    0 => Ok(()),
+                    n => write!(out, "; {n} in folders not shown"),
                 }
             }
         };
@@ -849,13 +950,13 @@ impl Pen<'_, '_> {
     }
 
     /// Writes `names` down `r`, as many as fit, and how many do not.
-    fn list(&mut self, r: Rect, names: &Names, with_run: bool) {
+    fn list(&mut self, r: Rect, names: List<'_>, with_run: bool) {
         let high = self.high();
         let lines = r.height / high;
         let all = names.count <= lines && names.more.is_none();
         let fit = if all { names.count } else { lines.saturating_sub(1).min(names.count) };
         let at = |n: usize| Rect { y: r.y + n * high, height: high, ..r };
-        for (n, row) in names.rows[..fit].iter().enumerate() {
+        for (n, row) in names.iter().take(fit).enumerate() {
             self.row(at(n), row, with_run);
         }
         if !all && lines > 0 {
@@ -885,7 +986,7 @@ pub fn draw(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, dot: usize) 
     if !more.is_none() {
         let _ = write!(line, " ");
         more.write(&mut line);
-        let _ = write!(line, ": the command files lists them");
+        let _ = write!(line, " not shown");
     }
     let wide = width.saturating_sub(16 * dot);
     pen.write(8 * dot, 4 * dot, wide, &line, WORDS);
@@ -946,9 +1047,8 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     let under = pen.high();
     let rest = Rect { y: inner.y + under, height: inner.height.saturating_sub(under), ..inner };
     let words = match (chosen, &slab.listing) {
-        (Some((_, run)), _) if run.changes.is_empty() => "nothing is known of it",
         (Some((_, run)), _) => {
-            pen.list(rest, &run.changes, false);
+            pen.list(rest, run.list(index), false);
             ""
         }
         (None, Listing::Waiting) => "reading",
@@ -956,7 +1056,7 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
         (None, Listing::Refused) => "cannot be read",
         (None, Listing::There(names)) if names.is_empty() => "empty",
         (None, Listing::There(names)) => {
-            pen.list(rest, names, true);
+            pen.list(rest, names.list(), true);
             ""
         }
     };
@@ -1001,15 +1101,14 @@ fn draw_threads(pen: &mut Pen<'_, '_>, space: &Space, program: &Program, places:
     let block = places.program(index);
     let lane = block.y.saturating_sub((GAP - 4 - index * LANE) * dot);
     let from = block.x + 12 * dot;
-    for hold in program.holds.iter().flatten() {
-        let Some(slab) = space.index_of(hold.slab).filter(|&slab| slab < places.shown) else {
-            continue;
-        };
+    for (slab, how) in program.threads.iter().enumerate().take(places.shown) {
         // A thing handed over twice, or two things in one folder, are one
         // thread: thick if any of them may be changed.
-        let change = program.holds.iter().flatten().any(|h| h.slab == hold.slab && h.how == How::Change);
-        let thick = if change { 3 * dot } else { dot };
-        let body = places.stack(slab, space.panes(hold.slab).count()).body;
+        let (Some(how), Some(id)) = (how, space.slab_at(slab).map(|slab| slab.id)) else {
+            continue;
+        };
+        let thick = if *how == How::Change { 3 * dot } else { dot };
+        let body = places.stack(slab, space.panes(id).count()).body;
         let across = places.slab(slab).x.saturating_sub((GAP - 2 - index * LANE) * dot);
         let to = (body.y + body.height).saturating_sub((SIDE + 4 + index * LANE) * dot);
         let (left, right) = (from.min(across), from.max(across));

@@ -26,9 +26,10 @@ fn made(slabs: usize, runs: &[Vec<u64>], programs: usize) -> Space {
         space.slab(n as u64, &format!("folder-{n}"));
     }
     for (n, on) in runs.iter().enumerate() {
-        let mut changes = Names::new();
-        changes.add(b"a", false, Some((Did::Made, n as u32 + 1)));
-        space.run(n as u32 + 1, b"edit", on, changes, false);
+        space.run(n as u32 + 1, b"edit", false);
+        for &slab in on {
+            space.changed(slab, b"a", false, Did::Made);
+        }
     }
     for n in 0..programs {
         space.program(n as u32 + 100, b"lua");
@@ -102,7 +103,7 @@ fn a_thousand_folders_and_a_hundred_thousand_files_are_counted() {
     assert_eq!(Places::of(&space, 1920, 854, 2).shown, SLABS);
     // No more than the shell remembers and runs.
     for n in 0..RUNS as u32 + 3 {
-        assert_eq!(space.run(n, b"p", &[0], Names::new(), false), n < RUNS as u32);
+        assert_eq!(space.run(n, b"p", false), n < RUNS as u32);
     }
     for n in 0..PROGRAMS as u32 + 3 {
         assert_eq!(space.program(n, b"p"), n < PROGRAMS as u32);
@@ -150,6 +151,70 @@ fn up_from_a_slab_is_its_newest_pane() {
     assert_eq!(go(At::Slab(0), Arrow::Right), At::Slab(1));
     assert_eq!(go(At::Slab(1), Arrow::Down), At::Program(100));
     assert_eq!(go(At::Program(100), Arrow::Up), At::Slab(0));
+}
+
+#[test]
+fn a_run_lies_on_every_folder_it_changed() {
+    let all: Vec<u64> = (0..SLABS as u64).collect();
+    let space = made(SLABS, &[all.clone()], 0);
+    for id in all {
+        assert!(said(&space, At::Slab(id)).ends_with(": one remembered run changed it"), "{id}");
+    }
+    // Also where the change itself is past what is kept of a run.
+    let mut space = made(2, &[vec![0; ROWS + 5]], 0);
+    assert!(said(&space, At::Slab(1)).ends_with(": no remembered run changed it"));
+    space.changed(1, b"late", false, Did::Made);
+    assert!(said(&space, At::Slab(1)).ends_with(": one remembered run changed it"));
+    // Where not every change was looked at, none is not said.
+    let mut space = made(2, &[vec![0]], 0);
+    space.run_unfinished();
+    assert!(said(&space, At::Slab(1)).ends_with(": no change is known; of some runs not all changes are"));
+}
+
+/// The picture of `space` with the person at `at`, and that of one slab in it.
+fn pictured(space: &Space, at: At, slab: usize) -> Vec<u32> {
+    let (width, height) = (1280, 688);
+    let mut pixels = vec![0; width * height];
+    draw(&mut Canvas::new(&mut pixels, width, height, Layout::Bgr).unwrap(), space, Some(at), 1);
+    let part = Places::of(space, width, height, 1).slab(slab);
+    (part.y..part.y + part.height).flat_map(|y| pixels[y * width + part.x..][..part.width].to_vec()).collect()
+}
+
+#[test]
+fn a_pane_shows_what_was_changed_in_its_own_folder() {
+    // One run on two folders: what it did in the other is nowhere on this one.
+    let of = |there: &[&str]| {
+        let mut space = made(2, &[], 0);
+        space.run(1, b"edit", false);
+        space.changed(0, b"here", false, Did::Made);
+        there.iter().for_each(|name| space.changed(1, name.as_bytes(), false, Did::Removed));
+        space
+    };
+    let (one, two) = (of(&["there"]), of(&["else", "where"]));
+    let pane = |slab| At::Pane { slab, run: 1 };
+    assert!(pictured(&one, pane(0), 0) == pictured(&two, pane(0), 0));
+    assert!(pictured(&one, pane(1), 1) != pictured(&two, pane(1), 1));
+}
+
+#[test]
+fn what_a_program_may_change_is_known_past_what_is_kept() {
+    let of = |last| {
+        let mut space = made(1, &[], 0);
+        space.program(7, b"lua");
+        (0..12).for_each(|_| space.holds("folder-0/a", How::Read, 0));
+        space.holds("folder-0/b", last, 0);
+        space
+    };
+    let drawn = |space: &Space| {
+        let mut pixels = vec![0; 1280 * 688];
+        draw(&mut Canvas::new(&mut pixels, 1280, 688, Layout::Bgr).unwrap(), space, None, 1);
+        pixels
+    };
+    // Its thread is a thick one.
+    assert!(drawn(&of(How::Read)) != drawn(&of(How::Change)));
+    let mut space = of(How::Read);
+    space.holds("far", How::Read, 99);
+    assert!(said(&space, At::Program(7)).ends_with("holds 14 things; the command access lists them; 1 in folders not shown"));
 }
 
 #[test]

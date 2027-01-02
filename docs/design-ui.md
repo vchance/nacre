@@ -1160,7 +1160,7 @@ for a person to look at.
 |---|---|---|
 | The space is a window of the shell's, which `desk` puts together (2.1) | **The shell hands its picture straight to the console**, as `desk` hands in its own, and gets its keys through a ring of events as a window does. Only the shell's own capability at the console (badge 0) may do either | `desk` has no part in the space and can falsify nothing there; the space works while `desk` hangs. If the shell's drawing stands still for 2 s the console goes to the text and says so |
 | Programs as small live pictures (R1, 3.3) | A block with the program's number, its name and what it holds | Nothing that a program drew is ever in the space |
-| The picture has the screen's size | The console enlarges it by a whole number: half of the font's scale where that is whole, else 1 (`console::space::enlarged`, one constant). On the laptop it is 1920 pixels wide, about 7 MiB, and enlarged twice; up to 2879 pixels wide it is the screen's own size | A quarter of the pixels to blend, which is the cost that is not yet measured. Lines are half a dot of the font wide there, so panes and threads stay fine |
+| The picture has the screen's size | The console enlarges it by a whole number: half of the font's scale where that is whole, else 1 (`console::space::enlarged`, one constant). On the laptop it is 1920 pixels wide, about 7 MiB, and enlarged twice; up to 3839 pixels wide it is the screen's own size, which just below that is about 32 MiB | A quarter of the pixels to blend, which is the cost that is not yet measured. Lines are half a dot of the font wide there, so panes and threads stay fine |
 | Ctrl-] goes to the space (4.4) | **From the text to the windows if there are any, else to the space; from the windows to the space; from the space back to the windows, or to the text if there are none.** Ctrl-\\ ends at the text, as ever. Where a program has the terminal Ctrl-] first takes it back, as today | One key goes round, and the line always says where it leads |
 | Ctrl-] stops a command of the shell's, as Ctrl-C does | While such a command works, Ctrl-] on the screen's keyboard only changes what is seen; Ctrl-C and Ctrl-\\ stop it, and the line says so. A waiting question is still answered "no". Desktop kernels only; the serial port is as it was | Else nobody could look at the space during a long `undo` |
 | A slab is a folder that was handed over since the start (R4) | Those first, then the pool's top folders: **12 at most**, and how many more there are | The space would be empty at first |
@@ -1170,13 +1170,15 @@ for a person to look at.
 escaped, as in the console's line; where a name is cut, the dots that say so are outside the quotes.
 
 **Limits.** 12 slabs, 8 panes, 8 programs, 32 names of a folder and 32 changes of a run, 8 things a program holds: whatever the volume is. The
-rest is counted and said, and where the counting stopped early it says "at least". What a run changed is kept from the look the shell already
+rest is counted and said, for a run's changes folder by folder, and where the counting stopped early it says "at least". A run has a pane on every
+slab it is known to have changed, and the pane shows what it did in that folder alone. What a run changed is kept from the look the shell already
 takes when it ends, so panes cost no request.
 
 **Memory.** The picture comes out of the shell's budget, which also pays for the programs it starts
 (`filesystem-service.md`, "The shell's memory"). On a machine with 256 MiB that budget is 16 MiB, and the picture of a 1280x800 screen takes
-3.7 MiB of it: about two programs of 2 MiB fewer. On a larger screen such a machine would give half of its budget or more; there the picture is
-to be made with one pixel a dot of the font, which is 2 MiB at most.
+3.7 MiB of it: about two programs of 2 MiB fewer. Where the picture would take more than half of the budget, it is to be made with one pixel a
+dot of the font: 2 MiB for 1920x1080, 3.9 MiB for 2560x1600. Where that is still more than half (a screen just under 1920 wide, whose font has
+one pixel a dot already), there is no space, and the line says that the memory does not suffice. (Part 3; not built yet.)
 
 **Threads.** The shell's two come out of the kernel's 64: the shares, with what is kept for a restart, go from 58 to 60 in `full-desk` and from
 61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up

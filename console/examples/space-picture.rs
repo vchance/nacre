@@ -56,16 +56,18 @@ fn few() -> Space {
     space.listing(4, Listing::There(names(&[plain("bank.txt"), plain("landlord.txt"), plain("school.txt")])));
     space.listing(5, Listing::There(Names::new()));
     space.listing(6, Listing::There(names(&[folder("2024"), folder("2025"), folder("2026"), plain("cover.jpg")])));
-    space.run(12, b"edit", &[1], names(&[("garden.txt", false, Some((Did::Changed, 12)))]), false);
-    let scans = ["2026-001.pdf", "2026-002.pdf", "2026-003.pdf"].map(|name| (name, false, Some((Did::Renamed, 13))));
-    space.run(13, b"rename", &[2], names(&scans), false);
-    let tidied = [
-        ("2027/january.txt", false, Some((Did::Changed, 14))),
-        ("shopping.txt", false, Some((Did::Made, 14))),
-        ("old list.txt", false, Some((Did::Removed, 14))),
-    ];
-    space.run(14, b"tidy.lua", &[1], names(&tidied), true);
-    space.run(15, b"edit", &[1], names(&[("ideas.txt", false, Some((Did::Changed, 15)))]), false);
+    space.run(12, b"edit", false);
+    space.changed(1, b"garden.txt", false, Did::Changed);
+    space.run(13, b"rename", false);
+    for name in ["2026-001.pdf", "2026-002.pdf", "2026-003.pdf"] {
+        space.changed(2, name.as_bytes(), false, Did::Renamed);
+    }
+    space.run(14, b"tidy.lua", true);
+    space.changed(1, b"2027", true, Did::Inside);
+    space.changed(1, b"shopping.txt", false, Did::Made);
+    space.changed(1, b"old list.txt", false, Did::Removed);
+    space.run(15, b"edit", false);
+    space.changed(1, b"ideas.txt", false, Did::Changed);
     space.program(16, b"edit");
     space.holds("notes", How::Change, 1);
     space.program(17, b"report.lua");
@@ -89,8 +91,9 @@ fn many() -> Space {
         space.listing(id, if id == 5 { Listing::Silent } else { Listing::There(all) });
     }
     for run in 0..8 {
-        let made = names(&[("file 1.txt", false, Some((Did::Changed, run + 90)))]);
-        space.run(run + 90, b"edit", &[0, u64::from(run) + 1], made, false);
+        space.run(run + 90, b"edit", false);
+        space.changed(0, b"file 1.txt", false, Did::Changed);
+        space.changed(u64::from(run) + 1, b"file 2.txt", false, Did::Made);
     }
     for n in 0..8 {
         space.program(n + 101, b"program");
