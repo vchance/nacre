@@ -713,13 +713,19 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Deletes the capability in `slot` of domain `d`, if there is one, as far
     /// as `allowance` lets it: it is being deleted from now on, mappings that
-    /// stand in the way are removed while the allowance lasts, and then it is
-    /// removed. True if it is gone (or there was none).
+    /// stand in the way are removed while the allowance lasts, what was derived
+    /// from it is handed to its parent, `Global::drop_step` of it a hold, and
+    /// then it is removed. True if it is gone (or there was none).
     pub(super) fn delete_within(&mut self, d: usize, slot: usize, allowance: &mut Allowance) -> bool {
         if self.tables[d].peek(slot).is_none() {
             return true;
         }
         if !self.unblock_within(d, slot, allowance) {
+            return false;
+        }
+        // Nothing more is derived from it: what is left gets fewer.
+        let (_, left) = self.g.tree.shed_children(slot_place(d, slot), self.g.drop_step.1);
+        if left {
             return false;
         }
         self.delete_finish(d, slot);
