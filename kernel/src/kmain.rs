@@ -269,10 +269,11 @@ mod programs {
     /// shell, the screen program, the disk and the files. No network and no
     /// USB.
     #[cfg(feature = "full-desk")]
-    pub const IMAGES: [(&str, &[u8]); 9] = [
+    pub const IMAGES: [(&str, &[u8]); 10] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("desk", program!("desk")),
+        ("term", program!("term")),
         ("demo", program!("demo")),
         // A program with a window, to see the desktop with.
         ("panes", program!("panes")),

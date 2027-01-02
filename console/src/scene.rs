@@ -6,7 +6,8 @@ use crate::draw::{Canvas, Rect, still};
 use crate::window;
 
 const GROUND: u32 = 0x0e_2a30;
-const FRAME: u32 = 0x35_7a85;
+/// The frame of a window, and the strip over the shell's pane.
+pub const FRAME: u32 = 0x35_7a85;
 const BARE: u32 = 0x00_0000;
 const WORDS: u32 = 0xe8_f4f2;
 /// The frame of the window that has the keys, which the console draws.
@@ -60,10 +61,12 @@ pub fn compose(
         still(canvas);
         return;
     }
-    let (width, height) = canvas.size();
+    let (width, area) = canvas.size();
     let scale = font::scale(width);
     canvas.clip(clip);
     canvas.fill(clip, GROUND);
+    // The tiles are above the shell's pane, which the console draws.
+    let height = window::tiles_height(width, area, crate::bar::height(width));
     let mut buffer = [0; RUN];
     for (index, &title) in titles.iter().enumerate() {
         let outer = window::outer(width, height, titles.len(), index);

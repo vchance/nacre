@@ -2,13 +2,13 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 42] = [
+const PROGRAMS: [&str; 43] = [
     "msitest",
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
     "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound", "nvme",
     "vnet", "igb", "net", "netcheck", "xhci", "usbdisk", "usbkbd",
-    "usbread", "usbnet", "startcheck", "desk", "panes",
+    "usbread", "usbnet", "startcheck", "desk", "panes", "term",
 ];
 
 const PIE: &str = "-Crelocation-model=pic\x1f-Clink-arg=-pie\x1f-Clink-arg=--no-dynamic-linker\x1f-Clink-arg=--apply-dynamic-relocs";

@@ -227,7 +227,12 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
     /// Moves the view a page, which is a line less than the screen so that
     /// one stays in sight, but no further than the history goes.
     pub fn scroll(&mut self, way: Scroll) {
-        let page = self.rows.saturating_sub(1).max(1);
+        self.scroll_of(way, self.rows);
+    }
+
+    /// As [`Terminal::scroll`], where only `rows` lines of the view are shown.
+    pub fn scroll_of(&mut self, way: Scroll, rows: usize) {
+        let page = rows.saturating_sub(1).max(1);
         let before = self.back;
         self.back = match way {
             Scroll::Up => (self.back + page).min(self.kept),
@@ -280,6 +285,19 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         if self.back > 0 {
             self.back = (self.back + 1).min(self.kept);
         }
+    }
+
+    /// What the copy chord takes: the nearest line above the cursor's that is
+    /// not blank, without the blanks that end it; empty if there is none.
+    pub fn last_line(&self) -> &[u8] {
+        let (_, row) = self.cursor();
+        for row in (0..row).rev() {
+            let line = self.line(row);
+            if let Some(end) = line.iter().rposition(|&b| b != BLANK) {
+                return &line[..=end];
+            }
+        }
+        &[]
     }
 
     pub fn size(&self) -> (usize, usize) {

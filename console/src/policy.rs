@@ -231,7 +231,7 @@ impl<'a> Policy<'a> {
                 writes |= 1 << n;
             }
         }
-        Some(Launch { program, arguments, mem: self.memory, reads, writes, space: self.space, libs, output: None, input: None, bare: false, window: self.window })
+        Some(Launch { program, arguments, mem: self.memory, reads, writes, space: self.space, libs, output: None, input: None, bare: false, window: self.window, term: false })
     }
 }
 

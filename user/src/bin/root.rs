@@ -233,6 +233,8 @@ const SHARES: &[(&str, [u8; 3])] = &[
     ("console", [1, 3, 0]),
     // The screen program of a desktop (docs/design-ui.md 6.2).
     ("desk", [1, 3, 0]),
+    // The text windows' program (docs/design-ui.md 5.3).
+    ("term", [1, 2, 0]),
     // Itself, two programs of its own and the TLS helper, each with the default share.
     ("shell", SHELL_USB),
     ("block", [1, 3, 1]),
@@ -279,7 +281,7 @@ const ROOT_OWN: [u8; 3] = [1, 3, 0];
 const TOP: &[&str] = &["console", "files", "netroot"];
 /// The same in a desktop kernel (`full-desk`), which has no network and no
 /// USB and has the screen program (docs/design-ui.md 6.3, D13).
-const TOP_DESKTOP: &[&str] = &["console", "files", "desk"];
+const TOP_DESKTOP: &[&str] = &["console", "files", "desk", "term"];
 /// The disk drivers root starts and restarts, of which one runs at a time.
 const DISK_DRIVERS: &[&str] = &["block", "nvme"];
 
@@ -1150,6 +1152,11 @@ static DESKTOP: AtomicBool = AtomicBool::new(false);
 /// The screen program's endpoint as the shell is given it; 0 where there is
 /// none.
 static DESK_SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// And `term`'s.
+static TERM_SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// What `term` has beside the pictures of its windows, which together are at
+/// most a screen's: its terminals and logs of eight windows, and page tables.
+const TERM_PAGES: usize = 1024;
 
 /// The serial port: its registers or ports, its interrupt line and the first
 /// port (0 for registers).
@@ -1279,6 +1286,10 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
         DESKTOP.store(true, Relaxed);
         if let Err(what) = start_desk(boot, service, frames, keys, argument) {
             println!("root: no screen program: {what}");
+        } else if !boot.image("term").is_empty()
+            && let Err(what) = start_term(boot, argument)
+        {
+            println!("root: no text windows: {what}");
         }
     }
     // The console holds its own; a kernel that goes on to serve a disk needs
@@ -1323,6 +1334,25 @@ fn start_desk(
     delete(endpoint).map_err(|_| "could not delete")?;
     if started.is_some() {
         DESK_SERVICE.store(calls, Relaxed);
+    } else {
+        delete(calls).map_err(|_| "could not delete")?;
+    }
+    delete(started.ok_or("could not start it")?).map_err(|_| "could not delete")
+}
+
+/// Starts `term` (docs/design-ui.md 5.3): it is given its endpoint and
+/// nothing else. It reaches a window only by what the shell hands it.
+fn start_term(boot: &Boot, screen: user::link::console::Argument) -> Result<(), &'static str> {
+    let width = screen.width.min(screen.stride);
+    let picture = width * screen.height * 4;
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let calls = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability")?;
+    let capabilities = [give(endpoint, user::link::term::SERVICE, RECEIVE, 0)];
+    let scale = font::scale(screen.width);
+    let started = start(boot, "term", scale, &capabilities, picture.div_ceil(4096) + TERM_PAGES);
+    delete(endpoint).map_err(|_| "could not delete")?;
+    if started.is_some() {
+        TERM_SERVICE.store(calls, Relaxed);
     } else {
         delete(calls).map_err(|_| "could not delete")?;
     }
@@ -1398,6 +1428,12 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
             count += 1;
         }
     }
+    let term = TERM_SERVICE.load(Relaxed);
+    if term != 0 {
+        capabilities[count] = give(term, user::link::shell::TERM, SEND | GRANT, 0);
+        argument |= user::link::shell::WITH_TERM;
+        count += 1;
+    }
     if let Some(stick) = terminal.stick {
         capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
         argument |= user::link::shell::WITH_STICK;
@@ -1411,7 +1447,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "desk", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "desk", "term", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -1420,8 +1456,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // Its commands on files and the network go deeper than most programs do.
     let shell = start_parent(boot, "shell", argument, &capabilities[..count], shell_pages)
         .ok_or("no shell")?;
-    let desk = (desk != 0).then_some(desk);
-    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy, desk].into_iter().flatten() {
+    let (desk, term) = ((desk != 0).then_some(desk), (term != 0).then_some(term));
+    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy, desk, term].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log`, `tls` and `time` are the shell's alone from here.

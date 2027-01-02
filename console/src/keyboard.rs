@@ -15,6 +15,9 @@ pub enum Chord {
     /// Alt-Tab, and with Shift.
     Next,
     Before,
+    /// Alt-C and Alt-V.
+    Copy,
+    Paste,
 }
 
 /// What one scan code stands for: bytes, or a scroll, or a chord, or nothing.
@@ -78,6 +81,8 @@ const CONTROL: u8 = 0x1d;
 const CAPS_LOCK: u8 = 0x3a;
 const ALT: u8 = 0x38;
 const TAB: u8 = 0x0f;
+const KEY_C: u8 = 0x2e;
+const KEY_V: u8 = 0x2f;
 
 /// The modifiers held and what a prefix said of the next code.
 #[derive(Clone, Copy, Debug, Default)]
@@ -192,10 +197,18 @@ impl Keyboard {
                 _ => Keys::default(),
             };
         }
-        if self.chords && key == TAB && (self.alt[0] || self.alt[1]) {
+        if self.chords && (self.alt[0] || self.alt[1]) {
             let shift = self.shift[0] || self.shift[1];
-            let chord = if shift { Chord::Before } else { Chord::Next };
-            return Keys { chord: Some(chord), ..Keys::default() };
+            let chord = match key {
+                TAB if shift => Some(Chord::Before),
+                TAB => Some(Chord::Next),
+                KEY_C => Some(Chord::Copy),
+                KEY_V => Some(Chord::Paste),
+                _ => None,
+            };
+            if chord.is_some() {
+                return Keys { chord, ..Keys::default() };
+            }
         }
         match key {
             0x01 => return Keys::one(0x1b),

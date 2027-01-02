@@ -88,9 +88,12 @@ a compiled WebAssembly component (.cwasm, told by its content) is run by
 ";
 
 /// Where there is a desktop (docs/design-ui.md).
-const DESKTOP_HELP: &str = "run --window <program> [args]  with a window and no console; it runs beside
-                     the shell. Ctrl-] goes to the windows, Ctrl-\\ back,
-                     Alt-Tab to the next window
+const DESKTOP_HELP: &str = "run --window <program> [args]  with a window of its own drawing and no console
+run --term <program> [args]    with its console in a window; so is every program
+                     typed in the shell's pane among the windows
+                     Both run beside the shell. Ctrl-] goes to the windows,
+                     Ctrl-\\ back; Alt-Tab to the next, and the shell's pane;
+                     Alt-C copies the last line, Alt-V pastes it
 ";
 
 /// And with files too: the list of who may use which shared library
@@ -338,12 +341,14 @@ pub struct Launch<'a> {
     pub bare: bool,
     /// `--window`: one window, on a desktop (docs/design-ui.md 2.6), and no console.
     pub window: bool,
+    /// `--term`: its console is a window of its own, which `term` shows.
+    pub term: bool,
 }
 
 impl Launch<'_> {
     /// Whether nothing is said beyond the program and its arguments: the start a remembered policy is used for.
     pub fn plain(&self) -> bool {
-        self.mem.is_none() && self.reads[0].is_none() && self.libs[0].is_none() && self.space.is_none() && self.output.is_none() && self.input.is_none() && !self.bare && !self.window
+        self.mem.is_none() && self.reads[0].is_none() && self.libs[0].is_none() && self.space.is_none() && self.output.is_none() && self.input.is_none() && !self.bare && !self.window && !self.term
     }
 
     pub fn is_file(&self) -> bool {
@@ -559,7 +564,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let (mut writes, mut mebibytes) = (0u8, None);
     let (mut policy, mut vars) = (None, [None; VARS]);
     let (mut output, mut input) = (None, None);
-    let (mut bare, mut window) = (false, false);
+    let (mut bare, mut window, mut term) = (false, false, false);
     let mut program = words.needed()?;
     while program.starts_with("--") {
         match program {
@@ -605,7 +610,8 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 input = Some(path);
             }
             "--bare" if !bare => bare = true,
-            "--window" if !window => window = true,
+            "--window" if !window && !term => window = true,
+            "--term" if !window && !term => term = true,
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
@@ -646,7 +652,7 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     while words.name()?.is_some() {}
     if policy.is_some() || vars[0].is_some() {
         // What was accepted would not be what is in the file.
-        let alone = !bare && !window && mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
+        let alone = !bare && !window && !term && mem.is_none() && reads[0].is_none() && libs[0].is_none() && mebibytes.is_none() && output.is_none() && input.is_none() && is_path(program);
         let policy = policy.filter(|_| alone).ok_or(ParseError::Policy)?;
         return Ok(Command::Policy(Asked { policy, vars, program, arguments, look: false, allow: false }));
     }
@@ -657,8 +663,8 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     if (output.is_some() || input.is_some()) && !is_path(program) {
         return Err(ParseError::Output);
     }
-    Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() || window {
-        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input, bare, window })
+    Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() || window || term {
+        Command::Launch(Launch { program, arguments, mem, reads, writes, space: mebibytes, libs, output, input, bare, window, term })
     } else {
         Command::Run(program)
     })

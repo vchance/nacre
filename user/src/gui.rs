@@ -18,6 +18,7 @@ pub fn to_message(m: &protocol::Message, caps: [Option<u64>; 2]) -> Message {
     let message = Message::new(m.info as u32, m.words);
     match caps {
         [Some(a), Some(b)] if m.caps == 2 => message.with_capabilities(&[a as u16, b as u16], false),
+        [Some(a), None] if m.caps == 1 => message.with_capabilities(&[a as u16], false),
         _ => message,
     }
 }
@@ -67,8 +68,9 @@ pub struct Window {
     width: usize,
     height: usize,
     layout: Layout,
-    /// The picture's memory.
+    /// The picture's memory, and the page of events'.
     picture: Option<u64>,
+    page: Option<u64>,
     events: Receiver,
 }
 
@@ -98,6 +100,7 @@ impl Window {
             height: 0,
             layout: Layout::Bgr,
             picture: None,
+            page: None,
             events: Receiver::default(),
         };
         window.ring()?;
@@ -109,6 +112,7 @@ impl Window {
     /// Hands the console the page of events.
     fn ring(&mut self) -> Result<(), &'static str> {
         let memory = allocate(1).map_err(|_| "no memory for the events")?;
+        self.page = Some(memory);
         let mapped = map(memory, EVENTS_AT.part(self.place * PAGE, PAGE)).is_ok();
         let page = derive(memory, READ | WRITE, 0);
         let note = derive(self.note, SIGNAL, events_bit(self.place));
@@ -194,6 +198,29 @@ impl Window {
     pub fn canvas(&mut self) -> Option<Canvas<'_>> {
         let (width, height, layout) = (self.width, self.height, self.layout);
         Canvas::new(self.pixels(), width, height, layout)
+    }
+
+    /// The picture's pixels, its width and height, and how the screen keeps a
+    /// colour.
+    pub fn surface(&mut self) -> (&mut [u32], usize, usize, Layout) {
+        let (width, height, layout) = (self.width, self.height, self.layout);
+        (self.pixels(), width, height, layout)
+    }
+
+    /// Says `rect` changed, and does not wait for it to be on the screen:
+    /// false if the screen program does not answer.
+    pub fn post(&mut self, rect: Rect) -> bool {
+        ask(self.desk, Request::Show(rect), [None, None], clock().saturating_add(PATIENCE)) == Some(Reply::Done)
+    }
+
+    /// Lets go of the window's memory. The window itself stays on the screen
+    /// until the shell takes it off.
+    pub fn discard(mut self) {
+        let _ = ask(self.desk, Request::Bare, [None, None], clock().saturating_add(PATIENCE));
+        // Deleting what memory was mapped through takes the mapping.
+        for memory in [self.picture.take(), self.page.take()].into_iter().flatten() {
+            let _ = delete(memory);
+        }
     }
 
     /// Says `rect` changed, and waits until that is on the screen, or a

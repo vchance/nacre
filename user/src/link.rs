@@ -248,6 +248,13 @@ pub mod desk {
         }
     }
 }
+/// `term`'s: its endpoint, which the shell calls and lends to text programs,
+/// badged with their window's number. It is started with the pixels a dot of
+/// the font takes.
+pub mod term {
+    pub const SERVICE: u64 = 0;
+}
+
 /// The shell's and what it runs.
 pub mod shell {
     /// The shell's console, where `root` puts it: slot 1, the boot
@@ -320,6 +327,9 @@ pub mod shell {
     /// The screen program's endpoint, unbadged, with [`WITH_DESK`]: the shell
     /// says which windows there are, and derives each program's badge.
     pub const DESK: u64 = 36;
+    /// The kernel has `term`, and this is its endpoint, unbadged.
+    pub const WITH_TERM: u64 = 1 << 17;
+    pub const TERM: u64 = 37;
     pub const CLOCK: u64 = 35;
     const _: () = assert!(CLOCK < abi::BUDGET_SLOT as u64 + 5 && ENTROPY > OFF_ANSWER);
     /// Where a program the shell runs finds the console it was lent.

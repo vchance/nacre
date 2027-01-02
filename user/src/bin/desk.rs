@@ -114,7 +114,8 @@ impl Desk {
 
     /// The content of window `index`.
     fn content(&self, index: usize) -> Rect {
-        let tile = window::outer(self.width, self.height, self.windows.len(), index);
+        let tiles = window::tiles_height(self.width, self.height, console::bar::height(self.width));
+        let tile = window::outer(self.width, tiles, self.windows.len(), index);
         window::content(tile, font::scale(self.width))
     }
 

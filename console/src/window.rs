@@ -64,6 +64,18 @@ pub enum Request {
     /// The picture is let go of, before another is made: its memory is then
     /// the program's alone.
     Bare,
+    /// The shell's, to `term`: show the text program of window `number` in
+    /// it. The three capabilities are the window's, at the screen program and
+    /// at the console, and the one that says the window is to go.
+    Open { number: u32 },
+    /// The shell's, to `term`: the program of window `number` has ended.
+    Ended { number: u32 },
+    /// The shell's, to the console: was the last line typed into the shell's
+    /// pane among the windows?
+    Where,
+    /// A window's answer to a copy it was asked for: the first `len` bytes of
+    /// the memory are the text.
+    Copied { len: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +100,8 @@ impl Request {
     pub fn caps(&self) -> u8 {
         match self {
             Request::Ring | Request::Picture { .. } => 2,
+            Request::Open { .. } => 3,
+            Request::Copied { .. } => 1,
             _ => 0,
         }
     }
@@ -119,6 +133,19 @@ impl Request {
                 6
             }
             Request::Bare => 7,
+            Request::Open { number } => {
+                words[0] = u64::from(number);
+                8
+            }
+            Request::Ended { number } => {
+                words[0] = u64::from(number);
+                9
+            }
+            Request::Where => 10,
+            Request::Copied { len } => {
+                words[0] = u64::from(len);
+                11
+            }
         };
         Message { info: label(op, 0), words, caps: self.caps() }
     }
@@ -149,6 +176,15 @@ impl Request {
                 Request::Show(r)
             }
             7 if *w == [0; 4] => Request::Bare,
+            op @ (8 | 9 | 11) if high(w[0]) == 0 && w[1..] == [0; 3] => {
+                let value = low(w[0]);
+                match op {
+                    8 => Request::Open { number: value },
+                    9 => Request::Ended { number: value },
+                    _ => Request::Copied { len: value },
+                }
+            }
+            10 if *w == [0; 4] => Request::Where,
             _ => return None,
         };
         (message.caps == request.caps()).then_some(request)
@@ -189,20 +225,23 @@ impl Reply {
     }
 }
 
-/// Which of the two servers is asked.
+/// Which of the servers is asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Server {
     Console,
     Desk,
+    Term,
 }
 
 /// The request, if `badge` may make it of `server`:
 ///
-/// - the shell, with no badge: add and remove;
-/// - a window's badge, at the console: hand over its ring;
+/// - the shell, with no badge: add and remove; ask the console where the last
+///   line was typed; have `term` open a window or say its program ended;
+/// - a window's badge, at the console: hand over its ring, and answer a copy;
 /// - a window's badge, at the screen program: ask its size, hand over its
 ///   picture, say what of it changed, and let it go;
-/// - every other badge: nothing.
+/// - every other badge: nothing. (A text program's badge at `term` is its
+///   window's number, and speaks the console's protocol, not this one.)
 ///
 /// **Only the shell changes the list of windows.** The console and the screen
 /// program each keep one and work the places out from it: a window that could
@@ -211,8 +250,10 @@ pub enum Server {
 pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
     let request = Request::decode(message)?;
     let allowed = match (request, number_of(badge)) {
-        (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0,
-        (Request::Ring, Some(_)) => server == Server::Console,
+        (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0 && server != Server::Term,
+        (Request::Where, None) => badge == 0 && server == Server::Console,
+        (Request::Open { .. } | Request::Ended { .. }, None) => badge == 0 && server == Server::Term,
+        (Request::Ring | Request::Copied { .. }, Some(_)) => server == Server::Console,
         (Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare, Some(_)) => {
             server == Server::Desk
         }
@@ -296,28 +337,48 @@ impl<T> Windows<T> {
         self.list[..self.count].iter().flatten()
     }
 
-    /// Who has the keys after the person's chord for the next window, or with
-    /// `before` for the one before, when `focus` has them now. With nobody
-    /// having them the chord gives them to the first, or the last.
-    pub fn cycled(&self, focus: Option<u32>, before: bool) -> Option<u32> {
+    /// Who has the keys after the person's chord for the next, or with
+    /// `before` for the one before: the windows in their order and then the
+    /// shell's pane. With nobody having them the chord gives them to the
+    /// first window, or to the pane. With no window there is nothing to go
+    /// round.
+    pub fn cycled(&self, focus: Focus, before: bool) -> Focus {
         if self.count == 0 {
-            return None;
+            return Focus::Nobody;
         }
-        let next = match focus.and_then(|number| self.index_of(number)) {
-            Some(at) if before => (at + self.count - 1) % self.count,
-            Some(at) => (at + 1) % self.count,
-            None if before => self.count - 1,
+        // The pane is place `count`.
+        let places = self.count + 1;
+        let at = match focus {
+            Focus::Nobody => None,
+            Focus::Shell => Some(self.count),
+            Focus::Window(number) => self.index_of(number),
+        };
+        let next = match at {
+            Some(at) if before => (at + places - 1) % places,
+            Some(at) => (at + 1) % places,
+            None if before => self.count,
             None => 0,
         };
-        self.at(next).map(|w| w.number)
+        self.at(next).map_or(Focus::Shell, |w| Focus::Window(w.number))
     }
 }
 
+/// Who has the keys among the windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    /// Nobody: what is typed is dropped until the person chooses.
+    #[default]
+    Nobody,
+    /// The shell's pane.
+    Shell,
+    Window(u32),
+}
+
 /// Who has the keys once window `gone` is no longer there. **If it had them,
-/// nobody has**: what the person is still typing was for it, and must not
-/// land in a window nobody chose.
-pub fn focus_without(focus: Option<u32>, gone: u32) -> Option<u32> {
-    focus.filter(|&number| number != gone)
+/// nobody has**, not even the shell: what the person is still typing was for
+/// it, and must not land anywhere nobody chose.
+pub fn focus_without(focus: Focus, gone: u32) -> Focus {
+    if focus == Focus::Window(gone) { Focus::Nobody } else { focus }
 }
 
 /// The shell's places for the programs with windows. A place is taken for one
@@ -363,6 +424,23 @@ pub const fn grid(count: usize) -> (usize, usize) {
         5 | 6 => (3, 2),
         _ => (3, 3),
     }
+}
+
+/// The lines of text of the shell's pane, which lies at the foot of the
+/// picture while there are windows: a third of an area `width` by `height`.
+pub const fn pane_rows(width: usize, height: usize) -> usize {
+    let rows = height / (font::HEIGHT * font::scale(width)) / 3;
+    if rows < 1 { 1 } else { rows }
+}
+
+/// The height of the part above the shell's pane, where the tiles are. The
+/// pane's lines lie on the screen's grid of cells, which begins `above`
+/// pixels over the area (the console's line), and a strip as high as a
+/// frame's edge, over them, says whether the pane has the keys.
+pub const fn tiles_height(width: usize, height: usize, above: usize) -> usize {
+    let cell = font::HEIGHT * font::scale(width);
+    let top = ((above + height) / cell - pane_rows(width, height)) * cell;
+    top.saturating_sub(above + edge(font::scale(width)))
 }
 
 /// The tile of window `index` of `count` in an area `width` by `height`, its
@@ -415,6 +493,8 @@ pub enum Event {
     Resize { width: u32, height: u32 },
     /// Shift with Page Up or Down.
     Scroll { up: bool },
+    /// The person pressed the copy chord: answer with [`Request::Copied`].
+    Copy,
 }
 
 impl Event {
@@ -435,6 +515,7 @@ impl Event {
             Event::Lost => [2, 0, 0, 0, 0],
             Event::Resize { width, height } => [3, width, height, 0, 0],
             Event::Scroll { up } => [4, u32::from(up), 0, 0, 0],
+            Event::Copy => [5, 0, 0, 0, 0],
         }
     }
 
@@ -449,6 +530,7 @@ impl Event {
             2 => Event::Lost,
             3 => Event::Resize { width: words[1], height: words[2] },
             4 => Event::Scroll { up: words[1] != 0 },
+            5 => Event::Copy,
             _ => return None,
         })
     }

@@ -10,7 +10,7 @@ use console::protocol::{Chunk, DESK_BADGE, KEYS_BADGE, Message, WINDOW_BADGE};
 use console::scene::{Title, compose, focus};
 use console::stream::{Lost, Shared, TAIL};
 use console::window::{
-    Event, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
+    Event, Focus, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
     gate, number_of, outer,
 };
 use font::Layout;
@@ -25,6 +25,10 @@ fn all() -> Vec<Request> {
         Request::Picture { width: 640, height: 480 },
         Request::Show(Rect::new(1, 2, 3, 4)),
         Request::Bare,
+        Request::Open { number: 7 },
+        Request::Ended { number: 7 },
+        Request::Where,
+        Request::Copied { len: 12 },
     ]
 }
 
@@ -42,7 +46,7 @@ fn every_request_and_reply_comes_back() {
 fn a_request_with_the_wrong_capabilities_is_none() {
     for request in all() {
         let mut message = request.encode();
-        message.caps = request.caps() ^ 2;
+        message.caps = request.caps() ^ 1;
         assert_eq!(Request::decode(&message), None);
     }
 }
@@ -52,21 +56,25 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
     let own = badge(7);
     let other = badge(8);
     let refused = [1, KEYS_BADGE, DESK_BADGE, WINDOW_BADGE | 1 << 32 | 7, 7];
-    for server in [Server::Console, Server::Desk] {
+    for server in [Server::Console, Server::Desk, Server::Term] {
         for request in all() {
             let message = request.encode();
             let may = |b| gate(server, b, &message).is_some();
             for b in refused {
                 assert!(!may(b), "{request:?} with badge {b:#x}");
             }
-            let shell = matches!(request, Request::Add { .. } | Request::Remove { .. });
+            let shell = match request {
+                Request::Add { .. } | Request::Remove { .. } => server != Server::Term,
+                Request::Where => server == Server::Console,
+                Request::Open { .. } | Request::Ended { .. } => server == Server::Term,
+                _ => false,
+            };
             assert_eq!(may(0), shell, "{request:?}");
             let mine = match request {
-                // Only the shell takes a window off either list.
-                Request::Remove { .. } => false,
-                Request::Ring => server == Server::Console,
+                Request::Ring | Request::Copied { .. } => server == Server::Console,
                 Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare => server == Server::Desk,
-                Request::Add { .. } => false,
+                // Only the shell takes a window off either list.
+                _ => false,
             };
             assert_eq!(may(own), mine, "{request:?}");
             assert_eq!(may(other), mine, "{request:?}");
@@ -208,13 +216,18 @@ fn the_keys_of_a_window_that_went_are_nobodys_until_the_person_chooses() {
         list.add(n, Chunk::take(b"x"), ());
     }
     list.remove(2);
-    assert_eq!(focus_without(Some(2), 2), None, "no neighbour takes them");
-    assert_eq!(focus_without(Some(1), 2), Some(1));
-    assert_eq!(list.cycled(None, false), Some(1));
-    assert_eq!(list.cycled(None, true), Some(3));
-    assert_eq!(list.cycled(Some(3), false), Some(1));
-    assert_eq!(list.cycled(Some(1), true), Some(3));
-    assert_eq!(Windows::<()>::new().cycled(None, false), None);
+    assert_eq!(focus_without(Focus::Window(2), 2), Focus::Nobody, "no neighbour and no shell takes them");
+    assert_eq!(focus_without(Focus::Window(1), 2), Focus::Window(1));
+    assert_eq!(focus_without(Focus::Shell, 2), Focus::Shell);
+    // 1, 3, the shell's pane, and round.
+    let order = [Focus::Window(1), Focus::Window(3), Focus::Shell];
+    for (n, &focus) in order.iter().enumerate() {
+        assert_eq!(list.cycled(focus, false), order[(n + 1) % 3]);
+        assert_eq!(list.cycled(focus, true), order[(n + 2) % 3]);
+    }
+    assert_eq!(list.cycled(Focus::Nobody, false), Focus::Window(1));
+    assert_eq!(list.cycled(Focus::Nobody, true), Focus::Shell);
+    assert_eq!(Windows::<()>::new().cycled(Focus::Shell, false), Focus::Nobody);
 }
 
 /// However many programs are started, a window that is still there keeps its
