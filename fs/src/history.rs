@@ -317,6 +317,7 @@ impl<D: BlockDevice> Fs<D> {
         if self.pool.get(&mut self.st, &k)?.is_some() {
             return Err(Error::Exists);
         }
+        self.room_for_item(true)?;
         self.mutate(|fs| {
             fs.pool.put(&mut fs.st, &k, sequence.to_le_bytes().to_vec())?;
             fs.pool_dirty = true;
@@ -334,6 +335,7 @@ impl<D: BlockDevice> Fs<D> {
         if self.pool.get(&mut self.st, &k)?.is_none() {
             return Err(Error::NotFound);
         }
+        self.room_for_item(false)?;
         self.mutate(|fs| {
             fs.pool.delete(&mut fs.st, &k)?;
             fs.pool_dirty = true;
@@ -539,6 +541,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Sets the volume's retention policy. Durable at the next checkpoint.
     pub fn set_retention(&mut self, policy: Retention) -> Result<(), Error> {
         self.writable()?;
+        self.room_for_item(false)?;
         self.vol.retention = policy;
         self.pool_dirty = true;
         Ok(())
