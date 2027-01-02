@@ -971,8 +971,10 @@ fn a_region_is_not_attached_to_what_a_revoke_has_reached() {
             [c.region, c.a, c.b, lent, 1, 0, 0, 0]
         };
         assert_eq!(c.rig.call8(c.p, call::REGION_ATTACH, args), failed(status::GONE));
-        // The one before is whole.
+        // The one before is whole. Its page goes again, as a region with one
+        // keeps its sources.
         assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+        assert!(matches!(c.rig.call(c.p, call::REGION_UNMAP, [c.region, 0, 1, 0]), Outcome::Reply([status::OK, ..])));
         super::revoke::refused_until_broken_off(&mut c.rig, boss, c.p, &[(call::REGION_ATTACH, args)]);
     }
 }
