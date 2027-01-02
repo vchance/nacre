@@ -29,11 +29,11 @@ fn again(fs: &Fs<MemDevice>) -> Fs<MemDevice> {
     Fs::open(MemDevice::from_image(fs.device().image().to_vec()), OpenOptions::default()).unwrap()
 }
 
-/// An append to a long file of format 2 whose present version is itself not
-/// yet written: making room writes it, and it then has to be copied.
+/// An append to a long file whose present version is itself not yet written:
+/// making room writes it.
 #[test]
 fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
-    let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version: 2, ..options() }).unwrap();
+    let mut fs = Fs::format(MemDevice::new(4096), options()).unwrap();
     let root = fs.root();
     let mut txn = fs.begin();
     let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
@@ -81,7 +81,7 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
 /// later ones can.
 #[test]
 fn removals_go_on_while_history_is_left_to_give_up() {
-    let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { version: 2, ..options() }).unwrap();
+    let mut fs = Fs::format(MemDevice::new(1024), options()).unwrap();
     let root = fs.root();
     let mut names = Vec::new();
     while names.len() < 6000 {
@@ -122,7 +122,7 @@ fn removals_go_on_while_history_is_left_to_give_up() {
 /// fails the pool.
 #[test]
 fn a_commit_is_given_up_only_where_there_is_room() {
-    let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version: 2, ..options() }).unwrap();
+    let mut fs = Fs::format(MemDevice::new(4096), options()).unwrap();
     let mut names = Vec::new();
     while names.len() < 3000 && put(&mut fs, &format!("s{}", names.len()), BLOCK, None).is_ok() {
         names.push(format!("s{}", names.len()));
@@ -337,7 +337,7 @@ fn removals(names: &[String], pinned: bool) -> Vec<Op> {
 fn power_cuts_while_a_small_full_pool_empties() {
     for (blocks, text) in [(280, include_str!("data/full-v1-280.txt")), (300, include_str!("data/full-v1-300.txt"))] {
         let mut old = kept(text, blocks);
-        let mut new = Fs::format(MemDevice::new(blocks as u64), FormatOptions { version: 2, ..options() }).unwrap();
+        let mut new = Fs::format(MemDevice::new(blocks as u64), options()).unwrap();
         let mut n = 0;
         while put(&mut new, &format!("s{n}"), BLOCK, Some(12)).is_ok() {
             n += 1;
@@ -346,11 +346,11 @@ fn power_cuts_while_a_small_full_pool_empties() {
             n += 1;
         }
         new.checkpoint().unwrap();
-        for (version, fs) in [(1, &mut old), (2, &mut new)] {
+        for (writer, fs) in [("an older", &mut old), ("this", &mut new)] {
             let names: Vec<String> = names(fs).into_iter().take(40).collect();
             let image = fs.device().image().to_vec();
             for pinned in [false, true] {
-                cut(&format!("{blocks} blocks, version {version}, pinned {pinned}"), &image, &removals(&names, pinned), pinned);
+                cut(&format!("{blocks} blocks, filled by {writer} writer, pinned {pinned}"), &image, &removals(&names, pinned), pinned);
             }
         }
     }
@@ -360,37 +360,35 @@ fn power_cuts_while_a_small_full_pool_empties() {
 #[test]
 #[ignore]
 fn power_cuts_where_the_oldest_commit_cannot_be_given_up() {
-    for version in [1, 2] {
-        let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { version, ..options() }).unwrap();
-        let root = fs.root();
-        let mut all = Vec::new();
-        while all.len() < 6000 {
-            let name = format!("e{}", all.len());
-            let mut txn = fs.begin();
-            if fs.create_file(&mut txn, &root, &name).is_err() || fs.commit(txn, Durability::Atomic).is_err() {
-                break;
-            }
-            all.push(name);
-            if all.len() % 20 == 0 {
-                fs.checkpoint().unwrap();
-            }
+    let mut fs = Fs::format(MemDevice::new(1024), options()).unwrap();
+    let root = fs.root();
+    let mut all = Vec::new();
+    while all.len() < 6000 {
+        let name = format!("e{}", all.len());
+        let mut txn = fs.begin();
+        if fs.create_file(&mut txn, &root, &name).is_err() || fs.commit(txn, Durability::Atomic).is_err() {
+            break;
         }
-        fs.checkpoint().unwrap();
-        let count = all.len();
-        let order: Vec<String> = (0..count).map(|i| all[i * 7919 % count].clone()).collect();
-        // Past where the removals used to stop.
-        let at = count * 3140 / 6000;
-        for (i, name) in order[..at].iter().enumerate() {
-            let _ = remove(&mut fs, name, Durability::Atomic);
-            if i % 100 == 99 {
-                fs.checkpoint().unwrap();
-            }
+        all.push(name);
+        if all.len() % 20 == 0 {
+            fs.checkpoint().unwrap();
         }
-        fs.checkpoint().unwrap();
-        let image = fs.device().image().to_vec();
-        for pinned in [false, true] {
-            cut(&format!("version {version}, {count} files, pinned {pinned}"), &image, &removals(&order[at..at + 30], pinned), pinned);
+    }
+    fs.checkpoint().unwrap();
+    let count = all.len();
+    let order: Vec<String> = (0..count).map(|i| all[i * 7919 % count].clone()).collect();
+    // Past where the removals used to stop.
+    let at = count * 3140 / 6000;
+    for (i, name) in order[..at].iter().enumerate() {
+        let _ = remove(&mut fs, name, Durability::Atomic);
+        if i % 100 == 99 {
+            fs.checkpoint().unwrap();
         }
+    }
+    fs.checkpoint().unwrap();
+    let image = fs.device().image().to_vec();
+    for pinned in [false, true] {
+        cut(&format!("{count} files, pinned {pinned}"), &image, &removals(&order[at..at + 30], pinned), pinned);
     }
 }
 
@@ -398,34 +396,32 @@ fn power_cuts_where_the_oldest_commit_cannot_be_given_up() {
 #[test]
 #[ignore]
 fn power_cuts_while_room_is_made_for_an_append() {
-    for version in [1, 2] {
-        let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version, ..options() }).unwrap();
-        let root = fs.root();
+    let mut fs = Fs::format(MemDevice::new(4096), options()).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    for _ in 0..60 {
         let mut txn = fs.begin();
-        fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+        let file = fs.lookup(Some(&mut txn), &root, "long").unwrap();
+        let at = fs.stat(Some(&mut txn), &file).unwrap().size;
+        fs.write(&mut txn, &file, at, &pattern(at, 50 * BLOCK)).unwrap();
         fs.commit(txn, Durability::Durable).unwrap();
-        for _ in 0..60 {
-            let mut txn = fs.begin();
-            let file = fs.lookup(Some(&mut txn), &root, "long").unwrap();
-            let at = fs.stat(Some(&mut txn), &file).unwrap().size;
-            fs.write(&mut txn, &file, at, &pattern(at, 50 * BLOCK)).unwrap();
-            fs.commit(txn, Durability::Durable).unwrap();
+    }
+    for n in 0..67 {
+        put(&mut fs, &format!("f{n}"), 4 * BLOCK, None).unwrap();
+    }
+    let image = fs.device().image().to_vec();
+    for pinned in [false, true] {
+        let mut ops = Vec::new();
+        if pinned {
+            ops.push(Op::Pin);
         }
-        for n in 0..67 {
-            put(&mut fs, &format!("f{n}"), 4 * BLOCK, None).unwrap();
+        ops.extend([Op::Append(1, Durability::Atomic), Op::Append(120, Durability::Atomic), Op::Checkpoint]);
+        if pinned {
+            ops.push(Op::Unpin);
         }
-        let image = fs.device().image().to_vec();
-        for pinned in [false, true] {
-            let mut ops = Vec::new();
-            if pinned {
-                ops.push(Op::Pin);
-            }
-            ops.extend([Op::Append(1, Durability::Atomic), Op::Append(120, Durability::Atomic), Op::Checkpoint]);
-            if pinned {
-                ops.push(Op::Unpin);
-            }
-            ops.extend([Op::Append(20, Durability::Durable), Op::Checkpoint]);
-            cut(&format!("version {version}, append, pinned {pinned}"), &image, &ops, pinned);
-        }
+        ops.extend([Op::Append(20, Durability::Durable), Op::Checkpoint]);
+        cut(&format!("append, pinned {pinned}"), &image, &ops, pinned);
     }
 }

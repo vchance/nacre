@@ -1288,7 +1288,6 @@ fn write_stick(o: &Options, disk: &mut Disk, plan: Plan, esp: Vec<u8>) -> Result
         name: o.name.clone(),
         retention: if o.history { Retention::DEFAULT } else { Retention::NONE },
         stamp: stamp(),
-        version: 1,
     };
     let mut fs = Fs::format(device, options).map_err(|e| MakeError::Failed(format!("the pool: {e}")))?;
     fs.set_time(stamp());

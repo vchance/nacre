@@ -2286,9 +2286,10 @@ most eight sessions whose buffers the service pays for, requests as calls,
 no rings, no export, no `MAP` and no cache shaped for mapping; the two
 per-file marks and the retention rules of 12p to 12r came with it
 (`docs/filesystem-service.md`). Mapping's first step moves to FM1.
-The format change 12v.3 and 12v.4 ask for is
-`docs/filesystem-format.md` section 14, accepted 2026-12-17. It is not
-built. Version 1 is unchanged.
+The format change 12v.3 and 12v.4 ask for was format version 2, accepted
+2026-12-17 (`git show 2002ee88:docs/filesystem-format.md`, section 14). No
+program ever made such a pool, and its code was taken out on 2027-01-02, before
+format version 3 (`docs/design-strands.md` 10.2, line 2).
 
 F1 is the test of the whole idea. If the crash harness cannot be made
 exhaustive and clean on F1, stop and rethink before F2, and before any

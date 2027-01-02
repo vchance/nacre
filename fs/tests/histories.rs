@@ -4,7 +4,6 @@
 
 mod common;
 use common::options;
-use nacre_fs::format::VERSION_2;
 use nacre_fs::*;
 
 struct R(u64);
@@ -20,9 +19,9 @@ fn content<D: BlockDevice>(fs: &mut Fs<D>, mut t: Option<&mut Txn>, dir: &Handle
     }
     Ok(())
 }
-fn run(seed: u64, version: u32) -> Result<(), String> {
+fn run(seed: u64) -> Result<(), String> {
     let mut r = R(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut fs = Fs::format(FaultDevice::new(8192), FormatOptions { version, ..options() }).unwrap();
+    let mut fs = Fs::format(FaultDevice::new(8192), options()).unwrap();
     let root = fs.root();
     let mut open: Vec<Txn> = Vec::new();
     for _ in 0..160 {
@@ -121,11 +120,9 @@ fn change(fs: &mut Fs<FaultDevice>, t: &mut Txn, root: &Handle, n: &str, k: u64,
 
 #[test]
 fn only_an_overtaken_transaction_finds_anything_wrong() {
-    for version in [1, VERSION_2] {
-        for seed in 1..=if common::short() { 150 } else { 700 } {
-            if let Err(e) = run(seed, version) {
-                panic!("version {version}, seed {seed}: {e}");
-            }
+    for seed in 1..=if common::short() { 300 } else { 1400 } {
+        if let Err(e) = run(seed) {
+            panic!("seed {seed}: {e}");
         }
     }
 }

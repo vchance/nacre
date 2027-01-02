@@ -62,7 +62,6 @@ DAILY = {
     "fs": ["batches_cut_at_every_extent_last_first", "batches_cut_at_every_extent_rotated",
            "a_write_flush_or_read_that_fails_leaves_the_pool_sound", "every_removal_succeeds_on_a_full_pool",
            "histories_on_full_pools", "an_append_never_fails_the_pool_when_making_room_ends_a_version",
-           "the_items_taken_over_after_a_change_of_metadata_are_admitted",
            "making_room_tries_only_a_few_commits_it_cannot_give_up"],
     "usb": ["a_hub_pulled_at_every_moment", "a_hub_started_again_leaves_no_device_at_the_default_address",
             "a_hub_whose_requests_fail_or_go_unanswered", "hubs_leave_places_for_the_controllers_ports",

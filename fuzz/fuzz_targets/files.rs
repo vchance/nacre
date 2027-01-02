@@ -410,16 +410,12 @@ fn options() -> FormatOptions {
     FormatOptions { pool: *b"file fuzz pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() }
 }
 
-/// A pool as it was formatted, one of each size, in format version 1: the file
-/// service does not serve version 2 (`refuse_version_2`, `open_pool` says
-/// `Version(2)`), so an image of it fuzzed nothing and ended the run at its
-/// first input (`files_damage`, from 2026-12-30).
+/// A pool as it was formatted, one of each size.
 fn image(size: usize) -> &'static [u8] {
     static IMAGES: [OnceLock<Vec<u8>>; 3] = [const { OnceLock::new() }; 3];
     IMAGES[size].get_or_init(|| {
-        let options = FormatOptions { version: 1, ..options() };
         let blocks = [256, 384, 1024][size];
-        let fs = Fs::format(MemDevice::new(blocks), options).unwrap();
+        let fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
         fs.into_device().into_image()
     })
 }

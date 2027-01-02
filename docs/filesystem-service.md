@@ -600,10 +600,10 @@ without the bound can give the commit up, and should then
 make checkpoints until nothing waits: the runs it frees are otherwise the
 service's to take up, 16,384 a checkpoint (tried with 150,000). It happens to a file of very many
 pieces that was removed, once retention has thinned the commits of the
-removal's pieces. Format 2, which no program makes, is not bounded so.
+removal's pieces.
 
 Blocks on their way to reuse are held in memory until a checkpoint writes
-them down. Every road by which they get there, on format 1, and what bounds
+them down. Every road by which they get there, and what bounds
 each:
 
 | Road | Bound |
@@ -617,9 +617,7 @@ each:
 
 Nothing else frees blocks: a rename replaces nothing, the end of a grant or
 session drops transactions that have written nothing to the pool, a name of a
-file that has others frees nothing, and nothing removes a volume. Format 2 has
-roads of its own (the mark set on a file later drops its older content) that
-are not bounded.
+file that has others frees nothing, and nothing removes a volume.
 
 **Others wait while one request is worked on.** The service takes one request
 at a time, so a removal or truncation made in pieces, with the checkpoints
@@ -670,12 +668,7 @@ its runs are mostly made in order, where nothing was to be had. Nothing has been
 near the figures of the table. In a simulated year about 200
 runs came of each MiB of a database written at random in chunks of 4 KiB. Nor the
 list of kept commits (8 bytes and its place each) or each grant's count of what
-it stored. A format 2 pool, which no program makes,
-has every chunk offset of a file collected to cut it. **To solve before any drive
-gets format 2:** giving up history there walks more than the 2 MiB of cached
-nodes hold, and reads them again each time: a history of a file of 10,000
-chunks takes over 13 times as long as with a large cache, and one as long as
-with a small one needs about 12 MiB (format 1: no difference).
+it stored.
 
 A change of the service's own that drops more than 2048 chunks of one file (a
 truncation, a removal) is made in pieces, each a commit: a loss in the middle
