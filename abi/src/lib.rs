@@ -162,7 +162,8 @@ pub mod call {
     /// slot in the window holds a capability when it is delivered, is not
     /// delivered: the sender gets `REFUSED` and the receiver goes on waiting.
     /// `INVALID` if `accept` is more than `MAX_ACCEPT` or the window is not
-    /// all slots (`base + accept` above `SLOTS`).
+    /// all slots (`base + accept` above `SLOTS`). `GONE` if the endpoint is
+    /// destroyed, from the first step of the `DESTROY` on, as for a `SEND`.
     pub const RECEIVE: u64 = 16;
     /// (reply, info, slots, -, m0..m3): answers the caller bound to the reply.
     pub const REPLY: u64 = 17;

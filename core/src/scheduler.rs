@@ -2519,6 +2519,7 @@ impl<H: Host> Scheduler<H> {
             // An answer to a fault is for the general path to read, as is
             // everything about a loan.
             if queue.has_senders()
+                || queue.is_closed()
                 || queue.is_donating()
                 || self.any_loan(i, caller)
                 || self.has_taken(i)
@@ -2707,6 +2708,12 @@ impl<H: Host> Scheduler<H> {
         if state.state() != ReplyState::Idle || self.without_home(who.thread, &queue) {
             return Err(status::INVALID);
         }
+        // Closed while this capability can be used: its `DESTROY` is between
+        // two steps, and may stay there if the thread doing it has ended.
+        // Nothing can be sent here any more.
+        if queue.is_closed() {
+            return Err(status::GONE);
+        }
         self.receive_on(
             held,
             who,
@@ -2859,6 +2866,10 @@ impl<H: Host> Scheduler<H> {
         let mut state = self.reply_object(reply.slot);
         if matches!(state.state(), ReplyState::Armed(_)) || self.without_home(who.thread, &queue) {
             return Err(status::INVALID);
+        }
+        // As for `receive`, and before the answer is given: `REPLY` gives it.
+        if queue.is_closed() {
+            return Err(status::GONE);
         }
         let answer = parcel(held.table(who.domain), true, [info, slots, w0, w1, w2, w3], None, None)?;
         // Not once the answer is given: see `receive_on`.
