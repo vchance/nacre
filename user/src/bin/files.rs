@@ -262,8 +262,9 @@ struct DiskDevice {
     fs_blocks: u64,
     /// Copied into each transfer: the driver checks the bounds against it.
     range: Option<u64>,
-    /// The storage manager said this partition has the Nacre pool type. Set in
-    /// the first start only: the driver never says, and never formats.
+    /// The storage manager said this is the disk's one partition of the Nacre
+    /// pool type. Set in the first start only: the driver never says, and never
+    /// formats.
     nacre: bool,
     /// What the driver said of the disk, and the range of the partition.
     volatile_cache: bool,

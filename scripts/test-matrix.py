@@ -2388,6 +2388,80 @@ def persist_machine():
                 note="one disk over several boots")
 
 
+def two_pools_machine():
+    """`block_machine` on a disk with two partitions of the Nacre type, the
+    empty one first (docs/design-strands.md, stage S0)."""
+    return dict(block_machine(), name="x86-virtio-blk-two-pools", runner=run_two_pools,
+                note="an empty Nacre partition in front of the volume")
+
+
+def run_two_pools(machine, name, log, timeout):
+    """The volume is made while its partition is the disk's only one of the
+    type. Then an empty one appears in front of it: the volume is still the one
+    that is opened. At last both are empty: neither is formatted."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    size = POOL_SECTORS * 512
+    front, volume = POOL_FIRST, POOL_FIRST + POOL_SECTORS
+    sectors = volume + POOL_SECTORS + 2048
+    texts, problems = [], []
+
+    def table(with_front):
+        parts = [(ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi")]
+        if with_front:
+            parts.append((NACRE_TYPE, bytes([0x24]) * 16, front, front + POOL_SECTORS - 1, 0, "empty"))
+        parts.append((NACRE_TYPE, bytes([0x23]) * 16, volume, volume + POOL_SECTORS - 1, 0, "data"))
+        with open(disk, "r+b") as f:
+            for at, data in gpt_blocks(sectors, parts):
+                f.seek(at)
+                f.write(data)
+
+    def content(first):
+        with open(disk, "rb") as f:
+            f.seek(first * 512)
+            return f.read(size)
+
+    def boot(step, check):
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        problems.extend(f"{step}: {p}" for p in check(text))
+        if content(front).count(0) != size:
+            problems.append(f"{step}: the empty partition was written")
+
+    def pool_check(boots):
+        # `host_check` reads the partition where the other machines have it.
+        image = disk + ".volume"
+        with open(image, "wb") as f:
+            f.write(bytes(front * 512) + content(volume))
+        found = host_check(image, boots)
+        os.remove(image)
+        return found
+
+    with open(disk, "wb") as f:
+        f.truncate(sectors * 512)
+        f.seek(34 * 512)
+        f.write(fat_esp(b"boot-a"))
+    table(False)
+    boot("the volume alone", lambda text: check_block(text, 1) + pool_check(1))
+    table(True)
+    boot("an empty partition in front", lambda text: check_block(text, 2) + pool_check(2) + expect_lines(text, (
+        "store: 2 partitions of the Nacre pool type: none of them is formatted",
+        "store: partition 2 holds no volume: left alone",
+        "store: partition 3 holds a volume: taken",
+    )))
+    with open(disk, "r+b") as f:
+        f.seek(volume * 512)
+        f.write(bytes(size))
+    boot("two empty partitions", lambda text: check_refused(text, "store: partition 2 holds no volume: taken") + expect_lines(text, (
+        "store: partition 3 holds no volume: left alone",
+        "files: refusing the data partition: it holds no pool, and it is not to be formatted this way",
+    )))
+    if content(volume).count(0) != size:
+        problems.append("two empty partitions: the second one was written")
+    os.remove(disk)
+    return "".join(texts), problems
+
+
 def crash_machine():
     """`block_machine` on a disk of its own, killed among durable writes and
     booted again (docs/design-files-on-disk.md section 6.1)."""
@@ -22867,6 +22941,7 @@ def main():
         flush_doubt_machine(),
         ramdisk_machine(),
         persist_machine(),
+        two_pools_machine(),
         crash_machine(),
         shell_files_machine(),
         desk_machine(),

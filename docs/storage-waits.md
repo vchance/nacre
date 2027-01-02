@@ -38,7 +38,11 @@ by a retire). `clients_outwait_the_driver` (`nacre-nvme`) and
 
 Root waits twice `DRIVER_CALL_WAIT_NS` for `store`'s partition discovery: the
 first failed call ends discovery, so one call at its longest plus the time to
-give up bounds it.
+give up bounds it. With two or more Nacre partitions it also looks at what
+they hold (`docs/storage.md`). There a bad block does not end it, so the looking has a
+time of its own (`nacre_store::may_look`): 20 s shared equally between the partitions
+(`LOOK_NS`), and no read begun more than 40 s after the first (`LOOK_MOST_NS`): 40 + 45 = 85 s
+with one call at its longest. What was found by then counts.
 
 A vectored call (`docs/design-storage-perf.md` section 9) has up to 16
 requests in flight. On NVMe one 30 s transfer budget covers the whole call (33 s
