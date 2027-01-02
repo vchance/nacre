@@ -661,6 +661,7 @@ fn a_pull_with_everything_under_way() {
 
 #[test]
 fn a_pull_at_any_step_of_a_recovery_in_the_engine() {
+    let cancels = |p: &Post| matches!(p, Post::Cancel { .. });
     // While the cancels go.
     for cancelled in 0..3 {
         let mut rig = ax_rig();

@@ -196,7 +196,8 @@ fn blocks_that_end_at_a_packet_boundary() {
     for packets in 1..=ncm::BLOCK_MAX / 1024 {
         let mut block = device_block(0, &[frame(60, packets as u8)]);
         block.resize(packets * 1024, 0);
-        block[8..10].copy_from_slice(&(block.len() as u16).to_le_bytes());
+        let length = block.len() as u16;
+        block[8..10].copy_from_slice(&length.to_le_bytes());
         assert_eq!(frames_of(&mut a, &block), (vec![frame(60, packets as u8)], None), "{packets}");
         assert_eq!(frames_of(&mut a, &[]), (vec![], None));
         // A block length of 0: the transfer's end is the block's.
