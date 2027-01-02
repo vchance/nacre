@@ -44,6 +44,9 @@ pub(crate) struct Space {
     /// The entries [`Self::defer`] has added to those to be written, since
     /// the tables were last written.
     deferred: usize,
+    /// Places for a node that [`Self::alloc`] has taken, for the tests.
+    #[cfg(test)]
+    pub node_places_taken: u64,
 }
 
 impl Space {
@@ -178,6 +181,10 @@ impl Space {
         }
         self.cursor = start + count;
         self.free_blocks -= count;
+        #[cfg(test)]
+        {
+            self.node_places_taken += length / NODE_BLOCKS - (length - count) / NODE_BLOCKS;
+        }
         Some(start)
     }
 
@@ -241,6 +248,12 @@ impl Space {
     pub fn slots_beside(&self, size: u64, want: u64, blocks: u64, most: u64) -> bool {
         let (mut found, mut spare) = (0, 0);
         let size = size.max(1);
+        // Where there is plenty no run is looked at: each leaves less than a
+        // place unused, so there are at least so many places.
+        let unused = (self.free.len() as u64).saturating_mul(size - 1);
+        if self.open_free().saturating_sub(unused) / size >= want + most {
+            return true;
+        }
         for (_, length) in self.from_cursor() {
             if length < size {
                 continue;

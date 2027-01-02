@@ -597,8 +597,9 @@ impl Short {
 
     /// The most places of `size` blocks they take. Never more than there are
     /// runs. The chunks come in any order, with `long` longer ones between them;
-    /// the nodes come after all of them ([`Fs::checkpoint_now`]), so no node sends
-    /// a small chunk on to a new place.
+    /// no node takes its place between two of them ([`Fs::write_chunks`]), so none
+    /// sends a small chunk on to a new place. The nodes of the transaction that
+    /// is asked about take theirs before, and the others after.
     ///
     /// In places for a node a small one begins a new place only after one that a
     /// whole one or a longer one began, or after one that small ones have filled
@@ -2461,9 +2462,15 @@ impl<D: BlockDevice> Fs<D> {
         // The file whose chunks are being written, and whether it keeps
         // history: the dirty chunks come in object order.
         let mut owner = (0, true);
-        for ((object, offset), bytes) in core::mem::take(&mut self.dirty) {
+        // The places of all of them before the first is named: naming one takes
+        // places for the nodes on its path, and a node between two small chunks
+        // would send the second on to a new place ([`Short::places`]).
+        let mut places = Vec::with_capacity(self.dirty.len());
+        for bytes in self.dirty.values() {
+            places.push(self.st.alloc(blocks_of(bytes.len()))?);
+        }
+        for (((object, offset), bytes), address) in core::mem::take(&mut self.dirty).into_iter().zip(places) {
             let blocks = blocks_of(bytes.len());
-            let address = self.st.alloc(blocks)?;
             let hash = self.st.write_run(address, &bytes)?;
             let pointer = Pointer {
                 address,
@@ -3050,6 +3057,200 @@ mod readahead_tests {
             }
         }
         assert!(most > STREAM_BYTES && most <= STREAMS * STREAM_BYTES, "{most}");
+    }
+}
+
+/// The places counted for short runs, against those really taken.
+#[cfg(test)]
+mod places_tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::store::Space;
+
+    fn dice(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |sides| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % sides
+        }
+    }
+
+    /// The order of a checkpoint: nodes of the transaction asked about, then the
+    /// chunks, long ones among them, then the other nodes; in free space in
+    /// pieces of every length around a place, from any cursor.
+    #[test]
+    fn short_runs_take_no_more_places_than_are_counted() {
+        let mut dice = dice(1);
+        let (mut exact, mut held, mut small_ones) = (0, 0, 0);
+        for round in 0..200_000u64 {
+            let mut space = Space::new(std::vec![0..1 << 16]);
+            let longest = [4, 5, 7, 8, 12, 40][dice(6) as usize];
+            let mut at = 0;
+            for _ in 0..1 + dice(60) {
+                let length = 1 + dice(longest);
+                space.release(at, length).unwrap();
+                at += length + 1;
+            }
+            // A cursor anywhere: what was taken to get there is given back.
+            for _ in 0..dice(4) {
+                let count = 1 + dice(4);
+                if let Some(start) = space.alloc(count) {
+                    space.release(start, count).unwrap();
+                }
+            }
+            let biggest_long = [5, 8, 32][dice(3) as usize];
+            let (mut short, mut long, mut long_places, mut biggest) = (Short::default(), 0, 0, NODE_BLOCKS);
+            let mut runs = Vec::new();
+            let smallest = dice(3);
+            for _ in 0..dice(24) {
+                if dice(8) == 0 {
+                    let blocks = NODE_BLOCKS + 1 + dice(biggest_long - NODE_BLOCKS);
+                    (long, long_places, biggest) = (long + 1, long_places + blocks.div_ceil(NODE_BLOCKS), biggest.max(blocks));
+                    runs.push(blocks);
+                } else {
+                    let blocks = if smallest == 0 { 1 } else { 1 + dice(NODE_BLOCKS) };
+                    short = short.and(Short::run(blocks));
+                    runs.push(blocks);
+                }
+            }
+            let (before, after) = (dice(4), dice(8));
+            short = short.and(Short::nodes(before + after));
+            let runs: Vec<u64> = core::iter::repeat_n(NODE_BLOCKS, before as usize).chain(runs).chain(core::iter::repeat_n(NODE_BLOCKS, after as usize)).collect();
+            let room = space.slots_beside(biggest, 2 * long + 2, short.blocks(), short.places(biggest, long));
+            held += u64::from(room);
+            space.node_places_taken = 0;
+            let all = runs.iter().all(|&count| space.alloc(count).is_some());
+            assert!(all || !room, "round {round}: there was to be room for {runs:?}");
+            let counted = long_places + short.places(NODE_BLOCKS, long);
+            assert!(space.node_places_taken <= counted, "round {round}: {} places taken, {counted} counted for {runs:?}", space.node_places_taken);
+            // The count is not merely large: without what it adds for the small ones it is too low.
+            exact += u64::from(all && space.node_places_taken == counted);
+            small_ones += u64::from(space.node_places_taken > long_places + short.blocks().div_ceil(NODE_BLOCKS));
+        }
+        println!("{held} had room, {exact} took all that was counted, {small_ones} more than their blocks fill");
+        assert!(held > 1000 && exact > 1000 && small_ones > 1000, "{held}, {exact}, {small_ones}");
+    }
+
+    /// Small pools with their free space in pieces, changed at random: before each
+    /// checkpoint the places for a node that are counted for what waits, and after
+    /// it those that it took.
+    #[test]
+    fn a_checkpoint_takes_no_more_places_than_are_counted() {
+        let (mut looked, mut most, mut close) = (0u64, 0, u64::MAX);
+        for seed in 1..=if cfg!(miri) { 1 } else { 60 } {
+            let mut dice = dice(seed * 7919);
+            let mut fs = Fs::format(MemDevice::new(1024 + dice(3) * 1024), FormatOptions::default()).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            // Chunks of 4, 8, 16 and 128 KiB.
+            let files: Vec<_> = (0..24).map(|n| fs.create_file_with(&mut txn, &root, &std::format!("f{n}"), [12, 12, 13, 14, 17][n % 5]).unwrap()).collect();
+            fs.commit(txn, Durability::Durable).unwrap();
+            for _ in 0..40 {
+                for _ in 0..1 + dice(40) {
+                    let file = &files[dice(24) as usize];
+                    let mut txn = fs.begin();
+                    let done = if dice(5) == 0 {
+                        fs.truncate(&mut txn, file, dice(60) * BLOCK as u64)
+                    } else {
+                        fs.write(&mut txn, file, dice(200) * BLOCK as u64, &std::vec![dice(256) as u8; (1 + dice(6)) as usize * BLOCK])
+                    };
+                    match done.and_then(|()| fs.commit(txn, Durability::Atomic)) {
+                        Ok(_) | Err(Error::NoSpace) => {}
+                        Err(error) => panic!("seed {seed}: {error:?}"),
+                    }
+                }
+                if fs.dirty.is_empty() {
+                    continue;
+                }
+                let nodes = fs.pool_runs().unwrap() + fs.pending_nodes();
+                let counted = fs.dirty_long_places + fs.unwritten_short().and(Short::nodes(nodes)).places(NODE_BLOCKS, fs.dirty_long);
+                fs.st.space.node_places_taken = 0;
+                fs.checkpoint().unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+                let taken = fs.st.space.node_places_taken;
+                assert!(taken <= counted, "seed {seed}: {taken} places taken, {counted} counted");
+                (looked, most, close) = (looked + 1, most.max(taken), close.min(counted - taken));
+            }
+        }
+        println!("{looked} checkpoints, {most} places at most, {close} fewer than counted at the nearest");
+        assert!(cfg!(miri) || looked > 1000, "{looked} checkpoints");
+    }
+
+    /// A pin that holds everything, in a pool tree of three levels, and removals
+    /// until no more is let in: each pin can be taken away all the same.
+    #[test]
+    fn a_pin_can_always_be_taken_away() {
+        let (mut taken, mut refused, mut highest) = (0, 0, 0);
+        for (each, durable) in [(1, true), (1, false), (7, false), (1000, false)] {
+            let mut fs = Fs::format(MemDevice::new(8192), FormatOptions::default()).unwrap();
+            let root = fs.root();
+            let mut names = Vec::new();
+            for n in 0..400 {
+                let mut txn = fs.begin();
+                let file = fs.create_file(&mut txn, &root, &std::format!("a{n}")).unwrap();
+                fs.write(&mut txn, &file, 0, &[1; BLOCK]).unwrap();
+                fs.commit(txn, if n % 50 == 49 { Durability::Durable } else { Durability::Atomic }).unwrap();
+                names.push(std::format!("a{n}"));
+            }
+            let head = fs.head();
+            let pin = |n: usize| std::format!("{:05}{}", n * 389 % 10_007, "p".repeat(240));
+            let mut pins = 0;
+            while pins < 4000 && fs.pin(&pin(pins), head).is_ok() {
+                pins += 1;
+                if pins % 20 == 0 {
+                    fs.checkpoint().unwrap();
+                }
+            }
+            // The rest is filled, and what was filled is pinned with it.
+            for size in [64, 8, 1] {
+                loop {
+                    let mut txn = fs.begin();
+                    let name = std::format!("b{}", names.len());
+                    let done = fs
+                        .create_file(&mut txn, &root, &name)
+                        .and_then(|file| fs.write(&mut txn, &file, 0, &std::vec![2; size * BLOCK]))
+                        .and_then(|()| fs.commit(txn, Durability::Durable));
+                    match done {
+                        Ok(_) => names.push(name),
+                        Err(Error::NoSpace) => break,
+                        Err(error) => panic!("{error:?}"),
+                    }
+                }
+            }
+            let last = fs.head();
+            let all = fs.pin("all", last).is_ok();
+            highest = highest.max(fs.pool.height());
+            let context = std::format!("{each} to a checkpoint, durable {durable}, {pins} pins, all pinned {all}, height {}", fs.pool.height());
+            let mut left: Vec<String> = (0..pins).map(pin).chain(all.then(|| "all".into())).collect();
+            let mut names = names.into_iter();
+            // Removals to the edge, then a pin less, over and over.
+            for round in 0..60 {
+                let mut since = 0;
+                while let Some(name) = names.next() {
+                    let mut txn = fs.begin();
+                    let done = fs.remove(&mut txn, &root, &name).and_then(|()| fs.commit(txn, if durable { Durability::Durable } else { Durability::Atomic }));
+                    match done {
+                        Ok(_) => {}
+                        Err(Error::NoSpace) => {
+                            refused += 1;
+                            break;
+                        }
+                        Err(error) => panic!("{context}: {error:?}"),
+                    }
+                    since += 1;
+                    if since % each == 0 {
+                        fs.checkpoint().unwrap_or_else(|e| panic!("{context}: round {round}: {e:?}"));
+                    }
+                }
+                let Some(name) = left.pop() else { break };
+                fs.unpin(&name).unwrap_or_else(|e| panic!("{context}: pin {round} to be taken away: {e:?}, {:?}", fs.info()));
+                taken += 1;
+            }
+            fs.checkpoint().unwrap();
+            assert!(fs.check().unwrap().ok(), "{context}");
+            println!("{context}: {refused} removals refused so far");
+        }
+        assert!(highest >= 3 && taken > 200 && refused > 0, "height {highest}, {taken} taken away, {refused} removals refused");
     }
 }
 
