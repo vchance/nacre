@@ -95,36 +95,45 @@ drive. It then checks that what it built holds those numbers and nothing else's
   range that covers the window alone. The driver also checks every write, from any
   client, against the window before it builds a command, and no client can ask the driver to shut down.
 - The partition holds old encrypted data from C:, so `files` refuses to
-  format it (correct). Nacre zeroes the window once, with a separate stick
-  (below), inside the gate (decision 5), and only if the window is exactly
-  the partition read in step 3.
+  format it (correct). Nacre zeroes the window once and makes the volume, with a
+  separate stick (below), inside the gate (decision 5), only if the window is
+  exactly the partition read in step 3, and only after a person typed a line.
 - Windows updates and firmware updates do not touch a partition of an
   unknown type (typical; unverified here).
 - To undo: delete the partition in Disk Management (it shows as "Healthy,
   Unknown Partition"), then Extend Volume on C:.
 
-## 5. Zero the partition, once
+## 5. Clear the partition and make the volume, once
 
     python3 scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT <revision>
 
 Copy `target/laptop/nvmezero-<rev>/EFI` to a FAT32 stick and boot it. It starts
-no file service and serves nothing. On the screen, in order:
+no file service and serves nothing. **Starting it erases nothing**: it shows
+what it would erase and waits for a typed line. (Sticks made from a revision
+before 2027-01-02 erased as soon as they were started; the script refuses to
+make one. Delete any that is left.) On the screen, in order:
 
 - `nvz: nacre-gate: ...` and `nvz: window: ...` (check them against the report);
 - `nvz: partition table: both GPTs agree, and the one Nacre partition is the
   window`; if it says `the partition table does not say this is the window`,
   nothing was written;
 - `nvz: no Pearl label at either end of the window`; if the window holds a
-  formatted Nacre pool it stops (`the window holds a formatted pool; nothing
-  was written`), so it never wipes one. **A volume from before format version 3
-  is not known as one and is wiped**, which the next line says;
+  volume of the present format it stops (`the window holds a formatted pool;
+  nothing was written`), so it never wipes one. A volume from before format
+  version 3 is erased like anything else, and the question says that it is there;
+- the question: the drive's model and size, the partition's size and blocks,
+  what it holds, and the line to type, which is the size and `ERASE`. Three wrong
+  lines, Ctrl-C, or ten minutes without a line end it with nothing written;
 - `nvz: zeroed ...` and `nvz: verified ...` as it goes (20 GiB takes some
   minutes), then `nvz: flushed, and every block of the window read back as
-  zero` and `nvz: complete`;
+  zero`;
+- `nvz: a new, empty Nacre volume of format version 3 was made and opened` and
+  `nvz: complete`;
 - `nvz: the drive reports shutdown complete: safe to power off`.
 
-Only after that last line, hold the power button. It may be run again; over a
-zero window it does the same.
+Only after that last line, hold the power button. If the power goes before it,
+start the stick again: it asks again, or, if the volume was finished, says that
+the window holds a formatted pool, and then the work is done.
 
 ## 6. The write stick
 
@@ -251,6 +260,32 @@ not read; opened READ-ONLY at an older one`): the shell's line still says it can
 be written, and every write is refused. The first run on the laptop, with the report stick before and after
 it, is `docs/design-laptop-write.md` section 5.
 
+### The everyday version: `--everyday`
+
+    python3 scripts/laptop-stick.py --everyday WASMRUN.BIN TRANSLAT.BIN NVMEREPORT-<rev>.TXT <revision>
+
+`--full-write` with the WebAssembly runner and translator (from
+`stick-programs.yml`) **that also writes Pearl USB sticks**
+(`docs/design-laptop-write.md` 7). It leaves `target/laptop/everyday-<rev>/`
+(`EFI`, `WASMRUN.BIN`, `TRANSLAT.BIN`, `STARTCHK`) and
+`target/laptop/nacre-everyday-<rev>.img`. Everything above holds for it: the
+gate, the report, what is refused. Besides, it is refused unless the image holds
+the marks of exactly the two writers, the drive's and the Pearl stick's: no FAT
+stick writer, nothing that formats or writes a partition table. On a stick it
+writes only inside a Pearl partition that holds a volume already.
+
+**Which report serves.** One made by the read-only report stick on this laptop,
+complete, with all its hash lines, that shows exactly one Nacre partition and
+says `pearl: formatted pool`. The report the present everyday stick was made from
+passes: none of those rules has changed. Its `formatted pool` was said of the
+volume of that day, which may be of the earlier format and is erased in section
+10: the line is a condition for making the stick and is not relied on
+afterwards, because the kernel formats nothing. What must still be true is the
+**partition table**: the same drive, and the Nacre partition at the same blocks.
+If Windows or anyone changed the partitions since, make a new report. If it was
+missed, nothing is lost: both sticks read the table at every start and write
+nothing when it does not agree.
+
 ## 9. hexyl and jaq on the everyday stick
 
 `gh workflow run stick-programs.yml --ref <branch>` (see the workflow's own header) builds, besides the runner and translator, two programs of other
@@ -297,3 +332,119 @@ artifact); the first `hexyl.wsm` run says `first start of this file: translating
 kept (1575 KiB)` (9 s on the runner's emulated computer; the second start takes the kept one), then prints `48 65 6c 6c 6f 2c 20 4e   61 63 72 65 21 0a`
 and `hexyl.wsm exited with code 0`; `hexyl.cwm` prints its offset, those bytes, and the text in its side panel (`Hello, N` and `acre!_`), then
 `hexyl.cwm exited with code 0`; jaq prints `42`, then `[2,4,6]`, each followed by `jaq.cwm exited with code 0`.
+
+## 10. The change to format version 3: the steps
+
+Nacre of 2027-01-02 and later reads volumes of format version 3 only. The laptop's Nacre partition and the Pearl stick hold volumes of the earlier
+format: **everything in the two is erased by these steps**, and nothing copies it over. Windows and its partitions are not touched. About half an hour.
+
+**What the Mac has made beforehand** (two folders in `target/laptop/`; both hold the drive's serial number and stay private):
+`nvmezero-<rev>/`, the clearing stick, and `everyday-<rev>/`, the everyday version. And, from `pearl-stick.yml`, the folders `pearl/kernel`, `pearl/tool`.
+
+**What is needed:** one or two ordinary FAT32 sticks (here `NACRE`; with one, its files are exchanged between A and B), and the Pearl stick.
+
+### A. Clear the laptop's partition
+
+1. Windows: shut it down fully, `shutdown /s /t 0`. Not sleep, not restart. Put the charger in.
+2. On the Mac: keep the stick's `EFI/BOOT/NACRE.CFG` aside, take its `EFI` folder off, copy the folder `EFI` of `nvmezero-<rev>/` on it, and put `NACRE.CFG`
+   back into `EFI/BOOT/`, unchanged: a line in it may be one that the drive or the ports need. Eject the stick.
+3. Stick into the laptop, in a port that is not Thunderbolt; power on; F12; choose the stick.
+4. The screen ends with a question. **Compare before you type:**
+   - `the drive:` is the laptop's own drive, its model and size (not a stick, not another drive);
+   - `the partition:` is `the Nacre partition, 20.0 GiB`;
+   - `it holds:` is `a Nacre volume of an earlier format, ...`.
+
+   If one of them is different, type nothing and switch the laptop off: nothing was written. (Only when this stick was already told to erase and the power went:
+   `it holds:` may then also be `zeros at both ends: no volume`, `data that is no Nacre volume ...` or `a Nacre volume whose making was cut short ...`. That is right.)
+5. Type the line it shows, exactly, `20.0 GiB ERASE`, and Enter. It says `erasing: leave the computer on`, then `zeroed` and `verified` in ten steps
+   each, some minutes.
+6. Wait for these three: `a new, empty Nacre volume of format version 3 was made and opened`, `nvz: complete`, `safe to power off`. Then hold the power button.
+
+**Stop, and send a photograph, if** it says `STOPPED`, `nothing was written`, or ends without `nvz: complete`. Two of these are harmless: `that is not the
+line` (type it again, three times in all), and, when the stick is started once more after it was finished, `the window holds a formatted pool` (the work is
+done; go on with B). If the power went or the laptop was switched off in the middle, start the same stick again and answer the question again. Go on with B only
+after `nvz: complete`, or after `the window holds a formatted pool` on a start that came after you had typed the line.
+
+### B. The first start of the everyday version
+
+1. On the Mac: take the `EFI` folder off the stick, and copy everything in `everyday-<rev>/` on it: `EFI`, `WASMRUN.BIN`, `TRANSLAT.BIN`, `STARTCHK`, in
+   place of the old ones. Put the kept `NACRE.CFG` back into `EFI/BOOT/`. Eject it.
+2. Stick into the laptop, F12, choose it. At the shell:
+
+   | Type | Expected |
+   |---|---|
+   | `help` | among its lines `files: on the NVMe drive; files on it can be written`, and `built from revision <rev>` at the start |
+   | `files` | `nothing there`: the volume is new |
+   | `write hello.txt written on the laptop` | `wrote 22 bytes to ...hello.txt` |
+   | `wasm setup` | `the runner of this Nacre (...)`, `the translator of this Nacre (...)` |
+   | `off` | `the files are finished`, `the drive is flushed and shut down`, `safe to power off` |
+
+3. Power off, start the same stick again: `files` lists `hello.txt`, `show hello.txt` gives `written on the laptop`. Then `off`.
+4. Start Windows once and see that it starts as usual.
+
+**Stop if** the shell says `files: none` or `read-only`, or a line `WRITE GATE WITHDRAWN` stands on the screen: nothing was written. Type `off` and send the
+screen. Settings, aliases, allowed policies and `wasm setup` were files of the old volume: they are set again by hand (section 9 for hexyl and jaq).
+
+### C. Make the Pearl stick again
+
+On the Mac. `docs/making-a-pearl-stick.md`, "The first real stick", steps 1 and 2, with one thing before it: the program refuses a stick that a computer can
+start from, **its own among them**, and nothing switches that off. So the stick is emptied first, and the refusal is used to be sure which disk it is:
+
+Two people do this: the **helper** (an assistant at the Mac's command line) runs the `diskutil` commands, and the **owner** holds the stick and says yes. The
+owner runs `nacre-fs` in a Terminal window of their own: it asks for the Mac's password and takes its line from a terminal only.
+
+1. Owner: unplug every other stick and external drive, and plug in the Pearl stick. If the Mac says it is not readable: Ignore, never Initialize.
+2. Helper, reading only:
+
+       diskutil list external physical
+       diskutil info /dev/diskN
+
+   Go on only if **all** of these hold: the first command lists exactly one disk, and it is `diskN`; it has two partitions, one of type
+   `EFI` of about 67 MB (its name is `NACRE` on a stick made before 2027-01-02, `PEARLBOOT` on a later one) and one of a type the Mac does not know. The everyday
+   stick is called `NACRE` too, but has no second partition; and the second says `Whole: Yes`, `Device Location: External`, `Protocol: USB`,
+   `Removable Media: Removable`, `Virtual: No`. No disk, two disks, or one line different: stop.
+3. Helper: `diskutil unmountDisk /dev/diskN`. Owner: `sudo pearl/tool/nacre-fs mkstick /dev/diskN --device --boot-file pearl/kernel/BOOTX64.EFI`. It must
+   **refuse**, with `it holds something a computer boots from (...)`, and name in the brackets `an EFI system partition` and `a Pearl partition`: this is a Pearl stick.
+   If it names anything else, or asks a question, type nothing and stop.
+4. Helper: show the owner the disk's name, its model (`Device / Media Name`) and its size (`Disk Size`, GB and bytes) as `diskutil info` gave them, and ask:
+   *"`diskutil` will erase this disk at once, without asking again. Is this the stick in your hand, and may I?"* **The owner compares** the size with the one
+   printed on the stick (32 GB printed is about 32 GB here), the model with its maker, and that nothing else is plugged in. Only a yes to this question counts,
+   not an earlier one.
+5. Helper, after the yes: the two commands of step 2 **again**. Still exactly one external disk, the same `diskN`, the same model, the same size **in bytes**. If the
+   stick was unplugged since step 2, or anything differs, begin at 2. Then, with that name and by itself, not in a script or with another command:
+
+       diskutil eraseDisk MS-DOS EMPTY MBR /dev/diskN
+
+   **From here the stick's old files are gone.** It must end with `Finished erase on diskN`. If it ends with an error, do not try another disk or another command: stop.
+6. Helper: `diskutil list /dev/diskN` must show one partition, `EMPTY`; then `diskutil unmountDisk /dev/diskN`. Owner: the command of step 3 again, with
+   `--config-file pearl/NACRE.CFG` and `--pearl-dir pearl/files` if wanted. Now it asks. It must show the same name, model and size, and a FAT32 volume with the
+   label `EMPTY`. The owner types the line it shows (`diskN <size> ERASE`).
+7. Wait for `Ejected: finished, you can pull it out`. If it says `NOT ejected`, the helper runs the `diskutil eject` it names before the stick is pulled.
+
+If step 6 shows a Pearl partition and the warning `It already holds a Pearl partition: that may be somebody's files`, step 5 did not reach this disk: type
+nothing, and begin at 2.
+
+Then on the laptop, with the everyday version running (its own stick may be pulled once the shell is up): put the Pearl stick in, wait a few seconds,
+`volumes` must say `Pearl, USB stick` and `read and write`; `copy hello.txt PEARL-XXXX:hello2.txt` with the name it shows; `files PEARL-XXXX:`;
+`eject PEARL-XXXX`, wait for `safe to remove`, pull it out.
+
+### What no test shows
+
+The boots do all of A and B, and the Pearl stick of C, on QEMU with a drive laid out as the laptop's (`x86-everyday-laptop`, `x86-clear-stick`,
+`x86-nvme-zero`). They do not show: the laptop's own drive taking 20 GiB of writes at once, and how long that takes; a drive whose cache loses what it said
+was flushed; the question on the laptop's own screen, or its end after ten minutes; a drive of 4096-byte blocks; either stick with the laptop's own `NACRE.CFG`
+(the boots have none); the Pearl stick's making on a real stick with the erasing of step 5 before it. **No report compares the drive before and after**
+unless the owner wants one: it is one start of the report stick before A and one after B, before Windows starts (section 7), and it is the only way to see
+on the real drive that nothing else changed.
+
+## 11. What is new in the everyday version since 598e2f12
+
+- **Volumes of the earlier format are not read.** A drive or stick that holds one is left as it is and not used.
+- **Pearl sticks can be written**, with `copy`, `folder`, `rename` and `remove` on the stick's name, and are put away with `eject NAME`. Before, the everyday
+  version read them only. Programs still get folders of the drive alone to write, and downloads go to the drive first.
+- **A stick can be named by its label alone** (`files pearl:`, `eject pearl`) as long as only one volume can be meant, and only for reading and `eject`. What changes
+  something wants the whole name, and the answer says it. A mistyped name gets a suggestion, which is never acted on.
+- **Programs may have more memory.** What the shell has for programs grows with the computer's memory; `help` and `stats` say how much and how much is
+  free. The translator gets up to 192 MiB, so that larger `.wasm` files are translated; a result over 4 MiB is still refused.
+- **With two Nacre partitions on one drive** the one that holds a volume is read. The everyday version still writes nothing then: its gate wants exactly one.
+- The desktop is **not** in this version (`--full-desk` is a stick of its own).
