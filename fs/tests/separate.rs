@@ -300,6 +300,8 @@ fn into_single_blocks_and_out_of_a_full_volume() {
     let root = fs.root();
     fs.set_retention(Retention::NONE).unwrap();
     let forget = |fs: &mut Fs<MemDevice>| {
+        // What was the head until now goes too.
+        fs.checkpoint().unwrap();
         fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
         for _ in 0..5 {
             fs.set_retention(Retention::NONE).unwrap();

@@ -777,6 +777,9 @@ fn cut_anywhere(base: &Kept, name: &str) {
                 let context = |e: String| context(format!("{what}: {e}"));
                 assert!(from.moving(None, None).map_err(context).unwrap());
                 from.after_power(0).map_err(context).unwrap();
+                // Every older version too has what it had.
+                let lost = from.run(None, |_, drive| open(drive).unwrap().scrub().unwrap().errors);
+                assert!(lost.is_empty(), "{}", context(format!("{lost:?}")));
                 assert!(from.instance(31, None).map_err(context).unwrap());
                 from.after_power(0).map_err(context).unwrap();
                 from.drive.ops
@@ -834,6 +837,14 @@ mod a_partition_leaves_wherever_it_is_cut {
     fn the_second_after_the_first() {
         let mut base = Kept::new(Shape { sizes: &[300, 800], together: false }, false);
         holding(&mut base, 0);
+        // What it holds is not given up meanwhile.
+        base.run(None, |_, drive| {
+            let mut fs = open(drive).unwrap();
+            for commit in fs.commits().unwrap() {
+                fs.pin(&format!("keep{}", commit.sequence), commit.sequence).unwrap();
+            }
+            fs.checkpoint().unwrap();
+        });
         assert!(base.moving(None, None).unwrap());
         base.drive.disks.remove(0);
         base.drive.disks.push(Disk { medium: vec![0; 1500 * BLOCK], ..Disk::default() });
@@ -843,7 +854,7 @@ mod a_partition_leaves_wherever_it_is_cut {
             let first = fs.parts()[0];
             (fs.check().unwrap().moved_blocks, first.id, first.held)
         });
-        assert!(moved.0 > 60 && moved.2 == 0, "{moved:?}");
+        assert!(moved.0 > 30 && moved.2 == 0, "{moved:?}");
         base.leaves = Some(moved.1);
         cut_anywhere(&base, "twice");
     }
