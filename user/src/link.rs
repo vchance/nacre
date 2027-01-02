@@ -235,6 +235,7 @@ pub mod desk {
     pub const HANG: u64 = 2;
     pub const END: u64 = 4;
     pub const REFUSE: u64 = 8;
+    pub const LATE: u64 = 16;
 
     /// What it is started with: its picture's size and how the screen keeps
     /// colours.

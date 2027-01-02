@@ -94,10 +94,19 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 static TOOK: AtomicU64 = AtomicU64::new(0);
 static MIXED: AtomicU64 = AtomicU64::new(0);
 
+/// The state of the pool before a run: a commit's number, which means that
+/// commit only while the service is at that generation.
+#[derive(Clone, Copy)]
+pub struct Then {
+    pub commit: u64,
+    pub generation: u64,
+}
+
 /// A run that is remembered.
 struct Run {
     number: u32,
     program: String,
+    then: Then,
     others: bool,
     /// What it was handed to write: folders.
     folders: Vec<String>,
@@ -129,6 +138,10 @@ enum Found {
     Waiting,
     Silent,
     Refused,
+    /// Of a folder before a run: that state is not kept any more.
+    NotKept,
+    /// Of a folder before a run: it was not there.
+    WasNot,
     There { rows: Vec<(Vec<u8>, bool)>, more: usize, unfinished: bool },
 }
 
@@ -144,16 +157,25 @@ struct Folders {
     running: Vec<u32>,
 }
 
+/// The pane that is lifted, and what its folder held before the run.
+struct Lift {
+    folder: String,
+    run: u32,
+    found: Found,
+}
+
 struct Shared {
     runs: VecDeque<Run>,
     programs: Vec<Program>,
     folders: Folders,
+    lift: Option<Lift>,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     runs: VecDeque::new(),
     programs: Vec::new(),
     folders: Folders { paths: Vec::new(), found: Vec::new(), unfinished: false, running: Vec::new() },
+    lift: None,
 });
 
 impl Shared {
@@ -197,7 +219,17 @@ pub fn ended(number: u32) {
 
 /// The run `number` of `program` is remembered: what it changed, as far as it
 /// was looked at, of `total`, which is all of it if `whole`.
-pub fn remembered(number: u32, program: &str, folders: Vec<String>, lines: &[Line], total: usize, whole: bool, others: bool) {
+#[expect(clippy::too_many_arguments, reason = "what a run is, from one place")]
+pub fn remembered(
+    number: u32,
+    program: &str,
+    then: Then,
+    folders: Vec<String>,
+    lines: &[Line],
+    total: usize,
+    whole: bool,
+    others: bool,
+) {
     if NOTE.load(SeqCst) == 0 {
         return;
     }
@@ -230,7 +262,7 @@ pub fn remembered(number: u32, program: &str, folders: Vec<String>, lines: &[Lin
             }
         }
     }
-    let run = Run { number, program: String::from(program), others, folders, changes, cut };
+    let run = Run { number, program: String::from(program), then, others, folders, changes, cut };
     tell(|shared| {
         if shared.runs.len() == RUNS {
             shared.runs.pop_front();
@@ -276,21 +308,70 @@ fn names(session: &mut Session, folder: u64, buffer: &mut [u8], each: &mut dyn F
     Ok(true)
 }
 
-/// A folder's first names, and how many more.
-fn listed(session: &mut Session, path: &str, buffer: &mut [u8]) -> Result<Found, FileError> {
+/// The first names of the folder at `path` below `top`, and how many more.
+fn listed(session: &mut Session, top: u64, path: &str, buffer: &mut [u8]) -> Result<Found, FileError> {
     let folder = match path {
-        "" => ROOT_HANDLE,
-        _ => session.lookup(ROOT_HANDLE, 0, path)?,
+        "" => top,
+        _ => session.lookup(top, 0, path)?,
     };
     let (mut rows, mut more) = (Vec::new(), 0);
     let done = names(session, folder, buffer, &mut |name, folder| match rows.len() < ROWS {
         true => rows.push((name.to_vec(), folder)),
         false => more += 1,
     });
-    if folder != ROOT_HANDLE {
+    if folder != top {
         let _ = session.release(folder);
     }
     Ok(Found::There { rows, more, unfinished: done? })
+}
+
+/// What the folder at `path` held `then`. It only reads, by the calls that
+/// `versions` and `undo` read the past with.
+fn before(then: Then, path: &str) -> Found {
+    let failed = |error: FileError| if is_silent(&error) { Found::Silent } else { Found::Refused };
+    let mut session = match Session::open_apart(FILES, clock().saturating_add(PATIENCE)) {
+        Ok(session) => session,
+        Err(error) => return failed(error),
+    };
+    let found = if session.generation != then.generation {
+        // The number may be another commit's since.
+        Found::NotKept
+    } else {
+        match session.open_at(ROOT_HANDLE, then.commit) {
+            Ok(top) => {
+                let mut buffer = alloc::vec![0; nacre_files::proto::BUFFER];
+                match listed(&mut session, top, path, &mut buffer) {
+                    Ok(found) => found,
+                    Err(FileError::Status(status::NOT_FOUND | status::NOT_DIR)) => Found::WasNot,
+                    Err(FileError::Status(status::DROPPED)) => Found::NotKept,
+                    Err(error) => failed(error),
+                }
+            }
+            Err(FileError::Status(status::NOT_FOUND | status::DROPPED)) => Found::NotKept,
+            Err(error) => failed(error),
+        }
+    };
+    let _ = session.close();
+    found
+}
+
+/// Finds what the lifted pane's folder held, if that is asked for: again at
+/// each look where the service was silent.
+fn find_lifted(note: u64) {
+    let asked = SHARED.with_first_bit(note, |shared| {
+        let lift = shared.lift.as_ref().filter(|lift| matches!(lift.found, Found::Waiting | Found::Silent))?;
+        let run = shared.runs.iter().find(|run| run.number == lift.run)?;
+        Some((run.then, lift.folder.clone(), lift.run))
+    });
+    let Some((then, folder, run)) = asked else { return };
+    let found = before(then, &folder);
+    // The person may be at another by now.
+    SHARED.with_first_bit(note, |shared| {
+        if let Some(lift) = shared.lift.as_mut().filter(|lift| lift.run == run && lift.folder == folder) {
+            lift.found = found;
+        }
+    });
+    news();
 }
 
 /// Whether the service did not answer, and is not to be asked more; anything
@@ -358,7 +439,7 @@ fn look(before: impl Fn(Folders)) -> Folders {
         folders.unfinished = !matches!(more, Ok(false));
     }
     for path in folders.paths.iter().take(SLABS) {
-        let asked = session.as_mut().map(|open| listed(open, path, &mut buffer));
+        let asked = session.as_mut().map(|open| listed(open, ROOT_HANDLE, path, &mut buffer));
         folders.found.push(match asked {
             None => Found::Silent,
             Some(Ok(found)) => found,
@@ -404,6 +485,7 @@ extern "C" fn reader(note: usize) -> ! {
         if WANTED.swap(0, SeqCst) == 0 && clock() < next {
             continue;
         }
+        find_lifted(note);
         let found = look(|early| {
             if SHARED.with_first_bit(note, |shared| shared.folders.paths.is_empty()) {
                 put(early);
@@ -521,6 +603,10 @@ struct Numbers {
 }
 
 impl Numbers {
+    fn path(&self, number: u64) -> Option<String> {
+        self.known.iter().find(|(_, one)| *one == number).map(|(path, _)| path.clone())
+    }
+
     fn of(&mut self, paths: &[String]) -> Vec<u64> {
         self.known.retain(|(path, _)| paths.contains(path));
         let mut numbers = Vec::new();
@@ -533,6 +619,28 @@ impl Numbers {
             }));
         }
         numbers
+    }
+}
+
+/// `found` as the space takes it, each name with what `mark` says of it.
+fn listing(found: &Found, mark: impl Fn(&[u8]) -> Option<(Did, u32)>) -> Listing {
+    match found {
+        Found::Waiting => Listing::Waiting,
+        Found::Silent => Listing::Silent,
+        Found::Refused => Listing::Refused,
+        Found::NotKept => Listing::NotKept,
+        Found::WasNot => Listing::WasNot,
+        Found::There { rows, more, unfinished } => {
+            let mut names = Names::new();
+            for (name, folder) in rows {
+                names.add(name, *folder, mark(name));
+            }
+            names.left_out(*more);
+            if *unfinished {
+                names.unfinished();
+            }
+            Listing::There(names)
+        }
     }
 }
 
@@ -572,23 +680,15 @@ fn build(space: &mut Space, shared: &Shared, numbers: &mut Numbers) {
         }
     }
     for ((slab, id), found) in ids.iter().enumerate().zip(&folders.found) {
-        space.listing(*id, match found {
-            Found::Waiting => Listing::Waiting,
-            Found::Silent => Listing::Silent,
-            Found::Refused => Listing::Refused,
-            Found::There { rows, more, unfinished } => {
-                let mut names = Names::new();
-                for (name, folder) in rows {
-                    let newest = marks.iter().rev().find(|mark| mark.1 == slab && mark.2.as_bytes() == name);
-                    names.add(name, *folder, newest.map(|mark| (mark.4, mark.0)));
-                }
-                names.left_out(*more);
-                if *unfinished {
-                    names.unfinished();
-                }
-                Listing::There(names)
-            }
-        });
+        space.listing(*id, listing(found, |name| {
+            let newest = marks.iter().rev().find(|mark| mark.1 == slab && mark.2.as_bytes() == name);
+            newest.map(|mark| (mark.4, mark.0))
+        }));
+    }
+    if let Some(lift) = &shared.lift
+        && let Some(slab) = slabs.iter().position(|slab| *slab == lift.folder)
+    {
+        space.lift(ids[slab], lift.run, listing(&lift.found, |_| None));
     }
     for program in shared.running() {
         space.program(program.number, program.name.as_bytes());
@@ -604,16 +704,25 @@ fn build(space: &mut Space, shared: &Shared, numbers: &mut Numbers) {
     }
 }
 
-/// The arrow a key is, if it is one.
-fn arrow(key: &[u8]) -> Option<Arrow> {
-    let [0x1b, b'[' | b'O', way] = key else {
-        return None;
-    };
-    Some(match way {
-        b'A' => Arrow::Up,
-        b'B' => Arrow::Down,
-        b'C' => Arrow::Right,
-        b'D' => Arrow::Left,
+/// What the person does in the space.
+#[derive(Clone, Copy)]
+enum Act {
+    Go(Arrow),
+    /// Enter: lifts the pane they are at, or puts it back.
+    Lift,
+    /// A press at this pixel of the screen's part below the line: goes to what
+    /// is there, and is as Enter on the pane they are at already.
+    Press(usize, usize),
+}
+
+/// What a key does, if it does anything.
+fn act(key: &[u8]) -> Option<Act> {
+    Some(match key {
+        b"\r" | b"\n" => Act::Lift,
+        [0x1b, b'[' | b'O', b'A'] => Act::Go(Arrow::Up),
+        [0x1b, b'[' | b'O', b'B'] => Act::Go(Arrow::Down),
+        [0x1b, b'[' | b'O', b'C'] => Act::Go(Arrow::Right),
+        [0x1b, b'[' | b'O', b'D'] => Act::Go(Arrow::Left),
         _ => return None,
     })
 }
@@ -659,6 +768,8 @@ extern "C" fn drawer(packed: usize) -> ! {
     let mut numbers = Numbers::default();
     let mut picture: Option<(Picture, usize)> = None;
     let mut at = None;
+    // The pane that is lifted: always the one the person is at.
+    let mut lifted = None;
     let (mut shown, mut beat, mut again) = (false, 0, false);
     loop {
         let until = if shown { beat } else { NEVER };
@@ -687,7 +798,7 @@ extern "C" fn drawer(packed: usize) -> ! {
         }
         // All that is there is taken before anything is done for it: only the
         // last face counts.
-        let (mut came, mut lost, mut arrows) = (false, false, Vec::new());
+        let (mut came, mut lost, mut acts) = (false, false, Vec::new());
         if let Some((_, keys)) = &mut ring {
             // SAFETY: the page is mapped there for as long as there is a ring.
             let page: Mapped<Plain> = unsafe { Mapped::new(RING_AT.here()) };
@@ -703,7 +814,8 @@ extern "C" fn drawer(packed: usize) -> ! {
                         lost = true;
                         break;
                     }
-                    Event::Key { len, bytes } => arrows.extend(arrow(&bytes[..usize::from(len).min(bytes.len())])),
+                    Event::Key { len, bytes } => acts.extend(act(&bytes[..usize::from(len).min(bytes.len())])),
+                    Event::Pointer { x, y, .. } => acts.push(Act::Press(usize::from(x), usize::from(y))),
                     _ => {}
                 }
             }
@@ -715,6 +827,10 @@ extern "C" fn drawer(packed: usize) -> ! {
         }
         SEEN.store(u32::from(shown), SeqCst);
         if !shown {
+            // Whoever comes back finds every pane where it lies.
+            if lifted.take().is_some() {
+                SHARED.with_first_bit(note, |shared| shared.lift = None);
+            }
             if let Some((picture, _)) = picture.take() {
                 picture.give_up();
             }
@@ -748,12 +864,46 @@ extern "C" fn drawer(packed: usize) -> ! {
                 SHARED.with_first_bit(note, |shared| build(space, shared, &mut numbers));
             }
             let places = Places::of(space, picture.width, picture.height, *dot);
-            let was = at;
+            let (was, was_lifted) = (at, lifted);
             at = space.settle(at, &places);
-            for arrow in &arrows {
-                at = space.moved(at, *arrow, &places);
+            for one in &acts {
+                let lift = match *one {
+                    Act::Go(arrow) => {
+                        at = space.moved(at, arrow, &places);
+                        false
+                    }
+                    Act::Lift => true,
+                    Act::Press(x, y) => {
+                        let by = (width / picture.width.max(1)).max(1);
+                        let to = places.under(space, at, x / by, y / by);
+                        let same = to.is_some() && to == at;
+                        at = to.or(at);
+                        same
+                    }
+                };
+                lifted = match at {
+                    Some(At::Pane { .. }) if lift && lifted != at => at,
+                    _ if lift => None,
+                    _ => lifted.filter(|_| lifted == at),
+                };
             }
-            let draw = other || at != was;
+            lifted = lifted.filter(|_| lifted == at);
+            if lifted != was_lifted {
+                let lift = match lifted {
+                    Some(At::Pane { slab, run }) => numbers.path(slab).map(|folder| (slab, Lift { folder, run, found: Found::Waiting })),
+                    _ => None,
+                };
+                match &lift {
+                    Some((slab, lift)) => {
+                        space.lift(*slab, lift.run, Listing::Waiting);
+                    }
+                    None => space.put_back(),
+                }
+                SHARED.with_first_bit(note, |shared| shared.lift = lift.map(|(_, lift)| lift));
+                WANTED.store(1, SeqCst);
+                let _ = signal(TELLS.load(SeqCst));
+            }
+            let draw = other || at != was || lifted != was_lifted;
             if draw {
                 picture.draw(space, at, layout, *dot);
             }

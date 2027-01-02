@@ -395,13 +395,15 @@ fn run(argument: Argument) -> Result<(), &'static str> {
 /// Does what the test keys that came say: false to end.
 #[cfg(feature = "desk-test")]
 fn test(desk: &mut Desk) -> bool {
-    use user::link::desk::{END, HANG, KEYS, MARK, REFUSE};
+    use user::link::desk::{END, HANG, KEYS, LATE, MARK, REFUSE};
     let bits = user::wait_until(KEYS, 0, 0).unwrap_or(0);
     desk.refuses |= bits & REFUSE != 0;
-    if bits & HANG != 0 {
-        if let Ok(nap) = user::create_notification(BUDGET) {
-            let _ = user::wait_until(nap, 0, NEVER);
-        }
+    if bits & (HANG | LATE) != 0
+        && let Ok(nap) = user::create_notification(BUDGET)
+    {
+        let until = if bits & HANG != 0 { NEVER } else { clock().saturating_add(8_000_000_000) };
+        let _ = user::wait_until(nap, 0, until);
+        let _ = delete(nap);
     }
     if bits & END != 0 {
         return false;

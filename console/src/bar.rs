@@ -63,9 +63,9 @@ pub const fn keys(face: Face, windows: bool, space: bool, lent: bool) -> &'stati
         (Face::Work, _, _, true) => "Alt-Tab next   Ctrl-] takes the keys back   Ctrl-\\ text",
         (Face::Work, _, true, _) => "Alt-Tab next   Ctrl-] space   Ctrl-\\ text",
         (Face::Work, _, false, _) => "Alt-Tab next   Ctrl-\\ text",
-        (Face::Space, true, ..) => "arrows move   Ctrl-] windows   Ctrl-\\ text",
+        (Face::Space, true, ..) => "arrows move   Enter lifts   Ctrl-] windows   Ctrl-\\ text",
         // Not Ctrl-\, which also stops a command of the shell that works.
-        (Face::Space, false, ..) => "arrows move   Ctrl-] text",
+        (Face::Space, false, ..) => "arrows move   Enter lifts   Ctrl-] text",
     }
 }
 

@@ -331,6 +331,10 @@ pub enum Listing {
     Silent,
     /// It refused.
     Refused,
+    /// Of a folder as it was: the file service keeps nothing that old.
+    NotKept,
+    /// Of a folder as it was: there was none at that path.
+    WasNot,
     There(Names),
 }
 
@@ -411,6 +415,16 @@ pub struct Space {
     /// them next is not of the one that was kept last.
     run_refused: bool,
     program_refused: bool,
+    lifted: Option<Lifted>,
+}
+
+/// A pane that is lifted: run `run`'s on the slab `slab`, and what that folder
+/// held before the run.
+#[derive(Clone, Copy, Debug)]
+struct Lifted {
+    slab: u64,
+    run: u32,
+    was: Listing,
 }
 
 impl Default for Space {
@@ -464,6 +478,7 @@ impl Space {
             program_count: 0,
             run_refused: false,
             program_refused: false,
+            lifted: None,
         }
     }
 
@@ -476,6 +491,28 @@ impl Space {
         (self.slab_count, self.run_count, self.program_count) = (0, 0, 0);
         self.slabs_more = More::NONE;
         (self.run_refused, self.program_refused) = (false, false);
+        self.lifted = None;
+    }
+
+    /// Lifts run `run`'s pane, and with it those above, off the slab `slab`:
+    /// while the person is at it the slab shows `was`, what the folder held
+    /// before that run. One at a time; nothing is changed by it but the look.
+    /// Whether there is such a pane.
+    pub fn lift(&mut self, slab: u64, run: u32, was: Listing) -> bool {
+        let there = self.panes(slab).any(|r| r.number == run);
+        self.lifted = there.then_some(Lifted { slab, run, was });
+        there
+    }
+
+    /// Puts it back.
+    pub fn put_back(&mut self) {
+        self.lifted = None;
+    }
+
+    /// What slab `id` held, if the person is `at` a pane of it that is lifted.
+    fn was(&self, id: u64, at: Option<At>) -> Option<&Listing> {
+        let lifted = self.lifted.as_ref().filter(|lifted| lifted.slab == id)?;
+        (at == Some(At::Pane { slab: lifted.slab, run: lifted.run })).then_some(&lifted.was)
     }
 
     /// The run named last, if it was kept.
@@ -633,6 +670,14 @@ impl Space {
         self.runs.iter().flatten().filter(move |run| index.is_some_and(|index| run.total[index] != 0))
     }
 
+    /// Which of slab `id`'s panes the person is at, if `at` is one.
+    fn chosen(&self, id: u64, at: Option<At>) -> Option<usize> {
+        match at {
+            Some(At::Pane { slab, run }) if slab == id => self.panes(id).position(|r| r.number == run),
+            _ => None,
+        }
+    }
+
     /// Where the arrows start.
     pub fn first(&self) -> Option<At> {
         match (self.slab_at(0), self.programs[0].as_ref()) {
@@ -735,10 +780,16 @@ impl Space {
                     runs => write!(out, ": {least}{runs} remembered runs changed it"),
                 }
             }
-            Some(At::Pane { run, .. }) => {
+            Some(At::Pane { slab, run }) => {
                 let Some(run) = self.runs.iter().flatten().find(|r| r.number == run) else {
                     return;
                 };
+                if self.was(slab, at).is_some() {
+                    let _ = write!(out, "the folder as it was before run {} of program ", run.number);
+                    run.program.write(out, NAME);
+                    let _ = write!(out, "; nothing is changed, and Enter puts the pane back");
+                    return;
+                }
                 let _ = write!(out, "run {} of program ", run.number);
                 run.program.write(out, NAME);
                 let others = if run.others { "; something else may have written there too" } else { "" };

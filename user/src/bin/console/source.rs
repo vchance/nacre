@@ -7,6 +7,7 @@
 use console::bar;
 use console::draw::Rect;
 use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
+use console::pointer::ARROW_SPAN;
 use console::render::{Format, Surface};
 use user::mapping::Spot;
 use user::{clock, delete, guarded, map};
@@ -166,6 +167,26 @@ impl Source {
         // SAFETY: a part of a line of the picture, which is mapped (`take`) or
         // gone, which the copy answers; `into` is not part of it.
         self.memory.is_some() && unsafe { guarded::copy_in(from as *const u8, into) }.is_ok()
+    }
+
+    /// As [`Source::read`], from pixel `x` of line `y` of the screen's part
+    /// below the line, as the picture lies there: black where the enlarged
+    /// one does not reach.
+    pub fn read_shown(&self, x: usize, y: usize, pixels: &mut [u32]) -> bool {
+        pixels.fill(0);
+        let (from, line) = (x / self.by, y / self.by);
+        if line >= self.height || from >= self.width {
+            return self.is_there();
+        }
+        let mut own = [0; ARROW_SPAN];
+        let count = (x % self.by + pixels.len()).div_ceil(self.by).min(self.width - from).min(own.len());
+        if !self.read(from, line, &mut own[..count]) {
+            return false;
+        }
+        for (n, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = own[..count].get((x + n) / self.by - from).copied().unwrap_or(0);
+        }
+        true
     }
 
     /// Copies a piece of what changed below the line of a screen `width`

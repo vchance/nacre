@@ -1113,7 +1113,7 @@ name (`usb-mouse=PORT`), the keyboard likewise (`usb-keyboard=`); the built-in P
 request, which the mouse's badge alone may send. No kernel ABI, kernel limit or disk format changed, and no rule was loosened. The boot is
 `x86-full-desk-mouse`, in the daily run.
 
-**What the person does and sees.** An arrow appears when the mouse first moves, on the windows' face only. A **press** on a window or on the shell's
+**What the person does and sees.** An arrow appears when the mouse first moves, on the windows' face and in the space (9e). A **press** on a window or on the shell's
 pane gives it the keys. **Dragging a window's title onto another window** swaps the two. **Dragging in a text window or in the pane** marks text,
 which Alt-C copies. A drawn window's program is told of the pointer, in its own pixels, only while it is over its content or held from there. Alt-Tab
 and the keyboard do all they did.
@@ -1157,7 +1157,7 @@ their picture. `console/examples/space-picture.rs` draws it on the host, with ma
 | 3 | On the screen, in the desktop kernels: the console takes the shell's picture and gives it the keys; Ctrl-]; the line's words; the shell's two threads; drawing only what changed, if the measured time asks for it. The first boot, in the daily run |
 | 4 | Lift; the mouse in the space; the boots with a hung file service and with a long `undo` |
 
-**Changed from the design, and why** (decided before the building; part 4 is still to be built):
+**Changed from the design, and why** (decided before the building):
 
 | What the text said | What is decided | Why |
 |---|---|---|
@@ -1187,7 +1187,19 @@ takes when it ends, so panes cost no request.
 be a command. Where there is no memory for the space then, the screen program's still picture stays, and the line says why. That happens on a
 machine with 256 MiB when two programs with windows have just ended: each has 2 MiB and its picture, and keeps them until the shell's next
 command. If the screen program stops answering, the key leads to the space all the same, also where it ended or hung while the text was shown:
-its beat is the time it was written, so that the console sees at the key that it is old.
+its beat is the time it was written, so that the console sees at the key that it is old. The picture is kept then, and looked at again at the next
+key and while the space is shown: a program that was only held up has its windows back.
+
+**Lift.** Enter on a pane lifts it, and those above it with it: the slab shows what the folder held before that run, under "before run N:", and
+only the panes' edges stay where they lay. Enter again, an arrow, or leaving the space puts them back. Nothing is changed by it. The old names are
+read by the reading thread with the calls that `versions` and `undo` use (`OPEN_AT` of the commit before the run), only if the file service is at
+the generation that the run was remembered in, since the number could mean another commit at any other. Where the state is not kept any more it
+says "no longer kept", and where there was no such folder "was not there". The names have no marks. It is the folder at that *path* then: one that
+was renamed since is not followed.
+
+**The mouse in the space** (`full-desk-usb`). The arrow is there as over the windows. A press with the left button goes to what is under it: a pane
+by its tab or by what is seen of its sheet, the folder by its words, a program by its block. A press on the pane the person is at already is as
+Enter. The console tells the shell of that press alone, and not where the arrow goes. All of it can be done by keys.
 
 **What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
 2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. A command that gave up on the file service does

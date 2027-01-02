@@ -268,7 +268,8 @@ impl Tally {
 fn show(number: u32, program: &str, run: &Run, tally: &Tally, whole: bool) {
     let folders = run.roots.iter().map(|root| root.folder.clone()).collect();
     let others = tally.others || run.others.is_none();
-    super::space::remembered(number, program, folders, &tally.first, tally.total, whole, others);
+    let then = super::space::Then { commit: run.before, generation: run.generation };
+    super::space::remembered(number, program, then, folders, &tally.first, tally.total, whole, others);
 }
 
 impl Jobs {

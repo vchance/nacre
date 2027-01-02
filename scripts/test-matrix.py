@@ -7978,6 +7978,17 @@ def desk_space_session(screen):
     screen.text_face()
     key("ctrl-bracket_right")
     screen.space(there)
+    # How long one arrow takes from the key to the screen, with nothing else at work: the console's own count.
+    for arrow, at in (("right", "r"), ("left", "")) * 3:
+        key(arrow)
+        screen.space(there, at)
+        screen.to_text()
+        mark = len(screen.output())
+        screen.command("stats", "on the screen after")
+        took = re.search(r"the space's last key was on the screen after (\d+) us", screen.output()[mark:])
+        print(f"{screen.seen['name']}: one arrow, from the key to the screen: {int(took.group(1)) / 1000:.0f} ms", flush=True)
+        key("ctrl-bracket_right")
+        screen.space(there, at)
     screen.to_text()
 
     # Three runs, and each has its pane on the folder it changed, which comes before the others.
@@ -7995,7 +8006,15 @@ def desk_space_session(screen):
     key("left")
     key("up")
     save_png(screen.space(there, "ru"), stem + "-stage6-runs.png")
+    # Enter lifts the pane: the folder as it was before that run. An arrow puts it back, and so does Enter.
+    old = ["then|garden.txt", "then|gone", "then|ideas.txt"]
+    key("ret")
+    save_png(screen.space([*there, "was|notes|2", *old], "ru"), stem + "-stage6-lifted.png")
     key("left")
+    screen.space(there, "rul")
+    key("ret")
+    screen.space([*there, "was|notes|1", *old], "rul")
+    key("ret")
     screen.space(there, "rul")
     key("down")
     key("right")
@@ -8042,6 +8061,39 @@ def desk_space_session(screen):
     screen.space(there, "rr")
     screen.to_text()
     screen.command("list", "running:")
+
+    # While a long `undo` works, which asks the same file service as the space does: the arrows move the focus, and it is not stopped.
+    # What the folders hold changes all the while, so only the frame is looked at, whose colour nothing else has, and of it the column:
+    # names that come and go move a row at most.
+    def frame():
+        width, _, pixels = ppm_pixels(screen.shot())
+        at = pixels.find(b"\xff\xc0\x40")
+        while at % 3 and at >= 0:
+            at = pixels.find(b"\xff\xc0\x40", at + 1)
+        return at // 3 % width if at >= 0 else -1
+
+    # As many as the small pool keeps the history of.
+    screen.command("run --write /letters /check many 600", "(run 5;")
+    mark = screen.type_line("undo 5")
+    screen.said("type yes to do it: ", mark)
+    monitor.type("yes\r")
+    time.sleep(0.5)
+    key("ctrl-bracket_right")
+    screen.space_line("space  keys: Nacre   working: Ctrl-C stops it")
+    was = screen.wait(lambda: max(frame(), 0), "the focus while `undo` works", 20)
+    for _ in range(3):
+        time.sleep(0.2)
+        if frame() != was:
+            raise OSError("the focus moved to another column with no key pressed")
+    pressed = time.monotonic()
+    key("left")
+    screen.wait(lambda: frame() not in (-1, was), "the focus moves while `undo` works", 20)
+    print(f"{screen.seen['name']}: the focus moved {time.monotonic() - pressed:.1f} s after the key, under `undo`", flush=True)
+    if "put back" in screen.output()[mark:].split("type yes to do it: ")[-1]:
+        raise OSError("the undo ended before the space was looked at")
+    screen.said("put back 600", mark)
+    key("ctrl-bracket_right")
+    screen.text_face()
 
 
 def run_desk_windows(machine, name, log, timeout, session=None, files=None, lines=8000):
@@ -8475,14 +8527,33 @@ def desk_mouse_session(screen):
         return screen.windows(f"{focus}{mouse.at() if arrow else ''}", specs)
 
     # No arrow until the mouse says something; then it is on the still picture.
-    # In the space the pointer moves unseen.
+    top = ["slab|", "name|big"]
+
+    def arrow():
+        return f"arrow|{mouse.x}|{mouse.y}"
+
     screen.to_windows()
-    screen.space(["slab|", "name|big"])
+    screen.space(top)
     mouse.to(mouse.x + 10, mouse.y + 6)
-    time.sleep(1)
-    screen.space(["slab|", "name|big"])
+    screen.space([*top, arrow()])
     screen.to_text()
     screen.command("run --window panes left", "started 1")
+    # A press chooses what is under it: the program's block at the foot, and then the folder by its words. What the arrow covered comes
+    # back where it goes.
+    with_program = [*top, "program|1|panes"]
+    monitor.key("ctrl-bracket_right")
+    monitor.key("ctrl-bracket_right")
+    screen.space([*with_program, arrow()], "", "|windows")
+    mouse.to(100 * scale, height - 60 * scale)
+    screen.space([*with_program, arrow()], "", "|windows")
+    mouse.button(True)
+    screen.space([*with_program, arrow()], "d", "|windows")
+    mouse.button(False)
+    mouse.to(60 * scale, line + 60 * scale)
+    mouse.button(True)
+    mouse.button(False)
+    screen.space([*with_program, arrow()], "", "|windows")
+    screen.to_text()
     screen.command("run --window panes right", "started 2")
     screen.to_windows()
 
@@ -8830,6 +8901,17 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
         silent = "the screen program does not answer"
         monitor.key("ctrl-backslash")
         text_face()
+        # First it is only held up, for 8 s: the key leads on to the space, whose line no longer says so once it answers again, and the
+        # next key finds its picture.
+        monitor.key("f8")
+        time.sleep(3)
+        monitor.key("ctrl-bracket_right")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        screen.space_line("space  keys: Nacre")
+        monitor.key("ctrl-bracket_right")
+        window()
+        monitor.key("ctrl-backslash")
+        text_face()
         monitor.key(ending)
         # Longer than the 2 s without a beat after which it counts as gone.
         time.sleep(4)
@@ -8897,6 +8979,18 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     print(f"x86-full-desk: a command on files while the service still hangs: {waited:.1f} s", flush=True)
     if waited > 9:
         raise OSError(f"a command on a file service that hangs took {waited:.1f} s")
+    # The space comes while it hangs, says that the folder does not answer, and is left by the text key at once.
+    monitor.key("ctrl-bracket_right")
+    window("+mark")
+    monitor.key("ctrl-bracket_right")
+    screen.space(["slab|", "silent", "program|1|panes"], "", "|windows")
+    if time.monotonic() - stalled > 38:
+        raise OSError("the file service may have answered again before the space was looked at")
+    monitor.key("down")
+    screen.space(["slab|", "silent", "program|1|panes"], "d", "|windows")
+    monitor.key("up")
+    monitor.key("ctrl-backslash")
+    text_face()
     # The service is back: the change was made.
     time.sleep(max(0, 45 - (time.monotonic() - stalled)))
     # The space asks it again although no command was typed since the one that gave up.

@@ -20,7 +20,8 @@ pub const STATS: u32 = 1;
 pub const INTERRUPTS: u64 = 1;
 /// In the first word of that request: the answer's words are instead how long
 /// the last picture of half the screen's lines or more took to draw and the
-/// longest of them, in microseconds, and how many there have been.
+/// longest of them, in microseconds, and how many there have been; then the
+/// microseconds from the last key in the space to what it changed, 0 for none.
 pub const PICTURES: u64 = 2;
 /// In the first word of that request: the answer's words are instead how many
 /// writes came as messages, the bytes they gave, and how many times the
@@ -205,10 +206,10 @@ impl Client {
     }
 
     /// The last and the longest time of a picture of half the screen's lines
-    /// or more, in microseconds, and how many there were; for the lender.
-    pub fn pictures(&self) -> Result<[u64; 3], Failed> {
-        let [last, longest, count, _] = self.counters(PICTURES)?;
-        Ok([last, longest, count])
+    /// or more, in microseconds, and how many there were, and the time from
+    /// the last key in the space to the screen; for the lender.
+    pub fn pictures(&self) -> Result<[u64; 4], Failed> {
+        self.counters(PICTURES)
     }
 
     /// Writes that came as messages, their bytes, and the console's
