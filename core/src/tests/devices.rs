@@ -498,6 +498,62 @@ fn a_domains_ports_follow_its_capabilities() {
     w.rig.check();
 }
 
+/// More is derived from it than one hold hands up, and the thread that deletes
+/// it is stopped after the first: the right to the ports is gone all the same.
+#[test]
+fn ports_go_in_the_first_hold_of_a_delete_that_is_never_finished() {
+    let mut w = world();
+    let (p, d) = (w.p, w.rig.domain(w.p));
+    let com1 = w.ports(0x3f8, 8);
+    let others = w.rig.derive_many(p, com1, rights::ALL);
+    let thread = w.rig.second_thread(p);
+    assert_eq!(w.rig.world.ports(d), vec![COM_PORTS[0]]);
+    w.rig.delete_and_stop(p, thread, com1, |rig| {
+        assert_eq!(rig.world.ports(d), vec![], "gone in the first hold");
+    });
+    // The others keep theirs; with the last of them the claim ends, though
+    // the slot is still taken.
+    for (q, slots) in others {
+        let e = w.rig.domain(q);
+        assert_eq!(w.rig.world.ports(e), vec![COM_PORTS[0]]);
+        for slot in slots {
+            w.rig.ok(q, call::DELETE, [slot, 0, 0, 0]);
+        }
+        assert_eq!(w.rig.world.ports(e), vec![]);
+    }
+    w.ports(0x3f8, 8);
+    w.ok(call::DELETE, [com1, 0, 0, 0]);
+    assert_eq!(w.rig.world.ports(d), vec![COM_PORTS[0]], "the new one's");
+    w.rig.check();
+}
+
+/// As above: a line bound through the capability is masked and bound no more.
+#[test]
+fn an_interrupt_goes_in_the_first_hold_of_a_delete_that_is_never_finished() {
+    let mut w = world();
+    let p = w.p;
+    let line = w.line(LINE);
+    let others = w.rig.derive_many(p, line, rights::ALL);
+    let thread = w.rig.second_thread(p);
+    w.ok(call::INTERRUPT_BIND, [line, NOTIFY, 1, 0]);
+    assert!(w.rig.world.unmasked(LINE as u32));
+    w.rig.delete_and_stop(p, thread, line, |rig| {
+        assert!(!rig.world.unmasked(LINE as u32), "masked in the first hold");
+    });
+    w.rig.scheduler.interrupt(LINE as u32);
+    w.rig.collect();
+    assert_eq!(w.rig.call(p, call::WAIT, [NOTIFY, 0, 0, 0]), failed(status::TIMED_OUT));
+    for (q, slots) in others {
+        for slot in slots {
+            w.rig.ok(q, call::DELETE, [slot, 0, 0, 0]);
+        }
+    }
+    // Nobody holds it: the line can be asked for again.
+    w.line(LINE);
+    w.ok(call::DELETE, [line, 0, 0, 0]);
+    w.rig.check();
+}
+
 #[test]
 fn moving_a_device_capability_moves_the_ports_and_keeps_the_binding() {
     let mut w = world();

@@ -222,8 +222,8 @@ fn destroying_an_object_everybody_holds() {
     rig.check();
 }
 
-/// What was derived from a deleted capability is handed to its parent, all of
-/// it in one hold.
+/// What was derived from a deleted capability is handed to its parent, 128 a
+/// hold, each taken out of one list and put into the other.
 #[test]
 fn deleting_a_capability_with_many_children() {
     let (mut rig, p) = one();
@@ -240,7 +240,7 @@ fn deleting_a_capability_with_many_children() {
     }
     let did = longest(|| assert_eq!(rig.call(p, call::DELETE, [middle, 0, 0, 0]), Outcome::Reply(OK)));
     assert_eq!(children, (D - 1) * S);
-    row("deleting a capability: links", did.links, children + 24);
+    row("deleting a capability: links", did.links, 2 * 128 + 24);
 }
 
 /// A `REVOKE` of one branch through every other table, each derived from the
