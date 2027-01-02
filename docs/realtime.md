@@ -282,7 +282,7 @@ out one by one, before the tables grow. These are counts of steps, not times.
 |---|---|---|---|
 | The smallest: any call that is not plain IPC | locks taken after the world lock | D + 6 | 20 |
 | | turns over threads (what is pending of faults, four times) | 4T + 6 | 260 |
-| | turns over domains (what is unmapped) | D | 16 |
+| | turns over domains (before the mark of those that owe a shootdown: D, 16) | 0 | 0 |
 | Destroying one object with one holder (before K1: D x S + 8, 1 025) | places read | 8 | 2 |
 | Destroying an object that every table is full of capabilities to | places read | 68, whatever D | 65 |
 | `DELETE` of a capability, whatever is derived from it | links | 2 × 128 + 24 | 257 |
@@ -290,12 +290,12 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | `REVOKE`, a hold that takes, C in one branch | links | C + 160c + 520 (C + 200 before it closed anything) | 1 104 for 960 |
 | The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
 | The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
-| A step of a `DESTROY` that ends a domain, the others paid for 16 budgets down (before its pass: 7D, 112) | turns over domains | 4D + 16 | 80 |
+| A step of a `DESTROY` that ends a domain, the others paid for 16 budgets down (before its pass: 7D, 112; before the mark: 4D + 16, 80) | turns over domains | 2D + 16 | 48 |
 | | objects looked up (before: 34D, 516) | 304, whatever D | 275 |
-| The same where nothing runs on the budget (before: 5D, 80) | turns over domains | 2D + 16 | 48 |
+| The same where nothing runs on the budget (before: 5D, 80; before the mark: 2D + 16, 48) | turns over domains | 16, whatever D | 16 |
 | | objects looked up (before: 34D, 550) | 304, whatever D | 284 |
 | A step of a `DESTROY` that finishes a larger one, whose caller ended, 16 budgets in all | turns over threads | 14T + 24, however many budgets | 913 |
-| | turns over domains (one for each budget that goes, and two) | 18D + 1 | 289 |
+| | turns over domains (before the mark, one more for each budget that goes: 18D + 1, 289) | D + 1 | 17 |
 | | objects looked up | 740, whatever D | 729 |
 | Every thread's own fault handler goes at once; the domain's does not receive | places | 2T x D x S | 129 025 |
 | Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places | D x S + 8 | 1 025 |

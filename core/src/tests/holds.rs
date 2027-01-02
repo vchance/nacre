@@ -304,8 +304,7 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
 
 /// A step of a `DESTROY` looks at 16 domains, and at the budgets above each,
 /// for the ones that go: 17 objects each where all are as deep as can be. To end
-/// one looks at every domain besides, three times for what it asked or paid
-/// for.
+/// one looks at every domain twice besides, for what it asked and what it gave.
 #[test]
 fn a_step_of_a_destroy() {
     let (mut rig, p) = one();
@@ -313,7 +312,7 @@ fn a_step_of_a_destroy() {
     others_deep_down(&mut rig, p, 1);
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY: domains", did.domains, 3 * D + 16);
+    row("a step of a DESTROY: domains", did.domains, 2 * D + 16);
     row("a step of a DESTROY: objects", did.objects, 17 * 16 + 32);
 }
 
