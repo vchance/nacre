@@ -46,6 +46,7 @@ jobs:
       ruststd: ${{ steps.needs.outputs.ruststd }}
       posix: ${{ steps.needs.outputs.posix }}
       loom: ${{ steps.needs.outputs.loom }}
+      fuzz: ${{ steps.needs.outputs.fuzz }}
       host: ${{ steps.needs.outputs.host }}
       daily: ${{ steps.needs.outputs.daily }}
       kernels: ${{ steps.needs.outputs.kernels }}
@@ -158,6 +159,22 @@ jobs:
         run: |
           cargo test --locked --release -p nacre-fs --test full_pools
           cargo test --locked --release -p nacre-files --test history
+
+  # The fuzzers run nightly; that they still compile, every change to what they use has to show.
+  fuzz-targets:
+    name: Fuzz targets compile
+    needs: placement
+    if: needs.placement.outputs.fuzz == 'true'
+    timeout-minutes: 10
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "fuzz -> target"
+          key: fuzz-check
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
   loom:
     name: Loom models

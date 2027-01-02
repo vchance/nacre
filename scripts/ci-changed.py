@@ -108,10 +108,19 @@ def host_parts(files):
     return parts
 
 
+def fuzz_builds(files):
+    """Whether a change to `files` can stop a fuzz target from compiling: fuzz/, what its crates are built from, and
+    the trees that the TLS crates take theirs from."""
+    folders, others = built_from(["fuzz"])
+    return any(re.search(COMMON + r"|^(tls|third_party)/", f) or f in others or any(f.startswith(d + "/") for d in folders)
+               for f in files)
+
+
 def needed(files, daily=False):
     """The checks of a pull request that changes `files` (None: not known); with `daily`, every one there is."""
     every = daily or not files
     wants = {part: every or any(re.search(pattern, f) for f in files) for part, pattern in PARTS.items()}
+    wants["fuzz"] = every or any(re.search(ALL, f) for f in files) or fuzz_builds(files)
     return dict(wants, daily=daily, host=["core", "rest", *HOST] if every or any(re.search(ALL, f) for f in files) else host_parts(files),
                 kernels=RELEASE + DEBUG if daily else RELEASE)
 
@@ -154,12 +163,17 @@ def self_test():
     assert host("usb/src/lib.rs") == host("xhci/src/tests.rs") == {"usb"}
     assert host("Cargo.lock") == host(".cargo/config.toml") == host("scripts/ci-parts.py") == set(HOST)
     assert on("docs/a.md", "ring/src/lib.rs", "tls/src/lib.rs") == {"loom", "outside"}
+    for name in ("fuzz/fuzz_targets/console.rs", "console/src/pointer.rs", "console/tests/common/invariants.rs", "abi/src/lib.rs",
+                 "tls/Cargo.lock", ".github/workflows/ci.yml"):
+        assert needed([name])["fuzz"], name
+    assert not needed(["docs/a.md", "kernel/src/main.rs", "README.md"])["fuzz"]
+    assert needed(None)["fuzz"]
     # A name that only holds one of these is another file.
     assert on("docs/tls/x.md", "docs/ring/x.md", "kernel/src/arch/aarch64/user.rs") == set()
     assert on(".github/workflows/ci.yml") == on("scripts/ci-parts.py") == set()
-    assert {p for p, on_ in needed(None).items() if on_ is True} == every
+    assert {p for p, on_ in needed(None).items() if on_ is True} == every | {"fuzz"}
     # The daily run has everything.
-    assert {p for p, on_ in needed(None, daily=True).items() if on_ is True} == every | {"daily"}
+    assert {p for p, on_ in needed(None, daily=True).items() if on_ is True} == every | {"fuzz", "daily"}
     assert set(needed(None, daily=True)["host"]) == set(needed(None)["host"]) == {"core", "rest", *HOST}
     assert needed(None, daily=True)["kernels"] == RELEASE + DEBUG
     # Every pattern still names a file that exists, so that a moved one is noticed.
