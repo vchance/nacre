@@ -1126,12 +1126,16 @@ fn a_delete_that_is_never_finished_keeps_no_function_and_no_window() {
     });
     let thread = w.rig.second_thread(p);
     w.rig.delete_and_stop(p, thread, device, |_| {});
+    fake_dma::take_events();
     for slot in devices {
         w.rig.ok(q, call::DELETE, [slot, 0, 0, 0]);
     }
-    // Nobody holds the function: it can be claimed again.
-    let (again, _) = w.claim(EDU);
-    w.ok(call::DMA_ATTACH, [space, again, 0, 0]);
+    // Nobody holds the function: it is detached and released, and the space
+    // takes another.
+    let events = fake_dma::take_events();
+    assert!(matches!(events[..], [Event::Detached(EDU, 1, _), Event::Released(EDU)]), "{events:?}");
+    let (other, _) = w.claim(WEAK);
+    w.ok(call::DMA_ATTACH, [space, other, 0, 0]);
     w.ok(call::DELETE, [device, 0, 0, 0]);
     w.ok(call::DELETE, [memory, 0, 0, 0]);
 }
