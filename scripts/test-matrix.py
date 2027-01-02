@@ -15770,6 +15770,9 @@ class UsbnetBoot:
 
     def up(self, keyboard=True, network=True):
         """Up to a shell, with a keyboard that types and a network."""
+        # The shell's first prompt, not only its greeting: between the two it reads the time's settings from the pool. A line typed
+        # then is kept and run after the prompt, and `ends` would take that prompt for the end of the command.
+        self.wait(lambda: re.search(r"(?s)nacre shell; type help\n.*?(?<=\n)> ", self.output()), "the shell's first prompt")
         self.until(r"files: opened a pool .* sessions at most.*$")
         if keyboard:
             self.until(KBD_TYPES)
