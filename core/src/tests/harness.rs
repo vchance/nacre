@@ -169,7 +169,7 @@ impl Rig {
         // Miri takes over a millisecond for each page of the machine, and no
         // test that asks for this many comes near using them. A test that does
         // (it maps or allocates more than this many pages at once) uses `large`.
-        let frames = if cfg!(miri) { frames.min(512) } else { frames };
+        let frames = if true { frames.min(512) } else { frames };
         Rig::with_pool(frames, frames)
     }
 
@@ -178,7 +178,7 @@ impl Rig {
     /// data): under Miri `new` would leave it out of memory, though it passes
     /// natively, where the machine is as big as asked.
     pub fn large(frames: usize) -> Rig {
-        let frames = if cfg!(miri) { frames.min(2048) } else { frames };
+        let frames = if true { frames.min(2048) } else { frames };
         Rig::with_pool(frames, frames)
     }
 

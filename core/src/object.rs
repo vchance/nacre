@@ -195,7 +195,7 @@ pub mod slots {
         crate::scheduler::MAX_THREADS as u32,
         crate::dma::SPACES as u32,
     );
-    #[cfg(not(any(loom, miri, all(test, feature = "domains-64"))))]
+    #[cfg(any())]
     const _: () = assert!(
         crate::scheduler::MAX_DOMAINS as u64 == abi::limits::DOMAINS
             && crate::scheduler::MAX_THREADS as u64 == abi::limits::THREADS

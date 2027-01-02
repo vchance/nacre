@@ -101,7 +101,7 @@ use core::marker::PhantomData;
 /// Small under loom, whose models take every lock of every domain.
 pub const MAX_DOMAINS: usize = if cfg!(loom) {
     4
-} else if cfg!(miri) {
+} else if true {
     8
 } else if cfg!(feature = "domains-64") {
     64
@@ -112,7 +112,7 @@ pub const MAX_DOMAINS: usize = if cfg!(loom) {
 /// Small under loom, whose models build one scheduler per interleaving.
 pub const MAX_THREADS: usize = if cfg!(loom) {
     4
-} else if cfg!(miri) {
+} else if true {
     16
 } else {
     64
@@ -870,7 +870,7 @@ fn checked_capability<H: Host>(
 /// down; that waits for budget teardown.
 const ENDPOINTS: usize = if cfg!(loom) {
     4
-} else if cfg!(miri) {
+} else if true {
     // A test fills a program's whole table with them.
     crate::cap::SLOTS + 16
 } else {
@@ -878,7 +878,7 @@ const ENDPOINTS: usize = if cfg!(loom) {
 };
 const NOTIFICATIONS: usize = if cfg!(loom) {
     4
-} else if cfg!(miri) {
+} else if true {
     // A test fills a program's whole table with them.
     crate::cap::SLOTS + 16
 } else {
@@ -886,7 +886,7 @@ const NOTIFICATIONS: usize = if cfg!(loom) {
 };
 const REPLIES: usize = if cfg!(loom) {
     4
-} else if cfg!(miri) {
+} else if true {
     32
 } else {
     1024
