@@ -65,11 +65,12 @@ const BUDGET: usize = 200;
 /// kernel objects take frames from sandbox memory and give them back.
 const FLOOR: usize = 24;
 const BUDGET_SLOT: u64 = abi::BUDGET_SLOT as u64;
-/// Where the programs start with their memory object, the device control and
-/// the random number generator.
+/// Where the programs start with their memory object, the device control, the
+/// random number generator and the wall clock.
 const MEMORY: u64 = 3;
 const CONTROL: u64 = 4;
 const ENTROPY: u64 = 5;
+const CLOCK: u64 = 6;
 const AWKWARD: [u64; 20] = [
     0,
     1,
@@ -396,7 +397,7 @@ impl Driver {
         let at = device_address(seed >> 16);
         // Any budget it holds: one it split can be destroyed under all this.
         let budget = self.named(p, seed >> 40, is_budget)?;
-        match seed % 5 {
+        match seed % 8 {
             // A device that reaches the program's memory.
             0 => {
                 let function = u64::from(FUNCTIONS[(seed >> 8) as usize % 3]);
@@ -435,8 +436,36 @@ impl Driver {
                 let thread = [budget, abi::NO_SLOT, 0, 0, 0, 0, 0, 0];
                 let thread = self.makes_slot(p, call::THREAD_CREATE, thread)?;
                 self.makes(p, call::CONTEXT_BIND, [context, thread, 0, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::CONTEXT_NOTIFY, [context, 2, 1, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::CONTEXT_INFO, [context, 0, 0, 0, 0, 0, 0, 0])?;
                 let entry = USER_BASE as u64 + 0x40;
                 self.makes(p, call::THREAD_START, [thread, entry, entry + 0x1000, 0, 0, 0, 0, 0])?;
+            }
+            // A budget with something on it, destroyed a step at a time: the
+            // rest of its steps are taken as the thread is picked again.
+            4 => {
+                let sub = self.makes_slot(p, call::SPLIT, [BUDGET_SLOT, 8 + (seed >> 8) % 8, 0, 0, 0, 0, 0, 0])?;
+                self.makes_slot(p, call::ALLOCATE, [sub, 1 + (seed >> 16) % 4, 0, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::DESTROY, [sub, 0, 0, 0, 0, 0, 0, 0])?;
+            }
+            // A call from another program, received and answered.
+            5 => {
+                let domain = self.scheduler.domain_of(p);
+                let mut others = self.processes.iter().copied();
+                let caller = others.find(|&t| self.ready(t) && self.scheduler.domain_of(t) != domain)?;
+                self.makes(caller, call::CALL, [0, 0, NONE, NONE, 0, 0, 0, 0]);
+                self.makes(p, call::RECEIVE, [1 << 16, 0, NONE, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::REPLY, [1, 0, NONE, 0, 0, 0, 0, 0])?;
+            }
+            // The time, and a line that interrupts.
+            6 => {
+                let wall = abi::time::EARLIEST + (seed >> 8) % (1 << 50);
+                self.makes(p, call::TIME_SET, [CLOCK, wall, 0, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::TIME_READ, [CLOCK, 0, 0, 0, 0, 0, 0, 0])?;
+                let line = [CONTROL, u64::from(LINES.start) + (seed >> 4) % 4, 0, 0, 0, 0, 0, 0];
+                let line = self.makes_slot(p, call::INTERRUPT_CREATE, line)?;
+                self.makes(p, call::INTERRUPT_BIND, [line, 2, 1, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::INTERRUPT_ACK, [line, 0, 0, 0, 0, 0, 0, 0])?;
             }
             // The serial port the kernel's log goes to, a range in a range,
             // and bytes from a generator nobody seeded, or the program did.
