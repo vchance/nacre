@@ -8,7 +8,7 @@ use crate::budget::{self, SPARE, said};
 use nacre_files::open::GIVE_UP_RUNS;
 use nacre_files::proto::{BUFFER, DURABLE, ROOT_HANDLE, SESSIONS, TXN_SHARE, TXN_SHARED, TXNS, kind, op, status};
 use nacre_files::service::{Clock, Config};
-use nacre_fs::{Durability, FormatOptions, Fs, Retention, Stamp, WallClock};
+use nacre_fs::{CHANGED_LIMIT, DIRTY_LIMIT, Durability, FormatOptions, Fs, Retention, Stamp, WallClock};
 
 /// The free and waiting runs of the drive as the commit is given up: a level
 /// the test sets, for nothing bounds their number.
@@ -189,9 +189,35 @@ pub fn run(full: bool) {
     if full {
         // Content not written back, outside any transaction.
         let file = rig.create(0, ROOT_HANDLE, 0, "unwritten", kind::FILE);
-        for n in 0..30 {
-            rig.ok(0, op::WRITE, [file, 0, n * BUFFER as u64, BUFFER as u64], &data);
+        // The pool holds so much of it, and so much of changed nodes, and past
+        // either writes a checkpoint, which takes both off the heap. How near
+        // the steps before came to that is chance: from a checkpoint on, both
+        // are filled to just under what they may be.
+        let unwritten = |rig: &mut budget::Rig| rig.service.fs().unwrap().dirty_held();
+        let changed = |rig: &mut budget::Rig| rig.service.fs().unwrap().changed_held();
+        println!("changed nodes before: {} KiB", changed(&mut rig) >> 10);
+        rig.ok(0, op::WRITE | DURABLE, [file, 0, 0, 4096], &data[..4096]);
+        assert!(changed(&mut rig) < CHANGED_LIMIT / 4, "no checkpoint was made");
+        let mut more = 0;
+        while changed(&mut rig) + (128 << 10) < CHANGED_LIMIT {
+            let file = rig.create(0, ROOT_HANDLE, 0, &format!("{more:0>240}"), kind::FILE);
+            rig.ok(0, op::RELEASE, [file, 0, 0, 0], &[]);
+            more += 1;
+            assert!(more < 20_000, "changed nodes stay at {} KiB", changed(&mut rig) >> 10);
         }
+        println!("changed nodes: {} KiB of {}, {more} files", changed(&mut rig) >> 10, CHANGED_LIMIT >> 10);
+        let mut at = 0;
+        loop {
+            let before = unwritten(&mut rig);
+            rig.ok(0, op::WRITE, [file, 0, at, BUFFER as u64], &data);
+            at += BUFFER as u64;
+            let after = unwritten(&mut rig);
+            assert!(after > before, "written out at {before} bytes of {DIRTY_LIMIT}");
+            if after + (after - before) > DIRTY_LIMIT {
+                break;
+            }
+        }
+        println!("unwritten: {} bytes of {DIRTY_LIMIT}, {} buffers", unwritten(&mut rig), at / BUFFER as u64);
         said("unwritten content");
         // Not a part has gone empty unseen: transactions, log, mappings and
         // this content together. Without the mappings it is under this.
