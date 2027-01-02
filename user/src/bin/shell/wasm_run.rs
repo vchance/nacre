@@ -29,12 +29,13 @@ const _: () = assert!(nacre_start::OUTPUT_HEADER == storage::HEADER);
 use super::volumes::{self, Place};
 use super::{COMPONENT_LEAST, INPUT_MOST, Job, Jobs, LOOK_NS, Name, OUTPUT_AT, RunError, SETTLE_NS, Start, TOOL, ended, reclaim};
 
-/// What the image says of the runner and the translator: the SHA-256 of each, in digits, or nothing where this build was made without
-/// them (a `.wasm` is then refused in words).
 /// The most the translator is given, in MiB, where the shell has it free. Measured (`translate`'s own peak of heap): 24 MiB for 782 KiB of
 /// input, 27 for 910 KiB, 49 for 1.6 MiB, 79 for 2.7 MiB of many small functions, 65 for the 3.5 MiB of jaq; and about 10 MiB more of --mem
 /// than the peak. 192 covers the 4 MiB an input may be.
 const TRANSLATOR_MOST: usize = 192;
+
+/// What the image says of the runner and the translator: the SHA-256 of each, in digits, or nothing where this build was made without
+/// them (a `.wasm` is then refused in words).
 const RUNNER_SHA256: Option<&str> = option_env!("NACRE_WASM_RUNNER_SHA256");
 const TRANSLATE_SHA256: Option<&str> = option_env!("NACRE_WASM_TRANSLATE_SHA256");
 
@@ -490,7 +491,8 @@ impl Jobs {
             return Err(self.cannot(format_args!("{name}: no room for the translator's output (4 MiB, from the shell's own memory)")));
         };
         // What the shell has free, less 2 MiB for itself, and TRANSLATOR_MOST at the most; never less than 24 MiB for a small file and 48 for
-        // another, which is what a shell of 64 MiB gives. A budget costs nothing it does not use.
+        // another, which is what a shell of 64 MiB gives. The budget is taken whole while it runs: where under 194 MiB are free, only 2 are
+        // left for anything else paid from the shell, which waits for the translator.
         let floor: usize = if plain.bytes < 256 << 10 { 24 } else { 48 };
         let mebibytes = (super::free_pages() >> 8).saturating_sub(2).min(TRANSLATOR_MOST).max(floor);
         let pages = mebibytes << 8;
@@ -552,7 +554,6 @@ impl Jobs {
             }
         }
         // The translator's domain is gone: its output is the shell's alone.
-        };
         let _ = delete(tool.memory);
         let secs = (clock().saturating_sub(began) / 1_000_000_000) as u32;
         // Read through a capability of its own, read only, so that the mapping goes with it.
