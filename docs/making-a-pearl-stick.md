@@ -46,7 +46,9 @@ With `--device` only a disk device is taken. It refuses, each of them tested:
   boots from, and that includes a Pearl stick this program made: to remake one,
   erase it first with the system's own disk tool (on Linux `wipefs -a` or GParted,
   on macOS `diskutil eraseDisk MS-DOS X MBR diskN`, on Windows Disk Management or
-  `diskpart clean`), then run the program again;
+  `diskpart clean`), then run the program again. Those tools erase at once and do
+  not ask, so the refusal is used first to be sure which disk it is: its words
+  list what the disk holds. The steps are in `laptop-write-setup.md` 10, C;
 - a stick whose table or FAT volume cannot be read (including a FAT root folder
   that does not read), that has an extended partition, or whose FAT-type partition
   has no FAT boot sector, whose contents it could not show;

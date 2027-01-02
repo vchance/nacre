@@ -283,7 +283,7 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | The smallest: any call that is not plain IPC | locks taken after the world lock | D + 6 | 20 |
 | | turns over threads (what is pending of faults, four times) | 4T + 6 | 260 |
 | | turns over domains (what is unmapped) | D | 16 |
-| Destroying one object with one holder (before K1: D x S + 8, 1 025) | places read | 8 | 1 |
+| Destroying one object with one holder (before K1: D x S + 8, 1 025) | places read | 8 | 2 |
 | Destroying an object that every table is full of capabilities to | places read | 68, whatever D | 65 |
 | `DELETE` of a capability, C derived from it | links | C + 24, C up to all places | 964 for 960 |
 | The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
@@ -300,6 +300,8 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | | run queue entries | T x T / 2 | 1 953, 1 957 |
 | A new ceiling for a domain with every thread, each on a context and runnable, no loans | threads | 10T + 8 | 641 |
 | | run queue entries | 3T x T | 11 781 |
+| A message that moves four notifications away, nobody waiting on them | threads | 4T + 32 | 264 |
+| The same, every other thread of the domain waiting on one of them (before 2027-01-02 they were not looked at) | threads | 27T | 1 710 |
 | A server on a donating endpoint receives again (the path of a message, no world lock) | threads | T + 24 | 78 |
 | A signal for W waiters behind I others (no world lock) | threads | 2I(W + 1) + 12W | 2 278 |
 | Every thread due back from its period at once, interrupts off | threads | 4T | 253 |

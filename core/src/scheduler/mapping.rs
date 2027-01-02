@@ -974,51 +974,8 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => {}
         }
 
-        // A thread waiting on an object its domain no longer holds would wait
-        // forever. It leaves the queue before the object can go: a waiter's
-        // domain holds a capability, so the object outlives the waiter until
-        // here. What it waits for is read from where it waits, which says the
-        // same as its state does and cannot change under this. A sender also
-        // leaves when the capability it sends through goes, even if its domain
-        // holds another to the same endpoint: its message carries this one's
-        // badge, which must not be delivered once the capability is revoked.
-        let s = self.s;
-        let waited = matches!(capability.kind, Kind::Endpoint | Kind::Notification);
-        for t in threads_of(s, d).filter(|_| waited) {
-            // A faulted thread's wait is on its handler, not on anything
-            // its domain holds.
-            if s.thread(t).fault.is_some() {
-                continue;
-            }
-            let Some(wait) = s.threads.wait(t) else {
-                continue;
-            };
-            let holds = self.tables[d].holds(capability.object);
-            let waits_here = match (wait.on, capability.kind) {
-                (Queued::Senders, Kind::Endpoint) => {
-                    wait.slot == capability.slot
-                        && (!holds || self.s.threads.parcel(t).via == capability.id)
-                }
-                // A receiver needs a capability that lets it receive, not just
-                // one to the same endpoint: it must not outlive the last.
-                (Queued::Receivers, Kind::Endpoint) => {
-                    wait.slot == capability.slot
-                        && !self.tables[d]
-                            .iter()
-                            .any(|(_, c)| c.object == capability.object && c.rights & rights::RECEIVE != 0)
-                }
-                (Queued::Waiters, Kind::Notification) => !holds && wait.slot == capability.slot,
-                _ => false,
-            };
-            if waits_here {
-                self.s.cancel(
-                    t,
-                    Some(wait.epoch),
-                    Filter::Any,
-                    &How::Wake(short([status::GONE, 0, 0, 0])),
-                );
-            }
-        }
+        // Before the object can go.
+        self.wake_unheld(d, &capability);
         // The last capability to receive from an endpoint closes it, waking
         // every sender and caller still queued.
         self.note_unreceived(&capability);
@@ -1030,6 +987,68 @@ impl<H: Host> Locked<'_, '_, H> {
         // A dead capability holds nothing.
         if capability.kind != Kind::Dead {
             self.release(capability.object);
+        }
+    }
+
+    /// `capability` has left domain `d`'s table, deleted or moved to another
+    /// domain: the threads of `d` that wait for what they now have no
+    /// capability to wait for are woken with `GONE`. No object is locked.
+    pub(super) fn wake_unheld(&mut self, d: usize, capability: &Capability) {
+        // A thread waiting on an object its domain no longer holds would wait
+        // forever. It leaves the queue before the object can go: a waiter's
+        // domain holds a capability, so the object outlives the waiter until
+        // here. What it waits for is read from where it waits, which says the
+        // same as its state does and cannot change under this. A sender also
+        // leaves when the capability it sends through goes, even if its domain
+        // holds another to the same endpoint: its message carries this one's
+        // badge, which must not be delivered once the capability is revoked.
+        let s = self.s;
+        // Mostly nobody waits, which one lock says.
+        let idle = match capability.kind {
+            Kind::Endpoint => s.endpoint(capability.slot).is_idle(),
+            Kind::Notification => s.notification(capability.slot).is_idle(),
+            _ => true,
+        };
+        if idle {
+            return;
+        }
+        for t in threads_of(s, d) {
+            // A faulted thread's wait is on its handler, not on anything
+            // its domain holds.
+            if s.thread(t).fault.is_some() {
+                continue;
+            }
+            let Some(wait) = s.threads.wait(t) else {
+                continue;
+            };
+            let holds = self.tables[d].holds(capability.object);
+            // A receiver or a waiter needs a capability with that right, not
+            // just one to the same object: it must not outlive the last.
+            let may = |right: Rights| {
+                let mut left = self.tables[d].iter();
+                left.any(|(_, c)| c.object == capability.object && c.rights & right != 0)
+            };
+            let waits_here = match (wait.on, capability.kind) {
+                (Queued::Senders, Kind::Endpoint) => {
+                    wait.slot == capability.slot
+                        && (!holds || self.s.threads.parcel(t).via == capability.id)
+                }
+                (Queued::Receivers, Kind::Endpoint) => {
+                    wait.slot == capability.slot && !may(rights::RECEIVE)
+                }
+                (Queued::Waiters, Kind::Notification) => {
+                    wait.slot == capability.slot && !may(rights::WAIT)
+                }
+                _ => false,
+            };
+            if waits_here {
+                self.s.cancel(
+                    t,
+                    Some(wait.epoch),
+                    Filter::Any,
+                    &How::Wake(short([status::GONE, 0, 0, 0])),
+                );
+            }
         }
     }
 }

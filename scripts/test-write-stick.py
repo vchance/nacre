@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of what `scripts/laptop-stick.py --nvme-write`, `--nvme-zero` and
-`--full-write` decide without building anything: which report they will make a stick from, which
+"""Tests of what `scripts/laptop-stick.py --nvme-write`, `--nvme-zero`,
+`--full-write` and `--everyday` decide without building anything: which report they will make a stick from, which
 features and environment, and which kernel image they accept
 (docs/laptop-write-setup.md).
 
@@ -188,8 +188,7 @@ class Build(unittest.TestCase):
     window = dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648, count=41943040, blocks=BLOCKS)
 
     def image(self, zero=False, *more):
-        mark = stick.ZERO_MARK + b"a Write command exists in this build; it zeroes the window once and serves nothing)" \
-            if zero else stick.WRITE_MARK + b" (a Write command exists in this build)"
+        mark = stick.ZERO_MARK + b"a Write command exists in this build)\0" + stick.ASK_MARK if zero else stick.WRITE_MARK + b" (a Write command exists in this build)"
         return b"\0".join((b"junk", mark, stick.gate_text(self.window).encode(), b"more", *more))
 
     def test_the_build_environment_has_nothing_that_changes_what_is_compiled(self):
@@ -296,6 +295,11 @@ class Build(unittest.TestCase):
     def test_the_right_images_pass(self):
         stick.check_write_image(self.image(), self.window, False)
         stick.check_write_image(self.image(True), self.window, True)
+
+    def test_a_clearing_stick_that_does_not_ask_is_refused(self):
+        # A revision whose stick erases when it is started.
+        with self.assertRaisesRegex(stick.Refused, "does not ask for a typed line"):
+            stick.check_write_image(self.image(True).replace(stick.ASK_MARK, b""), self.window, True)
 
     def test_the_bench_stick_needs_its_revision_next_to_the_report_header(self):
         header = b"nacre storage bench report, revision "
@@ -611,6 +615,84 @@ class FullWasm(unittest.TestCase):
                               ["--full-write", "--wasm", "--nvme-off", runner, translator, "R", "HEAD"]):
                 done = subprocess.run([sys.executable, script, *arguments], capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(done.returncode, 0, arguments)
+                self.assertNotIn("building", done.stdout, arguments)
+
+
+class Everyday(unittest.TestCase):
+    """`--everyday`: the one kernel with two writers, the drive's inside the gate and the Pearl stick's inside its pool."""
+
+    writing = FullWrite("test_the_right_report_and_image_pass")
+    matrix, window, revision = writing.matrix, writing.window, writing.revision
+    hashes = ("a" * 64, "b" * 64)
+    both = (matrix.PEARL_WRITE_MARK, matrix.USB_STOR_WRITE_MARK)
+
+    def image(self, *more, **kind):
+        return self.writing.image(stick.wasm_mark(self.hashes), *more, **kind)
+
+    def check(self, image, window=None):
+        stick.check_everyday_image(image, self.matrix, window or self.window, self.revision, self.hashes)
+
+    def refused(self, image, reason="", window=None):
+        with self.assertRaisesRegex(stick.Refused, reason):
+            self.check(image, window)
+
+    def test_the_right_image_passes(self):
+        self.check(self.image(*self.both))
+
+    def test_each_writer_must_be_there_once(self):
+        pearl, sends = self.both
+        self.refused(self.image(pearl), "lacks the mark of the code that writes")
+        self.refused(self.image(sends), "not in the image exactly once")
+        self.refused(self.image(pearl, sends, pearl), "not in the image exactly once")
+        self.refused(self.image(), "not in the image exactly once")
+        good = self.image(*self.both)
+        self.refused(good.replace(stick.WRITE_MARK, stick.READ_ONLY_MARK), "driver build line")
+        self.refused(good + stick.WRITE_MARK, "driver build line")
+        self.refused(good.replace(stick.gate_text(self.window).encode(), b"nacre-gate: none;"), "gate text")
+
+    def test_nothing_else_that_writes_or_tests_is_taken(self):
+        for mark in (*stick.never_in_full(self.matrix, True), stick.ZERO_MARK, stick.READ_ONLY_MARK, stick.ASK_MARK[:5] + b"nacre NVMe zeroing stick",
+                     stick.gate_text(self.window).encode(), b"nacre-gate: none;", stick.NVME_OFF_OPTIONS.encode()):
+            if mark not in self.both:
+                self.refused(self.image(*self.both, mark))
+
+    def test_what_the_writing_stick_refuses_is_refused(self):
+        self.refused(self.image(*self.both, gate=stick.gate_text(dict(self.window, first=1)).encode()), "gate text")
+        self.refused(self.image(*self.both, built=b"built from revision def5678;"), "exactly once that it was")
+        self.refused(self.image(*self.both, marks=stick.FULL_MARKS[:2]), "formats nothing")
+        self.refused(self.image(*self.both, options=b""), "no options")
+        self.refused(self.writing.image(*self.both), "hashes of the WebAssembly")
+
+    def test_no_other_option_takes_its_image(self):
+        image = self.image(*self.both)
+        for check in (lambda: stick.check_full_write_image(image, self.matrix, self.window, self.revision, self.hashes),
+                      lambda: stick.check_pearl_image(image, self.matrix),
+                      lambda: stick.check_full_image(image, self.matrix, wasm=self.hashes),
+                      lambda: stick.check_write_image(image, self.window, True)):
+            with self.assertRaises(stick.Refused):
+                check()
+        # Nor is the image of the one writer or of the other taken for it.
+        self.refused(self.image())
+        self.refused(b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", *self.both, stick.NO_BUILT_IN)))
+
+    def test_it_is_refused_by_its_arguments_before_anything_is_built(self):
+        script = os.path.join(ROOT, "scripts", "laptop-stick.py")
+        with tempfile.TemporaryDirectory() as top:
+            paths = {}
+            for name, data in (("run", b"runner"), ("tr", b"translator"), ("good", self.writing.pool().encode()),
+                               ("empty", report(extra=("pearl: window is zero",)).encode()),
+                               ("two", self.writing.pool(partitions=PARTITIONS + ((NACRE, "Nacre pool", 2000408576, 2000408700),)).encode())):
+                paths[name] = os.path.join(top, name)
+                with open(paths[name], "wb") as f:
+                    f.write(data)
+            files = [paths["run"], paths["tr"]]
+            for arguments, reason in ((files + [paths["empty"], "HEAD"], "not 'formatted pool'"), (files + [paths["two"], "HEAD"], "shows 2 partitions"),
+                                      ([paths["good"], "HEAD"], "Usage"), (["--wasm", *files, paths["good"], "HEAD"], "Usage"),
+                                      (["--nvme-off", *files, paths["good"], "HEAD"], "--nvme-off is for --full"),
+                                      ([paths["run"], paths["run"], paths["good"], "HEAD"], "the same file")):
+                done = subprocess.run([sys.executable, script, "--everyday", *arguments], capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(done.returncode, 0, arguments)
+                self.assertIn(reason, done.stderr)
                 self.assertNotIn("building", done.stdout, arguments)
 
 

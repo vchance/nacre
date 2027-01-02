@@ -907,7 +907,9 @@ Where this document was silent or ambiguous, the code chose as follows.
     derives from one does (ABI 3.0; before, they were removed in the
     delivery, which is not bounded for any number of mappings): the new
     holder's `REVOKE` removes them, so none is one its revocation would
-    miss. A reply object may only be moved: sending it without `MOVE`, or
+    miss. The sender's threads that wait on a moved endpoint or notification
+    with nothing left to wait with are woken with `GONE` in the hold that
+    delivers it, as by a `DELETE` (2027-01-02). A reply object may only be moved: sending it without `MOVE`, or
     `DERIVE`, is `NOT_PERMITTED`.
 20. **One deadline per call.** `CALL`'s deadline covers waiting for a server and
     then for the answer: the caller keeps the wait, and so its epoch and its

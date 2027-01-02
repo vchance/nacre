@@ -5279,3 +5279,49 @@ fn loom_a_copy_racing_the_destroy_of_what_it_copies() {
         s.check_waits();
     });
 }
+
+/// A thread begins to wait on a notification on one core while another thread
+/// of its domain moves the domain's only capability to it away on another, and
+/// the new holder deletes it. Either the wait comes first and is ended with
+/// `GONE`, or the move does and the call finds no capability. Nobody waits on
+/// what is gone.
+#[test]
+fn loom_a_move_racing_a_wait_on_what_is_moved() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let notification = s.create_unowned(Object::notification());
+        let reply = s.create_unowned(Object::reply());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let r = s.spawn_bare("r", &[(endpoint, rights::ALL), (reply, 0)], budget).unwrap();
+        let way = s.give(s.domain_of(r), 0, s.domain_of(m), rights::SEND | rights::GRANT);
+        assert_eq!(
+            syscall(&s, r, 0, call::RECEIVE, args([1 << 16 | 1 << 32, 0, NONE, NEVER])),
+            Done::Blocked
+        );
+        RUNS.lock().unwrap().clear();
+        let waiter = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::WAIT, args([0, 0, 0, NEVER])))
+        };
+        // The notification is in slot 0.
+        let message = [way, abi::info::MOVE, !0xffff, NEVER, 0, 0, 0, 0];
+        let sent = syscall(&s, m, 0, call::SEND, message);
+        assert!(matches!(sent, Done::Ran([status::OK, ..])), "{sent:?}");
+        let waited = waiter.join().unwrap();
+        let gone = [status::GONE, 0, 0, 0, 0, 0, 0, 0];
+        match waited {
+            Done::Ran(results) => assert_eq!(results[0], status::NO_CAPABILITY),
+            Done::Blocked => assert_eq!(queued(t), [gone]),
+            Done::WokenFirst(results) => assert_eq!(results, gone),
+            Done::Ended => panic!("ended"),
+        }
+        assert_eq!(s.state(t), State::Ready);
+        s.check_waits();
+        let landed = queued(r)[0][2] & 0xffff;
+        let deleted = syscall(&s, r, 0, call::DELETE, args([landed, 0, 0, 0]));
+        assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+        assert!(s.global().objects.get(notification).is_none());
+        s.check_waits();
+    });
+}

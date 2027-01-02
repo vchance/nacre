@@ -2976,19 +2976,29 @@ fn nvme_report(boot: &Boot) -> Result<(), &'static str> {
 }
 
 /// The NVMe zeroing stick (`docs/design-nvme.md` section 15): the driver
-/// alone, in its zero mode. No storage manager, no file service, no client.
+/// alone, in its zero mode, and the console, at which it asks a person for a
+/// line before it writes anything. No storage manager, no file service, no
+/// client. Without a console it is not started.
 fn nvme_zero(boot: &Boot) -> Result<(), &'static str> {
+    let console = start_console(boot)?;
     let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
-    let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
-    let zero = start_on(boot, "nvme", 3, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    let driver = [
+        give(CONTROL_SLOT as u64, 0, CONTROL, 0),
+        give(unused, 1, RECEIVE, 0),
+        give(console, user::link::CLEAR_CONSOLE, SEND | GRANT, user::terminal::LENT),
+        give(ENTROPY_SLOT as u64, user::link::CLEAR_ENTROPY, READ, 0),
+    ];
+    // As much again as other programs: it makes a volume, and has a heap for it.
+    let zero = start_on(boot, "nvme", 3, &driver, 2 * PAGES, DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("the NVMe driver did not start")?;
-    // Zeroing a window of tens of GiB, reading it back, and a drive's shutdown.
-    let ended = wait_ended_for(zero, "the NVMe zeroing did not end", 3600 * 1_000_000_000);
+    // Three questions of ten minutes at most, zeroing a window of tens of GiB,
+    // reading it back, and a drive's shutdown.
+    let ended = wait_ended_for(zero, "the NVMe zeroing did not end", 5400 * 1_000_000_000);
     if ended.is_err() {
         // This driver serves no one, so it cannot be asked to shut down: it is
         // stopped. Nothing it writes can leave the window (the gate), but
         // until it is stopped it may still have been zeroing inside it.
-        println!("root: the NVMe zeroing did not end in an hour; stopping the driver. It may still have been zeroing inside the window, so the window may be partly zero: run the zeroing stick again");
+        println!("root: the NVMe zeroing did not end in an hour and a half; stopping the driver. It may still have been zeroing inside the window, so the window may be partly zero: run the zeroing stick again");
         let stopped = domain_end(zero).is_ok();
         println!("root: the NVMe driver is {}", if stopped { "stopped" } else { "NOT stopped: do not trust the drive's state" });
     }
@@ -3200,7 +3210,7 @@ fn main(argument: usize) {
         }
         return;
     }
-    // The NVMe zeroing stick carries the driver and this marker alone.
+    // The NVMe zeroing stick carries the driver, the console and this marker alone.
     if !boot.image("zero").is_empty() {
         if let Err(what) = nvme_zero(&boot) {
             println!("nvz: STOPPED: {what}");

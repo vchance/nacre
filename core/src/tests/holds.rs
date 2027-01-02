@@ -397,6 +397,40 @@ fn destroying_what_every_thread_sends_to() {
     row("destroying an endpoint: links", did.links, T * T / 2);
 }
 
+/// A message that moves four notifications away looks at who waits on them:
+/// one lock each where nobody does, and every thread for each where some do.
+#[test]
+fn moving_away_what_threads_wait_on() {
+    for waiting in [false, true] {
+        let (mut rig, p) = one();
+        let endpoint = made(&mut rig, p, B, kind::ENDPOINT, 0);
+        let moved: [u64; 4] = core::array::from_fn(|_| made(&mut rig, p, B, kind::NOTIFICATION, 0));
+        let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+        rig.ok(p, call::DOMAIN_GIVE, [child, endpoint, 9, rights::RECEIVE]);
+        let (cap, taker) = worker(&mut rig, p, child);
+        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        rig.ok(p, call::DOMAIN_GIVE, [child, B, B, rights::SPEND]);
+        let reply = made(&mut rig, taker, B, kind::REPLY, 0);
+        for k in 0..T - 2 {
+            let (cap, t) = worker(&mut rig, p, NO_SLOT);
+            rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+            if waiting {
+                assert_eq!(rig.call(t, call::WAIT, [moved[k % 4], 0, 0, NEVER]), Outcome::Blocked);
+            }
+        }
+        let receive = [9 | reply << 16 | 4 << abi::ACCEPT_SHIFT, 0, NONE, NEVER];
+        assert_eq!(rig.call(taker, call::RECEIVE, receive), Outcome::Blocked);
+        let slots = moved.iter().enumerate().fold(0, |word, (k, slot)| word | slot << (16 * k));
+        let message = [endpoint, abi::info::MOVE, slots, NEVER];
+        let did = longest(|| assert_eq!(rig.call(p, call::SEND, message), Outcome::Reply(OK)));
+        if waiting {
+            row("moving four, all waiting: threads", did.threads, 27 * T);
+        } else {
+            row("moving four, nobody waiting: threads", did.threads, 4 * T + 32);
+        }
+    }
+}
+
 /// A new ceiling places every thread of the domain anew: each leaves the run
 /// queue and enters it again.
 #[test]
