@@ -14,6 +14,9 @@ fake = []
 # Test kernels: the peak use of each budget's counts of the fixed tables, logged when a domain starts or ends
 # (docs/design-program-limits.md). Never in a kernel that ships.
 slots-report = []
+# Host tests only: room for 64 domains in place of 16, to see which holds grow with the tables
+# (`tests/holds.rs`, docs/plan-more-programs.md). Never in a kernel: `abi::limits` says another number.
+domains-64 = []
 # Compiles the counters' increments out (`metrics`), for the benchmark that
 # measures what they cost. Never set in the kernel.
 no-metrics = []

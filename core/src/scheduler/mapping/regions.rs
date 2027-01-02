@@ -298,6 +298,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .g
             .pager_places
             .iter()
+            .inspect(|_| crate::tally::links(1))
             .position(Option::is_none)
             .ok_or(status::FULL)?;
         let place = PAGER_BASE + index;

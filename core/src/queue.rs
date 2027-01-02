@@ -90,6 +90,7 @@ impl<T, const N: usize> Queue<T, N> {
     }
 
     fn rank_at(&self, at: usize) -> Rank {
+        crate::tally::links(1);
         self.entries[(self.head + at) % N]
             .as_ref()
             .map_or(Rank::BEST_EFFORT, |entry| entry.0)
@@ -124,6 +125,7 @@ impl<T, const N: usize> Queue<T, N> {
     fn remove_entry(&mut self, mut wanted: impl FnMut(Rank, &T) -> bool) -> Option<T> {
         let mut found = None;
         for _ in 0..self.length {
+            crate::tally::links(1);
             let entry = self.entries[self.head].take();
             self.head = (self.head + 1) % N;
             self.length -= 1;

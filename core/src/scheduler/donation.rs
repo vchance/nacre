@@ -342,7 +342,7 @@ impl<H: Host> Scheduler<H> {
 
     /// Whether some core still has time of account `a` to charge.
     pub(super) fn is_owed_to(&self, a: usize) -> bool {
-        (0..MAX_THREADS).any(|t| {
+        every_thread().any(|t| {
             Owed::unpack(self.loans.owed[t].load(SeqCst)).is_some_and(|owed| usize::from(owed.account) == a)
         })
     }
@@ -371,7 +371,7 @@ impl<H: Host> Scheduler<H> {
     /// of it to charge, which it then will not.
     pub(super) fn drop_owed_to(&self, a: usize) -> bool {
         let mut any = false;
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             let word = self.loans.owed[t].load(SeqCst);
             if Owed::unpack(word).is_some_and(|owed| usize::from(owed.account) == a) {
                 any = true;
@@ -407,7 +407,7 @@ impl<H: Host> Scheduler<H> {
             return left;
         }
         self.loans.took.fetch_and(!(1 << t), SeqCst);
-        for c in 0..MAX_THREADS {
+        for c in every_thread() {
             if self.loans.taker[c]
                 .compare_exchange(t as u8, NOBODY, SeqCst, SeqCst)
                 .is_ok()

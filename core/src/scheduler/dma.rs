@@ -20,7 +20,7 @@
 use super::devices::{Claim, DEVICE_SLOTS};
 use super::mapping::Allowance;
 use super::teardown::Work;
-use super::{DONE, Flow, Host, Locked, Reply, is_budget, short, status_of};
+use super::{DONE, Flow, Host, Locked, Reply, every_domain, every_thread, is_budget, short, status_of};
 use crate::cap::{self, Kind, ObjectId, rights};
 use crate::dma::{self, Held, MapError, Space, Window, quality};
 use crate::object::{Object, Slot, Table};
@@ -599,7 +599,7 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         let doomed = self.doomed_domains();
-        for e in (0..super::MAX_DOMAINS).filter(|&e| e != d && doomed[e]) {
+        for e in every_domain().filter(|&e| e != d && doomed[e]) {
             for slot in 0..cap::SLOTS {
                 let Ok(c) = self.tables[e].get(slot as u64) else { continue };
                 if !ours(&c) {
@@ -659,7 +659,7 @@ impl<H: Host> Locked<'_, '_, H> {
     fn doomed_domains(&self) -> [bool; super::MAX_DOMAINS] {
         let mut roots: [Option<ObjectId>; super::MAX_THREADS] = [None; super::MAX_THREADS];
         let mut n = 0;
-        for t in 0..super::MAX_THREADS {
+        for t in every_thread() {
             let thread = self.s.thread(t);
             if let (true, Some(Work::Destroy(root))) = (thread.alive, thread.work) {
                 roots[n] = Some(root);
@@ -670,9 +670,9 @@ impl<H: Host> Locked<'_, '_, H> {
         if n == 0 {
             return doomed;
         }
-        for (e, mark) in doomed.iter_mut().enumerate() {
+        for e in every_domain() {
             let Some(domain) = self.g.domains[e].as_ref().filter(|d| !d.ending) else { continue };
-            *mark = roots[..n].iter().flatten().any(|&root| self.g.objects.within(domain.budget, root));
+            doomed[e] =roots[..n].iter().flatten().any(|&root| self.g.objects.within(domain.budget, root));
         }
         doomed
     }

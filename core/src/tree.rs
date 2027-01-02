@@ -30,6 +30,7 @@ use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering::Relaxed;
 
 use crate::slots::Slots;
+use crate::tally;
 
 /// No node, or no location.
 const NIL: u16 = u16::MAX;
@@ -119,6 +120,7 @@ impl<const N: usize, const W: usize> Tree<N, W> {
 
     /// The node of the capability at `at`, if there is one.
     pub fn node(&self, at: usize) -> Option<u16> {
+        tally::links(1);
         some(get(&self.of[at]))
     }
 
@@ -128,10 +130,12 @@ impl<const N: usize, const W: usize> Tree<N, W> {
     }
 
     pub fn parent(&self, n: u16) -> Option<u16> {
+        tally::links(1);
         some(get(&self.nodes[usize::from(n)].parent))
     }
 
     pub fn first_child(&self, n: u16) -> Option<u16> {
+        tally::links(1);
         some(get(&self.nodes[usize::from(n)].child))
     }
 
@@ -230,6 +234,7 @@ impl<const N: usize, const W: usize> Tree<N, W> {
     /// Makes `n` the first child of `parent`, if there is one. `n`'s own
     /// children stay.
     fn link(&mut self, n: u16, parent: u16) {
+        tally::links(1);
         let mut next = NIL;
         if parent != NIL {
             next = get(&self.nodes[usize::from(parent)].child);
@@ -246,6 +251,7 @@ impl<const N: usize, const W: usize> Tree<N, W> {
 
     /// Takes `n` out of its parent's children.
     fn unlink(&mut self, n: u16) {
+        tally::links(1);
         let node = &self.nodes[usize::from(n)];
         let (parent, next, prev) = (get(&node.parent), get(&node.next), get(&node.prev));
         if prev != NIL {

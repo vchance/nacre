@@ -194,7 +194,7 @@ pub mod slots {
         crate::scheduler::MAX_THREADS as u32,
         crate::dma::SPACES as u32,
     );
-    #[cfg(not(any(loom, miri)))]
+    #[cfg(not(any(loom, miri, all(test, feature = "domains-64"))))]
     const _: () = assert!(
         crate::scheduler::MAX_DOMAINS as u64 == abi::limits::DOMAINS
             && crate::scheduler::MAX_THREADS as u64 == abi::limits::THREADS
@@ -1625,6 +1625,7 @@ impl<A: Arch> Objects<A> {
     }
 
     fn entry(&self, id: ObjectId) -> Option<&Entry<A>> {
+        crate::tally::objects(1);
         let entry = self.chunk(id.index() / PER_CHUNK)?.entry(id.index() % PER_CHUNK)?;
         // A stale id: the object it named is gone, and another is in its place.
         (entry.generation == id.generation()).then_some(entry)
