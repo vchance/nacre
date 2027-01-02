@@ -500,6 +500,115 @@ fn pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold() {
     }
 }
 
+/// The last capability that receives from an endpoint is deleted in several
+/// holds, and the thread that deletes it is stopped after the first. A program
+/// that sends there, or a thread of the domain itself that receives, was told
+/// in that hold: nobody need ever take the next.
+fn stopped_in_a_delete(in_the_way: fn(&mut Client, u64, usize), receives: bool) {
+    let mut c = Client::new();
+    let endpoint = c.rig.ok(c.p, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1];
+    let other = c.rig.budget(300);
+    let q = c.rig.spawn(&[], other);
+    let (mine, theirs) = (c.rig.domain(c.p), c.rig.domain(q));
+    let way = c.rig.scheduler.give(mine, endpoint, theirs, rights::SEND);
+    in_the_way(&mut c, endpoint, theirs);
+    let deleter = c.rig.second_thread(c.p);
+    let (_, receiver) = c.rig.second_thread(c.p);
+    let none = crate::scheduler::NONE;
+    let send = [way, 0, none, NEVER];
+    let waiter = if receives { receiver } else { q };
+    let reply = c.rig.ok(c.p, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
+    let waits = if receives {
+        c.rig.core = 1;
+        c.rig.call(receiver, call::RECEIVE, [endpoint | reply << 16, 0, none, NEVER])
+    } else {
+        c.rig.call(q, call::SEND, send)
+    };
+    assert_eq!(waits, Outcome::Blocked);
+    c.rig.core = 0;
+    c.rig.delete_and_stop(c.p, deleter, endpoint, |rig| {
+        assert_eq!(rig.woken(waiter), Some([status::GONE, 0, 0]), "told in the first hold");
+    });
+    assert_eq!(c.rig.call(q, call::SEND, send), failed(status::GONE));
+    c.rig.check();
+    // Whoever does finishes it.
+    c.rig.ok(c.p, call::DELETE, [endpoint, 0, 0, 0]);
+    assert!(c.rig.object_in(c.p, endpoint).is_none());
+    c.rig.check();
+}
+
+/// More derived from it than one hold hands up.
+fn derived(c: &mut Client, endpoint: u64, theirs: usize) {
+    c.rig.scheduler.global().drop_step = (16, 4);
+    let mine = c.rig.domain(c.p);
+    for _ in 0..10 {
+        c.rig.scheduler.give(mine, endpoint, theirs, rights::SEND);
+    }
+}
+
+/// More pagers that name the endpoint than one hold closes.
+fn paged(c: &mut Client, endpoint: u64, _: usize) {
+    attached(c, endpoint, crate::scheduler::HANDLER_BATCH as u64 + 4);
+}
+
+/// The first hold of a `DELETE` drops the last reference to memory that takes
+/// steps to free, and children are left to hand up, all dead: what two other
+/// `DELETE`s left that were never finished. The call answers only when the
+/// pages are free.
+#[test]
+fn a_delete_in_steps_answers_when_the_memory_it_let_go_of_is_free() {
+    let mut c = Client::new();
+    let p = c.p;
+    let memory = c.rig.ok(p, call::ALLOCATE, [B, 600, 0, 0])[1];
+    let object = c.rig.object_in(p, memory).unwrap();
+    c.rig.scheduler.global().drop_step = (16, 1);
+    for _ in 0..2 {
+        let child = c.rig.ok(p, call::DERIVE, [memory, rights::ALL, 0, 0])[1];
+        let below = [0; 2].map(|_| c.rig.ok(p, call::DERIVE, [child, rights::ALL, 0, 0])[1]);
+        let thread = c.rig.second_thread(p);
+        c.rig.delete_and_stop(p, thread, child, |_| {});
+        for slot in below {
+            c.delete(slot);
+        }
+    }
+    assert!(c.rig.exists(object));
+    c.rig.paused = true;
+    assert_eq!(c.rig.call(p, call::DELETE, [memory, 0, 0, 0]), Outcome::Blocked);
+    assert!(!c.rig.exists(object), "gone in the first hold");
+    assert_ne!(c.rig.scheduler.freeing_frames(Some(c.budget)), 0);
+    c.rig.check();
+    let mut outcome = Outcome::Blocked;
+    for _ in 0..1000 {
+        if outcome != Outcome::Blocked {
+            break;
+        }
+        outcome = c.rig.step(c.p);
+        c.rig.check();
+    }
+    assert_eq!(outcome, Outcome::Reply(OK));
+    assert_eq!(c.rig.scheduler.freeing_frames(Some(c.budget)), 0, "all free when it answers");
+}
+
+#[test]
+fn a_sender_is_told_though_a_delete_that_hands_up_is_never_finished() {
+    stopped_in_a_delete(derived, false);
+}
+
+#[test]
+fn a_receiver_is_told_though_a_delete_that_hands_up_is_never_finished() {
+    stopped_in_a_delete(derived, true);
+}
+
+#[test]
+fn a_sender_is_told_though_a_delete_that_closes_pagers_is_never_finished() {
+    stopped_in_a_delete(paged, false);
+}
+
+#[test]
+fn a_receiver_is_told_though_a_delete_that_closes_pagers_is_never_finished() {
+    stopped_in_a_delete(paged, true);
+}
+
 #[test]
 fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
     let mut c = Client::new();

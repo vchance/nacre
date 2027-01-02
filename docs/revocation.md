@@ -207,7 +207,7 @@ capability itself, so `GONE` then means only that the work was done by another.
 | Finding a leaf | 2 128 links at worst; over a walk, about one a capability |
 | Deleting it | no children; nothing mapped (the walk removed it first); 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (513 frames, if the last reference; `REVOKE` never drops the last reference to memory, which the capability revoked through holds) |
 | Removing a mapping | the head of a ring; one shootdown, and at most what the hold has left of its 512 pages: a larger mapping, of memory or of a device, is unmapped in part and is the head again for the next hold (docs/limits.md 4.4 step 3) |
-| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 2 127) |
+| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then at most 128 of its children handed up a hold (`DROP_STEP`), then the above |
 | A domain's end, one hold | 64 capabilities marked; at most 16 deleted and at most 128 of their children handed up (below); their mappings in the steps that free the domain |
 
 A hold is at most 16 of the middle two rows, so at worst 16 shootdowns, and
@@ -341,7 +341,7 @@ come or done. Between two holds the tree changes in these ways only:
 | A child of a node not yet closed | It is below a node still to come, so it is still to come |
 | `MOVE` of a capability not yet closed | Changes no link |
 | A capability is deleted and its children go to its parent | Today they become the parent's *first* children, which the pass may be past. They must take the deleted node's place in the list instead. `remove` walks these children already |
-| The same, a part at a time, at a domain's end (`shed_children`) | The moved ones go directly before the node. A place on the node with its children to come steps back to before the moved ones |
+| The same, a part at a time, by a `DELETE` or at a domain's end (`shed_children`) | The moved ones go directly before the node. A place on the node with its children to come steps back to before the moved ones |
 | The node of the place is deleted, its children to come | The place becomes the sibling before, done, or with none the parent, to come |
 | The same, its children done | The place becomes the last of the children, done; with no children, as above |
 

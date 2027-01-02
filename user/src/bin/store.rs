@@ -105,7 +105,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     let several = found.iter().filter(|part| part.type_guid == NACRE_POOL).count() as u64;
     let first = clock();
     let mut chosen = choose(&found, &mut |range| {
-        let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false };
+        let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false, unread: false };
         let what = holds(&mut part);
         dead = part.dead;
         held.push((range.start, what, part.late));
@@ -124,15 +124,33 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     }
     // The other partitions of the volume that was taken, by their labels. They
     // have the time that is left of their own share.
+    let mut unseen = alloc::vec::Vec::new();
     let (mut parts, left_out) = match chosen.pool {
         Some(pool) => same_volume(&found, pool, &mut |range| {
-            let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false };
+            let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false, unread: false };
             let volume = volume_of(&mut part);
             dead = part.dead;
+            let why = match &part {
+                Part { dead: true, .. } => Some("could not be read, as the driver gave no answer"),
+                Part { late: true, .. } => Some("is slow to read"),
+                Part { unread: true, .. } => Some("has a bad block where its label would be"),
+                _ => None,
+            };
+            if let Some(why) = why.filter(|_| volume.is_none()) {
+                unseen.push((range.start, why));
+            }
             volume
         }),
         None => (alloc::vec::Vec::new(), 0),
     };
+    // Not missing, and not another's: not known.
+    for (start, why) in unseen {
+        let n = found.iter().position(|part| part.range.start == start).map_or(0, |at| at + 1);
+        match chosen.pool {
+            Some(pool) if pool.start == start => println!("store: partition {n} {why}: whether others are of its volume is not known, and none is handed out with it"),
+            _ => println!("store: partition {n} {why}: whether it is of the same volume is not known, and it is not handed out"),
+        }
+    }
     for range in parts.iter().skip(1) {
         let n = found.iter().position(|part| part.range.start == range.start).map_or(0, |at| at + 1);
         println!("store: partition {n} is of the same volume, and is handed out with it");
@@ -214,6 +232,8 @@ struct Part {
     /// The driver gave no answer in time, or is gone. Nothing more is asked of
     /// it: the root task waits for about one such call (`docs/storage-waits.md`).
     dead: bool,
+    /// The drive gave up on a block.
+    unread: bool,
 }
 
 impl BlockDevice for Part {
@@ -237,6 +257,7 @@ impl BlockDevice for Part {
         let at = nacre_store::place(self.range, relative, count, false).map_err(|_| DeviceError::Range)?;
         read_disk(at, buffer, self.logical, MAX_PAGES as usize * PAGE).map_err(|label| {
             if label == answer::MEDIUM {
+                self.unread = true;
                 return DeviceError::Medium(block);
             }
             self.dead = true;
