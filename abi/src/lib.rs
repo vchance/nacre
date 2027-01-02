@@ -162,11 +162,15 @@ pub mod call {
     /// slot in the window holds a capability when it is delivered, is not
     /// delivered: the sender gets `REFUSED` and the receiver goes on waiting.
     /// `INVALID` if `accept` is more than `MAX_ACCEPT` or the window is not
-    /// all slots (`base + accept` above `SLOTS`).
+    /// all slots (`base + accept` above `SLOTS`). `GONE` if the endpoint is
+    /// destroyed, from the step of the `DESTROY` that closes it on, as for a
+    /// `SEND`.
     pub const RECEIVE: u64 = 16;
     /// (reply, info, slots, -, m0..m3): answers the caller bound to the reply.
     pub const REPLY: u64 = 17;
-    /// `REPLY` then `RECEIVE`, with the arguments of both, in one call.
+    /// `REPLY` then `RECEIVE`, with the arguments of both, in one call. One
+    /// refused with `GONE` because its endpoint is destroyed has not answered
+    /// the caller: `REPLY` still can.
     pub const REPLY_RECEIVE: u64 = 18;
     /// () -> (major, minor, features), as the words after the status: the
     /// ABI version of the kernel and a bitmap of `super::feature`. The major

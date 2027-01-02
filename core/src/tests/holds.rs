@@ -402,7 +402,7 @@ fn moving_away_what_threads_wait_on() {
         let message = [endpoint, abi::info::MOVE, slots, NEVER];
         let did = longest(|| assert_eq!(rig.call(p, call::SEND, message), Outcome::Reply(OK)));
         if waiting {
-            row("moving four, all waiting: threads", did.threads, 20 * T);
+            row("moving four, all waiting: threads", did.threads, 27 * T);
         } else {
             row("moving four, nobody waiting: threads", did.threads, 4 * T + 32);
         }

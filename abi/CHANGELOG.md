@@ -24,8 +24,8 @@ both. Call numbers are never reused.
   gives `SET`, with no bound, and leaves the zone.
 - The metrics bucket of number 70 is `TIME_SET`'s.
 
-**Correction, 2027-01-02** (no new version: the rule was there, and one call did
-not keep it). A thread that waits on an object is woken with `GONE` when its
+**Correction, 2027-01-02** (no new version; read as a correction: no status
+changes its meaning, and the rule was there, which one call did not keep). A thread that waits on an object is woken with `GONE` when its
 domain loses the capability it waits with. `DELETE` and `REVOKE` did that; a
 message that *moved* the capability away (`MOVE`) did not. The thread waited on,
 could take a signal or a message that was the new holder's, and when the new
@@ -39,6 +39,13 @@ does as they do, when the message is delivered:
   answers `GONE`; the answer is delivered;
 - a thread that receives with a reply object that is moved away goes on: whoever
   holds the reply object answers.
+
+**Correction, 2027-01-02** (no new version; read as a correction: no status
+changes its meaning): `RECEIVE` and `REPLY_RECEIVE` on an
+endpoint that a step of a `DESTROY` has closed, and later steps have yet to
+take away, answer `GONE`, as `SEND` and `CALL` do. Before, the thread waited until the `DESTROY` was finished: for
+ever, if the thread doing it had ended and nobody called it again. A
+`REPLY_RECEIVE` refused so has not answered its caller; `REPLY` does.
 
 ## 6.0 (2026-12-31): printing needs a capability
 
