@@ -25,8 +25,8 @@ both. Call numbers are never reused.
 - The metrics bucket of number 70 is `TIME_SET`'s.
 
 **Correction, 2027-01-02** (no new version): `RECEIVE` and `REPLY_RECEIVE` on an
-endpoint whose `DESTROY` has begun and is not finished answer `GONE`, as `SEND`
-and `CALL` do. Before, the thread waited until the `DESTROY` was finished: for
+endpoint that a step of a `DESTROY` has closed, and later steps have yet to
+take away, answer `GONE`, as `SEND` and `CALL` do. Before, the thread waited until the `DESTROY` was finished: for
 ever, if the thread doing it had ended and nobody called it again. A
 `REPLY_RECEIVE` refused so has not answered its caller; `REPLY` does.
 
