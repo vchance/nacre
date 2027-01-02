@@ -31,7 +31,8 @@
 //! it is handed to its parent, `DROP_STEP` of it a hold; and then the
 //! capability is removed as it always was (`delete_finish`), in one hold whose
 //! cost depends on neither. Whoever waits for what only this capability lets
-//! its domain have is told in that last hold.
+//! its domain do is told in the first hold (`tell_deleted`), as the last may
+//! never come.
 //!
 //! What stands in the way (`blocking`): the mappings made through it, and,
 //! for the last capability to device memory that can be used, every mapping
@@ -722,16 +723,28 @@ impl<H: Host> Locked<'_, '_, H> {
         if self.tables[d].peek(slot).is_none() {
             return true;
         }
-        if !self.unblock_within(d, slot, allowance) {
-            return false;
-        }
         // Nothing more is derived from it: what is left gets fewer.
-        let (_, left) = self.g.tree.shed_children(slot_place(d, slot), self.g.drop_step.1);
-        if left {
-            return false;
+        let most = self.g.drop_step.1;
+        if self.unblock_within(d, slot, allowance)
+            && !self.g.tree.shed_children(slot_place(d, slot), most).1
+        {
+            self.delete_finish(d, slot);
+            return true;
         }
-        self.delete_finish(d, slot);
-        true
+        self.tell_deleted(d, slot);
+        false
+    }
+
+    /// The capability in `slot` of domain `d` is being deleted and stays for a
+    /// later hold, which may never come: the thread may be stopped
+    /// (`THREAD_STOP`, or a `DESTROY` of what pays for it alone). So whoever
+    /// waits for what it let the domain do is told now, as if it were gone:
+    /// the domain's own threads first, then those at an endpoint that nobody
+    /// can receive from any more. Again in a later hold, it finds nobody.
+    fn tell_deleted(&mut self, d: usize, slot: usize) {
+        let capability = self.tables[d].peek(slot).expect("it stays");
+        self.wake_unheld(d, &capability);
+        self.close_deleted(d, slot, &mut Allowance::new((0, 0)));
     }
 
     /// The first part of `delete_within`, of the capability in `slot`, which
@@ -844,42 +857,49 @@ impl<H: Host> Locked<'_, '_, H> {
     /// only it receives from closes, and a reply object that nobody else can
     /// use is dropped. A caller queued there is answered `GONE` in the hold that ends
     /// the domain, and `settle` finds no receiver or holder that is not one.
-    /// At most `cap::SLOTS` of either, and each thread woken once. The pagers
-    /// that name such an endpoint are closed first, within `allowance`; if any
-    /// are left the endpoint closes all the same, and is counted as received
-    /// from until the last of them has gone. Every capability is marked as
-    /// being deleted.
+    /// At most `cap::SLOTS` of either, and each thread woken once. Every
+    /// capability is marked as being deleted.
     pub(super) fn close_ending(&mut self, d: usize, allowance: &mut Allowance) {
         for slot in 0..cap::SLOTS {
-            let Some(capability) = self.tables[d].peek(slot) else {
-                continue;
-            };
-            match capability.kind {
-                Kind::Endpoint if capability.rights & rights::RECEIVE != 0 => {
-                    while let Some(endpoint) = self.pagers_block(d, slot) {
-                        if allowance.spent() {
-                            break;
-                        }
-                        self.close_blocking_pager(d, slot, endpoint);
-                        allowance.took(0);
-                    }
-                    if self.pagers_block(d, slot).is_none() {
-                        self.note_unreceived(&capability);
-                        // So that its removal does not count it again.
-                        self.tables[d].narrow(slot, rights::RECEIVE);
-                    } else {
-                        // The pagers that are left go in later steps, as in
-                        // a `DESTROY`; nobody waits for them to.
-                        self.shut_endpoint(capability.slot);
-                    }
-                }
-                // None that can be used is left, in any table (this domain's
-                // are marked). Dropping it again finds it idle.
-                Kind::Reply if self.g.objects.held(capability.object).0 == 0 => {
-                    self.drop_reply(capability.slot);
-                }
-                _ => {}
+            if self.tables[d].peek(slot).is_some() {
+                self.close_deleted(d, slot, allowance);
             }
+        }
+    }
+
+    /// Closes what only the capability in `slot` of domain `d`, which is being
+    /// deleted, kept open: an endpoint or a reply object. No thread of `d`
+    /// waits to receive there. The pagers that name such an endpoint are
+    /// closed first, within `allowance`; if any are left the endpoint closes
+    /// all the same, and is counted as received from until the last of them
+    /// has gone.
+    fn close_deleted(&mut self, d: usize, slot: usize, allowance: &mut Allowance) {
+        let capability = self.tables[d].peek(slot).expect("one being deleted");
+        match capability.kind {
+            Kind::Endpoint if capability.rights & rights::RECEIVE != 0 => {
+                while let Some(endpoint) = self.pagers_block(d, slot) {
+                    if allowance.spent() {
+                        break;
+                    }
+                    self.close_blocking_pager(d, slot, endpoint);
+                    allowance.took(0);
+                }
+                if self.pagers_block(d, slot).is_none() {
+                    self.note_unreceived(&capability);
+                    // So that its removal does not count it again.
+                    self.tables[d].narrow(slot, rights::RECEIVE);
+                } else {
+                    // The pagers that are left go in later steps, as in
+                    // a `DESTROY`; nobody waits for them to.
+                    self.shut_endpoint(capability.slot);
+                }
+            }
+            // None that can be used is left, in any table (this domain's
+            // are marked). Dropping it again finds it idle.
+            Kind::Reply if self.g.objects.held(capability.object).0 == 0 => {
+                self.drop_reply(capability.slot);
+            }
+            _ => {}
         }
     }
 

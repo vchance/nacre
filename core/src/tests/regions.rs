@@ -500,6 +500,97 @@ fn pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold() {
     }
 }
 
+/// The last capability that receives from an endpoint is deleted in several
+/// holds, and the thread that deletes it is stopped after the first. A program
+/// that sends there, or a thread of the domain itself that receives, was told
+/// in that hold: nobody need ever take the next.
+fn stopped_in_a_delete(in_the_way: fn(&mut Client, u64, usize), receives: bool) {
+    let mut c = Client::new();
+    let endpoint = c.rig.ok(c.p, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1];
+    let other = c.rig.budget(300);
+    let q = c.rig.spawn(&[], other);
+    let (mine, theirs) = (c.rig.domain(c.p), c.rig.domain(q));
+    let way = c.rig.scheduler.give(mine, endpoint, theirs, rights::SEND);
+    in_the_way(&mut c, endpoint, theirs);
+    let mut thread = || {
+        let cap = c.rig.ok(c.p, call::THREAD_CREATE, [B, abi::NO_SLOT, 0, 0])[1];
+        c.rig.ok(c.p, call::THREAD_START, [cap, USER_BASE as u64, BASE, 5]);
+        let object = c.rig.object_in(c.p, cap).unwrap();
+        let t = match c.rig.scheduler.global().objects.get(object) {
+            Some(&Object::Thread { slot, .. }) => slot,
+            _ => panic!("not a thread"),
+        };
+        let run = c.rig.world.take_run(c.rig.scheduler.id(t)).expect("queued by the start");
+        assert!(c.rig.scheduler.admit(run.id(), 1).is_some());
+        (cap, t)
+    };
+    let ((cap, deleter), (_, receiver)) = (thread(), thread());
+    let none = crate::scheduler::NONE;
+    let send = [way, 0, none, NEVER];
+    let waiter = if receives { receiver } else { q };
+    let reply = c.rig.ok(c.p, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
+    let waits = if receives {
+        c.rig.core = 1;
+        c.rig.call(receiver, call::RECEIVE, [endpoint | reply << 16, 0, none, NEVER])
+    } else {
+        c.rig.call(q, call::SEND, send)
+    };
+    assert_eq!(waits, Outcome::Blocked);
+    c.rig.paused = true;
+    c.rig.core = 1;
+    assert_eq!(c.rig.call(deleter, call::DELETE, [endpoint, 0, 0, 0]), Outcome::Blocked);
+    c.rig.core = 0;
+    assert_eq!(c.rig.woken(waiter), Some([status::GONE, 0, 0]), "told in the first hold");
+    c.rig.check();
+    let id = c.rig.scheduler.id(deleter);
+    assert_eq!(c.rig.call(c.p, call::THREAD_STOP, [cap, 0, 0, 0]), Outcome::Blocked);
+    c.rig.scheduler.interrupted(id);
+    c.rig.collect();
+    assert_eq!(c.rig.woken(c.p), Some([status::OK, 0, 0]));
+    assert!(c.rig.object_in(c.p, endpoint).is_some(), "nobody carries on");
+    assert_eq!(c.rig.call(q, call::SEND, send), failed(status::GONE));
+    c.rig.check();
+    // Whoever does finishes it.
+    c.rig.paused = false;
+    c.rig.ok(c.p, call::DELETE, [endpoint, 0, 0, 0]);
+    assert!(c.rig.object_in(c.p, endpoint).is_none());
+    c.rig.check();
+}
+
+/// More derived from it than one hold hands up.
+fn derived(c: &mut Client, endpoint: u64, theirs: usize) {
+    c.rig.scheduler.global().drop_step = (16, 4);
+    let mine = c.rig.domain(c.p);
+    for _ in 0..10 {
+        c.rig.scheduler.give(mine, endpoint, theirs, rights::SEND);
+    }
+}
+
+/// More pagers that name the endpoint than one hold closes.
+fn paged(c: &mut Client, endpoint: u64, _: usize) {
+    attached(c, endpoint, crate::scheduler::HANDLER_BATCH as u64 + 4);
+}
+
+#[test]
+fn a_sender_is_told_though_a_delete_that_hands_up_is_never_finished() {
+    stopped_in_a_delete(derived, false);
+}
+
+#[test]
+fn a_receiver_is_told_though_a_delete_that_hands_up_is_never_finished() {
+    stopped_in_a_delete(derived, true);
+}
+
+#[test]
+fn a_sender_is_told_though_a_delete_that_closes_pagers_is_never_finished() {
+    stopped_in_a_delete(paged, false);
+}
+
+#[test]
+fn a_receiver_is_told_though_a_delete_that_closes_pagers_is_never_finished() {
+    stopped_in_a_delete(paged, true);
+}
+
 #[test]
 fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
     let mut c = Client::new();
