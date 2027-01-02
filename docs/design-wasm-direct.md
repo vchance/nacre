@@ -267,6 +267,23 @@ The running programs go on being scheduled during the translation: the shell wai
 sentence above. The bound that `translate` computes before it starts (2 bytes and 4 KiB) is a lower one, so it says "needs at
 least". This design cannot widen it without a limit change (shell budget, or `--mem` above 48M): not proposed (D4).
 
+**Since the shell's budget grows with the computer** (`docs/filesystem-service.md`, "The shell's memory"), the translator is
+given what is free, less 2 MiB, up to 192 MiB, and not under 24M (a file under 256 KiB) or 48M; it is no longer started
+again. Measured on Nacre (run 53224527137 and two before it; the translator's peak of heap, and it needs about 10 MiB more
+of `--mem`):
+
+| Input | Output | Peak of heap |
+|---|---|---|
+| hexyl, 782 KiB | 1.5 MiB | 24 MiB (30M failed, 34M worked) |
+| 3,600 small functions, 910 KiB | 1.9 MiB | 27 MiB (33M failed, 37M worked) |
+| 6,500, 1.6 MiB | 3.5 MiB | 49 MiB (54M worked) |
+| 10,800, 2.7 MiB | 5.8 MiB, over the limit | 79 MiB (89M failed) |
+| jaq 3.3.0, 3.5 MiB | 6.5 MiB, over the limit | 65 MiB (71M failed, 75M worked) |
+
+So memory no longer stops a file whose result fits; the **4 MiB of the output does**, at an input of about 2 MiB. To take
+jaq as it is, the output object (`OUTPUT_MOST`, `COPY_MOST`) would have to be 8 MiB, which the runner already takes; the input
+(3.5 MiB) already fits. Not raised.
+
 ## 6. Places (question 4)
 
 The kernel's 16 domains and 64 threads are given out (`full` uses 13 of 16 domains; the shell keeps 8 places, 2 with USB) **[R]**.

@@ -11626,13 +11626,13 @@ def std_stick_machine():
 
 
 def translate_machine():
-    """`translate` (rust-std/translate) on a machine where the shell has 64 MiB."""
+    """`translate` (rust-std/translate) on 1 GiB, where the shell has half of what is free."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-translate", runner=run_posix, what="translate", wasm=True,
                 timeout=600, note="Wasmtime's compiler on Nacre makes of a component, and of a core module of WASI 0.1, what it makes of it on Linux")
 
 
 def translate_run_machine():
-    """`run x.wasm` on a machine where the shell has 64 MiB, with a kernel whose shell holds the hashes of the runner and translator that are on its pool."""
+    """`run x.wasm` on 1 GiB, where the shell has half of what is free, with a kernel whose shell holds the hashes of the runner and translator that are on its pool."""
     machine = translate_machine()
     command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fullwasm")) for a in machine["command"]]
     return dict(machine, name="x86-full-translate-run", command=command, kernel="fullwasm", what="translate-run",
@@ -11676,8 +11676,8 @@ def run_policy_plain(machine, name, log, timeout):
     body = ("nacre translations 1\n" + entry).encode()
     base = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator,
             wasm_tool_path("run", True): other_runner, wasm_tool_path("tr", True): other_translator,
-            # No memory in the policy: a component has its 8 MiB counted as asked for. With one, a start by a policy on a machine where the shell has
-            # 64 MiB waits for 48 MiB more to be free (the rest is kept for programs that were asked for), which is this shell's rule for every program.
+            # No memory in the policy: a component has its 8 MiB counted as asked for. With one, a start by a policy where the shell has
+            # much, waits for what is kept beside it (the rest is kept for programs that were asked for), which is this shell's rule for every program.
             "in/CLI.WSM": wasm, "in/KEEP.WSM": wasm, "in/OTHER.WSM": different, "etc/c.toml": WASM_POLICY_NO_MEMORY, "etc/big.toml": WASM_POLICY_BIG_MEMORY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
             ".nacre/translations": body + f"end {hashlib.sha256(body).hexdigest()[:16]}\n".encode(),
             translate_run_kept(wasm): b"\xa5" * len(compiled)}
@@ -11701,8 +11701,8 @@ def run_policy_plain(machine, name, log, timeout):
         (["> "], "copy /in/KEEP.WSM /in/CLI.WSM\r"),
         (["copied", "> "], "run /in/CLI.WSM hello\r"),
         ([rights, "cli: argument 1: [hello]", "CLI.WSM exited with code 0", "> "], "policy allow --var dir=/in/sub /etc/big.toml /in/KEEP.WSM\r"),
-        # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): the shell keeps 48 of its 64 MiB for programs asked for with --mem,
-        # so 48 + 16 = 64 MiB, more than the shell ever has free (it holds some itself), whatever else is free.
+        # A policy that names 16 MiB, the most a policy may (`POLICY_MEM_MOST`): confirmed, so it is paid from what is kept, as
+        # `--mem 16M` is.
         # Since the owner's decision of 2027-01-01 that memory counts as asked for once the person has confirmed the file, the start is not refused: the
         # 16 MiB are paid as `--mem 16M` is, because `policy allow` was answered yes. (A file that is only found or changed never gets as far: it is
         # refused before it starts, as the changed `.wasm` above is; the decision itself is tested on the host, `counts_as_asked`.)
@@ -12163,9 +12163,9 @@ def sweep_said(text):
 
 
 def wasm_tools_large_machine():
-    """`wasm_tools_machine` where the shell has 64 MiB (1 GiB of RAM): jaq, a program of 6.5 MiB, runs there."""
+    """`wasm_tools_machine` on 1 GiB, where the shell has half of what is free: jaq, a program of 6.5 MiB, runs there."""
     return dict(with_memory(wasm_tools_machine(), "1G"), name="x86-full-wasm-tools-large", large_shell=True,
-                note="jaq (built for size, 6.5 MiB compiled), pinned by SHA-256, run on the shell of 64 MiB with the --mem that it needs, measured")
+                note="jaq (built for size, 6.5 MiB compiled), pinned by SHA-256, run on the large shell with the --mem that it needs, measured")
 
 
 def wasm_tools_machine():
@@ -12209,7 +12209,7 @@ def run_wasm_tools(machine, name, log, timeout):
     hexyl = "run --mem 10M --read /in /bin/tools/hexyl.cwasm"
     large = machine.get("large_shell")
     if large:
-        # On the shell of 64 MiB jaq runs. Its --mem was measured once (9M runs, 8M does not, file in place; design 13.1): here 9M is refused by the shell, 10M runs.
+        # On the large shell jaq runs. Its --mem was measured once (9M runs, 8M does not, file in place; design 13.1): here 9M is refused by the shell, 10M runs.
         jaq = "run --read /in /bin/tools/jaq.cwasm -M"  # -M: no colour codes between the bytes of an answer
         at = lambda megabytes: jaq.replace("run ", f"run --mem {megabytes}M ")
         commands = [f'{at(24)} ".a + 1" /in/data.json', f'{at(24)} -c ".b | map(. * 2) | {{d: .}}" /in/data.json', f'{at(24)} -n "1 + 2"',
@@ -12378,10 +12378,10 @@ def run_wasm_testsuite(machine, name, log, timeout):
 
 
 def wasm_large_machine():
-    """Two components held at once, each with no `--mem`, on the machine whose shell has 64 MiB (1 GiB of RAM): each is given 8 MiB,
+    """Two components held at once, each with no `--mem`, on 1 GiB, whose shell has half of what is free: each is given 8 MiB,
     counted as asked (paid from the extra 48 MiB first). Red if the automatic 8 MiB were not counted as asked."""
     return dict(with_memory(shell_files_machine(), "1G"), name="x86-full-wasm-large", runner=run_wasm_large, timeout=900, what="cli", wasm=True,
-                note="two components held at once with no --mem, on the shell of 64 MiB: each has 8 MiB, counted as --mem is")
+                note="two components held at once with no --mem, on the large shell: each has 8 MiB, counted as --mem is")
 
 
 def run_wasm_large(machine, name, log, timeout):
