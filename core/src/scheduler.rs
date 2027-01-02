@@ -40,6 +40,8 @@ use core::fmt;
 mod faults;
 pub use faults::FaultReport;
 use faults::Pending;
+mod answerers;
+use answerers::Answerers;
 
 mod devices;
 pub mod donation;
@@ -942,6 +944,9 @@ pub struct Global<H: Host> {
     /// Which endpoints have been closed (their count fell from some to none).
     /// A closed endpoint never opens again: see `note_received`.
     closed: [Flag; ENDPOINTS],
+    /// Which domains can receive at each endpoint, and which holds each reply
+    /// object, counting only capabilities that can be used.
+    answerers: Answerers,
     /// What each device slot's object has to itself, so nothing else can be
     /// given the same.
     devices: [Option<Claim>; DEVICE_SLOTS],
@@ -1070,16 +1075,26 @@ impl<H: Host> Global<H> {
         }
     }
 
-    /// Counts `capability`, just put in a table, against its object.
-    fn count_capability(&self, capability: &Capability) {
+    /// Counts `capability`, just put in the table of domain `d`, against its
+    /// object.
+    fn count_capability(&self, d: usize, capability: &Capability) {
         self.objects
             .count_capability(capability.object, capability.rights & rights::CONTROL != 0);
+        self.answerers.gains(d, capability);
     }
 
-    /// `capability`, counted by `count_capability`, can no longer be used.
-    fn uncount_capability(&self, capability: &Capability) {
+    /// `capability`, counted by `count_capability` for domain `d`, can no
+    /// longer be used.
+    fn uncount_capability(&self, d: usize, capability: &Capability) {
         self.objects
             .uncount_capability(capability.object, capability.rights & rights::CONTROL != 0);
+        self.answerers.loses(d, capability);
+    }
+
+    /// `capability`, counted for domain `from`, is now in the table of `to`.
+    fn pass_capability(&self, from: usize, to: usize, capability: &Capability) {
+        self.answerers.loses(from, capability);
+        self.answerers.gains(to, capability);
     }
 
     /// Counts `capability`, about to be put in a table, if it lets its holder
@@ -1222,6 +1237,7 @@ macro_rules! scheduler_body {
                 },
                 receivers: [const { Counter::new(0) }; ENDPOINTS],
                 closed: [const { Flag::new(false) }; ENDPOINTS],
+                answerers: Answerers::new(),
                 devices: [None; DEVICE_SLOTS],
                 device_objects: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
@@ -1511,6 +1527,7 @@ impl<H: Host> Scheduler<H> {
             receivers.store(0, Relaxed);
             closed.store(false, Relaxed);
         }
+        locked.g.answerers.clear();
         locked.g.devices.fill(None);
         locked.g.device_objects.fill(None);
         self.working.store(0, Relaxed);
@@ -3077,6 +3094,8 @@ impl<H: Host> Scheduler<H> {
         let locked = slow.view();
         locked.check_tree();
         locked.check_held();
+        #[cfg(any(test, feature = "fake"))]
+        locked.check_answerers();
         locked.check_waiters();
         #[cfg(any(test, feature = "fake"))]
         locked.check_rings();
@@ -3620,7 +3639,7 @@ impl<H: Host> Locked<'_, '_, H> {
         parent: Option<usize>,
     ) -> Result<(), u64> {
         self.tables[d].insert_at(slot, capability).map_err(status_of)?;
-        self.g.count_capability(&capability);
+        self.g.count_capability(d, &capability);
         self.g.tree.insert(slot_place(d, slot), parent);
         self.g.join_holders(slot_place(d, slot), capability.object);
         Ok(())
@@ -5045,9 +5064,11 @@ impl<H: Host> Locked<'_, '_, H> {
             self.tables[to]
                 .insert_at(slot, capability)
                 .expect("checked by can_take");
-            // A moved one stayed counted.
-            if !moving {
-                self.g.count_capability(&capability);
+            // A moved one stayed counted, and only changes domain.
+            if moving {
+                self.g.pass_capability(from, to, &capability);
+            } else {
+                self.g.count_capability(to, &capability);
             }
             if moving {
                 // Its node moves with it, and stays among the holders.

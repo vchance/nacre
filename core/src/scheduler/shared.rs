@@ -169,7 +169,7 @@ impl<H: Host> Scheduler<H> {
         capability: Capability,
     ) -> Result<(), u64> {
         table.insert_at(slot, capability).map_err(status_of)?;
-        g.count_capability(&capability);
+        g.count_capability(d, &capability);
         g.tree.insert_root(slot_place(d, slot));
         // The object is new, and this is the first capability to it: no other
         // core can reach its list of holders.
