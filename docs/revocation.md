@@ -313,9 +313,14 @@ leaf to take. Otherwise a client of a server with several threads could
 ask for one new grant after another while one thread revokes, and each, being open, would cost
 a whole first pass. To know this at once, a node also has the thread slot (16 bits) of
 the last `REVOKE` that began with it as the root, good while that slot's number
-is not 0 and its root is this node: 2 bytes a node, 4 KB. With two `REVOKE`s of one
-root the later one counts. If that one is broken off, the other finds what was born
-of it open and runs its first pass once more. What `MAP_INTO` makes from the root
+is not 0 and its root is this node: 2 bytes a node, 4 KB. The word is made empty when a
+node is claimed, as the mark is, and empty is not slot 0: otherwise a node used again for
+another capability could pass for the root until the revoker's next hold. With two
+`REVOKE`s of one root the word names one of them, and when that one ends, done or broken
+off, the word is dead while the other goes on. So each hold of a `REVOKE` begins
+with a look at its root's word, and writes its own slot there if the word names no live
+`REVOKE` of this root. What was born open until then costs the other one more first
+pass, not one for each child. What `MAP_INTO` makes from the root
 itself goes at the very end, as today, and can be added to by the caller's own
 domain alone.
 
@@ -413,7 +418,8 @@ such round also takes something away.
 
 ### What a program sees
 
-The call, its answers and the version stay. Point 2 of section 5 stays whole, and
+`REVOKE`, its answers and the version stay. The calls that closed refuses get one more
+reason for a `GONE` they could answer before. Point 2 of section 5 stays whole, and
 point 1 is as the owner changed it on 2027-01-02. "Reaches" is when the first pass
 comes by. If the revoker then stops half way, adding and passing on work again: a
 program can see `GONE` from a capability that is good afterwards.
@@ -430,6 +436,10 @@ program can see `GONE` from a capability that is good afterwards.
 - A closed node behind more than K others, with a chain below it: in every gap its first
   child is deleted and one more derived at the end of the chain.
 - A child made from the root in every gap of both passes.
+- Two `REVOKE`s of one root, the one its word names broken off, and then done, and a child
+  made from the root in every gap of the other.
+- The root deleted and its node used again for another capability before the revoker's
+  next hold: what is derived from that one is born open.
 - The bound: fewer than 40 holds of the first pass with a full tree, and two calls that
   add what they can from each other core in every gap.
 - `remove` and `shed_children` under a place, one repaired and one with another's mark;
