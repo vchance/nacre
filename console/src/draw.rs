@@ -135,6 +135,21 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Lays glass of the colour `rgb` over `rect`: [`blend`] of it, `alpha` of
+    /// 256 parts.
+    pub fn glaze(&mut self, rect: Rect, rgb: u32, alpha: u32) {
+        let over = [screen_colour(self.layout, rgb); 64];
+        let Some(rect) = rect.intersection(self.clip) else {
+            return;
+        };
+        for y in rect.y..rect.y + rect.height {
+            let at = y * self.width + rect.x;
+            for under in self.pixels[at..at + rect.width].chunks_mut(over.len()) {
+                blend(under, &over, alpha);
+            }
+        }
+    }
+
     /// `text` with its top left at `x`, `y`, each dot of the font `scale`
     /// pixels square, on whatever is there.
     pub fn text(&mut self, x: usize, y: usize, text: &str, scale: usize, rgb: u32) {

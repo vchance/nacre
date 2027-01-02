@@ -1,7 +1,7 @@
 # A screen for Nacre: the space, its panes, and the window system under them
 
 Status: **stages 0 and 1 are approved and built (section 9a). On 2027-01-01 the owner approved stages 2 and 3, in the
-emulator, and no later one** (stage 2 as built: 9b). Written 2027-01-01 against
+emulator**, and since then stages 5 and 6 (9d, 9e); stage 7 is not approved. Written 2027-01-01 against
 `c6ebbcf2` (`master`). Claims about the code cite file and line at that commit. No code was compiled or run for this
 text. Marks: **[R]** read in a file named here; **[M]** measured, in a document named here; **[G]** a guess or an
 estimate, with what it rests on; **(not checked)** where I did not look. A reviewer read the first version against
@@ -752,6 +752,9 @@ and 58 threads. Kernel B needs the same case. It has no USB, so on the laptop it
 and, after stage 4, the built-in pointer; and it has no network. Kernel B is what a USB mouse needs, and as the
 constants stand it runs two programs. That is the honest reason stage 4 comes before stage 5.
 
+**With stage 6** the shell takes two threads more: 60 of 64 in A as built, and 63 of 64 in B, which then has one left until the kernel's limit
+goes up (`docs/plan-more-programs.md`; 9e).
+
 The default share of a program is 4 threads, set in kernels with the shell; the `LIMITS` call sets another
 (`docs/design-program-limits.md:91-92`). A share of 2 for a window program with no threads of its own would ease B.
 Whether the shell can give that with the call as it is **(not checked)**.
@@ -1136,6 +1139,48 @@ needed: this kernel has no stick and no network adapter, and uses two of the thr
 **Limits.** One mouse. **A receiver that carries both a wireless keyboard and mouse serves only one of the two**: `xhci` opens one session of a
 device at a time. A program that ends as the person presses can leave the press to land on whatever is tiled there then; the line at the top says who
 has the keys. A hang of `desk` does not stop the pointer, and a press then still chooses what the console's own layout says.
+
+## 9e. Stage 6: the space, to look at
+
+Approved by the owner in the emulator. It shows and changes nothing; acting in it is stage 7, which is not approved. It is built in four
+parts. **Built so far: the first**, `console/src/space.rs` (pure, host-tested): what is known of folders, runs and programs, where each lies,
+how the arrows go, and the drawing. Nothing on the screen has changed yet. `console/examples/space-picture.rs` draws it with made-up folders,
+for a person to look at.
+
+| Part | What |
+|---|---|
+| 1 | The model, the layout, the arrows, the names, the drawing. Host tests only |
+| 2 | The contrast test, the looks, and drawing only what changed |
+| 3 | On the screen, in the desktop kernels: the console takes the shell's picture and gives it the keys; Ctrl-]; the line's words; the shell's two threads. The first boot, in the daily run |
+| 4 | Lift; the mouse in the space; the boots with a hung file service and with a long `undo` |
+
+**Changed from the design, and why** (decided before the building; parts 2 to 4 are still to be built):
+
+| What the text said | What is decided | Why |
+|---|---|---|
+| The space is a window of the shell's, which `desk` puts together (2.1) | **The shell hands its picture straight to the console**, as `desk` hands in its own, and gets its keys through a ring of events as a window does. Only the shell's own capability at the console (badge 0) may do either | `desk` has no part in the space and can falsify nothing there; the space works while `desk` hangs. If the shell's drawing stands still for 2 s the console goes to the text and says so |
+| Programs as small live pictures (R1, 3.3) | A block with the program's number, its name and what it holds | Nothing that a program drew is ever in the space |
+| The picture has the screen's size | The console enlarges it by a whole number: half of the font's scale where that is whole, else 1 (`console::space::enlarged`, one constant). On the laptop it is 1920 pixels wide, about 7 MiB, and enlarged twice; up to 2879 pixels wide it is the screen's own size | A quarter of the pixels to blend, which is the cost that is not yet measured. Lines are half a dot of the font wide there, so panes and threads stay fine |
+| Ctrl-] goes to the space (4.4) | **From the text to the windows if there are any, else to the space; from the windows to the space; from the space back to the windows, or to the text if there are none.** Ctrl-\\ ends at the text, as ever. Where a program has the terminal Ctrl-] first takes it back, as today | One key goes round, and the line always says where it leads |
+| Ctrl-] stops a command of the shell's, as Ctrl-C does | While such a command works, Ctrl-] on the screen's keyboard only changes what is seen; Ctrl-C and Ctrl-\\ stop it, and the line says so. A waiting question is still answered "no". Desktop kernels only; the serial port is as it was | Else nobody could look at the space during a long `undo` |
+| A slab is a folder that was handed over since the start (R4) | Those first, then the pool's top folders: **12 at most**, and how many more there are | The space would be empty at first |
+| The shell gets a second thread (section 9) | Two: one draws and takes keys and never asks the file service; one reads files, with a deadline of 5 s of its own | A file service that hangs must not hang the space |
+
+**Names.** What is between quotes is a name, and what is not is Nacre's. A quote, a backslash and every byte that is not printable ASCII is
+escaped, as in the console's line; where a name is cut, the dots that say so are outside the quotes.
+
+**Limits.** 12 slabs, 8 panes, 8 programs, 32 names of a folder and 32 changes of a run, 8 things a program holds: whatever the volume is. The
+rest is counted and said, and where the counting stopped early it says "at least". What a run changed is kept from the look the shell already
+takes when it ends, so panes cost no request.
+
+**Memory.** The picture comes out of the shell's budget, which also pays for the programs it starts
+(`filesystem-service.md`, "The shell's memory"). On a machine with 256 MiB that budget is 16 MiB, and the picture of a 1280x800 screen takes
+3.7 MiB of it: about two programs of 2 MiB fewer. On a larger screen such a machine would give half of its budget or more; there the picture is
+to be made with one pixel a dot of the font, which is 2 MiB at most.
+
+**Threads.** The shell's two come out of the kernel's 64: the shares, with what is kept for a restart, go from 58 to 60 in `full-desk` and from
+61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up
+(`docs/plan-more-programs.md`).
 
 ## 10. Questions for the owner
 

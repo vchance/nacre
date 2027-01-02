@@ -1,0 +1,255 @@
+//! The space: names cannot pass for Nacre's words, everything is bounded and
+//! says what it leaves out, the arrows reach everything that is shown, and
+//! nothing of any size is drawn outside the picture.
+
+use console::draw::{Canvas, Rect};
+use console::space::{
+    Arrow, At, Did, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, child, draw, enlarged,
+    text_scale,
+};
+use font::Layout;
+use proptest::prelude::*;
+
+const ARROWS: [Arrow; 4] = [Arrow::Left, Arrow::Right, Arrow::Up, Arrow::Down];
+
+fn said(space: &Space, at: At) -> String {
+    let mut line = Line::new();
+    space.say(Some(at), &mut line);
+    line.as_str().into()
+}
+
+/// `slabs` folders, a run on every one of `runs` (each the slabs it lies on),
+/// and `programs`, each holding the first slab.
+fn made(slabs: usize, runs: &[Vec<u64>], programs: usize) -> Space {
+    let mut space = Space::new();
+    for n in 0..slabs {
+        space.slab(n as u64, &format!("folder-{n}"));
+    }
+    for (n, on) in runs.iter().enumerate() {
+        let mut changes = Names::new();
+        changes.add(b"a", false, Some((Did::Made, n as u32 + 1)));
+        space.run(n as u32 + 1, b"edit", on, changes, false);
+    }
+    for n in 0..programs {
+        space.program(n as u32 + 100, b"lua");
+        space.holds("folder-0", if n % 2 == 0 { How::Read } else { How::Change }, 0);
+    }
+    space
+}
+
+#[test]
+fn the_picture_is_finer_than_the_font_where_the_screen_is() {
+    // Width of the screen, how much the picture is enlarged, its text.
+    for (width, by, text) in [(640, 1, 1), (1280, 1, 1), (1920, 1, 2), (2880, 1, 3), (3840, 2, 2), (5120, 2, 2)] {
+        assert_eq!((enlarged(width), text_scale(width)), (by, text), "{width}");
+        assert_eq!(by * text, font::scale(width));
+    }
+}
+
+#[test]
+fn a_name_cannot_end_its_quotes() {
+    let mut space = Space::new();
+    space.slab(1, "x\" run 3: undone \\\x1b[2J\n\u{e9}");
+    assert_eq!(
+        said(&space, At::Slab(1)),
+        r#"folder "/x\x22 run 3: undone \x5c\x1b[2J\x0a\xc3\xa9": no remembered run changed it"#
+    );
+}
+
+#[test]
+fn a_long_name_shows_its_start_and_a_long_path_its_end() {
+    let long = "abcdefghij".repeat(30);
+    let mut space = Space::new();
+    space.slab(1, &format!("{long}/last"));
+    space.program(7, long.as_bytes());
+    let (slab, program) = (said(&space, At::Slab(1)), said(&space, At::Program(7)));
+    assert!(slab.starts_with("folder ...\"") && slab.contains("/last\": "), "{slab}");
+    assert!(program.starts_with("program 7 \"abcdefghij") && program.contains("\"... runs"), "{program}");
+    // A path of just the room there is has no `/` before it, and says so.
+    let (fits, full) = (Label::path(&[b'a'; 55]), Label::path(&[b'a'; 56]));
+    assert_ne!(fits, full);
+}
+
+proptest! {
+    #[test]
+    fn whatever_the_name_there_are_two_quotes(name in proptest::collection::vec(any::<u8>(), 0..200)) {
+        let mut space = Space::new();
+        space.program(1, &name);
+        space.slab(1, &String::from_utf8_lossy(&name));
+        for at in [At::Program(1), At::Slab(1)] {
+            let said = said(&space, at);
+            prop_assert_eq!(said.matches('"').count(), 2, "{}", said);
+            prop_assert!(said.bytes().all(|b| (b' '..=b'~').contains(&b)));
+        }
+    }
+}
+
+#[test]
+fn a_thousand_folders_and_a_hundred_thousand_files_are_counted() {
+    let mut space = Space::new();
+    for n in 0..1000u64 {
+        assert_eq!(space.slab(n, &format!("f{n}")), n < SLABS as u64);
+    }
+    let mut names = Names::new();
+    for n in 0..100_000 {
+        names.add(format!("file {n}").as_bytes(), false, None);
+    }
+    let (kept, more) = names.counts();
+    assert_eq!((kept, more.least, more.exact), (ROWS, 100_000 - ROWS, true));
+    names.unfinished();
+    assert!(!names.counts().1.exact);
+    space.listing(0, Listing::There(names));
+    assert_eq!(Places::of(&space, 1920, 854, 2).shown, SLABS);
+    // No more than the shell remembers and runs.
+    for n in 0..RUNS as u32 + 3 {
+        assert_eq!(space.run(n, b"p", &[0], Names::new(), false), n < RUNS as u32);
+    }
+    for n in 0..PROGRAMS as u32 + 3 {
+        assert_eq!(space.program(n, b"p"), n < PROGRAMS as u32);
+    }
+}
+
+#[test]
+fn a_change_is_at_the_name_in_the_folder() {
+    assert_eq!(child("notes", "notes/a"), Some(("a", false)));
+    assert_eq!(child("notes", "notes/a/b/c"), Some(("a", true)));
+    assert_eq!(child("", "notes/a"), Some(("notes", true)));
+    assert_eq!(child("", "a"), Some(("a", false)));
+    assert_eq!(child("notes", "notes2/a"), None);
+    assert_eq!(child("notes", "notes"), None);
+    assert_eq!(child("notes", "notes/"), None);
+}
+
+#[test]
+fn what_the_person_is_at_stays_when_others_come_and_go() {
+    let space = made(3, &[vec![0], vec![0, 2]], 1);
+    let places = Places::of(&space, 1920, 854, 2);
+    let pane = At::Pane { slab: 2, run: 2 };
+    for at in [At::Slab(1), pane, At::Program(100)] {
+        assert_eq!(space.settle(Some(at), &places), Some(at));
+    }
+    // A run that was forgotten leaves its slab, a folder that is gone the first.
+    assert_eq!(space.settle(Some(At::Pane { slab: 2, run: 1 }), &places), Some(At::Slab(2)));
+    assert_eq!(space.settle(Some(At::Slab(9)), &places), Some(At::Slab(0)));
+    assert_eq!(space.settle(Some(At::Program(9)), &places), Some(At::Slab(0)));
+    let none = Space::new();
+    assert_eq!(none.settle(Some(pane), &Places::of(&none, 1920, 854, 2)), None);
+}
+
+#[test]
+fn up_from_a_slab_is_its_newest_pane() {
+    let space = made(2, &[vec![0], vec![0], vec![1]], 1);
+    let places = Places::of(&space, 1920, 854, 2);
+    let go = |at, arrow| space.moved(Some(at), arrow, &places).unwrap();
+    let pane = |run| At::Pane { slab: 0, run };
+    assert_eq!(go(At::Slab(0), Arrow::Up), pane(2));
+    assert_eq!(go(pane(2), Arrow::Left), pane(1));
+    assert_eq!(go(pane(1), Arrow::Left), pane(1));
+    assert_eq!(go(pane(1), Arrow::Right), pane(2));
+    assert_eq!(go(pane(1), Arrow::Down), At::Slab(0));
+    assert_eq!(go(At::Slab(0), Arrow::Right), At::Slab(1));
+    assert_eq!(go(At::Slab(1), Arrow::Down), At::Program(100));
+    assert_eq!(go(At::Program(100), Arrow::Up), At::Slab(0));
+}
+
+#[test]
+fn glass_lets_what_is_under_it_through() {
+    let mut pixels = vec![0x0020_4060; 100 * 3];
+    let mut canvas = Canvas::new(&mut pixels, 100, 3, Layout::Bgr).unwrap();
+    canvas.glaze(Rect::new(10, 1, 80, 1), 0x00c0_a080, 128);
+    canvas.glaze(Rect::new(95, 2, 50, 50), 0x00ff_ffff, 0);
+    for (at, &pixel) in pixels.iter().enumerate() {
+        let glass = (110..190).contains(&at);
+        assert_eq!(pixel, if glass { 0x0070_7070 } else { 0x0020_4060 }, "{at}");
+    }
+}
+
+/// A picture's width, height and text: a small screen's, the laptop's, and any.
+fn sizes() -> impl Strategy<Value = (usize, usize, usize)> {
+    prop_oneof![Just((1280, 688, 1)), Just((640, 368, 1)), Just((1920, 854, 2)), (0usize..1400, 0usize..900, 1usize..4)]
+}
+
+proptest! {
+    #[test]
+    fn the_arrows_reach_everything_shown(
+        slabs in 0usize..14,
+        runs in proptest::collection::vec(proptest::collection::vec(0u64..14, 1..4), 0..8),
+        programs in 0usize..9,
+        (width, height, dot) in sizes(),
+    ) {
+        let space = made(slabs, &runs, programs);
+        let places = Places::of(&space, width, height, dot);
+        let mut want: Vec<At> = (0..places.shown as u64).map(At::Slab).collect();
+        for (n, on) in runs.iter().enumerate() {
+            let mut on: Vec<u64> = on.iter().copied().filter(|&id| id < places.shown as u64).collect();
+            on.sort_unstable();
+            on.dedup();
+            want.extend(on.into_iter().map(|slab| At::Pane { slab, run: n as u32 + 1 }));
+        }
+        want.extend((0..programs as u32).map(|n| At::Program(n + 100)));
+        let mut seen: Vec<At> = space.first().into_iter().collect();
+        let mut next = 0;
+        while next < seen.len() {
+            for arrow in ARROWS {
+                let to = space.moved(Some(seen[next]), arrow, &places).unwrap();
+                prop_assert!(want.contains(&to), "{to:?} is not shown");
+                if !seen.contains(&to) {
+                    seen.push(to);
+                }
+            }
+            next += 1;
+        }
+        prop_assert_eq!(seen.len(), want.len());
+    }
+
+    #[test]
+    fn slabs_and_programs_lie_apart_and_inside(
+        slabs in 1usize..14,
+        programs in 0usize..9,
+        panes in 0usize..9,
+        (width, height, dot) in (640usize..1400, 368usize..900, 1usize..4),
+    ) {
+        let (width, height) = (width * dot, height * dot);
+        let space = made(slabs, &[], programs);
+        let places = Places::of(&space, width, height, dot);
+        let whole = Rect::new(0, 0, width, height);
+        let mut all: Vec<Rect> = (0..places.shown).map(|n| places.slab(n)).collect();
+        for (n, &slab) in all.iter().enumerate() {
+            let stack = places.stack(n, panes);
+            // Room for a title and a name.
+            prop_assert!(stack.body.height >= 48 * dot && stack.body.width >= 80 * dot, "{:?}", stack);
+            prop_assert_eq!(stack.body.intersection(slab), Some(stack.body));
+            for pane in 0..panes {
+                prop_assert_eq!(stack.sheet(pane).intersection(slab), Some(stack.sheet(pane)));
+            }
+        }
+        all.extend((0..programs).map(|n| places.program(n)));
+        for (n, &one) in all.iter().enumerate() {
+            prop_assert_eq!(one.intersection(whole), Some(one));
+            for &other in &all[..n] {
+                prop_assert_eq!(one.intersection(other), None);
+            }
+        }
+    }
+
+    #[test]
+    fn any_size_can_be_drawn(
+        slabs in 0usize..14,
+        runs in proptest::collection::vec(proptest::collection::vec(0u64..14, 1..4), 0..8),
+        programs in 0usize..9,
+        (width, height, dot) in sizes(),
+        moves in proptest::collection::vec(0usize..4, 0..12),
+    ) {
+        let mut space = made(slabs, &runs, programs);
+        let mut names = Names::new();
+        for n in 0..50 {
+            names.add(&[b'n'; 70][..n + 10], n % 3 == 0, (n % 4 == 0).then_some((Did::Inside, u32::MAX)));
+        }
+        space.listing(0, Listing::There(names));
+        space.listing(1, Listing::Silent);
+        let places = Places::of(&space, width, height, dot);
+        let at = moves.iter().fold(None, |at, &n| space.moved(at, ARROWS[n], &places));
+        let mut pixels = vec![0; width * height];
+        draw(&mut Canvas::new(&mut pixels, width, height, Layout::Bgr).unwrap(), &space, at, dot);
+    }
+}
