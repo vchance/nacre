@@ -193,11 +193,13 @@ pub(super) fn reply_of(status: u64) -> Reply {
 }
 
 /// Where a thread's `DELETE` is: the slot, and the id of the capability that
-/// was in it. Nothing else: see the module comment.
+/// was in it (see the module comment), and the memory that the last hold let
+/// go of, whose pages are to be free before the call answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Deletion {
     slot: usize,
     id: u64,
+    owed: Option<Owed>,
 }
 
 mod regions;
@@ -725,7 +727,8 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         // A later hold may never come: the thread may be stopped (`THREAD_STOP`,
         // or a `DESTROY` of what pays for it alone). So a hold that leaves
-        // work leaves nobody waiting for the next, and no right.
+        // work leaves nobody waiting for the next, and no right but to what
+        // is still mapped, as a window for a device too.
         if !self.unblock_within(d, slot, allowance) {
             self.tell_deleted(d, slot);
             return false;
@@ -762,12 +765,7 @@ impl<H: Host> Locked<'_, '_, H> {
     fn make_dead_in_place(&mut self, d: usize, slot: usize) {
         let capability = self.tables[d].peek(slot).expect("it stays");
         let object = capability.object;
-        // The last reference to memory, every child being dead too: its pages
-        // are freed by the steps that follow the last hold (`answer_freed`).
-        // Nothing is mapped, and nobody can use it.
-        let last_memory = matches!(self.g.objects.get(object), Some(Object::Memory { .. }))
-            && self.g.objects.references(object) == 1;
-        if capability.kind == Kind::Dead || last_memory {
+        if capability.kind == Kind::Dead {
             return;
         }
         let place = slot_place(d, slot);
@@ -996,6 +994,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.s.thread(t).work = Some(Work::Delete(Deletion {
             slot,
             id: capability.id,
+            owed: self.g.queued.take(),
         }));
         Err(Flow::Working(false))
     }
@@ -1009,9 +1008,18 @@ impl<H: Host> Locked<'_, '_, H> {
             .peek(deletion.slot)
             .is_some_and(|c| c.id == deletion.id);
         let mut allowance = Allowance::new(self.g.unmap_step);
+        // First what the hold before let go of: this one may let go of more.
+        if let Some(owed) = deletion.owed
+            && !self.drain(owed, &mut allowance)
+        {
+            self.s.metrics.deletion_preempted();
+            return Flow::Working(false);
+        }
         self.g.queued = None;
         if there && !self.delete_within(d, deletion.slot, &mut allowance) {
             self.s.metrics.deletion_preempted();
+            let owed = self.g.queued.take();
+            self.s.thread(t).work = Some(Work::Delete(Deletion { owed, ..deletion }));
             return Flow::Working(false);
         }
         self.clear_work(t);

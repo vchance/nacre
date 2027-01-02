@@ -3441,8 +3441,9 @@ impl<H: Host> Locked<'_, '_, H> {
             let parent = above.and_then(|at| self.capability_at(at));
             let parent = parent.expect("a parent is somewhere");
             // One of the two may be dead before the other: the object is being
-            // destroyed, a number of its holders a hold (`make_dead`). Or one is being deleted, and is dead until its children are
-            // handed up (`make_dead_in_place`).
+            // destroyed, a number of its holders a hold (`make_dead`). Or one
+            // is being deleted, and is dead until its children are handed up
+            // (`make_dead_in_place`).
             let half_dead = (child.object == cap::DEAD) != (parent.object == cap::DEAD);
             let deleting = |at: usize| at < TABLE_PLACES && self.tables[at / cap::SLOTS].is_deleting(at % cap::SLOTS);
             let dead = if child.object == cap::DEAD { Some(place) } else { above };
