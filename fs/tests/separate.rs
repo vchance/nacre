@@ -462,6 +462,104 @@ fn blocks_that_do_not_read() {
     }
 }
 
+/// A node of an older version's records that does not read: the version is named
+/// as a whole. Dropped, the move ends and all is sound; given up, that version
+/// reads as an error and every other one as it was.
+#[test]
+fn records_that_do_not_read() {
+    for give_up in [false, true] {
+        let mut fs = two();
+        let (root, head, before, id) = (fs.root(), fs.head(), all(&mut fs), fs.parts()[1].id);
+        let runs = fs.live_runs().unwrap();
+        // Of a version that is not the newest, and of no newer one.
+        let node = runs
+            .iter()
+            .filter(|run| run.what == "volume node" && run.commit != head)
+            .find(|run| fs.places(run.address, run.blocks).unwrap()[0].0 == 1 && !runs.iter().any(|other| other.commit == run.commit && other.what == "volume node" && other.address != run.address))
+            .unwrap();
+        let place = fs.places(node.address, node.blocks).unwrap()[0].1 + 2;
+        let bad = |inner| Bad { inner, bad: Default::default() };
+        let mut devices: Vec<Bad> = fs.into_devices().into_iter().map(bad).collect();
+        devices[1].bad.insert(place);
+        let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+        fs.separate(&id).unwrap();
+        let end = |fs: &mut Fs<Bad>| loop {
+            match fs.move_some(Slice::default()).unwrap() {
+                Moving::More => {}
+                other => break other,
+            }
+        };
+        assert_eq!(end(&mut fs), Moving::Unread);
+        let named = fs.unread_files().unwrap();
+        assert!(named.contains(&Unread { commit: node.commit, path: None }) && !named.iter().any(|unread| unread.commit == head), "{named:?}");
+        if give_up {
+            fs.give_up_unread().unwrap();
+        } else {
+            for unread in &named {
+                fs.drop_commit(unread.commit).unwrap();
+            }
+        }
+        assert_eq!(end(&mut fs), Moving::Done);
+        let mut lost = 0;
+        for (commit, files) in &before {
+            let named = named.iter().any(|unread| unread.commit == *commit);
+            if named && !give_up {
+                assert_eq!(fs.open_at(&root, *commit).err(), Some(Error::NotFound));
+                continue;
+            }
+            for (name, data) in files {
+                let read = fs.open_at(&root, *commit).and_then(|then| fs.lookup(None, &then, name)).and_then(|file| fs.read(None, &file, 0, 1 << 20));
+                match read {
+                    Ok(read) => assert!(read == *data, "{name} at {commit}"),
+                    Err(Error::Mismatch(_)) if named => lost += 1,
+                    Err(e) => panic!("{name} at {commit}: {e:?}"),
+                }
+            }
+        }
+        assert_eq!(lost > 0, give_up);
+        if !give_up {
+            sound(&mut fs).unwrap();
+            assert!(fs.scrub().unwrap().errors.is_empty());
+        }
+    }
+}
+
+/// A part taken away at every step of a separation: the one that leaves is needed
+/// until it is out and not after that, and any other always. Never is anything
+/// opened for writing that lacks something.
+#[test]
+fn a_part_that_is_missing_while_one_leaves() {
+    let mut fs = two();
+    let before = all(&mut fs);
+    let (leaves, stays) = (fs.parts()[0].id, fs.parts()[1].id);
+    fs.separate(&leaves).unwrap();
+    let (mut needed, mut free) = (0, 0);
+    loop {
+        let state = fs.separation().unwrap().state;
+        let images: Vec<(Vec<u8>, [u8; 16])> =
+            fs.devices().map(|device| (device.image().to_vec(), Label::decode(device.image()).unwrap().part)).collect();
+        for (_, here) in images.iter().enumerate() {
+            let alone = |read_only| Fs::open(MemDevice::from_image(here.0.clone()), OpenOptions { read_only, ..OpenOptions::default() });
+            if here.1 == stays && state == PartState::Out {
+                let mut fs = alone(false).unwrap();
+                assert!(all(&mut fs) == before);
+                sound(&mut fs).unwrap();
+                free += 1;
+            } else {
+                let other = if here.1 == stays { leaves } else { stays };
+                for read_only in [false, true] {
+                    assert_eq!(alone(read_only).err(), Some(Error::MissingPart(other)), "{state:?}");
+                }
+                needed += 1;
+            }
+        }
+        if fs.move_some(Slice::default()).unwrap() == Moving::Done {
+            break;
+        }
+    }
+    assert!(needed > 20 && free > 2, "{needed} and {free}");
+}
+
 /// A copy that the drive did not keep as it was written is found before the
 /// original is given up.
 #[test]

@@ -757,18 +757,14 @@ fn a_partition_leaves(shape: Shape, which: usize, fua: bool) {
 /// one drive. Every file is there; then the move goes on to its end, or is
 /// stopped a second time and then goes on, or the partition stays.
 ///
-/// As [`two_openings`], it takes each `n`-th place from `k` on.
+/// All of them, but for a pull request.
 fn cut_anywhere(base: &Kept, name: &str) {
-    let part = std::env::var("NACRE_FS_PART").ok().map(|part| {
-        let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
-        (k.parse().unwrap(), n.parse().unwrap())
-    });
-    let (k, n): (u64, u64) = part.unwrap_or((0, if short() { 59 } else { 11 }));
+    let n: u64 = if short() { 59 } else { 1 };
     let (mut cuts, mut ops) = (0, 0);
     let mut done = base.clone();
     assert!(done.moving(None, None).unwrap());
     let all = done.drive.ops;
-    for at in (k..all).step_by(n as usize) {
+    for at in (0..all).step_by(n as usize) {
         for (written, mask) in [(true, u64::MAX), (false, 0), (true, mix(at))] {
             let context = |e: String| format!("{name}, stopped at {at} of {all} ({written}, {mask:#x}): {e}");
             let mut run = base.clone();
@@ -806,7 +802,7 @@ fn cut_anywhere(base: &Kept, name: &str) {
             }
         }
     }
-    println!("{cuts} cuts in a move of {all} writes and flushes, {ops} after them: {name}, part {k}/{n}");
+    println!("{cuts} cuts in a move of {all} writes and flushes, {ops} after them: {name}, each {n}th");
     assert!(cuts > 100, "{cuts}");
 }
 
