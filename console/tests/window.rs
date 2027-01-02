@@ -11,7 +11,7 @@ use console::scene::{Title, compose, focus};
 use console::stream::{Lost, Shared, TAIL};
 use console::window::{
     Event, Focus, LastLine, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
-    gate, number_of, outer,
+    ORDER_BADGE, gate, number_of, outer,
 };
 use font::Layout;
 use proptest::prelude::*;
