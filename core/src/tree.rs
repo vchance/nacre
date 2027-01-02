@@ -27,12 +27,18 @@
 //! what orders them is the lock that lets the caller at the location.
 #![forbid(unsafe_code)]
 
+mod closing;
+
 #[cfg(any(test, feature = "fake"))]
 use std::vec::Vec;
 
-use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicU16, AtomicU64};
 
+pub use closing::Steps;
+use closing::Closer;
+
+use crate::scheduler::MAX_THREADS;
 use crate::slots::Slots;
 use crate::tally;
 
@@ -51,6 +57,13 @@ struct Node {
     /// The next and the previous holder of what its capability names
     /// (`join`); `NIL` at the ends and for a node that is on no list.
     holders: [AtomicU16; 2],
+    /// The thread slot of a `REVOKE` that has this node as its root, or `NIL`;
+    /// good only while that one goes on (`closing`).
+    rooted: AtomicU16,
+    /// The `REVOKE` that has closed it, or 0 (`closing`).
+    mark: AtomicU64,
+    /// How often the node has been claimed: tells two uses of it apart.
+    born: AtomicU64,
 }
 
 impl Node {
@@ -62,6 +75,9 @@ impl Node {
             next: AtomicU16::new(NIL),
             prev: AtomicU16::new(NIL),
             holders: [const { AtomicU16::new(NIL) }; 2],
+            rooted: AtomicU16::new(NIL),
+            mark: AtomicU64::new(0),
+            born: AtomicU64::new(0),
         }
     }
 }
@@ -104,6 +120,10 @@ pub struct Tree<const N: usize, const W: usize> {
     of: [AtomicU16; N],
     /// The nodes in use.
     used: Slots<N, W>,
+    /// Per thread slot: the `REVOKE` it is in, if that closes (`closing`).
+    closers: [Closer; MAX_THREADS],
+    /// The number of the last that did.
+    last_number: u64,
 }
 
 impl<const N: usize, const W: usize> Default for Tree<N, W> {
@@ -120,6 +140,8 @@ impl<const N: usize, const W: usize> Tree<N, W> {
             nodes: [const { Node::empty() }; N],
             of: [const { AtomicU16::new(NIL) }; N],
             used: Slots::new(),
+            closers: [Closer::NONE; MAX_THREADS],
+            last_number: 0,
         }
     }
 
@@ -131,6 +153,8 @@ impl<const N: usize, const W: usize> Tree<N, W> {
             nodes: core::array::from_fn(|_| Node::empty()),
             of: core::array::from_fn(|_| AtomicU16::new(NIL)),
             used: Slots::new(),
+            closers: [Closer::NONE; MAX_THREADS],
+            last_number: 0,
         }
     }
 
@@ -147,6 +171,8 @@ impl<const N: usize, const W: usize> Tree<N, W> {
             set(&node.holders[1], NIL);
         }
         self.used.clear();
+        // The numbers go on, so that no old mark counts again.
+        self.closers.fill(Closer::NONE);
     }
 
     /// The node of the capability at `at`, if there is one.
@@ -170,6 +196,12 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         some(get(&self.nodes[usize::from(n)].child))
     }
 
+    /// The one after `n` among its parent's children.
+    pub fn next_sibling(&self, n: u16) -> Option<u16> {
+        tally::links(1);
+        some(get(&self.nodes[usize::from(n)].next))
+    }
+
     /// A node with no children at or below `n`, found by first children.
     pub fn leaf_below(&self, mut n: u16) -> u16 {
         while let Some(child) = self.first_child(n) {
@@ -190,6 +222,9 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         let parent = parent.map_or(NIL, |p| self.node(p).expect("a parent has a node"));
         let n = self.claim(at);
         self.link(n, parent);
+        if parent != NIL {
+            self.nodes[usize::from(n)].mark.store(self.birth_mark(parent), Relaxed);
+        }
     }
 
     /// A node on its own for `at`, claimed.
@@ -205,6 +240,11 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         set(&node.child, NIL);
         set(&node.next, NIL);
         set(&node.prev, NIL);
+        // Nothing of whoever had the node before.
+        set(&node.rooted, NIL);
+        node.mark.store(0, Relaxed);
+        // Its claimer alone writes it: no other can have the node now.
+        node.born.store(node.born.load(Relaxed) + 1, Relaxed);
         set(&self.of[at], n as u16);
         n as u16
     }
@@ -222,11 +262,15 @@ impl<const N: usize, const W: usize> Tree<N, W> {
 
     /// Makes up to `most` of the children of the node at `at`, which stays,
     /// its parent's, as `remove` would all of them: how many moved, and
-    /// whether any are left.
+    /// whether any are left. They go directly before the node, in the order
+    /// they were in, so that a first pass that has not come to the node has not
+    /// passed them (`closing`).
     pub fn shed_children(&mut self, at: usize, most: usize) -> (usize, bool) {
         let n = get(&self.of[at]);
         assert!(n != NIL, "a capability sheds its children");
-        let parent = get(&self.nodes[usize::from(n)].parent);
+        let node = &self.nodes[usize::from(n)];
+        let (parent, before) = (get(&node.parent), get(&node.prev));
+        let stands = self.stands_on(n);
         let mut moved = 0;
         while moved < most {
             let child = get(&self.nodes[usize::from(n)].child);
@@ -234,23 +278,56 @@ impl<const N: usize, const W: usize> Tree<N, W> {
                 break;
             }
             self.unlink(child);
-            self.link(child, parent);
+            if parent == NIL {
+                self.link(child, NIL);
+            } else {
+                tally::links(1);
+                let prev = get(&self.nodes[usize::from(n)].prev);
+                set(&self.nodes[usize::from(child)].parent, parent);
+                self.follow(parent, prev, child);
+                self.follow(parent, child, n);
+            }
             moved += 1;
+        }
+        if let Some((t, false)) = stands
+            && moved > 0
+        {
+            self.stand_after(t, parent, before);
         }
         (moved, get(&self.nodes[usize::from(n)].child) != NIL)
     }
 
-    /// Takes the node at `at` out. Its children become its parent's.
+    /// Takes the node at `at` out. Its children become its parent's, where it
+    /// was among them, in the order they were in: what a first pass was before
+    /// or past, it still is (`closing`).
     pub fn remove(&mut self, at: usize) {
         let n = get(&self.of[at]);
         assert!(n != NIL, "a capability is removed");
-        let parent = get(&self.nodes[usize::from(n)].parent);
-        self.unlink(n);
-        let mut child = get(&self.nodes[usize::from(n)].child);
+        tally::links(1);
+        let stands = self.stands_on(n);
+        let node = &self.nodes[usize::from(n)];
+        let (parent, before, after) = (get(&node.parent), get(&node.prev), get(&node.next));
+        let first = get(&node.child);
+        let (mut child, mut last) = (first, before);
         while child != NIL {
             let next = get(&self.nodes[usize::from(child)].next);
-            self.link(child, parent);
+            if parent == NIL {
+                self.link(child, NIL);
+            } else {
+                tally::links(1);
+                set(&self.nodes[usize::from(child)].parent, parent);
+                last = child;
+            }
             child = next;
+        }
+        if parent != NIL {
+            if first != NIL {
+                self.follow(parent, before, first);
+            }
+            self.follow(parent, last, after);
+        }
+        if let Some((t, done)) = stands {
+            self.stand_after(t, parent, if done { last } else { before });
         }
         set(&self.of[at], NIL);
         let node = &self.nodes[usize::from(n)];
@@ -340,6 +417,19 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         set(&node.parent, parent);
         set(&node.next, next);
         set(&node.prev, NIL);
+    }
+
+    /// Makes `next` the one after `prev` among the children of `parent`; `NIL`
+    /// for `prev` is the start of them, for `next` the end.
+    fn follow(&mut self, parent: u16, prev: u16, next: u16) {
+        if prev != NIL {
+            set(&self.nodes[usize::from(prev)].next, next);
+        } else {
+            set(&self.nodes[usize::from(parent)].child, next);
+        }
+        if next != NIL {
+            set(&self.nodes[usize::from(next)].prev, prev);
+        }
     }
 
     /// Takes `n` out of its parent's children.
