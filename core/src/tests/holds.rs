@@ -222,8 +222,8 @@ fn destroying_an_object_everybody_holds() {
     rig.check();
 }
 
-/// What was derived from a deleted capability is handed to its parent, all of
-/// it in one hold.
+/// What was derived from a deleted capability is handed to its parent, 128 a
+/// hold, each taken out of one list and put into the other.
 #[test]
 fn deleting_a_capability_with_many_children() {
     let (mut rig, p) = one();
@@ -240,7 +240,7 @@ fn deleting_a_capability_with_many_children() {
     }
     let did = longest(|| assert_eq!(rig.call(p, call::DELETE, [middle, 0, 0, 0]), Outcome::Reply(OK)));
     assert_eq!(children, (D - 1) * S);
-    row("deleting a capability: links", did.links, children + 24);
+    row("deleting a capability: links", did.links, 2 * 128 + 24);
 }
 
 /// A `REVOKE` of one branch through every other table, each derived from the
@@ -329,6 +329,39 @@ fn a_step_of_a_destroy_that_ends_nothing() {
     let did = destroyed(&mut rig, p, sub);
     row("a step of a DESTROY that ends nothing: domains", did.domains, 2 * D + 16);
     row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 32);
+}
+
+/// A program destroys a budget, runs on one as far below it as can be, and
+/// ends; who destroys that smaller budget takes the last step of its domain,
+/// and with it destroys all the budgets between, in one hold.
+#[test]
+fn a_destroy_of_a_smaller_budget_that_finishes_a_larger_one() {
+    let (mut rig, p) = one();
+    let (outer, object) = split(&mut rig, p, 1000);
+    let mut inner = outer;
+    for k in 1..abi::budget::MAX_DEPTH {
+        inner = rig.ok(p, call::SPLIT, [inner, 1000 - 20 * k, 0, 0])[1];
+    }
+    let below = rig.object_in(p, inner).expect("a budget");
+    let q = rig.spawn(&[(object, rights::DESTROY)], below);
+    let memory = rig.ok(q, call::ALLOCATE, [B, 1, 0, 0])[1];
+    for k in 2..14 {
+        rig.ok(q, call::MAP, [memory, USER_BASE as u64 + (k << 30), abi::access::READ_WRITE, 0]);
+    }
+    // So that its domain is not gone in the hold that ends it.
+    rig.scheduler.global().table_step = (8, 2);
+    assert_eq!(rig.call(q, call::DESTROY, [0, 0, 0, 0]), Outcome::Ended);
+    assert!(rig.exists(object), "it waits for the domain");
+    let did = destroyed(&mut rig, p, inner);
+    assert!(!rig.exists(object));
+    // The domain's last step is 12T, as without the larger one. One budget, the
+    // caller's own, adds 2T for who else destroys it: the others go with their
+    // last capability and look at no thread.
+    row("a DESTROY that finishes a larger one: threads", did.threads, 14 * T + 24);
+    // Once for each budget that goes, for what is unmapped, and twice besides.
+    let depth = abi::budget::MAX_DEPTH as usize;
+    row("a DESTROY that finishes a larger one: domains", did.domains, (depth + 2) * D + 1);
+    row("a DESTROY that finishes a larger one: objects", did.objects, 740);
 }
 
 /// A domain's end asks who else holds its devices, which it does by reading

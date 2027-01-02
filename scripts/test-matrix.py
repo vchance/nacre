@@ -8051,6 +8051,12 @@ def desk_space_session(screen):
     old = ["then|garden.txt", "then|gone", "then|ideas.txt"]
     key("ret")
     save_png(screen.space([*there, "was|notes|2", *old], "ru"), stem + "-stage6-lifted.png")
+    # So does leaving, however soon the person is back.
+    key("ctrl-bracket_right")
+    key("ctrl-bracket_right")
+    screen.space(there, "ru")
+    key("ret")
+    screen.space([*there, "was|notes|2", *old], "ru")
     key("left")
     screen.space(there, "rul")
     key("ret")
@@ -15645,7 +15651,15 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-                problems += flat_places(places)
+                # A served stick holds one place more than an empty drive whose driver waits: the supervisor's capability to call the
+                # stick's reader (`Saver::calls`), from the reader's start until its end. So a report made with no reader running (the
+                # keyboard typing again beside an empty drive) says one more, rightly. What has to come back is what is said as a stick
+                # is served; the first number, before any stick, is left as it is and `flat_places` drops it. The boot with the faults
+                # serves too few sticks to be judged so, and has no such drive: it is judged by all its reports, as before.
+                served = re.findall(r"the stick is served[^\n]*\n(?:(?!root: usb: \d+ slots)[^\n]*\n){0,4}?root: usb: (\d+) slots are free, (\d+) at the least", text)
+                if not crash and len(served) < 4:
+                    problems.append(f"too few of the free places said as a stick is served: {served}")
+                problems += flat_places(places if crash else places[:1] + served)
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -20180,9 +20194,10 @@ def run_full_undo(machine, name, log, timeout):
 # A file that is copied twice: the stick it comes from has 33 MB, and both are more than the volume had before.
 JOIN_BIG = 20 << 20
 # Writes and reads back twenty files round after round, with one held open from before, until it finds /in/stop; a round's number
-# is in /in/rounds.
+# is in /in/rounds. Small files and a tenth of a second between them, for a run may store no more than half of what is free.
 JOIN_LIVE = (b'local k=assert(io.open("/in/keep","r")) local n=0 '
-             b'while not io.open("/in/stop","r") do n=n+1 local p="/in/l"..(n%20) local s=("r"..n.." "):rep(2000) '
+             b'while not io.open("/in/stop","r") do n=n+1 local p="/in/l"..(n%20) local s=("r"..n.." "):rep(200) '
+             b'local t=os.clock() while os.clock()-t<0.1 do end '
              b'for _,w in ipairs{{p,s},{"/in/rounds","round "..n.."\\n"}} do '
              b'local f=assert(io.open(w[1],"w")) assert(f:write(w[2])) assert(f:close()) '
              b'local g=assert(io.open(w[1],"r")) assert(g:read("a")==w[2]) g:close() end end '
@@ -20289,7 +20304,7 @@ def run_full_join(machine, name, log, timeout):
         for source, target in (("LUA", "lua"), ("LIVE", "live.lua"), ("BEFORE", "before.lua")):
             long_line(b, f"copy VOLUME-0000:{source} {target}", "copied ")
         undone = run_number(long_line(b, "run --read /before.lua --write /two /lua /before.lua", r"\(run \d+;"))
-        b.serial("run --read /live.lua --write /in --space 2G /lua /live.lua\r")
+        b.serial("run --read /live.lua --write /in --space 14M /lua /live.lua\r")
         b.wait(lambda: said_in("started lua", b.output()), "the program's start")
         time.sleep(2)
         b.serial("\x1d")
@@ -20347,6 +20362,7 @@ def run_full_join_kill(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     texts, problems = [], []
     for ends, line, has in (("driver", r"root: ended the storage driver in a join, as the test asks$", False),
+                            ("writing", r"block: ending in a join, as the test asks$", False),
                             ("before", r"files: ending in a join, as the test asks$", False),
                             ("after", r"files: ending in a join, as the test asks$", True)):
         here = "  partition 3   80.0 MiB   in use"

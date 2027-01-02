@@ -14,6 +14,8 @@
 
 use core::fmt::Write;
 
+use crate::pointer::ARROW_SPAN;
+
 mod look;
 
 pub use look::{FAINTEST, Places, Stack, draw};
@@ -42,6 +44,35 @@ const DOTS: usize = 2;
 pub const fn enlarged(width: usize) -> usize {
     let scale = font::scale(width);
     if scale.is_multiple_of(DOTS) { scale / DOTS } else { 1 }
+}
+
+/// The pixels from `x` of line `y` on of a picture of `size` (width, height)
+/// enlarged `by` times, as they lie on the screen, at most [`ARROW_SPAN`] of
+/// them: black where it does not reach. `read` gives the picture's own pixels
+/// from a place in it on, all of one line, or false, which is answered then.
+pub fn read_enlarged(
+    by: usize,
+    size: (usize, usize),
+    (x, y): (usize, usize),
+    pixels: &mut [u32],
+    read: impl FnOnce(usize, usize, &mut [u32]) -> bool,
+) -> bool {
+    pixels.fill(0);
+    let by = by.max(1);
+    let (from, line) = (x / by, y / by);
+    if line >= size.1 || from >= size.0 {
+        return true;
+    }
+    let mut own = [0; ARROW_SPAN];
+    let count = (x % by + pixels.len()).div_ceil(by).min(size.0 - from).min(own.len());
+    let own = &mut own[..count];
+    if !read(from, line, own) {
+        return false;
+    }
+    for (n, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = own.get((x + n) / by - from).copied().unwrap_or(0);
+    }
+    true
 }
 
 /// The size of the text in that picture, in pixels a dot: so that on the
@@ -688,7 +719,9 @@ impl Space {
     }
 
     /// `at` if it is still there and shown; the slab of a pane that is gone;
-    /// else where the arrows start.
+    /// else the first slab. **Before any folder is known that is nothing**, and
+    /// never a program: it would be kept when the folders come, and where the
+    /// person begins would hang on which was known first.
     pub fn settle(&self, at: Option<At>, places: &Places) -> Option<At> {
         let is_shown = |id| self.index_of(id).is_some_and(|index| index < places.shown);
         match at {
@@ -698,7 +731,7 @@ impl Space {
                 false => Some(At::Slab(slab)),
             },
             Some(At::Program(number)) if self.programs.iter().flatten().any(|p| p.number == number) => at,
-            _ => self.first(),
+            _ => self.slab_at(0).map(|slab| At::Slab(slab.id)),
         }
     }
 
@@ -706,7 +739,7 @@ impl Space {
     /// the slab is its newest pane, left and right from there are the others,
     /// and the programs are below the last row. At an edge it stays.
     pub fn moved(&self, at: Option<At>, arrow: Arrow, places: &Places) -> Option<At> {
-        let at = self.settle(at, places)?;
+        let at = self.settle(at, places).or_else(|| self.first())?;
         let slab = |index: usize| self.slab_at(index).filter(|_| index < places.shown).map(|slab| At::Slab(slab.id));
         // Coming from above, the pane on top is met first.
         let top = |index: usize| {

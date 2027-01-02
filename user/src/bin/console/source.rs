@@ -7,8 +7,8 @@
 use console::bar;
 use console::draw::Rect;
 use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
-use console::pointer::ARROW_SPAN;
 use console::render::{Format, Surface};
+use console::space::read_enlarged;
 use user::mapping::Spot;
 use user::{clock, delete, guarded, map};
 
@@ -173,20 +173,8 @@ impl Source {
     /// below the line, as the picture lies there: black where the enlarged
     /// one does not reach.
     pub fn read_shown(&self, x: usize, y: usize, pixels: &mut [u32]) -> bool {
-        pixels.fill(0);
-        let (from, line) = (x / self.by, y / self.by);
-        if line >= self.height || from >= self.width {
-            return self.is_there();
-        }
-        let mut own = [0; ARROW_SPAN];
-        let count = (x % self.by + pixels.len()).div_ceil(self.by).min(self.width - from).min(own.len());
-        if !self.read(from, line, &mut own[..count]) {
-            return false;
-        }
-        for (n, pixel) in pixels.iter_mut().enumerate() {
-            *pixel = own[..count].get((x + n) / self.by - from).copied().unwrap_or(0);
-        }
-        true
+        let size = (self.width, self.height);
+        self.is_there() && read_enlarged(self.by, size, (x, y), pixels, |x, y, own| self.read(x, y, own))
     }
 
     /// Copies a piece of what changed below the line of a screen `width`

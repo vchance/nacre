@@ -457,11 +457,13 @@ pub struct Fs<D: BlockDevice> {
     changed_keys: usize,
     /// [`DIRTY_LIMIT`], but for tests.
     dirty_limit: u64,
-    /// Blocks the dirty chunks will take, the most one of them takes, and
-    /// how many of them are longer than a node.
+    /// Blocks the dirty chunks will take, the most one of them takes, how many
+    /// of them are longer than a node, and the blocks of those.
     dirty_blocks: u64,
     dirty_biggest: u64,
     dirty_long: u64,
+    dirty_long_blocks: u64,
+    dirty_nodes: DirtyNodes,
     pub(crate) vol_dirty: bool,
     pub(crate) pool_dirty: bool,
     pub(crate) read_only: bool,
@@ -508,6 +510,40 @@ pub(crate) struct Doubt {
     record: RootRecord,
     /// The slot for the spare copy of it.
     spare: u64,
+}
+
+/// What the chunks that wait for the next checkpoint change in the volume's
+/// tree. They are put in it when they are written, and only then does it copy the
+/// nodes that name them: until then this is all that says so.
+#[derive(Default)]
+struct DirtyNodes {
+    /// The nodes on the disk above such a chunk. One that another change has
+    /// copied since is counted all the same.
+    below: BTreeSet<u64>,
+    /// Chunks that are new, not written over, and how many rows of them, one
+    /// after the other in one file, there are.
+    added: u64,
+    runs: u64,
+    /// Where the last of them ends.
+    end: Option<(u64, u64)>,
+}
+
+impl DirtyNodes {
+    /// New chunks that half a leaf holds, or fewer.
+    const HALF_A_LEAF: u64 = 64;
+
+    fn add(&mut self, more: Self) {
+        self.below.extend(more.below);
+        self.added += more.added;
+        self.runs += more.runs;
+    }
+
+    /// The most nodes that writing them takes, in a tree of this height. A row
+    /// of new ones splits one leaf, and another for each half leaf it fills.
+    fn most(&self, height: u64) -> u64 {
+        let splits = if self.added == 0 { 0 } else { self.runs + self.added / Self::HALF_A_LEAF + height };
+        self.below.len() as u64 + splits
+    }
 }
 
 /// What a transaction may take from the free space, at worst, before the
@@ -771,6 +807,8 @@ impl<D: BlockDevice> Fs<D> {
             dirty_blocks: 0,
             dirty_biggest: 0,
             dirty_long: 0,
+            dirty_long_blocks: 0,
+            dirty_nodes: DirtyNodes::default(),
             vol_dirty: true,
             pool_dirty: true,
             read_only: false,
@@ -1014,6 +1052,8 @@ impl<D: BlockDevice> Fs<D> {
                         dirty_blocks: 0,
                         dirty_biggest: 0,
                         dirty_long: 0,
+                        dirty_long_blocks: 0,
+                        dirty_nodes: DirtyNodes::default(),
                         vol_dirty: false,
                         pool_dirty: false,
                         read_only,
@@ -1782,6 +1822,9 @@ impl<D: BlockDevice> Fs<D> {
         let mut long = 0;
         let mut long_blocks = 0;
         let mut biggest = NODE_BLOCKS;
+        // Chunks that do not follow the one before: where such a one is new, a
+        // leaf of its own may split for it.
+        let (mut apart, mut end) = (0u64, None);
         for (k, over) in txn.changes() {
             match over {
                 Change::Data(d) => {
@@ -1792,6 +1835,11 @@ impl<D: BlockDevice> Fs<D> {
                         long_blocks += blocks;
                         biggest = biggest.max(blocks);
                     }
+                    let at = format::object_key_parts(k).and_then(|(object, _, rest)| Ok((object, format::chunk_offset(rest)?))).ok();
+                    if at.is_none() || at != end {
+                        apart += 1;
+                    }
+                    end = at.map(|(object, offset)| (object, offset + d.len() as u64));
                 }
                 Change::Put(v) => bytes += k.len() + v.len() + 4,
                 Change::Gone => bytes += 64,
@@ -1803,6 +1851,8 @@ impl<D: BlockDevice> Fs<D> {
         let paths = (items * self.tree.height()).min(nodes.unwrap_or(self.vol.head_blocks / NODE_BLOCKS + 1));
         let mut nodes = paths + (bytes / (NODE / 2)) as u64 + self.tree.height() + 2;
         nodes += items / 128;
+        // What the two nodes above cover of them is one.
+        nodes += apart.saturating_sub(1);
         Needs {
             blocks: data + nodes * NODE_BLOCKS,
             long,
@@ -1882,14 +1932,24 @@ impl<D: BlockDevice> Fs<D> {
         let space = &self.st.space;
         let biggest = needs.biggest.max(self.dirty_biggest);
         let long = needs.long + self.dirty_long;
-        // The dirty chunks' short blocks are no more than all their blocks.
         let pool_runs = needs.pool_runs + self.pending_nodes();
-        let short_blocks = needs.short_blocks + self.dirty_blocks + pool_runs * NODE_BLOCKS;
-        space.open_free() >= needs.blocks + self.dirty_blocks + extra + needs.kept_back
+        let unwritten = self.unwritten_blocks();
+        // A long run is counted as one, below, and not by its blocks again.
+        let unwritten_short = unwritten - self.dirty_long_blocks;
+        let short_blocks = needs.short_blocks + unwritten_short + pool_runs * NODE_BLOCKS;
+        space.open_free() >= needs.blocks + unwritten + extra + needs.kept_back
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
             // What is kept back must be where nodes fit, or it is of no use
             // to the removal it is kept for.
-            && (extra == 0 || space.slots(NODE_BLOCKS, (needs.blocks + self.dirty_blocks + extra).div_ceil(NODE_BLOCKS)))
+            && (extra == 0 || space.slots(NODE_BLOCKS, (needs.blocks + unwritten + extra).div_ceil(NODE_BLOCKS)))
+    }
+
+    /// Blocks that earlier commits still take from the free space, when the next
+    /// checkpoint writes their chunks: the chunks, and the nodes of the
+    /// volume's tree that name them. A commit's other changes have their nodes'
+    /// places already.
+    fn unwritten_blocks(&self) -> u64 {
+        self.dirty_blocks + self.dirty_nodes.most(self.tree.height()) * NODE_BLOCKS
     }
 
     /// Commits a transaction: all of it or none. `Conflict` if another
@@ -2029,6 +2089,12 @@ impl<D: BlockDevice> Fs<D> {
                 needs = self.needs_now(&txn, extra)?;
             }
         }
+        // What the chunks that wait need of the tree is an upper bound. It is
+        // made exact before anything is refused, or history given up, for it.
+        if !self.enough(&needs, extra) && !self.dirty.is_empty() && self.holds_unwritten()? {
+            self.checkpoint()?;
+            needs = self.needs_now(&txn, extra)?;
+        }
         // Making room writes checkpoints, which may write the trees anew: what
         // is needed is counted again after each, and room made once more if it
         // grew past what there is.
@@ -2066,6 +2132,8 @@ impl<D: BlockDevice> Fs<D> {
         // And how many bytes each of them will store: what the head's record
         // says, and the difference that each chunk makes.
         let mut stored: Vec<(u64, u64)> = Vec::new();
+        // The nodes that these chunks change when they are written.
+        let mut waits = DirtyNodes::default();
         let (mut size, mut whole) = (0, false);
         for (k, change) in txn.changes() {
             let (object, kind, rest) = format::object_key_parts(k)?;
@@ -2099,6 +2167,17 @@ impl<D: BlockDevice> Fs<D> {
             if let Some((_, sum)) = stored.last_mut() {
                 *sum = sum.checked_sub(old).ok_or(Error::Corrupt("the bytes a file stores"))? + new;
             }
+            if new > 0 && !self.dirty.contains_key(&(object, offset)) {
+                self.tree.path(&mut self.st, k, &mut waits.below)?;
+                if old == 0 {
+                    let before = self.dirty.range(..(object, offset)).next_back();
+                    let follows = waits.end == Some((object, offset))
+                        || before.is_some_and(|(&(of, at), bytes)| of == object && at + bytes.len() as u64 == offset);
+                    waits.added += 1;
+                    waits.runs += u64::from(!follows);
+                    waits.end = Some((object, offset + new));
+                }
+            }
         }
         for (object, sum) in stored {
             let at = object_key(object, item::RECORD, &[]);
@@ -2122,6 +2201,7 @@ impl<D: BlockDevice> Fs<D> {
                 fs.vol.flags |= VOLUME_MARKED;
             }
             fs.vol.next_object = fs.vol.next_object.max(created.unwrap_or(0));
+            fs.dirty_nodes.add(waits);
             let mut keys = Vec::with_capacity(txn.over.len());
             for (k, over) in txn.into_changes() {
                 let (object, kind, rest) = format::object_key_parts(&k)?;
@@ -2132,6 +2212,7 @@ impl<D: BlockDevice> Fs<D> {
                         fs.dirty_blocks -= blocks_of(old.len());
                         if blocks_of(old.len()) > NODE_BLOCKS {
                             fs.dirty_long -= 1;
+                            fs.dirty_long_blocks -= blocks_of(old.len());
                         }
                     }
                     match over {
@@ -2140,6 +2221,7 @@ impl<D: BlockDevice> Fs<D> {
                             fs.dirty_blocks += blocks_of(bytes.len());
                             if blocks_of(bytes.len()) > NODE_BLOCKS {
                                 fs.dirty_long += 1;
+                                fs.dirty_long_blocks += blocks_of(bytes.len());
                                 fs.dirty_biggest = fs.dirty_biggest.max(blocks_of(bytes.len()));
                             }
                             fs.dirty.insert((object, offset), bytes);
@@ -2329,6 +2411,8 @@ impl<D: BlockDevice> Fs<D> {
         self.dirty_blocks = 0;
         self.dirty_biggest = 0;
         self.dirty_long = 0;
+        self.dirty_long_blocks = 0;
+        self.dirty_nodes = DirtyNodes::default();
         Ok(())
     }
 
@@ -2612,6 +2696,21 @@ impl<D: BlockDevice> Fs<D> {
         Ok(self.enough(&Needs { blocks: 0, long: 0, biggest: NODE_BLOCKS, short_blocks: 0, pool_runs, kept_back: 0 }, 0))
     }
 
+    /// Whether there are places for the chunks that wait, and for the nodes that
+    /// writing them takes. That was asked when each was let in, with places to
+    /// spare. Some of those the nodes of its commit have taken since, so they
+    /// are not asked for again.
+    fn holds_unwritten(&mut self) -> Result<bool, Error> {
+        if self.dirty.is_empty() {
+            return Ok(true);
+        }
+        let unwritten = self.unwritten_blocks();
+        let nodes = self.pool_runs()? + self.pending_nodes();
+        let short = unwritten - self.dirty_long_blocks + nodes * NODE_BLOCKS;
+        let biggest = self.dirty_biggest.max(NODE_BLOCKS);
+        Ok(self.st.space.open_free() >= unwritten && self.st.space.slots(biggest, 2 * self.dirty_long + short.div_ceil(biggest)))
+    }
+
     /// The node places a checkpoint may need for the pool's own tree. With no
     /// chunk to write that is all it allocates: no more than the tree has,
     /// and a little for what it grows by.
@@ -2647,7 +2746,8 @@ impl<D: BlockDevice> Fs<D> {
                 break;
             }
             let runs = self.pool_runs()? + self.pending_nodes();
-            if !self.st.space.slots(NODE_BLOCKS, runs) {
+            // And for the chunks that wait, which the first of them writes.
+            if !self.holds_unwritten()? || !self.st.space.slots(NODE_BLOCKS, runs) {
                 return Ok(false);
             }
             self.pool_dirty = true;
@@ -2674,7 +2774,7 @@ impl<D: BlockDevice> Fs<D> {
         // It aims for room to spare, in blocks and in runs, so that a pool
         // that lives at its limit does not come back here at every commit.
         let spare = self.st.data_blocks() / 16;
-        let blocks = needs.blocks + self.dirty_blocks + extra + spare + needs.kept_back;
+        let blocks = needs.blocks + self.unwritten_blocks() + extra + spare + needs.kept_back;
         let roomy = Needs {
             blocks: needs.blocks,
             long: needs.long,

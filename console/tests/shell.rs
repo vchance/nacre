@@ -1094,7 +1094,7 @@ fn the_memory_for_programs_grows_with_what_is_free() {
 }
 
 #[test]
-fn join_and_separate() {
+fn a_join_has_a_name_and_a_number() {
     let join = |line: &str| match parse(line.as_bytes()) {
         Ok(Command::Join(name, number)) => Ok((name.to_string(), number)),
         Ok(other) => panic!("{other:?}"),
@@ -1112,6 +1112,10 @@ fn join_and_separate() {
     ] {
         assert_eq!(join(line), Err(error), "{line}");
     }
+}
+
+#[test]
+fn a_separation_has_a_name_and_a_number_or_stop() {
     let separate = |line: &str| match parse(line.as_bytes()) {
         Ok(Command::Separate(name, what)) => Ok((name.to_string(), what)),
         Ok(other) => panic!("{other:?}"),

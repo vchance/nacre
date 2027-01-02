@@ -2632,6 +2632,102 @@ fn loom_a_delete_in_steps_racing_a_revocation_that_reaches_the_capability() {
     delete_against(|memory, _| (call::REVOKE, [memory, 0, 0, 0]), &[status::OK]);
 }
 
+/// A `DELETE` by `m` on core 0 of a capability with two derived from it, which
+/// it hands to its parent one a hold, racing a call by another thread `t` of
+/// the same domain on core 1: made from the budget that paid for the endpoint
+/// they all name, the parent, and one of the two. Whichever way they
+/// interleave, both are answered, the deleted capability is gone, and a
+/// `REVOKE` of the parent then takes what is left, if the endpoint is there.
+fn hand_up_against(other: fn(u64, u64, u64) -> (u64, [u64; 4])) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        s.global().drop_step = (1, 1);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let parent = made(&s, m, call::CREATE, [sub, abi::kind::ENDPOINT, 0, 0]);
+        let object = s.capability_of(d, parent).expect("made").object;
+        let middle = made(&s, m, call::DERIVE, [parent, rights::ALL, 0, 0]);
+        let below = [0; 2].map(|_| made(&s, m, call::DERIVE, [middle, rights::ALL, 0, 0]));
+        let (number, a) = other(sub, parent, below[0]);
+        let racing = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, number, args(a)))
+        };
+        let deleted = syscall(&s, m, 0, call::DELETE, args([middle, 0, 0, 0]));
+        // Gone by its own steps, or found gone already.
+        assert!(
+            matches!(deleted, Done::Ran([status::OK | status::NO_CAPABILITY, ..])),
+            "{deleted:?}"
+        );
+        let done = racing.join().unwrap();
+        assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        s.check_waits();
+        assert!(s.capability_of(d, middle).is_none());
+        if number == call::DESTROY {
+            assert!(s.global().objects.get(object).is_none());
+            return;
+        }
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([parent, 0, 0, 0]));
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        assert!(below.iter().all(|&slot| s.capability_of(d, slot).is_none()));
+        assert_eq!(s.global().objects.references(object), 1);
+    });
+}
+
+/// The same of the last capability that receives from an endpoint, racing a
+/// `SEND` through one of the two: the endpoint closes in the first hold, and
+/// the sender is refused or woken with `GONE`, never left.
+#[test]
+fn loom_a_delete_of_the_last_receiver_in_steps_racing_a_send() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        s.global().drop_step = (1, 1);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let endpoint = made(&s, m, call::CREATE, [b, abi::kind::ENDPOINT, 0, 0]);
+        let below = [0; 2].map(|_| made(&s, m, call::DERIVE, [endpoint, rights::SEND, 0, 0]));
+        let sending = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::SEND, args([below[0], 1, NONE, NEVER])))
+        };
+        let deleted = syscall(&s, m, 0, call::DELETE, args([endpoint, 0, 0, 0]));
+        assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+        match sending.join().unwrap() {
+            Done::Ran([status::GONE, ..]) | Done::WokenFirst([status::GONE, ..]) => {}
+            Done::Blocked => {
+                let woken = queued(t);
+                assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+                assert_eq!(woken[0][0], status::GONE);
+            }
+            other => panic!("{other:?}"),
+        }
+        s.check_waits();
+        assert!(s.capability_of(d, endpoint).is_none());
+    });
+}
+
+#[test]
+fn loom_a_delete_that_hands_up_in_steps_racing_a_revoke_of_the_parent() {
+    hand_up_against(|_, parent, _| (call::REVOKE, [parent, 0, 0, 0]));
+}
+
+#[test]
+fn loom_a_delete_that_hands_up_in_steps_racing_a_destroy() {
+    hand_up_against(|sub, _, _| (call::DESTROY, [sub, 0, 0, 0]));
+}
+
+#[test]
+fn loom_a_delete_that_hands_up_in_steps_racing_a_delete_of_one_it_hands_up() {
+    hand_up_against(|_, _, below| (call::DELETE, [below, 0, 0, 0]));
+}
+
 /// A `DELETE` in steps by a thread of a child domain on core 1, racing the
 /// end of that domain by its parent on core 0. The end marks the capability
 /// being deleted (it is already) and the steps that free the domain remove

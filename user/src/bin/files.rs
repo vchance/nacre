@@ -1963,6 +1963,8 @@ fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: 
     // No secret: it only has to differ from the other parts'.
     let time = clock().to_le_bytes();
     let id = core::array::from_fn(|n| server.boot[n] ^ time.get(n).copied().unwrap_or(0));
+    #[cfg(feature = "usb-crash-test")]
+    let id = join_mark(id);
     let joined = server.service.join(device.clone(), id);
     WORK_UNTIL.store(0, Ordering::Relaxed);
     let micros = clock().saturating_sub(began) / 1000;
@@ -2071,6 +2073,16 @@ fn separate<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachme
         Message::new(status::UNSUPPORTED, [0; 4])
     };
     let _ = reply(answer, &said);
+}
+
+/// The number of a part that is to join, by which the driver knows its label where
+/// the test has it end there.
+#[cfg(feature = "usb-crash-test")]
+fn join_mark(mut id: [u8; 16]) -> [u8; 16] {
+    if JOIN_ENDS.load(Ordering::Relaxed) == nacre_supervise::off::Fault::JoinWriting as u64 {
+        id[..8].copy_from_slice(&nacre_supervise::off::JOIN_MARK);
+    }
+    id
 }
 
 /// This program ends here, if the test names this place.
