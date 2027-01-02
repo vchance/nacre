@@ -684,6 +684,7 @@ struct Client {
 }
 
 struct Parked {
+    /// The checkpoint its answer waits for: the next, or the last if nothing was unsaved.
     target: u64,
     /// The handle the create it is was given.
     handle: Option<u64>,
@@ -1035,8 +1036,13 @@ impl Rig {
         }
         match submitted {
             Submitted::Parked => {
-                let target = self.service.pool_sequence() + 1;
+                // With nothing unsaved it waits for the take-over alone (format note, 7.3), which writes no new root. Then it may
+                // have changed nothing either.
+                let unsaved = self.service.fs().is_none_or(|fs| fs.unsaved());
+                let target = self.service.pool_sequence() + u64::from(unsaved);
+                let before = (!unsaved).then(|| self.head.clone());
                 let out = self.judge(&call, None, target);
+                assert!(before.is_none_or(|before| before == self.head), "a change is parked, and the pool has nothing unsaved");
                 let client = self.clients[slot].as_mut().expect("a request with no session was parked");
                 client.waiting = Some(ticket);
                 let generation = self.service.generation();
@@ -1663,6 +1669,7 @@ impl Rig {
             assert_eq!(client.waiting.take(), Some(flushed.ticket));
             if flushed.reply.status == status::OK {
                 assert!(self.service.pool_sequence() >= parked.target, "OK before the checkpoint");
+                assert!(self.service.fs().is_some_and(|fs| !fs.durable_pending()), "OK with something not known to be on the drive");
                 // A change that changed nothing may have made no checkpoint.
                 self.durable = self.durable.max(parked.target.min(self.service.pool_sequence()));
                 if let Some(handle) = parked.handle {
