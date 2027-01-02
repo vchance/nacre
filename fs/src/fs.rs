@@ -2785,12 +2785,21 @@ impl<D: BlockDevice> Fs<D> {
 
     /// What one item of the pool's tree needs, and what is kept free beside it.
     fn needs_of_item(&mut self, adds: bool) -> Result<(Needs, u64), Error> {
-        // The path to it, a split of each node on it, and a new root.
-        let nodes = 2 * self.pool.height() + 1;
+        let pool_runs = self.pool_runs()?;
+        let nodes = if adds {
+            // The path to it, a split of each node on it, and a new root.
+            2 * self.pool.height() + 1
+        } else if self.pool.nodes(&mut self.st)? <= pool_runs {
+            // What a checkpoint may need is the whole tree already, and it gets no larger.
+            0
+        } else {
+            // The path, and a neighbour of each node on it.
+            2 * self.pool.height()
+        };
         let needs = Needs {
             blocks: nodes * NODE_BLOCKS,
             short: Short::nodes(nodes),
-            pool_runs: self.pool_runs()?,
+            pool_runs,
             kept_back: if adds { self.room_for_move() } else { 0 },
             ..Needs::NONE
         };
