@@ -49,8 +49,8 @@ with no NACRE_* variable of the caller's, says its revision at the start, and is
 target/laptop/fulldesk-<rev>/EFI and target/laptop/nacre-fulldesk-<rev>.img; `pearl-stick.yml` builds it on a hosted runner too.
 
 With --full-desk-usb the kernel is REVISION's `full-desk-usb` (docs/design-ui.md 9d): the same desktop with a USB keyboard and a USB mouse on the
-ports that `usb-keyboard=` and `usb-mouse=` of the stick's EFI/BOOT/NACRE.CFG name, or where none is named on the devices the console asks about
-or that are the only ones of their kind, and no network and no stick's driver. It is refused by the same
+ports that `usb-keyboard=` and `usb-mouse=` of the stick's EFI/BOOT/NACRE.CFG name, or on another port: unasked where no other of its kind is
+in use, else after the console's question; and no network and no stick's driver. It is refused by the same
 check, which asks for the mouse's driver in it and refuses it in `--full-desk`'s. It leaves fulldeskusb-<rev>/EFI and nacre-fulldeskusb-<rev>.img.
 
 With --full-wasm the kernel is the same plain read-only `full`, built with the SHA-256 of two files
