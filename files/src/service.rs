@@ -1058,9 +1058,10 @@ impl<D: BlockDevice + Clone> Service<D> {
             session.txns.clear();
             session.maps.clear();
         }
-        let read_only = devices.iter().any(|device| device.info().read_only) || was_read_only;
+        // Which device takes no writes is for the opening to judge: a
+        // partition that is no part of the volume keeps it from none.
         self.reopened_flushed = flushed;
-        match Fs::open_parts(devices,OpenOptions { read_only, ..crate::open::options() }) {
+        match Fs::open_parts(devices, OpenOptions { read_only: was_read_only, ..crate::open::options() }) {
             Ok(fs) => {
                 let info = fs.info();
                 self.loss_read_only = info.read_only;

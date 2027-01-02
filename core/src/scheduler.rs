@@ -610,6 +610,9 @@ struct Armed {
 /// there is one: every table's every slot, then each domain's default fault
 /// handler, then each thread's own.
 const TABLE_PLACES: usize = MAX_DOMAINS * cap::SLOTS;
+/// A bit for each domain (`Global::owing`).
+type Owing = u64;
+const _: () = assert!(MAX_DOMAINS <= Owing::BITS as usize);
 const PAGER_BASE: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
 /// How many regions can have a pager attached at once, whichever domains they
 /// are in: each takes a place in the derivation tree, which is one static
@@ -918,7 +921,7 @@ pub struct Global<H: Host> {
     unflushed: [u32; MAX_DOMAINS],
     /// The domains whose count there is not zero, a bit for each, so that a
     /// hold looks at those alone.
-    owing: u64,
+    owing: Owing,
     /// How many cores take work, for spreading new domains.
     cores: usize,
     /// The core the next thread started by `THREAD_START` goes to.

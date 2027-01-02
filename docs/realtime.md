@@ -321,6 +321,8 @@ out one by one, before the tables grow. These are counts of steps, not times.
 - *More searches in one hold.* The row of lost handlers makes two searches a thread, 126 in all. The table of long holds above gives
   a worse case by reading the code, up to 261 searches and 267 264 places with 16 domains, and no bound on them is proved. No
   test makes that state. Step K3 of the plan is for it.
+- *Shootdowns.* The rows of turns over domains hold for the states of their tests, in which almost nothing is mapped. A hold takes
+  one turn more for each domain it unmapped something from, at most one for each mapping it removes, and makes a shootdown there.
 - *Run queues.* The tests put every runnable thread in one queue. In a kernel a thread that ends, or is placed anew, is looked
   for in the queue of every core; the entries are the same, and each queue that is not empty is one more lock.
   The row of a signal counts its waiters and not the run queue.

@@ -2635,6 +2635,46 @@ def run_strand(machine, name, log, timeout):
     return "".join(texts), problems
 
 
+def strand_nvme_machine():
+    """A volume of two partitions on an NVMe drive, as the laptop's is. It can
+    only be read there: the writing build writes nothing unless the drive has
+    one Nacre partition (docs/design-strands.md, 7.4)."""
+    return nvme_machine("x86-nvme-strand", "a volume of two partitions on an NVMe drive, read and not changed",
+                        runner=run_strand_nvme)
+
+
+def run_strand_nvme(machine, name, log, timeout):
+    """The read-only build and the writing one, whose gate is withdrawn, serve
+    the volume with both partitions, and not a byte of the disk changes."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    make_strand(disk)
+    with open(disk, "rb") as f:
+        before = f.read()
+    texts, problems = [], []
+    size = (POOL_SECTORS + STRAND_SECTORS) // 2
+    for step, command, said in (
+            ("the read-only build", on_disk(nvme_machine(name, "", write=False), disk), "nvme: READ-ONLY: this build has no write gate"),
+            ("the writing build", on_disk(machine, disk), "nvme: READ-ONLY: the write gate was withdrawn")):
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        found = [f"missing '{line}'" for line in (
+            said,
+            "nvme: serving",
+            "store: serving 3 partitions",
+            "files: the volume has 2 partitions",
+            f"files: opened a pool of {size} KiB on the data partition",
+            "all programs done, kernel still running",
+        ) if line not in text]
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        with open(disk, "rb") as f:
+            if f.read() != before:
+                found.append("THE DISK CHANGED")
+        problems.extend(f"{step}: {p}" for p in found)
+    os.remove(disk)
+    return "".join(texts), problems
+
+
 def strand_rewire_machine():
     """`x86-files-rewire` on a volume of two partitions: the driver is ended
     while a client commits, and the file service is put on the new one with both
@@ -15610,7 +15650,15 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
                 if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                     problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-                problems += flat_places(places)
+                # A served stick holds one place more than an empty drive whose driver waits: the supervisor's capability to call the
+                # stick's reader (`Saver::calls`), from the reader's start until its end. So a report made with no reader running (the
+                # keyboard typing again beside an empty drive) says one more, rightly. What has to come back is what is said as a stick
+                # is served; the first number, before any stick, is left as it is and `flat_places` drops it. The boot with the faults
+                # serves too few sticks to be judged so, and has no such drive: it is judged by all its reports, as before.
+                served = re.findall(r"the stick is served[^\n]*\n(?:(?!root: usb: \d+ slots)[^\n]*\n){0,4}?root: usb: (\d+) slots are free, (\d+) at the least", text)
+                if not crash and len(served) < 4:
+                    problems.append(f"too few of the free places said as a stick is served: {served}")
+                problems += flat_places(places if crash else places[:1] + served)
                 # The keyboard first: with both there at the boot, it types
                 # before the stick is served.
                 if crash and text.find("the keyboard types") > text.find("the stick is served"):
@@ -24690,7 +24738,7 @@ def main():
         ramdisk_machine(),
         persist_machine(),
         two_pools_machine(),
-        strand_machine(), strand_rewire_machine(),
+        strand_machine(), strand_rewire_machine(), strand_nvme_machine(),
         crash_machine(),
         shell_files_machine(), shell_strand_machine(),
         desk_machine(),
