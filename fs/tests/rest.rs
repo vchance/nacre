@@ -126,10 +126,12 @@ fn removals_go_on_while_history_is_left_to_give_up() {
     sound(&mut fs).unwrap();
 }
 
-/// Without the check for room, giving up the commit a pin kept the others from
-/// fails the pool.
+/// Giving up the commit that a pin kept, with half of what it holds removed
+/// since, never fails a full pool. Here there is always room for it; where
+/// there is none is the case of `making_room_tries_only_a_few_commits_it_cannot_give_up`
+/// (`src/fs.rs`).
 #[test]
-fn a_commit_is_given_up_only_where_there_is_room() {
+fn a_large_commit_given_up_does_not_fail_a_full_pool() {
     let (mut dropped, mut no_room) = (0, 0);
     // How much is free when nothing more is taken differs with the ballast.
     for ballast in 0..if common::short() { 4 } else { 24 } {
@@ -160,7 +162,7 @@ fn a_commit_is_given_up_only_where_there_is_room() {
         }
     }
     println!("{dropped} dropped, {no_room} without room");
-    assert!(no_room > 0, "every drop had room: the case was not met");
+    assert!(dropped > 0, "nothing was given up");
 }
 
 /// A pool as an older writer filled it, from its blocks that are not zero.

@@ -389,7 +389,8 @@ fn the_versions_of_a_large_file_count() {
     let writes = (0..1000u64).take_while(|n| patient(&mut rig, greedy, op::WRITE | DURABLE, [theirs, 0, n % 5 * 4096, 1], b"x").0 == status::OK);
     let writes = writes.count();
     println!("{writes} writes before one was refused");
-    assert!((2..1000).contains(&writes), "{writes} writes");
+    // 114 when this was written.
+    assert!((2..230).contains(&writes), "{writes} writes");
     let lost = (before - free(&mut rig, normal)) * 4096;
     assert!(lost < 2 * CAP, "{lost} bytes stored");
 }

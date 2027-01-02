@@ -141,9 +141,10 @@ fn a_dropped_commit_leaves_no_block_without_an_owner_after_a_restart() {
     }
 }
 
-/// A removal that is refused for space leaves the counts right.
+/// On a full pool whose present content is kept, so that a removal frees
+/// nothing, each still has room, and leaves the counts right.
 #[test]
-fn a_refused_removal_leaves_no_block_without_an_owner() {
+fn every_removal_on_a_full_pool_has_room_and_leaves_no_block_without_an_owner() {
     let (mut done, mut refused) = (0, 0);
     for ballast in 0..60 {
         let mut fs = Fs::format(MemDevice::new(384), options()).unwrap();
@@ -175,7 +176,7 @@ fn a_refused_removal_leaves_no_block_without_an_owner() {
         }
     }
     println!("{done} removals done, {refused} refused");
-    assert!(refused > 0, "no removal was refused: the case was not met");
+    assert!(done > 1000 && refused == 0);
 }
 
 /// A file of one 4 KiB chunk that holds 4 KiB.
