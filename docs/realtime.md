@@ -312,7 +312,7 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | A message that moves four notifications away, nobody waiting on them | threads | 4T + 8 | 264 |
 | The same, every other thread of the domain waiting on one of them (before 2027-01-02 they were not looked at) | threads | 27T | 1 710 |
 | A server on a donating endpoint receives again (the path of a message, no world lock) | threads | T + 14 | 78 |
-| A signal for W waiters behind I others (no world lock) | threads | 2W(I + 5) | 2 278 |
+| A signal for W waiters behind I others (no world lock) | threads | 2IW + 9W + 6 | 2 278 |
 | Every thread due back from its period at once, interrupts off | threads | 4T | 253 |
 | | run queue entries | (T - 1)(T - 2) | 3 906 |
 | Into a full run queue, or timer queue | entries | 2T | 125, 127 |
