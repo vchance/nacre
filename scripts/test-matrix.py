@@ -8759,7 +8759,7 @@ STRAND_SCRIPTS = [
         (["nacre shell; type help", "> "], "parts\r"),
         ([" free", *STRAND_PARTS, "> "], "files\r"),
         (["  fill  27262976 bytes", "> "], "write letter on both\r"),
-        (["wrote 7 bytes"], None),
+        (["wrote 8 bytes"], None),
     ],
     [
         (["nacre shell; type help", "> "], "show letter\r"),
@@ -8806,7 +8806,7 @@ def run_shell_strand(machine, name, log, timeout):
         if checked.returncode != 0:
             problems.append(f"boot {n}: nacre-fs check: {(checked.stdout + checked.stderr).decode(errors='replace').strip()!r}")
     letter = strand_host(disk, "cat", "letter")
-    if letter.returncode != 0 or letter.stdout != b"on both":
+    if letter.returncode != 0 or letter.stdout != b"on both\n":
         problems.append(f"on the host the letter reads {letter.stdout!r}")
     strand_table(disk, here=(True, False))
     before = strand_parts(disk)
