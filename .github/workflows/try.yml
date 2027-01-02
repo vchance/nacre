@@ -95,7 +95,19 @@ jobs:
             export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" PROPTEST_CASES=2
             cargo +nightly miri "${words[@]}"
           else
-            cargo "${words[@]}"
+            # Throwaway: the same measurement of several commits in turn on one runner.
+            git fetch -q --depth 1 origin 3b5a1c59adea000d55ac471a58f0352379ece4ef 7deb9055707f188a28c8a92db48e213fee7f6c4d
+            here=$(git rev-parse HEAD)
+            for one in master:3b5a1c59adea000d55ac471a58f0352379ece4ef before:7deb9055707f188a28c8a92db48e213fee7f6c4d after:$here; do
+              git checkout -q -f "${one#*:}"
+              CARGO_TARGET_DIR=$HOME/t-${one%%:*} cargo test --release -p nacre-fs --test full --no-run
+              cp "$(find "$HOME/t-${one%%:*}/release" -type f -name 'full-*' -perm -u+x | head -1)" "$HOME/full-${one%%:*}"
+            done
+            for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+              for name in master before after; do
+                "$HOME/full-$name" --ignored --nocapture what_a_small_commit_costs | grep 'ns a commit' | sed "s/^/$name $round: /"
+              done
+            done
           fi
       # What an example drew for a person to look at
       # (`-f args='run -p console --example space-picture -- 1280 720 target/pictures/space.png'`).
