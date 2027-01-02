@@ -63,8 +63,8 @@ pub enum Error {
     NotFormatted,
     /// The pool has a format version this code does not know.
     Version(u32),
-    /// The pool has, or had, more parts than this one partition, and this code
-    /// serves pools of one part.
+    /// The pool has more parts than this one partition, or blocks that were
+    /// moved off one that left, and this code does not serve that yet.
     Parts,
     /// The pool's rings do not say which root counts. It can be read, and is
     /// not written.

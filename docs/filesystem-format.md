@@ -587,7 +587,7 @@ in at least one slot. `h` is the highest sequence number that has a complete rec
 
 | | Found | How it came about | What opens |
 |---|---|---|---|
-| 1 | A label or a record of a version not known | A newer Nacre | Refused. An older record does not say what the pool is now |
+| 1 | A label or a record of a version not known; or a record of this pool whose hash is right and that section 13 refuses | A newer Nacre | Refused. An older record does not say what the pool is now |
 | 2 | Two parts with one identifier | A copy | Refused |
 | 3 | Every slot of every part is zero | A format that was cut | No pool; 7.6 |
 | 4 | No record in any slot | Damage | Refused |
@@ -1298,7 +1298,9 @@ code.
   - with a gap, an unknown state, an identifier that is zero or there twice;
   - with first addresses that are not rising multiples of `UNIT`, or one of 0;
   - with a part that leaves no unused address before the next part, or before the
-    record's next first address; or with fewer than 126 data blocks;
+    record's next first address; or with fewer than 126 data blocks; or that ends
+    at 2^62 or after it;
+  - with a part that holds more blocks than it has;
   - with no part in use, more than one that is not in use, or more than four;
   - whose data blocks for a part are not what its label says.
 - A pointer with an unknown hash algorithm, compression, kind or encryption; with

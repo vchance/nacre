@@ -2579,6 +2579,10 @@ fn a_held_pool_writes_nothing_until_a_change_is_made() {
     assert_eq!(commits(&mut rig, s), before, "a held pool dropped history");
     // A SYNC from any client is answered and writes nothing.
     rig.ok(s, op::SYNC, [0; 4], &[]);
+    // Nor does a transaction that only read, nor one of two that both read a
+    // file and of which none changed it.
+    let (one, _) = rig.ok(s, op::BEGIN, [0; 4], &[]);
+    rig.ok(s, op::COMMIT, [one[0], 0, 0, 0], &[]);
     passes(&mut rig);
     assert!(rig.service.untouched());
     assert_eq!(rig.service.fs().unwrap().device().image(), &image[..], "the device was written by a service that holds until a change");

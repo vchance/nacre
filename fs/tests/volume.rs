@@ -627,6 +627,11 @@ fn versions_and_pools_of_more_parts() {
         for version in [1, 2, 4, 9] {
             assert_eq!(open(with_root(&image, |r| r.version = version), read_only).err(), Some(Error::Version(version)));
         }
+        // A whole record that says what is not allowed now and may be one day,
+        // such as a flag: refused like one of another version.
+        assert!(matches!(open(with_root(&image, |r| r.flags |= 1 << 5), read_only).err(), Some(Error::Corrupt(_))));
+        let holds_more = with_root(&image, |r| r.parts = PartTable::of(&[PartEntry { held: 1 << 40, ..r.parts[0] }]).unwrap());
+        assert!(matches!(open(holds_more, read_only).err(), Some(Error::Corrupt(_))));
         // A second part, here or left out of the pool; and blocks that were
         // moved, which a pool has that gave up a part.
         let second = |state| PartEntry { id: [3; 16], first: 2 * format::UNIT, blocks: 1000, held: 0, state };
