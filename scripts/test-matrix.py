@@ -259,6 +259,8 @@ NVME_KERNELS = {
     # The first desktop (docs/design-ui.md stage 1), whose screen program changes, hangs or ends at a key and whose file service
     # answers one marked change late (`x86-full-desk`). Never a kernel a stick is made from.
     "fulldesk": ("full-desk-test", {}),
+    # The same desktop as a person's stick has it, with no test hook (`x86-full-desk-laptop*`).
+    "fulldeskplain": ("full-desk", {}),
     "fullcrash": ("full-crash", {}),
     # `full` that saves files to a marked stick, and the same whose programs end or hang in the middle of a save when
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
@@ -7857,6 +7859,145 @@ def desk_text_session(screen):
     screen.windows("15+copied", [text(number, said) for number in range(8, 16)])
 
 
+def panes_elf():
+    """`panes` built on the host as a file of its own, for a disk."""
+    target_dir = os.path.join(ROOT, "target", "posix")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
+    env.pop("RUSTFLAGS", None)
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "user", "--bin", "panes", "--target",
+                    "x86_64-unknown-none", "--target-dir", target_dir], cwd=ROOT, check=True, env=env)
+    with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "panes"), "rb") as f:
+        return f.read()
+
+
+# The desktop as the owner's stick has it (`scripts/laptop-stick.py --full-desk`): the plain `full-desk`, no test hook, on a computer as the laptop is:
+# the built-in PS/2 keyboard, an NVMe drive laid out as the laptop's with a pool in its Nacre partition, no network. Programs are started from files of
+# that pool, each in a text window; the screen is read back and compared; and QEMU's trace of the drive's commands holds no write and no flush. The same
+# at two larger screens, since the laptop's is not known: the firmware takes the size the emulated screen says it prefers.
+def desk_laptop_machine(suffix, width, height):
+    machine = desk_machine()
+    command = [a.replace(nvme_file(STICK, "fulldesk"), nvme_file(STICK, "fulldeskplain")) for a in machine["command"]]
+    at = next(i for i, a in enumerate(command) if a.startswith("virtio-blk-pci"))
+    del command[at - 3:at + 1]
+    command[command.index("-smp") + 1] = "4"
+    # With 512 MiB free or more the shell has 64 MiB, as on the laptop.
+    command[command.index("-m") + 1] = "1G"
+    command += ["-vga", "none", "-device", f"VGA,edid=on,xres={width},yres={height},vgamem_mb=64",
+                # Without this OVMF puts the drive's 64-bit BAR above 4 GiB (`nvme_machine`).
+                "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0"]
+    return dict(machine, command=command, name="x86-full-desk-laptop" + suffix, kernel="fulldeskplain", cores=4, ram=1024,
+                runner=functools.partial(run_desk_laptop, size=(width, height)), timeout=900,
+                note=f"the plain desktop on a drive laid out as the laptop's, {width}x{height}: programs from files in text windows, no write to the drive")
+
+
+def run_desk_laptop(machine, name, log, timeout, size):
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    laptop_disk(disk)
+    make_old_pool(disk, {"old.txt": LAPTOP_OLD_FILES["old.txt"], "panes": panes_elf()})
+    before = laptop_digest(disk)
+    trace = os.path.join(OUT, name + "-trace.txt")
+    command = machine["command"] + ["-drive", f"if=none,id=disk,format=raw,file={disk}",
+                                    "-device", f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11"]
+    for event in NVME_TRACE_EVENTS:
+        command += ["-trace", f"enable={event}"]
+    problems = []
+    seen = {"name": name}
+    deadline = time.monotonic() + timeout
+    # The trace goes to the standard error, which QEMU does not buffer.
+    with open(log, "wb") as out, open(trace, "wb") as errors, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=errors)
+        try:
+            desk_laptop_session(DeskScreen(Monitor(path, process), process, log, deadline, seen), size)
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    # What QEMU had to say besides the trace.
+    with open(trace, "rb") as said, open(log, "ab") as out:
+        out.writelines(line for line in said if b"pci_nvme_" not in line)
+    text = log_text(log)
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    wrong, commands = nvme_trace(log_text(trace), LAPTOP_WRITE_WINDOW)
+    problems += wrong[:8]
+    if not (commands["admin"] and commands["read"]):
+        problems.append(f"QEMU's trace holds no commands: {commands}")
+    if commands["write"] or commands["flush"]:
+        problems.append(f"THE DRIVE WAS SENT WRITES OR FLUSHES: {commands}")
+    if laptop_digest(disk) != before:
+        problems.append("THE DRIVE CHANGED")
+    print(f"{name}: the drive was sent {commands['admin']} admin commands and {commands['read']} reads, "
+          f"{commands['write']} writes, {commands['flush']} flushes", flush=True)
+    os.remove(disk)
+    return text, problems
+
+
+def desk_laptop_session(screen, size):
+    monitor = screen.monitor
+    screen.start()
+    if (screen.seen["width"], screen.seen["height"]) != size:
+        raise OSError(f"the screen is {screen.seen['width']}x{screen.seen['height']}, not {size[0]}x{size[1]}")
+    screen.said(FULL_NVME_SAYS_READ_ONLY, 0)
+    screen.said("files: on the NVMe drive, read-only", 0)
+    screen.command("files", "old.txt")
+    # With no program started the picture is the screen program's still one.
+    screen.to_windows()
+    screen.space()
+    screen.to_text()
+
+    # What `panes talk` writes, as the terminal is given it.
+    said = b"\x1b[31mred\x1b[0m and \x1b[1;32mgreen\x1b[0m\r\n" + b"".join(b"line %d\r\n" % n for n in range(1, 41))
+    stem = os.path.join(OUT, screen.seen["name"])
+
+    def text(number, data):
+        with open(f"{stem}-text{number}", "wb") as f:
+            f.write(data)
+        return f"{number}:/panes:@{stem}-text{number}:0"
+
+    def heard(data, line):
+        return data + line + b"\r\nheard [" + line + b"]\r\n"
+
+    screen.command("run --term /panes talk", "started 1")
+    screen.command("run --term /panes talk", "started 2")
+    one, two = said, said
+    screen.to_windows()
+    screen.windows(2, [text(1, one), text(2, two)])
+    monitor.type("hi\r")
+    two = heard(two, b"hi")
+    screen.windows(2, [text(1, one), text(2, two)])
+    # A text window's copy is the line above its cursor; round the shell's pane to the other window, and pasted there.
+    monitor.key("alt-c")
+    screen.windows("2+copied", [text(1, one), text(2, two)])
+    monitor.key("alt-tab")
+    screen.windows("shell+copied", [text(1, one), text(2, two)])
+    monitor.key("alt-tab")
+    screen.windows("1+copied", [text(1, one), text(2, two)])
+    monitor.key("alt-v")
+    screen.windows("1+copied", [text(1, one + b"heard [hi]"), text(2, two)])
+    monitor.type("\r")
+    one = heard(one, b"heard [hi]")
+    picture = screen.windows("1+copied", [text(1, one), text(2, two)])
+    save_png(picture, stem + ".png")
+
+    held = "text   keys: Nacre   copied"
+    screen.to_text(held)
+    mark = len(screen.output())
+    screen.command("stats", "picture copied whole in")
+    for line in re.findall(r"console: screen[^\n]*", screen.output()[mark:]):
+        print(f"{screen.seen['name']}: {line}", flush=True)
+    for number in (1, 2):
+        mark = screen.type_line(f"end {number}")
+        screen.prompt(mark, f"`end {number}`")
+    mark = screen.type_line("off")
+    screen.said("safe to power off", mark)
+
+
 def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     """One boot of `desk_machine`."""
     screen = DeskScreen(monitor, process, log, deadline, seen_size)
@@ -9540,21 +9681,7 @@ def run_pearl_nvme(machine, name, log, timeout):
     laptop_disk(disk)
     make_old_pool(disk, dict(LAPTOP_OLD_FILES))
     print(f"{name}: the drive and its pool were made in {time.monotonic() - began:.0f} s", flush=True)
-    def whole_disk():
-        # The drive is about a terabyte and sparse: what it holds, and where, is what is summed.
-        digest = hashlib.sha256()
-        with open(disk, "rb") as f:
-            for start, stop in data_extents(disk, 0, LAPTOP_SECTORS):
-                digest.update(f"{start}-{stop}:".encode())
-                f.seek(start)
-                left = stop - start
-                while left:
-                    chunk = f.read(min(left, 16 << 20))
-                    digest.update(chunk)
-                    left -= len(chunk)
-        return digest.hexdigest()
-
-    before = whole_disk()
+    before = laptop_digest(disk)
     trace = os.path.join(OUT, name + "-trace.txt")
     with contextlib.suppress(FileNotFoundError):
         os.remove(trace)
@@ -9588,7 +9715,7 @@ def run_pearl_nvme(machine, name, log, timeout):
         problems.append(f"QEMU's trace holds no commands: {seen}")
     if seen["write"] or seen["flush"]:
         problems.append(f"THE DRIVE WAS SENT WRITES OR FLUSHES: {seen}")
-    if whole_disk() != before:
+    if laptop_digest(disk) != before:
         problems.append("THE DRIVE CHANGED")
     print(f"{name}: the drive was sent {seen['admin']} admin commands and {seen['read']} reads, {seen['write']} writes, {seen['flush']} flushes", flush=True)
     return said, problems
@@ -17658,6 +17785,21 @@ def old_pool_maker():
     return built
 
 
+def laptop_digest(disk):
+    """A sum of the drive as the laptop's is laid out: about a terabyte and sparse, so what it holds, and where, is what is summed."""
+    digest = hashlib.sha256()
+    with open(disk, "rb") as f:
+        for start, stop in data_extents(disk, 0, LAPTOP_SECTORS):
+            digest.update(f"{start}-{stop}:".encode())
+            f.seek(start)
+            left = stop - start
+            while left:
+                chunk = f.read(min(left, 16 << 20))
+                digest.update(chunk)
+                left -= len(chunk)
+    return digest.hexdigest()
+
+
 def make_old_pool(disk, files):
     """The pool, with `files` in it, in the Nacre partition of `disk`."""
     with OLD_POOL_LOCK:
@@ -21343,7 +21485,7 @@ SCRIPT += [(["no room to start it", "> "], None)]
 
 
 KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
-        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus"}
+        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus", "/": "slash"}
 
 
 def key_of(character):
@@ -23193,6 +23335,9 @@ def main():
         desk_machine(),
         desk_windows_machine(),
         desk_text_machine(),
+        desk_laptop_machine("", 1280, 800),
+        desk_laptop_machine("-1080", 1920, 1080),
+        desk_laptop_machine("-4k", 3840, 2400),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),

@@ -229,6 +229,36 @@ so watch heat and charge. The screen is only the mode the firmware set.
 
 To measure the kernel on such a machine, see `docs/laptop-measurements.md`.
 
+## The desktop
+
+The kernel `full-desk` is the first desktop (`docs/design-ui.md` 9a to 9c): the shell, windows for text programs, and the files of the drive's Nacre
+partition, **read only**. It writes nothing: no drive, no stick, no firmware variable. Booted in QEMU only (`x86-full-desk-laptop*`, on an emulated
+copy of the laptop's drive layout, at 1280x800, 1920x1080 and 3840x2400), never yet on a real machine.
+
+**What does not work:** no USB keyboard (the built-in PS/2 one only), no mouse or touchpad, no network, no USB sticks once it has started, and no
+change to any file. A program starts from the drive only if its file was put there earlier, by a stick that writes the drive: `files` lists what is
+there. WebAssembly programs do not start.
+
+**The stick.** The workflow `pearl-stick.yml`, run by hand, makes the file (artifact `desk-stick-kernel`), or
+`scripts/laptop-stick.py --full-desk REVISION` does. Copy `BOOTX64.EFI` to `EFI/BOOT/BOOTX64.EFI` on a FAT32 stick. Secure Boot off, as above.
+
+**What to type**, and what to look for:
+
+1. Start from the stick. White text, `nacre shell; type help`, `built from revision ...`, a line saying the files are on the NVMe drive, read-only,
+   and a `>` prompt. The line at the top says `text`.
+2. `stats`. Note the lines beginning `console:`.
+3. `run --term panes talk`, then the same again. Each says `started`.
+4. **Ctrl-]**. Two windows side by side with coloured words and numbered lines, and the shell's text below them. Is anything cut off, too small, or slow
+   to appear?
+5. Type `hi` and Enter: the window with the bright frame answers `heard [hi]`.
+6. **Alt-C**, then **Alt-Tab** twice (the other window gets the bright frame), then **Alt-V** and Enter: `heard [heard [hi]]` there.
+7. **Ctrl-\\**: back to the text. `stats` again, and note the `console:` lines.
+8. `files`. If a program of yours is listed, `run --term /NAME` opens it in a window (Ctrl-] to see it).
+9. `end 1`, `end 2`, then `off`. At `safe to power off`, hold the power button.
+
+**Send back:** the `console:` lines of the second `stats` (the screen's size, the times and the MiB/s, and the time to copy the picture), whether
+every key above did what is said, and anything that looked wrong. If it does not start or freezes, the last lines on the screen.
+
 ## What to report
 
 The last lines on screen or serial, the machine's model, and how much RAM it
