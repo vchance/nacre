@@ -1849,7 +1849,7 @@ impl<D: BlockDevice> Fs<D> {
         let biggest = needs.biggest.max(self.dirty_biggest);
         let long = needs.long + self.dirty_long;
         // The dirty chunks' short blocks are no more than all their blocks.
-        let pool_runs = needs.pool_runs + self.st.moved.nodes();
+        let pool_runs = needs.pool_runs + self.pending_nodes();
         let short_blocks = needs.short_blocks + self.dirty_blocks + pool_runs * NODE_BLOCKS;
         space.open_free() >= needs.blocks + self.dirty_blocks + extra + needs.kept_back
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
@@ -2518,6 +2518,7 @@ impl<D: BlockDevice> Fs<D> {
         };
         self.write_root(&record)?;
         self.st.moved.settled(root);
+        self.leaving.nodes = 0;
         self.leaving.pieces = 0;
         self.leaving.blocks = 0;
 
@@ -2540,9 +2541,9 @@ impl<D: BlockDevice> Fs<D> {
     /// `items` is how many runs it frees, each perhaps with an item of the moved
     /// table.
     pub(crate) fn room_to_drop(&mut self, mut doomed: Vec<(Vec<u8>, Vec<u8>)>, items: u64) -> Result<(), Error> {
-        let moved = if self.st.moved.entries == 0 { 0 } else { items.min(self.moved_leaves()?) + self.st.moved.nodes() };
+        let moved = if self.st.moved.entries == 0 { 0 } else { items.min(self.moved_leaves()?) } + self.pending_nodes();
         // Where there is room for the whole tree, nothing has to be read.
-        let all = self.pool.nodes(&mut self.st)? + self.st.moved.nodes();
+        let all = self.pool.nodes(&mut self.st)? + self.pending_nodes();
         if self.st.space.slots(NODE_BLOCKS, all) {
             return Ok(());
         }
@@ -2550,6 +2551,13 @@ impl<D: BlockDevice> Fs<D> {
         // One node on the way out, and its neighbour, beside what stays.
         let nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1 + moved;
         if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
+    }
+
+    /// The nodes of the pool's tree that the next checkpoint writes for what
+    /// changed in the moved table, and for the blocks that the move of a part has
+    /// taken since the last one. Whoever asks for room asks for these too.
+    fn pending_nodes(&self) -> u64 {
+        self.st.moved.nodes() + self.leaving.nodes
     }
 
     /// The leaves of the pool's tree that have the moved table.
@@ -2603,7 +2611,7 @@ impl<D: BlockDevice> Fs<D> {
             if round > REUSE_DELAY + 1 && !due.is_some_and(|upto| self.st.space.has_due(upto)) {
                 break;
             }
-            let runs = self.pool_runs()? + self.st.moved.nodes();
+            let runs = self.pool_runs()? + self.pending_nodes();
             if !self.st.space.slots(NODE_BLOCKS, runs) {
                 return Ok(false);
             }
@@ -2680,7 +2688,7 @@ impl<D: BlockDevice> Fs<D> {
                 // Each commit given up writes the pool's tables. What is
                 // dropped already is made free before they take what a
                 // checkpoint needs.
-                if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS + self.st.moved.nodes()) {
+                if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS + self.pending_nodes()) {
                     break;
                 }
                 if dropped > 0 && !self.write_runs()? {

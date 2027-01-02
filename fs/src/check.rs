@@ -531,6 +531,14 @@ impl<D: BlockDevice> Fs<D> {
                 report.fault(format!("the pool tree node at {} is on a part that is emptied", pointer.address));
             }
         }
+        for &(_, start, count) in &waiting {
+            if of(start).is_some_and(|part| parts[part].state == PartState::Emptied) {
+                report.fault(format!("{count} blocks from {start} wait, on a part that is emptied"));
+            }
+        }
+        if !self.st.space.counts_are_right() {
+            report.fault("free or waiting blocks in memory are not as many as their runs say".into());
+        }
         let mut reached: BTreeMap<u64, (Item, u64)> = BTreeMap::new();
         let mut held = alloc::vec![0u64; parts.len()];
         let mut end_of_last = 0;
@@ -759,6 +767,10 @@ impl<D: BlockDevice> Fs<D> {
                 } else {
                     let end = reached.range(at..).next().map_or(end_of_last, |(&next, _)| next.min(end_of_last));
                     claim(&mut owner, &mut report, at, end - at, 4, "a block a commit reaches");
+                    // The one thing that separating must never leave.
+                    if of(at).is_some_and(|part| parts[part].state == PartState::Emptied) {
+                        report.fault(format!("{} blocks from {at} are used, on a part that is emptied", end - at));
+                    }
                     at = end;
                 }
             }

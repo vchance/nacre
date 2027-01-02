@@ -573,6 +573,219 @@ fn an_original_that_decayed_does_not_replace_its_copy() {
     assert!(all(&mut fs) == before && fs.scrub().unwrap().errors.is_empty());
 }
 
+/// Free space in single blocks and next to none to spare, a move that has taken
+/// many of them since the last checkpoint, and removals between its steps: they
+/// are done or refused, and the volume never fails.
+#[test]
+fn removals_from_a_full_volume_during_a_move_never_fail_it() {
+    let small = |fs: &mut Fs<MemDevice>, name: &str, seed: u64, durability| {
+        let root = fs.root();
+        with(fs, durability, |fs, t| {
+            let file = fs.create_file_with(t, &root, name, 12)?;
+            fs.write(t, &file, 0, &pattern(seed, BLOCK))
+        })
+    };
+    let mut fs = fresh(520);
+    fs.set_retention(Retention::NONE).unwrap();
+    let root = fs.root();
+    let forget = |fs: &mut Fs<MemDevice>| {
+        fs.checkpoint().unwrap();
+        fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+        for _ in 0..5 {
+            fs.set_retention(Retention::NONE).unwrap();
+            fs.checkpoint().unwrap();
+        }
+    };
+    for n in 0..5 {
+        put(&mut fs, &format!("large{n}"), &pattern(n, 130_000)).unwrap();
+    }
+    forget(&mut fs);
+    join(&mut fs, MemDevice::new(2200), 2);
+    let mut made = 0;
+    while fs.info().free_blocks > 200 {
+        small(&mut fs, &format!("s{made}"), made, Durability::Atomic).unwrap();
+        made += 1;
+        if made % 40 == 0 {
+            forget(&mut fs);
+        }
+    }
+    // Every third, so that what is free lies in single blocks all over.
+    let id = fs.parts()[0].id;
+    for n in (0..made).step_by(3) {
+        with(&mut fs, Durability::Atomic, |fs, t| fs.remove(t, &root, &format!("s{n}"))).unwrap();
+    }
+    forget(&mut fs);
+    let images: Vec<Vec<u8>> = fs.devices().map(|device| device.image().to_vec()).collect();
+    let (mut began, mut refused, mut removed) = (0, 0, 0);
+    for spare in [0, 8, 20, 40, 80, 120] {
+        for durable in [false, true] {
+            let mut fs = Fs::open_parts(images.iter().cloned().map(MemDevice::from_image).collect(), OpenOptions::default()).unwrap();
+            let mut more = 0;
+            while fs.room_to_separate(&id).unwrap().for_programs > spare {
+                small(&mut fs, &format!("m{more}"), more, Durability::Durable).unwrap();
+                more += 1;
+            }
+            if fs.separate(&id).is_err() {
+                continue;
+            }
+            began += 1;
+            let durability = if durable { Durability::Durable } else { Durability::Atomic };
+            for n in 0..400u64 {
+                let name = format!("s{}", (n * 37 % (made / 3)) * 3 + 1);
+                match with(&mut fs, durability, |fs, t| fs.remove(t, &root, &name)) {
+                    Ok(()) => removed += 1,
+                    Err(Error::NoSpace) => refused += 1,
+                    Err(Error::NotFound) => {}
+                    Err(e) => panic!("{spare} to spare, {n}: {e:?}, {:?}", fs.separation()),
+                }
+                assert!(!fs.info().failed);
+                common::adds_up(&mut fs).unwrap();
+                match fs.move_some(Slice { blocks: 64, pieces: 64 }) {
+                    Ok(Moving::Done) => break,
+                    Ok(_) => {}
+                    Err(e) => panic!("{spare} to spare, step {n}: {e:?}"),
+                }
+                common::adds_up(&mut fs).unwrap();
+            }
+            fs.checkpoint().unwrap();
+            sound(&mut fs).unwrap();
+            assert!(fs.scrub().unwrap().errors.is_empty());
+        }
+    }
+    println!("{began} moves, {removed} removals done and {refused} refused");
+    assert!(began > 4 && removed > 200, "{began} moves, {removed} removals");
+}
+
+/// Removals may use what is kept back for the move, where every version is
+/// pinned: then there is nowhere to move to. It says so, loses nothing, and goes
+/// on when a partition has joined.
+#[test]
+fn a_move_without_room_waits_for_it() {
+    let mut fs = fresh(700);
+    let root = fs.root();
+    with(&mut fs, Durability::Durable, |fs, t| {
+        (0..600).try_for_each(|n| {
+            let file = fs.create_file(t, &root, &format!("i{n}"))?;
+            fs.write(t, &file, 0, &pattern(n, 900))
+        })
+    })
+    .unwrap();
+    put(&mut fs, "large", &pattern(1, 600_000)).unwrap();
+    join(&mut fs, MemDevice::new(900), 2);
+    let id = fs.parts()[0].id;
+    fs.separate(&id).unwrap();
+    let mut waits = 0;
+    for n in 0..600 {
+        fs.pin(&format!("p{n}"), fs.head()).unwrap();
+        match with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("i{}", n * 7 % 600))) {
+            Ok(()) | Err(Error::NoSpace) => {}
+            Err(e) => panic!("{n}: {e:?}"),
+        }
+        common::adds_up(&mut fs).unwrap();
+        if n % 8 == 0 && fs.move_some(Slice { blocks: 1, pieces: 1 }).unwrap() == Moving::NoRoom {
+            waits += 1;
+        }
+        if waits == 3 {
+            break;
+        }
+    }
+    assert!(waits == 3, "it never ran out: {:?}, {:?}", fs.separation(), fs.info());
+    let before = all(&mut fs);
+    sound(&mut fs).unwrap();
+    join(&mut fs, MemDevice::new(1500), 3);
+    assert_eq!(run(&mut fs, Slice::default()).0, Moving::Done);
+    assert!(all(&mut fs) == before && fs.scrub().unwrap().errors.is_empty());
+}
+
+/// Of one chunk a block has decayed in the original and another in the copy. The
+/// good one of each is kept.
+#[test]
+fn a_chunk_that_lost_a_block_in_each_copy_is_whole_again() {
+    let mut fs = two();
+    let id = fs.parts()[0].id;
+    let before = all(&mut fs);
+    let runs = fs.live_runs().unwrap();
+    let chosen: Vec<LiveRun> = runs.into_iter().filter(|run| run.what == "chunk" && run.blocks > 3 && run.address < 2 * UNIT).collect();
+    let originals: Vec<u64> = chosen.iter().map(|run| fs.places(run.address, run.blocks).unwrap()[0].1).collect();
+    assert!(chosen.len() > 3, "{}", chosen.len());
+    fs.separate(&id).unwrap();
+    while fs.separation().unwrap().left > 0 || fs.unsaved() {
+        fs.move_some(Slice::default()).unwrap();
+    }
+    fs.stop_separating().unwrap();
+    let copies: Vec<(usize, u64)> = chosen
+        .iter()
+        .map(|run| {
+            // Of the second block.
+            let places = fs.places(run.address + 1, 1).unwrap();
+            (places[0].0, places[0].1)
+        })
+        .collect();
+    let mut images: Vec<Vec<u8>> = fs.into_devices().into_iter().map(MemDevice::into_image).collect();
+    for (original, (part, copy)) in originals.iter().zip(&copies) {
+        assert_eq!(*part, 1);
+        images[0][(*original + 2) as usize * BLOCK + 5] ^= 1;
+        images[1][*copy as usize * BLOCK + 5] ^= 1;
+    }
+    let mut fs = Fs::open_parts(images.into_iter().map(MemDevice::from_image).collect(), OpenOptions::default()).unwrap();
+    assert_eq!(fs.scrub().unwrap().errors.len(), chosen.len());
+    fs.separate(&id).unwrap();
+    assert_eq!(run(&mut fs, Slice::default()).0, Moving::Done);
+    assert!(fs.scrub().unwrap().errors.is_empty(), "{:?}", fs.scrub().unwrap().errors);
+    assert!(all(&mut fs) == before);
+}
+
+/// The leaving part stops reading anywhere in a move, and later reads again.
+/// Until then no step fails for it, and no block is taken for moved.
+#[test]
+fn a_part_that_stops_reading_for_a_while() {
+    let bad = |inner| Bad { inner, bad: Default::default() };
+    let mut fs = two();
+    // What the first part then holds was moved there before.
+    let id = fs.parts()[0].id;
+    fs.separate(&id).unwrap();
+    assert_eq!(run(&mut fs, Slice::default()).0, Moving::Done);
+    join(&mut fs, MemDevice::new(1500), 7);
+    let before = all(&mut fs);
+    let (id, blocks) = (fs.parts()[0].id, fs.device().info().blocks);
+    let images: Vec<Vec<u8>> = fs.devices().map(|device| device.image().to_vec()).collect();
+    let mut stopped = 0;
+    for after in 0..60 {
+        let devices = images.iter().cloned().map(MemDevice::from_image).map(bad).collect();
+        let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+        fs.separate(&id).unwrap();
+        for _ in 0..after {
+            fs.move_some(Slice::default()).unwrap();
+        }
+        if fs.separation().is_none_or(|separation| separation.state != PartState::Leaving) {
+            break;
+        }
+        fs.device_mut().bad.extend(65..blocks - 65);
+        let mut last = Moving::More;
+        for _ in 0..2000 {
+            last = match fs.move_some(Slice::default()) {
+                Ok(moving) => moving,
+                // Its own records, which the next step asks for again.
+                Err(Error::Device(DeviceError::Medium(_))) => Moving::More,
+                Err(e) => panic!("after {after}: {e:?}"),
+            };
+            if last != Moving::More {
+                break;
+            }
+        }
+        assert!(!fs.info().failed, "after {after}");
+        stopped += u32::from(last == Moving::Unread);
+        fs.device_mut().bad.clear();
+        let devices = fs.into_devices();
+        let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+        if fs.separation().is_some() {
+            assert_eq!(run(&mut fs, Slice::default()).0, Moving::Done, "after {after}");
+        }
+        assert!(all(&mut fs) == before && fs.scrub().unwrap().errors.is_empty(), "after {after}");
+    }
+    assert!(stopped > 2, "{stopped}");
+}
+
 /// A node of an older version's records that does not read: the version is named
 /// as a whole. Dropped, the move ends and all is sound; given up, that version
 /// reads as an error and every other one as it was.
