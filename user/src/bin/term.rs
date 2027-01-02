@@ -95,7 +95,8 @@ struct State {
     scale: usize,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Set up where it lies: eight consoles are more than the first stack holds.
+static STATE: Mutex<State> = Mutex::new(State { panes: [const { None }; MOST], texts: 0, scale: 1 });
 
 /// Signals `bits` on the notification in `to`.
 fn notify(to: u64, bits: u64) {
@@ -385,10 +386,7 @@ extern "C" fn events(packed: usize) -> ! {
         if wait_until(note, mask, NEVER).is_err() {
             break;
         }
-        STATE.with(lock, |s| {
-            let Some(state) = s.as_mut() else {
-                return;
-            };
+        STATE.with(lock, |state| {
             for slot in 0..MOST {
                 while let Some(event) = state.panes[slot].as_mut().and_then(|p| p.window.event()) {
                     state.event(slot, event);
@@ -417,7 +415,7 @@ fn setup(scale: usize) -> Result<Setup, Error> {
     for slot in &mut replies {
         *slot = create_reply(BUDGET)?;
     }
-    STATE.with(lock, |s| *s = Some(State { panes: [const { None }; MOST], texts, scale }));
+    STATE.with(lock, |s| (s.texts, s.scale) = (texts, scale));
     let stack = allocate(STACK_PAGES)?;
     map(stack, STACK.at(STACK_PAGES * 4096))?;
     let thread = thread_create(BUDGET)?;
@@ -443,10 +441,7 @@ fn main(argument: usize) {
     loop {
         let received = receive(SERVICE, current, 2, due);
         let now = clock();
-        let (held, dirty) = STATE.with(lock, |s| {
-            let Some(state) = s.as_mut() else {
-                return (false, false);
-            };
+        let (held, dirty) = STATE.with(lock, |state| {
             let mut held = false;
             if let Ok(got) = &received {
                 let message = &got.message;
@@ -492,8 +487,7 @@ fn main(argument: usize) {
         };
         if held {
             let taken = STATE.with(lock, |s| {
-                let panes = s.as_ref().map(|s| &s.panes);
-                replies.into_iter().find(|&r| !panes.is_some_and(|p| p.iter().flatten().any(|p| p.reader == Some(r))))
+                replies.into_iter().find(|&r| !s.panes.iter().flatten().any(|p| p.reader == Some(r)))
             });
             current = taken.unwrap_or(current);
         }
