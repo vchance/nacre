@@ -556,7 +556,12 @@ impl<H: Host> Locked<'_, '_, H> {
     /// is then still there, and the next step comes back to it.
     fn destroy_object(&mut self, id: ObjectId) {
         let s = self.s;
-        if self.g.objects.get(id).is_some_and(is_budget::<H>) {
+        if let Some(account) = self.g.objects.get(id).and_then(Object::account) {
+            // It is empty when it comes here, and dying, so it stays so.
+            assert_eq!(
+                account.left, account.total,
+                "a destroyed budget did not get its pages back"
+            );
             // Its capabilities first: what follows answers every `DESTROY` of
             // it, which must be true when it does.
             let dead = self.make_dead(id);
@@ -663,11 +668,6 @@ impl<H: Host> Locked<'_, '_, H> {
             Object::Thread { .. } => Some(Reclaimed::Thread),
             Object::Domain { .. } => Some(Reclaimed::Domain),
             Object::Budget { .. } => {
-                let account = self.g.objects.get(id).and_then(Object::account).expect("a budget");
-                assert_eq!(
-                    account.left, account.total,
-                    "a destroyed budget did not get its pages back"
-                );
                 // Every `DESTROY` of it, and of nothing else, is done.
                 for t in every_thread() {
                     let work = s.thread(t).work;
@@ -711,8 +711,10 @@ impl<H: Host> Locked<'_, '_, H> {
     /// most `DEAD_BATCH` of them in this hold: along the object's own list, so
     /// nothing else is read. True if none is left.
     ///
-    /// Why it gets to the end: while it waits for the lock each other core
-    /// gets one call in, which copies at most `CAPS` capabilities.
+    /// Why it gets to the end: a copy needs a free slot. A dead capability
+    /// keeps its slot until its holder deletes it, one a call, and between two
+    /// steps each other core gets one call in: so once the free slots are used
+    /// up, the holders gain at most one a core for the `DEAD_BATCH` they lose.
     fn make_dead(&mut self, id: ObjectId) -> bool {
         // The domains whose ports change: each costs a look at its table and a
         // wait for the other cores, so a hold has few.

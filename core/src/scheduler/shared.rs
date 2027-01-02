@@ -173,6 +173,10 @@ impl<H: Host> Scheduler<H> {
         g.tree.insert_root(slot_place(d, slot));
         // The object is new, and this is the first capability to it: no other
         // core can reach its list of holders.
+        debug_assert!(
+            g.objects.holders(capability.object).is_none_or(|list| g.tree.first_holder(list).is_none()),
+            "the first capability to a new object"
+        );
         g.join_holders(slot_place(d, slot), capability.object);
         Ok(())
     }

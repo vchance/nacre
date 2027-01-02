@@ -49,7 +49,9 @@ those and no table. At most 64 of them are made dead in a hold (`DEAD_BATCH`).
 Between two such holds the others still work: their holders may use, copy, move
 or delete them. The object goes when the list is empty, and every step first
 does again what it does for the object's kind (who waits is told, a mapping
-made meanwhile is removed). A `DESTROY` is answered when its budget's own list
+made meanwhile is removed). Two holders can still draw that out for ever, as
+before the lists: one that maps a device's memory again, or attaches a device
+to a DMA space again, in each gap (a fix of its own). A `DESTROY` is answered when its budget's own list
 is empty too.
 
 ## 4. Rules
