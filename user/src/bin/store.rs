@@ -124,15 +124,28 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     }
     // The other partitions of the volume that was taken, by their labels. They
     // have the time that is left of their own share.
+    let mut unseen = alloc::vec::Vec::new();
     let (mut parts, left_out) = match chosen.pool {
         Some(pool) => same_volume(&found, pool, &mut |range| {
             let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false };
             let volume = volume_of(&mut part);
             dead = part.dead;
+            if volume.is_none() && (part.late || part.dead) {
+                unseen.push((range.start, part.dead));
+            }
             volume
         }),
         None => (alloc::vec::Vec::new(), 0),
     };
+    // Not missing, and not another's: not known.
+    for (start, dead) in unseen {
+        let n = found.iter().position(|part| part.range.start == start).map_or(0, |at| at + 1);
+        let why = if dead { "could not be read, as the driver gave no answer" } else { "is slow to read" };
+        match chosen.pool {
+            Some(pool) if pool.start == start => println!("store: partition {n} {why}: whether others are of its volume is not known, and none is handed out with it"),
+            _ => println!("store: partition {n} {why}: whether it is of the same volume is not known, and it is not handed out"),
+        }
+    }
     for range in parts.iter().skip(1) {
         let n = found.iter().position(|part| part.range.start == range.start).map_or(0, |at| at + 1);
         println!("store: partition {n} is of the same volume, and is handed out with it");
