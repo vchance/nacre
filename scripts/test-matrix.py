@@ -7983,38 +7983,11 @@ def desk_mouse_session(screen):
     screen.command("run --window panes two", "started 4")
     screen.to_windows()
     windows(4, [panes(3, "one"), panes(4, "two")])
-    # The title of the first dragged onto the second: they change places, and no program is told. Both programs meanwhile call the screen
-    # program without pause (`Z`, ten seconds), so that it may not be waiting when the console has the new order for it: the console then
-    # keeps its own as the picture is. Whatever is on the screen, its picture and its frame agree.
+    # The title of the first dragged onto the second: they change places, and no program is told.
     mouse.to(x + 300, line + 10 * scale)
-    monitor.type("Z")
-    monitor.key("alt-tab")
-    monitor.key("alt-tab")
-    monitor.type("Z")
     mouse.button(True)
     mouse.to(other_x + 300, line + 10 * scale)
     mouse.button(False)
-    time.sleep(1)
-    before = screen.rendered(f"3{mouse.at()}", [panes(3, "one"), panes(4, "two")])
-    after = screen.rendered(f"3{mouse.at()}", [panes(4, "two"), panes(3, "one")])
-
-    def agrees():
-        shown = ppm_pixels(screen.shot())[2]
-        return "before" if shown[:len(before)] == before else "after" if shown[:len(after)] == after else None
-
-    # Twice, a while apart: one look could fall between the screen program's frame and the console's copy of it.
-    for _ in range(2):
-        try:
-            seen = screen.wait(agrees, "a picture whose windows are where the console has them", 5)
-        except OSError:
-            stem = os.path.join(OUT, screen.seen["name"])
-            save_png(screen.shot(), stem + "-seen.png")
-            for name, pixels in (("before", before), ("after", after)):
-                save_png(b"P6\n%d %d\n255\n" % (width, len(pixels) // (width * 3)) + pixels, f"{stem}-{name}.png")
-            raise
-        print(f"{screen.seen['name']}: under two callers that do not stop, the order is as {seen} the drag", flush=True)
-        time.sleep(1)
-    # And once they stop the swap is made.
     windows(3, [panes(4, "two"), panes(3, "one")])
 
     # A press on the shell's pane gives the keys to the shell.

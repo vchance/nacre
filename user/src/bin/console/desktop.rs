@@ -194,25 +194,14 @@ impl Desktop {
     /// program that keeps it busy can make the swap late, and nothing else.
     /// Whether it was made now.
     fn try_swap(&mut self) -> bool {
-        let Some((a, b)) = self.swap_asked else {
-            return false;
-        };
-        let (mut numbers, count) = self.windows.numbers();
-        let at = |number| numbers[..count].iter().position(|&n| n == number);
-        let (Some(first), Some(second)) = (at(a), at(b)) else {
-            // One of the two has gone.
-            self.swap_asked = None;
-            return false;
-        };
-        numbers.swap(first, second);
-        let message = window_message(&window::Request::Order { numbers }.encode(), [None, None]);
-        if send(DESK_ORDER, &message, 0).is_err() {
-            return false;
+        let made = self.windows.swap_when_taken(&mut self.swap_asked, |numbers| {
+            let message = window_message(&window::Request::Order { numbers }.encode(), [None, None]);
+            send(DESK_ORDER, &message, 0).is_ok()
+        });
+        if made {
+            self.changed();
         }
-        self.swap_asked = None;
-        self.windows.swap(a, b);
-        self.changed();
-        true
+        made
     }
 
     /// Draws `rect` of the console's part as it is with the picture shown, but

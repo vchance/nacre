@@ -290,3 +290,29 @@ fn the_list_keeps_its_order() {
     assert_eq!(order, [1, 2, 4, 5, 6, 7, 8, 99]);
     assert_eq!(list.index_of(99), Some(7));
 }
+
+#[test]
+fn two_windows_change_places_only_once_the_new_order_is_taken() {
+    let mut list = Windows::<()>::new();
+    for number in [3, 4, 5] {
+        assert!(list.add(number, Chunk::take(b"x"), ()));
+    }
+    let order = |list: &Windows<()>| list.iter().map(|w| w.number).collect::<Vec<u32>>();
+    let mut asked = Some((3, 5));
+    // The screen program is not waiting, however often it is tried: this list stays as its picture is.
+    for _ in 0..3 {
+        assert!(!list.swap_when_taken(&mut asked, |sent| {
+            assert_eq!(sent, [5, 4, 3, 0, 0, 0, 0, 0]);
+            false
+        }));
+        assert_eq!(order(&list), [3, 4, 5]);
+        assert_eq!(asked, Some((3, 5)));
+    }
+    assert!(list.swap_when_taken(&mut asked, |_| true));
+    assert_eq!((order(&list), asked), (vec![5, 4, 3], None));
+    // One of the two goes before it is taken: nothing is sent, and nothing is left to do.
+    asked = Some((5, 4));
+    list.remove(4);
+    assert!(!list.swap_when_taken(&mut asked, |_| panic!("sent")));
+    assert_eq!((order(&list), asked), (vec![5, 3], None));
+}

@@ -406,6 +406,36 @@ impl<T> Windows<T> {
         a != b
     }
 
+    /// Makes the swap `asked` for, once `taken` has had the new order and
+    /// says so, and not before: **the console's list is then never other than
+    /// the screen program's**, whose picture the person presses on. Until it
+    /// is taken this list stays as it was and `asked` is kept, to be tried
+    /// again; it is dropped once one of the two has gone. Whether the swap was
+    /// made now.
+    pub fn swap_when_taken(
+        &mut self,
+        asked: &mut Option<(u32, u32)>,
+        taken: impl FnOnce([u32; MOST]) -> bool,
+    ) -> bool {
+        let Some((a, b)) = *asked else {
+            return false;
+        };
+        let (Some(first), Some(second)) = (self.index_of(a), self.index_of(b)) else {
+            *asked = None;
+            return false;
+        };
+        let mut numbers = [0; MOST];
+        for (into, window) in numbers.iter_mut().zip(self.iter()) {
+            *into = window.number;
+        }
+        numbers.swap(first, second);
+        if !taken(numbers) {
+            return false;
+        }
+        *asked = None;
+        self.swap(a, b)
+    }
+
     /// The windows `order` names take its order among themselves, in the
     /// places they are in now; one it does not name stays where it is.
     pub fn reorder(&mut self, order: &[u32]) {

@@ -218,9 +218,13 @@ impl Manager {
         }
     }
 
-    /// Two windows change places.
-    pub fn swap(&mut self, a: u32, b: u32) -> bool {
-        self.list.swap(a, b)
+    /// `Windows::swap_when_taken` of this list.
+    pub fn swap_when_taken(
+        &mut self,
+        asked: &mut Option<(u32, u32)>,
+        taken: impl FnOnce([u32; MOST]) -> bool,
+    ) -> bool {
+        self.list.swap_when_taken(asked, taken)
     }
 
     /// Gives the keys to the next window or the shell's pane, or the one
