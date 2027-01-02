@@ -33,7 +33,9 @@ use console::render::{Format, Surface};
 use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
 use console::bar;
-use console::keyboard::Keyboard;
+use console::keyboard::{Keyboard, Keys};
+use console::window::{self, Event, Reply as WindowReply, Request as WindowRequest, Server};
+use user::gui::{from_message as from_window, to_message as window_message};
 use console::picture::{self, Alive, Header};
 use console::protocol::{Chunk, DESK_BADGE, Op};
 use console::uart::{Cause, Uart};
@@ -266,6 +268,8 @@ mod keyboard {
 
 #[path = "console/desktop.rs"]
 mod desktop;
+#[path = "console/windows.rs"]
+mod windows;
 use desktop::{Desktop, Step as Copied};
 
 /// The console's part of the screen, mapped write-combining and only written.
@@ -732,15 +736,42 @@ impl State {
         }
     }
 
+    /// What one scan code of the screen's keyboards came to. With windows on
+    /// the screen it goes to the one that has the keys, and nothing of it to
+    /// the shell or to a program that has the terminal.
+    fn pressed(&mut self, keys: Keys) {
+        if let Some(desktop) = &mut self.desktop
+            && desktop.is_work()
+        {
+            if let Some(chord) = keys.chord() {
+                if desktop.cycle(chord) {
+                    notify(DESK_FRAMES, SHOWN);
+                }
+            } else if let Some(way) = keys.scroll() {
+                desktop.send(Event::Scroll { up: way == Scroll::Up });
+            } else {
+                match keys.as_bytes() {
+                    [] => {}
+                    [TEXT_KEY] => self.typed(TEXT_KEY, true),
+                    // The Nacre key, kept for the space: never a program's.
+                    [ATTENTION] => {}
+                    bytes => desktop.send(Event::key(bytes)),
+                }
+            }
+            return;
+        }
+        match keys.scroll() {
+            Some(way) => self.scroll(way),
+            None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
+        }
+    }
+
     /// Codes from the USB keyboard's driver, one `KEYS` message: whether caps
     /// lock is on after them.
     fn keys(&mut self, codes: &[u8]) -> bool {
         for &code in codes {
             let keys = self.usb_keys.code(code);
-            match keys.scroll() {
-                Some(way) => self.scroll(way),
-                None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
-            }
+            self.pressed(keys);
         }
         self.flush(false);
         self.usb_keys.caps_lock()
@@ -760,10 +791,7 @@ impl State {
             keyboard.drain(&mut |_code, keys| {
                 #[cfg(feature = "desk-test")]
                 test_key(_code);
-                match keys.scroll() {
-                    Some(way) => self.scroll(way),
-                    None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
-                }
+                self.pressed(keys);
             });
             self.keyboard = Some(keyboard);
         }
@@ -778,6 +806,38 @@ impl State {
             };
             self.typed(byte, false);
         }
+    }
+
+    /// A request about windows (`console::window`): from the shell, which
+    /// says which there are, or from a window's own program, which hands over
+    /// the page of its events. Every capability that is not kept is deleted.
+    fn window(&mut self, message: &Message, badge: u64, caps: [Option<u64>; 2], from: u64) {
+        let (request, mut caps) = (window::gate(Server::Console, badge, &from_window(message)), caps);
+        let done = match (request, &mut self.desktop) {
+            (Some(WindowRequest::Add { number, focus, name }), Some(desktop)) => {
+                desktop.add_window(number, focus, name)
+            }
+            (Some(WindowRequest::Remove { number }), Some(desktop)) => desktop.remove_window(number),
+            (Some(WindowRequest::Ring), Some(desktop)) => match (window::number_of(badge), caps) {
+                (Some(number), [Some(memory), Some(note)]) if desktop.attach_window(number, memory, note) => {
+                    caps = [None, None];
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        for slot in caps.into_iter().flatten() {
+            let _ = delete(slot);
+        }
+        if done {
+            // The line, a frame that moved, a window that is gone: the copier
+            // looks.
+            notify(DESK_FRAMES, SHOWN);
+            self.urgent = true;
+        }
+        let answer = if done { WindowReply::Done } else { WindowReply::Refused };
+        let _ = reply(from, &window_message(&answer.encode(), [None, None]));
     }
 
     /// One message received through `badge`, to be answered through `from`.
@@ -1131,6 +1191,9 @@ fn setup(to: Argument) -> Result<Setup, Error> {
     // Before the other thread is: text in another's memory may be gone.
     guarded::arm()?;
     make_guards()?;
+    if to.desktop {
+        windows::make_guards()?;
+    }
     let mut size = Size::default();
     let mut screen = None;
     let lock = create_notification(BUDGET)?;
@@ -1252,7 +1315,7 @@ fn main(argument: usize) {
             look = awake.then(|| clock() + stream::POLL);
             continue;
         }
-        let received = receive(SERVICE, current, 1, due.min(look.unwrap_or(NEVER)));
+        let received = receive(SERVICE, current, 2, due.min(look.unwrap_or(NEVER)));
         WAKES.fetch_add(1, Relaxed);
         let got = match received {
             Ok(got) => got,
@@ -1263,13 +1326,32 @@ fn main(argument: usize) {
             }
         };
         let (_, cap) = from_message(&got.message);
+        // Only a request about a window carries two capabilities.
+        let caps = user::gui::capabilities(&got.message);
+        let of_window = u64::from(got.message.label) >> 16 == window::PROTOCOL;
         // Every request is a call: a message nobody waits on the answer of
         // could take input that no one would see.
         if !got.message.called() {
-            if let Some(slot) = cap {
+            for slot in caps.into_iter().flatten() {
                 let _ = delete(slot);
             }
             continue;
+        }
+        if of_window {
+            stand_aside(nap);
+            let urgent = STATE.with(lock, |s| {
+                s.as_mut().is_some_and(|s| {
+                    s.window(&got.message, got.badge, caps, current);
+                    core::mem::take(&mut s.urgent)
+                })
+            });
+            if urgent {
+                picture(lock, Some(nap));
+            }
+            continue;
+        }
+        if let Some(slot) = caps[1] {
+            let _ = delete(slot);
         }
         // What the rings hold was written before this was sent, or may have
         // been: it comes first. Keys and counts do not wait for it.
@@ -1310,7 +1392,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE],
+    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE, windows::PAGES_AT],
     user::stream::SPOTS,
     #[cfg(target_arch = "aarch64")]
     port::SPOTS,

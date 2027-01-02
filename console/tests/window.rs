@@ -23,6 +23,7 @@ fn all() -> Vec<Request> {
         Request::Size,
         Request::Picture { width: 640, height: 480 },
         Request::Show(Rect::new(1, 2, 3, 4)),
+        Request::Bare,
     ]
 }
 
@@ -31,7 +32,7 @@ fn every_request_and_reply_comes_back() {
     for request in all() {
         assert_eq!(Request::decode(&request.encode()), Some(request));
     }
-    for reply in [Reply::Done, Reply::Size { width: 3, height: 4 }, Reply::Refused] {
+    for reply in [Reply::Done, Reply::Size { width: 3, height: 4, layout: 1 }, Reply::Refused] {
         assert_eq!(Reply::decode(&reply.encode()), Some(reply));
     }
 }
@@ -62,7 +63,7 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             let mine = match request {
                 Request::Remove { .. } => true,
                 Request::Ring => server == Server::Console,
-                Request::Size | Request::Picture { .. } | Request::Show(_) => server == Server::Desk,
+                Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare => server == Server::Desk,
                 Request::Add { .. } => false,
             };
             assert_eq!(may(own), mine, "{request:?}");
@@ -70,6 +71,10 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             assert_eq!(may(other), mine && !matches!(request, Request::Remove { .. }), "{request:?}");
         }
     }
+    // A window removes itself by the number 0.
+    let itself = Request::Remove { number: 0 }.encode();
+    assert_eq!(gate(Server::Desk, own, &itself), Some(Request::Remove { number: 7 }));
+    assert_eq!(gate(Server::Desk, 0, &itself), Some(Request::Remove { number: 0 }));
     assert_eq!(number_of(own), Some(7));
     assert_eq!(number_of(0), None);
     assert_eq!(number_of(1), None);

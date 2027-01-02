@@ -55,6 +55,7 @@ pub mod boot;
 pub mod crashtest;
 pub mod deadline;
 pub mod files;
+pub mod gui;
 pub mod latency;
 pub mod link;
 pub mod netserve;

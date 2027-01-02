@@ -112,6 +112,12 @@ pub mod kind {
     /// not there if the shell has no generator; a program that asks for bytes of a generator that is not seeded gets an error, never weak
     /// ones. The block is of the version it was (a handle is a handle).
     pub const ENTROPY: u32 = 9;
+    /// The screen program's endpoint, badged as the program's window (`run --window`, or a policy's `window = true`;
+    /// docs/design-ui.md 2.3): named `window`.
+    pub const WINDOW: u32 = 10;
+    /// The console's endpoint, badged as the same window: it takes the page of the window's events and nothing else. Named
+    /// `events`.
+    pub const EVENTS: u32 = 11;
     // The one input of the program (`run --input FILE`) is a [`FILE`] named `input`. The shell refuses a `--read` or a `--write` handed
     // over under the name `input` (or `output`) beside it, and a program finds either by name AND kind (`Start::handle_of`).
 }

@@ -12,6 +12,7 @@
 //! | 4 size | | 0 | width \| height << 32 |
 //! | 5 picture | width \| height << 32 | 2: the pixels, a notification | |
 //! | 6 show | x \| y << 32, width \| height << 32 | 0 | |
+//! | 7 bare | | 0 | |
 //!
 //! Who may ask what is [`gate`]'s to say.
 
@@ -58,12 +59,17 @@ pub enum Request {
     Picture { width: u32, height: u32 },
     /// A part of the picture changed.
     Show(Rect),
+    /// The picture is let go of, before another is made: its memory is then
+    /// the program's alone.
+    Bare,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
     Done,
-    Size { width: u32, height: u32 },
+    /// The size of the window's content, and how the screen keeps a colour
+    /// (`font::Layout::code`), which the picture has to be made in.
+    Size { width: u32, height: u32, layout: u8 },
     Refused,
 }
 
@@ -110,6 +116,7 @@ impl Request {
                 words[1] = pair(r.width, r.height);
                 6
             }
+            Request::Bare => 7,
         };
         Message { info: label(op, 0), words, caps: self.caps() }
     }
@@ -139,6 +146,7 @@ impl Request {
                 let r = Rect::new(low(w[0]) as usize, high(w[0]) as usize, low(w[1]) as usize, high(w[1]) as usize);
                 Request::Show(r)
             }
+            7 if *w == [0; 4] => Request::Bare,
             _ => return None,
         };
         (message.caps == request.caps()).then_some(request)
@@ -150,8 +158,9 @@ impl Reply {
         let mut words = [0; 4];
         let error = match *self {
             Reply::Done => 0,
-            Reply::Size { width, height } => {
+            Reply::Size { width, height, layout } => {
                 words[0] = pair(width as usize, height as usize);
+                words[1] = u64::from(layout);
                 0
             }
             Reply::Refused => 1,
@@ -171,6 +180,7 @@ impl Reply {
             (0, 4) => Some(Reply::Size {
                 width: message.words[0] as u32,
                 height: (message.words[0] >> 32) as u32,
+                layout: message.words[1] as u8,
             }),
             _ => None,
         }
@@ -189,15 +199,22 @@ pub enum Server {
 /// - the shell, with no badge: add and remove;
 /// - a window's badge, at the console: hand over its ring, and remove itself;
 /// - a window's badge, at the screen program: ask its size, hand over its
-///   picture, say what of it changed, and remove itself;
+///   picture, say what of it changed, let it go, and remove itself;
 /// - every other badge: nothing.
+///
+/// A window removes itself with the number 0, which comes back as its own.
 pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
-    let request = Request::decode(message)?;
+    let mut request = Request::decode(message)?;
+    if let (Request::Remove { number: 0 }, Some(own)) = (request, number_of(badge)) {
+        request = Request::Remove { number: own };
+    }
     let allowed = match (request, number_of(badge)) {
         (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0,
         (Request::Remove { number }, Some(own)) => number == own,
         (Request::Ring, Some(_)) => server == Server::Console,
-        (Request::Size | Request::Picture { .. } | Request::Show(_), Some(_)) => server == Server::Desk,
+        (Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare, Some(_)) => {
+            server == Server::Desk
+        }
         _ => false,
     };
     allowed.then_some(request)

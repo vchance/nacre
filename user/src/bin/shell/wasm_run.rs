@@ -510,6 +510,7 @@ impl Jobs {
                 component: false,
                 output: Some(output),
                 console: false,
+                window: false,
             });
             let number = match started {
                 Ok(number) => number,

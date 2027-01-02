@@ -269,11 +269,13 @@ mod programs {
     /// shell, the screen program, the disk and the files. No network and no
     /// USB.
     #[cfg(feature = "full-desk")]
-    pub const IMAGES: [(&str, &[u8]); 8] = [
+    pub const IMAGES: [(&str, &[u8]); 9] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("desk", program!("desk")),
         ("demo", program!("demo")),
+        // A program with a window, to see the desktop with.
+        ("panes", program!("panes")),
         ("block", program!("block")),
         // Or this one: root keeps the one whose disk is there.
         ("nvme", program!("nvme")),

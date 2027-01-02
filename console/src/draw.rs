@@ -53,6 +53,22 @@ impl Rect {
     }
 }
 
+/// `0xRRGGBB` as a screen of `layout` keeps it.
+pub fn screen_colour(layout: Layout, rgb: u32) -> u32 {
+    match layout {
+        Layout::Bgr => rgb,
+        Layout::Rgb => rgb.swap_bytes() >> 8,
+        // Light or dark, by the sum of the three.
+        Layout::Mono => {
+            if (rgb >> 16 & 0xff) + (rgb >> 8 & 0xff) + (rgb & 0xff) > 3 * 0x50 {
+                0x00ff_ffff
+            } else {
+                0
+            }
+        }
+    }
+}
+
 /// A picture of `width` by `height` pixels, a line `width` pixels after the
 /// one before.
 pub struct Canvas<'a> {
@@ -96,24 +112,8 @@ impl<'a> Canvas<'a> {
         self.pixels[at..at + part.width].copy_from_slice(&pixels[part.x - x..part.x - x + part.width]);
     }
 
-    /// `0xRRGGBB` as the screen keeps it.
-    fn colour(&self, rgb: u32) -> u32 {
-        match self.layout {
-            Layout::Bgr => rgb,
-            Layout::Rgb => rgb.swap_bytes() >> 8,
-            // Light or dark, by the sum of the three.
-            Layout::Mono => {
-                if (rgb >> 16 & 0xff) + (rgb >> 8 & 0xff) + (rgb & 0xff) > 3 * 0x50 {
-                    0x00ff_ffff
-                } else {
-                    0
-                }
-            }
-        }
-    }
-
     pub fn fill(&mut self, rect: Rect, rgb: u32) {
-        let colour = self.colour(rgb);
+        let colour = screen_colour(self.layout, rgb);
         let Some(rect) = rect.intersection(self.clip) else {
             return;
         };
