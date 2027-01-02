@@ -8646,7 +8646,8 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
         monitor.key("ctrl-backslash")
         text_face()
         monitor.key(ending)
-        time.sleep(2)
+        # Longer than the 2 s without a beat after which it counts as gone.
+        time.sleep(4)
         text_face()
         monitor.key("ctrl-bracket_right")
         screen.space_line(f"space  keys: Nacre   {silent}")

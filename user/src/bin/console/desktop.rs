@@ -161,8 +161,9 @@ impl Desktop {
         let before = self.face;
         let next = self.next();
         if next != before && !self.go(next, now) && next == Face::Work {
-            // The screen program ended while its picture was not shown, which
-            // is seen only now: the key goes on to where it leads without it.
+            // The screen program ended or hung while its picture was not shown,
+            // which is seen only now: the key goes on to where it leads
+            // without it.
             self.desk.drop_picture();
             self.silent = true;
             let next = self.next();
@@ -186,7 +187,7 @@ impl Desktop {
     fn go(&mut self, face: Face, now: u64) -> bool {
         self.space_says = "";
         self.after_windows = false;
-        if face == Face::Work && !self.desk.begin(now) {
+        if face == Face::Work && !(self.desk.answers(now) && self.desk.begin(now)) {
             self.line();
             return false;
         }
