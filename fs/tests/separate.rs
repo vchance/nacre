@@ -290,6 +290,77 @@ fn programs_go_on_and_cannot_take_the_room() {
     sound(&mut fs).unwrap();
 }
 
+/// The other part has its free space in single blocks: what moves is cut into as
+/// many pieces. Then the volume is filled, and every file can still be removed,
+/// each freeing blocks with an item each, without the volume failing (format
+/// note, 8.1).
+#[test]
+fn into_single_blocks_and_out_of_a_full_volume() {
+    let mut fs = fresh(900);
+    let root = fs.root();
+    fs.set_retention(Retention::NONE).unwrap();
+    let forget = |fs: &mut Fs<MemDevice>| {
+        fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+        for _ in 0..5 {
+            fs.set_retention(Retention::NONE).unwrap();
+            fs.checkpoint().unwrap();
+        }
+    };
+    let small = |fs: &mut Fs<MemDevice>, name: &str, seed: u64| {
+        with(fs, Durability::Durable, |fs, t| {
+            let file = fs.create_file_with(t, &root, name, 12)?;
+            fs.write(t, &file, 0, &pattern(seed, BLOCK))
+        })
+    };
+    for n in 0..8 {
+        put(&mut fs, &format!("large{n}"), &pattern(n, 130_000)).unwrap();
+    }
+    forget(&mut fs);
+    join(&mut fs, MemDevice::new(2200), 2);
+    let mut made = 0;
+    while fs.info().free_blocks > 500 {
+        with(&mut fs, Durability::Durable, |fs, t| {
+            (0..40).try_for_each(|n| {
+                let file = fs.create_file_with(t, &root, &format!("s{}", made + n), 12)?;
+                fs.write(t, &file, 0, &pattern(made + n, BLOCK))
+            })
+        })
+        .unwrap();
+        made += 40;
+        forget(&mut fs);
+    }
+    for n in (0..made).step_by(2) {
+        with(&mut fs, Durability::Atomic, |fs, t| fs.remove(t, &root, &format!("s{n}"))).unwrap();
+    }
+    forget(&mut fs);
+    let id = fs.parts()[0].id;
+    let holds = fs.room_to_separate(&id).unwrap();
+    assert_eq!(holds.missing, 0, "{holds:?}");
+    fs.separate(&id).unwrap();
+    assert_eq!(run(&mut fs, Slice::default()).0, Moving::Done);
+    assert!(fs.scrub().unwrap().errors.is_empty());
+    let report = fs.check().unwrap();
+    println!("{} blocks moved of {}, {made} small files", report.moved_blocks, holds.holds);
+    assert!(report.moved_blocks > 200, "{report:?}");
+    for n in 0..8 {
+        assert!(get(&mut fs, &format!("large{n}")).unwrap() == pattern(n, 130_000));
+    }
+
+    let mut more = 0;
+    while small(&mut fs, &format!("m{more}"), more).is_ok() {
+        more += 1;
+    }
+    assert!(more > 10 && !fs.info().failed, "{more}");
+    let names: Vec<String> = fs.list(None, &root, None, 10_000).unwrap().into_iter().map(|entry| entry.name).collect();
+    for name in &names {
+        with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+    sound(&mut fs).unwrap();
+    forget(&mut fs);
+    assert!(fs.check().unwrap().moved_blocks <= 8);
+    sound(&mut fs).unwrap();
+}
+
 /// A device on which some blocks do not read.
 struct Bad {
     inner: MemDevice,
